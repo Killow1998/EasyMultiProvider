@@ -1,6 +1,6 @@
 //! Refresh one subscription's entitlements, checking ownership before persistence.
 use super::{client_catalog, generated_catalog_path};
-use crate::{app::ServerState, modules::ProjectedAccounts};
+use crate::app::ServerState;
 use emp_state::filesystem::write_catalog_json;
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Instant};
@@ -35,20 +35,21 @@ pub(crate) fn stop_refresh_worker(state: &ServerState) {
 }
 
 pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
-    publish_catalog(state, None)
+    publish_catalog(state)
 }
 
-fn publish_catalog(
-    state: &ServerState,
-    projection: Option<&ProjectedAccounts>,
-) -> Result<(PathBuf, usize), ()> {
-    let configuration = &state.backend.configuration;
-    let snapshot = configuration.snapshot()?;
+/// Takes the publication ticket before reading anything, then captures its own account
+/// projection, so a later ticket always reflects later projection and cache state.
+fn publish_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
     let ticket = state
         .catalog
         .refresh
         .begin_catalog_publication()
         .ok_or(())?;
+    let configuration = &state.backend.configuration;
+    let snapshot = configuration.snapshot()?;
+    let projection = crate::modules::legacy_policy(state).account_projection(&snapshot);
+    let projection = projection.as_ref();
     let config = projection.map_or(&snapshot, |projection| &projection.effective);
     let catalog = client_catalog(state, config);
     let current = configuration.read()?;
@@ -180,9 +181,7 @@ pub(crate) fn refresh_subscription(
                 Instant::now(),
             );
             receipt
-                .step("publish_catalog", || {
-                    publish_pending_catalog(state, projection.as_ref())
-                })
+                .step("publish_catalog", || publish_pending_catalog(state))
                 .map_err(|_| CatalogRefreshError::Internal)?;
             receipt.check("catalog_published", Some(true));
             Ok(

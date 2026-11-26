@@ -78,7 +78,7 @@ fn refresh_due_sources(state: &ServerState, force: bool) {
     if !generated_catalog.is_file() {
         state.catalog.refresh.mark_catalog_publication_pending();
     }
-    let _ = publish_pending_catalog(state, projection.as_ref());
+    let _ = publish_pending_catalog(state);
 }
 
 fn refresh_sources(state: &ServerState) -> (Vec<RefreshSource>, Option<ProjectedAccounts>) {

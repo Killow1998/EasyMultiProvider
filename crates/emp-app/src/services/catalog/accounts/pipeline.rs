@@ -354,28 +354,22 @@ pub(super) fn managed_account_catalog_path(
     Some(expected.parent()?.join("models_cache.json"))
 }
 
-pub(super) fn publish_pending_catalog(
-    state: &ServerState,
-    projection: Option<&ProjectedAccounts>,
-) -> Result<(), ()> {
+pub(super) fn publish_pending_catalog(state: &ServerState) -> Result<(), ()> {
     let path = super::generated_catalog_path(state);
     if !state.catalog.refresh.catalog_publication_pending() && path.is_file() {
         return Ok(());
     }
-    publish_and_report(state, projection)
+    publish_and_report(state)
 }
 
 /// Publish the catalog again (refresh_catalog compares it with the file on disk) and journal
 /// the outcome.
 pub(crate) fn retry_catalog_publication(state: &ServerState) -> Result<(), ()> {
-    publish_and_report(state, None)
+    publish_and_report(state)
 }
 
-fn publish_and_report(
-    state: &ServerState,
-    projection: Option<&ProjectedAccounts>,
-) -> Result<(), ()> {
-    let result = super::publish_catalog(state, projection).map(|_| ());
+fn publish_and_report(state: &ServerState) -> Result<(), ()> {
+    let result = super::publish_catalog(state).map(|_| ());
     state.backend.diagnostics.journal.event(
         if result.is_ok() { "info" } else { "warning" },
         "catalog_publication",
