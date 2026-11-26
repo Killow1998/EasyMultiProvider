@@ -30,18 +30,30 @@ mod implementation {
     impl ModuleHooks {
         pub(crate) fn before_aero_status(&self) {}
 
-        pub(crate) fn before_uninstall(&self) {}
+        pub(crate) fn save_install<T>(&self, save: impl FnOnce() -> T) -> T {
+            save()
+        }
 
         pub(crate) fn after_first_hook(&self) {}
 
-        pub(crate) fn publish<T>(
+        pub(crate) fn publish<T, R>(
             &self,
+            lock: &Mutex<T>,
             _: &str,
-            _: impl FnOnce() -> bool,
-            _: impl FnOnce() -> bool,
-            publish: impl FnOnce() -> T,
-        ) -> T {
-            publish()
+            write: impl FnOnce(&mut T) -> R,
+        ) -> R {
+            write(&mut lock.lock().expect("module registry"))
+        }
+
+        pub(crate) fn read_slot<'a, T>(&self, slot: &'a Mutex<T>, _: &str) -> MutexGuard<'a, T> {
+            slot.lock().expect("module runtime")
+        }
+
+        pub(crate) fn lock_change<'a>(
+            &self,
+            changes: &'a Mutex<()>,
+        ) -> LockResult<MutexGuard<'a, ()>> {
+            changes.lock()
         }
     }
 
@@ -251,7 +263,10 @@ mod implementation {
     #[derive(Default)]
     pub(crate) struct ModuleHooks {
         pub(crate) before_aero_status: Mutex<Option<OutputProbe>>,
-        pub(crate) before_uninstall: Mutex<Option<OutputProbe>>,
+        pub(crate) before_install_save: Mutex<Option<OutputProbe>>,
+        pub(crate) after_install_save: Mutex<Option<OutputProbe>>,
+        pub(crate) aero_slot_contended: Mutex<Option<oneshot::Sender<bool>>>,
+        pub(crate) changes_contended: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) after_first_hook: Mutex<Option<OutputProbe>>,
         pub(crate) publish_probe: Mutex<Option<PublishProbe>>,
     }
@@ -268,36 +283,76 @@ mod implementation {
             take_probe(&self.before_aero_status);
         }
 
-        pub(crate) fn before_uninstall(&self) {
-            take_probe(&self.before_uninstall);
+        pub(crate) fn save_install<T>(&self, save: impl FnOnce() -> T) -> T {
+            take_probe(&self.before_install_save);
+            let result = save();
+            take_probe(&self.after_install_save);
+            result
         }
 
         pub(crate) fn after_first_hook(&self) {
             take_probe(&self.after_first_hook);
         }
 
-        pub(crate) fn publish<T>(
+        pub(crate) fn publish<T, R>(
             &self,
+            lock: &Mutex<T>,
             id: &str,
-            slot_exists: impl FnOnce() -> bool,
-            contended: impl FnOnce() -> bool,
-            publish: impl FnOnce() -> T,
-        ) -> T {
-            let Some(probe) = self.publish_probe.lock().unwrap().clone() else {
-                return publish();
+            write: impl FnOnce(&mut T) -> R,
+        ) -> R {
+            let probe = self.publish_probe.lock().unwrap().clone();
+            let Some(probe) = probe else {
+                return write(&mut lock.lock().unwrap());
             };
-            assert!(slot_exists());
             probe(id, true);
-            let contended = contended();
-            if contended {
-                probe(id, false);
+            match lock.try_lock() {
+                Ok(mut slot) => {
+                    let result = write(&mut slot);
+                    drop(slot);
+                    probe(id, false);
+                    result
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    probe(id, false);
+                    write(&mut lock.lock().unwrap())
+                }
+                Err(error) => panic!("module registry: {error}"),
             }
-            let result = publish();
-            if !contended {
-                probe(id, false);
-            }
-            result
         }
+
+        pub(crate) fn read_slot<'a, T>(&self, slot: &'a Mutex<T>, id: &str) -> MutexGuard<'a, T> {
+            let probe = (id == "aero")
+                .then(|| self.aero_slot_contended.lock().unwrap().take())
+                .flatten();
+            observed_lock(slot, probe).unwrap()
+        }
+
+        pub(crate) fn lock_change<'a>(
+            &self,
+            changes: &'a Mutex<()>,
+        ) -> LockResult<MutexGuard<'a, ()>> {
+            let probe = self.changes_contended.lock().unwrap().take();
+            observed_lock(changes, probe)
+        }
+    }
+
+    fn observed_lock<T>(
+        lock: &Mutex<T>,
+        probe: Option<oneshot::Sender<bool>>,
+    ) -> LockResult<MutexGuard<'_, T>> {
+        if let Some(probe) = probe {
+            match lock.try_lock() {
+                Ok(lock) => {
+                    let _ = probe.send(false);
+                    return Ok(lock);
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let _ = probe.send(true);
+                }
+                Err(std::sync::TryLockError::Poisoned(error)) => return Err(error),
+            }
+        }
+        lock.lock()
     }
 
     type PriceSpawnFailure = Box<dyn FnOnce(&Journal) -> io::Error + Send>;

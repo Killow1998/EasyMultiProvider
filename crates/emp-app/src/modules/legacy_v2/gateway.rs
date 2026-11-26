@@ -352,7 +352,7 @@ mod tests {
             state.join("modules"),
             Startup::Normal,
             &config,
-            super::super::GatewayClientsHandle::open(path.clone(), &vault).unwrap(),
+            super::super::GatewayClientsHandle::open(path.clone(), &vault),
         )
         .unwrap();
         let saved = serde_json::to_value(

@@ -1,9 +1,10 @@
 use super::*;
+use crate::services::modules::SaveUninstall;
 use emp_modules::{
     team::{ShareMetadata, SyncPlan},
     workspace::{NATIVE_SHARE, Publish, SharedService},
 };
-use emp_state::{ConfigError, FileTransaction};
+use emp_state::{ConfigError, FileTransaction, FilesystemError};
 use std::{collections::BTreeSet, path::Path};
 
 impl TeamState {
@@ -184,7 +185,7 @@ impl TeamState {
                     super::subscriptions::persist(&settings.vault, files, credentials)?;
                     files.remember(&self.path)?;
                     self.write(&settings.vault, &store)?;
-                    Ok(())
+                    Ok::<_, ConfigError>(())
                 })
                 .map_err(|_| Failure::unavailable())?;
             *self.store.lock().map_err(|_| Failure::unavailable())? = Some(store);
@@ -198,7 +199,11 @@ impl TeamState {
         }))
     }
 
-    pub(in crate::modules::legacy_v2) fn purge_local(&self, state: &ServerState) -> Result<()> {
+    pub(in crate::modules::legacy_v2) fn purge_local(
+        &self,
+        state: &ServerState,
+        finish_uninstall: Option<SaveUninstall<'_>>,
+    ) -> Result<()> {
         let settings = &state.backend.configuration;
         let mut config = settings.edit().map_err(|_| Failure::unavailable())?;
         let mut updated = config.clone();
@@ -208,20 +213,34 @@ impl TeamState {
             device: old.device,
             ..Store::default()
         };
-        config
-            .commit_with(&updated, |_, files| {
-                for path in &paths {
-                    remove_private_file(files, path)?;
-                }
-                self.persist_device(&store.device)?;
-                remove_private_file(files, &self.path)
-            })
-            .map_err(|_| Failure::unavailable())?;
+        config.commit_with(&updated, |_, files| {
+            for path in &paths {
+                remove_private_file(files, path)?;
+            }
+            self.persist_device(&store.device)?;
+            remove_private_file(files, &self.path)?;
+            if let Some(save) = finish_uninstall {
+                save().map_err(|error| Failure(409, error.into()))?;
+            }
+            Ok::<_, Failure>(())
+        })?;
         *self.store.lock().map_err(|_| Failure::unavailable())? = Some(store);
         drop(config);
         self.discovery.stop();
         let _ = after_commit(state, CommittedChange::Team);
         Ok(())
+    }
+}
+
+impl From<ConfigError> for Failure {
+    fn from(_: ConfigError) -> Self {
+        Self::unavailable()
+    }
+}
+
+impl From<FilesystemError> for Failure {
+    fn from(_: FilesystemError) -> Self {
+        Self::unavailable()
     }
 }
 

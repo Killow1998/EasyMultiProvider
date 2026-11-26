@@ -47,7 +47,7 @@ pub(super) fn select_models(
             let catalog = emp_state::config::client_catalog(saved, server_catalog(state, saved));
             transaction.remember(&catalog_path)?;
             write_catalog_json(&catalog_path, &catalog)?;
-            Ok(catalog)
+            Ok::<_, emp_state::ConfigError>(catalog)
         })
         .map_err(|_| ChangeError::Unavailable)?;
     Ok(ModelSelection {

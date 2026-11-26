@@ -192,11 +192,12 @@ impl<'state> LegacyPolicy<'state> {
         let change = || {
             backend
                 .modules
-                .change(module, action, revision, updater, || {
-                    if module == Module::Team {
-                        backend.team.0.purge_local(state).map_err(|error| error.1)?;
-                    }
-                    Ok(())
+                .change(module, action, revision, updater, |save| {
+                    backend
+                        .team
+                        .0
+                        .purge_local(state, Some(save))
+                        .map_err(|error| error.1)
                 })
         };
         if module == Module::Team {

@@ -191,14 +191,13 @@ impl BackendState {
         let management_events =
             Arc::new(crate::services::management_events::ManagementEvents::default());
         let gateway_path = state_root.join("gateway-clients.json");
-        let gateway_clients = crate::modules::GatewayClientsHandle::open(gateway_path, &vault)?;
+        let gateway_clients = crate::modules::GatewayClientsHandle::open(gateway_path, &vault);
         let modules = crate::services::modules::Modules::open(
             state_root.join("modules"),
             updating,
             &config,
             gateway_clients,
-        )
-        .map_err(std::io::Error::other)?;
+        )?;
         Ok(Self {
             history_summaries: Default::default(),
             modules: Arc::new(modules),

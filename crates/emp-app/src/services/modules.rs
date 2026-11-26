@@ -1,8 +1,9 @@
 mod packages;
 
+use crate::error::AppError;
 use crate::modules::{
     GatewayClientsHandle, legacy_runtime,
-    registry::{ModuleRegistry, Runtime, Transition},
+    registry::{ModuleRegistry, Runtime},
 };
 use emp_modules::Module;
 use emp_updater::{manager::UpdateManager, release::module_version as module_version_rank};
@@ -14,11 +15,13 @@ use std::{path::PathBuf, sync::Mutex};
 
 const MODULE_UPDATE_ROLLED_BACK: &str = "module_update_rolled_back";
 
+pub(crate) type SaveUninstall<'a> = &'a dyn Fn() -> Result<(), &'static str>;
+
 pub(crate) struct Modules {
     pub(crate) registry: ModuleRegistry,
     packages: Packages,
     pub(crate) gateway_clients: GatewayClientsHandle,
-    pub(crate) registry_error: Option<&'static str>,
+    save_error: Option<&'static str>,
     changes: Mutex<()>,
 }
 
@@ -44,92 +47,95 @@ impl Modules {
         root: PathBuf,
         startup: Startup,
         config: &Value,
-        (gateway_clients, has_gateway_devices): (GatewayClientsHandle, Option<bool>),
-    ) -> Result<Self, String> {
+        gateway_clients: Result<(GatewayClientsHandle, Option<bool>), AppError>,
+    ) -> Result<Self, AppError> {
         let update = startup != Startup::Normal;
-        let mut modules = Self {
-            registry: ModuleRegistry::default(),
-            packages: Packages::new(root),
+        let packages = Packages::new(root);
+        let mut registry = ModuleRegistry::default();
+        let mut save_error = None;
+        match packages.load() {
+            Ok(saved) => {
+                let bundled_transition = startup == Startup::BundledUpdate;
+                let mut changed = saved.is_none() || bundled_transition;
+                let mut saved = saved.unwrap_or_default();
+                if bundled_transition {
+                    let devices = gateway_clients
+                        .as_ref()
+                        .ok()
+                        .and_then(|(_, devices)| *devices);
+                    packages
+                        .bundled_transition(config, devices, &mut saved)
+                        .map_err(std::io::Error::other)?;
+                }
+                for (&module, install) in saved.iter_mut().filter(|(_, install)| install.enabled) {
+                    let [selected, previous] = install.start_candidates();
+                    let require_selected = update && (!bundled_transition || selected.is_some());
+                    let candidates = [selected, previous.filter(|_| !require_selected)];
+                    let (worker, rolled_back_from) = match legacy_runtime(module.id())
+                        .start_installed(candidates, None, |digest| {
+                            packages.verified_path(module, digest)
+                        }) {
+                        Ok(started) => started,
+                        Err(error) if require_selected => {
+                            return Err(std::io::Error::other(error).into());
+                        }
+                        Err(error) => {
+                            registry.clear(module, Some(error));
+                            continue;
+                        }
+                    };
+                    let artifact = worker.artifact();
+                    if !bundled_transition
+                        && install.artifact.as_ref().map(|old| &old.digest)
+                            != Some(&artifact.digest)
+                    {
+                        install.artifact = Some(artifact.clone());
+                        install.previous = None;
+                        changed = true;
+                    }
+                    registry
+                        .official(module)
+                        .lock()
+                        .expect("module runtime")
+                        .configure_v2(module, Some(worker), rolled_back_from);
+                }
+                if changed && let Err(error) = packages.save(&saved) {
+                    if update {
+                        return Err(std::io::Error::other(error).into());
+                    }
+                    save_error = Some(error);
+                }
+                *registry.saved.get_mut().expect("module settings") = saved;
+            }
+            Err(error) if update => return Err(std::io::Error::other(error).into()),
+            Err(error) => registry.load_error = Some(error),
+        }
+        let (gateway_clients, _) = gateway_clients?;
+        let modules = Self {
+            registry,
+            packages,
             gateway_clients,
-            registry_error: None,
+            save_error,
             changes: Mutex::new(()),
         };
-        let saved = match modules.packages.load() {
-            Ok(saved) => saved,
-            Err(error) if update => return Err(error.into()),
-            Err(error) => {
-                modules.registry_error = Some(error);
-                return Ok(modules);
-            }
-        };
-        let bundled_transition = startup == Startup::BundledUpdate;
-        let mut changed = saved.is_none() || bundled_transition;
-        let mut saved = saved.unwrap_or_default();
-        if bundled_transition {
-            modules
-                .packages
-                .bundled_transition(config, has_gateway_devices, &mut saved)?;
+        if let Some(error) = modules.gateway_clients.load_error() {
+            modules.mark_unavailable(Module::Gateway, error);
         }
-        for (&module, install) in saved.iter_mut().filter(|(_, install)| install.enabled) {
-            if module == Module::Gateway && modules.gateway_clients.load_error().is_some() {
-                continue;
-            }
-            let [selected, previous] = install.start_candidates();
-            let require_selected = update && (!bundled_transition || selected.is_some());
-            let candidates = [selected, previous.filter(|_| !require_selected)];
-            let (worker, rolled_back_from) =
-                match legacy_runtime(module.id()).start_installed(candidates, None, |digest| {
-                    modules.packages.verified_path(module, digest)
-                }) {
-                    Ok(started) => started,
-                    Err(error) if require_selected => return Err(error.into()),
-                    Err(error) => {
-                        modules.mark_unavailable(module, error);
-                        continue;
-                    }
-                };
-            let artifact = worker.artifact();
-            if !bundled_transition
-                && install.artifact.as_ref().map(|old| &old.digest) != Some(&artifact.digest)
-            {
-                install.artifact = Some(artifact.clone());
-                install.previous = None;
-                changed = true;
-            }
-            modules
-                .registry
-                .transition(
-                    module.id(),
-                    Transition::ConfigureV2 {
-                        next: Some(worker),
-                        rollback: rolled_back_from,
-                    },
-                    |_| Ok(()),
-                )
-                .map_err(|(error, _candidate)| error)?;
-        }
-        if changed && let Err(error) = modules.packages.save(&saved) {
-            if update {
-                return Err(error.into());
-            }
-            modules.registry_error = Some(error);
-        }
-        *modules.registry.saved.get_mut().expect("module settings") = saved;
         Ok(modules)
+    }
+
+    pub(crate) fn registry_error(&self) -> Option<&'static str> {
+        self.registry.load_error.or(self.save_error)
     }
 
     pub(crate) fn stop(&self) {
         for module in Module::ALL {
-            let _ = self
-                .registry
-                .transition(module.id(), Transition::Clear(None), |_| Ok(()));
+            self.registry.clear(module, None);
         }
     }
 
     pub(crate) fn mark_unavailable(&self, module: Module, error: &'static str) {
-        let _ = self
-            .registry
-            .transition(module.id(), Transition::Clear(Some(error)), |_| Ok(()));
+        self.registry.clear(module, Some(error));
     }
 
     pub(crate) fn status(&self) -> Vec<Value> {
@@ -159,7 +165,7 @@ impl Modules {
                     .is_some_and(|digest| runtime.rolled_back_from.as_deref() == Some(digest));
                 let restart_required = enabled && pending.is_some() && !rolled_back;
                 let error = self
-                    .registry_error
+                    .registry_error()
                     .or_else(|| {
                         (module == Module::Gateway)
                             .then(|| self.gateway_clients.load_error())
@@ -185,7 +191,7 @@ impl Modules {
     }
 
     pub(crate) fn check_updates(&self, updater: &UpdateManager) -> Result<Vec<Value>, String> {
-        if let Some(error) = self.registry_error {
+        if let Some(error) = self.registry_error() {
             return Err(error.into());
         }
         let installed: Vec<_> = self
@@ -248,12 +254,16 @@ impl Modules {
         action: Action,
         expected_revision: Option<&str>,
         updater: &UpdateManager,
-        before_uninstall: impl FnOnce() -> Result<(), String>,
+        finish_uninstall: impl FnOnce(SaveUninstall<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
-        if let Some(error) = self.registry_error {
+        if let Some(error) = self.registry_error() {
             return Err(error.into());
         }
-        let change_guard = self.changes.lock().map_err(|_| "module_unavailable")?;
+        let _change = self
+            .registry
+            .probes
+            .lock_change(&self.changes)
+            .map_err(|_| "module_unavailable")?;
         let mut updated = self
             .registry
             .saved
@@ -291,23 +301,18 @@ impl Modules {
                 install.enabled = action == Action::Enable;
             }
             Action::Uninstall => {
-                self.registry
-                    .transition(module.id(), Transition::BeginUninstall(module), |_| Ok(()))
-                    .map_err(|(error, _)| error)?;
-                self.registry.probes.before_uninstall();
-                updated.remove(&module);
-                let mut install_file = emp_state::FileTransaction::new();
-                install_file
-                    .remember(&self.packages.settings_path())
-                    .map_err(|_| "module_directory_unavailable")?;
-                self.packages.save(&updated)?;
-                if let Err(error) = before_uninstall() {
-                    install_file
-                        .rollback()
-                        .map_err(|_| "module_directory_unavailable")?;
-                    return Err(error);
+                let install = updated.get(&module).ok_or("module_not_installed")?;
+                if install.enabled || current.is_some() {
+                    return Err("module_disable_before_uninstall".into());
                 }
-                install_file.commit();
+                updated.remove(&module);
+                if module == Module::Team {
+                    finish_uninstall(&|| {
+                        self.registry
+                            .probes
+                            .save_install(|| self.packages.save(&updated))
+                    })?;
+                }
             }
         }
         let (next, rolled_back_from) =
@@ -329,28 +334,30 @@ impl Modules {
                 (None, None)
             };
         drop(current);
-        let result = self.registry.transition(
-            module.id(),
-            Transition::ConfigureV2 {
-                next,
-                rollback: rolled_back_from,
-            },
-            |saved| {
-                if action != Action::Uninstall {
-                    self.packages.save(&updated)?;
-                }
-                *saved = updated;
-                Ok(())
-            },
-        );
-        let error = result.as_ref().err().map(|(error, _)| *error);
-        if error.is_some() {
-            drop(change_guard);
-        }
-        drop(result);
-        if let Some(error) = error {
-            return Err(error.into());
-        }
+        let retired = {
+            let mut saved = self
+                .registry
+                .saved
+                .lock()
+                .map_err(|_| "module_unavailable")?;
+            let mut slot = self
+                .registry
+                .official(module)
+                .lock()
+                .map_err(|_| "module_unavailable")?;
+            let replacing_aero =
+                slot.check_v2(module, next.as_ref(), action == Action::Uninstall)?;
+            if !(action == Action::Uninstall && module == Module::Team) {
+                self.packages.save(&updated)?;
+            }
+            if replacing_aero {
+                drop(slot.configure_v2(module, None, None));
+            }
+            let retired = slot.configure_v2(module, next, rolled_back_from);
+            *saved = updated;
+            retired
+        };
+        drop(retired);
         if matches!(action, Action::Install | Action::Update | Action::Uninstall) {
             let saved = self
                 .registry
@@ -368,7 +375,7 @@ impl Modules {
         version: &str,
     ) -> emp_updater::Result<()> {
         use emp_updater::UpdateError;
-        if let Some(error) = self.registry_error {
+        if let Some(error) = self.registry_error() {
             return Err(UpdateError(error));
         }
         let _change = self
@@ -446,7 +453,7 @@ mod tests {
             root.to_owned(),
             Startup::Normal,
             &json!({}),
-            gateway_fixture(root),
+            Ok(gateway_fixture(root)),
         )
         .unwrap();
         assert!(modules.registry.running(Module::Team).runtime.is_some());
@@ -473,7 +480,7 @@ mod tests {
             root.to_owned(),
             Startup::Normal,
             &json!({}),
-            gateway_fixture(root),
+            Ok(gateway_fixture(root)),
         )
         .unwrap();
         let updater = UpdateManager::with_endpoints(
@@ -485,7 +492,7 @@ mod tests {
         )
         .unwrap();
         modules
-            .change(Module::Team, Action::Enable, None, &updater, || Ok(()))
+            .change(Module::Team, Action::Enable, None, &updater, |_| Ok(()))
             .unwrap();
         let team_status = || {
             modules

@@ -166,15 +166,15 @@ impl ConfigurationEdit<'_> {
 
     /// Include derived files in the same transaction, using normalized saved
     /// configuration. Failed persistence or derived writes leave memory intact.
-    pub(crate) fn commit_with<T>(
+    pub(crate) fn commit_with<T, E: From<ConfigError> + From<emp_state::FilesystemError>>(
         &mut self,
         candidate: &Value,
-        derived: impl FnOnce(&Value, &mut FileTransaction) -> Result<T, ConfigError>,
-    ) -> Result<T, ConfigError> {
+        derived: impl FnOnce(&Value, &mut FileTransaction) -> Result<T, E>,
+    ) -> Result<T, E> {
         let (saved, result) = with_file_transaction(|files| {
             let saved = self.persist(candidate, files)?;
             let result = derived(&saved, files)?;
-            Ok::<_, ConfigError>((saved, result))
+            Ok::<_, E>((saved, result))
         })?;
         *self.current.0 = saved;
         Ok(result)

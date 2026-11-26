@@ -178,7 +178,7 @@ impl Modules {
         }
         match slot.runtime {
             Some(Runtime::V2(worker)) => Some(V2Handle(V2Instance::Worker(worker))),
-            None if slot.error.is_none() && self.registry_error.is_none() => {
+            None if slot.error.is_none() && self.registry_error().is_none() => {
                 Some(V2Handle(V2Instance::Fixture(test_module_handler(module)?)))
             }
             _ => None,

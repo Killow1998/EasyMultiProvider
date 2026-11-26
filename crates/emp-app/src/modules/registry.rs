@@ -25,23 +25,32 @@ use std::{
     },
 };
 
+type Slots = BTreeMap<Arc<str>, Arc<Mutex<Slot>>>;
+
 pub struct ModuleRegistry {
-    slots: Mutex<BTreeMap<Arc<str>, Slot>>,
+    slots: Mutex<Slots>,
+    official: BTreeMap<Module, Arc<Mutex<Slot>>>,
     pub(crate) saved: Mutex<Installs>,
+    pub(crate) load_error: Option<&'static str>,
     pub(crate) callbacks: OnceLock<CallbackHost>,
     pub(crate) probes: ModuleHooks,
 }
 
 impl Default for ModuleRegistry {
     fn default() -> Self {
+        let official: BTreeMap<_, _> = Module::ALL
+            .map(|module| (module, Arc::new(Mutex::new(Slot::default()))))
+            .into();
         Self {
             slots: Mutex::new(
-                Module::ALL
-                    .into_iter()
-                    .map(|module| (Arc::from(module.id()), Slot::default()))
+                official
+                    .iter()
+                    .map(|(module, slot)| (Arc::from(module.id()), slot.clone()))
                     .collect(),
             ),
+            official,
             saved: Mutex::default(),
+            load_error: None,
             callbacks: OnceLock::new(),
             probes: ModuleHooks::default(),
         }
@@ -49,7 +58,7 @@ impl Default for ModuleRegistry {
 }
 
 #[derive(Default)]
-struct Slot {
+pub(crate) struct Slot {
     runtime: Option<Runtime>,
     error: Option<&'static str>,
     rolled_back_from: Option<String>,
@@ -61,6 +70,68 @@ impl Slot {
         self.draining
             .as_ref()
             .is_some_and(|stopped| !stopped.load(Ordering::Acquire))
+    }
+
+    fn refresh(&mut self, module: Module) {
+        if let Some(Runtime::V2(worker)) = &self.runtime
+            && !worker.is_running()
+        {
+            self.transition(module.id(), None, Some("module_stopped"), None);
+        }
+    }
+
+    pub(crate) fn check_v2(
+        &self,
+        module: Module,
+        next: Option<&Arc<ActiveWorker>>,
+        uninstalling: bool,
+    ) -> Result<bool, &'static str> {
+        if matches!(self.runtime, Some(Runtime::V3(_))) {
+            return Err("module_busy");
+        }
+        if module != Module::Aero {
+            return Ok(false);
+        }
+        if (uninstalling || next.is_some()) && self.draining() {
+            return Err("module_busy");
+        }
+        if let (Some(Runtime::V2(old)), Some(next)) = (&self.runtime, next)
+            && !Arc::ptr_eq(old, next)
+        {
+            if Arc::strong_count(old) > 1 {
+                return Err("module_busy");
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn configure_v2(
+        &mut self,
+        module: Module,
+        next: Option<Arc<ActiveWorker>>,
+        rolled_back_from: Option<String>,
+    ) -> Option<Runtime> {
+        self.transition(module.id(), next.map(Runtime::V2), None, rolled_back_from)
+    }
+
+    fn transition(
+        &mut self,
+        id: &str,
+        next: Option<Runtime>,
+        error: Option<&'static str>,
+        rolled_back_from: Option<String>,
+    ) -> Option<Runtime> {
+        if next.is_some() {
+            self.draining = None;
+        } else if id == Module::Aero.id()
+            && let Some(Runtime::V2(worker)) = &self.runtime
+        {
+            self.draining = Some(worker.stopped());
+        }
+        self.error = error;
+        self.rolled_back_from = rolled_back_from;
+        std::mem::replace(&mut self.runtime, next)
     }
 }
 
@@ -97,17 +168,6 @@ impl Runtime {
     }
 }
 
-pub(crate) enum Transition {
-    ConfigureV2 {
-        next: Option<Arc<ActiveWorker>>,
-        rollback: Option<String>,
-    },
-    Publish(Arc<ActiveModule>),
-    Revoke(u64),
-    BeginUninstall(Module),
-    Clear(Option<&'static str>),
-}
-
 pub struct ActiveModule {
     pub id: Arc<str>,
     pub generation: u64,
@@ -139,11 +199,15 @@ pub(crate) fn shortest_credential_header(auth: RouteAuth, local_proxy_key_len: u
 }
 
 impl ModuleRegistry {
+    pub(crate) fn official(&self, module: Module) -> &Mutex<Slot> {
+        &self.official[&module]
+    }
+
     pub(crate) fn official_snapshot(&self) -> [Status; Module::ALL.len()] {
-        let mut slots = self.slots.lock().expect("module registry");
+        let _slots = self.slots.lock().expect("module registry");
         Module::ALL.map(|module| {
-            let slot = slots.get_mut(module.id()).expect("official module");
-            Self::refresh(slot, module);
+            let mut slot = self.official(module).lock().expect("module runtime");
+            slot.refresh(module);
             Status {
                 active: slot.runtime.is_some(),
                 v3: matches!(slot.runtime, Some(Runtime::V3(_))),
@@ -156,117 +220,23 @@ impl ModuleRegistry {
     }
 
     pub(crate) fn running(&self, module: Module) -> Selection {
-        let mut slots = self.slots.lock().expect("module registry");
-        let slot = slots.get_mut(module.id()).expect("official module");
-        Self::refresh(slot, module);
+        let mut slot = self.probes.read_slot(self.official(module), module.id());
+        slot.refresh(module);
         Selection {
             runtime: slot.runtime.clone(),
             error: slot.error,
         }
     }
 
-    fn refresh(slot: &mut Slot, module: Module) {
-        if let Some(Runtime::V2(worker)) = &slot.runtime
-            && !worker.is_running()
-        {
-            drop(Self::replace(
-                slot,
-                module.id(),
-                Transition::Clear(Some("module_stopped")),
-            ));
-        }
-    }
-
-    pub(crate) fn transition(
-        &self,
-        id: &str,
-        change: Transition,
-        save: impl FnOnce(&mut Installs) -> Result<(), &'static str>,
-    ) -> Result<Option<Runtime>, (&'static str, Transition)> {
-        let Ok(mut saved) = self.saved.lock() else {
-            return Err(("module_unavailable", change));
+    pub(crate) fn clear(&self, module: Module, error: Option<&'static str>) {
+        let retired = {
+            let _slots = self.slots.lock().expect("module registry");
+            self.official(module)
+                .lock()
+                .expect("module runtime")
+                .transition(module.id(), None, error, None)
         };
-        if matches!(&change, Transition::Publish(_)) && saved.keys().any(|module| module.id() == id)
-        {
-            return Err(("module_busy", change));
-        }
-        let mut slots = self.slots.lock().expect("module registry");
-        let slot = match slots.get_mut(id) {
-            Some(slot) => slot,
-            None if matches!(change, Transition::Publish(_)) => {
-                slots.entry(Arc::from(id)).or_default()
-            }
-            None => return Ok(None),
-        };
-        let worker = slot.runtime.as_ref().and_then(Runtime::v2);
-        let mut replacing = false;
-        match &change {
-            Transition::BeginUninstall(module) => {
-                let install = saved.get(module);
-                let error = match install {
-                    None => Some("module_not_installed"),
-                    Some(install) if install.enabled || slot.runtime.is_some() => {
-                        Some("module_disable_before_uninstall")
-                    }
-                    Some(_) if slot.draining() => Some("module_busy"),
-                    Some(_) => None,
-                };
-                return error.map_or(Ok(None), |error| Err((error, change)));
-            }
-            Transition::ConfigureV2 { next, .. } => {
-                if matches!(slot.runtime, Some(Runtime::V3(_))) {
-                    return Err(("module_busy", change));
-                }
-                replacing =
-                    matches!((worker, next), (Some(old), Some(new)) if !Arc::ptr_eq(old, new));
-                if id == Module::Aero.id()
-                    && next.is_some()
-                    && (slot.draining()
-                        || replacing && worker.is_some_and(|old| Arc::strong_count(old) > 1))
-                {
-                    return Err(("module_busy", change));
-                }
-            }
-            Transition::Revoke(generation) if !matches!(&slot.runtime, Some(Runtime::V3(active)) if active.generation == *generation) =>
-            {
-                return Ok(None);
-            }
-            _ => {}
-        }
-        if let Err(error) = save(&mut saved) {
-            return Err((error, change));
-        }
-        if replacing {
-            let retired = slot.runtime.take();
-            drop(slots);
-            drop(retired);
-            slots = self.slots.lock().expect("module registry");
-        }
-        let slot = slots.get_mut(id).expect("module slot");
-        let retired = Self::replace(slot, id, change);
-        if !Module::ALL.iter().any(|module| module.id() == id) && slot.runtime.is_none() {
-            slots.remove(id);
-        }
-        Ok(retired)
-    }
-
-    fn replace(slot: &mut Slot, id: &str, change: Transition) -> Option<Runtime> {
-        let (next, error, rollback) = match change {
-            Transition::ConfigureV2 { next, rollback } => (next.map(Runtime::V2), None, rollback),
-            Transition::Publish(next) => (Some(Runtime::V3(next)), None, None),
-            Transition::Clear(error) => (None, error, None),
-            Transition::Revoke(_) => (None, None, None),
-            Transition::BeginUninstall(_) => unreachable!(),
-        };
-        if id == Module::Aero.id()
-            && next.is_none()
-            && let Some(Runtime::V2(worker)) = &slot.runtime
-        {
-            slot.draining = Some(worker.stopped());
-        }
-        slot.error = error;
-        slot.rolled_back_from = rollback;
-        std::mem::replace(&mut slot.runtime, next)
+        drop(retired);
     }
 
     pub fn publish(
@@ -329,21 +299,43 @@ impl ModuleRegistry {
             }
         }
         let id = module.id.clone();
-        self.probes.publish(
-            &id,
-            || self.slots.lock().unwrap().contains_key(&id),
-            || self.slots.try_lock().is_err(),
-            || {
-                self.transition(&id, Transition::Publish(Arc::new(module)), |_| Ok(()))
-                    .map(|_| ())
-                    .map_err(|(error, _candidate)| error.to_owned())
-            },
-        )
+        let _saved = if let Some(official) = Module::ALL
+            .into_iter()
+            .find(|official| official.id() == &*id)
+        {
+            if let Some(error) = self.load_error {
+                return Err(error.into());
+            }
+            let saved = self.saved.lock().map_err(|_| "module_unavailable")?;
+            if saved.contains_key(&official) {
+                return Err("module_busy".into());
+            }
+            Some(saved)
+        } else {
+            None
+        };
+        let slot = self
+            .slots
+            .lock()
+            .expect("module registry")
+            .entry(id.clone())
+            .or_default()
+            .clone();
+        let retired = self.probes.publish(&self.slots, &id, |slots| {
+            slots
+                .entry(id.clone())
+                .or_insert(slot)
+                .lock()
+                .expect("module runtime")
+                .transition(&id, Some(Runtime::V3(Arc::new(module))), None, None)
+        });
+        drop(retired);
+        Ok(())
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<ActiveModule>> {
-        let slots = self.slots.lock().expect("module registry");
-        match &slots.get(id)?.runtime {
+        let slot = self.slots.lock().expect("module registry").get(id)?.clone();
+        match &slot.lock().expect("module runtime").runtime {
             Some(Runtime::V3(module)) => Some(module.clone()),
             _ => None,
         }
@@ -358,18 +350,33 @@ impl ModuleRegistry {
             .lock()
             .expect("module registry")
             .values()
-            .filter_map(|slot| match &slot.runtime {
-                Some(Runtime::V3(module)) if !module.hooks.is_empty() => {
-                    let module = module.clone();
-                    self.probes.after_first_hook();
-                    Some(module)
-                }
-                _ => None,
+            .filter_map(|slot| {
+                let module = match &slot.lock().expect("module runtime").runtime {
+                    Some(Runtime::V3(module)) if !module.hooks.is_empty() => module.clone(),
+                    _ => return None,
+                };
+                self.probes.after_first_hook();
+                Some(module)
             })
             .collect()
     }
 
     pub fn revoke(&self, id: &str, generation: u64) {
-        let _ = self.transition(id, Transition::Revoke(generation), |_| Ok(()));
+        let retired = {
+            let mut slots = self.slots.lock().expect("module registry");
+            let Some(slot) = slots.get(id) else { return };
+            let mut slot = slot.lock().expect("module runtime");
+            if !matches!(&slot.runtime, Some(Runtime::V3(active)) if active.generation == generation)
+            {
+                return;
+            }
+            let retired = slot.transition(id, None, None, None);
+            drop(slot);
+            if !Module::ALL.iter().any(|module| module.id() == id) {
+                slots.remove(id);
+            }
+            retired
+        };
+        drop(retired);
     }
 }

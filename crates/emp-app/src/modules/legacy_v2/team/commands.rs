@@ -173,7 +173,7 @@ impl TeamState {
                 {
                     return Err(error);
                 }
-                self.purge_local(state)?;
+                self.purge_local(state, None)?;
                 self.local_status()
             }
             Command::Publish {

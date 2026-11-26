@@ -780,6 +780,61 @@ fn v3_publication_requires_no_api2_installation() {
 }
 
 #[test]
+fn team_uninstall_rolls_back_when_saving_the_install_table_fails() {
+    use emp_modules::Module;
+    use std::fs;
+
+    let dir = fixture_dir().unwrap();
+    install_worker_fixture(
+        dir.path(),
+        Module::Team,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    seed_team_profile(dir.path(), json!({}));
+    with_runtime_fixture(dir, async |server, root| {
+        let probes = &server.state.backend.modules.registry.probes;
+        let profile = root.join("state/team-profile.json");
+        let original = fs::read(&profile).unwrap();
+        let settings = root.join("state/modules/modules.json");
+        let config = root.join("config.json");
+        let previous_config = fs::read(&config).ok();
+        change_module(server, "team", "disable", 200).await;
+        let saved = fs::read(&settings).unwrap();
+        let parked = settings.with_extension("parked");
+        *probes.before_install_save.lock().unwrap() = Some(Box::new({
+            let (settings, parked) = (settings.clone(), parked.clone());
+            move || {
+                fs::rename(&settings, &parked).unwrap();
+                std::os::unix::fs::symlink(&parked, &settings).unwrap();
+            }
+        }));
+        let (paused, resume) = pause(&probes.after_install_save);
+        let uninstall = change_module(server, "team", "uninstall", 409);
+        let inspect = async {
+            observed(paused).await;
+            let cleaned = !profile.exists();
+            let retained = fs::read(&settings).unwrap() == saved;
+            resume.send(()).unwrap();
+            (cleaned, retained)
+        };
+        let (failure, (cleaned, retained)) = tokio::join!(uninstall, inspect);
+        assert_eq!(failure["error"]["code"], "module_directory_unavailable");
+        assert!(
+            cleaned && retained,
+            "Team files must be removed while the installation is still on disk"
+        );
+        assert_eq!(fs::read(&profile).unwrap(), original);
+        assert_eq!(fs::read(&parked).unwrap(), saved);
+        assert_eq!(fs::read(config).ok(), previous_config);
+        fs::remove_file(&settings).unwrap();
+        fs::rename(&parked, &settings).unwrap();
+        change_module(server, "team", "uninstall", 200).await;
+        assert!(!profile.exists());
+    });
+}
+
+#[test]
 fn team_uninstall_keeps_the_api2_reservation_until_cleanup_finishes() {
     use emp_modules::Module;
     use std::fs;
@@ -802,16 +857,7 @@ fn team_uninstall_keeps_the_api2_reservation_until_cleanup_finishes() {
         let key_len = backend.gateway_key.len();
         change_module(server, "team", "disable", 200).await;
 
-        let saved = fs::read(&settings).unwrap();
-        fs::remove_file(&settings).unwrap();
-        fs::create_dir(&settings).unwrap();
-        let failure = change_module(server, "team", "uninstall", 409).await;
-        assert_eq!(failure["error"]["code"], "module_directory_unavailable");
-        assert_eq!(fs::read(&profile).unwrap(), original);
-        fs::remove_dir(&settings).unwrap();
-        fs::write(settings, saved).unwrap();
-
-        let (paused, resume) = pause(&registry.probes.before_uninstall);
+        let (paused, resume) = pause(&registry.probes.after_install_save);
         let (process, manifest) = start(
             root,
             "team",
@@ -824,15 +870,17 @@ fn team_uninstall_keeps_the_api2_reservation_until_cleanup_finishes() {
         };
         let publish = async {
             observed(paused).await;
-            assert_eq!(fs::read(&profile).unwrap(), original);
-            assert_eq!(
-                registry
-                    .publish(manifest, 1, &process, port, key_len)
-                    .unwrap_err(),
-                "module_busy"
-            );
-            assert!(registry.hooks().is_empty());
+            let saved: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+            let cleaned = !profile.exists();
+            let result = registry.publish(manifest, 1, &process, port, key_len);
             resume.send(()).unwrap();
+            assert!(saved.get("team").is_none());
+            assert!(
+                cleaned,
+                "Team files must be removed before saving the installation table"
+            );
+            assert_eq!(result.unwrap_err(), "module_busy");
+            assert!(registry.hooks().is_empty());
         };
         tokio::join!(uninstall, publish);
         assert!(!profile.exists());
@@ -849,6 +897,70 @@ fn team_uninstall_keeps_the_api2_reservation_until_cleanup_finishes() {
         process.stop().await.unwrap();
         winner.stop().await.unwrap();
     });
+}
+
+#[test]
+fn official_v3_publication_refuses_an_unreadable_api2_install_table() {
+    use emp_modules::Module;
+
+    let dir = fixture_dir().unwrap();
+    install_worker_fixture(
+        dir.path(),
+        Module::Team,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    let path = dir.path().join("state/modules/modules.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved["aero"] = json!("invalid install");
+    std::fs::write(path, saved.to_string()).unwrap();
+    with_runtime_fixture(dir, async |server, root| {
+        let registry = &server.state.backend.modules.registry;
+        let (official, manifest) = start(root, "team", json!([])).await;
+        let rejected = registry.publish(manifest, 1, &official, 0, 0);
+        assert_eq!(rejected.unwrap_err(), "invalid_module_settings");
+        assert!(registry.get("team").is_none());
+        let (external, manifest) = start(root, "fixture-module", json!([])).await;
+        registry.publish(manifest, 1, &external, 0, 0).unwrap();
+        assert_eq!(registry.get("fixture-module").unwrap().generation, 1);
+        official.stop().await.unwrap();
+        external.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn prepared_update_validates_gateway_artifact_even_with_corrupt_credentials() {
+    use crate::services::modules::{Modules, Startup};
+    use emp_modules::Module;
+    use std::fs;
+
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    let digest = install_worker_fixture(
+        root,
+        Module::Gateway,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    let state = root.join("state");
+    let modules = state.join("modules");
+    let clients = state.join("gateway-clients.json");
+    let vault = emp_state::VaultStore::from_sources(None, &state.join("master.key")).unwrap();
+    fs::write(&clients, b"{invalid gateway credentials").unwrap();
+    fs::remove_file(modules.join(format!("gateway-{digest}"))).unwrap();
+    let opened = Modules::open(
+        modules,
+        Startup::PreparedUpdate,
+        &json!({}),
+        crate::modules::GatewayClientsHandle::open(clients, &vault),
+    );
+    assert_eq!(
+        opened
+            .err()
+            .expect("invalid selected Gateway artifact")
+            .to_string(),
+        "module_not_installed"
+    );
 }
 
 #[test]
@@ -958,10 +1070,139 @@ fn test_updater(root: &Path, upstream: &OneShotUpstream) -> UpdateManager {
 fn idle_aero_update_during_status_waits_for_old_process_exit_before_publication() {
     use crate::services::modules::Action;
     use emp_modules::Module;
-    use std::{fs, os::unix::fs::OpenOptionsExt};
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    let gate = aero_exit_gate(root);
+    let old = install_worker_fixture(root, Module::Aero, "old panel", &hold_aero_exit(&gate));
+    let (upstream, new) = aero_update_release(root, "while read -r line; do :; done");
+    let updater = test_updater(root, &upstream);
+    with_runtime_fixture(dir, async |server, _| {
+        let modules = &server.state.backend.modules;
+        let address = server.local_addr();
+        let wire = status_request(server);
+        let (paused, resume) = pause(&modules.registry.probes.before_aero_status);
+        let read = async { json_body(&assert_wire(address, &wire, false, 200).await) };
+        let replace = async {
+            observed(paused).await;
+            let changing = modules.clone();
+            let mut change = tokio::task::spawn_blocking(move || {
+                changing.change(Module::Aero, Action::Update, None, &updater, |_| Ok(()))
+            });
+            let mut exit = tokio::select! {
+                result = &mut change => panic!("Aero update completed before old process exit: {result:?}"),
+                exit = wait_for_aero_exit(gate) => exit,
+            };
+            let (reached, attempt) = oneshot::channel();
+            *modules.registry.probes.aero_slot_contended.lock().unwrap() = Some(reached);
+            let panel = request(address.port(), "GET", "/assets/module-aero.js", &[], b"");
+            let panel = tokio::spawn(async move { exchange_wire(address, &panel, false).await });
+            let blocked = observed(attempt).await;
+            let response = if blocked {
+                exit.write_all(b"exit\n").unwrap();
+                panel.await.unwrap()
+            } else {
+                let response = panel.await.unwrap();
+                exit.write_all(b"exit\n").unwrap();
+                response
+            };
+            assert_eq!(change.await.unwrap(), Ok(()));
+            resume.send(()).unwrap();
+            assert_status(&response, 200);
+            assert!(response.ends_with(b"new panel"));
+            assert!(blocked, "panel did not wait for the old Aero worker");
+        };
+        let (before, ()) = tokio::join!(read, replace);
+        assert_eq!(row(&before, "aero")["active_revision"], old);
+        let after = json_body(&assert_wire(address, &wire, false, 200).await);
+        assert_eq!(row(&after, "aero")["active_revision"], new);
+    });
+}
+
+#[test]
+fn busy_aero_update_releases_status_reads_before_candidate_exit() {
+    use crate::services::modules::Action;
+    use emp_modules::Module;
 
     let dir = fixture_dir().unwrap();
     let root = dir.path();
+    let (arrived, accepted) = oneshot::channel();
+    let (finish_request, resume_request) = oneshot::channel();
+    let mut request_gate = Some((arrived, resume_request));
+    let upstream = OneShotUpstream::serve(1, move |stream| {
+        let (arrived, resume) = request_gate.take().unwrap();
+        let _ = arrived.send(());
+        if resume.blocking_recv().is_ok() {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+        }
+    });
+    let started = json!({"value":{"endpoint":upstream.base_url()}});
+    let old = install_worker_fixture(
+        root,
+        Module::Aero,
+        "old panel",
+        &format!("while read -r line; do printf '%s\\n' '{started}'; done"),
+    );
+    let gate = aero_exit_gate(root);
+    let (release, _) = aero_update_release(root, &hold_aero_exit(&gate));
+    let updater = test_updater(root, &release);
+    let second_updater = test_updater(root, &release);
+    with_runtime_fixture(dir, async |server, _| {
+        let backend = &server.state.backend;
+        backend.configuration.test_config().lock().unwrap()["aero_profiles"] = json!([{
+            "name":"fixture", "route_names":[], "planner":{"model":"demo/model"}, "executor":{"model":"demo/model"}
+        }]);
+        let address = server.local_addr();
+        let session = format!("X-EMP-Session: {}", server.session_token());
+        let inference = json_request(
+            address.port(),
+            "/v1/responses",
+            &[&session, "session_id: fixture"],
+            br#"{"model":"aero/fixture","input":"fixture"}"#,
+        );
+        let in_flight =
+            tokio::spawn(async move { assert_wire(address, &inference, false, 200).await });
+        observed(accepted).await;
+        let modules = &backend.modules;
+        let changing = modules.clone();
+        let mut rejected = tokio::task::spawn_blocking(move || {
+            changing.change(Module::Aero, Action::Update, None, &updater, |_| Ok(()))
+        });
+        let mut exit = tokio::select! {
+            result = &mut rejected => panic!("Aero change completed before candidate exit: {result:?}"),
+            exit = wait_for_aero_exit(gate) => exit,
+        };
+        let status = json_body(&assert_wire(address, &status_request(server), false, 200).await);
+        assert_eq!(row(&status, "aero")["active_revision"], old);
+        let (reached, attempt) = oneshot::channel();
+        *modules.registry.probes.changes_contended.lock().unwrap() = Some(reached);
+        let changing = modules.clone();
+        let second = tokio::task::spawn_blocking(move || {
+            changing.change(
+                Module::Decision,
+                Action::Disable,
+                None,
+                &second_updater,
+                |_| Ok(()),
+            )
+        });
+        let blocked = observed(attempt).await;
+        assert!(
+            !rejected.is_finished(),
+            "status waited for the rejected Aero worker"
+        );
+        exit.write_all(b"exit\n").unwrap();
+        assert_eq!(rejected.await.unwrap().unwrap_err(), "module_busy");
+        assert_eq!(second.await.unwrap().unwrap_err(), "module_not_installed");
+        finish_request.send(()).unwrap();
+        in_flight.await.unwrap();
+        assert!(
+            blocked,
+            "the second management change did not wait for candidate exit"
+        );
+    });
+}
+
+fn aero_exit_gate(root: &Path) -> std::path::PathBuf {
     let gate = root.join("aero-exit");
     assert!(
         std::process::Command::new("mkfifo")
@@ -970,22 +1211,42 @@ fn idle_aero_update_during_status_waits_for_old_process_exit_before_publication(
             .unwrap()
             .success()
     );
-    let old = install_worker_fixture(
-        root,
-        Module::Aero,
-        "old panel",
-        &format!(
-            "while read -r line; do :; done\nread -r release < '{}'",
-            gate.display()
-        ),
-    );
+    gate
+}
+
+fn hold_aero_exit(gate: &Path) -> String {
+    format!(
+        "while read -r line; do :; done\ncase \"$0\" in */aero-*) read -r release < '{}' ;; esac",
+        gate.display()
+    )
+}
+
+async fn wait_for_aero_exit(gate: std::path::PathBuf) -> std::fs::File {
+    use std::{fs, os::unix::fs::OpenOptionsExt};
+
+    tokio::task::spawn_blocking(move || {
+        let deadline = emp_test_support::Deadline::after(test_timeout(Duration::from_secs(5)));
+        let mut exit = None;
+        crate::tests::wait_for(&deadline, || {
+            exit = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&gate)
+                .ok();
+            exit.is_some()
+        });
+        exit.unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+fn aero_update_release(root: &Path, handler: &str) -> (OneShotUpstream, String) {
+    use emp_modules::Module;
+    use std::fs;
+
     let staging = root.join("candidate");
-    let new = install_worker_fixture(
-        &staging,
-        Module::Aero,
-        "new panel",
-        "while read -r line; do :; done",
-    );
+    let new = install_worker_fixture(&staging, Module::Aero, "new panel", handler);
     let artifact = fs::read(staging.join("state/modules").join(format!("aero-{new}"))).unwrap();
     let (endpoint, base) = std::sync::mpsc::channel();
     let digest = new.clone();
@@ -1012,50 +1273,7 @@ fn idle_aero_update_during_status_waits_for_old_process_exit_before_publication(
         stream.write_all(&body).unwrap();
     });
     endpoint.send(upstream.base_url()).unwrap();
-    let updater = test_updater(root, &upstream);
-    with_runtime_fixture(dir, async |server, _| {
-        let modules = &server.state.backend.modules;
-        let address = server.local_addr();
-        let wire = status_request(server);
-        let (paused, resume) = pause(&modules.registry.probes.before_aero_status);
-        let read = async { json_body(&assert_wire(address, &wire, false, 200).await) };
-        let replace = async {
-            observed(paused).await;
-            let modules = modules.clone();
-            let mut change = tokio::task::spawn_blocking(move || {
-                modules.change(Module::Aero, Action::Update, None, &updater, || Ok(()))
-            });
-            let wait_for_exit = tokio::task::spawn_blocking(move || {
-                let deadline =
-                    emp_test_support::Deadline::after(test_timeout(Duration::from_secs(5)));
-                let mut exit = None;
-                crate::tests::wait_for(&deadline, || {
-                    exit = fs::OpenOptions::new()
-                        .write(true)
-                        .custom_flags(libc::O_NONBLOCK)
-                        .open(&gate)
-                        .ok();
-                    exit.is_some()
-                });
-                exit.unwrap()
-            });
-            let mut exit = tokio::select! {
-                result = &mut change => panic!("Aero update completed before old process exit: {result:?}"),
-                exit = wait_for_exit => exit.unwrap(),
-            };
-            let panel = request(address.port(), "GET", "/assets/module-aero.js", &[], b"");
-            let response = exchange_wire(address, &panel, false).await;
-            let unpublished = response.starts_with(b"HTTP/1.1 404");
-            exit.write_all(b"exit\n").unwrap();
-            assert_eq!(change.await.unwrap(), Ok(()));
-            assert!(unpublished, "new panel served before the old worker exited");
-            resume.send(()).unwrap();
-        };
-        let (before, ()) = tokio::join!(read, replace);
-        assert_eq!(row(&before, "aero")["active_revision"], old);
-        let after = json_body(&assert_wire(address, &wire, false, 200).await);
-        assert_eq!(row(&after, "aero")["active_revision"], new);
-    });
+    (upstream, new)
 }
 
 #[test]
