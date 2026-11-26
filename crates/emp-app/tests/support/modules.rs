@@ -85,12 +85,23 @@ impl BuiltModule {
         ))
     }
 
-    pub fn stage(&self, directory: &Path) -> Value {
+    pub fn stage_with_start_log(&mut self, directory: &Path) -> (Value, PathBuf) {
+        let launcher = format!(
+            "#!/bin/bash\nprintf '%s\\n' \"$$\" >> \"$0.starts\" || exit 1\nexec -a \"$0\" \"$0.{}\" \"$@\"\n",
+            self.digest,
+        );
+        let binary_suffix = self.digest.clone();
+        self.digest = format!("{:x}", Sha256::digest(launcher.as_bytes()));
         let path = self.installed_path(directory);
-        std::fs::write(&path, self.bytes.as_slice()).expect("stage real module");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        let binary = path.with_extension(binary_suffix);
+        std::fs::write(&binary, self.bytes.as_slice()).expect("stage real module");
+        std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o700))
             .expect("make real module executable");
-        json!({"digest":self.digest,"version":self.version})
+        emp_test_support::write_executable(&path, &launcher);
+        self.bytes = Arc::new(launcher.into_bytes());
+        let starts = path.with_extension("starts");
+        std::fs::write(&starts, "").expect("initialize module start log");
+        (json!({"digest":self.digest,"version":self.version}), starts)
     }
 
     fn read(directory: &Path, id: &str) -> Self {

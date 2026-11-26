@@ -8,7 +8,10 @@ use crate::{
     modules::registry::{Protocol, Runtime},
     server::http::error::{EntryError, HttpReply, JsonReply},
 };
-use emp_modules::{Module, manifest::READ_PANEL};
+use emp_modules::{
+    Module,
+    manifest::{PanelRead, READ_PANEL},
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -56,11 +59,16 @@ impl LegacyUrl<'_> {
                     return None;
                 };
                 let panel = active.panels.values().next()?;
+                let input = PanelRead {
+                    entry: panel.entry.clone(),
+                };
                 let reply = active
                     .connection
-                    .call(READ_PANEL, json!(panel.entry), Duration::from_secs(5))
+                    .call(READ_PANEL, json!(input), Duration::from_secs(5))
                     .ok()?;
-                serde_json::from_value::<String>(reply).ok()
+                serde_json::from_value::<String>(reply)
+                    .ok()
+                    .filter(|source| !source.is_empty())
             })
         } else {
             modules

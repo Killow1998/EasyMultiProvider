@@ -1,6 +1,6 @@
 use emp_test_support::{Deadline, Observation, ObservationResult, test_timeout};
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,11 @@ pub struct UpstreamRequest {
     pub method: String,
     pub path: String,
     pub headers: BTreeMap<String, String>,
+    #[allow(
+        dead_code,
+        reason = "Decision journeys inspect duplicate header fields"
+    )]
+    pub raw_headers: Vec<(String, String)>,
     pub body: Option<Value>,
 }
 
@@ -259,8 +264,15 @@ impl Upstream {
 }
 
 pub(super) fn read_request(stream: &mut impl Read) -> UpstreamRequest {
+    let mut input = BufReader::new(stream);
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_ne!(input.read_until(b'\n', &mut head).unwrap(), 0);
+    }
+    let (_, fields) = emp_test_support::http::parse_head(std::str::from_utf8(&head).unwrap());
+    let raw_headers = fields.collect();
     let (request_line, headers, mut body) =
-        read_message(stream, false).expect("read upstream request");
+        read_message(&mut head.as_slice().chain(input), false).expect("read upstream request");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_owned();
     let path = parts.next().unwrap_or_default().to_owned();
@@ -277,6 +289,7 @@ pub(super) fn read_request(stream: &mut impl Read) -> UpstreamRequest {
         method,
         path,
         headers,
+        raw_headers,
         body,
     }
 }

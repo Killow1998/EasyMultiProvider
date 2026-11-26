@@ -34,7 +34,7 @@ pub fn handle(command: Command) -> Result<Value, &'static str> {
     })
 }
 
-fn plan_request(
+pub fn plan_request(
     service: Option<Service>,
     model: ModelInput,
     context: &[ContextHeader],
@@ -93,7 +93,7 @@ fn decision_endpoint(
     Ok((protocol, endpoint))
 }
 
-fn plan_discovery(base: &str, protocol: Protocol) -> DiscoveryPlan {
+pub fn plan_discovery(base: &str, protocol: Protocol) -> DiscoveryPlan {
     let check_key = Url::parse(base.trim_end_matches('/'))
         .ok()
         .is_some_and(|url| url.host_str() == Some("openrouter.ai"));

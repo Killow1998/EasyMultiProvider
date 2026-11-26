@@ -3,6 +3,7 @@ use emp_modules::{
     decision_plan::{DISCOVERY_PLAN, PLAN},
     gateway_plan,
     handshake::{INITIALIZE, Initialize, OPERATION_HEADER},
+    manifest::READ_PANEL,
 };
 use emp_test_support::{Deadline, DeadlineIo, test_timeout, write_executable};
 use serde_json::{Value, json};
@@ -29,6 +30,7 @@ const MODULE_TEST: &str = "e2e::modules_v3::fixture::child_process";
 pub(super) const DEVICE_TOKEN: &str = "emp-client-m01";
 pub(super) const CALLBACK_BODY: &[u8] =
     br#"{"model":"responses/model","input":"M01 callback","stream":true}"#;
+pub(super) const DECISION_PANEL_SOURCE: &str = "export const activePanel = 'fixture API3';";
 
 pub(super) fn deadline() -> Deadline {
     Deadline::after(test_timeout(Duration::from_secs(15)))
@@ -197,7 +199,7 @@ fn child_process() {
         let mut ready = Socket::connect(control).await.unwrap();
         let decision = mode.starts_with("decision-");
         let gateway = mode == "gateway-wrong-plan";
-        let manifest = json!({
+        let mut manifest = json!({
             "id":if mode == "wrong-id" { "wrong-id" } else { &id },
             "module_version":VERSION,"host_api":{"major":3,"min_minor":0},
             "contributions":if decision && mode != "decision-undeclared" { json!([{"type":"decision_plan"}]) }
@@ -208,6 +210,11 @@ fn child_process() {
                 {"type":"http_route","id":"callback","method":"POST","path":"/callback","auth":"local_proxy"}
             ]) }
         });
+        if matches!(mode.as_str(), "decision-panel" | "decision-empty-panel") {
+            manifest["contributions"].as_array_mut().unwrap().push(json!({
+                "type":"panel","id":"decision","entry":"decision-settings.js","revision":VERSION
+            }));
+        }
         let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
             "manifest":manifest,"data_port":(!decision && !gateway && mode != "control-only").then(|| listener.local_addr().unwrap().port())
         }}).to_string();
@@ -272,6 +279,11 @@ async fn serve_plans(
         }
         let params = &request["params"];
         let result = match request["method"].as_str().unwrap() {
+            READ_PANEL if *params == json!({"entry":"decision-settings.js"}) => match mode {
+                "decision-panel" => Some(json!(DECISION_PANEL_SOURCE)),
+                "decision-empty-panel" => Some(json!("")),
+                _ => None,
+            },
             PLAN if mode != "decision-plan-missing" => {
                 let service = if params["override_service"].is_null() {
                     &params["default_service"]
@@ -336,7 +348,10 @@ async fn serve_plans(
                 {
                     Some(json!([true, false]))
                 } else {
-                    Some(json!({"check_key":openrouter,"filter_decisions":openrouter}))
+                    Some(json!({
+                        "check_key":openrouter && mode != "decision-filter-only",
+                        "filter_decisions":openrouter
+                    }))
                 }
             }
             _ => None,

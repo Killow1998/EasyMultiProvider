@@ -1,3 +1,4 @@
+use super::fixture::DECISION_PANEL_SOURCE;
 use super::{
     Emp, Observation, PROVIDER_KEY, Response, Upstream, Workspace, change, deadline, http, install,
     json, public_key, save, sideband, start, status, v2, v3,
@@ -442,20 +443,46 @@ fn v3_decision_business_rejections_match_v2_without_upstream_calls() {
 }
 
 #[test]
-fn decision_discovery_obeys_the_plan_without_a_key_check_or_query_filter() {
+fn decision_panel_uses_the_active_worker_reply() {
+    let first = Upstream::start();
+    let second = Upstream::start();
+    for (mode, status, body) in [
+        ("decision-panel", 200, DECISION_PANEL_SOURCE),
+        ("decision-empty-panel", 404, ""),
+    ] {
+        let workspace = workspace(&first, &second, "second", true);
+        let emp = launch(&workspace, Some(mode));
+        let reply = emp.get("/assets/module-decision.js");
+        assert_eq!(reply.status, status, "{mode}: {}", reply.text());
+        assert_eq!(reply.body, body.as_bytes(), "{mode}");
+        emp.stop();
+    }
+}
+
+#[test]
+fn decision_discovery_filters_independently_of_the_key_check() {
     let first = Upstream::start();
     let second = Upstream::start();
     let workspace = workspace(&first, &second, "second", true);
-    let emp = launch(&workspace, Some("decision-plans"));
-    second.reply_json(&json!({"data":[{"id":"gpt-6-luna"}]}));
-    let reply = emp.post(DISCOVERY, &json!({"provider":"second","protocol":"openai"}));
-    assert_eq!(reply.status, 200, "{}", reply.text());
-    assert_eq!(second.next_request().path, "/v1/models");
-    assert_eq!(
-        reply.json(),
-        json!({"models":[{"id":"gpt-6-luna","name":"gpt-6-luna"}]})
-    );
-    second.assert_idle();
+    let emp = launch(&workspace, Some("decision-filter-only"));
+    second.reply_json(&json!({"data":[
+        {"id":"gpt-6-luna","architecture":{"output_modalities":["decisions"]}}
+    ]}));
+    for (protocol, path) in [
+        ("openai", "/v1/models"),
+        ("openrouter", "/v1/models?output_modalities=decisions"),
+    ] {
+        let reply = emp.post(DISCOVERY, &json!({"provider":"second","protocol":protocol}));
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let forwarded = second.next_request();
+        assert_eq!(forwarded.method, "GET");
+        assert_eq!(forwarded.path, path);
+        assert_eq!(
+            reply.json(),
+            json!({"models":[{"id":"gpt-6-luna","name":"gpt-6-luna"}]})
+        );
+        second.assert_idle();
+    }
 }
 
 #[test]

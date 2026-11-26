@@ -758,6 +758,22 @@ fn m02_decision_routes_to_default_and_overridden_real_services() {
     assert_unavailable(&emp, "decision", &routes);
     emp.change("decision", "enable");
     emp.active(&module);
+    let connection = report(&emp, "/api/decisions/connection");
+    let local_key = connection["api_key"].as_str().unwrap();
+    routes.second.reply_json(&json!({"id":"resp-second"}));
+    let reply = http(
+        emp.port,
+        "POST",
+        "/v1/systemone",
+        &[
+            ("Authorization", &format!("Bearer {local_key}")),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
+    );
+    assert_ok(&reply, "second");
+    let forwarded = routes.assert_forwarded("second", "/v1/systemone", "saved-decision");
+    assert_decision_credential(&forwarded, local_key);
     emp.stop();
     release
         .finish()
@@ -767,14 +783,16 @@ fn m02_decision_routes_to_default_and_overridden_real_services() {
 #[test]
 #[ignore = "needs both real Decision binaries; run cargo xtask module-e2e"]
 fn m02_decision_api3_cold_start_uses_one_worker_and_serves_the_legacy_urls() {
-    let api2 = BuiltModule::current("decision");
-    let api3 = BuiltModule::decision_api3();
+    let mut api2 = BuiltModule::current("decision");
+    let mut api3 = BuiltModule::decision_api3();
     let routes = Routes::new();
     let workspace = routes.configured_workspace("priority");
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
+    let (legacy, api2_starts) = api2.stage_with_start_log(&directory);
+    let (current, api3_starts) = api3.stage_with_start_log(&directory);
     let installs = json!({"decision":{"enabled":true,"versions":{},
-        "artifact":api2.stage(&directory),"by_host_api":{"3":{"artifact":api3.stage(&directory)}}}});
+        "artifact":legacy,"by_host_api":{"3":{"artifact":current}}}});
     write_file(&directory.join("modules.json"), &installs.to_string());
     let mut command = workspace.command();
     command.args(workspace.serve_arguments());
@@ -786,6 +804,8 @@ fn m02_decision_api3_cold_start_uses_one_worker_and_serves_the_legacy_urls() {
     assert_eq!(emp.active(&api3), pid);
     emp.assert_not_running(&api2);
     emp.stop();
+    assert_eq!(fs::read_to_string(api2_starts).unwrap(), "");
+    assert_eq!(fs::read_to_string(api3_starts).unwrap(), format!("{pid}\n"));
 }
 
 fn assert_decision_panel(emp: &ModuleEmp, digest: &str) {
@@ -811,9 +831,29 @@ fn assert_decision_panel(emp: &ModuleEmp, digest: &str) {
     assert!(stale.body.is_empty());
 }
 
+fn assert_decision_credential(request: &UpstreamRequest, local_key: &str) {
+    assert_eq!(
+        request
+            .raw_headers
+            .iter()
+            .filter(|(name, _)| name == "authorization")
+            .count(),
+        1,
+        "forwarded Authorization field count"
+    );
+    assert!(
+        request
+            .raw_headers
+            .iter()
+            .all(|(_, value)| !value.contains(local_key)),
+        "a forwarded header contains the local Decision key"
+    );
+}
+
 fn exercise_decision_services(emp: &Emp, routes: &Routes) {
     let connection = report(emp, "/api/decisions/connection");
-    let bearer = format!("Bearer {}", connection["api_key"].as_str().unwrap());
+    let local_key = connection["api_key"].as_str().unwrap();
+    let bearer = format!("Bearer {local_key}");
     let mut expected_calls = Vec::new();
     for (provider, explicit, selected, expected_model) in [
         (None, None, "first", "first-decision"),
@@ -849,6 +889,7 @@ fn exercise_decision_services(emp: &Emp, routes: &Routes) {
         );
         assert_ok(&response, selected);
         let forwarded = routes.assert_forwarded(selected, "/v1/decisions", expected_model);
+        assert_decision_credential(&forwarded, local_key);
         assert_eq!(
             forwarded.headers["typesafe-danger-zone-long-context"],
             "yes"
@@ -900,29 +941,45 @@ fn exercise_decision_services(emp: &Emp, routes: &Routes) {
     );
     assert_eq!(reply.header("Retry-After"), Some("12"));
     assert_eq!(reply.body, body);
-    routes.assert_forwarded("second", "/v1/systemone", "saved-decision");
+    let forwarded = routes.assert_forwarded("second", "/v1/systemone", "saved-decision");
+    assert_decision_credential(&forwarded, local_key);
     expected_calls.push(("saved-decision", "second", 429));
 
     routes.second.reply_json(&json!({"data":[
         {"id":"z-decision","name":"Zulu","architecture":{"output_modalities":["decisions"]}},
         {"id":"text-only","name":"Text","architecture":{"output_modalities":["text"]}},
+        {"id":"gpt-6-luna","name":"Luna"},
         {"id":"a-decision","name":"Alpha","architecture":{"output_modalities":["text","decisions"]}}
     ]}));
-    let discovered = emp.post(
-        "/api/decisions/models",
-        &json!({"provider":"second","protocol":"openrouter"}),
-    );
-    assert_eq!(discovered.status, 200, "{}", discovered.text());
-    assert_eq!(
-        discovered.json(),
-        json!({"models":[
-            {"id":"a-decision","name":"Alpha"},{"id":"z-decision","name":"Zulu"}
-        ]})
-    );
-    let forwarded = routes.second.next_request();
-    assert_eq!(forwarded.method, "GET");
-    assert_eq!(forwarded.path, "/v1/models?output_modalities=decisions");
-    assert_eq!(forwarded.headers["authorization"], "Bearer second-api-key");
+    for (protocol, path, models) in [
+        (
+            "openrouter",
+            "/v1/models?output_modalities=decisions",
+            json!([
+                {"id":"a-decision","name":"Alpha"},{"id":"z-decision","name":"Zulu"}
+            ]),
+        ),
+        (
+            "openai",
+            "/v1/models",
+            json!([
+                {"id":"a-decision","name":"Alpha"},{"id":"gpt-6-luna","name":"Luna"},
+                {"id":"z-decision","name":"Zulu"}
+            ]),
+        ),
+    ] {
+        let discovered = emp.post(
+            "/api/decisions/models",
+            &json!({"provider":"second","protocol":protocol}),
+        );
+        assert_eq!(discovered.status, 200, "{}", discovered.text());
+        let forwarded = routes.second.next_request();
+        assert_eq!(forwarded.method, "GET");
+        assert_eq!(forwarded.path, path);
+        assert_eq!(forwarded.headers["authorization"], "Bearer second-api-key");
+        assert_decision_credential(&forwarded, local_key);
+        assert_eq!(discovered.json(), json!({"models":models}));
+    }
     routes.assert_idle();
 
     let calls = report(emp, "/api/calls?start=0&end=4102444800");

@@ -1,10 +1,7 @@
 use emp_modules::{
-    decision_plan::{
-        DISCOVERY_PLAN, DiscoveryPlan, DiscoveryRequest, PLAN, Plan, PlanError, PlanReply,
-        PlanRequest, RequestPlan,
-    },
+    decision_plan::{DISCOVERY_PLAN, DiscoveryRequest, PLAN, Plan, PlanRequest},
     handshake::{INITIALIZE, Initialize, Initialized},
-    manifest::{ApiRequirement, Contribution, ModuleManifest, READ_PANEL},
+    manifest::{ApiRequirement, Contribution, ModuleManifest, PanelRead, READ_PANEL},
     peer::{ErrorCode, Handlers, Peer, ResponseError, Side},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -41,14 +38,24 @@ fn main() -> io::Result<()> {
             data_port: None,
         })
     });
-    register(&mut handlers, PLAN, plan);
-    register(&mut handlers, DISCOVERY_PLAN, |input: DiscoveryRequest| {
-        let reply = emp_mod_decision::handle(input.into())
-            .map_err(|error| rpc_error(ErrorCode::InternalError, error))?;
-        serde_json::from_value::<DiscoveryPlan>(reply)
-            .map_err(|error| rpc_error(ErrorCode::InternalError, error))
+    register(&mut handlers, PLAN, |input: PlanRequest| {
+        let plan = emp_mod_decision::plan_request(
+            input.override_service.or(input.default_service),
+            input.model,
+            &input.context,
+        );
+        Ok(plan.map(|request| Plan {
+            endpoint: request.protocol.endpoint_path().into(),
+            request,
+        }))
     });
-    register(&mut handlers, READ_PANEL, |entry: String| {
+    register(&mut handlers, DISCOVERY_PLAN, |input: DiscoveryRequest| {
+        Ok(emp_mod_decision::plan_discovery(
+            &input.base,
+            input.protocol,
+        ))
+    });
+    register(&mut handlers, READ_PANEL, |PanelRead { entry }| {
         if entry == PANEL_ENTRY {
             Ok(PANEL_SOURCE)
         } else {
@@ -62,17 +69,6 @@ fn main() -> io::Result<()> {
         handlers,
     )?
     .wait()
-}
-
-fn plan(input: PlanRequest) -> Result<PlanReply, ResponseError> {
-    let reply = emp_mod_decision::handle(input.into())
-        .map_err(|error| rpc_error(ErrorCode::InternalError, error))?;
-    let plan = serde_json::from_value::<Result<RequestPlan, PlanError>>(reply)
-        .map_err(|error| rpc_error(ErrorCode::InternalError, error))?;
-    Ok(plan.map(|request| Plan {
-        endpoint: request.protocol.endpoint_path().into(),
-        request,
-    }))
 }
 
 fn register<P: DeserializeOwned, R: Serialize>(

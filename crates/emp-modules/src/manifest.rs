@@ -5,6 +5,11 @@ use std::{collections::BTreeSet, fmt};
 pub const HOST_API_V3: HostApi = HostApi { major: 3, minor: 0 };
 pub const READ_PANEL: &str = "module.panel.read";
 
+#[derive(Deserialize, Serialize)]
+pub struct PanelRead {
+    pub entry: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostApi {
