@@ -104,6 +104,8 @@ pub(super) fn v2(workspace: &Workspace, id: &str, stopped_first: bool) -> Value 
         "model":{"default":"decision-model"},"headers":[]}}});
     let discovery = json!({"value":{"check_key":true,"filter_decisions":true}});
     let unchosen = json!({"value":{"Err":"provider_required"}});
+    let disabled = json!({"value":{"Err":"provider_disabled"}});
+    let workspace_provider = json!({"value":{"Err":"workspace_provider"}});
     if id == "gateway" {
         let binary = shell_argument(&std::env::current_exe().unwrap());
         let script = format!(
@@ -124,6 +126,8 @@ while IFS= read -r line; do
         *'"command":"read_panel"'*) printf '%s\n' '{panel}' ;;
         *'"command":"decision"'*'"default_service":null,"override_service":null'*) printf '%s\n' '{unchosen}' ;;
         *'"command":"decision"'*'"operation":"discover"'*) printf '%s\n' '{discovery}' ;;
+        *'"command":"decision"'*'"override_service":{{"id":"disabled-service","access":"disabled"}}'*) printf '%s\n' '{disabled}' ;;
+        *'"command":"decision"'*'"override_service":{{"id":"team-'*'"access":"workspace"}}'*) printf '%s\n' '{workspace_provider}' ;;
         *'"command":"decision"'*'"override_service":{{"id":"first"'*) printf '%s\n' '{first}' ;;
         *'"command":"decision"'*'"default_service":{{"id":"second"'*) printf '%s\n' '{second}' ;;
         *'"command":"decision"'*'"operation":"plan"'*) printf '%s\n' '{decision}' ;;
@@ -208,7 +212,7 @@ fn child_process() {
         write!(output, "Content-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
         output.flush().unwrap();
         if decision {
-            serve_plans(&mut input, &mut output, &mode);
+            serve_plans(&mut input, &mut output, &mode, &mut ready).await;
             return;
         }
         let mut tasks = JoinSet::new();
@@ -242,8 +246,16 @@ fn read_control(input: &mut impl BufRead) -> Option<Value> {
     Some(serde_json::from_reader(input.take(length)).unwrap())
 }
 
-fn serve_plans(input: &mut impl BufRead, output: &mut impl Write, mode: &str) {
+async fn serve_plans(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    mode: &str,
+    sideband: &mut Socket,
+) {
     while let Some(request) = read_control(input) {
+        if request["id"].is_null() {
+            continue;
+        }
         let params = &request["params"];
         let result = match request["method"].as_str().unwrap() {
             PLAN if mode != "decision-plan-missing" => {
@@ -252,33 +264,66 @@ fn serve_plans(input: &mut impl BufRead, output: &mut impl Write, mode: &str) {
                 } else {
                     &params["override_service"]
                 };
-                if service.is_null() {
-                    Some(json!({"Err":"provider_required"}))
-                } else {
-                    let endpoint = if mode == "decision-origin" {
-                        params["default_service"]["access"]["api_key"]["base"]
-                            .as_str()
-                            .unwrap()
-                            .strip_prefix("http:")
-                            .unwrap()
-                            .replace("/v1", "/alpha/decisions")
-                    } else {
-                        "../alpha/decisions".into()
-                    };
-                    let provider = if mode == "decision-outside" {
-                        "first"
-                    } else {
-                        service["id"].as_str().unwrap()
-                    };
-                    Some(json!({"Ok":{
-                        "provider":provider,
-                        "protocol":"openrouter","model":{"default":"decision-model"},
-                        "headers":params["context"],"endpoint":endpoint
-                    }}))
+                let provider = service["id"].as_str();
+                let is_probe = provider == Some("decision-probe");
+                match provider {
+                    None => Some(json!({"Err":"provider_required"})),
+                    Some(_)
+                        if mode == "decision-business-errors"
+                            && service["access"] == "disabled" =>
+                    {
+                        Some(json!({"Err":"provider_disabled"}))
+                    }
+                    Some(_)
+                        if mode == "decision-business-errors"
+                            && service["access"] == "workspace" =>
+                    {
+                        Some(json!({"Err":"workspace_provider"}))
+                    }
+                    Some(provider) => {
+                        if !is_probe && mode == "decision-gated" {
+                            sideband.write_u8(b'?').await.unwrap();
+                            if !matches!(sideband.read_u8().await, Ok(b'!')) {
+                                return;
+                            }
+                        }
+                        if !is_probe && mode == "decision-disconnect" {
+                            return;
+                        }
+                        let endpoint = if !is_probe && mode == "decision-origin" {
+                            params["default_service"]["access"]["api_key"]["base"]
+                                .as_str()
+                                .unwrap()
+                                .strip_prefix("http:")
+                                .unwrap()
+                                .replace("/v1", "/alpha/decisions")
+                        } else {
+                            "../alpha/decisions".into()
+                        };
+                        let mut plan = json!({"Ok":{
+                            "provider":if !is_probe && mode == "decision-outside" { "first" } else { provider },
+                            "protocol":if is_probe {"openai"} else {"openrouter"},
+                            "model":{"default":if is_probe {"decision-probe-model"} else {"decision-model"}},
+                            "headers":params["context"]
+                        }});
+                        if mode != "decision-api2-reply"
+                            && (is_probe || mode != "decision-invalid-reply")
+                        {
+                            plan["Ok"]["endpoint"] = json!(endpoint);
+                        }
+                        Some(plan)
+                    }
                 }
             }
             DISCOVERY_PLAN if mode != "decision-discovery-missing" => {
-                Some(json!({"check_key":true,"filter_decisions":true}))
+                let openrouter = params["protocol"] == "openrouter";
+                if mode == "decision-discovery-array"
+                    || openrouter && mode == "decision-runtime-discovery-array"
+                {
+                    Some(json!([true, false]))
+                } else {
+                    Some(json!({"check_key":openrouter,"filter_decisions":openrouter}))
+                }
             }
             _ => None,
         };

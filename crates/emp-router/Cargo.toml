@@ -26,4 +26,4 @@ url = "2.5.7"
 emp-test-support = { path = "../emp-test-support" }
 emp-config = { path = "../emp-config" }
 emp-storage = { path = "../emp-storage" }
-tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "test-util", "time"] }

@@ -13,7 +13,7 @@ use crate::{
     app::ServerState,
     http::request::percent_decode,
     modules::decision,
-    server::run_blocking,
+    server::{connection::ConnectionContext, disconnect::DisconnectMonitor, run_blocking},
     services::{
         catalog::{DiscoveryError, ProviderDiscovery, discover, refresh_for_management},
         configuration::{ChangeError, settings},
@@ -23,11 +23,11 @@ use crate::{
 use axum::{
     Extension, Router,
     extract::{FromRequest, State},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{MethodFilter, get, post},
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{net::TcpStream, sync::Arc};
 
 pub(in crate::server) fn routes() -> Router<Arc<ServerState>> {
     use CatalogWriteRoute::*;
@@ -49,10 +49,7 @@ pub(in crate::server) fn routes() -> Router<Arc<ServerState>> {
                         .fallback(super::unmatched),
                 ),
         )
-        .route(
-            "/api/decisions/models",
-            write.clone().layer(Extension(DecisionModels)),
-        )
+        .route("/api/decisions/models", post(decision_models))
         .route(
             "/api/catalog/refresh",
             write.clone().layer(Extension(Refresh)),
@@ -113,6 +110,26 @@ async fn provider_read(
     .map_err(|_| EntryError::internal())?
 }
 
+async fn decision_models(
+    access: RequestAccess,
+    _session: ManagementSession,
+    State(state): State<Arc<ServerState>>,
+    Extension(connection): Extension<ConnectionContext>,
+    probe: Option<Extension<Arc<TcpStream>>>,
+    JsonBody(body): JsonBody,
+) -> Result<Response, EntryError> {
+    connection.retain_request_access(access);
+    run_blocking(move || {
+        let _connection = connection;
+        let mut monitor =
+            probe.and_then(|Extension(socket)| DisconnectMonitor::start(&socket).ok());
+        decision::models(&state, &body, monitor.as_mut())
+            .map_or_else(no_response, IntoResponse::into_response)
+    })
+    .await
+    .map_err(|_| EntryError::internal())
+}
+
 async fn missing_balance(
     _access: RequestAccess,
     _session: ManagementSession,
@@ -125,7 +142,6 @@ async fn missing_balance(
 #[derive(Clone)]
 enum CatalogWriteRoute {
     Discover,
-    DecisionModels,
     Refresh,
     ContextPreference,
     Quota(String),
@@ -149,7 +165,6 @@ impl CatalogWriteRoute {
     fn with_body(self, body: Value) -> Result<CatalogWrite, EntryError> {
         Ok(match self {
             Self::Discover => CatalogWrite::Discover(ProviderDiscovery::parse(&body)),
-            Self::DecisionModels => CatalogWrite::DecisionModels(body),
             Self::Refresh => CatalogWrite::Refresh,
             Self::ContextPreference => CatalogWrite::ContextPreference(context_preference(&body)),
             Self::Quota(id) => CatalogWrite::Quota {
@@ -166,7 +181,6 @@ impl CatalogWriteRoute {
 
 enum CatalogWrite {
     Discover(Result<ProviderDiscovery, DiscoveryError>),
-    DecisionModels(Value),
     Refresh,
     ContextPreference(Result<bool, ChangeError>),
     Quota { id: String, force: bool },
@@ -179,7 +193,6 @@ impl CatalogWrite {
             Self::Discover(operation) => {
                 discovery_reply(discover(request_id, state, operation), router_error_reply)
             }
-            Self::DecisionModels(body) => decision::models(state, &body),
             Self::Refresh => match refresh_for_management(request_id, state) {
                 Ok((path, count)) => JsonReply::ok_json(
                     &json!({"status":"ok","catalog_path":path,"model_count":count}),

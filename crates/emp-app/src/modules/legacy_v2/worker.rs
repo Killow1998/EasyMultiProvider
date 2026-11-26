@@ -1,6 +1,8 @@
+use crate::modules::call_error_code;
 use emp_modules::{
     Command, Module,
     legacy_v2::{HOST_API, Hello, PROTOCOL, Reply},
+    peer::CallError,
 };
 use serde_json::Value;
 use std::{
@@ -111,12 +113,13 @@ impl Worker {
             .as_ref()
             .expect("module command channel")
             .try_send(message)
-            .map_err(|_| "module_stopped")?;
+            .map_err(|_| call_error_code(CallError::Disconnected))?;
         let line = self
             .replies
             .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "module_unresponsive")?;
-        let reply: Reply = serde_json::from_slice(&line).map_err(|_| "invalid_module_reply")?;
+            .map_err(|_| call_error_code(CallError::TimedOut))?;
+        let reply: Reply =
+            serde_json::from_slice(&line).map_err(|_| call_error_code(CallError::InvalidFrame))?;
         Ok(match reply.error {
             Some(error) => Err(error),
             None => Ok(reply.value),

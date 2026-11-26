@@ -780,3 +780,47 @@ fn assert_writes_completed_once(records: &[Value]) {
         }
     }
 }
+
+#[test]
+fn decision_disconnect_before_dispatch_records_a_cancelled_call() {
+    use crate::{
+        http::request::parse_request,
+        modules::decision,
+        services::disconnect::{DisconnectMonitor, DisconnectReason},
+    };
+
+    let upstream = listener();
+    let balance = listener();
+    let (_, root) = fixture_tls(BALANCE_HOST);
+    let fixture = fixture(
+        upstream.local_addr().unwrap(),
+        balance.local_addr().unwrap(),
+        &root,
+    );
+    let request = parse_request(
+        "POST /v1/decisions HTTP/1.1\r\nX-EMP-Provider: fixture\r\nthread-id: cancelled-decision\r\n\r\n",
+    ).unwrap();
+    let (disconnect, disconnected) = tokio::sync::oneshot::channel();
+    assert!(disconnect.send(DisconnectReason::Client).is_ok());
+    assert!(
+        decision::execute(
+            || Some(DisconnectMonitor::from_signal(disconnected, None)),
+            request,
+            json!({"model":"fixture-model"}),
+            &fixture.server.state,
+        )
+        .is_none()
+    );
+
+    fixture.run_wire(async |fixture, address| {
+        let calls = get(fixture, address, "/api/calls?start=0&end=4102444800").await;
+        let records = calls["records"].as_array().unwrap();
+        assert_eq!(records.len(), 1, "{calls}");
+        let call = &records[0];
+        assert_eq!(call["parent_thread_id"], "cancelled-decision", "{call}");
+        assert_eq!(call["error_class"], "client_disconnect", "{call}");
+        assert_eq!(call["attempts"], 0, "{call}");
+        let upstream = AsyncListener::from_std(upstream).unwrap();
+        assert!(timeout(Duration::ZERO, upstream.accept()).await.is_err());
+    });
+}

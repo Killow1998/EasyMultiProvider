@@ -5,14 +5,19 @@ use super::{
 use crate::app::ServerState;
 use crate::http::request::Request;
 use crate::server::http::error::{EntryError, HttpReply, JsonReply};
-use crate::services::catalog::DiscoveryError;
+use crate::services::{
+    catalog::DiscoveryError,
+    disconnect::{DisconnectMonitor, DisconnectRace, raced},
+};
 use emp_modules::{
     Module,
     decision_plan::{
         ContextHeader, DISCOVERY_PLAN, DiscoveryPlan, DiscoveryRequest, ModelChoice, ModelInput,
-        PLAN, PlanError, PlanReply, PlanRequest, Protocol, Service, ServiceAccess,
+        PLAN, PlanError, PlanReply, PlanRequest, Protocol, ProtocolPreference, Service,
+        ServiceAccess,
     },
     peer::{CallError, PeerHandle},
+    reply_object,
 };
 use emp_router::discovery::discover_decision_models_with_plan;
 use emp_transport::HttpMethod;
@@ -49,26 +54,45 @@ fn call<T: DeserializeOwned>(
     input: impl Serialize,
 ) -> Result<T, CallError> {
     let params = serde_json::to_value(input).expect("Decision plan input");
-    serde_json::from_value(peer.call(method, params, PLAN_TIMEOUT)?)
-        .map_err(|_| CallError::InvalidFrame)
+    let reply = reply_object(peer.call(method, params, PLAN_TIMEOUT)?)
+        .map_err(|_| CallError::InvalidFrame)?;
+    serde_json::from_value(Value::Object(reply)).map_err(|_| CallError::InvalidFrame)
 }
 
 pub(super) fn probe(peer: &PeerHandle) -> Result<(), CallError> {
-    let _: PlanReply = call(
+    let id = "decision-probe";
+    let base = "https://api.openai.com/v1";
+    let model = "decision-probe-model";
+    let reply: PlanReply = call(
         peer,
         PLAN,
         PlanRequest {
-            default_service: None,
+            default_service: Some(Service {
+                id: id.into(),
+                access: ServiceAccess::ApiKey {
+                    base: base.into(),
+                    protocol: ProtocolPreference::Explicit(Protocol::OpenAi),
+                    default_model: Some(model.into()),
+                },
+            }),
             override_service: None,
             model: ModelInput::Omitted,
             context: Vec::new(),
         },
     )?;
+    let plan = reply.map_err(|_| CallError::InvalidFrame)?;
+    if plan.request.provider != id
+        || plan.request.model != ModelChoice::Default(model.into())
+        || plan.endpoint.trim().is_empty()
+        || decision_endpoint(base, &plan.endpoint).is_none()
+    {
+        return Err(CallError::InvalidFrame);
+    }
     let _: DiscoveryPlan = call(
         peer,
         DISCOVERY_PLAN,
         DiscoveryRequest {
-            base: "https://api.openai.com/v1".into(),
+            base: base.into(),
             protocol: Protocol::OpenAi,
         },
     )?;
@@ -102,7 +126,7 @@ pub(crate) fn validate_headers(state: &ServerState, request: Request<'_>) -> Res
 }
 
 pub(crate) fn execute(
-    disconnect: impl FnOnce() -> Option<crate::services::disconnect::DisconnectMonitor>,
+    disconnect: impl FnOnce() -> Option<DisconnectMonitor>,
     request: Request<'_>,
     mut body: Value,
     state: &ServerState,
@@ -120,7 +144,7 @@ pub(crate) fn execute(
         .into_iter()
         .filter(|header| request.header(header.name()).is_some())
         .collect();
-    let (endpoint, key, route, planned_headers) = {
+    let (input, provider) = {
         let Ok(config) = state.backend.configuration.read() else {
             return Some(HttpReply::error(500, "configuration is unavailable", None));
         };
@@ -132,72 +156,68 @@ pub(crate) fn execute(
         let provider = override_service
             .as_ref()
             .or(default.as_ref())
-            .and_then(|(_, provider)| *provider);
+            .and_then(|(_, provider)| *provider)
+            .map(|provider| {
+                let key = emp_state::provider_api_key(provider, &state.backend.configuration.vault);
+                (
+                    provider.as_object().expect("normalized provider").clone(),
+                    key,
+                )
+            });
         let input = PlanRequest {
             default_service: default.map(|(service, _)| service),
             override_service: override_service.map(|(service, _)| service),
             model: model_input,
             context,
         };
-        let reply = match planner {
-            Planner::V2(worker) => worker.plan_decision(input),
-            Planner::V3(peer) => {
-                call::<PlanReply>(&peer, PLAN, input).map_err(|_| "invalid_module_reply".into())
-            }
-        };
-        let plan = match reply {
-            Ok(Ok(plan)) => plan,
-            Ok(Err(error)) => return Some(plan_error_response(error)),
-            Err(error) => return Some(endpoint_error_response(503, &error)),
-        };
-        let Some(provider) = provider.filter(|provider| provider["id"] == plan.request.provider)
-        else {
-            return Some(endpoint_error_response(503, "invalid_module_reply"));
-        };
-        match (model_input, plan.request.model) {
-            (ModelInput::Explicit, ModelChoice::Explicit) => {}
-            (ModelInput::Omitted, ModelChoice::Default(model))
-                if provider["decision_api"]["model"] == model =>
-            {
-                body["model"] = Value::String(model);
-            }
-            _ => return Some(endpoint_error_response(503, "invalid_module_reply")),
-        }
-        let base = provider["base_url"]
-            .as_str()
-            .expect("normalized provider URL");
-        let endpoint = match Url::parse(&format!("{}/", base.trim_end_matches('/')))
-            .and_then(|base| base.join(&plan.endpoint).map(|endpoint| (base, endpoint)))
+        (input, provider)
+    };
+    let reply = match planner {
+        Planner::V2(worker) => worker.plan_decision(input),
+        Planner::V3(peer) => call::<PlanReply>(&peer, PLAN, input)
+            .map_err(|error| super::call_error_code(error).into()),
+    };
+    let plan = match reply {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(error)) => return Some(plan_error_response(error)),
+        Err(error) => return Some(endpoint_error_response(503, &error)),
+    };
+    let Some((provider, key)) =
+        provider.filter(|(provider, _)| provider["id"] == plan.request.provider)
+    else {
+        return Some(endpoint_error_response(503, "invalid_module_reply"));
+    };
+    match (model_input, plan.request.model) {
+        (ModelInput::Explicit, ModelChoice::Explicit) => {}
+        (ModelInput::Omitted, ModelChoice::Default(model))
+            if provider["decision_api"]["model"] == model =>
         {
-            Ok((base, endpoint))
-                if endpoint.origin() == base.origin() && Url::parse(&plan.endpoint).is_err() =>
-            {
-                endpoint
-            }
-            _ => return Some(endpoint_error_response(400, "invalid_decision_url")),
-        };
-        let key = emp_state::provider_api_key(provider, &state.backend.configuration.vault);
-        if key.is_empty() {
-            return Some(HttpReply::error(
-                503,
-                "Decision service API key is unavailable",
-                None,
-            ));
+            body["model"] = Value::String(model);
         }
-        let model = body["model"].as_str().expect("validated model");
-        let route = match emp_domain::resolved_route_from_parts(
-            model,
-            provider.as_object().expect("normalized provider").clone(),
-            serde_json::from_value(serde_json::json!({"id":model,"upstream_id":model}))
-                .expect("model object"),
-            emp_domain::RouteSource::ExplicitModel,
-        ) {
-            Ok(route) => route,
-            Err(_) => {
-                return Some(HttpReply::error(503, "Decision route is unavailable", None));
-            }
-        };
-        (endpoint, key, route, plan.request.headers)
+        _ => return Some(endpoint_error_response(503, "invalid_module_reply")),
+    }
+    let base = provider["base_url"]
+        .as_str()
+        .expect("normalized provider URL");
+    let Some(endpoint) = decision_endpoint(base, &plan.endpoint) else {
+        return Some(endpoint_error_response(400, "invalid_decision_url"));
+    };
+    if key.is_empty() {
+        return Some(HttpReply::error(
+            503,
+            "Decision service API key is unavailable",
+            None,
+        ));
+    }
+    let model = body["model"].as_str().expect("validated model");
+    let route = match emp_domain::resolved_route_from_parts(
+        model,
+        provider,
+        serde_json::from_value(json!({"id":model,"upstream_id":model})).expect("model object"),
+        emp_domain::RouteSource::ExplicitModel,
+    ) {
+        Ok(route) => route,
+        Err(_) => return Some(HttpReply::error(503, "Decision route is unavailable", None)),
     };
     let mut incoming = request.incoming();
     if let Some(id) = request.observation_id {
@@ -208,27 +228,24 @@ pub(crate) fn execute(
         ("Content-Type".to_owned(), "application/json".to_owned()),
         ("Accept".to_owned(), "application/json".to_owned()),
     ]);
-    for header in planned_headers {
+    for header in plan.request.headers {
         let name = header.name();
         if let Some(value) = request.header(name) {
             headers.insert(name.to_owned(), value.to_owned());
         }
     }
     let transport = &state.backend.transport;
-    use crate::services::disconnect::{DisconnectRace, raced};
+    let mut outcome = crate::services::request_outcome::RequestGuard::new(
+        state,
+        &route,
+        &body,
+        &incoming,
+        None,
+        "decisions",
+    );
     let mut monitor = disconnect();
-    let mut outcome = None;
     let upstream = raced(&transport.runtime, monitor.as_mut(), async {
-        outcome
-            .insert(crate::services::request_outcome::RequestGuard::new(
-                state,
-                &route,
-                &body,
-                &incoming,
-                None,
-                "decisions",
-            ))
-            .dispatch();
+        outcome.dispatch();
         transport
             .client
             .open(
@@ -240,7 +257,6 @@ pub(crate) fn execute(
             )
             .await
     });
-    let mut outcome = outcome?;
     let upstream = match upstream {
         DisconnectRace::Ready(Ok(upstream)) => upstream,
         DisconnectRace::Disconnected => {
@@ -304,6 +320,12 @@ pub(crate) fn execute(
         reply = reply.with_header("Retry-After", retry);
     }
     Some(reply)
+}
+
+fn decision_endpoint(base: &str, path: &str) -> Option<Url> {
+    let base = Url::parse(&format!("{}/", base.trim_end_matches('/'))).ok()?;
+    let endpoint = base.join(path).ok()?;
+    (endpoint.origin() == base.origin() && Url::parse(path).is_err()).then_some(endpoint)
 }
 
 fn service_snapshot<'a>(
@@ -387,7 +409,12 @@ fn endpoint_error_response(status: u16, code: &str) -> HttpReply {
     HttpReply::error(status, "Decision endpoint is unavailable", Some(code))
 }
 
-fn discover(state: &ServerState, body: &Value, planner: Planner) -> Result<Value, DiscoveryError> {
+fn discover(
+    state: &ServerState,
+    body: &Value,
+    planner: Planner,
+    monitor: Option<&mut DisconnectMonitor>,
+) -> Result<Option<Value>, DiscoveryError> {
     let id = body["provider"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -446,26 +473,34 @@ fn discover(state: &ServerState, body: &Value, planner: Planner) -> Result<Value
         }
     }?;
     let transport = &state.backend.transport;
-    let models = transport
-        .runtime
-        .block_on(discover_decision_models_with_plan(
+    match raced(
+        &transport.runtime,
+        monitor,
+        discover_decision_models_with_plan(
             &transport.client,
             &base,
             &key,
             protocol.as_str(),
             plan.check_key,
             plan.filter_decisions,
-        ))
-        .map_err(DiscoveryError::Upstream)?;
-    Ok(json!({"models":models}))
+        ),
+    ) {
+        DisconnectRace::Ready(models) => models
+            .map(|models| Some(json!({"models":models})))
+            .map_err(DiscoveryError::Upstream),
+        DisconnectRace::Disconnected => Ok(None),
+    }
 }
 
-pub(crate) fn models(state: &ServerState, body: &Value) -> JsonReply {
+pub(crate) fn models(
+    state: &ServerState,
+    body: &Value,
+    monitor: Option<&mut DisconnectMonitor>,
+) -> Option<JsonReply> {
     let Some(planner) = Planner::active(state, false) else {
-        return EntryError::MODULE_DISABLED.reply();
+        return Some(EntryError::MODULE_DISABLED.reply());
     };
-    crate::api::catalog::discovery_reply(
-        discover(state, body, planner),
-        crate::api::router_error_reply,
-    )
+    discover(state, body, planner, monitor)
+        .transpose()
+        .map(|result| crate::api::catalog::discovery_reply(result, crate::api::router_error_reply))
 }

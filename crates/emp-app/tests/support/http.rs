@@ -102,7 +102,7 @@ pub(crate) fn http_before(
     Response::read_before(stream, deadline).expect("read EMP response")
 }
 
-pub(super) fn send_request(
+pub(crate) fn send_request(
     port: u16,
     method: &str,
     path: &str,

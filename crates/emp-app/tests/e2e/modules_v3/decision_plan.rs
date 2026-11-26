@@ -1,11 +1,16 @@
 use super::{
-    Emp, Observation, PROVIDER_KEY, Response, Upstream, Workspace, deadline, http, install, json,
-    public_key, save, sideband, start, status, v2, v3,
+    Emp, Observation, PROVIDER_KEY, Response, Upstream, Workspace, change, deadline, http, install,
+    json, public_key, save, sideband, start, status, v2, v3,
 };
+use crate::support::http::send_request;
+use emp_test_support::Deadline;
 use serde_json::Value;
+use std::net::TcpStream;
 
 const INFERENCE: &str = "/v1/decisions";
 const DISCOVERY: &str = "/api/decisions/models";
+const CONNECTION: &str = "/api/decisions/connection";
+const TEAM_PROVIDER: &str = "team-0123456789abcdef0123456789abcdef";
 const SECOND_KEY: &str = "decision-second-key";
 
 fn workspace(first: &Upstream, second: &Upstream, default: &str, first_enabled: bool) -> Workspace {
@@ -190,28 +195,46 @@ fn s6b2_leaves_all_three_posts_disabled_without_the_declaration() {
     emp.stop();
 }
 
+fn assert_decision_fallback(mode: &str) {
+    let first = Upstream::start();
+    let second = Upstream::start();
+    let workspace = workspace(&first, &second, "second", true);
+    let api2 = v2(&workspace, "decision", false);
+    let api3 = v3(&workspace, "decision", mode);
+    save(
+        &workspace,
+        &json!({"decision":install(Some(&api2),Some(&api3))}),
+    );
+    let side = sideband();
+    let emp = start(&workspace, &side, None, None);
+    let mut failed = Observation::next(&side, &deadline());
+    assert_eq!(
+        status(&emp, "decision")["active_revision"],
+        api2["digest"],
+        "{mode}"
+    );
+    assert_eq!(failed.read(&deadline()), None);
+    let reply = emp.codex("POST", INFERENCE, Some(&json!({})));
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(second.next_forwarded().path, "/alpha/decisions");
+    emp.stop();
+}
+
 #[test]
 fn s6b2_falls_back_if_either_advertised_method_is_missing() {
     for mode in ["decision-plan-missing", "decision-discovery-missing"] {
-        let first = Upstream::start();
-        let second = Upstream::start();
-        let workspace = workspace(&first, &second, "second", true);
-        let api2 = v2(&workspace, "decision", false);
-        let api3 = v3(&workspace, "decision", mode);
-        save(
-            &workspace,
-            &json!({"decision":install(Some(&api2),Some(&api3))}),
-        );
-        let side = sideband();
-        let emp = start(&workspace, &side, None, None);
-        let mut failed = Observation::next(&side, &deadline());
-        assert_eq!(status(&emp, "decision")["active_revision"], api2["digest"]);
-        assert_eq!(failed.read(&deadline()), None);
-        let reply = emp.codex("POST", INFERENCE, Some(&json!({})));
-        assert_eq!(reply.status, 200, "{}", reply.text());
-        assert_eq!(second.next_forwarded().path, "/alpha/decisions");
-        emp.stop();
+        assert_decision_fallback(mode);
     }
+}
+
+#[test]
+fn decision_probe_rejects_a_success_plan_without_an_endpoint() {
+    assert_decision_fallback("decision-api2-reply");
+}
+
+#[test]
+fn decision_probe_rejects_positional_discovery_replies() {
+    assert_decision_fallback("decision-discovery-array");
 }
 
 #[test]
@@ -267,4 +290,211 @@ fn s6b2_discovery_uses_the_shared_request_headers_limits_and_errors() {
         second.assert_idle();
         emp.stop();
     }
+}
+
+#[test]
+fn disabling_published_v3_decision_does_not_expose_v2() {
+    let first = Upstream::start();
+    let second = Upstream::start();
+    let workspace = workspace(&first, &second, "second", true);
+    let api2 = v2(&workspace, "decision", false);
+    let api3 = v3(&workspace, "decision", "decision-plans");
+    save(
+        &workspace,
+        &json!({"decision":install(Some(&api2),Some(&api3))}),
+    );
+    let side = sideband();
+    let emp = start(&workspace, &side, None, None);
+    let _started = Observation::next(&side, &deadline());
+    assert_eq!(status(&emp, "decision")["active_revision"], api3["digest"]);
+    assert_eq!(emp.get(CONNECTION).status, 200);
+
+    change(&emp, "decision", "disable", 200);
+    assert_error(
+        &emp.codex("POST", INFERENCE, Some(&json!({}))),
+        404,
+        "module_disabled",
+    );
+    assert_eq!(emp.get(CONNECTION).status, 404);
+    assert!(!workspace.root.join("v2-decision.starts").exists());
+    first.assert_idle();
+    second.assert_idle();
+}
+
+fn start_gated_plan(workspace: &Workspace, wait: &Deadline) -> (Emp, Observation, TcpStream) {
+    let artifact = v3(workspace, "decision", "decision-gated");
+    save(
+        workspace,
+        &json!({"decision":install(None,Some(&artifact))}),
+    );
+    let side = sideband();
+    let emp = start(workspace, &side, None, None);
+    let mut control = Observation::next(&side, wait);
+    let stream = send_request(
+        emp.port,
+        "POST",
+        INFERENCE,
+        &[
+            ("Authorization", &public_key(workspace)),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
+        wait,
+    )
+    .unwrap();
+    assert_eq!(control.read(wait), Some(b'?'));
+    (emp, control, stream)
+}
+
+#[test]
+fn slow_decision_plan_allows_an_unrelated_connection() {
+    let first = Upstream::start();
+    let second = Upstream::start();
+    let workspace = workspace(&first, &second, "second", true);
+    let wait = deadline();
+    let (emp, mut control, stream) = start_gated_plan(&workspace, &wait);
+    assert_eq!(emp.get_before("/healthz", &wait).status, 200);
+    control.send(b'!', &wait);
+    let reply = Response::read_before(stream, &wait).unwrap();
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(second.next_forwarded().path, "/alpha/decisions");
+}
+
+#[test]
+fn timed_out_decision_plan_returns_module_unresponsive() {
+    let first = Upstream::start();
+    let second = Upstream::start();
+    let workspace = workspace(&first, &second, "second", true);
+    let wait = deadline();
+    let (_emp, mut control, stream) = start_gated_plan(&workspace, &wait);
+    let reply = Response::read_before(stream, &wait).unwrap();
+    control.send(b'!', &wait);
+    assert_error(&reply, 503, "module_unresponsive");
+    first.assert_idle();
+    second.assert_idle();
+}
+
+#[test]
+fn invalid_and_closed_decision_plan_replies_have_distinct_errors() {
+    for (mode, code) in [
+        ("decision-invalid-reply", "invalid_module_reply"),
+        ("decision-disconnect", "module_stopped"),
+    ] {
+        let first = Upstream::start();
+        let second = Upstream::start();
+        let workspace = workspace(&first, &second, "second", true);
+        let emp = launch(&workspace, Some(mode));
+        assert_error(&emp.codex("POST", INFERENCE, Some(&json!({}))), 503, code);
+        first.assert_idle();
+        second.assert_idle();
+    }
+}
+
+#[test]
+fn v3_decision_business_rejections_match_v2_without_upstream_calls() {
+    for mode in [None, Some("decision-business-errors")] {
+        let first = Upstream::start();
+        let second = Upstream::start();
+        let workspace = workspace(&first, &second, "second", false);
+        let mut config: Value =
+            serde_json::from_slice(&std::fs::read(&workspace.config_path).unwrap()).unwrap();
+        config["accounts"] =
+            json!([{"id":TEAM_PROVIDER,"prefix":"shared","workspace_shared":true}]);
+        config["providers"][0]["id"] = json!("disabled-service");
+        workspace.write_config(config);
+        let emp = launch(&workspace, mode);
+        for (id, expected_status, expected_code, message) in [
+            (
+                "disabled-service",
+                404,
+                Value::Null,
+                "Decision service is not enabled",
+            ),
+            (
+                TEAM_PROVIDER,
+                403,
+                json!("workspace_decision_provider_denied"),
+                "Decision requires a personal API service",
+            ),
+        ] {
+            let reply = http(
+                emp.port,
+                "POST",
+                INFERENCE,
+                &[
+                    ("Authorization", &public_key(&workspace)),
+                    ("Content-Type", "application/json"),
+                    ("X-EMP-Provider", id),
+                ],
+                b"{}",
+            );
+            assert_eq!(reply.status, expected_status, "{mode:?}: {}", reply.text());
+            let error = &reply.json()["error"];
+            assert_eq!(error["code"], expected_code);
+            assert_eq!(error["message"], message);
+        }
+        first.assert_idle();
+        second.assert_idle();
+    }
+}
+
+#[test]
+fn disconnect_during_decision_key_check_cancels_discovery() {
+    for mode in [None, Some("decision-plans")] {
+        let first = Upstream::start();
+        let second = Upstream::start();
+        let workspace = workspace(&first, &second, "second", true);
+        let emp = launch(&workspace, mode);
+        let wait = deadline();
+        let gate = second.gate_stream("{".into(), Some("}".into()));
+        let stream = send_request(
+            emp.port,
+            "POST",
+            DISCOVERY,
+            &[
+                ("X-EMP-Session", &emp.session),
+                ("Content-Type", "application/json"),
+            ],
+            br#"{"provider":"second","protocol":"openrouter"}"#,
+            &wait,
+        )
+        .unwrap();
+        assert_eq!(second.next_request().path, "/v1/key");
+        let closed = gate.observe_close(wait);
+        drop(stream);
+        closed.wait().unwrap();
+        second.assert_idle();
+    }
+}
+
+#[test]
+fn decision_discovery_obeys_the_plan_without_a_key_check_or_query_filter() {
+    let first = Upstream::start();
+    let second = Upstream::start();
+    let workspace = workspace(&first, &second, "second", true);
+    let emp = launch(&workspace, Some("decision-plans"));
+    second.reply_json(&json!({"data":[{"id":"gpt-6-luna"}]}));
+    let reply = emp.post(DISCOVERY, &json!({"provider":"second","protocol":"openai"}));
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(second.next_request().path, "/v1/models");
+    assert_eq!(
+        reply.json(),
+        json!({"models":[{"id":"gpt-6-luna","name":"gpt-6-luna"}]})
+    );
+    second.assert_idle();
+}
+
+#[test]
+fn decision_runtime_rejects_positional_discovery_replies() {
+    let first = Upstream::start();
+    let second = Upstream::start();
+    let workspace = workspace(&first, &second, "second", true);
+    let emp = launch(&workspace, Some("decision-runtime-discovery-array"));
+    second.reply_json(&json!({"data":[{"id":"gpt-6-luna"}]}));
+    let reply = emp.post(
+        DISCOVERY,
+        &json!({"provider":"second","protocol":"openrouter"}),
+    );
+    assert_eq!(reply.status, 500, "{}", reply.text());
+    second.assert_idle();
 }
