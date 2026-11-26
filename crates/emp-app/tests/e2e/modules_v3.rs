@@ -6,14 +6,15 @@ use crate::support::{
     write_file,
 };
 use emp_modules::handshake::OPERATION_HEADER;
-use emp_test_support::{Deadline, OwnedChild, write_executable};
+use emp_test_support::{Deadline, write_executable};
 use fixture::{CALLBACK_BODY, CONTROL, DEVICE_TOKEN, Observation, deadline, sideband, v2, v3};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 const MODS: &str = "/api/modules";
@@ -181,7 +182,7 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
 }
 
 #[test]
-fn m01_api3_rejected_candidate_leaves_a_working_pinned_api2() {
+fn m01_api3_rejected_current_uses_api2_and_keeps_device_credentials() {
     for fault in ["digest", "wrong-id"] {
         let workspace = Workspace::new();
         workspace.write_config(json!({}));
@@ -202,9 +203,14 @@ fn m01_api3_rejected_candidate_leaves_a_working_pinned_api2() {
         let previous = v3(&workspace, "gateway", "valid");
         api3["version"] = json!("3.2.0");
         let mut installs = json!({"gateway":install(Some(&api2),Some(&api3))});
+        installs["gateway"]["by_host_api"]["3"]["previous"] = previous.clone();
         save(&workspace, &installs);
         let clients = workspace.root.join("state/gateway-clients.json");
-        let original = json!([{"id":"retained","name":"Retained device","digest":"legacy-digest","created_at":1.0}]).to_string();
+        let digest = format!("{:x}", Sha256::digest(DEVICE_TOKEN));
+        let original = json!([{
+            "id":"retained","name":"Retained device","digest":digest,"created_at":1.0
+        }])
+        .to_string();
         write_file(&clients, &original);
         let side = sideband();
         let emp = start(&workspace, &side, None, None);
@@ -238,7 +244,8 @@ fn m01_api3_rejected_candidate_leaves_a_working_pinned_api2() {
             )
         };
         assert_eq!(inference("Bearer unknown-device").status, 401);
-        assert_eq!(inference(&format!("Bearer {DEVICE_TOKEN}")).status, 400);
+        let device = inference(&format!("Bearer {DEVICE_TOKEN}"));
+        assert_eq!(device.status, 400, "{}", device.text());
         change(&emp, "gateway", "disable", 200);
 
         let old = api3["digest"].as_str().unwrap();
@@ -273,169 +280,80 @@ fn m01_api3_rejected_candidate_leaves_a_working_pinned_api2() {
 }
 
 #[test]
-fn m01_api3_previous_is_tried_before_api2_and_exit_revokes_it() {
+fn m01_api2_versions_drive_status_and_release_offers_until_v3_is_pinned() {
     let workspace = Workspace::new();
-    workspace.write_config(json!({}));
-    let api2 = v2(&workspace, "gateway", true);
-    let bad = v3(&workspace, "gateway", "wrong-id");
-    let previous = v3(&workspace, "gateway", "control-only");
+    let gateway = v3(&workspace, "gateway", "valid");
+    let aero = v3(&workspace, "aero", "valid");
+    let digest = "0".repeat(64);
     save(
         &workspace,
-        &json!({"gateway":{"enabled":true,"versions":{},"artifact":api2,
-        "by_host_api":{"3":{"artifact":bad,"previous":previous}}}}),
-    );
-    let side = sideband();
-    let emp = start(&workspace, &side, None, None);
-    let mut bad_process = Observation::next(&side, &deadline());
-    let mut active = Observation::next(&side, &deadline());
-    assert_eq!(bad_process.read(&deadline()), None);
-    let row = status(&emp, "gateway");
-    assert_eq!(row["active_revision"], previous["digest"]);
-    assert_eq!(row["error"], "module_update_rolled_back");
-    assert_eq!(row["restart_required"], false);
-    assert!(!workspace.root.join("v2-gateway.starts").exists());
-    active.send(b'x', &deadline());
-    eventually(&deadline(), "control-only API3 instance withdrawn", || {
-        let row = status(&emp, "gateway");
-        (row["active"] == false && row["error"] == "module_stopped").then_some(())
-    });
-    emp.stop();
-}
-
-#[test]
-fn m01_api3_management_uses_previous_only_install_without_v2_updates() {
-    let workspace = Workspace::new();
-    let previous = v3(&workspace, "gateway", "valid");
-    let decision = v2(&workspace, "decision", false);
-    save(
-        &workspace,
-        &json!({"gateway":{"enabled":false,"versions":{},
-        "artifact":{"version":"2.0.0","digest":"0".repeat(64)},
-        "by_host_api":{"3":{"previous":previous}}},
-        "decision":{"enabled":false,"versions":{},"previous":decision}}),
+        &json!({
+            "gateway": install(None, Some(&gateway)),
+            "decision": {"enabled":false,"versions":{},"previous":{"version":"2.0.0","digest":digest}},
+            "aggregate": {"enabled":false,"versions":{"0.1.0":digest}},
+            "team": {"enabled":false,"versions":{"0.1.0":digest},"module_versions":{"0.1.0":"1.0.0"}},
+            "aero": {"enabled":false,"versions":{},"artifact":{"version":"2.1.0","digest":digest},
+                "by_host_api":{"3":{"artifact":aero}}}
+        }),
     );
     let side = sideband();
     let release = Upstream::start();
     let base = release.base_url();
-    let tag = "emp-mod-gateway-api2-v9.9.0";
-    let asset = format!(
-        "EMP-mod-gateway-{}-{}",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
-    release.reply_json(&json!([{"tag_name":tag,"draft":false,"prerelease":false,
-        "assets":[{"name":asset,"size":1,"digest":format!("sha256:{}", "0".repeat(64)),
-            "browser_download_url":format!("{base}/releases/download/{tag}/{asset}")}]}]));
+    let releases: Vec<_> = ["gateway", "decision", "aggregate", "team", "aero"]
+        .map(|id| {
+            let tag = format!("emp-mod-{id}-api2-v9.9.0");
+            let asset = format!(
+                "EMP-mod-{id}-{}-{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            json!({"tag_name":tag,"draft":false,"prerelease":false,
+                "assets":[{"name":asset,"size":1,"digest":format!("sha256:{digest}"),
+                    "browser_download_url":format!("{base}/releases/download/{tag}/{asset}")}]})
+        })
+        .into();
+    release.reply_json(&json!(releases));
     let emp = start(&workspace, &side, None, Some(&release));
-    let updates = || {
-        let response = emp.post(MODS, &json!({"action":"check_updates"}));
-        (response.status, response.json())
-    };
-    let before = updates();
-    let update = emp.post(MODS, &json!({"action":"update","id":"gateway"}));
-    change(&emp, "gateway", "enable", 200);
-    let mut active = Observation::next(&side, &deadline());
     change(&emp, "gateway", "disable", 200);
-    assert_eq!(active.read(&deadline()), None);
-    let after = updates();
+    let response = emp.post(MODS, &json!({"action":"check_updates"}));
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(release.next_request().path, "/v1/releases");
+    let updates = response.json();
+    let offers: Vec<_> = updates["updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|offer| {
+            assert_eq!(offer["latest_version"], "9.9.0");
+            (
+                offer["id"].as_str().unwrap(),
+                offer["current_version"].as_str().unwrap(),
+            )
+        })
+        .collect();
     let installed = |id| status(&emp, id)["installed_version"].clone();
     assert_eq!(
         (
-            before,
-            update.json()["error"]["code"].clone(),
-            after,
-            installed("gateway"),
-            installed("decision")
+            offers,
+            ["decision", "aggregate", "team", "gateway", "aero"].map(installed)
         ),
         (
-            (200, json!({"updates":[]})),
-            json!("module_busy"),
-            (200, json!({"updates":[]})),
-            previous["version"].clone(),
-            decision["version"].clone()
+            vec![
+                ("decision", "2.0.0"),
+                ("aggregate", "0.1.0"),
+                ("team", "1.0.0"),
+                ("aero", "2.1.0")
+            ],
+            [
+                json!("2.0.0"),
+                json!("0.1.0"),
+                json!("1.0.0"),
+                gateway["version"].clone(),
+                aero["version"].clone()
+            ]
         )
     );
     emp.stop();
-    release.assert_idle();
-}
-
-#[test]
-fn m01_api3_required_candidate_failure_does_not_write_ready_receipt() {
-    let workspace = Workspace::new();
-    workspace.write_config(json!({}));
-    let api2 = v2(&workspace, "gateway", false);
-    let api3 = v3(&workspace, "gateway", "wrong-id");
-    save(
-        &workspace,
-        &json!({"gateway":install(Some(&api2),Some(&api3))}),
-    );
-    let side = sideband();
-    let (command, ready) = update_command(&workspace, &side);
-    let output = OwnedChild::output(command, deadline()).unwrap();
-    assert!(!output.status.success(), "{output:?}");
-    assert!(
-        !String::from_utf8_lossy(&output.stdout).contains("Open in browser:"),
-        "{output:?}"
-    );
-    assert!(!ready.exists());
-    assert!(!workspace.root.join("v2-gateway.starts").exists());
-    let mut failed = Observation::next(&side, &deadline());
-    assert_eq!(failed.read(&deadline()), None);
-}
-
-fn update_command(workspace: &Workspace, side: &TcpListener) -> (Command, std::path::PathBuf) {
-    let binary = workspace.root.join("EMP");
-    fs::copy(env!("CARGO_BIN_EXE_EMP"), &binary).unwrap();
-    let version = env!("CARGO_PKG_VERSION");
-    let args = workspace.serve_arguments();
-    let job = workspace.root.join(".emp-update-m01");
-    write_file(
-        &job.join("plan.json"),
-        &json!({
-            "target":binary,"candidate":job.join("candidate"),"relative_binary":"",
-            "parents":[],"args":args,"version":version,"nonce":"m01","modules_prepared":true
-        })
-        .to_string(),
-    );
-    let ready = job.join("ready.json");
-    let mut command = workspace.command_for(&binary);
-    configure_side(&mut command, side);
-    command.args(args).env("EMP_UPDATE_READY", &ready);
-    (command, ready)
-}
-
-#[test]
-fn m01_api3_required_generation_exit_prevents_ready_receipt() {
-    let workspace = Workspace::new();
-    workspace.write_config(json!({}));
-    let decision = v3(&workspace, "decision", "control-only");
-    let gateway = v3(&workspace, "gateway", "gated-start");
-    save(
-        &workspace,
-        &json!({"decision":install(None,Some(&decision)),
-        "gateway":install(None,Some(&gateway))}),
-    );
-    let side = sideband();
-    let (mut command, ready) = update_command(&workspace, &side);
-    let wait = deadline();
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut core = OwnedChild::spawn(command).unwrap();
-    let mut required = Observation::next(&side, &wait);
-    let mut later = Observation::next(&side, &wait);
-    let pid =
-        rustix::process::Pid::from_raw(required.value["pid"].as_i64().unwrap().try_into().unwrap())
-            .unwrap();
-    required.send(b'x', &wait);
-    eventually(
-        &wait,
-        "required process reaped before later handshake",
-        || (rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)).then_some(()),
-    );
-    later.send(b'g', &wait);
-    let first = core.stdout_line(wait).unwrap();
-    assert!(!ready.exists(), "{first:?}");
-    let output = core.wait_until(wait).unwrap();
-    assert!(!output.status.success(), "{output:?}");
 }
 
 fn request(emp: &Emp, key: &str, suffix: &str, wait: &Deadline) -> TcpStream {

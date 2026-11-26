@@ -116,20 +116,14 @@ impl Modules {
                 let enabled = current.is_some_and(|install| install.enabled);
                 let artifact = runtime.artifact.as_ref();
                 let v3 = self.protocol(runtime.protocol, current) == Protocol::V3;
-                let api3 = current.and_then(Install::v3);
-                let installed_version =
-                    artifact
-                        .map(|artifact| artifact.version.as_str())
-                        .or_else(|| {
-                            if v3 {
-                                api3?.first().map(|artifact| artifact.version.as_str())
-                            } else {
-                                current?.v2_candidate_version()
-                            }
-                        });
+                let api3 = current.and_then(Install::v3_artifact);
+                let installed_version = if v3 {
+                    api3.map(|artifact| artifact.version.as_str())
+                } else {
+                    current.and_then(|install| install.version(artifact))
+                };
                 let pending = if v3 {
-                    api3.and_then(|record| record.artifact.as_ref())
-                        .map(|artifact| artifact.digest.as_str())
+                    api3.map(|artifact| artifact.digest.as_str())
                 } else {
                     current.and_then(Install::selected_digest)
                 }
@@ -179,15 +173,11 @@ impl Modules {
             .iter()
             .filter_map(|(&module, install)| {
                 let running = self.registry.running(module);
-                if self.protocol(running.protocol, Some(install)) == Protocol::V3 {
+                if running.protocol == Some(Protocol::V3) {
                     return None;
                 }
-                let version = running
-                    .runtime
-                    .as_ref()
-                    .and_then(Runtime::artifact)
-                    .map(|artifact| artifact.version.as_str())
-                    .or_else(|| install.version())?;
+                let artifact = running.runtime.as_ref().and_then(Runtime::artifact);
+                let version = install.version(artifact)?;
                 Some((module, version.to_owned()))
             })
             .collect();
@@ -308,7 +298,7 @@ impl Modules {
             && protocol != Some(Protocol::V2)
             && let Some(host) = self.v3.as_ref()
             && let Some(install) = updated.get(&module)
-            && let Some(record) = install.v3()
+            && let Some(artifact) = install.v3_artifact()
         {
             if let Some(Runtime::V3(_)) = current {
                 return Ok(());
@@ -317,12 +307,11 @@ impl Modules {
                 &self.packages,
                 &self.registry,
                 module.id(),
-                record,
-                false,
+                artifact,
                 Some(&updated),
             ) {
                 Ok(()) => return Ok(()),
-                Err(StartError::Host(error)) => return Err(error.into()),
+                Err(StartError::Host(error)) => return Err(error.to_string()),
                 Err(StartError::Candidate(error))
                     if protocol == Some(Protocol::V3)
                         || install.start_candidates() == [None, None] =>
@@ -405,13 +394,19 @@ impl Modules {
             .lock()
             .map_err(|_| UpdateError("module_update_failed"))?
             .clone();
-        let mut has_v2 = false;
+        let mut enabled = updated
+            .iter()
+            .filter(|(_, install)| install.enabled)
+            .peekable();
+        if enabled.peek().is_none() {
+            return Ok(());
+        }
+        if enabled.any(|(&module, install)| {
+            self.protocol(self.registry.running(module).protocol, Some(install)) == Protocol::V3
+        }) {
+            return Err(UpdateError("module_update_api3_unsupported"));
+        }
         for (&module, install) in updated.iter_mut().filter(|(_, install)| install.enabled) {
-            let running = self.registry.running(module);
-            if self.protocol(running.protocol, Some(install)) != Protocol::V2 {
-                continue;
-            }
-            has_v2 = true;
             if install.artifact.as_ref().is_some_and(|artifact| {
                 self.packages
                     .verified_path(module.id(), &artifact.digest)
@@ -424,13 +419,12 @@ impl Modules {
                 .download(module, version, updater, None, None)
                 .map_err(|_| UpdateError("module_update_failed"))?
                 .ok_or(UpdateError("module_update_failed"))?;
-            install.previous = running
+            install.previous = self
+                .registry
+                .running(module)
                 .runtime
-                .and_then(|runtime| runtime.v2().map(|worker| worker.artifact().clone()));
+                .and_then(|runtime| runtime.artifact().cloned());
             install.artifact = Some(artifact);
-        }
-        if !has_v2 {
-            return Ok(());
         }
         self.packages
             .save(&updated)
@@ -482,41 +476,24 @@ impl PendingModules {
         if let Some(host) = &v3 {
             assert!(registry.callbacks.set(host.callbacks()).is_ok());
         }
+        *registry.saved.get_mut().expect("module settings") = saved.clone();
         let registry = Arc::new(registry);
         let mut save_error = None;
         for (&module, install) in saved.iter_mut().filter(|(_, install)| install.enabled) {
             let [selected, previous] = install.start_candidates();
             let require_selected = update && (!bundled_transition || selected.is_some());
-            let v3_record = v3.as_ref().zip(install.v3());
-            if let Some((host, record)) = v3_record {
-                let require_v3 = update && record.artifact.is_some();
-                match host.try_start(
-                    &packages,
-                    &registry,
-                    module.id(),
-                    record,
-                    require_v3 || require_selected,
-                    None,
-                ) {
-                    Ok(()) => {
-                        if require_v3 || require_selected {
-                            registry.require_at_startup(module);
-                        }
+            let api3 = install.v3_artifact();
+            if let Some((host, artifact)) = v3.as_ref().zip(api3) {
+                match host.try_start(&packages, &registry, module.id(), artifact, None) {
+                    Ok(()) => continue,
+                    Err(StartError::Host(error)) => return Err(error.into()),
+                    Err(StartError::Candidate(error))
+                        if !require_selected && selected.is_none() && previous.is_none() =>
+                    {
+                        registry.clear(module, Some(error));
                         continue;
                     }
-                    Err(error) => {
-                        let (host, error) = match error {
-                            StartError::Candidate(error) => (false, error),
-                            StartError::Host(error) => (true, error),
-                        };
-                        if require_v3 || (require_selected && host) {
-                            return Err(std::io::Error::other(error).into());
-                        }
-                        if host || (!require_selected && selected.is_none() && previous.is_none()) {
-                            registry.clear(module, Some(error));
-                            continue;
-                        }
-                    }
+                    Err(StartError::Candidate(_)) => {}
                 }
             }
             let candidates = [selected, previous.filter(|_| !require_selected)];
@@ -534,7 +511,7 @@ impl PendingModules {
                     }
                 };
             let artifact = worker.artifact();
-            if v3_record.is_none()
+            if api3.is_none()
                 && !bundled_transition
                 && install.artifact.as_ref().map(|old| &old.digest) != Some(&artifact.digest)
             {
@@ -547,9 +524,6 @@ impl PendingModules {
                 .lock()
                 .expect("module runtime")
                 .configure_v2(module, Some(worker), rolled_back_from);
-            if require_selected && (module != Module::Gateway || gateway_error.is_none()) {
-                registry.require_at_startup(module);
-            }
         }
         if changed && let Err(error) = packages.save(&saved) {
             if update {
@@ -597,7 +571,7 @@ mod tests {
             "artifact":{"digest":legacy,"version":"2.0.0"}}});
         std::fs::write(packages.settings_path(), record.to_string()).unwrap();
         let old = packages.load().unwrap().unwrap();
-        assert!(old[&Module::Gateway].v3().is_none());
+        assert!(old[&Module::Gateway].v3_artifact().is_none());
         assert_eq!(
             old[&Module::Gateway].selected_digest(),
             Some(legacy.as_str())
@@ -636,6 +610,38 @@ mod tests {
     fn gateway_fixture(root: &std::path::Path) -> (super::GatewayClientsHandle, Option<bool>) {
         let vault = emp_state::VaultStore::from_sources(None, &root.join("master.key")).unwrap();
         super::GatewayClientsHandle::open(root.join("gateway-clients.json"), &vault).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v3_host_start_error_prevents_api2_fallback() {
+        use sha2::{Digest, Sha256};
+        use std::{ffi::OsStr, io::ErrorKind, os::unix::ffi::OsStrExt};
+
+        let fixture = emp_test_support::fixture_dir().unwrap();
+        let root = fixture.path().join(OsStr::from_bytes(b"modules-\xff"));
+        std::fs::create_dir(&root).unwrap();
+        let api2 = legacy_runtime(Module::Team.id()).team_artifact(&root, "0.10.1");
+        let bytes = b"v3 candidate";
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        std::fs::write(root.join(format!("team-{digest}")), bytes).unwrap();
+        let saved: Installs = serde_json::from_value(json!({
+            "team": {"enabled":true,"versions":{},"artifact":{"digest":api2,"version":"0.10.1"},
+                "by_host_api":{"3":{"artifact":{"digest":digest,"version":"3.1.0"}}}}
+        }))
+        .unwrap();
+        Packages::new(root.clone()).save(&saved).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let host = super::V3Host::new(runtime.handle().clone(), 0, 1.try_into().unwrap(), 32);
+        let result = Modules::open(root).activate(
+            Startup::Normal,
+            &json!({}),
+            Ok(gateway_fixture(fixture.path())),
+            Some(host),
+        );
+        assert!(
+            matches!(result, Err(super::AppError::Io(error)) if error.kind() == ErrorKind::InvalidInput)
+        );
     }
 
     #[cfg(unix)]

@@ -866,6 +866,7 @@ fn generation_exit_revokes_only_its_own_callbacks_and_inflight_work() {
         let mut old_upstream = upstream_stream(upstream).await;
         assert_status(&read_head(&mut old_callback).await.unwrap(), 200);
 
+        server.state.backend.modules.registry.revoke("data", 1);
         let (new, new_listener) = start(server, root, 2).await;
         let (mut new_parent, mut new_side, new_key) =
             parent(server, &new_listener, "/callback?sse", auth).await;

@@ -858,3 +858,21 @@ fn test_server() -> (TempDir, ServerHandle) {
         .expect("start server");
     (directory, server)
 }
+
+impl crate::modules::registry::ModuleRegistry {
+    pub(crate) fn publish_for_test(
+        &self,
+        manifest: crate::modules::process::ValidatedManifest,
+        generation: u64,
+        process: &crate::modules::process::ModuleProcess,
+        port: u16,
+        key_len: usize,
+    ) -> Result<(), String> {
+        let active = crate::modules::registry::ActiveModule::from_manifest(
+            manifest, generation, process, port, key_len,
+        )?;
+        self.configure_v3(active, |_, _| Ok(()))?
+            .ok_or("module_stopped")?;
+        Ok(())
+    }
+}

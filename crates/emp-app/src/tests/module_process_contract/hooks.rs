@@ -201,7 +201,7 @@ impl Fixture {
         .await
         .unwrap();
         self.registry
-            .publish(manifest, generation, &process, 0, 0)
+            .publish_for_test(manifest, generation, &process, 0, 0)
             .unwrap();
         process
     }
@@ -480,6 +480,7 @@ async fn hook_exit_fails_closed_without_revoking_the_new_generation() {
             .await;
         let running = dispatch(fixture.capture("old"), phase, Value::Null);
         assert_eq!(fixture.event().await["params"]["operation_id"], "old");
+        fixture.registry.revoke("router", 1);
 
         let new = fixture
             .install(

@@ -104,8 +104,17 @@ pub(super) fn v2(workspace: &Workspace, id: &str, stopped_first: bool) -> Value 
         "model":{"default":"decision-model"},"headers":[]}}});
     let discovery = json!({"value":{"check_key":true,"filter_decisions":true}});
     let unchosen = json!({"value":{"Err":"provider_required"}});
-    let caller = json!({"value":{"id":"retained","name":"Retained device"}});
-    let digest = format!("{:x}", Sha256::digest(DEVICE_TOKEN));
+    if id == "gateway" {
+        let binary = shell_argument(&std::env::current_exe().unwrap());
+        let script = format!(
+            r#"#!/bin/sh
+{guard}printf '%s\n' "$$" >> {mark}
+printf '%s\n' '{hello}'
+{MODE}=api2-gateway exec {binary} --exact {MODULE_TEST} --nocapture 3>&1 1>&2
+"#
+        );
+        return store(workspace, id, &script, "2.0.0");
+    }
     let script = format!(
         r#"#!/bin/sh
 {guard}printf '%s\n' "$$" >> {mark}
@@ -118,7 +127,6 @@ while IFS= read -r line; do
         *'"command":"decision"'*'"override_service":{{"id":"first"'*) printf '%s\n' '{first}' ;;
         *'"command":"decision"'*'"default_service":{{"id":"second"'*) printf '%s\n' '{second}' ;;
         *'"command":"decision"'*'"operation":"plan"'*) printf '%s\n' '{decision}' ;;
-        *'"command":"gateway"'*'"operation":"identify"'*'"digest":"{digest}"'*'"id":"retained"'*) printf '%s\n' '{caller}' ;;
         *) printf '%s\n' '{{"value":null,"error":"invalid_module_command"}}' ;;
     esac
 done
@@ -140,6 +148,30 @@ fn child_process() {
     let Ok(mode) = std::env::var(MODE) else {
         return;
     };
+    let mut output = OpenOptions::new().write(true).open("/dev/fd/3").unwrap();
+    if mode == "api2-gateway" {
+        for line in io::stdin().lock().lines() {
+            let command: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let reply = match command["command"].as_str() {
+                Some("read_panel") => json!({"value":"export const protocol = 2;"}),
+                Some("gateway") if command["request"]["operation"] == "identify" => {
+                    let request = &command["request"];
+                    let digest = request["digest"].as_str().unwrap();
+                    let caller = request["candidates"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|candidate| candidate["digest"] == digest)
+                        .map(|candidate| json!({"id":candidate["id"],"name":candidate["name"]}));
+                    json!({"value":caller})
+                }
+                _ => json!({"value":null,"error":"invalid_module_command"}),
+            };
+            writeln!(output, "{reply}").unwrap();
+            output.flush().unwrap();
+        }
+        return;
+    }
     let id = std::env::var(ID).unwrap();
     let mut input = BufReader::new(io::stdin());
     let request = read_control(&mut input).unwrap();
@@ -154,7 +186,6 @@ fn child_process() {
         .unwrap();
     }
     let control = std::env::var(CONTROL).unwrap().parse().unwrap();
-    let mut output = OpenOptions::new().write(true).open("/dev/fd/3").unwrap();
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let mut ready = Socket::connect(control).await.unwrap();
@@ -174,9 +205,6 @@ fn child_process() {
         }}).to_string();
         let started = json!({"pid":std::process::id(),"initialize":initialize});
         ready.write_all(format!("{started}\n").as_bytes()).await.unwrap();
-        if mode == "gated-start" {
-            assert_eq!(ready.read_u8().await.unwrap(), b'g');
-        }
         write!(output, "Content-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
         output.flush().unwrap();
         if decision {

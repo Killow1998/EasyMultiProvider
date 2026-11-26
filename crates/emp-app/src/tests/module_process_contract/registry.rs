@@ -67,7 +67,7 @@ fn half_closed_requests_receive_complete_module_route_errors() {
         backend
             .modules
             .registry
-            .publish(manifest, 1, &process, port, backend.gateway_key.len())
+            .publish_for_test(manifest, 1, &process, port, backend.gateway_key.len())
             .unwrap();
         let session = format!("X-EMP-Session: {}", server.session_token());
         for (path, headers, status, message) in [
@@ -138,7 +138,7 @@ fn v3_slots_close_legacy_urls_policies_and_writers() {
         for id in ["decision", "gateway", "team", "aero"] {
             let (process, manifest) = start(state_dir, id, contributions.clone()).await;
             registry
-                .publish(manifest, 1, &process, port, backend.gateway_key.len())
+                .publish_for_test(manifest, 1, &process, port, backend.gateway_key.len())
                 .unwrap();
             processes.push(process);
         }
@@ -294,7 +294,9 @@ async fn check_routes(server: &ServerHandle, state_dir: &Path) {
         {"type":"hook","phase":"check_access"}, {"type":"catalog"},
         {"type":"panel","id":"status","entry":"status.js","revision":"1"},
     ])).await;
-    registry.publish(manifest, 1, &old, port, key_len).unwrap();
+    registry
+        .publish_for_test(manifest, 1, &old, port, key_len)
+        .unwrap();
     let declarations = registry.get("fixture-module").unwrap();
     assert!(declarations.hooks.contains(&HookPhase::CheckAccess));
     assert!(declarations.catalog);
@@ -405,7 +407,7 @@ async fn check_routes(server: &ServerHandle, state_dir: &Path) {
     ])).await;
     assert!(
         registry
-            .publish(manifest, 2, &invalid, port, key_len)
+            .publish_for_test(manifest, 2, &invalid, port, key_len)
             .is_err()
     );
     invalid.stop().await.unwrap();
@@ -419,7 +421,10 @@ async fn check_routes(server: &ServerHandle, state_dir: &Path) {
         {"type":"http_route","id":"new-put","method":"PUT","path":"/items/%61","auth":"proxy"},
         {"type":"http_route","id":"new-patch","method":"PATCH","path":"/items/%61","auth":"local_proxy"},
     ])).await;
-    registry.publish(manifest, 3, &new, port, key_len).unwrap();
+    registry.revoke("fixture-module", 1);
+    registry
+        .publish_for_test(manifest, 3, &new, port, key_len)
+        .unwrap();
     assert!(matches!(
         old.connection().call("module.exit", Value::Null, budget()),
         Err(CallError::Disconnected)
@@ -478,7 +483,9 @@ fn module_routes_fit_the_authenticated_request_head_before_publication() {
         };
 
         let (old, manifest) = start(state_dir, "fixture-module", contribution("old", "/")).await;
-        registry.publish(manifest, 1, &old, port, key_len).unwrap();
+        registry
+            .publish_for_test(manifest, 1, &old, port, key_len)
+            .unwrap();
         let (invalid, manifest) = start(
             state_dir,
             "fixture-module",
@@ -487,7 +494,7 @@ fn module_routes_fit_the_authenticated_request_head_before_publication() {
         .await;
         assert!(
             registry
-                .publish(manifest, 2, &invalid, port, key_len)
+                .publish_for_test(manifest, 2, &invalid, port, key_len)
                 .is_err()
         );
         invalid.stop().await.unwrap();
@@ -500,7 +507,10 @@ fn module_routes_fit_the_authenticated_request_head_before_publication() {
 
         let (new, manifest) =
             start(state_dir, "fixture-module", contribution("exact", &exact)).await;
-        registry.publish(manifest, 3, &new, port, key_len).unwrap();
+        registry.revoke("fixture-module", 1);
+        registry
+            .publish_for_test(manifest, 3, &new, port, key_len)
+            .unwrap();
         assert_wire(address, &wire(&exact), false, 503).await;
         assert_eq!(
             std::mem::take(&mut *records.lock().unwrap()),
@@ -551,7 +561,9 @@ fn proxy_route_publication_allows_the_shortest_native_bearer() {
 
         let (old, manifest) =
             start(state_dir, "fixture-module", contribution("exact", &exact)).await;
-        registry.publish(manifest, 1, &old, port, key_len).unwrap();
+        registry
+            .publish_for_test(manifest, 1, &old, port, key_len)
+            .unwrap();
         std::fs::write(
             state_dir.join("auth.json"),
             br#"{"tokens":{"access_token":"x"}}"#,
@@ -572,7 +584,7 @@ fn proxy_route_publication_allows_the_shortest_native_bearer() {
         .await;
         assert!(
             registry
-                .publish(manifest, 2, &invalid, port, key_len)
+                .publish_for_test(manifest, 2, &invalid, port, key_len)
                 .is_err()
         );
         invalid.stop().await.unwrap();
@@ -607,7 +619,7 @@ fn module_routes_dispatch_only_to_the_named_module() {
             )
             .await;
             registry
-                .publish(manifest, 1, &process, port, key_len)
+                .publish_for_test(manifest, 1, &process, port, key_len)
                 .unwrap();
             processes.push(process);
         }
@@ -755,7 +767,7 @@ fn v3_publication_requires_no_api2_installation() {
             .unwrap();
         let publish = async |generation| {
             let (process, manifest) = start(root, "aero", json!([])).await;
-            let result = backend.modules.registry.publish(
+            let result = backend.modules.registry.publish_for_test(
                 manifest,
                 generation,
                 &process,
@@ -807,15 +819,17 @@ fn seed_installed_api3(root: &Path) -> std::path::PathBuf {
 }
 
 #[test]
-fn api3_enable_save_failure_does_not_fall_back_or_fix_protocol() {
-    use std::fs;
+fn api3_enable_rolls_back_an_install_save_failure_without_fixing_protocol() {
+    use std::{fs, sync::atomic::Ordering};
     let dir = fixture_dir().unwrap();
     let settings = seed_installed_api3(dir.path());
     with_runtime_fixture(dir, async |server, _| {
         let registry = &server.state.backend.modules.registry;
-        let parked = settings.with_extension("parked");
-        fs::rename(&settings, &parked).unwrap();
-        fs::create_dir(&settings).unwrap();
+        let original = fs::read(&settings).unwrap();
+        registry
+            .probes
+            .fail_after_install_save
+            .store(true, Ordering::SeqCst);
         let failed = change_module(server, "gateway", "enable", 409).await;
         assert_eq!(failed["error"]["code"], "module_directory_unavailable");
         assert!(
@@ -830,9 +844,65 @@ fn api3_enable_save_failure_does_not_fall_back_or_fix_protocol() {
             rustix::process::test_kill_process(pid),
             Err(rustix::io::Errno::SRCH)
         );
-        fs::remove_dir(&settings).unwrap();
-        fs::rename(&parked, &settings).unwrap();
+        assert_eq!(fs::read(&settings).unwrap(), original);
         change_module(server, "gateway", "enable", 200).await;
+    });
+}
+
+#[test]
+fn v3_publish_uses_the_install_record_and_rejects_closed_or_occupied_candidates() {
+    let dir = fixture_dir().unwrap();
+    let settings = seed_installed_api3(dir.path());
+    let mut installs: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    installs["gateway"]
+        .as_object_mut()
+        .unwrap()
+        .remove("artifact");
+    installs["gateway"]
+        .as_object_mut()
+        .unwrap()
+        .remove("previous");
+    std::fs::write(settings, installs.to_string()).unwrap();
+    with_runtime_fixture(dir, async |server, root| {
+        let registry = &server.state.backend.modules.registry;
+        let (closed, manifest) = start(root, "gateway", json!([])).await;
+        assert!(matches!(
+            closed
+                .connection()
+                .call("module.exit", Value::Null, budget()),
+            Err(CallError::Disconnected)
+        ));
+        let mut disconnected = closed.disconnected();
+        tokio::time::timeout(budget(), disconnected.wait_for(|closed| *closed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            registry
+                .publish_for_test(manifest, 1, &closed, 0, 0)
+                .unwrap_err(),
+            "module_stopped"
+        );
+        assert!(
+            registry
+                .running(emp_modules::Module::Gateway)
+                .protocol
+                .is_none()
+        );
+        closed.stop().await.unwrap();
+
+        let (live, manifest) = start(root, "gateway", json!([])).await;
+        registry.publish_for_test(manifest, 2, &live, 0, 0).unwrap();
+        let (other, manifest) = start(root, "gateway", json!([])).await;
+        assert_eq!(
+            registry
+                .publish_for_test(manifest, 3, &other, 0, 0)
+                .unwrap_err(),
+            "module_busy"
+        );
+        assert_eq!(registry.get("gateway").unwrap().generation, 2);
+        live.stop().await.unwrap();
+        other.stop().await.unwrap();
     });
 }
 
@@ -844,7 +914,7 @@ fn api3_install_save_leaves_other_module_lookups_open() {
         let registry = &server.state.backend.modules.registry;
         let (process, manifest) = start(root, "other", json!([])).await;
         registry
-            .publish(manifest, 1, &process, server.local_addr().port(), 32)
+            .publish_for_test(manifest, 1, &process, server.local_addr().port(), 32)
             .unwrap();
         let (before_save, release) = pause(&registry.probes.before_install_save);
         let inspect = async {
@@ -892,20 +962,26 @@ fn api3_delayed_exit_notice_does_not_revoke_new_generation() {
 }
 
 #[test]
-fn api3_core_update_keeps_unselected_api2_artifact_references() {
+fn core_update_rejects_enabled_api3_before_downloading_api2() {
     use std::fs;
     let dir = fixture_dir().unwrap();
     let settings = seed_installed_api3(dir.path());
+    let mut installs: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    installs["decision"] = json!({"enabled":true,"versions":{}});
+    fs::write(&settings, installs.to_string()).unwrap();
     with_runtime_fixture(dir, async |server, root| {
         change_module(server, "gateway", "enable", 200).await;
         let original = fs::read(&settings).unwrap();
         let modules = server.state.backend.modules.clone();
         let releases = OneShotUpstream::start_repeated_wire(403, "text/plain", None, 1, vec![]);
         let updater = test_updater(root, &releases);
-        tokio::task::spawn_blocking(move || modules.prepare_update(&updater, crate::VERSION))
-            .await
-            .unwrap()
-            .unwrap();
+        let error =
+            tokio::task::spawn_blocking(move || modules.prepare_update(&updater, crate::VERSION))
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert_eq!(error.0, "module_update_api3_unsupported");
+        assert!(releases.observed.try_recv().is_err());
         assert_eq!(fs::read(&settings).unwrap(), original);
     });
 }
@@ -1050,7 +1126,7 @@ fn team_uninstall_keeps_the_api2_reservation_until_cleanup_finishes() {
             observed(paused).await;
             let saved: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
             let cleaned = !profile.exists();
-            let result = registry.publish(manifest, 1, &process, port, key_len);
+            let result = registry.publish_for_test(manifest, 1, &process, port, key_len);
             resume.send(()).unwrap();
             assert!(saved.get("team").is_none());
             assert!(
@@ -1065,7 +1141,7 @@ fn team_uninstall_keeps_the_api2_reservation_until_cleanup_finishes() {
 
         let (winner, manifest) = start(root, "team", json!([])).await;
         registry
-            .publish(manifest, 2, &winner, port, key_len)
+            .publish_for_test(manifest, 2, &winner, port, key_len)
             .unwrap();
         fs::write(&profile, &original).unwrap();
         let failure = change_module(server, "team", "uninstall", 409).await;
@@ -1095,11 +1171,13 @@ fn official_v3_publication_refuses_an_unreadable_api2_install_table() {
     with_runtime_fixture(dir, async |server, root| {
         let registry = &server.state.backend.modules.registry;
         let (official, manifest) = start(root, "team", json!([])).await;
-        let rejected = registry.publish(manifest, 1, &official, 0, 0);
+        let rejected = registry.publish_for_test(manifest, 1, &official, 0, 0);
         assert_eq!(rejected.unwrap_err(), "invalid_module_settings");
         assert!(registry.get("team").is_none());
         let (external, manifest) = start(root, "fixture-module", json!([])).await;
-        registry.publish(manifest, 1, &external, 0, 0).unwrap();
+        registry
+            .publish_for_test(manifest, 1, &external, 0, 0)
+            .unwrap();
         assert_eq!(registry.get("fixture-module").unwrap().generation, 1);
         official.stop().await.unwrap();
         external.stop().await.unwrap();
@@ -1178,7 +1256,7 @@ fn corrupt_gateway_store_survives_disable_and_enable() {
 
         change_module(server, "gateway", "uninstall", 200).await;
         let (process, manifest) = start(root, "gateway", json!([])).await;
-        let rejected = backend.modules.registry.publish(
+        let rejected = backend.modules.registry.publish_for_test(
             manifest,
             1,
             &process,
@@ -1664,7 +1742,7 @@ fn image_routing_keeps_the_personal_candidate_when_team_enables_mid_scan() {
 }
 
 #[test]
-fn hook_snapshot_excludes_generations_that_never_coexisted() {
+fn hook_snapshot_excludes_modules_published_during_the_read() {
     use std::sync::{Arc, mpsc};
 
     with_registry_server(async |server, root| {
@@ -1684,13 +1762,13 @@ fn hook_snapshot_excludes_generations_that_never_coexisted() {
         let publishers = [Mutex::new(first), Mutex::new(second)];
         let contributions = json!([{"type":"hook","phase":"check_access"}]);
         let mut changes = Vec::new();
-        for id in ["fixture-a", "fixture-b"] {
-            let (old, manifest) = start(root, id, contributions.clone()).await;
-            registry.publish(manifest, 0, &old, 0, 0).unwrap();
-            changes.push((start(root, id, contributions.clone()).await, old));
+        for (old_id, new_id) in [("fixture-a", "fixture-c"), ("fixture-b", "fixture-d")] {
+            let (old, manifest) = start(root, old_id, contributions.clone()).await;
+            registry.publish_for_test(manifest, 0, &old, 0, 0).unwrap();
+            changes.push((start(root, new_id, contributions.clone()).await, old));
         }
         *registry.probes.publish_probe.lock().unwrap() = Some(Arc::new(move |id, prepared| {
-            let mut gate = publishers[usize::from(id == "fixture-b")].lock().unwrap();
+            let mut gate = publishers[usize::from(id == "fixture-d")].lock().unwrap();
             if prepared {
                 let (ready, released) = gate.0.take().unwrap();
                 ready.send(()).unwrap();
@@ -1712,7 +1790,7 @@ fn hook_snapshot_excludes_generations_that_never_coexisted() {
                 tokio::task::spawn_blocking(move || {
                     modules
                         .registry
-                        .publish(manifest, 1, &process, 0, 0)
+                        .publish_for_test(manifest, 1, &process, 0, 0)
                         .unwrap();
                     (process, old)
                 })
@@ -1734,9 +1812,7 @@ fn hook_snapshot_excludes_generations_that_never_coexisted() {
             old.stop().await.unwrap();
         }
         assert_eq!(generations, [0, 0]);
-        registry.revoke("fixture-a", 0);
-        assert_eq!(registry.get("fixture-a").unwrap().generation, 1);
-        registry.revoke("fixture-a", 1);
-        assert!(registry.get("fixture-a").is_none());
+        assert_eq!(registry.get("fixture-c").unwrap().generation, 1);
+        assert_eq!(registry.get("fixture-d").unwrap().generation, 1);
     });
 }

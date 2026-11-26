@@ -146,15 +146,6 @@ fn run_started_server(
             .map_err(|_| AppError::ServerStopped)?;
         server.reconcile_startup();
         crate::services::usage::workers(&server.state, &mut server.workers)?;
-        if markers.ready_path.is_some() {
-            let modules = &server.state.backend.modules;
-            modules
-                .registry
-                .verify_startup()
-                .map_err(std::io::Error::other)?;
-        }
-        emp_updater::worker::mark_ready(crate::VERSION, markers.ready_path.clone())
-            .map_err(std::io::Error::other)?;
         Ok::<(), AppError>(())
     })();
     if let Err(error) = prepared {
@@ -187,6 +178,8 @@ fn run_started_server(
         if open_browser && initial_launch && !crate::cli::desktop::open_browser(&bootstrap_url) {
             println!("Browser did not open automatically; use the URL above.");
         }
+        emp_updater::worker::mark_ready(crate::VERSION, markers.ready_path.clone())
+            .map_err(std::io::Error::other)?;
         if !(open_browser && crate::tray::wait(Arc::clone(&server.state))) {
             server.state.wait_for_shutdown().await;
         }

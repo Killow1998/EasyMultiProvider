@@ -45,9 +45,10 @@ impl Install {
         }
     }
 
-    pub(super) fn version(&self) -> Option<&str> {
-        self.artifact
-            .as_ref()
+    pub(super) fn version<'a>(&'a self, active: Option<&'a Artifact>) -> Option<&'a str> {
+        active
+            .or(self.artifact.as_ref())
+            .or(self.previous.as_ref())
             .map(|artifact| artifact.version.as_str())
             .or_else(|| {
                 let (version, _) = self
@@ -91,21 +92,11 @@ impl Install {
     }
 
     pub(crate) fn has_v3(&self) -> bool {
-        self.v3().and_then(Artifacts::first).is_some()
+        self.v3_artifact().is_some()
     }
 
-    pub(super) fn v2_candidate_version(&self) -> Option<&str> {
-        self.selected_digest()
-            .map(|_| self.selected_version().unwrap_or(crate::VERSION))
-            .or_else(|| {
-                self.previous
-                    .as_ref()
-                    .map(|artifact| artifact.version.as_str())
-            })
-    }
-
-    pub(super) fn v3(&self) -> Option<&Artifacts> {
-        self.by_host_api.get("3")
+    pub(super) fn v3_artifact(&self) -> Option<&Artifact> {
+        self.by_host_api.get("3")?.artifact.as_ref()
     }
 
     fn retains(&self, digest: &str) -> bool {
@@ -120,12 +111,6 @@ impl Install {
                     .flatten()
                     .any(|artifact| artifact.digest == digest)
             })
-    }
-}
-
-impl Artifacts {
-    pub(super) fn first(&self) -> Option<&Artifact> {
-        self.artifact.as_ref().or(self.previous.as_ref())
     }
 }
 
@@ -184,11 +169,7 @@ impl Packages {
         emp_state::filesystem::create_private_directory(&self.root)
             .map_err(|_| "module_directory_unavailable")?;
         for &(module, bytes, digest) in payload {
-            if saved
-                .get(&module)
-                .and_then(Install::v3)
-                .is_some_and(|record| record.artifact.is_some())
-            {
+            if saved.get(&module).is_some_and(Install::has_v3) {
                 continue;
             }
             let configured = match module {

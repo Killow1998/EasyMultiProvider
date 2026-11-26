@@ -294,7 +294,7 @@ async fn publish(
         .backend
         .modules
         .registry
-        .publish(
+        .publish_for_test(
             manifest,
             generation,
             &process,
@@ -615,6 +615,7 @@ fn losing_control_cancels_only_the_old_generations_requests() {
             let mut old_waiting_event = BufReader::new(accept_sideband(&old_side).await);
             read_head(&mut old_waiting_event).await.unwrap();
 
+            server.state.backend.modules.registry.revoke("data", 1);
             let (new, new_side) = start(server, root, 2).await;
             let (new_response, new_event) = start_sse(server, &new_side, "/sse?new").await;
 

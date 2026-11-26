@@ -138,7 +138,7 @@ async fn check_disconnect(server: &ServerHandle, root: &Path) {
     backend
         .modules
         .registry
-        .publish(
+        .publish_for_test(
             manifest,
             1,
             &worker,

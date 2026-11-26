@@ -123,7 +123,8 @@ pub(crate) struct DataEndpoint {
 
 #[derive(Debug)]
 pub enum StartError {
-    Io(io::Error),
+    Host(io::Error),
+    Executable(io::Error),
     Handshake(CallError),
     InvalidManifest(serde_json::Error),
     Manifest(Vec<ManifestError>),
@@ -132,7 +133,7 @@ pub enum StartError {
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(f, "无法启动模组进程: {error}"),
+            Self::Host(error) | Self::Executable(error) => write!(f, "无法启动模组进程: {error}"),
             Self::Handshake(error) => write!(f, "模组初始化失败: {error}"),
             Self::InvalidManifest(error) => write!(f, "无法读取模组 manifest: {error}"),
             Self::Manifest(errors) => {
@@ -182,20 +183,22 @@ impl ModuleProcess {
             state_dir: state_dir.to_path_buf(),
             callback_port: callbacks.map(|host| host.port),
             module_bearer: random_hex(32)
-                .map_err(|error| StartError::Io(io::Error::other(error)))?,
-            core_bearer: random_hex(32).map_err(|error| StartError::Io(io::Error::other(error)))?,
+                .map_err(|error| StartError::Host(io::Error::other(error)))?,
+            core_bearer: random_hex(32)
+                .map_err(|error| StartError::Host(io::Error::other(error)))?,
         };
         let mut authorization =
             HeaderValue::from_str(&format!("Bearer {}", initialize.module_bearer))
                 .expect("hex bearer is a valid header value");
         authorization.set_sensitive(true);
-        let params = serde_json::to_value(&initialize)
-            .map_err(|error| StartError::Io(io::Error::new(io::ErrorKind::InvalidInput, error)))?;
-        let (module_stdin, writer) = io::pipe().map_err(StartError::Io)?;
-        let (reader, module_stdout) = io::pipe().map_err(StartError::Io)?;
+        let params = serde_json::to_value(&initialize).map_err(|error| {
+            StartError::Host(io::Error::new(io::ErrorKind::InvalidInput, error))
+        })?;
+        let (module_stdin, writer) = io::pipe().map_err(StartError::Host)?;
+        let (reader, module_stdout) = io::pipe().map_err(StartError::Host)?;
         #[cfg(unix)]
         let (reader, writer, close_pipes) =
-            interruptible(reader, writer).map_err(StartError::Io)?;
+            interruptible(reader, writer).map_err(StartError::Host)?;
         ProcessTree::configure(
             &mut command,
             #[cfg(windows)]
@@ -213,15 +216,37 @@ impl ModuleProcess {
                     wait();
                 }
             })
-            .map_err(StartError::Io)?;
-        let mut child = command.spawn().map_err(StartError::Io)?;
+            .map_err(StartError::Host)?;
+        let mut child = command.spawn().map_err(|error| {
+            let invalid_executable = matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            );
+            #[cfg(unix)]
+            let invalid_executable = invalid_executable
+                || error.raw_os_error() == Some(rustix::io::Errno::NOEXEC.raw_os_error());
+            #[cfg(windows)]
+            let invalid_executable = invalid_executable
+                || matches!(
+                    error.raw_os_error().map(|code| code as u32),
+                    Some(
+                        windows_sys::Win32::Foundation::ERROR_BAD_EXE_FORMAT
+                            | windows_sys::Win32::Foundation::ERROR_EXE_MACHINE_TYPE_MISMATCH
+                    )
+                );
+            if invalid_executable {
+                StartError::Executable(error)
+            } else {
+                StartError::Host(error)
+            }
+        })?;
         drop(command);
         let tree = match ProcessTree::attach(&child) {
             Ok(tree) => tree,
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(StartError::Io(error));
+                return Err(StartError::Host(error));
             }
         };
         let (signal, disconnected) = watch::channel(false);
@@ -236,7 +261,7 @@ impl ModuleProcess {
             Err(error) => {
                 generation.invalidate();
                 let _ = generation.tree.wait(&mut child);
-                return Err(StartError::Io(error));
+                return Err(StartError::Host(error));
             }
         };
         let connection = peer.handle();
@@ -274,7 +299,7 @@ impl ModuleProcess {
             Ok((manifest, data_port))
         })
         .await
-        .map_err(|error| StartError::Io(io::Error::other(error)))
+        .map_err(|error| StartError::Host(io::Error::other(error)))
         .and_then(|result| result);
         match result {
             Ok((manifest, data_port)) => {

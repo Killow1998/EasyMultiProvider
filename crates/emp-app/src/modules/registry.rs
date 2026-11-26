@@ -67,7 +67,6 @@ pub(crate) enum Protocol {
 #[derive(Default)]
 pub(crate) struct Slot {
     protocol: Option<Protocol>,
-    startup_required: Option<bool>,
     runtime: Option<Runtime>,
     error: Option<&'static str>,
     rolled_back_from: Option<String>,
@@ -75,13 +74,6 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
-    fn check_v3(&self, installed_v2: bool) -> Result<(), &'static str> {
-        if self.protocol == Some(Protocol::V2) || installed_v2 {
-            return Err("module_busy");
-        }
-        Ok(())
-    }
-
     fn draining(&self) -> bool {
         self.draining
             .as_ref()
@@ -155,12 +147,6 @@ impl Slot {
         }
         self.error = error;
         self.rolled_back_from = rolled_back_from;
-        if self.startup_required == Some(true)
-            && !matches!((&self.runtime, &next),
-                (Some(Runtime::V2(old)), Some(Runtime::V2(new))) if Arc::ptr_eq(old, new))
-        {
-            self.startup_required = Some(false);
-        }
         std::mem::replace(&mut self.runtime, next)
     }
 }
@@ -340,52 +326,49 @@ impl ModuleRegistry {
     pub(crate) fn configure_v3(
         &self,
         mut active: ActiveModule,
-        rolled_back_from: Option<String>,
-        commit: impl FnOnce(&mut Installs, &mut ActiveModule) -> Result<(), &'static str>,
+        commit: impl FnOnce(Option<&mut Installs>, &mut ActiveModule) -> Result<(), &'static str>,
     ) -> Result<Option<Arc<ActiveModule>>, &'static str> {
-        let module = official_module(&active.id).expect("installed module ID");
-        let mut saved = self.saved.lock().expect("module settings");
-        let mut slot = self.official(module).lock().expect("module runtime");
-        slot.check_v3(saved.get(&module).is_some_and(|install| !install.has_v3()))?;
-        if slot.runtime.is_some() {
-            return Err("module_busy");
-        }
-        let disconnected = active.disconnected.clone();
-        let closed = disconnected.borrow();
-        if *closed {
-            return Ok(None);
-        }
-        commit(&mut saved, &mut active)?;
-        let active = Arc::new(active);
-        slot.transition(
-            module.id(),
-            Some(Runtime::V3(active.clone())),
-            None,
-            rolled_back_from,
-        );
-        Ok(Some(active))
-    }
-
-    pub(crate) fn require_at_startup(&self, module: Module) {
-        self.official(module).lock().unwrap().startup_required = Some(true);
-    }
-
-    pub(crate) fn verify_startup(&self) -> Result<(), &'static str> {
-        for module in Module::ALL {
-            let mut slot = self.official(module).lock().unwrap();
-            if let Some(original) = slot.startup_required {
-                slot.refresh(module);
-                if !original
-                    || !slot.runtime.as_ref().is_some_and(|runtime| match runtime {
-                        Runtime::V2(_) => true,
-                        Runtime::V3(active) => !*active.disconnected.borrow(),
-                    })
-                {
-                    return Err("module_stopped");
-                }
+        let id = active.id.clone();
+        let official = official_module(&id);
+        let configure = |slot: &mut Slot, saved: Option<&mut Installs>| {
+            if slot.protocol == Some(Protocol::V2)
+                || slot.runtime.is_some()
+                || saved.as_ref().zip(official).is_some_and(|(saved, module)| {
+                    saved.get(&module).is_some_and(|install| !install.has_v3())
+                })
+            {
+                return Err("module_busy");
             }
+            let disconnected = active.disconnected.clone();
+            let closed = disconnected.borrow();
+            if *closed {
+                return Ok(None);
+            }
+            commit(saved, &mut active)?;
+            let active = Arc::new(active);
+            slot.transition(&id, Some(Runtime::V3(active.clone())), None, None);
+            Ok(Some(active))
+        };
+        if let Some(module) = official {
+            if let Some(error) = self.load_error {
+                return Err(error);
+            }
+            let mut saved = self.saved.lock().expect("module settings");
+            let mut slot = self.official(module).lock().expect("module runtime");
+            configure(&mut slot, Some(&mut saved))
+        } else {
+            self.probes.publish(&self.slots, &id, |slots| {
+                let mut slot = Slot::default();
+                if slots.contains_key(&id) {
+                    return Err("module_busy");
+                }
+                let result = configure(&mut slot, None)?;
+                if result.is_some() {
+                    slots.insert(id.clone(), Arc::new(Mutex::new(slot)));
+                }
+                Ok(result)
+            })
         }
-        Ok(())
     }
 
     pub(crate) fn official(&self, module: Module) -> &Mutex<Slot> {
@@ -424,55 +407,6 @@ impl ModuleRegistry {
             .lock()
             .expect("module runtime")
             .transition(module.id(), None, error, None)
-    }
-
-    pub fn publish(
-        &self,
-        manifest: ValidatedManifest,
-        generation: u64,
-        process: &ModuleProcess,
-        port: u16,
-        local_proxy_key_len: usize,
-    ) -> Result<(), String> {
-        let module =
-            ActiveModule::from_manifest(manifest, generation, process, port, local_proxy_key_len)?;
-        let id = module.id.clone();
-        let official = official_module(&id);
-        let saved = if official.is_some() {
-            if let Some(error) = self.load_error {
-                return Err(error.into());
-            }
-            Some(self.saved.lock().map_err(|_| "module_unavailable")?)
-        } else {
-            None
-        };
-        let slot = self
-            .slots
-            .lock()
-            .expect("module registry")
-            .entry(id.clone())
-            .or_default()
-            .clone();
-        let retired = self.probes.publish(&self.slots, &id, |slots| {
-            let mut slot = slots
-                .entry(id.clone())
-                .or_insert(slot)
-                .lock()
-                .expect("module runtime");
-            slot.check_v3(
-                saved
-                    .zip(official)
-                    .is_some_and(|(saved, id)| saved.contains_key(&id)),
-            )?;
-            Ok::<_, &'static str>(slot.transition(
-                &id,
-                Some(Runtime::V3(Arc::new(module))),
-                None,
-                None,
-            ))
-        })?;
-        drop(retired);
-        Ok(())
     }
 
     /// Blocks while the same ID is mid-handoff (a swap holds its slot until the old process
