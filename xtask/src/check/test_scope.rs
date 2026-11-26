@@ -95,8 +95,9 @@ impl TestScopes {
     }
 }
 
-/// 测试属性：`#[cfg(test)]` 一类的配置，以及末段为 `test`、首段为 `test`、
-/// `tokio`、`core` 或 `std` 的属性路径（含 `#[::core::prelude::v1::test]` 等完整写法）。
+/// 测试属性：`#[cfg(test)]` 一类的配置、`#[test]`，以及末段为 `test`、首段为
+/// `tokio`、`core` 或 `std` 的多段属性路径（含 `#[::core::prelude::v1::test]`）。
+/// 经 `use` 别名改名后的测试属性不在识别范围内，按生产代码处理。
 pub(super) fn test_only_attribute(attr: &syn::Attribute) -> bool {
     let path = attr.path();
     let mut segments = path.segments.iter().map(|segment| &segment.ident);
