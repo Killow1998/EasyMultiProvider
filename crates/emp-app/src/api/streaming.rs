@@ -5,8 +5,8 @@ use crate::app::ServerState;
 use crate::http::response::is_security_header;
 use crate::server::http::{error::HttpReply, inference::ModelOutcome};
 use crate::services::context;
-use crate::services::disconnect::DisconnectMonitor;
 use crate::services::disconnect::DisconnectRace;
+use crate::services::disconnect::UpstreamCancel;
 use crate::services::events::sse_frame;
 use crate::services::events::stream_event_activity;
 use crate::services::events::terminal_stream_event;
@@ -43,7 +43,7 @@ fn stream_headers(headers: &BTreeMap<String, String>) -> impl Iterator<Item = (&
 }
 
 mod output {
-    use super::{DisconnectMonitor, HttpReply, ModelOutcome, RequestGuard, Value};
+    use super::{HttpReply, ModelOutcome, RequestGuard, UpstreamCancel, Value};
     use crate::server::http::stream::BodyOutput;
     use crate::services::observation::request::RequestObservation;
     use axum::body::Bytes;
@@ -170,8 +170,8 @@ mod output {
     }
 
     impl<R> ObservedSse<'_, '_, R> {
-        pub(in crate::api) fn disconnect(&self) -> Option<DisconnectMonitor> {
-            self.sink.disconnect().ok()
+        pub(in crate::api) fn upstream_cancel(&self) -> Option<UpstreamCancel<'static>> {
+            self.sink.upstream_cancel()
         }
 
         fn write_frames(
@@ -213,7 +213,7 @@ pub(super) fn serve_external_stream<'a>(
     incoming: &BTreeMap<String, String>,
     ids: &ProjectionIds,
 ) -> ModelOutcome {
-    let mut monitor = downstream.disconnect();
+    let mut monitor = downstream.upstream_cancel();
     let started = std::time::Instant::now();
     let mut usage =
         RequestGuard::new(state, route, body, incoming, None, "responses").started_at(started);
@@ -271,7 +271,7 @@ pub(super) fn serve_native_stream<'a>(
     incoming: &BTreeMap<String, String>,
     ids: &ProjectionIds,
 ) -> ModelOutcome {
-    let mut monitor = downstream.disconnect();
+    let mut monitor = downstream.upstream_cancel();
     let mut usage = RequestGuard::new(state, route, body, incoming, None, "responses");
     let upstream = match state
         .backend
@@ -289,10 +289,7 @@ pub(super) fn serve_native_stream<'a>(
         )) {
         Ok(Some(upstream)) => upstream,
         Ok(None) => {
-            native::record_open_disconnect(
-                &mut usage,
-                monitor.as_ref().expect("disconnect monitor"),
-            );
+            usage.disconnected_before_delivery();
             return ModelOutcome::Finished;
         }
         Err(error) => return crate::api::native_response::error_reply(error).into(),
@@ -336,7 +333,7 @@ trait RelaySource {
     fn next(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        monitor: Option<&mut DisconnectMonitor>,
+        monitor: Option<&mut UpstreamCancel<'_>>,
     ) -> RelayEvent;
 }
 
@@ -351,9 +348,9 @@ impl RelaySource for NativeRelay {
     fn next(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        monitor: Option<&mut DisconnectMonitor>,
+        monitor: Option<&mut UpstreamCancel<'_>>,
     ) -> RelayEvent {
-        match crate::services::disconnect::raced(runtime, monitor, self.upstream.next_event()) {
+        match UpstreamCancel::raced(runtime, monitor, self.upstream.next_event()) {
             DisconnectRace::Disconnected => RelayEvent::Disconnected,
             DisconnectRace::Ready(Ok(Some(event))) => RelayEvent::Event {
                 frame: event.frame,
@@ -376,9 +373,9 @@ impl RelaySource for ExternalRelay {
     fn next(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        monitor: Option<&mut DisconnectMonitor>,
+        monitor: Option<&mut UpstreamCancel<'_>>,
     ) -> RelayEvent {
-        match crate::services::disconnect::raced(runtime, monitor, self.upstream.next_event()) {
+        match UpstreamCancel::raced(runtime, monitor, self.upstream.next_event()) {
             DisconnectRace::Disconnected => RelayEvent::Disconnected,
             DisconnectRace::Ready(Ok(Some(event))) => match sse_frame(&event.event, &event.body) {
                 Ok(frame) => RelayEvent::Event {
@@ -403,7 +400,7 @@ fn relay_stream(
     downstream: &mut ModelSse<'_, '_>,
     context: RelayContext<'_>,
     mut source: impl RelaySource,
-    monitor: Option<DisconnectMonitor>,
+    monitor: Option<UpstreamCancel<'static>>,
     mut observe: impl FnMut(&mut RequestGuard<'_>, &Value),
 ) -> ModelOutcome {
     let RelayContext {
@@ -411,7 +408,7 @@ fn relay_stream(
         route,
         response_headers,
     } = context;
-    let mut monitor = monitor.or_else(|| downstream.disconnect());
+    let mut monitor = monitor.or_else(|| downstream.upstream_cancel());
     let runtime = &state.backend.transport.runtime;
     let mut pending = Vec::<Vec<u8>>::new();
     let mut pending_bytes = 0_usize;

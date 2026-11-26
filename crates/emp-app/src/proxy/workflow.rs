@@ -1,5 +1,5 @@
 use crate::app::ServerState;
-use crate::server::disconnect::{DisconnectMonitor, WebSocketDisconnect};
+use crate::server::disconnect::{UpstreamCancel, WebSocketDisconnect};
 use crate::services::history::{
     DestinationPrepareError, prepare_destination_context, prepare_history,
 };
@@ -64,7 +64,7 @@ impl<'a> ContextPreparation<'a> {
         self,
         body: Value,
         observation: &mut RequestObservation,
-        disconnect: impl FnOnce() -> Option<DisconnectMonitor>,
+        disconnect: impl FnOnce() -> Option<UpstreamCancel<'static>>,
     ) -> Result<Value, PrepareFailure<'a>> {
         let body = self.history(body)?;
         observation.phase(Phase::PrepareDestination);
@@ -81,7 +81,9 @@ impl<'a> ContextPreparation<'a> {
         observation.phase(Phase::PrepareDestination);
         let body = if let Some(disconnect) = disconnect {
             disconnect
-                .watch(|monitor| self.destination(body, Some(monitor)))
+                .watch(|monitor| {
+                    self.destination(body, Some(&mut UpstreamCancel::WebSocketPeer(monitor)))
+                })
                 .await
         } else {
             block_in_place(|| self.destination(body, None))
@@ -96,7 +98,7 @@ impl<'a> ContextPreparation<'a> {
     fn destination(
         &self,
         body: Value,
-        monitor: Option<&mut DisconnectMonitor>,
+        monitor: Option<&mut UpstreamCancel<'_>>,
     ) -> Result<Value, PrepareFailure<'a>> {
         prepare_destination_context(self.state, self.route, body, self.headers, monitor)
             .map_err(|error| PrepareFailure::Destination(error, self.route))

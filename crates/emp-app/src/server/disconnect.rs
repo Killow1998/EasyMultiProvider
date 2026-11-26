@@ -1,5 +1,4 @@
-use super::http::stream::BodyOutput;
-use crate::modules::callbacks::CallbackCancellation;
+use crate::modules::callbacks::CallbackCancel;
 use polling::{Event, Events, Poller};
 use std::future::Future;
 use std::net::TcpStream;
@@ -92,7 +91,6 @@ pub(crate) struct DisconnectMonitor {
     worker: Option<(JoinHandle<()>, Arc<Poller>)>,
     interrupted: Option<Arc<AtomicBool>>,
     reason: Option<DisconnectReason>,
-    callback_cancellation: Option<CallbackCancellation>,
 }
 
 pub(crate) enum DisconnectReason {
@@ -121,7 +119,6 @@ impl DisconnectMonitor {
             worker: None,
             interrupted,
             reason: None,
-            callback_cancellation: None,
         }
     }
     pub(crate) fn is_draining(&self) -> bool {
@@ -145,7 +142,6 @@ impl DisconnectMonitor {
             worker: None,
             interrupted: None,
             reason: None,
-            callback_cancellation: None,
         })
     }
 
@@ -172,19 +168,8 @@ impl DisconnectMonitor {
 
     pub(crate) async fn race<F: Future>(&mut self, future: F) -> DisconnectRace<F::Output> {
         self.start_worker_for_io();
-        let callback = async {
-            if let Some(cancellation) = &self.callback_cancellation {
-                cancellation.cancelled().await;
-            } else {
-                std::future::pending().await
-            }
-        };
         tokio::select! {
             biased;
-            () = callback => {
-                self.reason = Some(DisconnectReason::Client);
-                DisconnectRace::Disconnected
-            }
             reason = &mut self.disconnected => {
                 self.reason = reason.ok();
                 DisconnectRace::Disconnected
@@ -203,17 +188,12 @@ pub(crate) fn raced<T, F>(
 where
     F: Future<Output = T>,
 {
-    runtime.block_on(race(monitor, future))
-}
-
-pub(crate) async fn race<F: Future>(
-    monitor: Option<&mut DisconnectMonitor>,
-    future: F,
-) -> DisconnectRace<F::Output> {
-    match monitor {
-        Some(monitor) => monitor.race(future).await,
-        None => DisconnectRace::Ready(future.await),
-    }
+    runtime.block_on(async {
+        match monitor {
+            Some(monitor) => monitor.race(future).await,
+            None => DisconnectRace::Ready(future.await),
+        }
+    })
 }
 
 impl Drop for DisconnectMonitor {
@@ -227,13 +207,39 @@ impl Drop for DisconnectMonitor {
     }
 }
 
-impl BodyOutput<'_> {
-    pub(crate) fn disconnect(&self) -> std::io::Result<DisconnectMonitor> {
-        let mut monitor = DisconnectMonitor::start(self.socket())?;
-        monitor
-            .callback_cancellation
-            .clone_from(&self.callback_cancellation);
-        Ok(monitor)
+pub(crate) enum UpstreamCancel<'a> {
+    HttpPeer(DisconnectMonitor),
+    WebSocketPeer(&'a mut DisconnectMonitor),
+    Callback(CallbackCancel),
+}
+
+impl UpstreamCancel<'_> {
+    pub(crate) fn raced<F: Future>(
+        runtime: &tokio::runtime::Runtime,
+        cancel: Option<&mut Self>,
+        future: F,
+    ) -> DisconnectRace<F::Output> {
+        runtime.block_on(Self::race(cancel, future))
+    }
+
+    pub(crate) async fn race<F: Future>(
+        cancel: Option<&mut Self>,
+        future: F,
+    ) -> DisconnectRace<F::Output> {
+        match cancel {
+            Some(Self::HttpPeer(monitor)) => monitor.race(future).await,
+            Some(Self::WebSocketPeer(monitor)) => monitor.race(future).await,
+            Some(Self::Callback(cancel)) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => DisconnectRace::Disconnected,
+                result = future => DisconnectRace::Ready(result),
+            },
+            None => DisconnectRace::Ready(future.await),
+        }
+    }
+
+    pub(crate) fn is_interrupted(&self) -> bool {
+        matches!(self, Self::WebSocketPeer(monitor) if monitor.is_interrupted())
     }
 }
 

@@ -26,6 +26,7 @@ const COMPACT: &str = "/v1/responses/compact";
 const STREAM: &[u8] = br#"{"model":"demo/model","stream":true,"input":"fixture"}"#;
 const COMPACT_BODY: &[u8] = br#"{"model":"native/alias","input":"fixture","stream":false}"#;
 const COMPACT_RESULT: &[u8] = br#"{"type":"compaction","encrypted_content":"opaque"}"#;
+const LARGE_COMPACT_BYTES: usize = 256 * 1024;
 const FIRST: &[u8] = b"data: {\"id\":\"chat_fixture\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n";
 const LAST: &[u8] = b"data: {\"id\":\"chat_fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n";
 const PARENT_STREAM: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
@@ -84,16 +85,63 @@ pub(super) async fn child(
     side.write_all(format!("{}\r\n{}\r\n\r\n", credentials.bearer, port).as_bytes())
         .await
         .unwrap();
+    if target == b"/callback?echo" {
+        let headers = &head[head.iter().position(|&byte| byte == b'\n').unwrap() + 1..];
+        parent.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
+        parent
+            .write_all(headers.strip_suffix(b"\r\n").unwrap())
+            .await
+            .unwrap();
+        if fields(head, "content-length").is_empty() {
+            parent.write_all(b"Content-Length: 0\r\n").await.unwrap();
+        }
+        parent
+            .write_all(b"X-Aero-Fixture: private\r\n\r\n")
+            .await
+            .unwrap();
+        return;
+    }
     let sse = target.starts_with(b"/callback?sse");
     if sse {
         parent.write_all(PARENT_STREAM).await.unwrap();
         parent.write_all(FIRST_EVENT).await.unwrap();
     }
-    match side.read_u8().await.unwrap() {
+    let gate = side.read_u8().await.unwrap();
+    match gate {
         b'f' => {}
-        b'c' => {
-            let mut callback = credentials.send(RESPONSES, STREAM).await;
+        b'h' | b'l' => {
+            let mut callback = credentials.send(COMPACT, COMPACT_BODY).await;
+            if gate == b'h' {
+                callback.shutdown().await.unwrap();
+                side.write_u8(b'a').await.unwrap();
+            } else {
+                assert_eq!(side.read_u8().await.unwrap(), b'f');
+                parent.write_all(PARENT_COMPLETE).await.unwrap();
+                assert_eq!(side.read_u8().await.unwrap(), b'r');
+            }
             assert_status(&read_head(&mut callback).await.unwrap(), 200);
+            let mut body = Vec::new();
+            callback.read_to_end(&mut body).await.unwrap();
+            let expected = if gate == b'h' {
+                COMPACT_RESULT.to_vec()
+            } else {
+                large_compact_result()
+            };
+            assert_eq!(body.len(), expected.len());
+            assert!(body == expected, "complete compact body");
+            side.write_u8(b'z').await.unwrap();
+            if gate == b'l' {
+                return;
+            }
+        }
+        b'c' => {
+            let mut callback = if target.ends_with(b"buffered-disconnect") {
+                credentials.send(COMPACT, COMPACT_BODY).await
+            } else {
+                let mut callback = credentials.send(RESPONSES, STREAM).await;
+                assert_status(&read_head(&mut callback).await.unwrap(), 200);
+                callback
+            };
             side.write_u8(b'a').await.unwrap();
             if target.ends_with(b"disconnect") {
                 assert_closed(&mut parent).await;
@@ -278,6 +326,23 @@ async fn upstream_request(listener: &TcpListener, path: &str) -> (BufReader<TcpS
     (socket, head)
 }
 
+fn large_compact_result() -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "type": "compaction",
+        "encrypted_content": "a".repeat(LARGE_COMPACT_BYTES),
+    }))
+    .unwrap()
+}
+
+async fn respond_compact(socket: &mut BufReader<TcpStream>, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket.write_all(body).await.unwrap();
+}
+
 async fn upstream_stream(listener: &TcpListener) -> BufReader<TcpStream> {
     let (mut socket, _) = upstream_request(listener, "/v1/chat/completions").await;
     let head = format!(
@@ -398,10 +463,18 @@ fn callbacks_use_the_parent_slot_and_record_the_parent_caller() {
 fn disconnect_cancels_the_inference_without_waiting_for_the_module() {
     run(1, async |server, root, upstream, auth, _| {
         let (process, listener) = start(server, root, 1).await;
-        for target in ["/callback?before-disconnect", "/callback?sse-disconnect"] {
+        for target in [
+            "/callback?before-disconnect",
+            "/callback?sse-disconnect",
+            "/callback?buffered-disconnect",
+        ] {
             let (client, mut side, credentials) = parent(server, &listener, target, auth).await;
             side.write_all(b"c").await.unwrap();
-            let mut socket = upstream_stream(upstream).await;
+            let mut socket = if target.ends_with("buffered-disconnect") {
+                upstream_request(upstream, COMPACT).await.0
+            } else {
+                upstream_stream(upstream).await
+            };
             assert_eq!(side.read_u8().await.unwrap(), b'a');
             drop(client);
             assert_eq!(side.read_u8().await.unwrap(), b'x');
@@ -420,16 +493,29 @@ fn callback_admission_and_parent_completion_share_the_slot_handoff() {
         let (process, listener) = start(server, root, 1).await;
         let (client, mut side, credentials) = parent(server, &listener, "/callback", auth).await;
         let (at_finish, resume, revoked) = pause_finish(server);
-        side.write_all(b"f").await.unwrap();
-        at_finish.await.unwrap();
-        assert!(server.state.lifecycle.admission.has_business_work());
         let mut callback = credentials.send(RESPONSES, STREAM).await;
         let mut socket = upstream_stream(upstream).await;
         assert_status(&read_head(&mut callback).await.unwrap(), 200);
+        side.write_all(b"f").await.unwrap();
+        at_finish.await.unwrap();
+        let (observed, contended) = oneshot::channel();
+        let control = &server.state.lifecycle;
+        *control.test_hooks.callback_lock_contended.lock().unwrap() = Some(observed);
+        let mut contender = credentials.send(RESPONSES, STREAM).await;
+        assert!(
+            contended.await.unwrap(),
+            "callback must reach the locked operation table"
+        );
+        assert!(
+            control.admission.request_handoff_locked(),
+            "parent admission must remain locked during revocation"
+        );
         resume.send(()).unwrap();
         revoked.await.unwrap();
         drop(client);
-        credentials.reject(&credentials.headers(), 403).await;
+        let mut rejection = Vec::new();
+        contender.read_to_end(&mut rejection).await.unwrap();
+        assert_status(&rejection, 403);
         assert_eq!(server.state.lifecycle.admission.active_requests(), 1);
         assert!(server.state.lifecycle.admission.has_business_work());
         assert_eq!(server.state.lifecycle.updates().active_for_test(), 1);
@@ -496,10 +582,7 @@ fn callbacks_validate_both_credentials_and_their_route_scope() {
         )
         .await;
         let mut recursive = credentials
-            .send(
-                RESPONSES,
-                br#"{"model":"aero/fixture","prompt_cache_key":"fixture","input":"fixture"}"#,
-            )
+            .send(RESPONSES, br#"{"model":"aero/fixture","input":"fixture"}"#)
             .await;
         let mut reply = Vec::new();
         recursive.read_to_end(&mut reply).await.unwrap();
@@ -510,12 +593,7 @@ fn callbacks_validate_both_credentials_and_their_route_scope() {
         let (mut socket, head) = upstream_request(upstream, COMPACT).await;
         let parent_bearer = auth.strip_prefix("Authorization: ").unwrap();
         assert_eq!(fields(&head, "authorization"), [parent_bearer.as_bytes()]);
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            COMPACT_RESULT.len()
-        );
-        socket.write_all(head.as_bytes()).await.unwrap();
-        socket.write_all(COMPACT_RESULT).await.unwrap();
+        respond_compact(&mut socket, COMPACT_RESULT).await;
         let mut reply = Vec::new();
         compact.read_to_end(&mut reply).await.unwrap();
         assert_status(&reply, 200);
@@ -570,13 +648,123 @@ fn generation_exit_revokes_only_its_own_callbacks_and_inflight_work() {
 
 #[test]
 fn draining_refuses_new_parents_and_serves_admitted_callbacks() {
-    run(1, async |server, root, upstream, auth, _| {
+    run(2, async |server, root, upstream, auth, _| {
         let (process, listener) = start(server, root, 1).await;
         let (mut client, mut side, _) = parent(server, &listener, "/callback?sse", auth).await;
+        let (mut extra, mut extra_side, _) = parent(server, &listener, "/callback", auth).await;
+        extra_side.write_all(b"f").await.unwrap();
+        let mut reply = Vec::new();
+        extra.read_to_end(&mut reply).await.unwrap();
+        assert_status(&reply, 200);
+        let admission = server.state.lifecycle.admission.clone();
+        tokio::task::spawn_blocking(move || {
+            let _idle = admission
+                .quiesce(1, budget())
+                .expect("extra parent slot released");
+            assert_eq!(admission.active_requests(), 1);
+        })
+        .await
+        .unwrap();
         server.state.request_shutdown();
         let new_parent = public_request(server, "POST", "/callback", &[auth], b"");
         assert_public_refused(server, &new_parent).await;
         complete_stream(&mut side, upstream, &mut client).await;
+        settled(server).await;
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn module_response_echo_hides_core_reserved_headers() {
+    run(1, async |server, root, _, auth, _| {
+        let (process, listener) = start(server, root, 1).await;
+        let wire = public_request(
+            server,
+            "POST",
+            "/callback?echo",
+            &[auth, "X-Fixture-Echo: present"],
+            b"",
+        );
+        let mut client = send(server, &wire).await;
+        let mut side = BufReader::new(accept_sideband(&listener).await);
+        let forwarded = read_head(&mut side).await.unwrap();
+        assert_eq!(fields(&forwarded, OPERATION_HEADER).len(), 1);
+        assert_eq!(fields(&forwarded, "x-emp-request-id").len(), 1);
+        let reply = read_head(&mut client).await.unwrap();
+        assert_status(&reply, 200);
+        assert_eq!(fields(&reply, "x-fixture-echo"), [b"present".as_slice()]);
+        for line in reply.split(|&byte| byte == b'\n').skip(1) {
+            if let Some(colon) = line.iter().position(|&byte| byte == b':') {
+                let name = line[..colon].to_ascii_lowercase();
+                assert!(!name.starts_with(b"x-emp-") && !name.starts_with(b"x-aero-"));
+            }
+        }
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn half_closed_module_callback_receives_and_accounts_for_buffered_response() {
+    run(2, async |server, root, upstream, auth, _| {
+        let (process, listener) = start(server, root, 1).await;
+        let (mut client, mut side, _) = parent(server, &listener, "/callback", auth).await;
+        side.write_u8(b'h').await.unwrap();
+        assert_eq!(side.read_u8().await.unwrap(), b'a');
+        let (mut socket, _) = upstream_request(upstream, COMPACT).await;
+        respond_compact(&mut socket, COMPACT_RESULT).await;
+        assert_eq!(side.read_u8().await.unwrap(), b'z');
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert_status(&reply, 200);
+        settled(server).await;
+
+        let session = format!("X-EMP-Session: {}", server.session_token());
+        let address = server.local_addr();
+        let report = request(
+            address.port(),
+            "GET",
+            "/api/calls?model=native%2Falias",
+            &[&session],
+            b"",
+        );
+        let calls = json_body(&assert_wire(address, &report, false, 200).await);
+        let [call] = calls["records"].as_array().unwrap().as_slice() else {
+            panic!("expected one compact call: {calls}");
+        };
+        assert_eq!(call["state"], "completed", "{call}");
+        assert_eq!(call["error_class"], "none", "{call}");
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn draining_preserves_the_last_buffered_callback_body() {
+    run(1, async |server, root, upstream, auth, _| {
+        let (process, listener) = start(server, root, 1).await;
+        let (mut client, mut side, _) = parent(server, &listener, "/callback", auth).await;
+        let hooks = &server.state.lifecycle.test_hooks;
+        let (writing, resume_write) = hooks.pause_response_write(COMPACT, b"encrypted_content");
+        let (stopped, listener_stopped) = oneshot::channel();
+        *hooks.callback_listener_stopped.lock().unwrap() = Some(stopped);
+        side.write_u8(b'l').await.unwrap();
+        let (mut socket, _) = upstream_request(upstream, COMPACT).await;
+        let (at_finish, resume, revoked) = pause_finish(server);
+        side.write_u8(b'f').await.unwrap();
+        assert_status(&read_head(&mut client).await.unwrap(), 200);
+        at_finish.await.unwrap();
+        resume.send(()).unwrap();
+        revoked.await.unwrap();
+        server.state.request_shutdown();
+        respond_compact(&mut socket, &large_compact_result()).await;
+
+        writing.await.unwrap();
+        listener_stopped.await.unwrap();
+        assert!(!server.state.lifecycle.admission.has_business_work());
+        side.write_u8(b'r').await.unwrap();
+        resume_write
+            .send(())
+            .expect("admitted callback still has a live writer");
+        assert_eq!(side.read_u8().await.unwrap(), b'z');
         settled(server).await;
         process.stop().await.unwrap();
     });

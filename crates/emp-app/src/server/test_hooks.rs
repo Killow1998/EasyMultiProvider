@@ -50,9 +50,15 @@ mod implementation {
         pub(in crate::server) async fn before_response_receive(&self) {}
 
         #[inline]
-        pub(in crate::server) async fn finish_module_operation(&self, finish: impl FnOnce()) {
-            finish();
+        pub(in crate::server) fn finish_module_operation(
+            &self,
+            finish: impl FnOnce(&mut dyn FnMut()),
+        ) {
+            finish(&mut || {});
         }
+
+        #[inline]
+        pub(in crate::server) fn callback_intake_stopped(&self) {}
 
         #[inline]
         pub(in crate::server) fn stream_handoff(&self, _: bool) {}
@@ -214,6 +220,7 @@ mod implementation {
     pub(crate) struct ServerHooks {
         pub(crate) module_routes: Mutex<Vec<(String, String, u64, String)>>,
         pub(crate) module_operation_finish: Mutex<Option<OperationFinishProbe>>,
+        pub(crate) callback_listener_stopped: Mutex<Option<oneshot::Sender<()>>>,
         pub(in crate::server) report_gate: Mutex<Option<ReportGate>>,
         pub(crate) upgrade_handoff: Mutex<Option<UpgradeHandoffGate>>,
         pub(in crate::server) request: Mutex<Option<RequestProbe>>,
@@ -222,7 +229,7 @@ mod implementation {
         pub(in crate::server) on_stream_close: Mutex<Option<OutputProbe>>,
         pub(in crate::server) output_queued: Mutex<Option<OutputProbe>>,
         pub(in crate::server) response_receive: Mutex<Option<HandlerProbe>>,
-        pub(in crate::server) callback_lock_contended: Mutex<Option<oneshot::Sender<bool>>>,
+        pub(crate) callback_lock_contended: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) price_spawn_failure: Mutex<Option<PriceSpawnFailure>>,
     }
 
@@ -332,16 +339,52 @@ mod implementation {
             }
         }
 
-        pub(in crate::server) async fn finish_module_operation(&self, finish: impl FnOnce()) {
+        pub(in crate::server) fn finish_module_operation(
+            &self,
+            finish: impl FnOnce(&mut dyn FnMut()),
+        ) {
             let gate = self.module_operation_finish.lock().unwrap().take();
             if let Some((entered, release, finished)) = gate {
-                let _ = entered.send(());
-                let _ = release.await;
-                finish();
+                let mut gate = Some((entered, release));
+                finish(&mut || {
+                    let (entered, release) = gate.take().unwrap();
+                    let _ = entered.send(());
+                    tokio::task::block_in_place(|| {
+                        let _ = release.blocking_recv();
+                    });
+                });
                 let _ = finished.send(());
             } else {
-                finish();
+                finish(&mut || {});
             }
+        }
+
+        pub(in crate::server) fn callback_intake_stopped(&self) {
+            if let Some(stopped) = self.callback_listener_stopped.lock().unwrap().take() {
+                let _ = stopped.send(());
+            }
+        }
+
+        #[cfg(unix)]
+        pub(crate) fn pause_response_write(
+            &self,
+            path: &'static str,
+            marker: &'static [u8],
+        ) -> (oneshot::Receiver<Option<Vec<u8>>>, oneshot::Sender<()>) {
+            let (reached, writing) = oneshot::channel();
+            let (resume, release) = oneshot::channel();
+            let (id, _) = oneshot::channel();
+            let probe = RequestProbe {
+                path,
+                id,
+                write: Some(WriteProbe {
+                    trigger: WriteTrigger::Bytes(marker, None),
+                    reached: Some(reached),
+                    release: Some(release),
+                }),
+            };
+            assert!(self.request.lock().unwrap().replace(probe).is_none());
+            (writing, resume)
         }
 
         pub(in crate::server) fn stream_handoff(&self, handed_off: bool) {

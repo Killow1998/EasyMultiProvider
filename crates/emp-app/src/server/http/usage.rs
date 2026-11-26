@@ -3,7 +3,7 @@ use super::{
     management::ManagementSession,
     proxy::RequestAccess,
     raw_head,
-    stream::{BodyOutput, StreamConnection},
+    stream::{BodyOutput, InferencePeer, StreamConnection},
 };
 use crate::{
     api::{calls, usage},
@@ -152,12 +152,11 @@ async fn read_report(
             };
             let socket = socket.expect("report stream socket").0;
             let mut output = BodyOutput::new(
-                socket,
+                InferencePeer::Public(socket),
                 delivery,
                 sender,
                 Some(business),
                 hooks.shared(),
-                None,
             );
             let query = match report.prepare_stream(raw.request(), &state, system_now()) {
                 Ok(query) => query,

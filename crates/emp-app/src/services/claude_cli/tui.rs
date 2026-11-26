@@ -5,7 +5,7 @@ mod terminal;
 mod transcript;
 
 use super::{Cancellation, ClaudeCliCompletion, ClaudeCliError, cancellation_reason, projection};
-use crate::{app::ServerState, services::disconnect::DisconnectMonitor};
+use crate::{app::ServerState, services::disconnect::UpstreamCancel};
 use emp_domain::{Protocol, ResolvedRoute};
 use serde_json::{Value, json};
 use std::{
@@ -61,7 +61,7 @@ pub(super) fn execute<'request, Output: AsMut<super::RequestGuard<'request>>>(
     body: &Value,
     incoming: &BTreeMap<String, String>,
     executable: &emp_codex::installed_cli::InstalledClaudeCli,
-    mut monitor: Option<&mut DisconnectMonitor>,
+    mut monitor: Option<&mut UpstreamCancel<'_>>,
     output: &mut Output,
     mut text: impl FnMut(&mut Output, &str, &str) -> std::io::Result<()>,
 ) -> Result<ClaudeCliCompletion, ClaudeCliError> {

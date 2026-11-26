@@ -1,7 +1,8 @@
 use crate::app::ServerState;
+use crate::modules::callbacks::CallbackCancel;
 use crate::services::catalog::response_catalog_etag;
 use crate::services::disconnect::DisconnectMonitor;
-use crate::services::disconnect::DisconnectRace;
+use crate::services::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::services::request_outcome::RequestGuard;
 use emp_domain::ResolvedRoute;
 use emp_router::ProjectionIds;
@@ -38,7 +39,7 @@ pub(crate) async fn open_stream(
     body: &Value,
     incoming: &BTreeMap<String, String>,
     ids: &ProjectionIds,
-    monitor: Option<&mut DisconnectMonitor>,
+    monitor: Option<&mut UpstreamCancel<'_>>,
     usage: &mut RequestGuard<'_>,
 ) -> Result<Option<NativeStream>, NativeHttpError> {
     let result = {
@@ -65,7 +66,7 @@ pub(crate) async fn open_stream(
                 Ok(headers.headers)
             },
         );
-        crate::services::disconnect::race(monitor, open).await
+        UpstreamCancel::race(monitor, open).await
     };
     let result = match result {
         DisconnectRace::Ready(result) => result,
@@ -94,37 +95,16 @@ pub(crate) fn record_open_disconnect(usage: &mut RequestGuard<'_>, monitor: &Dis
     }
 }
 
-pub(crate) fn complete(
+pub(crate) fn buffered(
     state: &ServerState,
     route: &ResolvedRoute,
     config: &Value,
     body: &Value,
     incoming: &BTreeMap<String, String>,
-    monitor: Option<&mut DisconnectMonitor>,
+    compact: bool,
+    cancel: Option<&CallbackCancel>,
 ) -> Option<Result<NativeCompleteResponse, NativeHttpError>> {
-    buffered(state, route, config, body, incoming, "responses", monitor)
-}
-
-pub(crate) fn compact(
-    state: &ServerState,
-    route: &ResolvedRoute,
-    config: &Value,
-    body: &Value,
-    incoming: &BTreeMap<String, String>,
-    monitor: Option<&mut DisconnectMonitor>,
-) -> Option<Result<NativeCompleteResponse, NativeHttpError>> {
-    buffered(state, route, config, body, incoming, "compact", monitor)
-}
-
-fn buffered(
-    state: &ServerState,
-    route: &ResolvedRoute,
-    config: &Value,
-    body: &Value,
-    incoming: &BTreeMap<String, String>,
-    operation: &str,
-    monitor: Option<&mut DisconnectMonitor>,
-) -> Option<Result<NativeCompleteResponse, NativeHttpError>> {
+    let operation = if compact { "compact" } else { "responses" };
     let mut usage = RequestGuard::new(state, route, body, incoming, None, operation);
     let result = {
         let receipt = Mutex::new(&mut usage);
@@ -143,7 +123,7 @@ fn buffered(
             Ok(headers.headers)
         };
         let execute = async {
-            if operation == "compact" {
+            if compact {
                 router
                     .execute_compact(
                         route,
@@ -164,7 +144,8 @@ fn buffered(
                     .await
             }
         };
-        crate::services::disconnect::raced(&state.backend.transport.runtime, monitor, execute)
+        let mut cancel = cancel.cloned().map(UpstreamCancel::Callback);
+        UpstreamCancel::raced(&state.backend.transport.runtime, cancel.as_mut(), execute)
     };
     let DisconnectRace::Ready(result) = result else {
         usage.disconnected_before_delivery();
@@ -176,7 +157,7 @@ fn buffered(
             usage.upstream_observation(&result.observation);
             if let Ok(value) = serde_json::from_slice::<Value>(&result.body) {
                 usage.observe(&value);
-                if operation == "responses" {
+                if !compact {
                     crate::services::context::record_event(
                         state,
                         route,
@@ -190,7 +171,7 @@ fn buffered(
         }
         Err(mut error) => {
             usage.native_error(&error);
-            if operation == "responses" {
+            if !compact {
                 crate::services::context::record_event(
                     state,
                     route,

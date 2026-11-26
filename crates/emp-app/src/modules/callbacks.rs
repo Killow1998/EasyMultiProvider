@@ -51,21 +51,24 @@ pub(crate) struct AdmittedOperation {
     pub(crate) business: BusinessToken,
     pub(crate) identity: CallerDelegation,
     pub(crate) work: Arc<RequestPermit>,
-    pub(crate) cancellation: CallbackCancellation,
+    pub(crate) cancellation: CallbackCancel,
 }
 
 #[derive(Clone)]
-pub(crate) struct CallbackCancellation {
+pub(crate) struct CallbackCancel {
     parent: ForwardSignal,
     generation: watch::Receiver<bool>,
+    cutoff: watch::Receiver<()>,
 }
 
-impl CallbackCancellation {
+impl CallbackCancel {
     pub(crate) async fn cancelled(&self) {
         let mut generation = self.generation.clone();
+        let mut cutoff = self.cutoff.clone();
         tokio::select! {
             _ = self.parent.cancelled() => {},
             _ = generation.wait_for(|closed| *closed) => {},
+            _ = cutoff.changed() => {},
         }
     }
 }
@@ -101,13 +104,20 @@ impl CallbackHost {
         }
     }
 
-    pub(crate) fn admit(&self, request: Request<'_>) -> Result<AdmittedOperation, u16> {
+    pub(crate) fn admit(
+        &self,
+        request: Request<'_>,
+        cutoff: watch::Receiver<()>,
+        hooks: &crate::server::ServerHooks,
+    ) -> Result<AdmittedOperation, u16> {
         let bearer = (request.header_count("Authorization") == 1)
             .then(|| request.header("Authorization"))
             .flatten()
             .and_then(|header| header.strip_prefix("Bearer "))
             .ok_or(401_u16)?;
-        let generations = self.generations.lock().expect("callback generations");
+        let generations = hooks
+            .lock_callback_delegations(&self.generations)
+            .expect("callback generations");
         let generation = generations
             .iter()
             .find_map(|(key, generation)| {
@@ -123,9 +133,10 @@ impl CallbackHost {
             business: operation.lease.connection.admit_callback(),
             identity: operation.identity.clone(),
             work: operation.lease.work.clone(),
-            cancellation: CallbackCancellation {
+            cancellation: CallbackCancel {
                 parent: operation.parent.clone(),
                 generation: generation.disconnected.clone(),
+                cutoff,
             },
         })
     }
@@ -169,7 +180,7 @@ impl GenerationCallbacks {
 }
 
 impl OperationRef {
-    pub(crate) fn finish(&mut self, delivered: bool) {
+    pub(crate) fn finish(&mut self, delivered: bool, before_revoke: impl FnOnce()) {
         let Some(business) = self.business.take() else {
             return;
         };
@@ -182,6 +193,7 @@ impl OperationRef {
             self.parent.cancel(ForwardCancellation::Peer);
         }
         let removed = business.finish_with(|| {
+            before_revoke();
             generations
                 .get_mut(&self.generation.bearer)?
                 .operations
@@ -194,6 +206,6 @@ impl OperationRef {
 
 impl Drop for OperationRef {
     fn drop(&mut self) {
-        self.finish(false);
+        self.finish(false, || {});
     }
 }

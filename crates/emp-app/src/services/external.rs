@@ -1,5 +1,6 @@
 use crate::app::ServerState;
-use crate::services::disconnect::{DisconnectMonitor, DisconnectRace, race};
+use crate::modules::callbacks::CallbackCancel;
+use crate::services::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::services::providers::save_learned_protocol;
 use crate::services::request_outcome::RequestGuard;
 use emp_domain::{ResolvedRoute, RouteResolutionError};
@@ -24,7 +25,7 @@ pub(crate) fn complete(
     body: &Value,
     incoming: &BTreeMap<String, String>,
     ids: &ProjectionIds,
-    monitor: Option<&mut DisconnectMonitor>,
+    cancel: Option<&CallbackCancel>,
 ) -> Result<CompleteResponse, ExternalRequestError> {
     let started = Instant::now();
     let router = ExternalRouter::new(
@@ -36,8 +37,9 @@ pub(crate) fn complete(
     let mut outcome =
         RequestGuard::new(state, route, body, incoming, None, "responses").started_at(started);
     let execution = Execution { state, route, body };
+    let mut cancel = cancel.cloned().map(UpstreamCancel::Callback);
     let (result, candidate) = state.backend.transport.runtime.block_on(execution.run(
-        monitor,
+        cancel.as_mut(),
         &mut outcome,
         |candidate| async move {
             router
@@ -62,7 +64,7 @@ pub(crate) async fn open_stream(
     body: &Value,
     incoming: &BTreeMap<String, String>,
     ids: &ProjectionIds,
-    monitor: Option<&mut DisconnectMonitor>,
+    monitor: Option<&mut UpstreamCancel<'_>>,
     outcome: &mut RequestGuard<'_>,
 ) -> Result<(ExternalStream, ResolvedRoute), ExternalRequestError> {
     let router = ExternalRouter::new(
@@ -87,7 +89,7 @@ struct Execution<'a> {
 impl Execution<'_> {
     async fn run<T, F: Future<Output = Result<T, RouterError>>>(
         &self,
-        mut monitor: Option<&mut DisconnectMonitor>,
+        mut monitor: Option<&mut UpstreamCancel<'_>>,
         outcome: &mut RequestGuard<'_>,
         mut request: impl FnMut(ResolvedRoute) -> F,
     ) -> Result<(T, ResolvedRoute), ExternalRequestError> {
@@ -100,13 +102,16 @@ impl Execution<'_> {
             outcome.candidate(&candidate);
             for attempt in 0..3 {
                 outcome.dispatch();
-                let result = match race(monitor.as_deref_mut(), request(candidate.clone())).await {
-                    DisconnectRace::Ready(result) => result,
-                    DisconnectRace::Disconnected => {
-                        outcome.disconnected_before_delivery();
-                        return Err(ExternalRequestError::Disconnected);
-                    }
-                };
+                let result =
+                    match UpstreamCancel::race(monitor.as_deref_mut(), request(candidate.clone()))
+                        .await
+                    {
+                        DisconnectRace::Ready(result) => result,
+                        DisconnectRace::Disconnected => {
+                            outcome.disconnected_before_delivery();
+                            return Err(ExternalRequestError::Disconnected);
+                        }
+                    };
                 let error = match result {
                     Ok(result) => return Ok((result, candidate)),
                     Err(error) => error,
@@ -127,7 +132,8 @@ impl Execution<'_> {
                         continue 'candidate;
                     }
                     if matches!(
-                        race(monitor.as_deref_mut(), tokio::time::sleep(delay)).await,
+                        UpstreamCancel::race(monitor.as_deref_mut(), tokio::time::sleep(delay))
+                            .await,
                         DisconnectRace::Disconnected
                     ) {
                         outcome.disconnected_before_delivery();

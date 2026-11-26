@@ -74,7 +74,7 @@ pub(crate) fn prepare_destination_context(
     route: &ResolvedRoute,
     body: Value,
     incoming: &BTreeMap<String, String>,
-    mut monitor: Option<&mut crate::services::disconnect::DisconnectMonitor>,
+    mut monitor: Option<&mut crate::services::disconnect::UpstreamCancel<'_>>,
 ) -> Result<Value, DestinationPrepareError> {
     if route.dialect == emp_domain::Dialect::CodexNative {
         if body.get("previous_response_id").is_none_or(Value::is_null)

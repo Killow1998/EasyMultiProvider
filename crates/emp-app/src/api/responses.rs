@@ -24,6 +24,15 @@ use emp_state::{config::LearnedProtocol, observed_at_now};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub(super) fn recursive_callback() -> InferenceOutcome {
+    HttpReply::error(
+        403,
+        "An Aero role must use an EMP model source.",
+        Some("aero_recursive_route"),
+    )
+    .into()
+}
+
 pub(crate) fn execute<'a>(
     downstream: &mut BodyOutput<'a>,
     request: Request<'_>,
@@ -41,6 +50,9 @@ pub(crate) fn execute<'a>(
     let incoming = observation.headers(incoming);
     observation.phase(Phase::ResolveRoute);
     if let Some(config) = crate::api::aero::selected_config(state, &body) {
+        if downstream.callback_cancel().is_some() {
+            return recursive_callback();
+        }
         return crate::api::aero::relay(
             downstream,
             state,
@@ -91,7 +103,7 @@ pub(crate) fn execute<'a>(
     let body = match ContextPreparation::begin(state, &route, &incoming, observation).prepare(
         body,
         observation,
-        || downstream.disconnect().ok(),
+        || downstream.upstream_cancel(),
     ) {
         Ok(body) => body,
         Err(error) => {
@@ -132,26 +144,20 @@ pub(crate) fn execute<'a>(
         }
         .into();
     }
-    let mut monitor = downstream.callback_disconnect();
+    let cancel = downstream.callback_cancel();
     if native {
-        return native::complete(state, &route, &config, &body, &incoming, monitor.as_mut())
+        return native::buffered(state, &route, &config, &body, &incoming, false, cancel)
             .map_or(InferenceOutcome::Closed, |result| {
                 crate::api::native_response::complete_response(result).into()
             });
     }
-    let result = match crate::services::external::complete(
-        state,
-        &route,
-        &body,
-        &incoming,
-        &ids,
-        monitor.as_mut(),
-    ) {
-        Ok(result) => result,
-        Err(error) => {
-            return crate::api::failure_response::external_complete_error(error).into();
-        }
-    };
+    let result =
+        match crate::services::external::complete(state, &route, &body, &incoming, &ids, cancel) {
+            Ok(result) => result,
+            Err(error) => {
+                return crate::api::failure_response::external_complete_error(error).into();
+            }
+        };
     let body = match serde_json::to_vec(&result.body) {
         Ok(body) => body,
         Err(_) => {
@@ -187,7 +193,7 @@ fn execute_compaction<'a>(
     .started_at(started);
     let (compacted, candidate) = if crate::services::claude_cli::selected(route) {
         let summary_body = crate::services::compaction::compaction_summary_body(body);
-        let mut monitor = downstream.disconnect();
+        let mut monitor = downstream.upstream_cancel();
         usage.track_route();
         match crate::services::claude_cli::execute_complete(
             state,
@@ -237,7 +243,7 @@ fn execute_compaction<'a>(
             }
         }
     } else {
-        let mut monitor = downstream.disconnect();
+        let mut monitor = downstream.upstream_cancel();
         match external_compaction_response(
             state,
             route,
@@ -279,7 +285,7 @@ fn execute_claude<'a>(
     stream_requested: bool,
 ) -> ModelOutcome {
     let started = std::time::Instant::now();
-    let mut monitor = downstream.disconnect();
+    let mut monitor = downstream.upstream_cancel();
     let usage = crate::services::request_outcome::RequestGuard::new(
         state,
         route,

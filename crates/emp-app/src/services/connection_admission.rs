@@ -419,6 +419,16 @@ impl Drop for ConnectionSlot {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    impl ConnectionAdmission {
+        pub(crate) fn request_handoff_locked(&self) -> bool {
+            matches!(
+                self.requests.state.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        }
+    }
+
     #[test]
     fn adaptive_pool_expands_by_growth_step_and_reuses_released_capacity() {
         let pool = Arc::new(AdaptiveSlotPool::new(

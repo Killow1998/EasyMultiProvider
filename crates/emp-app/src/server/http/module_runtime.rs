@@ -48,7 +48,6 @@ use tokio::{
 
 const UNAVAILABLE: EntryError = EntryError::Json(503, "module data endpoint is unavailable", None);
 const BAD_GATEWAY: EntryError = EntryError::Json(502, "module data request failed", None);
-const CORE_REQUEST_PREFIXES: &[&str] = &["x-emp-", "x-aero-", "x-forwarded-", "sec-fetch-"];
 const CORE_REQUEST_HEADERS: &[&str] = &[
     "authorization",
     "content-length",
@@ -174,7 +173,7 @@ async fn dispatch(
             .expect("module operation")
             .take()
     {
-        operation.finish(false);
+        operation.finish(false, || {});
     }
     result
 }
@@ -204,9 +203,9 @@ async fn forward(
     parts.extensions.clear();
     strip_headers(&mut parts.headers, |name| {
         CORE_REQUEST_HEADERS.contains(&name)
-            || CORE_REQUEST_PREFIXES
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
+            || core_reserved_header(name)
+            || name.starts_with("x-forwarded-")
+            || name.starts_with("sec-fetch-")
     });
     parts.headers.insert(
         header::HOST,
@@ -385,7 +384,8 @@ async fn forward(
     }
     let length = response_length(&parts.headers)?;
     strip_headers(&mut parts.headers, |name| {
-        name.starts_with("access-control-")
+        core_reserved_header(name)
+            || name.starts_with("access-control-")
             || matches!(
                 name,
                 "content-length" | "set-cookie" | "set-cookie2" | "location" | "refresh"
@@ -435,6 +435,10 @@ fn response_length(headers: &HeaderMap) -> Result<Option<u64>, EntryError> {
         }
     }
     length.map(Some).ok_or(BAD_GATEWAY)
+}
+
+fn core_reserved_header(name: &str) -> bool {
+    name.starts_with("x-emp-") || name.starts_with("x-aero-")
 }
 
 fn strip_headers(headers: &mut HeaderMap, exclude: impl Fn(&str) -> bool) {

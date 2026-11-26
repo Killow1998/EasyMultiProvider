@@ -28,6 +28,9 @@ pub(crate) fn execute(
     observation.phase(Phase::ResolveRoute);
     let incoming = observation.headers(request.incoming());
     if let Some(config) = crate::api::aero::selected_config(state, &body) {
+        if downstream.callback_cancel().is_some() {
+            return crate::api::responses::recursive_callback();
+        }
         return crate::api::aero::relay(
             downstream,
             state,
@@ -57,7 +60,7 @@ pub(crate) fn execute(
     let body = match ContextPreparation::begin(state, &route, &incoming, observation).prepare(
         body,
         observation,
-        || downstream.disconnect().ok(),
+        || downstream.upstream_cancel(),
     ) {
         Ok(body) => body,
         Err(error) => {
@@ -66,13 +69,14 @@ pub(crate) fn execute(
     };
     observation.phase(Phase::Execute);
     if route.dialect == emp_domain::Dialect::CodexNative {
-        return native::compact(
+        return native::buffered(
             state,
             &route,
             &config,
             &body,
             &incoming,
-            downstream.callback_disconnect().as_mut(),
+            true,
+            downstream.callback_cancel(),
         )
         .map_or(InferenceOutcome::Closed, |result| {
             crate::api::native_response::complete_response(result).into()
@@ -91,7 +95,7 @@ pub(crate) fn execute(
     let mut usage = crate::services::request_outcome::RequestGuard::deferred(
         state, &route, &body, &incoming, None, "compact",
     );
-    let mut monitor = downstream.disconnect().ok();
+    let mut monitor = downstream.upstream_cancel();
     let (compacted, candidate) = match external_compaction_response(
         state,
         &route,

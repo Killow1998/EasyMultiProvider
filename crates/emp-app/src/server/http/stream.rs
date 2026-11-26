@@ -1,6 +1,8 @@
 use crate::{
     http::response::status_text,
+    modules::callbacks::CallbackCancel,
     server::{
+        disconnect::{DisconnectMonitor, UpstreamCancel},
         http::error::response_head,
         test_hooks::{ServerHooksHandle, WriteHook},
     },
@@ -125,8 +127,14 @@ impl Delivery {
     }
 }
 
+#[derive(Clone)]
+pub(in crate::server) enum InferencePeer {
+    Public(Arc<TcpStream>),
+    Callback(CallbackCancel),
+}
+
 pub(crate) struct BodyOutput<'a> {
-    socket: Arc<TcpStream>,
+    peer: InferencePeer,
     delivery: Arc<Delivery>,
     response: Option<oneshot::Sender<Response>>,
     stream: Option<StreamFrames>,
@@ -134,8 +142,6 @@ pub(crate) struct BodyOutput<'a> {
     after_handoff: Option<Box<dyn FnOnce() + Send + 'a>>,
     request_activity: Option<RequestGuard<'a>>,
     frame_pending: bool,
-    pub(in crate::server) callback_cancellation:
-        Option<crate::modules::callbacks::CallbackCancellation>,
     hooks: ServerHooksHandle,
 }
 
@@ -156,15 +162,14 @@ impl ResponseWork {
 
 impl<'a> BodyOutput<'a> {
     pub(super) fn new(
-        socket: Arc<TcpStream>,
+        peer: InferencePeer,
         delivery: Arc<Delivery>,
         response: oneshot::Sender<Response>,
         business: Option<BusinessToken>,
         hooks: ServerHooksHandle,
-        callback_cancellation: Option<crate::modules::callbacks::CallbackCancellation>,
     ) -> Self {
         Self {
-            socket,
+            peer,
             delivery,
             response: Some(response),
             stream: None,
@@ -172,22 +177,31 @@ impl<'a> BodyOutput<'a> {
             after_handoff: None,
             request_activity: None,
             frame_pending: false,
-            callback_cancellation,
             hooks,
         }
     }
 
-    pub(crate) fn socket(&self) -> &TcpStream {
-        &self.socket
+    pub(crate) fn disconnect(&self) -> io::Result<DisconnectMonitor> {
+        let InferencePeer::Public(socket) = &self.peer else {
+            unreachable!("private callbacks use process-local cancellation");
+        };
+        DisconnectMonitor::start(socket)
     }
 
-    pub(crate) fn callback_disconnect(
-        &self,
-    ) -> Option<crate::server::disconnect::DisconnectMonitor> {
-        self.callback_cancellation
-            .is_some()
-            .then(|| self.disconnect().ok())
-            .flatten()
+    pub(crate) fn callback_cancel(&self) -> Option<&CallbackCancel> {
+        match &self.peer {
+            InferencePeer::Public(_) => None,
+            InferencePeer::Callback(cancel) => Some(cancel),
+        }
+    }
+
+    pub(crate) fn upstream_cancel(&self) -> Option<UpstreamCancel<'static>> {
+        match &self.peer {
+            InferencePeer::Public(socket) => DisconnectMonitor::start(socket)
+                .ok()
+                .map(UpstreamCancel::HttpPeer),
+            InferencePeer::Callback(cancel) => Some(UpstreamCancel::Callback(cancel.clone())),
+        }
     }
 
     pub(crate) fn delegate(

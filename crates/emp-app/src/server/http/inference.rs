@@ -3,7 +3,7 @@ use super::{
     error::{EntryError, HttpReply, no_response},
     proxy::{AdmittedCallback, RequestAccess, request_source, require_proxy},
     raw_head,
-    stream::{BodyOutput, StreamConnection},
+    stream::{BodyOutput, InferencePeer, StreamConnection},
 };
 use crate::{
     api::{compact, decisions, images, responses, search},
@@ -12,7 +12,6 @@ use crate::{
         auth::same_origin,
         request::{Request, RequestMethod},
     },
-    modules::callbacks::CallbackCancellation,
     server::{connection::ConnectionContext, run_blocking},
     services::observation::request::{Phase, RequestObservation},
     util::system_now,
@@ -26,7 +25,7 @@ use axum::{
 };
 use serde_json::Value;
 use std::{
-    net::{SocketAddr, TcpStream},
+    net::SocketAddr,
     sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::oneshot;
@@ -190,11 +189,10 @@ fn inference_routes(
 }
 
 pub(in crate::server) struct InferenceConnection {
-    pub(in crate::server) socket: Arc<TcpStream>,
+    pub(in crate::server) peer: InferencePeer,
     pub(in crate::server) stream: Arc<StreamConnection>,
     pub(in crate::server) model: Mutex<Option<RequestObservation>>,
     pub(in crate::server) receipt: OnceLock<BufferedReceipt>,
-    pub(in crate::server) callback_cancellation: Option<CallbackCancellation>,
 }
 
 pub(in crate::server) enum BufferedReceipt {
@@ -238,7 +236,8 @@ async fn submit(
         .extensions()
         .get::<AdmittedCallback>()
         .map(|call| call.identity.clone());
-    let lease = if inference.callback_cancellation.is_none() {
+    let callback = matches!(inference.peer, InferencePeer::Callback(_));
+    let lease = if !callback {
         context.aero_call_lease()
     } else {
         None
@@ -274,7 +273,7 @@ async fn submit(
         let state = state.clone();
         let inference = inference.clone();
         move |business| {
-            let (business, _callback_work) = if inference.callback_cancellation.is_some() {
+            let (business, _callback_work) = if callback {
                 (None, Some(business))
             } else {
                 (Some(business), None)
@@ -284,12 +283,11 @@ async fn submit(
             request.source = Some(&source);
             request.observation_id = context.request_id();
             let mut sink = BodyOutput::new(
-                inference.socket.clone(),
+                inference.peer.clone(),
                 delivery,
                 sender,
                 business,
                 state.lifecycle.test_hooks.shared(),
-                inference.callback_cancellation.clone(),
             );
             let reply = route.execute(&mut sink, request, body, &state, observation.as_mut());
             let _ = sink.finish(|| match reply {

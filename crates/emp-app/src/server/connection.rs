@@ -7,7 +7,7 @@ use super::{
         error::{BufferedResponse, EntryError, EntryWire},
         inference::{BufferedReceipt, InferenceConnection, InferenceRoute},
         proxy::{AdmittedCallback, ConnectionIntake, RequestAccess},
-        stream::{Flushed, StreamConnection},
+        stream::{Flushed, InferencePeer, StreamConnection},
         usage, websocket,
     },
     run_blocking, take_business,
@@ -65,7 +65,7 @@ struct HttpRequestContext {
 
 pub(super) enum HttpIntake {
     Public(ConnectionIntake),
-    Callback(OwnedSemaphorePermit),
+    Callback(OwnedSemaphorePermit, watch::Receiver<()>),
 }
 
 type UpgradeSession = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -247,7 +247,7 @@ pub(super) async fn drive_http(
         let _ = run_blocking(move || observation.failure("socket_setup_failed")).await;
         return;
     }
-    let callback = matches!(intake, HttpIntake::Callback(_));
+    let callback = matches!(intake, HttpIntake::Callback(..));
     let head = GuardedHead::read(
         &mut io,
         accepted + REQUEST_HEAD_DEADLINE,
@@ -269,7 +269,7 @@ pub(super) async fn drive_http(
             };
             (permit, delegation, None)
         }
-        HttpIntake::Callback(head_permit) => {
+        HttpIntake::Callback(head_permit, cutoff) => {
             drop(head_permit);
             let Some(request) = request else {
                 return reject_head(io, observation, head.err().expect("invalid head")).await;
@@ -289,7 +289,7 @@ pub(super) async fn drive_http(
                 identity,
                 work,
                 cancellation,
-            } = match callbacks.admit(request) {
+            } = match callbacks.admit(request, cutoff, &state.lifecycle.test_hooks) {
                 Ok(admitted) => admitted,
                 Err(status) => {
                     return reject_head(
@@ -335,7 +335,7 @@ pub(super) async fn drive_http(
     if !callback {
         crate::services::runtime::codex_contacted(request, &state);
     }
-    let socket = if watch_report || inference || responses_upgrade {
+    let socket = if !callback && (watch_report || inference || responses_upgrade) {
         match io.probe() {
             Ok(socket) => Some(socket),
             Err(_) if streaming => {
@@ -351,11 +351,13 @@ pub(super) async fn drive_http(
     let (inference, report_socket, websocket_probe) = if inference {
         (
             Some(Arc::new(InferenceConnection {
-                socket: Arc::new(socket.expect("inference socket")),
+                peer: match &cancellation {
+                    Some(cancel) => InferencePeer::Callback(cancel.clone()),
+                    None => InferencePeer::Public(Arc::new(socket.expect("inference socket"))),
+                },
                 stream: stream.as_ref().expect("inference stream").clone(),
                 model: Mutex::new(observation.model.take()),
                 receipt: OnceLock::new(),
-                callback_cancellation: cancellation.clone(),
             })),
             None,
             None,
@@ -388,7 +390,8 @@ pub(super) async fn drive_http(
         Some(http_context),
     );
     if let Some(cancellation) = cancellation {
-        super::drive_until_cancelled(io, cancellation.cancelled(), drive).await;
+        io.drive_until_cancelled(cancellation.cancelled(), drive)
+            .await;
     } else {
         drive.await;
     }
@@ -710,8 +713,9 @@ async fn drive_connection(
                 .0
                 .control
                 .test_hooks
-                .finish_module_operation(|| operation.finish(delivered))
-                .await;
+                .finish_module_operation(|before_revoke| {
+                    operation.finish(delivered, before_revoke)
+                });
         }
     }
     let upgrade = context

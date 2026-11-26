@@ -4,7 +4,7 @@ use crate::api::failure_response::{
     websocket_router_error_for_route,
 };
 use crate::app::ServerState;
-use crate::services::disconnect::DisconnectRace;
+use crate::services::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::services::events::{stream_event_activity, terminal_stream_event};
 use crate::services::providers::save_learned_protocol;
 use crate::services::{native, request_outcome::RequestGuard};
@@ -37,7 +37,7 @@ pub(super) async fn serve_native(
         request_body,
         request_headers,
         ids,
-        Some(monitor),
+        Some(&mut UpstreamCancel::WebSocketPeer(monitor)),
         usage,
     )
     .await
@@ -140,7 +140,7 @@ pub(super) async fn serve_external(
         request_body,
         request_headers,
         ids,
-        Some(monitor),
+        Some(&mut UpstreamCancel::WebSocketPeer(monitor)),
         usage,
     )
     .await

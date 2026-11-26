@@ -42,9 +42,25 @@ impl ConnectionIo {
         SockRef::from(&*self.stream()).try_clone().map(Into::into)
     }
 
-    pub(super) fn cancel(&self) {
+    fn cancel(&self) {
         let _ = SockRef::from(&*self.stream()).shutdown(Shutdown::Both);
         self.write_hook.cancel();
+    }
+
+    pub(super) async fn drive_until_cancelled<F: Future<Output = ()>>(
+        self,
+        cancelled: impl Future,
+        drive: F,
+    ) {
+        tokio::pin!(drive);
+        tokio::select! {
+            biased;
+            _ = cancelled => {
+                self.cancel();
+                drive.await;
+            }
+            () = &mut drive => {}
+        }
     }
 }
 

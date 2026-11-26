@@ -16,7 +16,7 @@ mod projection;
 pub(crate) mod tui;
 
 use crate::app::ServerState;
-use crate::services::disconnect::{DisconnectMonitor, DisconnectRace};
+use crate::services::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::services::request_outcome::RequestGuard;
 use emp_domain::ResolvedRoute;
 use emp_router::CompleteResponse;
@@ -55,7 +55,7 @@ pub(crate) fn execute_complete<'request, Output: AsMut<RequestGuard<'request>>>(
     route: &ResolvedRoute,
     body: &Value,
     incoming: &BTreeMap<String, String>,
-    monitor: Option<&mut DisconnectMonitor>,
+    monitor: Option<&mut UpstreamCancel<'_>>,
     output: &mut Output,
     text: impl FnMut(&mut Output, &str, &str) -> std::io::Result<()>,
 ) -> Result<ClaudeCliCompletion, ClaudeCliError> {
@@ -103,18 +103,16 @@ pub(crate) fn execute_complete<'request, Output: AsMut<RequestGuard<'request>>>(
 
 fn cancellation_reason(
     state: &ServerState,
-    monitor: &mut Option<&mut DisconnectMonitor>,
+    monitor: &mut Option<&mut UpstreamCancel<'_>>,
 ) -> Option<process::CancellationReason> {
     if state.lifecycle.shutdown.load(Ordering::Acquire) {
         return Some(process::CancellationReason::ServerShutdown);
     }
     monitor.as_deref_mut().and_then(|monitor| {
         matches!(
-            state
-                .backend
-                .transport
-                .runtime
-                .block_on(async { monitor.race(tokio::time::sleep(CHILD_POLL)).await }),
+            state.backend.transport.runtime.block_on(async {
+                UpstreamCancel::race(Some(monitor), tokio::time::sleep(CHILD_POLL)).await
+            }),
             DisconnectRace::Disconnected
         )
         .then(|| {
@@ -140,7 +138,7 @@ fn verify_local_subscription(
     temp: &std::path::Path,
     working_directory: &std::path::Path,
     cancelled: &Cancellation,
-    monitor: &mut Option<&mut DisconnectMonitor>,
+    monitor: &mut Option<&mut UpstreamCancel<'_>>,
 ) -> Result<Option<String>, ClaudeCliError> {
     let command = process::auth_status_command(process::LocalCommandConfig {
         executable: &executable.executable,

@@ -36,7 +36,7 @@ pub(crate) fn execute_summary_request(
     body: &Value,
     incoming: &BTreeMap<String, String>,
     ids: &ProjectionIds,
-    monitor: Option<&mut crate::services::disconnect::DisconnectMonitor>,
+    monitor: Option<&mut crate::services::disconnect::UpstreamCancel<'_>>,
     usage: &mut crate::services::request_outcome::RequestGuard<'_>,
 ) -> Result<(CompleteResponse, ResolvedRoute), SummaryExecutionError> {
     if crate::services::claude_cli::selected(route) {
@@ -67,7 +67,7 @@ pub(crate) fn execute_summary_request(
     .with_gemini_signatures(state.backend.transport.gemini_signatures.clone());
     usage.candidate(route);
     usage.dispatch();
-    match crate::services::disconnect::raced(
+    match crate::services::disconnect::UpstreamCancel::raced(
         &state.backend.transport.runtime,
         monitor,
         router.execute_complete(route, body, incoming, ids),
@@ -199,7 +199,7 @@ pub(crate) fn external_compaction_response(
     body: &Value,
     incoming: &BTreeMap<String, String>,
     ids: &ProjectionIds,
-    mut monitor: Option<&mut crate::services::disconnect::DisconnectMonitor>,
+    mut monitor: Option<&mut crate::services::disconnect::UpstreamCancel<'_>>,
     usage: &mut crate::services::request_outcome::RequestGuard<'_>,
 ) -> Result<(Value, ResolvedRoute), CompactionError> {
     let summary_body = compaction_summary_body(body);
