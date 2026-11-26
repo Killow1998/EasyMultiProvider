@@ -413,12 +413,8 @@ async fn serve(mut client: Socket, initialize: Arc<Initialize>, control: std::ne
         .await
         .unwrap();
     let (mut input, mut output) = client.split();
-    tokio::select! {
-        result = input.read_u8() => {
-            assert!(result.is_err_and(|error| matches!(error.kind(),
-                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset)));
-            let _ = side.write_all(b"x").await;
-        }
+    let closed = tokio::select! {
+        result = input.read_u8() => result,
         _ = async {
             if target == "/stream" {
                 output.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nf\r\ndata: \"first\"\n\n\r\n").await?;
@@ -440,6 +436,14 @@ async fn serve(mut client: Socket, initialize: Arc<Initialize>, control: std::ne
                 tokio::io::copy(&mut callback, &mut output).await?;
             }
             Ok::<_, io::Error>(())
-        } => {}
-    }
+        } => {
+            let _ = output.shutdown().await;
+            input.read_u8().await
+        }
+    };
+    assert!(closed.is_err_and(|error| matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+    )));
+    let _ = side.write_all(b"x").await;
 }
