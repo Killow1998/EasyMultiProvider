@@ -129,8 +129,8 @@ impl HookOperation {
         input: impl FnOnce() -> Value,
         mut claim: impl FnMut(&ActiveModule, T) -> Result<Option<R>, ()>,
     ) -> Result<Option<R>, ()> {
-        let local = phase.local_budget().map(|budget| Instant::now() + budget);
-        let deadline = self.deadline.into_iter().chain(local).min();
+        let local = Instant::now() + phase.local_budget();
+        let deadline = Some(self.deadline.map_or(local, |parent| parent.min(local)));
         let mut input = Some(input);
         let mut params = Value::Null;
         for module in self

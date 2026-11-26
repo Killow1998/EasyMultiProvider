@@ -14,6 +14,24 @@ pub(super) struct CatalogRefreshState {
     queue: Mutex<QueueState>,
     wake: Condvar,
     poll_gate: Mutex<()>,
+    publication: Mutex<()>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CatalogTicket(u64);
+
+pub(super) struct PublicationSlot<'a> {
+    state: &'a CatalogRefreshState,
+    ticket: CatalogTicket,
+    _guard: MutexGuard<'a, ()>,
+}
+
+impl PublicationSlot<'_> {
+    pub(super) fn succeeded(self) {
+        if let Ok(mut queue) = self.state.queue.lock() {
+            queue.publication_done = queue.publication_done.max(self.ticket.0);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -21,7 +39,10 @@ struct QueueState {
     pending: bool,
     force: bool,
     running: bool,
-    catalog_publication_pending: bool,
+    /// Bumped after every source change that the generated catalog must pick up.
+    publication_requested: u64,
+    /// Highest request number whose publication reached disk.
+    publication_done: u64,
     account_generations: BTreeMap<String, u64>,
     polls: BTreeMap<String, PollState>,
 }
@@ -53,7 +74,7 @@ impl CatalogRefreshState {
             let generation = queue.account_generations.entry(id.to_owned()).or_default();
             *generation = generation.wrapping_add(1);
             queue.polls.remove(id);
-            queue.catalog_publication_pending = true;
+            queue.publication_requested += 1;
             queue.pending = true;
             self.wake.notify_one();
         }
@@ -109,22 +130,39 @@ impl CatalogRefreshState {
         }
     }
 
+    /// Call after the source change is on disk, so any publication that starts
+    /// later reads it.
     pub(super) fn mark_catalog_publication_pending(&self) {
         if let Ok(mut queue) = self.queue.lock() {
-            queue.catalog_publication_pending = true;
+            queue.publication_requested += 1;
         }
     }
 
     pub(super) fn catalog_publication_pending(&self) -> bool {
         self.queue
             .lock()
-            .is_ok_and(|queue| queue.catalog_publication_pending)
+            .is_ok_and(|queue| queue.publication_requested > queue.publication_done)
     }
 
-    pub(super) fn catalog_publication_succeeded(&self) {
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.catalog_publication_pending = false;
-        }
+    /// Start a publication before reading any source. The ticket covers every
+    /// change marked so far; failing to finish leaves the publication pending.
+    pub(super) fn begin_catalog_publication(&self) -> Option<CatalogTicket> {
+        let mut queue = self.queue.lock().ok()?;
+        queue.publication_requested += 1;
+        Some(CatalogTicket(queue.publication_requested))
+    }
+
+    /// Serializes the compare-and-write of the generated catalog. Returns
+    /// `None` when a publication with a newer ticket already reached disk, so
+    /// this one must not overwrite it.
+    pub(super) fn publication_slot(&self, ticket: CatalogTicket) -> Option<PublicationSlot<'_>> {
+        let guard = self.publication.lock().ok()?;
+        let done = self.queue.lock().ok()?.publication_done;
+        (done < ticket.0).then_some(PublicationSlot {
+            state: self,
+            ticket,
+            _guard: guard,
+        })
     }
 
     pub(super) fn due(

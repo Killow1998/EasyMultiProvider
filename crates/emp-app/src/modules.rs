@@ -19,7 +19,7 @@ mod team_hooks;
 
 pub(crate) use aggregate::AggregateAvailability;
 pub(crate) use emp_modules::team_hooks::{AccessFacts, AccessOperation, UsageAttachment};
-pub(crate) use team_hooks::AccessContext;
+pub(crate) use team_hooks::{AccessContext, TeamDelegation};
 
 pub use callbacks::CallbackHost;
 pub(crate) use gateway::GatewayClientsHandle;

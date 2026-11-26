@@ -124,11 +124,17 @@ pub enum HookPhase {
     CallFinished,
 }
 
+/// Longest Core waits for one `CheckAccess` reply when the caller has no
+/// earlier deadline. Modules that reach a remote service inside the check must
+/// fit their I/O in this budget; the parent request deadline still wins when
+/// it is shorter.
+pub const CHECK_ACCESS_CEILING: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl HookPhase {
-    pub const fn local_budget(self) -> Option<std::time::Duration> {
+    pub const fn local_budget(self) -> std::time::Duration {
         match self {
-            Self::CheckAccess => None,
-            _ => Some(std::time::Duration::from_secs(5)),
+            Self::CheckAccess => CHECK_ACCESS_CEILING,
+            _ => std::time::Duration::from_secs(5),
         }
     }
 

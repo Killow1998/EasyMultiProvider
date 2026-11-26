@@ -5,7 +5,7 @@ use super::{
 use crate::VERSION;
 use crate::app::ServerState;
 use crate::http::request::Request;
-use crate::modules::{AccessContext, AccessFacts, legacy_policy};
+use crate::modules::{AccessContext, AccessFacts, TeamDelegation, legacy_policy};
 use crate::server::http::error::HttpReply;
 use crate::services::accounts::native_auth_document;
 use emp_codex::account_auth_headers;
@@ -17,7 +17,7 @@ pub(crate) struct PreparedCall {
     endpoint: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
-    access: (AccessFacts, BTreeMap<String, String>),
+    access: (AccessFacts, BTreeMap<String, String>, TeamDelegation),
 }
 
 pub(crate) fn prepare_call(
@@ -28,7 +28,7 @@ pub(crate) fn prepare_call(
     let Some((mut headers, auth)) = native_credentials(state) else {
         return Err(super::native_subscription_unavailable().into());
     };
-    let facts = legacy_policy(state)
+    let (facts, delegation) = legacy_policy(state)
         .prepare_realtime(&auth)
         .map_err(crate::api::native_response::error_reply)?;
     let forwarded = safe_forwarded_headers(&incoming)?;
@@ -74,18 +74,20 @@ pub(crate) fn prepare_call(
         endpoint,
         headers,
         body: request_body,
-        access: (facts, incoming),
+        access: (facts, incoming, delegation),
     })
 }
 
 impl PreparedCall {
     pub(crate) async fn send(self, state: &ServerState) -> HttpReply {
         let deadline = tokio::time::Instant::now() + REALTIME_TIMEOUT;
-        let (facts, incoming) = self.access;
+        let (facts, incoming, delegation) = self.access;
         if let Err(error) = legacy_policy(state)
             .check_access(
                 facts,
-                AccessContext::new(&incoming, None).with_deadline(Some(deadline.into_std())),
+                AccessContext::new(&incoming, None)
+                    .with_deadline(Some(deadline.into_std()))
+                    .with_delegation(delegation),
             )
             .await
         {

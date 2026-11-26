@@ -286,5 +286,29 @@ pub(crate) fn assert_subscription_refresh_receipt(records: &[serde_json::Value])
 
 /// Drop the in-memory pending flag, as a Core restart would.
 pub(crate) fn forget_pending_catalog_publication(state: &crate::app::ServerState) {
-    state.catalog.refresh.catalog_publication_succeeded();
+    let refresh = &state.catalog.refresh;
+    let ticket = refresh.begin_catalog_publication().expect("catalog queue");
+    refresh
+        .publication_slot(ticket)
+        .expect("no newer publication")
+        .succeeded();
+}
+
+#[test]
+fn an_older_publication_never_overwrites_a_newer_one() {
+    let refresh = super::refresh_state::CatalogRefreshState::default();
+    let older = refresh.begin_catalog_publication().unwrap();
+    refresh.mark_catalog_publication_pending();
+    let newer = refresh.begin_catalog_publication().unwrap();
+    refresh.publication_slot(newer).unwrap().succeeded();
+    assert!(refresh.publication_slot(older).is_none());
+    assert!(!refresh.catalog_publication_pending());
+
+    let older = refresh.begin_catalog_publication().unwrap();
+    refresh.mark_catalog_publication_pending();
+    refresh.publication_slot(older).unwrap().succeeded();
+    assert!(
+        refresh.catalog_publication_pending(),
+        "a change marked after the publication started still needs one"
+    );
 }

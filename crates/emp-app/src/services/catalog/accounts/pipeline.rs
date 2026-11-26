@@ -266,9 +266,9 @@ pub(super) fn persist_fetched_catalog(
     catalog["base_url"] = json!(source.base);
     let changed = previous != catalog;
     if changed {
-        state.catalog.refresh.mark_catalog_publication_pending();
         emp_state::filesystem::write_catalog_json(&path, &catalog)
             .map_err(|_| PersistError::Internal)?;
+        state.catalog.refresh.mark_catalog_publication_pending();
     }
     if source.native && emp_codex::preserve_native_catalog(&current).is_err() {
         return Err(PersistError::Internal);

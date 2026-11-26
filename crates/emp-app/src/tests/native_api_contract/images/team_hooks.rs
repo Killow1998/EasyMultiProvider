@@ -400,6 +400,32 @@ fn api3_buffered_responses_accepts_an_http_write_half_close() {
 }
 
 #[test]
+fn api3_realtime_fails_closed_when_team_leaves_after_preparation() {
+    let case = Case::new(project(json!({"selected":SHARED})), allow());
+    let state = &case.server.state;
+    let auth = json!({"tokens":{"access_token":"native-fixture","account_id":"native-owner"}});
+    let (facts, delegation) = crate::modules::legacy_policy(state)
+        .prepare_realtime(&auth)
+        .unwrap();
+    state
+        .backend
+        .modules
+        .registry
+        .revoke(crate::modules::host::TEAM, 1);
+    let error = state
+        .backend
+        .transport
+        .runtime
+        .block_on(crate::modules::legacy_policy(state).check_access(
+            facts,
+            crate::modules::AccessContext::default().with_delegation(delegation),
+        ))
+        .unwrap_err();
+    assert_eq!(error.body["error"]["code"], "workspace_permission_required");
+    case.close();
+}
+
+#[test]
 fn api3_enable_integration_can_read_team_state_during_projection() {
     let upstream = ImageUpstream::start(200);
     let (root, server) = image_server(&upstream.base_url());

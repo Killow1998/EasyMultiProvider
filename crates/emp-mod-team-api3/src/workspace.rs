@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, io, sync::Mutex, time::Duration};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
+// One report batch plus the budget-status query must fit in Core's CheckAccess budget.
+const _: () =
+    assert!(2 * IO_TIMEOUT.as_secs() < emp_modules::manifest::CHECK_ACCESS_CEILING.as_secs());
 const HOST_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct Client {

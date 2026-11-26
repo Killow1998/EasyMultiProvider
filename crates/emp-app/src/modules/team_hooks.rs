@@ -16,11 +16,18 @@ use std::sync::Arc;
 use crate::server::disconnect::UpstreamCancel;
 use std::time::Instant;
 
+/// Set when preparation skipped the API2 budget because Team API3 owned it;
+/// the later access check then requires Team's own answer.
+#[derive(Clone, Copy, Default)]
+#[must_use]
+pub(crate) struct TeamDelegation(pub(super) bool);
+
 #[derive(Default)]
 pub(crate) struct AccessContext<'a, 'peer> {
     pub(crate) incoming: Option<&'a BTreeMap<String, String>>,
     pub(super) deadline: Option<Instant>,
     pub(super) cancel: Option<&'a mut UpstreamCancel<'peer>>,
+    pub(super) delegation: TeamDelegation,
 }
 
 impl<'a, 'peer> AccessContext<'a, 'peer> {
@@ -32,6 +39,7 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
             incoming: Some(incoming),
             deadline: None,
             cancel,
+            delegation: TeamDelegation::default(),
         }
     }
 
@@ -40,11 +48,17 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
         self
     }
 
+    pub(crate) fn with_delegation(mut self, delegation: TeamDelegation) -> Self {
+        self.delegation = delegation;
+        self
+    }
+
     pub(crate) fn reborrow(&mut self) -> AccessContext<'_, 'peer> {
         AccessContext {
             incoming: self.incoming,
             deadline: self.deadline,
             cancel: self.cancel.as_deref_mut(),
+            delegation: self.delegation,
         }
     }
 }
@@ -280,7 +294,8 @@ pub(super) async fn access_decision(
         .as_ref()
         .and_then(|hooks| hooks.module(TEAM))
         .is_some_and(|module| module.hooks.contains(&HookPhase::ProjectAccounts));
-    let team_required = facts.credential_source.projected
+    let team_required = context.delegation.0
+        || facts.credential_source.projected
         || matches!(
             facts.operation,
             AccessOperation::Migration | AccessOperation::Reset

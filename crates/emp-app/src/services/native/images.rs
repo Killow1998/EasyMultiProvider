@@ -30,7 +30,7 @@ pub(crate) fn execute(
         AccessContext::new(incoming, cancel.as_mut()),
     )?;
     let team = legacy_policy(state);
-    team.image_budget(&route)?;
+    let delegation = team.image_budget(&route)?;
     let base = route
         .provider
         .value()
@@ -105,7 +105,7 @@ pub(crate) fn execute(
                         AccessOperation::Images,
                         auth.identity.clone(),
                         routed_body["service_tier"].as_str(),
-                        AccessContext::new(&incoming, cancel.as_mut()),
+                        AccessContext::new(&incoming, cancel.as_mut()).with_delegation(delegation),
                     ),
                 )?);
                 usage.dispatch();

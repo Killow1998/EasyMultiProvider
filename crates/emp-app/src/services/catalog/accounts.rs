@@ -44,7 +44,11 @@ fn publish_catalog(
 ) -> Result<(PathBuf, usize), ()> {
     let configuration = &state.backend.configuration;
     let snapshot = configuration.snapshot()?;
-    state.catalog.refresh.mark_catalog_publication_pending();
+    let ticket = state
+        .catalog
+        .refresh
+        .begin_catalog_publication()
+        .ok_or(())?;
     let config = projection.map_or(&snapshot, |projection| &projection.effective);
     let catalog = client_catalog(state, config);
     let current = configuration.read()?;
@@ -54,19 +58,23 @@ fn publish_catalog(
         return Err(());
     }
     let path = generated_catalog_path(state);
+    let models = |catalog: &Value| catalog["models"].as_array().map_or(0, Vec::len);
     let previous = std::fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let Some(slot) = state.catalog.refresh.publication_slot(ticket) else {
+        return Ok((path, previous.as_ref().map_or(0, models)));
+    };
     let changed = previous.as_ref() != Some(&catalog);
     if changed {
         write_catalog_json(&path, &catalog).map_err(|_| ())?;
     }
-    state.catalog.refresh.catalog_publication_succeeded();
+    slot.succeeded();
     drop(current);
     if changed {
         crate::services::runtime::mark_active_pending(state, "EMP model catalog changed");
     }
-    Ok((path, catalog["models"].as_array().map_or(0, Vec::len)))
+    Ok((path, models(&catalog)))
 }
 
 #[derive(Debug)]

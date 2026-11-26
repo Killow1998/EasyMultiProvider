@@ -3,7 +3,9 @@ use super::{
     runtime::V2Handle,
     team::{Failure, RequestDenied, TeamState},
 };
-use crate::modules::{AccessContext, AccessFacts, AccessOperation, UsageAttachment, team_hooks};
+use crate::modules::{
+    AccessContext, AccessFacts, AccessOperation, TeamDelegation, UsageAttachment, team_hooks,
+};
 use crate::server::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::{app::ServerState, server::http::error::HttpReply, services::modules::Action};
 use emp_domain::{Dialect, ResolvedRoute, RouteResolutionError};
@@ -201,26 +203,35 @@ impl<'state> LegacyPolicy<'state> {
         Ok((current, Some(projected)))
     }
 
-    pub(crate) fn image_budget(&self, route: &ResolvedRoute) -> Result<(), NativeHttpError> {
-        if !team_hooks::active(self.0) {
-            self.model_budget(route)
-                .map_err(|error| error.public_error(self.0))?;
+    pub(crate) fn image_budget(
+        &self,
+        route: &ResolvedRoute,
+    ) -> Result<TeamDelegation, NativeHttpError> {
+        if team_hooks::active(self.0) {
+            return Ok(TeamDelegation(true));
         }
-        Ok(())
+        self.model_budget(route)
+            .map_err(|error| error.public_error(self.0))?;
+        Ok(TeamDelegation(false))
     }
 
-    pub(crate) fn prepare_realtime(&self, auth: &Value) -> Result<AccessFacts, NativeHttpError> {
-        if !team_hooks::active(self.0) {
+    pub(crate) fn prepare_realtime(
+        &self,
+        auth: &Value,
+    ) -> Result<(AccessFacts, TeamDelegation), NativeHttpError> {
+        let delegated = team_hooks::active(self.0);
+        if !delegated {
             self.native_budget()
                 .map_err(|denial| denial.public_error(self.0))?;
         }
-        Ok(team_hooks::account_facts(
+        let facts = team_hooks::account_facts(
             self.0,
             AccessOperation::Realtime,
             "codex-native",
             &Value::Null,
             Some(emp_state::accounts::account_auth_identity(auth)),
-        ))
+        );
+        Ok((facts, TeamDelegation(delegated)))
     }
 
     pub(crate) fn shared_subscription_reset(&self, id: &str) -> bool {
