@@ -10,6 +10,7 @@ mod provider_models;
 mod selection;
 mod sources;
 mod validation;
+pub(crate) use accounts::publish_pending_catalog;
 #[cfg(all(test, unix))]
 pub(crate) use accounts::tests::assert_subscription_refresh_receipt;
 pub(crate) use accounts::{

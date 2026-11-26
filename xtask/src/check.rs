@@ -354,6 +354,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_v2_imports_rejects_team_host_dependency_on_api2() {
+        for path in [
+            "crates/emp-app/src/modules/team.rs",
+            "crates/emp-app/src/modules/team/subscriptions/upload.rs",
+        ] {
+            let mut errors = Vec::new();
+            legacy_v2_imports::check(
+                path,
+                "use crate::modules::{legacy_v2::legacy_policy, host::TEAM};",
+                &mut errors,
+            )
+            .unwrap();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains("Team 宿主不得依赖"));
+        }
+    }
+
+    #[test]
     fn legacy_v2_imports_requires_explicit_sdk_permissions() {
         let app = "crates/emp-app/src/modules/probe.rs";
         let module = "crates/emp-app/src/services/modules.rs";

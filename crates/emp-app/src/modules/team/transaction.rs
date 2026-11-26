@@ -1,4 +1,4 @@
-use super::{Failure, Imported, Profile, Result, Session, Store, subscriptions, valid_identifier};
+use super::{Failure, Profile, Result, Session, Store, subscriptions, valid_identifier};
 use crate::{
     app::ServerState,
     services::configuration::{CommittedChange, after_commit},
@@ -8,15 +8,24 @@ use emp_modules::team_host::{
     VersionedProfile,
 };
 use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-fn revision(value: impl Serialize) -> String {
-    let bytes = serde_json::to_vec(&value).expect("serializable Team state");
-    format!("{:x}", Sha256::digest(bytes))
-}
-
 impl Store {
+    fn shared_authorization(&self) -> Option<[&Value; 6]> {
+        let identity = &self.session.as_ref()?.identity;
+        let member = &identity["member"];
+        Some([
+            &identity["native_usage"],
+            &member["sync"],
+            &member["publish"],
+            &member["fast"],
+            &member["ultrafast"],
+            &member["role"],
+        ])
+    }
+
     fn revision(&self) -> String {
         revision((self, &self.device, self.recovery_required))
     }
@@ -43,12 +52,25 @@ impl Store {
         Ok(())
     }
 
+    fn check_size(&self) -> Result<()> {
+        let bytes = serde_json::to_vec(self).expect("serializable Team profile");
+        if !emp_state::VaultStore::encrypted_bytes_fit(bytes.len()) {
+            return Err(Failure::unavailable());
+        }
+        Ok(())
+    }
+
     pub(in crate::modules) fn scope(&self) -> Option<String> {
         self.session
             .as_ref()
             .filter(|_| !self.device.is_empty())
             .map(|session| session.scope(&self.device))
     }
+}
+
+fn revision(value: impl Serialize) -> String {
+    let bytes = serde_json::to_vec(&value).expect("serializable Team state");
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 impl Profile {
@@ -85,8 +107,7 @@ impl Profile {
         old.check_session(next.session.as_ref())?;
         next.device.clone_from(&old.device);
         if old.imported != next.imported
-            || (old.session != next.session
-                && (!old.imported.is_empty() || !self.configured_shares.is_empty()))
+            || old.shared_authorization() != next.shared_authorization()
         {
             return Err(Failure(
                 409,
@@ -95,6 +116,7 @@ impl Profile {
         }
         let revision = next.revision();
         if old != next {
+            next.check_size()?;
             emp_state::with_file_transaction(|files| {
                 self.write_transactional(&state.backend.configuration.vault, files, &next)
             })?;
@@ -125,9 +147,13 @@ impl Profile {
         let session = old.session.as_ref().ok_or_else(Failure::signed_out)?;
         let workspace = session.workspace();
         let mut updated = config.clone();
-        let legacy_paths = super::remove_team_entries(state, &mut updated, &old.imported, false)?;
+        let cleanup_legacy = !request.changes.is_empty();
+        let legacy_paths = if cleanup_legacy {
+            super::remove_team_entries(&settings.config_path, &mut updated, &old.imported, false)?
+        } else {
+            Vec::new()
+        };
         let imported = &mut next.imported;
-        imported.retain(|_, record| record.expires_at.is_some());
         let native =
             crate::services::accounts::native_auth_document(&state.backend.codex.auth_path);
         let mut credentials = Vec::new();
@@ -141,17 +167,18 @@ impl Profile {
                 return Err(Failure::invalid());
             }
             let id = format!("team-{share_ref}");
-            let previous = imported.get(&id);
-            if previous
-                .is_some_and(|record| record.workspace != workspace || record.share != *share_ref)
-            {
-                return Err(Failure(409, "workspace_share_collision".into()));
-            }
+            let previous = old.imported.get(&id);
             match change {
                 SharedCredentialChange::Revoke { .. } => {
+                    subscriptions::check_share(
+                        Some(previous.ok_or_else(Failure::invalid)?),
+                        workspace,
+                        share_ref,
+                        None,
+                    )?;
                     imported
                         .get_mut(&id)
-                        .ok_or_else(Failure::invalid)?
+                        .expect("record from original profile")
                         .available = false;
                 }
                 SharedCredentialChange::Upsert {
@@ -163,9 +190,7 @@ impl Profile {
                     if version <= 0 || !payload.valid() {
                         return Err(Failure(502, "invalid_workspace_share".into()));
                     }
-                    if previous.is_some_and(|record| record.version > version) {
-                        return Err(Failure(409, "workspace_share_version_conflict".into()));
-                    }
+                    let previous = previous.filter(|record| record.expires_at.is_some());
                     if updated["accounts"]
                         .as_array()
                         .expect("normalized accounts")
@@ -196,7 +221,9 @@ impl Profile {
                     let duplicates_native = native
                         .as_ref()
                         .is_some_and(|native| emp_state::same_account_auth(native, &document));
-                    if !duplicates_native {
+                    if duplicates_native {
+                        subscriptions::check_share(previous, workspace, &share.id, Some(version))?;
+                    } else {
                         subscriptions::stage(
                             state,
                             &mut updated,
@@ -207,37 +234,17 @@ impl Profile {
                             &mut credentials,
                         )?;
                     }
-                    imported.insert(
-                        id,
-                        Imported {
-                            workspace: workspace.to_owned(),
-                            share: share.id,
-                            version,
-                            available: true,
-                            expires_at: Some(auth.expires_at),
-                            account_identity: Some(emp_state::accounts::account_auth_identity(
-                                &document,
-                            )),
-                        },
-                    );
+                    imported.insert(id, subscriptions::imported(workspace, &share)?);
                 }
             }
+        }
+        if cleanup_legacy {
+            imported.retain(|_, record| record.expires_at.is_some());
         }
         if next.session.is_none() && imported.values().any(|record| record.available) {
             return Err(Failure(409, "workspace_profile_shares_mismatch".into()));
         }
-        let active_identities = imported
-            .values()
-            .filter(|record| {
-                record.workspace == workspace
-                    && record.available
-                    && record
-                        .expires_at
-                        .is_some_and(|expiry| expiry > crate::util::system_now() as i64)
-            })
-            .filter_map(|record| record.account_identity.as_deref())
-            .collect();
-        subscriptions::mark_expired_private(&settings.vault, &mut updated, &active_identities);
+        subscriptions::mark_expired_private(&settings.vault, &mut updated, workspace, imported);
         emp_state::config::preserve_service_route_names(&config, &mut updated);
         emp_state::config::validate_service_names(&config, &updated)
             .map_err(|_| Failure(409, "workspace_service_name_conflict".into()))?;
@@ -247,14 +254,8 @@ impl Profile {
             || !legacy_paths.is_empty()
             || !credentials.is_empty();
         if changed {
-            self.apply_sync(
-                &mut config,
-                &updated,
-                &legacy_paths,
-                credentials,
-                &settings.vault,
-                next,
-            )?;
+            next.check_size()?;
+            self.apply_sync(&mut config, &updated, &legacy_paths, credentials, next)?;
         }
         let config_revision = revision(&*config);
         drop(config);
@@ -264,7 +265,11 @@ impl Profile {
         Ok(CommitReceipt {
             config_revision,
             profile_revision,
-            catalog_published: !changed || after_commit(state, CommittedChange::Team).is_ok(),
+            catalog_published: if changed {
+                after_commit(state, CommittedChange::Team).is_ok()
+            } else {
+                crate::services::catalog::publish_pending_catalog(state).is_ok()
+            },
         })
     }
 }

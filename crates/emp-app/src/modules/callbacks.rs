@@ -1,4 +1,6 @@
+use super::team::subscriptions::PublishSelection;
 use crate::{
+    app::ServerState,
     http::{auth::constant_time_eq, request::Request},
     modules::identity::{CallLease, CallerDelegation},
     server::connection::{ForwardCancellation, ForwardSignal},
@@ -35,7 +37,7 @@ struct Operation {
     identity: CallerDelegation,
     lease: CallLease,
     parent: ForwardSignal,
-    team_publish: bool,
+    team_publish: Option<PublishSelection>,
 }
 
 pub(crate) struct OperationRef {
@@ -155,9 +157,13 @@ impl GenerationCallbacks {
         identity: CallerDelegation,
         lease: CallLease,
         parent: ForwardSignal,
-        team_publish: bool,
+        team_publish: Option<(&ServerState, Option<String>)>,
         business: impl FnOnce() -> BusinessToken,
     ) -> io::Result<Option<OperationRef>> {
+        let team_publish = team_publish
+            .map(|(state, account_ref)| PublishSelection::confirm(state, account_ref))
+            .transpose()
+            .map_err(|error| io::Error::other(error.1))?;
         let key = crate::util::random_hex(32).map_err(io::Error::other)?;
         let mut generations = self.generations.lock().expect("callback generations");
         let Some(generation) = generations.get_mut(&self.bearer) else {
@@ -180,13 +186,14 @@ impl GenerationCallbacks {
         }))
     }
 
-    pub(super) fn allows_team_publish(&self, key: &str) -> bool {
+    pub(super) fn team_publish(&self, key: &str) -> Option<PublishSelection> {
         self.generations
             .lock()
             .expect("callback generations")
             .get(&self.bearer)
             .and_then(|generation| generation.operations.get(key))
-            .is_some_and(|operation| operation.team_publish && operation.parent.cause().is_none())
+            .filter(|operation| operation.parent.cause().is_none())
+            .and_then(|operation| operation.team_publish.clone())
     }
 
     pub(super) fn revoke(&self) {

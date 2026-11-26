@@ -2,7 +2,10 @@ use super::{
     ServerHandle, budget, change_module, fixture_dir, observed, pause, with_runtime_fixture,
 };
 use crate::{
-    modules::identity::{CallLease, Caller, CallerDelegation},
+    modules::{
+        callbacks::OperationRef,
+        identity::{CallLease, Caller, CallerDelegation},
+    },
     server::connection::ForwardSignal,
     services::connection_admission::ConnectionAdmission,
 };
@@ -31,6 +34,7 @@ const DEVICE: &str = "dddddddddddddddddddddddddddddddd";
 const OTHER: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const PROFILE: &str = "state/team-profile.json";
 const HOST_CALL: &str = "test.host_call";
+const CANCEL_HOST_CALL: &str = "test.cancel_host_call";
 const READY: &str = "test.ready";
 
 pub(in crate::tests::module_process_contract) fn child(output: File) {
@@ -55,6 +59,10 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
     });
     handlers.register(READY, move |_, _, _| {
         Ok(ready.lock().unwrap().recv_timeout(budget()).unwrap())
+    });
+    handlers.register(CANCEL_HOST_CALL, |id, _, peer| {
+        peer.notify("$/cancelRequest", json!({"id":id})).unwrap();
+        Ok(Value::Null)
     });
     handlers.register(HOST_CALL, |mut request, _, peer| {
         let params = request["params"].take();
@@ -208,6 +216,61 @@ fn profile_save_compares_revision_and_requires_apply_for_shares() {
 }
 
 #[test]
+fn profile_save_requires_apply_for_native_usage_grants() {
+    fixture(async |server, root| {
+        let peer = &active(server).connection;
+        let first = read(peer).await;
+        let grant = json!([{"account_identity":"fixture-identity","share":SHARE}]);
+        let mut add = save(&first, "fixture");
+        add["profile"]["session"]["identity"]["native_usage"] = grant.clone();
+        let path = root.join(PROFILE);
+        let original = fs::read(&path).unwrap();
+        error(
+            &call(peer, STATE_SAVE, add).await,
+            "workspace_shared_credentials_require_apply",
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let mut update = apply(&first);
+        update["profile_update"]["session"]["identity"]["native_usage"] = grant;
+        assert!(call(peer, CREDENTIALS_APPLY, update).await["value"].is_object());
+        let before = read(peer).await;
+        assert_eq!(before["profile"]["imported"], json!({}));
+        let committed = fs::read(&path).unwrap();
+        for native_usage in [
+            None,
+            Some(json!([{"account_identity":"fixture-identity","share":OTHER}])),
+        ] {
+            let mut request = save(&before, "fixture");
+            let identity = request["profile"]["session"]["identity"]
+                .as_object_mut()
+                .unwrap();
+            match native_usage {
+                Some(grant) => {
+                    identity.insert("native_usage".into(), grant);
+                }
+                None => {
+                    identity.remove("native_usage");
+                }
+            }
+            error(
+                &call(peer, STATE_SAVE, request).await,
+                "workspace_shared_credentials_require_apply",
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), committed);
+        let saved = call(peer, STATE_SAVE, save(&before, "new-token")).await;
+        let after = read(peer).await;
+        assert_eq!(saved["value"], after["revision"]);
+        assert_eq!(after["profile"]["session"]["token"], "new-token");
+        assert_eq!(
+            after["profile"]["session"]["identity"],
+            before["profile"]["session"]["identity"]
+        );
+    });
+}
+
+#[test]
 fn shared_apply_rolls_back_config_credentials_and_profile() {
     fixture(async |server, root| {
         let peer = active(server).connection.clone();
@@ -224,7 +287,6 @@ fn shared_apply_rolls_back_config_credentials_and_profile() {
             auth.clone(),
             auth.with_file_name("config.toml"),
             root.join(PROFILE),
-            root.join("state/team-device-id"),
         ];
         let original = paths.each_ref().map(|path| fs::read(path).unwrap());
         let mut request = apply(&view);
@@ -232,16 +294,27 @@ fn shared_apply_rolls_back_config_credentials_and_profile() {
         upsert(&mut request, OTHER, "blocked", 1);
         let blocked = auth_path(root, OTHER).with_file_name("config.toml");
         fs::create_dir_all(&blocked).unwrap();
-        error(
-            &call(&peer, CREDENTIALS_APPLY, request.clone()).await,
-            "workspace_local_storage_unavailable",
-        );
-        assert_eq!(
-            paths.each_ref().map(|path| fs::read(path).unwrap()),
-            original
-        );
-        assert_eq!(read(&peer).await, view);
-        assert!(!auth_path(root, OTHER).exists());
+        let device = root.join("state/team-device-id");
+        fs::remove_file(&device).unwrap();
+        for prior in [None, Some(b"prior device file".as_slice())] {
+            if let Some(bytes) = prior {
+                fs::write(&device, bytes).unwrap();
+            }
+            error(
+                &call(&peer, CREDENTIALS_APPLY, request.clone()).await,
+                "workspace_local_storage_unavailable",
+            );
+            assert_eq!(
+                paths.each_ref().map(|path| fs::read(path).unwrap()),
+                original
+            );
+            match prior {
+                Some(bytes) => assert_eq!(fs::read(&device).unwrap(), bytes),
+                None => assert!(!device.exists()),
+            }
+            assert_eq!(read(&peer).await, view);
+            assert!(!auth_path(root, OTHER).exists());
+        }
         fs::remove_dir(&blocked).unwrap();
         let reply = call(&peer, CREDENTIALS_APPLY, request).await;
         let committed = read(&peer).await;
@@ -273,6 +346,144 @@ fn shared_apply_rolls_back_config_credentials_and_profile() {
             serde_json::from_slice(&fs::read(root.join("state/modules/modules.json")).unwrap())
                 .unwrap();
         assert!(installed.get("team").is_none());
+    });
+}
+
+#[test]
+fn native_duplicate_cannot_claim_an_existing_credential_file() {
+    fixture(async |server, root| {
+        let peer = &active(server).connection;
+        let native = payload("native").subscription.unwrap().auth_document();
+        fs::write(root.join("auth.json"), native.to_string()).unwrap();
+        let mut first = apply(&read(peer).await);
+        upsert(&mut first, SHARE, "native", 1);
+        assert!(call(peer, CREDENTIALS_APPLY, first).await["value"].is_object());
+        let first = read(peer).await;
+        assert_eq!(
+            first["profile"]["imported"][format!("team-{SHARE}")]["version"],
+            1
+        );
+        let auth = auth_path(root, SHARE);
+        assert!(!auth.exists());
+        server
+            .state
+            .backend
+            .configuration
+            .vault
+            .write_encrypted_json(
+                &auth,
+                &payload("private").subscription.unwrap().auth_document(),
+            )
+            .unwrap();
+        let original = fs::read(&auth).unwrap();
+        let mut update = apply(&first);
+        upsert(&mut update, SHARE, "changed", 2);
+        error(
+            &call(peer, CREDENTIALS_APPLY, update).await,
+            "workspace_share_collision",
+        );
+        assert_eq!(fs::read(&auth).unwrap(), original);
+        assert_eq!(read(peer).await, first);
+    });
+}
+
+#[test]
+fn legacy_share_can_be_revoked_with_another_change() {
+    let dir = fixture_dir().unwrap();
+    install(dir.path());
+    let id = format!("team-{SHARE}");
+    super::seed_team_profile(
+        dir.path(),
+        json!({(&id):{
+            "workspace":WORKSPACE,"share":SHARE,"version":1,"available":true
+        }}),
+    );
+    with_runtime_fixture(dir, async |server, root| {
+        let peer = &active(server).connection;
+        let first = read(peer).await;
+        assert_eq!(first["profile"]["imported"][&id]["expires_at"], Value::Null);
+        assert!(call(peer, CREDENTIALS_APPLY, apply(&first)).await["value"].is_object());
+        assert_eq!(read(peer).await, first);
+        let mut update = apply(&first);
+        update["changes"] = json!([{"change":"revoke","share_ref":SHARE}]);
+        upsert(&mut update, OTHER, "new", 1);
+        let reply = call(peer, CREDENTIALS_APPLY, update).await;
+        let after = read(peer).await;
+        assert_eq!(reply["value"]["profile_revision"], after["revision"]);
+        assert!(after["profile"]["imported"].get(&id).is_none());
+        assert_eq!(
+            after["profile"]["imported"][format!("team-{OTHER}")]["version"],
+            1
+        );
+        assert!(auth_path(root, OTHER).is_file());
+    });
+}
+
+#[test]
+fn unchanged_apply_retries_catalog_publication() {
+    fixture(async |server, _| {
+        let path = crate::services::catalog::generated_catalog_path(&server.state);
+        fs::create_dir_all(&path).unwrap();
+        let peer = &active(server).connection;
+        let mut request = apply(&read(peer).await);
+        upsert(&mut request, SHARE, "shared", 1);
+        let receipt = call(peer, CREDENTIALS_APPLY, request).await;
+        assert_eq!(receipt["value"]["catalog_published"], false);
+        let committed = read(peer).await;
+        assert_eq!(receipt["value"]["profile_revision"], committed["revision"]);
+        let mut retry = apply(&committed);
+        upsert(&mut retry, SHARE, "shared", 1);
+        assert_eq!(call(peer, CREDENTIALS_APPLY, retry.clone()).await, receipt);
+        fs::remove_dir(&path).unwrap();
+        let published = call(peer, CREDENTIALS_APPLY, retry).await;
+        assert_eq!(published["value"]["catalog_published"], true);
+        assert_eq!(
+            published["value"]["profile_revision"],
+            committed["revision"]
+        );
+        assert!(path.is_file());
+    });
+}
+
+#[test]
+fn profile_writes_respect_the_vault_ciphertext_limit() {
+    const MAX_PROFILE_JSON: usize = 12_582_831;
+    fixture(async |server, root| {
+        let peer = &active(server).connection;
+        let path = root.join(PROFILE);
+        let vault = &server.state.backend.configuration.vault;
+        for (method, character) in [(STATE_SAVE, "s"), (CREDENTIALS_APPLY, "a")] {
+            let before = read(peer).await;
+            let mut empty = before["profile"].clone();
+            empty["session"]["token"] = json!("");
+            let room = MAX_PROFILE_JSON - serde_json::to_vec(&empty).unwrap().len();
+            let request = |length: usize| {
+                let token = character.repeat(length);
+                if method == STATE_SAVE {
+                    save(&before, &token)
+                } else {
+                    let mut request = apply(&before);
+                    request["profile_update"]["session"]["token"] = json!(token);
+                    request
+                }
+            };
+            let original = fs::read(&path).unwrap();
+            error(
+                &call(peer, method, request(room + 1)).await,
+                "workspace_local_storage_unavailable",
+            );
+            assert!(fs::read(&path).unwrap() == original);
+            assert!(!call(peer, method, request(room)).await["value"].is_null());
+            let saved = vault.read_encrypted_json(&path).unwrap();
+            assert_eq!(serde_json::to_vec(&saved).unwrap().len(), MAX_PROFILE_JSON);
+            assert!(
+                saved["session"]["token"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(character)
+            );
+            assert_eq!(fs::metadata(&path).unwrap().len(), 16_777_211);
+        }
     });
 }
 
@@ -320,48 +531,16 @@ fn export_requires_a_live_publish_operation_and_rechecks_the_selection() {
     fixture(async |server, root| {
         let active = active(server);
         let peer = &active.connection;
-        let callbacks = active
-            .data_endpoint
-            .as_ref()
-            .unwrap()
-            .callbacks
-            .as_ref()
-            .unwrap();
         let auth = payload("native").subscription.unwrap().auth_document();
         fs::write(root.join("auth.json"), auth.to_string()).unwrap();
-        let admission = ConnectionAdmission::new(Default::default());
-        let issue = |allowed| {
-            let business = admission.acquire_request().unwrap();
-            let lease = CallLease {
-                connection: business.slot().clone(),
-                work: server.state.lifecycle.updates().enter().unwrap().into(),
-            };
-            callbacks
-                .issue(
-                    CallerDelegation {
-                        caller: Caller {
-                            id: "local".into(),
-                            name: "Local".into(),
-                            used_device_key: false,
-                        },
-                        authorization: None,
-                    },
-                    lease,
-                    ForwardSignal::open(),
-                    allowed,
-                    || business,
-                )
-                .unwrap()
-                .unwrap()
-        };
         let describe =
             |key: &str| json!({"authorized_operation":key,"selection":{"action":"describe"}});
-        let unapproved = issue(false);
+        let unapproved = publish_operation(server, None);
         error(
             &call(peer, CREDENTIALS_EXPORT, describe(&unapproved.key)).await,
             "workspace_publish_not_authorized",
         );
-        let operation = issue(true);
+        let operation = publish_operation(server, Some(None));
         let described = call(peer, CREDENTIALS_EXPORT, describe(&operation.key)).await;
         assert_eq!(described["value"]["details"]["source"]["id"], Value::Null);
         assert_eq!(
@@ -395,6 +574,115 @@ fn export_requires_a_live_publish_operation_and_rechecks_the_selection() {
     });
 }
 
+fn publish_operation(server: &ServerHandle, selection: Option<Option<String>>) -> OperationRef {
+    let admission = ConnectionAdmission::new(Default::default());
+    let business = admission.acquire_request().unwrap();
+    let lease = CallLease {
+        connection: business.slot().clone(),
+        work: server.state.lifecycle.updates().enter().unwrap().into(),
+    };
+    active(server)
+        .data_endpoint
+        .as_ref()
+        .unwrap()
+        .callbacks
+        .as_ref()
+        .unwrap()
+        .issue(
+            CallerDelegation {
+                caller: Caller {
+                    id: "local".into(),
+                    name: "Local".into(),
+                    used_device_key: false,
+                },
+                authorization: None,
+            },
+            lease,
+            ForwardSignal::open(),
+            selection.map(|account| (server.state.as_ref(), account)),
+            || business,
+        )
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn export_binds_the_confirmed_personal_account_and_its_identity() {
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    install(root);
+    let vault = emp_state::VaultStore::from_sources(None, &root.join("state/master.key")).unwrap();
+    let mut accounts = Vec::new();
+    for id in ["account-a", "account-b"] {
+        let path = root.join("accounts").join(id).join("auth.json.enc");
+        vault
+            .write_encrypted_json(&path, &payload(id).subscription.unwrap().auth_document())
+            .unwrap();
+        accounts.push(json!({"id":id,"prefix":id,"name":id,"auth_file":path}));
+    }
+    fs::write(
+        root.join("config.json"),
+        json!({
+            "account_store_path":root.join("accounts"), "accounts":accounts
+        })
+        .to_string(),
+    )
+    .unwrap();
+    with_runtime_fixture(dir, async |server, root| {
+        fs::write(root.join("auth.json"), br#"{"auth_mode":"apikey","OPENAI_API_KEY":"emp-local-fixture","emp_local_connection":true}"#).unwrap();
+        let peer = &active(server).connection;
+        let retained = root.join("state/local-key-subscription.json");
+        assert!(!retained.exists());
+        let operation = publish_operation(server, Some(Some("account-a".into())));
+        let details = call(
+            peer,
+            CREDENTIALS_EXPORT,
+            json!({
+                "authorized_operation":operation.key,"selection":{"action":"describe"}
+            }),
+        )
+        .await;
+        assert_eq!(
+            details["value"]["details"]["choices"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let select = |account_ref| {
+            json!({
+                "authorized_operation":operation.key,"selection":{"action":"select","account_ref":account_ref}
+            })
+        };
+        error(
+            &call(peer, CREDENTIALS_EXPORT, select("account-b")).await,
+            "workspace_subscription_selection_invalid",
+        );
+        assert!(!retained.exists());
+        let path = root.join("accounts/account-a/auth.json.enc");
+        for (account, accepted) in [("changed-identity", false), ("account-a", true)] {
+            vault
+                .write_encrypted_json(
+                    &path,
+                    &payload(account).subscription.unwrap().auth_document(),
+                )
+                .unwrap();
+            let reply = call(peer, CREDENTIALS_EXPORT, select("account-a")).await;
+            if accepted {
+                assert_eq!(
+                    reply["value"]["payload"]["subscription"]["account_id"],
+                    account
+                );
+                let saved: Value = serde_json::from_slice(&fs::read(&retained).unwrap()).unwrap();
+                assert_eq!(saved["account_id"], account);
+            } else {
+                error(&reply, "workspace_subscription_selection_invalid");
+                assert!(!retained.exists());
+            }
+        }
+    });
+}
+
 fn queue(server: &ServerHandle, scope: &str, request: &str) -> String {
     let ledger = &server.state.backend.usage.ledger;
     ledger.record_completion(
@@ -409,16 +697,57 @@ fn queue(server: &ServerHandle, scope: &str, request: &str) -> String {
 fn outbox_preserves_event_ids_and_rejects_other_scopes() {
     fixture(async |server, _| {
         let peer = active(server).connection.clone();
-        let ready = peer.clone();
-        assert_eq!(
-            tokio::task::spawn_blocking(move || ready.call(READY, Value::Null, budget()).unwrap())
-                .await
-                .unwrap(),
-            Value::Null
-        );
+        expect_ready(&peer).await;
         let scope = format!("{WORKSPACE}:{MEMBER}:{DEVICE}");
         let other = format!("{WORKSPACE}:{OTHER}:{DEVICE}");
-        let id = queue(server, &scope, "current-scope");
+        let mut grant = apply(&read(&peer).await);
+        grant["profile_update"]["session"]["identity"]["native_usage"] =
+            json!([{"account_identity":"fixture-identity","share":SHARE}]);
+        assert!(call(&peer, CREDENTIALS_APPLY, grant).await["value"].is_object());
+        let state = server.state.clone();
+        tokio::task::spawn_blocking(move || {
+            let route = emp_domain::resolved_route_from_parts(
+                "demo/model",
+                json!({"id":"codex-native","protocol":"responses","auth_mode":"forward"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                json!({"id":"demo/model","provider":"codex-native"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                emp_domain::RouteSource::ImplicitNative,
+            )
+            .unwrap();
+            let mut request = crate::services::request_outcome::RequestGuard::new(
+                &state,
+                &route,
+                &json!({"model":"demo/model"}),
+                &Default::default(),
+                None,
+                "responses",
+            );
+            request.native_credentials(&route, &Default::default(), Some("fixture-identity"));
+            request.dispatch();
+            request.status(200, "none");
+            request.observe(&json!({"type":"response.completed","response":{
+                "status":"completed","usage":{"input_tokens":2,"output_tokens":1}
+            }}));
+            request.finish();
+        })
+        .await
+        .unwrap();
+        expect_ready(&peer).await;
+        let id = server
+            .state
+            .backend
+            .usage
+            .ledger
+            .team_events(&scope)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .0;
         let foreign_id = queue(server, &other, "foreign-scope");
         let view = read(&peer).await;
         let scope_ref = &view["scope_ref"];
@@ -471,6 +800,82 @@ fn outbox_preserves_event_ids_and_rejects_other_scopes() {
         error(
             &call(&peer, STATE_SAVE, forged).await,
             "workspace_profile_scope_forbidden",
+        );
+    });
+}
+
+async fn expect_ready(peer: &PeerHandle) {
+    let ready = peer.clone();
+    assert_eq!(
+        tokio::task::spawn_blocking(move || ready.call(READY, Value::Null, budget()).unwrap())
+            .await
+            .unwrap(),
+        Value::Null
+    );
+}
+
+#[test]
+fn cancelled_writes_waiting_for_the_change_lock_leave_state_intact() {
+    fixture(async |server, root| {
+        let active = active(server);
+        let peer = &active.connection;
+        let view = read(peer).await;
+        let bytes = fs::read(root.join(PROFILE)).unwrap();
+        let scope = format!("{WORKSPACE}:{MEMBER}:{DEVICE}");
+        let id = queue(server, &scope, "queued-ack");
+        let mut sync = apply(&view);
+        upsert(&mut sync, SHARE, "shared", 1);
+        let probes = &server.state.backend.modules.registry.probes;
+        let (writing, release) = pause(&probes.before_team_host_write);
+        let holder = peer
+            .start_request(
+                HOST_CALL,
+                json!({
+                    "method":STATE_SAVE,"params":save(&view, "fixture")
+                }),
+            )
+            .unwrap();
+        observed(writing).await;
+        let mut pending = Vec::new();
+        for (request_id, method, params) in [
+            ("m:4", STATE_SAVE, save(&view, "cancelled")),
+            ("m:5", CREDENTIALS_APPLY, sync),
+            (
+                "m:6",
+                USAGE_ACK,
+                json!({"scope_ref":view["scope_ref"],"event_ids":[id]}),
+            ),
+        ] {
+            let (contended, contention) = oneshot::channel();
+            *probes.changes_contended.lock().unwrap() = Some(contended);
+            pending.push(
+                peer.start_request(HOST_CALL, json!({"method":method,"params":params}))
+                    .unwrap(),
+            );
+            assert!(observed(contention).await);
+            assert_eq!(
+                peer.call(CANCEL_HOST_CALL, json!(request_id), budget())
+                    .unwrap(),
+                Value::Null
+            );
+        }
+        release.send(()).unwrap();
+        assert_eq!(holder.wait(budget()).unwrap()["value"], view["revision"]);
+        for request in pending {
+            error(&request.wait(budget()).unwrap(), "module_request_cancelled");
+        }
+        assert_eq!(fs::read(root.join(PROFILE)).unwrap(), bytes);
+        assert!(!auth_path(root, SHARE).exists());
+        assert_eq!(
+            server
+                .state
+                .backend
+                .usage
+                .ledger
+                .team_events(&scope)
+                .unwrap()[0]
+                .0,
+            id
         );
     });
 }
@@ -539,10 +944,10 @@ fn disable_waits_for_admitted_host_writes_and_rejects_new_ones() {
         let probes = &server.state.backend.modules.registry.probes;
         let (writing, release) = pause(&probes.before_team_host_write);
         let (contended, contention) = oneshot::channel();
-        *probes.changes_contended.lock().unwrap() = Some(contended);
         let write = call(peer, STATE_SAVE, save(&view, "completed"));
         let disable = async {
             observed(writing).await;
+            *probes.changes_contended.lock().unwrap() = Some(contended);
             change_module(server, "team", "disable", 200).await
         };
         let during_stop = async {

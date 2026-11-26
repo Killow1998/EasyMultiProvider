@@ -37,6 +37,15 @@ pub struct VaultStore {
 }
 
 impl VaultStore {
+    pub fn encrypted_bytes_fit(plaintext_len: usize) -> bool {
+        if plaintext_len > MAX_ENCRYPTED_FILE_BYTES {
+            return false;
+        }
+        let padded = (plaintext_len / 16 + 1) * 16;
+        let token_len = (1_usize + 8 + 16 + padded + 32).div_ceil(3) * 4;
+        crate::VAULT_MAGIC.len() + token_len <= MAX_ENCRYPTED_FILE_BYTES
+    }
+
     /// Load the process environment once, using the supplied default path when
     /// no explicit key-file environment variable is set.
     pub fn from_environment(default_key_path: &Path) -> Result<Self, FilesystemError> {

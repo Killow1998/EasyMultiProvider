@@ -30,7 +30,13 @@ mod implementation {
     impl ModuleHooks {
         pub(crate) fn before_aero_status(&self) {}
 
-        pub(crate) fn before_team_host_write(&self) {}
+        pub(crate) fn admit_team_host_call<T, E>(
+            &self,
+            _: &str,
+            admit: impl FnOnce() -> Result<T, E>,
+        ) -> Result<T, E> {
+            admit()
+        }
 
         pub(crate) fn save_install(
             &self,
@@ -296,8 +302,22 @@ mod implementation {
             take_probe(&self.before_aero_status);
         }
 
-        pub(crate) fn before_team_host_write(&self) {
-            take_probe(&self.before_team_host_write);
+        pub(crate) fn admit_team_host_call<T, E>(
+            &self,
+            method: &str,
+            admit: impl FnOnce() -> Result<T, E>,
+        ) -> Result<T, E> {
+            use emp_modules::team_host::{
+                CREDENTIALS_APPLY, CREDENTIALS_EXPORT, STATE_SAVE, USAGE_ACK,
+            };
+            let active = admit()?;
+            if matches!(
+                method,
+                STATE_SAVE | CREDENTIALS_APPLY | USAGE_ACK | CREDENTIALS_EXPORT
+            ) {
+                take_probe(&self.before_team_host_write);
+            }
+            Ok(active)
         }
 
         /// `fail_after_install_save` models a save that replaced the file and then reported an

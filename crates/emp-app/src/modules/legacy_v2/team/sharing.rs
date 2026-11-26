@@ -22,7 +22,7 @@ impl TeamState {
         let publish = Publish {
             source: NATIVE_SHARE.into(),
             expected_version: version["version"].as_i64().ok_or_else(Failure::invalid)?,
-            payload: super::subscriptions::publish(state, account_id)?,
+            payload: super::subscriptions::publish(state, account_id, None)?,
         };
         request(
             state,
@@ -115,7 +115,8 @@ impl TeamState {
         let settings = &state.backend.configuration;
         let mut config = settings.edit().map_err(|_| Failure::unavailable())?;
         let mut updated = config.clone();
-        let legacy_paths = remove_team_entries(state, &mut updated, &store.imported, false)?;
+        let legacy_paths =
+            remove_team_entries(&settings.config_path, &mut updated, &store.imported, false)?;
         store
             .imported
             .retain(|_, record| record.expires_at.is_some());
@@ -137,53 +138,26 @@ impl TeamState {
             {
                 changed += 1;
             }
-            let auth = share
-                .payload
-                .subscription
-                .as_ref()
-                .ok_or_else(|| Failure(502, "invalid_workspace_share".into()))?;
-            let account_identity =
-                emp_state::accounts::account_auth_identity(&auth.auth_document());
+            let next = subscriptions::imported(&workspace, share)?;
             access_changed |= metadata.is_none_or(|record| {
-                record.account_identity.as_deref() != Some(account_identity.as_str())
-                    || record.version != share.version
-                    || record.expires_at != Some(auth.expires_at)
+                record.account_identity != next.account_identity
+                    || record.version != next.version
+                    || record.expires_at != next.expires_at
             });
-            store.imported.insert(
-                local_id,
-                Imported {
-                    workspace: workspace.clone(),
-                    share: share.id.clone(),
-                    version: share.version,
-                    available: true,
-                    expires_at: Some(auth.expires_at),
-                    account_identity: Some(account_identity),
-                },
-            );
+            store.imported.insert(local_id, next);
         }
-        let available_identities: BTreeSet<_> = store
-            .imported
-            .values()
-            .filter(|record| record.workspace == workspace && record.usable())
-            .filter_map(|record| record.account_identity.as_deref())
-            .collect();
         super::subscriptions::mark_expired_private(
             &settings.vault,
             &mut updated,
-            &available_identities,
+            &workspace,
+            &store.imported,
         );
         if changed > 0 || access_changed || !legacy_paths.is_empty() || *config != updated {
             emp_state::config::preserve_service_route_names(&config, &mut updated);
             emp_state::config::validate_service_names(&config, &updated)
                 .map_err(|_| Failure(409, "workspace_service_name_conflict".into()))?;
-            self.profile.apply_sync(
-                &mut config,
-                &updated,
-                &legacy_paths,
-                credentials,
-                &settings.vault,
-                store,
-            )?;
+            self.profile
+                .apply_sync(&mut config, &updated, &legacy_paths, credentials, store)?;
             drop(config);
             after_commit(state, CommittedChange::Team).map_err(|_| Failure::unavailable())?;
         }
@@ -199,7 +173,8 @@ impl TeamState {
         state: &ServerState,
         finish_uninstall: Option<SaveUninstall<'_>>,
     ) -> Result<()> {
-        self.profile.purge_local(state, finish_uninstall)?;
+        self.profile
+            .purge_local(&state.backend.configuration, finish_uninstall)?;
         self.discovery.stop();
         let _ = after_commit(state, CommittedChange::Team);
         Ok(())

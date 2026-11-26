@@ -142,7 +142,11 @@ impl ConfigurationState {
     }
 }
 
-impl ConfigurationEdit<'_> {
+impl<'a> ConfigurationEdit<'a> {
+    pub(crate) fn vault(&self) -> &'a VaultStore {
+        &self.store.vault
+    }
+
     fn persist(
         &self,
         candidate: &Value,

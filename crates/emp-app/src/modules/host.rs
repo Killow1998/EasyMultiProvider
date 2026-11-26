@@ -3,7 +3,7 @@ use super::{
     team::{Failure, Profile, Result, subscriptions},
 };
 use emp_modules::{
-    peer::{Handlers, ResponseError},
+    peer::{CancellationToken, Handlers, ResponseError},
     team_host::{
         AckUsage, CREDENTIALS_APPLY, CREDENTIALS_EXPORT, PendingBatch, PendingUsage, STATE_READ,
         STATE_SAVE, USAGE_ACK, USAGE_PENDING, USAGE_READY,
@@ -46,8 +46,8 @@ pub(crate) fn handlers(
         USAGE_ACK,
     ] {
         let host = host.clone();
-        handlers.register(method, move |params, _, _| {
-            host.call(method, params)
+        handlers.register(method, move |params, cancellation, _| {
+            host.call(method, params, cancellation)
                 .map_err(|Failure(status, message)| ResponseError {
                     code: i32::from(status),
                     message,
@@ -71,7 +71,7 @@ fn encode<T: Serialize>(value: T) -> Value {
 }
 
 impl TeamHost {
-    fn call(&self, method: &str, params: Value) -> Result<Value> {
+    fn call(&self, method: &str, params: Value, cancellation: CancellationToken) -> Result<Value> {
         let inactive = || Failure(409, "module_generation_inactive".into());
         let registry = self.registry.upgrade().ok_or_else(inactive)?;
         let state = registry
@@ -93,16 +93,16 @@ impl TeamHost {
             .modules
             .team_host_change()
             .map_err(|code| Failure(409, code.into()))?;
-        let active = active()?;
+        let active = registry.probes.admit_team_host_call(method, || {
+            let active = active()?;
+            if cancellation.is_cancelled() {
+                return Err(Failure(409, "module_request_cancelled".into()));
+            }
+            Ok(active)
+        })?;
         let profile = state.backend.team.profile();
         if self.scope.get().is_none() {
             let _ = self.scope.set(profile.snapshot()?.scope());
-        }
-        if matches!(
-            method,
-            STATE_SAVE | CREDENTIALS_APPLY | USAGE_ACK | CREDENTIALS_EXPORT
-        ) {
-            registry.probes.before_team_host_write();
         }
         let ledger = &state.backend.usage.ledger;
         Ok(match method {

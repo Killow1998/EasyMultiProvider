@@ -330,15 +330,6 @@ impl TeamState {
     }
 }
 
-impl Imported {
-    fn usable(&self) -> bool {
-        self.available
-            && self
-                .expires_at
-                .is_none_or(|expiry| expiry > crate::util::system_now() as i64)
-    }
-}
-
 fn identity_key(identity: &Value) -> IdentityKey {
     IdentityKey {
         workspace: identity["workspace"]["id"].as_str().map(str::to_owned),

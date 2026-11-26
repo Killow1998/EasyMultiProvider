@@ -1,8 +1,10 @@
 pub(super) mod subscriptions;
 mod transaction;
 
-use crate::app::ServerState;
-use crate::services::{configuration::ConfigurationEdit, modules::SaveUninstall};
+use crate::services::{
+    configuration::{ConfigurationEdit, ConfigurationState},
+    modules::SaveUninstall,
+};
 use emp_state::config::is_team_service_id;
 use emp_state::{ConfigError, FileTransaction, FilesystemError, VaultStore};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -58,6 +60,15 @@ impl Session {
 
     pub(super) fn scope(&self, device: &str) -> String {
         format!("{}:{}:{device}", self.workspace(), self.member())
+    }
+}
+
+impl Imported {
+    pub(super) fn usable(&self) -> bool {
+        self.available
+            && self
+                .expires_at
+                .is_none_or(|expiry| expiry > crate::util::system_now() as i64)
     }
 }
 
@@ -227,16 +238,16 @@ impl Profile {
         updated: &Value,
         legacy_paths: &[PathBuf],
         credentials: Vec<(PathBuf, Value)>,
-        vault: &VaultStore,
         store: Store,
     ) -> Result<()> {
+        let vault = config.vault();
         config
             .commit_with(updated, |_, files| {
                 for path in legacy_paths {
                     remove_private_file(files, path)?;
                 }
-                persist(vault, files, credentials)?;
                 self.write_transactional(vault, files, &store)?;
+                persist(vault, files, credentials)?;
                 Ok::<_, ConfigError>(())
             })
             .map_err(|_| Failure::unavailable())?;
@@ -246,14 +257,13 @@ impl Profile {
 
     pub(super) fn purge_local(
         &self,
-        state: &ServerState,
+        settings: &ConfigurationState,
         finish_uninstall: Option<SaveUninstall<'_>>,
     ) -> Result<()> {
-        let settings = &state.backend.configuration;
         let mut config = settings.edit().map_err(|_| Failure::unavailable())?;
         let mut updated = config.clone();
         let old = self.snapshot()?;
-        let paths = remove_team_entries(state, &mut updated, &old.imported, true)?;
+        let paths = remove_team_entries(&settings.config_path, &mut updated, &old.imported, true)?;
         let store = Store {
             device: old.device,
             ..Store::default()
@@ -289,7 +299,7 @@ impl From<FilesystemError> for Failure {
 }
 
 pub(super) fn remove_team_entries(
-    state: &ServerState,
+    config_path: &Path,
     config: &mut Value,
     imported: &BTreeMap<String, Imported>,
     subscriptions: bool,
@@ -332,9 +342,8 @@ pub(super) fn remove_team_entries(
             else {
                 continue;
             };
-            let auth =
-                emp_state::account_auth_path(config, id, &state.backend.configuration.config_path)
-                    .map_err(|_| Failure::unavailable())?;
+            let auth = emp_state::account_auth_path(config, id, config_path)
+                .map_err(|_| Failure::unavailable())?;
             if !owns_credential(entry, &auth) {
                 continue;
             }

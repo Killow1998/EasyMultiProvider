@@ -73,20 +73,29 @@ const LEGACY_FILES: &[&str] = &[
 
 pub(super) fn check(path: &str, source: &str, errors: &mut Vec<String>) -> Result {
     let sdk = path.starts_with(SDK_SRC);
+    let team = path == "crates/emp-app/src/modules/team.rs"
+        || path.starts_with("crates/emp-app/src/modules/team/");
     if !path.ends_with(".rs")
         || path.starts_with("crates/emp-app/src/modules/legacy_v2/")
         || path.starts_with("crates/emp-modules/src/legacy_v2/")
         || LEGACY_FILES.contains(&path)
-        || !sdk && !source.contains("emp_modules")
+        || !(sdk || source.contains("emp_modules") || team && source.contains("legacy_v2"))
     {
         return Ok(());
     }
     let stream: TokenStream = source.parse().map_err(|error| format!("{path}: {error}"))?;
     let mut lines = BTreeSet::new();
-    scan(stream, path, None, &mut lines);
-    errors.extend(lines.into_iter().map(|line| format!(
-        "[legacy-v2-imports] {path}:{line}: 使用明确的 SDK 许可名称，如 emp_modules::manifest 或 use emp_modules::{{manifest, peer}}。SDK 内使用显式命名导入，旧根名称仅可用于登记重导出"
-    )));
+    scan(stream, path, team, None, &mut lines);
+    let guidance = if team {
+        "Team 宿主不得依赖 crate::modules::legacy_v2，SDK 导入须使用明确的许可名称"
+    } else {
+        "使用明确的 SDK 许可名称，如 emp_modules::manifest 或 use emp_modules::{manifest, peer}。SDK 内使用显式命名导入，旧根名称仅可用于登记重导出"
+    };
+    errors.extend(
+        lines
+            .into_iter()
+            .map(|line| format!("[legacy-v2-imports] {path}:{line}: {guidance}")),
+    );
     Ok(())
 }
 
@@ -173,7 +182,13 @@ fn registered_statement(tokens: &[TokenTree]) -> Option<usize> {
     .then_some(end + 1)
 }
 
-fn scan(stream: TokenStream, file: &str, scope: Option<Delimiter>, lines: &mut BTreeSet<usize>) {
+fn scan(
+    stream: TokenStream,
+    file: &str,
+    team: bool,
+    scope: Option<Delimiter>,
+    lines: &mut BTreeSet<usize>,
+) {
     let tokens: Vec<_> = stream.into_iter().collect();
     let root = file.strip_prefix(SDK_SRC) == Some("lib.rs");
     let sdk = file.starts_with(SDK_SRC);
@@ -188,7 +203,7 @@ fn scan(stream: TokenStream, file: &str, scope: Option<Delimiter>, lines: &mut B
         }
         index += 1;
         if let TokenTree::Group(group) = token {
-            scan(group.stream(), file, Some(group.delimiter()), lines);
+            scan(group.stream(), file, team, Some(group.delimiter()), lines);
         } else if let TokenTree::Ident(name) = token {
             let word = name.unraw().to_string();
             let rest = &tokens[index..];
@@ -197,7 +212,7 @@ fn scan(stream: TokenStream, file: &str, scope: Option<Delimiter>, lines: &mut B
                 "emp_modules" => {
                     !tail.is_some_and(|tail| allowed_path(tail, MODULE_FILES.contains(&file)))
                 }
-                "legacy_v2" => sdk,
+                "legacy_v2" => sdk || team,
                 "crate" | "self" | "super" => sdk && tail.is_some_and(sdk_relative),
                 _ => root && registered(&word),
             };

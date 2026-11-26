@@ -86,7 +86,11 @@ impl Modules {
             }
         };
         check()?;
-        let change = self.changes.lock().map_err(|_| "module_unavailable")?;
+        let change = self
+            .registry
+            .probes
+            .lock_change(&self.changes)
+            .map_err(|_| "module_unavailable")?;
         check()?;
         Ok(change)
     }

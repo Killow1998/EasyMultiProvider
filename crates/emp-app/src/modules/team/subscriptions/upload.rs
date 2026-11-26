@@ -11,20 +11,18 @@ use serde_json::{Value, json};
 
 struct UploadSource {
     name: String,
-    account_id: String,
-    identity: String,
+    selection: PublishSelection,
     snapshot: SubscriptionSnapshot,
 }
 
 impl UploadSource {
     fn details(&self) -> Value {
-        json!({"id":self.account_id,"name":self.name,"plan":self.snapshot.plan})
+        json!({"id":self.selection.account_ref,"name":self.name,"plan":self.snapshot.plan})
     }
 }
 
 enum Upload {
-    Native(SubscriptionSnapshot),
-    Retained(UploadSource),
+    Source(UploadSource),
     Choose(Vec<UploadSource>),
     SignIn,
 }
@@ -47,7 +45,14 @@ fn upload_source(state: &ServerState) -> Result<Upload> {
             .with_native_quota(|quota| plan(quota["plan_type"].as_str()?))
             .flatten()
             .or(snapshot.plan);
-        return Ok(Upload::Native(snapshot));
+        return Ok(Upload::Source(UploadSource {
+            name: "Native · Codex".into(),
+            selection: PublishSelection {
+                account_ref: None,
+                identity: emp_state::accounts::account_auth_identity(&auth),
+            },
+            snapshot,
+        }));
     }
 
     let stored = Selection::load(state).map_err(|_| Failure::unavailable())?;
@@ -79,13 +84,15 @@ fn upload_source(state: &ServerState) -> Result<Upload> {
                 .as_str()
                 .expect("normalized account name")
                 .into(),
-            account_id: id.into(),
-            identity: emp_state::accounts::account_auth_identity(&auth),
+            selection: PublishSelection {
+                account_ref: Some(id.into()),
+                identity: emp_state::accounts::account_auth_identity(&auth),
+            },
             snapshot,
         };
         if let Some(Selection::Kept { identity, .. }) = &stored {
-            if source.identity == *identity {
-                return Ok(Upload::Retained(source));
+            if source.selection.identity == *identity {
+                return Ok(Upload::Source(source));
             }
         } else {
             options.push(source);
@@ -100,10 +107,7 @@ fn upload_source(state: &ServerState) -> Result<Upload> {
 
 pub(in crate::modules) fn upload_details(state: &ServerState) -> Result<Value> {
     Ok(match upload_source(state)? {
-        Upload::Native(snapshot) => {
-            json!({"source":{"id":null,"name":"Native · Codex","plan":snapshot.plan}})
-        }
-        Upload::Retained(source) => json!({"source":source.details()}),
+        Upload::Source(source) => json!({"source":source.details()}),
         Upload::Choose(options) => {
             json!({"choices":options.iter().map(UploadSource::details).collect::<Vec<_>>()})
         }
@@ -111,9 +115,59 @@ pub(in crate::modules) fn upload_details(state: &ServerState) -> Result<Value> {
     })
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PublishSelection {
+    account_ref: Option<String>,
+    identity: String,
+}
+
+impl PublishSelection {
+    pub(crate) fn confirm(state: &ServerState, account_ref: Option<String>) -> Result<Self> {
+        let (source, _) = upload_source(state)?.select(account_ref.as_deref())?;
+        if source.selection.account_ref != account_ref {
+            return Err(invalid_selection());
+        }
+        Ok(source.selection)
+    }
+}
+
+fn invalid_selection() -> Failure {
+    Failure(409, "workspace_subscription_selection_invalid".into())
+}
+
+impl Upload {
+    fn select(self, selected: Option<&str>) -> Result<(UploadSource, bool)> {
+        match self {
+            Self::Source(source)
+                if selected.is_none() || selected == source.selection.account_ref.as_deref() =>
+            {
+                Ok((source, false))
+            }
+            Self::Source(_) => Err(invalid_selection()),
+            Self::Choose(options) => {
+                let selected = selected.ok_or_else(|| {
+                    Failure(409, "workspace_subscription_selection_required".into())
+                })?;
+                Ok((
+                    options
+                        .into_iter()
+                        .find(|source| source.selection.account_ref.as_deref() == Some(selected))
+                        .ok_or_else(invalid_selection)?,
+                    true,
+                ))
+            }
+            Self::SignIn => Err(Failure(
+                409,
+                "workspace_subscription_sign_in_required".into(),
+            )),
+        }
+    }
+}
+
 pub(in crate::modules) fn publish(
     state: &ServerState,
     account_id: Result<Option<String>>,
+    expected: Option<&PublishSelection>,
 ) -> Result<SharePayload> {
     let _operation = state
         .backend
@@ -122,42 +176,24 @@ pub(in crate::modules) fn publish(
         .operation_lock()
         .map_err(|_| Failure::unavailable())?;
     let account_id = account_id?;
-    let selected = account_id.as_deref();
-    let invalid_selection = || Failure(409, "workspace_subscription_selection_invalid".into());
-    let snapshot = match upload_source(state)? {
-        Upload::Native(snapshot) if selected.is_none() => snapshot,
-        Upload::Retained(source)
-            if selected.is_none_or(|selected| selected == source.account_id) =>
-        {
-            source.snapshot
+    let (source, retain) = upload_source(state)?.select(account_id.as_deref())?;
+    if expected
+        .is_some_and(|expected| expected.account_ref != account_id || expected != &source.selection)
+    {
+        return Err(invalid_selection());
+    }
+    if retain {
+        Selection::Kept {
+            account_id: source.selection.account_ref.expect("personal subscription"),
+            identity: source.selection.identity,
         }
-        Upload::Native(_) | Upload::Retained(_) => return Err(invalid_selection()),
-        Upload::Choose(options) => {
-            let selected = selected
-                .ok_or_else(|| Failure(409, "workspace_subscription_selection_required".into()))?;
-            let source = options
-                .into_iter()
-                .find(|source| source.account_id == selected)
-                .ok_or_else(invalid_selection)?;
-            Selection::Kept {
-                account_id: source.account_id,
-                identity: source.identity,
-            }
-            .save(state)
-            .map_err(|_| Failure::unavailable())?;
-            source.snapshot
-        }
-        Upload::SignIn => {
-            return Err(Failure(
-                409,
-                "workspace_subscription_sign_in_required".into(),
-            ));
-        }
-    };
+        .save(state)
+        .map_err(|_| Failure::unavailable())?;
+    }
     Ok(SharePayload {
         provider: json!({"id":NATIVE_SHARE,"name":"Native","auth_mode":"codex_subscription"}),
         models: Vec::new(),
-        subscription: Some(snapshot),
+        subscription: Some(source.snapshot),
     })
 }
 
@@ -166,20 +202,18 @@ pub(in crate::modules) fn export(
     active: &ActiveModule,
     request: ExportRequest,
 ) -> Result<ExportResult> {
-    if !active
+    let selection = active
         .data_endpoint
         .as_ref()
         .and_then(|endpoint| endpoint.callbacks.as_ref())
-        .is_some_and(|callbacks| callbacks.allows_team_publish(&request.authorized_operation))
-    {
-        return Err(Failure(403, "workspace_publish_not_authorized".into()));
-    }
+        .and_then(|callbacks| callbacks.team_publish(&request.authorized_operation))
+        .ok_or_else(|| Failure(403, "workspace_publish_not_authorized".into()))?;
     match request.selection {
         ExportSelection::Describe => Ok(ExportResult::Description {
             details: upload_details(state)?,
         }),
         ExportSelection::Select { account_ref } => Ok(ExportResult::Selected {
-            payload: publish(state, Ok(account_ref))?,
+            payload: publish(state, Ok(account_ref), Some(&selection))?,
         }),
     }
 }

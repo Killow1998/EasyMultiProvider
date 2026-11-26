@@ -149,9 +149,9 @@ python3 -B scripts/shadow_frontend/e2e_official_modules.py \
 ### 团队空间
 
 - 桌面端 `GET /api/team/status`、`GET /api/team/notices` 和 `POST /api/team/*` 要求同源管理会话。VPS 的 `/workspace/v1/*` 除登录与加入入口外核验团队 Bearer 会话，再按操作检查角色和权限。参见 [桌面路由](../crates/emp-app/src/server/http/team.rs#L22)、[管理鉴权](../crates/emp-app/src/server/http/management.rs#L139)和[VPS 分派](../crates/emp-mod-team/src/server/mod.rs#L270)。
-- Core 解释 `accounts[].workspace_shared`，并用账号和密钥存储路径管理同步凭据。桌面状态包括加密的 `state/team-profile.json`、`state/team-device-id`、`state/team-budget-notices.json` 和用量账本的待上报队列。VPS 使用 `workspace.sqlite3`。参见 [桌面状态](../crates/emp-app/src/modules/legacy_v2/team/mod.rs#L135)、[共享配置提交](../crates/emp-app/src/modules/legacy_v2/team/sharing.rs#L36)、[待上报队列](../crates/emp-storage/src/usage/ledger/team.rs#L34)和[VPS 存储](../crates/emp-mod-team/src/server/mod.rs#L231)。
-- 单独安装启用后，Core 运行用量补报与预算轮询。停用关闭入口并停止后台同步，更新与在途后台工作串行。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)、[切换锁](../crates/emp-app/src/modules/legacy_v2/team/mod.rs#L282)和[后台循环](../crates/emp-app/src/modules/legacy_v2/team/mod.rs#L351)。
-- Team 卸载钩子调用 `purge_local`，清除本机团队登录、共享配置和 Team 持有的同步凭据，保留设备 ID、个人凭据和账本。**退役或切换 Team 实例时不得走 Uninstall**。参见 [卸载钩子](../crates/emp-app/src/server/http/modules.rs#L162)和[本机清理](../crates/emp-app/src/modules/legacy_v2/team/sharing.rs#L201)。
+- Core 解释 `accounts[].workspace_shared`，并用账号和密钥存储路径管理同步凭据。桌面状态包括加密的 `state/team-profile.json`、`state/team-device-id`、`state/team-budget-notices.json` 和用量账本的待上报队列。VPS 使用 `workspace.sqlite3`。参见 [桌面状态](../crates/emp-app/src/modules/team.rs#L100)、[共享配置提交](../crates/emp-app/src/modules/team.rs#L235)、[待上报队列](../crates/emp-storage/src/usage/ledger/team.rs#L34)和[VPS 存储](../crates/emp-mod-team/src/server/mod.rs#L231)。
+- 单独安装启用后，Core 运行用量补报与预算轮询。停用关闭入口并停止后台同步，更新与在途后台工作串行。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)、[切换锁](../crates/emp-app/src/modules/legacy_v2/team/mod.rs#L121)和[后台循环](../crates/emp-app/src/modules/legacy_v2/team/mod.rs#L191)。
+- Team 卸载钩子调用 `purge_local`，清除本机团队登录、共享配置和 Team 持有的同步凭据，保留设备 ID、个人凭据和账本。**退役或切换 Team 实例时不得走 Uninstall**。参见 [卸载钩子](../crates/emp-app/src/server/http/modules.rs#L162)和[本机清理](../crates/emp-app/src/modules/team.rs#L258)。
 
 ### Aero 上令下效
 
