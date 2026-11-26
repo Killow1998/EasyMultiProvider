@@ -211,7 +211,7 @@ enum Stage {
     #[default]
     Queued,
     Writing,
-    /// The connection ended mid-write; the writer settles the reply.
+    /// The connection ended mid-write; the writer, a cancel or a timeout settles it.
     WritingDisconnected,
     Written,
     Done,
@@ -263,14 +263,6 @@ impl Reply {
             }
             _ => {}
         }
-    }
-
-    /// Takes the result after a timeout, also claiming a reply the writer still
-    /// owns after the connection ended mid-write.
-    fn claim_timed_out(&self) -> CallResult {
-        let mut state = self.state.lock().unwrap();
-        state.stage = Stage::Done;
-        state.result.take().unwrap_or(Err(CallError::TimedOut))
     }
 
     /// Settles a request whose frame never started; returns whether it did.
@@ -722,14 +714,12 @@ impl PreparedRequest {
         connection.pending.insert(id.clone(), reply.clone());
         drop(state);
         Ok(PendingRequest {
-            reply,
-            canceller: RequestCanceller { peer, id },
+            canceller: RequestCanceller { peer, id, reply },
         })
     }
 }
 
 pub struct PendingRequest {
-    reply: Arc<Reply>,
     canceller: RequestCanceller,
 }
 
@@ -761,9 +751,9 @@ impl PendingRequest {
 
     fn wait_inner(self, timeout: Duration, registered: impl FnOnce()) -> CallResult {
         let mut registered = Some(registered);
-        let state = self.reply.state.lock().unwrap();
-        let (mut state, _) = self
-            .reply
+        let reply = &self.canceller.reply;
+        let state = reply.state.lock().unwrap();
+        let (mut state, _) = reply
             .ready
             .wait_timeout_while(state, timeout, |state| {
                 if state.result.is_some() {
@@ -780,7 +770,7 @@ impl PendingRequest {
         }
         drop(state);
         self.canceller.finish(CallError::TimedOut);
-        self.reply.claim_timed_out()
+        reply.state.lock().unwrap().result.take().unwrap()
     }
 }
 
@@ -794,6 +784,7 @@ impl Drop for PendingRequest {
 pub struct RequestCanceller {
     peer: PeerHandle,
     id: RequestId,
+    reply: Arc<Reply>,
 }
 
 impl RequestCanceller {
@@ -801,18 +792,21 @@ impl RequestCanceller {
         self.finish(CallError::Cancelled);
     }
 
+    /// Settles the reply even after the connection dropped it mid-write; the
+    /// peer hears about it only while the request is still pending there.
     fn finish(&self, error: CallError) {
-        {
+        let pending = {
             let mut state = self.peer.connection.lock().unwrap();
-            let Some(reply) = state
+            let pending = state
                 .as_mut()
                 .and_then(|connection| connection.pending.remove(&self.id))
-            else {
-                return;
-            };
-            reply.complete(Err(error));
+                .is_some();
+            self.reply.complete(Err(error));
+            pending
+        };
+        if pending {
+            let _ = self.peer.notify(CANCEL_REQUEST, json!({"id": self.id}));
         }
-        let _ = self.peer.notify(CANCEL_REQUEST, json!({"id": self.id}));
     }
 }
 

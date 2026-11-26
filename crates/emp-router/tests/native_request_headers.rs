@@ -129,13 +129,16 @@ fn implicit_native_without_a_login_falls_back_to_caller_auth() {
 
 #[test]
 fn local_connection_keys_never_become_upstream_credentials() {
-    let incoming = BTreeMap::from([("Authorization".into(), "Bearer emp-local-example".into())]);
-    for auth in [NativeAuth::Forward, NativeAuth::Implicit(None)] {
-        assert_eq!(
-            request_headers(auth, &incoming, false)
-                .unwrap_err()
-                .status(),
-            401
-        );
+    for value in ["Bearer emp-local-example", "bEaReR  \temp-local-example"] {
+        let incoming = BTreeMap::from([("Authorization".into(), value.into())]);
+        for auth in [NativeAuth::Forward, NativeAuth::Implicit(None)] {
+            assert_eq!(
+                request_headers(auth, &incoming, false)
+                    .unwrap_err()
+                    .status(),
+                401,
+                "{value:?}"
+            );
+        }
     }
 }

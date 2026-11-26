@@ -440,7 +440,11 @@ impl Write for HoldSecondFrame {
 
 #[test]
 fn a_closed_read_pipe_settles_each_request_by_how_far_it_was_written() {
-    for write_completes in [true, false] {
+    for (cancel, write_completes, expected) in [
+        (false, true, "Err(Disconnected)"),
+        (false, false, "Err(RequestNotSent)"),
+        (true, true, "Err(Cancelled)"),
+    ] {
         let (reader, output) = io::pipe().unwrap();
         let (entered, writing) = mpsc::channel();
         let (release, gate) = mpsc::channel();
@@ -467,16 +471,13 @@ fn a_closed_read_pipe_settles_each_request_by_how_far_it_was_written() {
         );
         let result = written.wait(budget());
         assert!(matches!(result, Err(CallError::Disconnected)), "{result:?}");
-        release.send(write_completes).unwrap();
-        let result = in_write.wait(budget());
-        if write_completes {
-            assert!(matches!(result, Err(CallError::Disconnected)), "{result:?}");
+        if cancel {
+            in_write.canceller().cancel();
         } else {
-            assert!(
-                matches!(result, Err(CallError::RequestNotSent)),
-                "{result:?}"
-            );
+            release.send(write_completes).unwrap();
         }
+        assert_eq!(format!("{:?}", in_write.wait(budget())), expected);
+        let _ = release.send(write_completes);
         peer.join().unwrap();
     }
 }

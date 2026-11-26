@@ -154,16 +154,28 @@ async fn dispatch(
     if length > MANAGEMENT_BODY_LIMIT {
         return Err(body_size_error(MANAGEMENT_BODY_LIMIT, false).into());
     }
-    let authorization = request.header("Authorization").filter(|value| {
-        caller.forwards_authorization()
-            && !bearer_token(value).is_some_and(|token| {
-                local_key_matches(Some(token), &state)
-                    || state.backend.modules.gateway_clients.holds(token)
+    let authorization = match request.header("Authorization") {
+        Some(value)
+            if caller.forwards_authorization()
+                && endpoint.callbacks.is_some()
+                && connection.aero_call_lease().is_some() =>
+        {
+            let (state, value) = (Arc::clone(&state), value.to_owned());
+            run_blocking(move || {
+                (!bearer_token(&value).is_some_and(|token| {
+                    local_key_matches(Some(token), &state)
+                        || state.backend.modules.gateway_clients.holds(token)
+                }))
+                .then_some(value)
             })
-    });
+            .await
+            .map_err(|_| EntryError::internal())?
+        }
+        _ => None,
+    };
     let identity = CallerDelegation {
         caller,
-        authorization: authorization.map(str::to_owned),
+        authorization,
     };
     let result = forward(
         incoming,
