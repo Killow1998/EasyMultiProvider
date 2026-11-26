@@ -60,7 +60,7 @@ fn running_aero_callbacks_leave_head_capacity_for_public_and_callback_requests()
             });
             let state = &fixture.server.state;
             let parent = state.lifecycle.admission.acquire_request().unwrap();
-            let delegation = state.backend.aero_callers.delegate(
+            let delegation = crate::modules::aero_callback(state).delegate_for_test(
                 Caller { id: "local".into(), name: String::new() },
                 None,
                 Some(CallLease {
@@ -126,10 +126,10 @@ fn aero_callback_in_public_intake_inherits_parent_leases_during_update_drain() {
             let state = &fixture.server.state;
             let admission = &state.lifecycle.admission;
             let updates = state.lifecycle.updates();
-            let callers = &state.backend.aero_callers;
+            let callers = crate::modules::aero_callback(state);
             let parent_permit = admission.acquire_request().unwrap();
             let parent = callers
-                .delegate(
+                .delegate_for_test(
                     Caller {
                         id: "local".into(),
                         name: String::new(),
@@ -143,9 +143,9 @@ fn aero_callback_in_public_intake_inherits_parent_leases_during_update_drain() {
                 )
                 .unwrap();
             let header_slots = (0..64)
-                .map(|_| callers.acquire_header().unwrap())
+                .map(|_| callers.acquire_header_for_test().unwrap())
                 .collect::<Vec<_>>();
-            assert!(callers.acquire_header().is_none());
+            assert!(callers.acquire_header_for_test().is_none());
             let state_for_drain = state.clone();
             let draining = tokio::spawn(async move {
                 state_for_drain

@@ -81,26 +81,26 @@ impl GatewayClientHooks {
     fn before_save(&self) {}
 }
 
-pub(crate) struct GatewayClients {
+pub(super) struct GatewayClients {
     path: PathBuf,
     clients: Mutex<Vec<Client>>,
     hooks: GatewayClientHooks,
 }
 
-impl GatewayClients {
+impl super::GatewayClientsHandle {
     pub(crate) fn empty(path: PathBuf) -> Self {
-        Self {
+        Self(GatewayClients {
             path,
             clients: Mutex::new(Vec::new()),
             hooks: GatewayClientHooks::default(),
-        }
+        })
     }
 
     pub(crate) fn open(
         path: PathBuf,
         vault: &emp_state::VaultStore,
-    ) -> Result<Self, crate::error::AppError> {
-        let clients = match std::fs::read(&path) {
+    ) -> Result<(Self, bool), crate::error::AppError> {
+        let clients: Vec<Client> = match std::fs::read(&path) {
             Ok(raw) => {
                 let value = if raw.starts_with(emp_state::vault::VAULT_MAGIC) {
                     vault.read_encrypted_json(&path)?
@@ -114,18 +114,20 @@ impl GatewayClients {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error.into()),
         };
-        Ok(Self {
-            path,
-            clients: Mutex::new(clients),
-            hooks: GatewayClientHooks::default(),
-        })
+        let has_devices = !clients.is_empty();
+        Ok((
+            Self(GatewayClients {
+                path,
+                clients: Mutex::new(clients),
+                hooks: GatewayClientHooks::default(),
+            }),
+            has_devices,
+        ))
     }
+}
 
-    pub(crate) fn has_devices(&self) -> bool {
-        !self.clients.lock().expect("gateway clients").is_empty()
-    }
-
-    pub(crate) fn identify(&self, key: &str, worker: &V2Handle) -> Option<Caller> {
+impl GatewayClients {
+    pub(super) fn identify(&self, key: &str, worker: &V2Handle) -> Option<Caller> {
         self.hooks.before_identify();
         let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
         let clients = self.clients.lock().ok()?;
@@ -145,7 +147,7 @@ impl GatewayClients {
             .flatten()
     }
 
-    pub(crate) fn list(&self) -> Vec<impl Serialize> {
+    pub(super) fn list(&self) -> Vec<impl Serialize> {
         self.clients
             .lock()
             .expect("gateway clients")
@@ -171,7 +173,7 @@ impl GatewayClients {
             .collect()
     }
 
-    pub(crate) fn issue(
+    pub(super) fn issue(
         &self,
         name: &str,
         replace: Option<&str>,
@@ -252,7 +254,7 @@ impl GatewayClients {
     }
 
     #[cfg(all(test, unix))]
-    pub(crate) fn gate_next_identify_for_test(
+    pub(super) fn gate_next_identify_for_test(
         &self,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
@@ -265,7 +267,7 @@ impl GatewayClients {
     }
 
     #[cfg(all(test, unix))]
-    pub(crate) fn gate_next_save_for_test(
+    pub(super) fn gate_next_save_for_test(
         &self,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
@@ -308,4 +310,64 @@ fn call<T: DeserializeOwned>(worker: &V2Handle, request: Request) -> io::Result<
             };
             io::Error::new(io::ErrorKind::InvalidInput, message)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        error::AppError,
+        startup_recovery::{open_vault, recoverable},
+    };
+    use emp_state::{FilesystemError, VaultStore, filesystem::create_private_directory};
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn saved_device_keys_use_credential_recovery_without_rotating_the_master_key() {
+        let dir = emp_test_support::fixture_dir().unwrap();
+        let state = dir.path().join("state");
+        create_private_directory(&state).unwrap();
+        let path = state.join("gateway-clients.json");
+        fs::write(&path, b"[]").unwrap();
+        let config = json!({"providers": [], "accounts": []});
+        let vault = open_vault(&config, &state, false).unwrap();
+        let (clients, _) = super::super::GatewayClientsHandle::open(path.clone(), &vault).unwrap();
+        use crate::services::modules::{Modules, Startup};
+        let modules =
+            Modules::open(state.join("modules"), Startup::Normal, &config, Some(false)).unwrap();
+        let saved = serde_json::to_value(
+            clients
+                .0
+                .issue(
+                    "Test PC",
+                    None,
+                    &vault,
+                    &modules.v2(emp_modules::Module::Gateway).unwrap(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(state.join("master.key")).unwrap();
+        assert!(matches!(
+            open_vault(&config, &state, false),
+            Err(AppError::CredentialKeyMissing)
+        ));
+        assert!(!state.join("master.key").exists());
+        let wrong = VaultStore::from_sources(None, &state.join("master.key")).unwrap();
+        assert!(matches!(
+            open_vault(&config, &state, false),
+            Err(AppError::Filesystem(
+                FilesystemError::CredentialDecryptFailed
+            ))
+        ));
+        let error = super::super::GatewayClientsHandle::open(path.clone(), &wrong)
+            .err()
+            .unwrap();
+        assert!(recoverable(&error));
+        let (restored, _) = super::super::GatewayClientsHandle::open(path, &vault).unwrap();
+        assert_eq!(
+            serde_json::to_value(restored.0.list()).unwrap()[0]["api_key"],
+            saved["api_key"]
+        );
+    }
 }

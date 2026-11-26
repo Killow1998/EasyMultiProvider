@@ -69,8 +69,8 @@ impl ActiveWorker {
 
 pub(crate) struct LegacyRuntime(pub(super) Module);
 
-pub(crate) fn legacy_runtime(module: Module) -> LegacyRuntime {
-    LegacyRuntime(module)
+pub(crate) fn legacy_runtime(id: &str) -> LegacyRuntime {
+    LegacyRuntime(super::module_by_id(id))
 }
 
 impl LegacyRuntime {
@@ -158,7 +158,7 @@ impl V2Handle {
 }
 
 impl Modules {
-    pub(crate) fn v2(&self, module: Module) -> Option<V2Handle> {
+    pub(super) fn v2(&self, module: Module) -> Option<V2Handle> {
         self.v2_in(module, self.registry.running(module))
     }
 
@@ -186,6 +186,10 @@ mod tests {
     use super::{LegacyRuntime, Path};
 
     impl LegacyRuntime {
+        pub(crate) fn hold_for_test(&self, modules: &super::Modules) -> Option<super::V2Handle> {
+            modules.v2(self.0)
+        }
+
         pub(crate) fn team_artifact(&self, root: &Path, version: &str) -> String {
             use sha2::{Digest, Sha256};
             use std::{fs, os::unix::fs::PermissionsExt};

@@ -155,7 +155,7 @@ pub(super) fn send(
             && code == "workspace_authentication_required"
             && let Some(token) = token
         {
-            let team = &state.backend.team;
+            let team = &state.backend.team.0;
             let mut locked = team.store.lock().map_err(|_| Failure::unavailable())?;
             if let Some(store) = locked.as_mut()
                 && store

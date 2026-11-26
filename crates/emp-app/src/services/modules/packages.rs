@@ -224,7 +224,7 @@ impl Packages {
             .join(format!("module{}", std::env::consts::EXE_SUFFIX));
         let (digest, release_version) = updater
             .download_official_module(
-                &legacy_runtime(module).release_channel(),
+                &legacy_runtime(module.id()).release_channel(),
                 version,
                 &module.asset(),
                 &downloaded,
@@ -237,7 +237,7 @@ impl Packages {
             fs::set_permissions(&downloaded, fs::Permissions::from_mode(0o700))
                 .map_err(|_| "module_directory_unavailable")?;
         }
-        let module_version = legacy_runtime(module).probe_version(&downloaded)?;
+        let module_version = legacy_runtime(module.id()).probe_version(&downloaded)?;
         let rank = module_version_rank(&module_version).ok_or("incompatible_module")?;
         if release_version.is_some_and(|version| module_version_rank(&version) != Some(rank)) {
             return Err("incompatible_module".into());

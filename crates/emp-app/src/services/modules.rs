@@ -75,7 +75,7 @@ impl Modules {
             let require_selected = update && (!bundled_transition || selected.is_some());
             let candidates = [selected, previous.filter(|_| !require_selected)];
             let (worker, rolled_back_from) =
-                match legacy_runtime(module).start_installed(candidates, None, |digest| {
+                match legacy_runtime(module.id()).start_installed(candidates, None, |digest| {
                     modules.packages.verified_path(module, digest)
                 }) {
                     Ok(started) => started,
@@ -163,7 +163,7 @@ impl Modules {
                     .or(rolled_back.then_some(MODULE_UPDATE_ROLLED_BACK));
                 json!({
                     "id":module,
-                    "ui":legacy_runtime(module).panel_entry(running),
+                    "ui":legacy_runtime(module.id()).panel_entry(running),
                     "version":module.version(),
                     "installed_version":installed_version,
                     "active_version": artifact.map(|artifact| &artifact.version),
@@ -203,7 +203,12 @@ impl Modules {
             .collect();
         let targets: Vec<_> = installed
             .iter()
-            .map(|(module, _)| (legacy_runtime(*module).release_channel(), module.asset()))
+            .map(|(module, _)| {
+                (
+                    legacy_runtime(module.id()).release_channel(),
+                    module.asset(),
+                )
+            })
             .collect();
         let targets: Vec<_> = targets
             .iter()
@@ -289,7 +294,7 @@ impl Modules {
                 }
                 let [selected, previous] = install.start_candidates();
                 let candidates = [selected, previous.filter(|_| action == Action::Enable)];
-                let (worker, rolled_back_from) = legacy_runtime(module).start_installed(
+                let (worker, rolled_back_from) = legacy_runtime(module.id()).start_installed(
                     candidates,
                     current.as_ref().and_then(Runtime::v2),
                     |digest| self.packages.verified_path(module, digest),
@@ -402,7 +407,7 @@ mod tests {
     fn v2_slot_has_no_v3_declarations() {
         let fixture = emp_test_support::fixture_dir().unwrap();
         let root = fixture.path();
-        let digest = legacy_runtime(Module::Team).team_artifact(root, "0.10.1");
+        let digest = legacy_runtime(Module::Team.id()).team_artifact(root, "0.10.1");
         let saved: Installs = serde_json::from_value(json!({
             "team": {
                 "enabled": true,
@@ -422,7 +427,7 @@ mod tests {
     fn team_rollback_status_follows_the_current_selection() {
         let fixture = emp_test_support::fixture_dir().unwrap();
         let root = fixture.path();
-        let previous = legacy_runtime(Module::Team).team_artifact(root, "0.10.1");
+        let previous = legacy_runtime(Module::Team.id()).team_artifact(root, "0.10.1");
         let saved: Installs = serde_json::from_value(json!({
             "team": {
                 "enabled": false,
@@ -460,8 +465,8 @@ mod tests {
         );
         assert_eq!(rolled_back["restart_required"], false, "{rolled_back}");
 
-        let next_digest = legacy_runtime(Module::Team).team_artifact(root, "0.10.3");
-        let (next, _) = legacy_runtime(Module::Team)
+        let next_digest = legacy_runtime(Module::Team.id()).team_artifact(root, "0.10.3");
+        let (next, _) = legacy_runtime(Module::Team.id())
             .start_installed([Some(&next_digest), None], None, |digest| {
                 modules.packages.verified_path(Module::Team, digest)
             })
@@ -548,7 +553,7 @@ mod tests {
                 gate.display()
             ),
         );
-        let (candidate, _) = legacy_runtime(Module::Aero)
+        let (candidate, _) = legacy_runtime(Module::Aero.id())
             .start_installed([Some(&next), None], None, |digest| {
                 Ok(staged.join("state/modules").join(format!("aero-{digest}")))
             })

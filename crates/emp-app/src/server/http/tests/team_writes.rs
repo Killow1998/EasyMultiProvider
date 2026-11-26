@@ -109,18 +109,7 @@ done
     .unwrap();
 
     let fixture = Fixture::with_directory(directory);
-    fixture
-        .server
-        .state
-        .backend
-        .team
-        .isolate_discovery_for_test();
-    fixture
-        .server
-        .state
-        .backend
-        .team
-        .pause_background_for_test();
+    crate::modules::legacy_policy(&fixture.server.state).isolate_team_for_test();
     fixture
 }
 
@@ -725,13 +714,9 @@ fn team_upstream_401_clears_the_persisted_session_and_refreshes_the_catalog() {
         {
             let state = &fixture.server.state;
             let config = state.backend.configuration.read().unwrap();
-            let reopened = crate::modules::TeamState::open(
-                fixture.directory.path().join(PROFILE),
-                &state.backend.configuration.vault,
-                &config,
-            );
             assert_eq!(
-                reopened.local_status().ok(),
+                crate::modules::legacy_policy(state)
+                    .reopen_team_status_for_test(fixture.directory.path().join(PROFILE), &config,),
                 Some(json!({"joined":false,"recovery_required":true}))
             );
         }

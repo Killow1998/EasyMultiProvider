@@ -343,6 +343,125 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_v2_imports_requires_explicit_sdk_permissions() {
+        let app = "crates/emp-app/src/modules/probe.rs";
+        let module = "crates/emp-app/src/services/modules.rs";
+        let sdk = "crates/emp-modules/src/handshake.rs";
+        let root = "crates/emp-modules/src/lib.rs";
+        for (path, source) in [
+            (app, "fn inspect<'a>(_: &'a ::emp_modules::Module) {}"),
+            (app, "emit!(use emp_modules as sdk);"),
+            (app, "use emp_modules as sdk;"),
+            (app, "extern crate emp_modules as sdk;"),
+            (app, "use emp_modules::{self as sdk, handshake};"),
+            (app, "use emp_modules::*;"),
+            (app, "use emp_modules::unknown;"),
+            (app, "use emp_modules::{manifest, worker};"),
+            (app, "emit!(use emp_modules::{manifest worker});"),
+            (
+                app,
+                "use {::emp_modules::legacy_v2::Hello, std::fmt::Debug};",
+            ),
+            (
+                app,
+                "assert_eq!({ use emp_modules as sdk; sdk::legacy_v2::HOST_API }, 2);",
+            ),
+            (app, "json!(emp_modules::Module::Team);"),
+            (app, "json!(other::emp_modules::Module);"),
+            (app, "json!(score > ::emp_modules::legacy_v2::HOST_API);"),
+            (app, "use emp_modules::legacy_v2::{};"),
+            (
+                module,
+                "pub(crate) type CompatHello = emp_modules::legacy_v2::Hello;",
+            ),
+            (
+                module,
+                "pub(crate) type CompatHello = Id<emp_modules::legacy_v2::Hello>;",
+            ),
+            (
+                module,
+                "use emp_modules::legacy_v2::*; pub(crate) use Hello as CompatHello;",
+            ),
+            (
+                "crates/emp-mod-decision/src/api3.rs",
+                "pub use emp_modules::legacy_v2::*;",
+            ),
+            (sdk, "assert_eq!(crate::legacy_v2::HOST_API, 2);"),
+            (sdk, "use crate::Module;"),
+            (sdk, "use super::worker;"),
+            (sdk, "mod inner { use super::super::team; }"),
+            (sdk, "use self::{peer, Module};"),
+            (sdk, "use crate::*;"),
+            (sdk, "use super::{*, peer};"),
+            (
+                root,
+                "pub mod compat { pub use crate::legacy_v2 as workspace; }",
+            ),
+            (root, "pub use crate::manifest as workspace;"),
+            (root, "pub use crate::legacy_v2::worker as other;"),
+            (root, "pub struct GatewayIdentity;"),
+            (root, "unsafe extern \"C\" { pub fn workspace(); }"),
+            (root, "unsafe extern \"C\" { pub static workspace: u32; }"),
+        ] {
+            let mut errors = Vec::new();
+            legacy_v2_imports::check(path, source, &mut errors).unwrap();
+            assert_eq!(errors.len(), 1, "{path}: {source}: {errors:?}");
+            assert!(errors[0].starts_with(&format!("[legacy-v2-imports] {path}:1:")));
+        }
+        for (path, source) in [
+            (
+                app,
+                "use emp_modules::{handshake, peer::{Peer, Message as Rpc}};",
+            ),
+            (app, "use super::modules::*;"),
+            (app, "json!(legacy_v2);"),
+            (module, "use emp_modules::{Module, manifest};"),
+            (root, "fn enabled(team: bool) -> bool { team }"),
+            (
+                "crates/emp-mod-decision/src/main.rs",
+                "pub use emp_modules::legacy_v2::*;",
+            ),
+            (
+                "crates/emp-modules/src/legacy_v2/worker.rs",
+                "use crate::Module;",
+            ),
+        ] {
+            let mut errors = Vec::new();
+            legacy_v2_imports::check(path, source, &mut errors).unwrap();
+            assert!(errors.is_empty(), "{path}: {source}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn repository_has_no_unapproved_api2_references() {
+        let root = crate::project_root();
+        let mut files = ["crates", "tests", "xtask/src"]
+            .map(|path| root.join(path))
+            .to_vec();
+        let mut errors = Vec::new();
+        while let Some(file) = files.pop() {
+            if file.is_dir() {
+                files.extend(
+                    fs::read_dir(file)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+            } else if file.extension().is_some_and(|extension| extension == "rs") {
+                let path = file
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .replace('\\', "/");
+                legacy_v2_imports::check(&path, &fs::read_to_string(file).unwrap(), &mut errors)
+                    .unwrap();
+            }
+        }
+        errors.sort();
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
+    #[test]
     fn checks_relative_markdown_link_targets() {
         let directory = emp_test_support::fixture_dir().unwrap();
         let root = directory.path();

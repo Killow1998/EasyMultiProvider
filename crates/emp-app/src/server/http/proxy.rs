@@ -250,7 +250,7 @@ impl RequestAccess {
     ) -> Result<Self, EntryError> {
         let legacy = legacy_url(state);
         if let Some(module) = legacy.required_module(request.raw_path()) {
-            legacy.require(module)?;
+            legacy.require_active(module)?;
         }
         Self::permit(request, state, work)
     }
@@ -304,7 +304,7 @@ impl FromRequestParts<Arc<ServerState>> for RequestAccess {
         let raw = raw.clone();
         let state = state.clone();
         run_blocking(move || {
-            legacy_url(&state).require(module)?;
+            legacy_url(&state).require_active(module)?;
             Self::permit(raw.request(), &state, None)
         })
         .await

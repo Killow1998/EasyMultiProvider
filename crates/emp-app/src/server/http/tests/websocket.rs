@@ -463,22 +463,7 @@ fn slow_device_revalidation_leaves_other_websockets_responsive() {
         .unwrap();
     Fixture::new().run_wire(async |fixture, _| {
         let state = &fixture.server.state;
-        let gateway = &state.backend.gateway_clients;
-        let issued = serde_json::to_value(
-            gateway
-                .issue(
-                    "slow device",
-                    None,
-                    &state.backend.configuration.vault,
-                    &state
-                        .backend
-                        .modules
-                        .v2(emp_modules::Module::Gateway)
-                        .unwrap(),
-                )
-                .unwrap(),
-        )
-        .unwrap();
+        let issued = issue_gateway_fixture(state, "slow device");
         let key = format!(
             "Authorization: Bearer {}",
             issued["api_key"].as_str().unwrap()
@@ -529,7 +514,8 @@ fn slow_device_revalidation_leaves_other_websockets_responsive() {
                 (0x8a, b"ready".to_vec())
             );
         }
-        let (rechecking, release) = gateway.gate_next_identify_for_test();
+        let (rechecking, release) =
+            crate::modules::legacy_policy(state).gate_next_gateway_identify_for_test();
         device
             .write_all(&websocket_frame(0x81, MASK, b"{}"))
             .await

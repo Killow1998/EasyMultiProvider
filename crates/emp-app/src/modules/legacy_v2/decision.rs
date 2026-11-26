@@ -218,7 +218,7 @@ fn service_snapshot<'a>(
     config: &'a Value,
     id: &str,
 ) -> (Service, Option<&'a Value>) {
-    if state.backend.team.shared_subscription(id) {
+    if state.backend.team.0.shared_subscription(id) {
         return (
             Service {
                 id: id.into(),
@@ -318,7 +318,7 @@ pub(super) fn discover(
     worker: &V2Handle,
 ) -> Result<Value, DiscoveryError> {
     let id = operation.provider_id.as_str();
-    if state.backend.team.shared_subscription(id) {
+    if state.backend.team.0.shared_subscription(id) {
         return Err(DiscoveryError::Invalid(
             "choose a personal HTTP API service".into(),
         ));

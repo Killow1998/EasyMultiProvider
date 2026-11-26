@@ -39,10 +39,7 @@ fn device_keys_remain_readable_across_restart_and_legacy_replacement_keeps_ident
     let server =
         ServerHandle::start_with_config(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &config).unwrap();
     let identify = |server: &ServerHandle, key: &str| {
-        let backend = &server.state.backend;
-        backend
-            .gateway_clients
-            .identify(key, &backend.modules.v2(emp_modules::Module::Gateway)?)
+        crate::modules::legacy_policy(&server.state).gateway_identity(key)
     };
     let listed = value(&request(
         &server,

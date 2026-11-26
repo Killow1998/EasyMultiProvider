@@ -296,10 +296,10 @@ fn idle_delegated_websocket_does_not_hold_parent_update_lease() {
     {
         Fixture::new().run_wire(async |fixture, address| {
             let state = &fixture.server.state;
-            let calls = &state.backend.aero_callers;
+            let calls = crate::modules::aero_callback(state);
             let parent = state.lifecycle.admission.acquire_request().unwrap();
             let delegation = calls
-                .delegate(
+                .delegate_for_test(
                     Caller {
                         id: "local".into(),
                         name: String::new(),

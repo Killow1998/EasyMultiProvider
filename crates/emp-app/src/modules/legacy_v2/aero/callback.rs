@@ -112,3 +112,28 @@ impl AeroRoute<'_> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl AeroCallback<'_> {
+        pub(crate) fn delegate_for_test(
+            &self,
+            caller: crate::modules::identity::Caller,
+            authorization: Option<String>,
+            lease: Option<crate::modules::identity::CallLease>,
+            parent: impl FnOnce() -> super::super::CallParent,
+        ) -> Option<super::super::Call> {
+            self.0
+                .backend
+                .aero_callers
+                .delegate(caller, authorization, lease, parent)
+        }
+
+        #[cfg(unix)]
+        pub(crate) fn acquire_header_for_test(&self) -> Option<OwnedSemaphorePermit> {
+            self.0.backend.aero_callers.acquire_header()
+        }
+    }
+}

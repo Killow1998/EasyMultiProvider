@@ -541,20 +541,18 @@ impl Fixture {
     }
 }
 
+fn issue_gateway_fixture(state: &crate::app::ServerState, name: &str) -> Value {
+    let reply = crate::modules::legacy_url(state)
+        .issue_gateway_client(name, None)
+        .encode();
+    assert_status(&reply, 200);
+    json_body(&reply)
+}
+
 #[test]
 fn update_module_and_gateway_reads_keep_json_and_auth() {
     let fixture = Fixture::new();
-    let backend = &fixture.server.state.backend;
-    let device = backend
-        .gateway_clients
-        .issue(
-            "Parity device",
-            None,
-            &backend.configuration.vault,
-            &backend.modules.v2(emp_modules::Module::Gateway).unwrap(),
-        )
-        .unwrap();
-    let device = serde_json::to_value(device).unwrap();
+    let device = issue_gateway_fixture(&fixture.server.state, "Parity device");
     let routes = [
         ("/api/updates", 1),
         ("/api/modules", 2),
@@ -563,7 +561,10 @@ fn update_module_and_gateway_reads_keep_json_and_auth() {
         ("/api/gateway/usage?group=device&start=0&end=10", 2),
         ("/api/decisions/connection", 2),
     ];
-    let bearer = format!("Authorization: Bearer {}", backend.gateway_key);
+    let bearer = format!(
+        "Authorization: Bearer {}",
+        fixture.server.state.backend.gateway_key
+    );
     fixture.run_wire(async |fixture, address| {
         let session = fixture.session();
         let port = fixture.port();
@@ -1860,12 +1861,8 @@ fn proxy_identity_rebuilds_headers_and_requires_live_delegation() {
 
         let admission = &fixture.server.state.lifecycle.admission;
         let parent = admission.acquire_request().unwrap();
-        let delegation = fixture
-            .server
-            .state
-            .backend
-            .aero_callers
-            .delegate(
+        let delegation = crate::modules::aero_callback(&fixture.server.state)
+            .delegate_for_test(
                 Caller {
                     id: "trusted".into(),
                     name: "Trusted Caller".into(),

@@ -102,7 +102,7 @@ impl TeamFixtureFlag {
     }
 }
 
-pub(crate) struct TeamState {
+pub(super) struct TeamState {
     path: PathBuf,
     store: Mutex<Option<Store>>,
     configured_shares: std::collections::BTreeSet<String>,
@@ -135,7 +135,7 @@ impl Failure {
     }
 }
 
-impl TeamState {
+impl super::TeamStateHandle {
     pub(crate) fn open(path: PathBuf, vault: &VaultStore, config: &Value) -> Self {
         let configured_shares: std::collections::BTreeSet<String> = config["accounts"]
             .as_array()
@@ -197,7 +197,7 @@ impl TeamState {
         }
         let budget_notices =
             budget_notices::Notices::open(path.with_file_name("team-budget-notices.json"));
-        Self {
+        Self(TeamState {
             path,
             store: Mutex::new(store),
             configured_shares,
@@ -207,11 +207,13 @@ impl TeamState {
             events: Default::default(),
             discovery: Default::default(),
             budget_notices,
-        }
+        })
     }
+}
 
+impl TeamState {
     #[cfg(all(test, unix))]
-    pub(crate) fn pause_background_for_test(&self) {
+    pub(super) fn pause_background_for_test(&self) {
         self.background_paused.enable();
     }
 
@@ -298,7 +300,7 @@ impl TeamState {
         Ok(())
     }
 
-    pub(crate) fn local_status(&self) -> Result<Value> {
+    pub(super) fn local_status(&self) -> Result<Value> {
         let store = self.store.lock().map_err(|_| Failure::unavailable())?;
         let Some(store) = store.as_ref() else {
             return Err(Failure::unavailable());
@@ -353,7 +355,7 @@ impl TeamState {
     }
 
     pub(in crate::modules::legacy_v2) fn run(state: &ServerState) {
-        let team = &state.backend.team;
+        let team = &state.backend.team.0;
         let runtime = &state.backend.transport.runtime;
         let mut next_budget_check = std::time::Instant::now();
         loop {

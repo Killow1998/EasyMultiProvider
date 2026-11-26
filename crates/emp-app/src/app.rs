@@ -66,10 +66,10 @@ impl ServerState {
 pub(crate) struct BackendState {
     pub(crate) history_summaries: emp_context::context::SummaryCache,
     pub(crate) modules: Arc<crate::services::modules::Modules>,
-    pub(crate) team: crate::modules::TeamState,
+    pub(crate) team: crate::modules::TeamStateHandle,
     pub(crate) aero_callers: crate::modules::Callers,
     pub(crate) gateway_key: String,
-    pub(crate) gateway_clients: crate::modules::GatewayClients,
+    pub(crate) gateway_clients: crate::modules::GatewayClientsHandle,
     pub(crate) claude_turns: crate::services::claude_cli::tui::TurnPool,
     pub(crate) configuration: ConfigurationState,
     pub(crate) transport: TransportState,
@@ -83,7 +83,7 @@ pub(crate) struct BackendState {
     pub(crate) provider_quotas: crate::services::cpa_quota::PoolQuotas,
     pub(crate) app_icon: crate::services::app_icon::AppIcon,
     pub(crate) auto_review: crate::services::auto_review::ReviewState,
-    pub(crate) aggregate_availability: crate::services::auto_review::ReviewState,
+    pub(crate) aggregate_availability: crate::modules::AggregateAvailability,
     pub(crate) memory_status: crate::services::memory_routing::MemoryStatus,
     pub(crate) management_events: Arc<crate::services::management_events::ManagementEvents>,
     pub(crate) integration: IntegrationState,
@@ -192,22 +192,23 @@ impl BackendState {
         let management_events =
             Arc::new(crate::services::management_events::ManagementEvents::default());
         let gateway_path = state_root.join("gateway-clients.json");
-        let gateway_clients = crate::modules::GatewayClients::open(gateway_path.clone(), &vault);
+        let gateway_clients =
+            crate::modules::GatewayClientsHandle::open(gateway_path.clone(), &vault);
         let modules = crate::services::modules::Modules::open(
             state_root.join("modules"),
             updating,
             &config,
             gateway_clients
                 .as_ref()
-                .map(|clients| clients.has_devices())
+                .map(|(_, has_devices)| *has_devices)
                 .ok(),
         )
         .map_err(std::io::Error::other)?;
         let gateway_clients = match gateway_clients {
-            Ok(clients) => clients,
+            Ok((clients, _)) => clients,
             Err(AppError::Filesystem(emp_state::FilesystemError::InvalidJson)) => {
                 modules.mark_unavailable(emp_modules::Module::Gateway, "invalid_gateway_clients");
-                crate::modules::GatewayClients::empty(gateway_path)
+                crate::modules::GatewayClientsHandle::empty(gateway_path)
             }
             Err(error) => return Err(error),
         };
@@ -215,7 +216,7 @@ impl BackendState {
             history_summaries: Default::default(),
             modules: Arc::new(modules),
             aero_callers: Default::default(),
-            team: crate::modules::TeamState::open(
+            team: crate::modules::TeamStateHandle::open(
                 state_root.join("team-profile.json"),
                 &vault,
                 &config,

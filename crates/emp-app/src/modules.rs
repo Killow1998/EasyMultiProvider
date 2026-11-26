@@ -11,6 +11,6 @@ pub mod registry;
 
 pub use callbacks::CallbackHost;
 pub(crate) use legacy_v2::{
-    ActiveWorker, Call, CallParent, Callers, GatewayClients, TeamRequestDenied, TeamState,
-    aero_callback, legacy_policy, legacy_runtime, legacy_url,
+    ActiveWorker, AggregateAvailability, Call, CallParent, Callers, GatewayClientsHandle,
+    TeamRequestDenied, TeamStateHandle, aero_callback, legacy_policy, legacy_runtime, legacy_url,
 };

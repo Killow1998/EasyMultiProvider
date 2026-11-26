@@ -3,7 +3,7 @@ use super::{Failure, RequestDenied, transport::request};
 use emp_domain::{ResolvedRoute, RouteSource};
 use emp_modules::{
     Module,
-    team::{BudgetStatuses, Operation},
+    team::{BudgetKind, BudgetStatuses, Operation},
 };
 
 impl LegacyPolicy<'_> {
@@ -44,7 +44,7 @@ impl LegacyPolicy<'_> {
         identity: impl FnOnce() -> Option<String>,
     ) -> Result<(), RequestDenied> {
         let state = self.0;
-        let team = &state.backend.team;
+        let team = &state.backend.team.0;
         let worker = state.backend.modules.v2(Module::Team);
         let active = worker.is_some();
         if self.shared_subscription(provider) {
@@ -67,7 +67,7 @@ impl LegacyPolicy<'_> {
 
     fn check_budget(&self, worker: &V2Handle) -> Result<(), RequestDenied> {
         let state = self.0;
-        let team = &state.backend.team;
+        let team = &state.backend.team.0;
         let unavailable = |Failure(status, _)| match status {
             401 | 403 => RequestDenied::ShareUnavailable,
             _ => RequestDenied::BudgetUnavailable,
@@ -103,7 +103,10 @@ impl LegacyPolicy<'_> {
         let kind = active.kind;
         team.observe_budget(state, &session, budgets);
         if reached {
-            return Err(RequestDenied::BudgetReached(kind));
+            return Err(match kind {
+                BudgetKind::DailyUsd => RequestDenied::DailyBudgetReached,
+                BudgetKind::WeeklyUsd => RequestDenied::WeeklyBudgetReached,
+            });
         }
         Ok(())
     }

@@ -305,6 +305,16 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_an_extern_crate_alias_for_tempfile_builder() {
+        let source =
+            "extern crate tempfile as tf;\nfn fixture() { tf::Builder::new().make(create); }";
+        assert_eq!(
+            violations("crates/example/tests/wire.rs", source).unwrap(),
+            vec![(2, FIXTURE_ROOT_GUIDANCE)]
+        );
+    }
+
+    #[test]
     fn rejects_implicit_fixture_roots_in_integration_and_unit_tests() {
         let integration = r#"
 use tempfile::{NamedTempFile, TempDir, tempdir};

@@ -2188,9 +2188,11 @@ fn drain_aero_revokes_delegation_at_eof_handoff() {
             &[&authorization],
             STREAM_REQUEST,
         );
-        assert!(state.backend.aero_callers.identify(key).is_some());
+        let aero = crate::modules::aero_callback(state);
+        let request = parse_request(str::from_utf8(&callback).unwrap()).unwrap();
+        assert!(aero.identify(request, Some(LOOPBACK.ip())).is_some());
         assert!(control.admission.has_business_work());
-        let header = state.backend.aero_callers.acquire_header().unwrap();
+        let header = aero.acquire_header_for_test().unwrap();
         let (revoked, before_publish) = oneshot::channel();
         let (publish, wait_for_publish) = oneshot::channel::<()>();
         *control.test_hooks.on_stream_handoff.lock().unwrap() = Some(Box::new(move || {

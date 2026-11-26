@@ -1,7 +1,7 @@
 use super::{
     decision,
     gateway_http::{GatewayRead, json_reply},
-    runtime::V2Handle,
+    runtime::{LegacyRuntime, V2Handle},
     team_http, ui,
 };
 use crate::{
@@ -21,19 +21,24 @@ pub(crate) fn legacy_url(state: &ServerState) -> LegacyUrl<'_> {
 }
 
 impl LegacyUrl<'_> {
-    pub(crate) fn required_module(&self, path: &str) -> Option<Module> {
-        match path {
+    pub(crate) fn required_module(&self, path: &str) -> Option<LegacyRuntime> {
+        let module = match path {
             "/v1/decisions"
             | "/v1/systemone"
             | "/api/decisions/models"
-            | "/api/decisions/connection" => Some(Module::Decision),
-            "/api/gateway" | "/api/gateway/clients" | "/api/gateway/usage" => Some(Module::Gateway),
-            _ if path.starts_with("/api/team/") => Some(Module::Team),
-            _ => None,
-        }
+            | "/api/decisions/connection" => Module::Decision,
+            "/api/gateway" | "/api/gateway/clients" | "/api/gateway/usage" => Module::Gateway,
+            _ if path.starts_with("/api/team/") => Module::Team,
+            _ => return None,
+        };
+        Some(LegacyRuntime(module))
     }
 
-    pub(crate) fn require(&self, module: Module) -> Result<V2Handle, EntryError> {
+    pub(crate) fn require_active(&self, module: LegacyRuntime) -> Result<(), EntryError> {
+        self.require(module.0).map(drop)
+    }
+
+    fn require(&self, module: Module) -> Result<V2Handle, EntryError> {
         self.0.backend.modules.v2(module).ok_or(EntryError::Json(
             404,
             "This EMP module is not active",
@@ -46,7 +51,8 @@ impl LegacyUrl<'_> {
             && self.0.backend.modules.legacy_active(Module::Decision)
     }
 
-    pub(crate) fn panel(&self, module: Module, request: Request<'_>) -> HttpReply {
+    pub(crate) fn panel(&self, id: &str, request: Request<'_>) -> HttpReply {
+        let module = super::module_by_id(id);
         let revision = request.target.split_once('?').and_then(|(_, query)| {
             query
                 .split('&')
@@ -114,6 +120,7 @@ impl LegacyUrl<'_> {
         gateway_write_reply(
             backend
                 .gateway_clients
+                .0
                 .issue(name, replace, &backend.configuration.vault, &worker)
                 .map(|client| json_reply(&client)),
         )
@@ -128,6 +135,7 @@ impl LegacyUrl<'_> {
         gateway_write_reply(
             backend
                 .gateway_clients
+                .0
                 .remove(id, &backend.configuration.vault, &worker)
                 .map(|()| json_reply(&json!({"ok":true}))),
         )

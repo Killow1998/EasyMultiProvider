@@ -14,7 +14,7 @@ pub(super) struct Discovery {
 
 #[cfg(all(test, unix))]
 impl super::TeamState {
-    pub(crate) fn isolate_discovery_for_test(&self) {
+    pub(in crate::modules::legacy_v2) fn isolate_discovery_for_test(&self) {
         self.discovery.no_broadcast_interfaces.enable();
     }
 }

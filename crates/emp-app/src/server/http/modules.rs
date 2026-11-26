@@ -51,7 +51,7 @@ impl ModulePanel {
     }
 
     pub(crate) fn read(self, request: Request<'_>, state: &ServerState) -> HttpReply {
-        crate::modules::legacy_url(state).panel(self.0, request)
+        crate::modules::legacy_url(state).panel(self.0.id(), request)
     }
 }
 
@@ -150,7 +150,7 @@ impl ModuleAction {
             };
         };
         let result = crate::modules::legacy_policy(state).change_module(
-            module,
+            module.id(),
             action,
             revision.as_deref(),
             updater,

@@ -14,7 +14,8 @@ pub(crate) enum RequestDenied {
     ShareUnavailable,
     Fast,
     Ultrafast,
-    BudgetReached(emp_modules::team::BudgetKind),
+    DailyBudgetReached,
+    WeeklyBudgetReached,
     BudgetUnavailable,
 }
 
@@ -23,7 +24,6 @@ impl RequestDenied {
         self,
         state: &ServerState,
     ) -> emp_router::native_http::NativeHttpError {
-        use emp_modules::team::BudgetKind;
         let (status, code, chinese, english) = match self {
             Self::ShareUnavailable => (
                 403,
@@ -43,13 +43,13 @@ impl RequestDenied {
                 "团队管理员尚未授予你 Ultrafast（极速模式）权限。",
                 "Your team administrator has not enabled Ultrafast for you.",
             ),
-            Self::BudgetReached(BudgetKind::DailyUsd) => (
+            Self::DailyBudgetReached => (
                 403,
                 "workspace_budget_reached",
                 "你已达到团队每日 USD 上限，团队调用已暂停。",
                 "You have reached your daily team USD limit. Team requests are paused.",
             ),
-            Self::BudgetReached(BudgetKind::WeeklyUsd) => (
+            Self::WeeklyBudgetReached => (
                 403,
                 "workspace_budget_reached",
                 "你已达到团队每周 USD 上限，团队调用已暂停。",
@@ -259,7 +259,7 @@ impl LegacyPolicy<'_> {
         account: &Value,
     ) -> Option<&'a Value> {
         let state = self.0;
-        let team = &state.backend.team;
+        let team = &state.backend.team.0;
         if account["workspace_shared"] == true || account["_emp_shared_source"].is_string() {
             return None;
         }
@@ -312,7 +312,7 @@ impl LegacyPolicy<'_> {
     }
 
     pub(crate) fn native_usage_scope(&self, identity: &str) -> Option<Value> {
-        let team = &self.0.backend.team;
+        let team = &self.0.backend.team.0;
         let store = team.store.lock().ok()?;
         let store = store.as_ref()?;
         let (session, share) = store.native_usage_grant(identity)?;
@@ -321,7 +321,7 @@ impl LegacyPolicy<'_> {
 
     pub(crate) fn usage_scope(&self, route: &emp_domain::ResolvedRoute) -> Option<Value> {
         let state = self.0;
-        let team = &state.backend.team;
+        let team = &state.backend.team.0;
         if route.provider_id == "codex-native" {
             return None;
         }
@@ -347,7 +347,7 @@ impl LegacyPolicy<'_> {
     }
 
     pub(crate) fn exclude_shared_migration_providers(&self, config: &mut Value) -> Result<()> {
-        let team = &self.0.backend.team;
+        let team = &self.0.backend.team.0;
         let store = team.snapshot()?;
         let shared = |id: &str| {
             store
@@ -379,7 +379,7 @@ impl LegacyPolicy<'_> {
     }
 
     pub(crate) fn account_permissions(&self, accounts: &mut Value) {
-        let team = &self.0.backend.team;
+        let team = &self.0.backend.team.0;
         let Ok(store) = team.store.lock() else {
             return;
         };
@@ -403,7 +403,7 @@ impl LegacyPolicy<'_> {
 
     pub(crate) fn shared_subscription_reset(&self, id: &str) -> bool {
         let state = self.0;
-        let team = &state.backend.team;
+        let team = &state.backend.team.0;
         if !team.shared_subscription(id) {
             return true;
         }

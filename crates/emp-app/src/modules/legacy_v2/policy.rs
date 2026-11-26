@@ -29,7 +29,7 @@ impl<'state> LegacyPolicy<'state> {
                 name: String::new(),
             })
         } else {
-            backend.gateway_clients.identify(token, &worker)
+            backend.gateway_clients.0.identify(token, &worker)
         }
     }
 
@@ -48,7 +48,7 @@ impl<'state> LegacyPolicy<'state> {
         tier: Option<&str>,
         budget: bool,
     ) -> Result<(), RequestDenied> {
-        let team = &self.0.backend.team;
+        let team = &self.0.backend.team.0;
         team.check_model_route(self.0, route, tier)?;
         if budget {
             self.model_budget(route)?;
@@ -71,6 +71,7 @@ impl<'state> LegacyPolicy<'state> {
             .0
             .backend
             .team
+            .0
             .unavailable_providers(self.team_active(), config);
         let mut visible = config.clone();
         if hide_aggregates {
@@ -146,7 +147,7 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     pub(crate) fn shared_subscription(&self, provider: &str) -> bool {
-        self.0.backend.team.shared_subscription(provider)
+        self.0.backend.team.0.shared_subscription(provider)
     }
 
     pub(crate) fn run_team(&self) {
@@ -155,17 +156,18 @@ impl<'state> LegacyPolicy<'state> {
 
     #[cfg(windows)]
     pub(crate) fn take_desktop_notice(&self) -> Option<(String, String)> {
-        self.0.backend.team.take_desktop_notice()
+        self.0.backend.team.0.take_desktop_notice()
     }
 
     pub(crate) fn migration_restricted(&self) -> bool {
-        self.0.backend.team.migration_restricted()
+        self.0.backend.team.0.migration_restricted()
     }
 
     pub(crate) fn check_migration(&self) -> Result<(), HttpReply> {
         self.0
             .backend
             .team
+            .0
             .check_migration(self.0)
             .map_err(|Failure(status, code)| {
                 let message = if code == "workspace_migration_permission_required" {
@@ -179,25 +181,26 @@ impl<'state> LegacyPolicy<'state> {
 
     pub(crate) fn change_module(
         &self,
-        module: Module,
+        id: &str,
         action: Action,
         revision: Option<&str>,
         updater: &UpdateManager,
     ) -> Result<(), String> {
         let state = self.0;
         let backend = &state.backend;
+        let module = super::module_by_id(id);
         let change = || {
             backend
                 .modules
                 .change(module, action, revision, updater, || {
                     if module == Module::Team {
-                        backend.team.purge_local(state).map_err(|error| error.1)?;
+                        backend.team.0.purge_local(state).map_err(|error| error.1)?;
                     }
                     Ok(())
                 })
         };
         if module == Module::Team {
-            backend.team.change_module(state, change)
+            backend.team.0.change_module(state, change)
         } else {
             change()
         }
@@ -205,13 +208,14 @@ impl<'state> LegacyPolicy<'state> {
 
     pub(crate) fn completion_recorded(&self, event: &Value) {
         if event["team_usage"].is_object() {
-            self.0.backend.team.event_ready();
+            self.0.backend.team.0.event_ready();
         }
     }
 
     pub(crate) fn source_finished(&self, owner: Option<&str>, event: &Value) {
         if let Some(owner) = owner {
-            self.0.backend.aggregate_availability.record_source_result(
+            let availability = &self.0.backend.aggregate_availability.0;
+            availability.record_source_result(
                 owner,
                 event["success"] == true,
                 event["failure_reason"].as_str().unwrap_or_default(),
@@ -232,7 +236,7 @@ impl SubscriptionScan<'_> {
         provider: &'a str,
         account: &Value,
     ) -> std::borrow::Cow<'a, str> {
-        self.state.backend.team.subscription_source(
+        self.state.backend.team.0.subscription_source(
             self.state,
             provider,
             account,
@@ -244,6 +248,53 @@ impl SubscriptionScan<'_> {
         self.state
             .backend
             .team
+            .0
             .check_route(provider, self.team.is_some(), None)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    impl LegacyPolicy<'_> {
+        pub(crate) fn isolate_team_for_test(&self) {
+            let team = &self.0.backend.team.0;
+            team.isolate_discovery_for_test();
+            team.pause_background_for_test();
+        }
+
+        pub(crate) fn reopen_team_status_for_test(
+            &self,
+            path: std::path::PathBuf,
+            config: &Value,
+        ) -> Option<Value> {
+            super::super::TeamStateHandle::open(path, &self.0.backend.configuration.vault, config)
+                .0
+                .local_status()
+                .ok()
+        }
+
+        pub(crate) fn gate_next_gateway_save_for_test(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            self.0.backend.gateway_clients.0.gate_next_save_for_test()
+        }
+
+        pub(crate) fn gate_next_gateway_identify_for_test(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            self.0
+                .backend
+                .gateway_clients
+                .0
+                .gate_next_identify_for_test()
+        }
     }
 }

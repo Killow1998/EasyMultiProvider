@@ -15,9 +15,21 @@ mod worker;
 
 pub(crate) use {
     aero::{Call, CallParent, Callers, aero_callback},
-    gateway::GatewayClients,
     policy::legacy_policy,
     runtime::{ActiveWorker, legacy_runtime},
-    team::{RequestDenied as TeamRequestDenied, TeamState},
+    team::RequestDenied as TeamRequestDenied,
     url::legacy_url,
 };
+
+pub(crate) struct TeamStateHandle(team::TeamState);
+pub(crate) struct GatewayClientsHandle(gateway::GatewayClients);
+
+#[derive(Default)]
+pub(crate) struct AggregateAvailability(crate::services::auto_review::ReviewState);
+
+fn module_by_id(id: &str) -> emp_modules::Module {
+    emp_modules::Module::ALL
+        .into_iter()
+        .find(|module| module.id() == id)
+        .expect("known legacy module ID")
+}

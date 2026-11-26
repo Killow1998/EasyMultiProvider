@@ -53,7 +53,7 @@ pub(super) fn resolve(
         let mut routes = Vec::new();
         let mut candidates = Vec::new();
         let mut owner_ids = BTreeMap::new();
-        let cooling = state.backend.aggregate_availability.cooling();
+        let cooling = state.backend.aggregate_availability.0.cooling();
         let native_quota = state.backend.quota.with_native_quota(Value::clone);
         let tier = body.get("service_tier").and_then(Value::as_str);
         for source in group["sources"].as_array().expect("normalized sources") {
@@ -66,6 +66,7 @@ pub(super) fn resolve(
             if state
                 .backend
                 .team
+                .0
                 .check_model_route(state, &route, tier)
                 .is_err()
             {

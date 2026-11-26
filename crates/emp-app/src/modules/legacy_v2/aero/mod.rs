@@ -63,7 +63,7 @@ pub(crate) struct Call {
 }
 
 impl Callers {
-    pub(crate) fn delegate(
+    fn delegate(
         &self,
         caller: Caller,
         authorization: Option<String>,
@@ -95,11 +95,11 @@ impl Callers {
             .is_ok_and(|calls| calls.values().any(|(_, lease)| lease.is_some()))
     }
 
-    pub(crate) fn acquire_header(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    fn acquire_header(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.pending_headers.clone().try_acquire_owned().ok()
     }
 
-    pub(crate) fn identify(&self, key: &str) -> Option<CallerDelegation> {
+    fn identify(&self, key: &str) -> Option<CallerDelegation> {
         let calls = self.active.lock().ok()?;
         let (identity, _) = calls.get(key)?;
         Some(identity.clone())

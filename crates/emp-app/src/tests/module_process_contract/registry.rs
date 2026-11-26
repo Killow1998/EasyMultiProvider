@@ -665,7 +665,9 @@ fn v3_publication_waits_for_v2_aero_to_disable_and_drain() {
     with_runtime_fixture(dir, async |server, state_dir| {
         let backend = &server.state.backend;
         let registry = &backend.modules.registry;
-        let lease = backend.modules.v2(Module::Aero).unwrap();
+        let lease = crate::modules::legacy_runtime(Module::Aero.id())
+            .hold_for_test(&backend.modules)
+            .unwrap();
         let address = server.local_addr();
         let port = address.port();
         let key_len = backend.gateway_key.len();

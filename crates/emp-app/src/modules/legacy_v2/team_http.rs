@@ -7,11 +7,11 @@ use crate::{
 use serde_json::Value;
 
 pub(super) fn read(state: &ServerState, _worker: &V2Handle) -> JsonReply {
-    render(state.backend.team.local_status())
+    render(state.backend.team.0.local_status())
 }
 
 pub(super) fn notices(state: &ServerState, _worker: &V2Handle) -> JsonReply {
-    render(Ok(state.backend.team.notices()))
+    render(Ok(state.backend.team.0.notices()))
 }
 
 pub(super) fn command(
@@ -24,7 +24,7 @@ pub(super) fn command(
         path.strip_prefix("/api/team/").expect("team write path"),
         body,
     );
-    render(state.backend.team.command(state, command))
+    render(state.backend.team.0.command(state, command))
 }
 
 fn render(result: Result<Value, Failure>) -> JsonReply {
