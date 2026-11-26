@@ -1,6 +1,6 @@
 use super::{
     legacy_v2::V2Handle,
-    registry::{Protocol as HostProtocol, Runtime},
+    planner::{self, Planner},
 };
 use crate::app::ServerState;
 use crate::http::request::Request;
@@ -17,53 +17,18 @@ use emp_modules::{
         ServiceAccess,
     },
     peer::{CallError, PeerHandle},
-    reply_object,
 };
 use emp_router::discovery::discover_decision_models_with_plan;
 use emp_transport::HttpMethod;
-use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 use url::Url;
-
-enum Planner {
-    V2(V2Handle),
-    V3(PeerHandle),
-}
-
-impl Planner {
-    fn active(state: &ServerState, connection_only: bool) -> Option<Self> {
-        let modules = &state.backend.modules;
-        let slot = modules.registry.running(Module::Decision);
-        if slot.protocol == Some(HostProtocol::V3) {
-            let Some(Runtime::V3(active)) = slot.runtime else {
-                return None;
-            };
-            return (active.decision_plan || connection_only)
-                .then(|| Self::V3(active.connection.clone()));
-        }
-        modules.v2_in(Module::Decision, slot).map(Self::V2)
-    }
-}
-
-const PLAN_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn call<T: DeserializeOwned>(
-    peer: &PeerHandle,
-    method: &str,
-    input: impl Serialize,
-) -> Result<T, CallError> {
-    let params = serde_json::to_value(input).expect("Decision plan input");
-    let reply = reply_object(peer.call(method, params, PLAN_TIMEOUT)?)
-        .map_err(|_| CallError::InvalidFrame)?;
-    serde_json::from_value(Value::Object(reply)).map_err(|_| CallError::InvalidFrame)
-}
 
 pub(super) fn probe(peer: &PeerHandle) -> Result<(), CallError> {
     let id = "decision-probe";
     let base = "https://api.openai.com/v1";
     let model = "decision-probe-model";
-    let reply: PlanReply = call(
+    planner::probe(
         peer,
         PLAN,
         PlanRequest {
@@ -79,16 +44,16 @@ pub(super) fn probe(peer: &PeerHandle) -> Result<(), CallError> {
             model: ModelInput::Omitted,
             context: Vec::new(),
         },
+        |reply: PlanReply| {
+            reply.is_ok_and(|plan| {
+                plan.request.provider == id
+                    && plan.request.model == ModelChoice::Default(model.into())
+                    && !plan.endpoint.trim().is_empty()
+                    && decision_endpoint(base, &plan.endpoint).is_some()
+            })
+        },
     )?;
-    let plan = reply.map_err(|_| CallError::InvalidFrame)?;
-    if plan.request.provider != id
-        || plan.request.model != ModelChoice::Default(model.into())
-        || plan.endpoint.trim().is_empty()
-        || decision_endpoint(base, &plan.endpoint).is_none()
-    {
-        return Err(CallError::InvalidFrame);
-    }
-    let _: DiscoveryPlan = call(
+    let _: DiscoveryPlan = planner::call(
         peer,
         DISCOVERY_PLAN,
         DiscoveryRequest {
@@ -108,9 +73,13 @@ pub(crate) fn owns_path(path: &str) -> bool {
 }
 
 pub(crate) fn require_active(state: &ServerState, path: &str) -> Result<(), EntryError> {
-    Planner::active(state, path == "/api/decisions/connection")
-        .map(drop)
-        .ok_or(EntryError::MODULE_DISABLED)
+    Planner::active(
+        &state.backend.modules,
+        Module::Decision,
+        path == "/api/decisions/connection",
+    )
+    .map(drop)
+    .ok_or(EntryError::MODULE_DISABLED)
 }
 
 pub(crate) fn validate_headers(state: &ServerState, request: Request<'_>) -> Result<(), HttpReply> {
@@ -131,7 +100,7 @@ pub(crate) fn execute(
     mut body: Value,
     state: &ServerState,
 ) -> Option<HttpReply> {
-    let Some(planner) = Planner::active(state, false) else {
+    let Some(planner) = Planner::active(&state.backend.modules, Module::Decision, false) else {
         return Some(EntryError::MODULE_DISABLED.reply());
     };
     let provider_override = request.header("X-EMP-Provider");
@@ -172,11 +141,7 @@ pub(crate) fn execute(
         };
         (input, provider)
     };
-    let reply = match planner {
-        Planner::V2(worker) => worker.plan_decision(input),
-        Planner::V3(peer) => call::<PlanReply>(&peer, PLAN, input)
-            .map_err(|error| super::call_error_code(error).into()),
-    };
+    let reply = planner.call(PLAN, input, V2Handle::plan_decision);
     let plan = match reply {
         Ok(Ok(plan)) => plan,
         Ok(Err(error)) => return Some(plan_error_response(error)),
@@ -468,14 +433,9 @@ fn discover(state: &ServerState, body: &Value, planner: Planner) -> Result<Value
         base: base.clone(),
         protocol,
     };
-    let plan = match planner {
-        Planner::V2(worker) => worker
-            .discover_decision(input)
-            .map_err(|_| DiscoveryError::Unavailable),
-        Planner::V3(peer) => {
-            call(&peer, DISCOVERY_PLAN, input).map_err(|_| DiscoveryError::Unavailable)
-        }
-    }?;
+    let plan = planner
+        .call(DISCOVERY_PLAN, input, V2Handle::discover_decision)
+        .map_err(|_| DiscoveryError::Unavailable)?;
     let transport = &state.backend.transport;
     let models = transport
         .runtime
@@ -492,7 +452,7 @@ fn discover(state: &ServerState, body: &Value, planner: Planner) -> Result<Value
 }
 
 pub(crate) fn models(state: &ServerState, body: &Value) -> JsonReply {
-    let Some(planner) = Planner::active(state, false) else {
+    let Some(planner) = Planner::active(&state.backend.modules, Module::Decision, false) else {
         return EntryError::MODULE_DISABLED.reply();
     };
     crate::api::catalog::discovery_reply(

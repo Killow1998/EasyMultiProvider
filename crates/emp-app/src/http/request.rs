@@ -78,6 +78,9 @@ impl<'a> Request<'a> {
                 }
             }
             if let Some(caller) = &source.caller {
+                if caller.used_device_key {
+                    headers.remove("authorization");
+                }
                 headers.insert("x-emp-caller-id".into(), caller.id.clone());
                 headers.insert("x-emp-caller-name".into(), caller.name.clone());
             }

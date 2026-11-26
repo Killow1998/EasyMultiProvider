@@ -1,5 +1,4 @@
 use super::{
-    gateway_http::{GatewayRead, json_reply},
     runtime::{LegacyRuntime, V2Handle},
     team_http, ui,
 };
@@ -21,12 +20,8 @@ pub(crate) fn legacy_url(state: &ServerState) -> LegacyUrl<'_> {
 
 impl LegacyUrl<'_> {
     pub(crate) fn required_module(&self, path: &str) -> Option<LegacyRuntime> {
-        let module = match path {
-            "/api/gateway" | "/api/gateway/clients" | "/api/gateway/usage" => Module::Gateway,
-            _ if path.starts_with("/api/team/") => Module::Team,
-            _ => return None,
-        };
-        Some(LegacyRuntime(module))
+        path.starts_with("/api/team/")
+            .then_some(LegacyRuntime(Module::Team))
     }
 
     pub(crate) fn require_active(&self, module: LegacyRuntime) -> Result<(), EntryError> {
@@ -80,44 +75,6 @@ impl LegacyUrl<'_> {
         }
     }
 
-    pub(crate) fn gateway_read(&self, request: Request<'_>) -> Result<JsonReply, EntryError> {
-        let read = GatewayRead::for_path(request.raw_path()).ok_or(EntryError::NotFound)?;
-        self.require(Module::Gateway)?;
-        Ok(read.read(request, self.0))
-    }
-
-    pub(crate) fn issue_gateway_client(&self, name: &str, replace: Option<&str>) -> JsonReply {
-        let worker = match self.require(Module::Gateway) {
-            Ok(worker) => worker,
-            Err(error) => return error.reply(),
-        };
-        let backend = &self.0.backend;
-        gateway_write_reply(
-            backend
-                .modules
-                .gateway_clients
-                .0
-                .issue(name, replace, &backend.configuration.vault, &worker)
-                .map(|client| json_reply(&client)),
-        )
-    }
-
-    pub(crate) fn remove_gateway_client(&self, id: &str) -> JsonReply {
-        let worker = match self.require(Module::Gateway) {
-            Ok(worker) => worker,
-            Err(error) => return error.reply(),
-        };
-        let backend = &self.0.backend;
-        gateway_write_reply(
-            backend
-                .modules
-                .gateway_clients
-                .0
-                .remove(id, &backend.configuration.vault, &worker)
-                .map(|()| json_reply(&json!({"ok":true}))),
-        )
-    }
-
     pub(crate) fn team_read(&self, notices: bool) -> JsonReply {
         match self.require(Module::Team) {
             Ok(worker) if notices => team_http::notices(self.0, &worker),
@@ -131,16 +88,6 @@ impl LegacyUrl<'_> {
             Ok(worker) => team_http::command(self.0, path, body, &worker),
             Err(error) => error.reply(),
         }
-    }
-}
-
-fn gateway_write_reply(result: std::io::Result<JsonReply>) -> JsonReply {
-    match result {
-        Ok(reply) => reply,
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-            JsonReply::error(400, &error.to_string(), None)
-        }
-        Err(_) => JsonReply::error(503, "Gateway clients could not be saved", None),
     }
 }
 

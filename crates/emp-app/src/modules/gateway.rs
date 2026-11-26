@@ -1,12 +1,58 @@
-//! Named API callers with retrievable vault-encrypted credentials.
-use super::runtime::V2Handle;
-use emp_modules::gateway::{CreatePlan, RemovePlan, ReplacePlan, Request};
-use emp_modules::{Command, GatewayIdentity};
+use super::{
+    identity::Caller,
+    legacy_v2::V2Handle,
+    planner::{self, Planner},
+};
+use crate::{app::ServerState, http::auth::constant_time_eq, services::modules::Modules};
+use emp_modules::{
+    Module,
+    gateway_plan::{self, Candidate, CreatePlan, PLAN, RemovePlan, ReplacePlan, Reply, Request},
+    peer::{CallError, PeerHandle},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use std::{io, path::PathBuf, sync::Mutex};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
-use crate::modules::identity::Caller;
+pub(super) fn probe(peer: &PeerHandle) -> Result<(), CallError> {
+    planner::probe(
+        peer,
+        PLAN,
+        Request::Identify {
+            digest: "gateway-probe".into(),
+            candidates: vec![Candidate {
+                id: "probe-device".into(),
+                name: "Probe device".into(),
+                digest: "gateway-probe".into(),
+            }],
+        },
+        |reply: Reply<Option<gateway_plan::Caller>>| matches!(reply, Ok(Some(caller)) if caller.id == "probe-device" && caller.name == "Probe device"),
+    )
+}
+
+pub(super) fn active(modules: &Modules) -> Option<Planner> {
+    if modules.gateway_clients.load_error().is_some() {
+        return None;
+    }
+    Planner::active(modules, Module::Gateway, false)
+}
+
+pub(crate) fn identity(state: &ServerState, token: &str) -> Option<Caller> {
+    let backend = &state.backend;
+    let planner = active(&backend.modules)?;
+    if constant_time_eq(token.as_bytes(), backend.gateway_key.as_bytes()) {
+        Some(Caller {
+            id: "shared".into(),
+            name: String::new(),
+            used_device_key: false,
+        })
+    } else {
+        backend.modules.gateway_clients.identify(token, &planner)
+    }
+}
 
 #[derive(Serialize)]
 struct ListedClient {
@@ -81,16 +127,17 @@ impl GatewayClientHooks {
     fn before_save(&self) {}
 }
 
-pub(super) struct GatewayClients {
+pub(crate) struct GatewayClientsHandle {
     path: PathBuf,
     load_error: Option<&'static str>,
-    clients: Mutex<Vec<Client>>,
+    clients: Mutex<Arc<Vec<Client>>>,
+    writes: Mutex<()>,
     hooks: GatewayClientHooks,
 }
 
-impl super::GatewayClientsHandle {
+impl GatewayClientsHandle {
     pub(crate) fn load_error(&self) -> Option<&'static str> {
-        self.0.load_error
+        self.load_error
     }
 
     pub(crate) fn open(
@@ -124,36 +171,38 @@ impl super::GatewayClientsHandle {
         };
         let has_devices = load_error.is_none().then_some(!clients.is_empty());
         Ok((
-            Self(GatewayClients {
+            Self {
                 path,
                 load_error,
-                clients: Mutex::new(clients),
+                clients: Mutex::new(Arc::new(clients)),
+                writes: Mutex::default(),
                 hooks: GatewayClientHooks::default(),
-            }),
+            },
             has_devices,
         ))
     }
-}
 
-impl GatewayClients {
-    pub(super) fn identify(&self, key: &str, worker: &V2Handle) -> Option<Caller> {
-        self.hooks.before_identify();
+    fn identify(&self, key: &str, planner: &Planner) -> Option<Caller> {
         let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
-        let clients = self.clients.lock().ok()?;
-        let candidates = clients
+        let candidates = self
+            .clients
+            .lock()
+            .ok()?
             .iter()
-            .map(|client| GatewayIdentity {
+            .map(|client| Candidate {
                 id: client.id.clone(),
                 name: client.name.clone(),
                 digest: client.digest.clone(),
             })
             .collect();
-        worker
-            .call_typed(Command::Gateway {
-                request: Request::Identify { digest, candidates },
-            })
-            .ok()
-            .flatten()
+        self.hooks.before_identify();
+        let caller: gateway_plan::Caller =
+            call::<Option<_>>(planner, Request::Identify { digest, candidates }).ok()??;
+        Some(Caller {
+            id: caller.id,
+            name: caller.name,
+            used_device_key: true,
+        })
     }
 
     pub(super) fn list(&self) -> Vec<impl Serialize> {
@@ -170,12 +219,12 @@ impl GatewayClients {
             .collect()
     }
 
-    pub(super) fn devices(&self) -> Vec<Caller> {
+    pub(super) fn devices(&self) -> Vec<gateway_plan::Caller> {
         self.clients
             .lock()
             .expect("gateway clients")
             .iter()
-            .map(|client| Caller {
+            .map(|client| gateway_plan::Caller {
                 id: client.id.clone(),
                 name: client.name.clone(),
             })
@@ -187,89 +236,100 @@ impl GatewayClients {
         name: &str,
         replace: Option<&str>,
         vault: &emp_state::VaultStore,
-        worker: &V2Handle,
+        planner: &Planner,
     ) -> io::Result<impl Serialize + use<>> {
-        if let Some(error) = self.load_error {
-            return Err(io::Error::other(error));
-        }
-        let mut clients = self
-            .clients
-            .lock()
-            .map_err(|_| io::Error::other("gateway clients"))?;
-        let mut updated = clients.clone();
-        let index = if let Some(id) = replace {
-            let plan: ReplacePlan = call(
-                worker,
-                Request::Replace {
-                    id: id.into(),
-                    device_ids: device_ids(&clients),
-                },
-            )?;
-            plan.index
-        } else {
-            let plan: CreatePlan = call(worker, Request::Create { name: name.into() })?;
-            updated.push(Client {
-                id: crate::util::random_hex(16).map_err(io::Error::other)?,
-                name: plan.name,
-                digest: String::new(),
-                created_at: crate::util::system_now(),
-                api_key: None,
-            });
-            updated.len() - 1
-        };
-        let key = format!(
-            "emp-client-{}",
-            crate::util::random_hex(32).map_err(io::Error::other)?
-        );
-        let client = updated
-            .get_mut(index)
-            .ok_or_else(|| io::Error::other("invalid_gateway_plan"))?;
-        client.digest = format!("{:x}", Sha256::digest(key.as_bytes()));
-        client.api_key = Some(key.clone());
-        let result = IssuedClient {
-            id: client.id.clone(),
-            name: client.name.clone(),
-            api_key: key,
-        };
-        self.save(vault, &mut clients, updated)?;
-        Ok(result)
+        self.update(vault, |clients| {
+            let mut updated = clients.to_vec();
+            let index = if let Some(id) = replace {
+                let plan: ReplacePlan = call(
+                    planner,
+                    Request::Replace {
+                        id: id.into(),
+                        device_ids: device_ids(clients),
+                    },
+                )?;
+                plan.index
+            } else {
+                let plan: CreatePlan = call(planner, Request::Create { name: name.into() })?;
+                updated.push(Client {
+                    id: crate::util::random_hex(16).map_err(io::Error::other)?,
+                    name: plan.name,
+                    digest: String::new(),
+                    created_at: crate::util::system_now(),
+                    api_key: None,
+                });
+                updated.len() - 1
+            };
+            let key = format!(
+                "emp-client-{}",
+                crate::util::random_hex(32).map_err(io::Error::other)?
+            );
+            let client = updated
+                .get_mut(index)
+                .ok_or_else(|| io::Error::other("invalid_gateway_plan"))?;
+            client.digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+            client.api_key = Some(key.clone());
+            let result = IssuedClient {
+                id: client.id.clone(),
+                name: client.name.clone(),
+                api_key: key,
+            };
+            Ok((updated, result))
+        })
     }
 
     pub(super) fn remove(
         &self,
         id: &str,
         vault: &emp_state::VaultStore,
-        worker: &V2Handle,
+        planner: &Planner,
     ) -> io::Result<()> {
-        if let Some(error) = self.load_error {
-            return Err(io::Error::other(error));
-        }
-        let mut clients = self
-            .clients
+        self.update(vault, |clients| {
+            let plan: RemovePlan = call(
+                planner,
+                Request::Remove {
+                    id: id.into(),
+                    device_ids: device_ids(clients),
+                },
+            )?;
+            let updated = plan
+                .keep
+                .into_iter()
+                .map(|index| {
+                    clients
+                        .get(index)
+                        .cloned()
+                        .ok_or_else(|| io::Error::other("invalid_gateway_plan"))
+                })
+                .collect::<io::Result<_>>()?;
+            Ok((updated, ()))
+        })
+    }
+
+    fn update<T>(
+        &self,
+        vault: &emp_state::VaultStore,
+        plan: impl FnOnce(&[Client]) -> io::Result<(Vec<Client>, T)>,
+    ) -> io::Result<T> {
+        let _write = self
+            .writes
             .lock()
             .map_err(|_| io::Error::other("gateway clients"))?;
-        let plan: RemovePlan = call(
-            worker,
-            Request::Remove {
-                id: id.into(),
-                device_ids: device_ids(&clients),
-            },
-        )?;
-        let updated = plan
-            .keep
-            .into_iter()
-            .map(|index| {
-                clients
-                    .get(index)
-                    .cloned()
-                    .ok_or_else(|| io::Error::other("invalid_gateway_plan"))
-            })
-            .collect::<io::Result<_>>()?;
-        self.save(vault, &mut clients, updated)
+        let unavailable = |_| io::Error::other("gateway clients");
+        let snapshot = self.clients.lock().map_err(unavailable)?.clone();
+        let (updated, result) = plan(&snapshot)?;
+        let mut clients = self.clients.lock().map_err(unavailable)?;
+        assert!(Arc::ptr_eq(&snapshot, &clients));
+        self.hooks.before_save();
+        vault
+            .write_encrypted_json(&self.path, &serde_json::to_value(&updated)?)
+            .map_err(io::Error::other)?;
+        *clients = Arc::new(updated);
+        Ok(result)
     }
 
     #[cfg(all(test, unix))]
-    pub(super) fn gate_next_identify_for_test(
+    pub(crate) fn gate_next_identify_for_test(
         &self,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
@@ -282,7 +342,7 @@ impl GatewayClients {
     }
 
     #[cfg(all(test, unix))]
-    pub(super) fn gate_next_save_for_test(
+    pub(crate) fn gate_next_save_for_test(
         &self,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
@@ -293,29 +353,18 @@ impl GatewayClients {
         *self.hooks.save_gate.lock().unwrap() = Some((reached, released));
         (ready, release)
     }
-
-    fn save(
-        &self,
-        vault: &emp_state::VaultStore,
-        clients: &mut Vec<Client>,
-        updated: Vec<Client>,
-    ) -> io::Result<()> {
-        self.hooks.before_save();
-        vault
-            .write_encrypted_json(&self.path, &serde_json::to_value(&updated)?)
-            .map_err(io::Error::other)?;
-        *clients = updated;
-        Ok(())
-    }
 }
 
 fn device_ids(clients: &[Client]) -> Vec<String> {
     clients.iter().map(|client| client.id.clone()).collect()
 }
 
-fn call<T: DeserializeOwned>(worker: &V2Handle, request: Request) -> io::Result<T> {
-    worker
-        .call_typed(Command::Gateway { request })
+fn call<T: DeserializeOwned>(planner: &Planner, request: Request) -> io::Result<T> {
+    planner
+        .call(PLAN, request, |worker, request| {
+            Ok(V2Handle::plan_gateway(worker, request))
+        })
+        .and_then(|reply: Reply<T>| reply)
         .map_err(|error| {
             let message = match error.as_str() {
                 "invalid_device_name" => "Caller name must contain 1–64 characters",
@@ -358,13 +407,7 @@ mod tests {
             .unwrap();
         let saved = serde_json::to_value(
             clients
-                .0
-                .issue(
-                    "Test PC",
-                    None,
-                    &vault,
-                    &modules.v2(emp_modules::Module::Gateway).unwrap(),
-                )
+                .issue("Test PC", None, &vault, &super::active(&modules).unwrap())
                 .unwrap(),
         )
         .unwrap();
@@ -387,7 +430,7 @@ mod tests {
         assert!(recoverable(&error));
         let (restored, _) = super::super::GatewayClientsHandle::open(path, &vault).unwrap();
         assert_eq!(
-            serde_json::to_value(restored.0.list()).unwrap()[0]["api_key"],
+            serde_json::to_value(restored.list()).unwrap()[0]["api_key"],
             saved["api_key"]
         );
     }

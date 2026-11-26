@@ -1,4 +1,5 @@
 pub mod decision_plan;
+pub mod gateway_plan;
 pub mod handshake;
 pub mod legacy_v2;
 pub mod manifest;

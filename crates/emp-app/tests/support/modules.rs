@@ -45,19 +45,30 @@ impl BuiltModule {
     }
 
     pub fn decision_api3() -> Self {
-        let binary = Path::new(env!("CARGO_BIN_EXE_EMP")).with_file_name(format!(
-            "empmod-decision-api3{}",
-            std::env::consts::EXE_SUFFIX
-        ));
+        Self::api3(
+            "decision",
+            include_str!("../../../emp-mod-decision-api3/Cargo.toml"),
+        )
+    }
+
+    pub fn gateway_api3() -> Self {
+        Self::api3(
+            "gateway",
+            include_str!("../../../emp-mod-gateway-api3/Cargo.toml"),
+        )
+    }
+
+    fn api3(id: &str, manifest: &str) -> Self {
+        let binary = Path::new(env!("CARGO_BIN_EXE_EMP"))
+            .with_file_name(format!("empmod-{id}-api3{}", std::env::consts::EXE_SUFFIX));
         let bytes = std::fs::read(&binary)
             .unwrap_or_else(|error| panic!("build {} with module-e2e: {error}", binary.display()));
-        let manifest = include_str!("../../../emp-mod-decision-api3/Cargo.toml");
         let version = manifest
             .lines()
             .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
-            .expect("Decision API3 package version");
+            .expect("API3 package version");
         Self {
-            id: "decision".into(),
+            id: id.into(),
             version: version.into(),
             digest: format!("{:x}", Sha256::digest(&bytes)),
             host_api: 3,

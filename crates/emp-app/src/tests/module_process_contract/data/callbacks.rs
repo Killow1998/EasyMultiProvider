@@ -188,17 +188,30 @@ fn run_with(
     let mut contents = json!({
         "codex_base_url":base,
         "providers":[
-            {"id":"native","base_url":base,"protocol":"responses","auth_mode":"forward"},
             {"id":"demo","base_url":base,"protocol":"chat_completions","auth_mode":"api_key","api_key":"fixture"},
             {"id":"local-claude","base_url":"","protocol":"anthropic_messages","auth_mode":"claude_login","execution_backend":"claude_cli"}
         ],
         "models":[
             {"id":"demo/model","provider":"demo","upstream_id":"upstream-model","enabled":true},
-            {"id":"native/alias","provider":"native","upstream_id":"upstream","enabled":true},
             {"id":"local-claude/sonnet","provider":"local-claude","upstream_id":"sonnet","enabled":true}
         ],
         "aero_profiles":[{"id":"aero/fixture","name":"fixture","planner":{"model":"demo/model"},"executor":{"model":"demo/model"}}]
     });
+    let auth_file = emp_state::account_auth_path(&contents, "native", &config).unwrap();
+    contents["accounts"] = json!([{
+        "id":"native","name":"Callback account","prefix":"native","enabled":true,
+        "hidden_models":[],"credential_source":"emp_login","auth_file":auth_file
+    }]);
+    let vault = emp_state::VaultStore::from_sources(
+        None,
+        &crate::tests::credential_root(&root).join("state/master.key"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(auth_file.parent().unwrap()).unwrap();
+    vault.write_encrypted_json(
+        &auth_file,
+        &json!({"tokens":{"access_token":"callback-account-token","account_id":"callback-owner"}}),
+    ).unwrap();
     let codex = configure(&root, &mut contents);
     std::fs::write(&config, contents.to_string()).unwrap();
     let limits = SlotLimits {
@@ -843,8 +856,10 @@ fn callbacks_validate_both_credentials_and_their_route_scope() {
 
         let mut compact = credentials.send(COMPACT, COMPACT_BODY).await;
         let (mut socket, head) = upstream_request(upstream, COMPACT).await;
-        let parent_bearer = auth.strip_prefix("Authorization: ").unwrap();
-        assert_eq!(fields(&head, "authorization"), [parent_bearer.as_bytes()]);
+        assert_eq!(
+            fields(&head, "authorization"),
+            [b"Bearer callback-account-token"]
+        );
         respond_compact(&mut socket, COMPACT_RESULT).await;
         let mut reply = Vec::new();
         compact.read_to_end(&mut reply).await.unwrap();

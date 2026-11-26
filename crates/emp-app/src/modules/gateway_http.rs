@@ -1,21 +1,22 @@
+use super::gateway;
 use crate::{
     app::ServerState,
     http::request::{Request, query_values},
-    server::http::error::JsonReply,
+    server::http::error::{EntryError, JsonReply},
 };
 use emp_state::usage::ledger::UsageLedger;
 use serde::Serialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-pub(super) enum GatewayRead {
+pub(crate) enum GatewayRead {
     Connection,
     Clients,
     Usage,
 }
 
 impl GatewayRead {
-    pub(super) fn for_path(path: &str) -> Option<Self> {
+    pub(crate) fn for_path(path: &str) -> Option<Self> {
         match path {
             "/api/gateway" => Some(Self::Connection),
             "/api/gateway/clients" => Some(Self::Clients),
@@ -24,11 +25,11 @@ impl GatewayRead {
         }
     }
 
-    pub(super) fn read(self, request: Request<'_>, state: &ServerState) -> JsonReply {
+    fn read(self, request: Request<'_>, state: &ServerState) -> JsonReply {
         match self {
             Self::Connection => json_reply(&json!({"api_key":state.backend.gateway_key})),
             Self::Clients => {
-                json_reply(&json!({"clients":state.backend.modules.gateway_clients.0.list()}))
+                json_reply(&json!({"clients":state.backend.modules.gateway_clients.list()}))
             }
             Self::Usage => read_usage(request, state),
         }
@@ -52,7 +53,7 @@ fn read_usage(request: Request<'_>, state: &ServerState) -> JsonReply {
         .first()
         .map(String::as_str)
         == Some("device");
-    let devices = by_device.then(|| state.backend.modules.gateway_clients.0.devices());
+    let devices = by_device.then(|| state.backend.modules.gateway_clients.devices());
     let device_ids = devices.as_ref().map(|devices| {
         devices
             .iter()
@@ -100,7 +101,64 @@ fn read_usage(request: Request<'_>, state: &ServerState) -> JsonReply {
     }
 }
 
-pub(super) fn json_reply(value: &impl Serialize) -> JsonReply {
+fn json_reply(value: &impl Serialize) -> JsonReply {
     JsonReply::new(200, serde_json::to_vec(value).expect("gateway response"))
         .with_header("Cache-Control", "no-store")
+}
+
+pub(crate) fn require_active(state: &ServerState) -> Result<(), EntryError> {
+    gateway::active(&state.backend.modules)
+        .map(drop)
+        .ok_or(EntryError::MODULE_DISABLED)
+}
+
+pub(crate) fn gateway_read(
+    state: &ServerState,
+    request: Request<'_>,
+) -> Result<JsonReply, EntryError> {
+    let read = GatewayRead::for_path(request.raw_path()).ok_or(EntryError::NotFound)?;
+    require_active(state)?;
+    Ok(read.read(request, state))
+}
+
+pub(crate) fn issue_gateway_client(
+    state: &ServerState,
+    name: &str,
+    replace: Option<&str>,
+) -> JsonReply {
+    let Some(planner) = gateway::active(&state.backend.modules) else {
+        return EntryError::MODULE_DISABLED.reply();
+    };
+    let backend = &state.backend;
+    gateway_write_reply(
+        backend
+            .modules
+            .gateway_clients
+            .issue(name, replace, &backend.configuration.vault, &planner)
+            .map(|client| json_reply(&client)),
+    )
+}
+
+pub(crate) fn remove_gateway_client(state: &ServerState, id: &str) -> JsonReply {
+    let Some(planner) = gateway::active(&state.backend.modules) else {
+        return EntryError::MODULE_DISABLED.reply();
+    };
+    let backend = &state.backend;
+    gateway_write_reply(
+        backend
+            .modules
+            .gateway_clients
+            .remove(id, &backend.configuration.vault, &planner)
+            .map(|()| json_reply(&json!({"ok":true}))),
+    )
+}
+
+fn gateway_write_reply(result: std::io::Result<JsonReply>) -> JsonReply {
+    match result {
+        Ok(reply) => reply,
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            JsonReply::error(400, &error.to_string(), None)
+        }
+        Err(_) => JsonReply::error(503, "Gateway clients could not be saved", None),
+    }
 }

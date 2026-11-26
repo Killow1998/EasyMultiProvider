@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     app::ServerState,
-    modules::{decision, legacy_url},
+    modules::{decision, gateway_http},
     server::run_blocking,
 };
 use axum::{
@@ -47,7 +47,7 @@ async fn read(
                     .with_header("Cache-Control", "no-store"),
             )
         } else {
-            legacy_url(&state).gateway_read(raw.request())
+            gateway_http::gateway_read(&state, raw.request())
         }
     })
     .await
@@ -83,10 +83,11 @@ impl GatewayClientWrite {
     }
 
     pub(crate) fn execute(self, state: &ServerState) -> JsonReply {
-        let url = legacy_url(state);
         match self {
-            Self::Issue { name, replace } => url.issue_gateway_client(&name, replace.as_deref()),
-            Self::Remove { id } => url.remove_gateway_client(&id),
+            Self::Issue { name, replace } => {
+                gateway_http::issue_gateway_client(state, &name, replace.as_deref())
+            }
+            Self::Remove { id } => gateway_http::remove_gateway_client(state, &id),
         }
     }
 }

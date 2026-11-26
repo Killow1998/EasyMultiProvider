@@ -286,6 +286,7 @@ pub(super) async fn open(
         .unwrap_or_else(|| Caller {
             id: "local".into(),
             name: String::new(),
+            used_device_key: false,
         });
     let caller_id = caller.id.clone();
     let caller_key = register(

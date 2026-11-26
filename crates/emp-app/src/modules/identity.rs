@@ -6,6 +6,8 @@ use std::sync::Arc;
 pub(crate) struct Caller {
     pub(crate) id: String,
     pub(crate) name: String,
+    #[serde(skip)]
+    pub(crate) used_device_key: bool,
 }
 
 #[derive(Clone)]

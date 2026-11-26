@@ -303,6 +303,7 @@ fn idle_delegated_websocket_does_not_hold_parent_update_lease() {
                     Caller {
                         id: "local".into(),
                         name: String::new(),
+                        used_device_key: false,
                     },
                     None,
                     Some(CallLease {

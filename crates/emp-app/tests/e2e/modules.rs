@@ -1,22 +1,20 @@
 #[cfg(target_os = "linux")]
 use crate::support::modules::poll_until;
-use crate::support::modules::{BuiltModule, Fault, IDS, ModuleEmp, ModuleRelease};
+use crate::support::modules::{BuiltModule, Fault, IDS, ModuleEmp, ModuleRelease, eventually};
 use crate::support::{
     Emp, NATIVE_TOKEN, Response, Upstream, UpstreamRequest, Workspace, http, write_file,
 };
-#[cfg(target_os = "linux")]
-use emp_test_support::Deadline;
+use emp_test_support::{
+    Deadline, test_timeout,
+    websocket::{ClientWebSocket, WebSocketPoll},
+};
 #[cfg(target_os = "linux")]
 use emp_updater::worker::UPDATE_READY_WAIT;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::{collections::BTreeMap, fs, time::Duration};
 #[cfg(target_os = "linux")]
-use std::{
-    path::Path,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{path::Path, thread, time::Instant};
 
 const OLD_DEVICE_KEY: &str = "old-device-key";
 
@@ -942,110 +940,344 @@ fn exercise_decision_services(emp: &Emp, routes: &Routes) {
     }
 }
 
+const GATEWAY_CLIENTS: &str = "/api/gateway/clients";
+const REPORT_CALLS: &str = "/api/calls?start=0&end=4102444800";
+const SHARED_GATEWAY_KEY: &str =
+    "emp-local-0000000000000000000000000000000000000000000000000000000000000001";
+
+fn start_gateway(
+    workspace: &Workspace,
+    api2: &BuiltModule,
+    api3: Option<&BuiltModule>,
+) -> ModuleEmp {
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    let decision = BuiltModule::current("decision");
+    let mut installs = json!({
+        "decision":{"enabled":true,"versions":{},"artifact":decision.stage(&directory)},
+        "gateway":{"enabled":true,"versions":{},"artifact":api2.stage(&directory)}
+    });
+    if let Some(api3) = api3 {
+        installs["gateway"]["by_host_api"] = json!({"3":{"artifact":api3.stage(&directory)}});
+    }
+    write_file(&directory.join("modules.json"), &installs.to_string());
+    let mut command = workspace.command();
+    command.args(workspace.serve_arguments());
+    ModuleEmp::spawn(workspace, command)
+}
+
 #[test]
-#[ignore = "needs current and next-version module binaries; see tests/support/modules.rs"]
-fn m02_gateway_admits_device_keys_rejects_revoked_keys_and_attributes_usage() {
-    let module = BuiltModule::current("gateway");
-    let release = ModuleRelease::start(std::slice::from_ref(&module));
-    let routes = Routes::new();
-    let workspace = routes.configured_workspace("priority");
-    let emp = release.start_emp(&workspace);
-    emp.change("gateway", "install");
-    let pid = emp.active(&module);
-    let mut clients = Vec::new();
-    let mut requests = Vec::new();
-    for name in ["Desktop", "Laptop"] {
-        let issued = emp.post("/api/gateway/clients", &json!({"name":name}));
-        assert_eq!(issued.status, 200, "{}", issued.text());
-        let client = issued.json();
-        assert_ok(
-            &routed(
-                &emp,
-                client["api_key"].as_str().expect("device key"),
-                "first/model",
-                name,
-            ),
-            "first",
+#[ignore = "needs both real Gateway binaries; run cargo xtask module-e2e"]
+fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
+    let api2 = BuiltModule::current("gateway");
+    let api3 = BuiltModule::gateway_api3();
+    for next in [None, Some(&api3)] {
+        let routes = Routes::new();
+        let workspace = Workspace::new();
+        workspace.write_config(gateway_fixture_config(&routes));
+        write_file(
+            &workspace.root.join("state/gateway-key"),
+            SHARED_GATEWAY_KEY,
         );
-        requests.push(
-            routes
-                .assert_forwarded("first", "/v1/responses", "upstream-model")
-                .headers["x-emp-request-id"]
-                .clone(),
+        write_file(
+            &workspace.root.join("state/gateway-clients.json"),
+            &json!([{"id":"same-key-device","name":"Same key device","created_at":1.0,
+                "digest":format!("{:x}", Sha256::digest(SHARED_GATEWAY_KEY.as_bytes()))}])
+            .to_string(),
         );
-        clients.push(client);
-    }
-    let usage = report(
-        &emp,
-        "/api/gateway/usage?group=device&start=0&end=4102444800",
-    );
-    let rows = usage["rows"].as_array().expect("device usage");
-    assert_eq!(rows.len(), 2, "{usage}");
-    let calls = report(&emp, "/api/calls?start=0&end=4102444800");
-    for (client, request_id) in clients.iter().zip(&requests) {
-        let row = rows
-            .iter()
-            .find(|row| row["caller_id"] == client["id"])
-            .expect("usage attributed to issued device");
-        assert_eq!(row["caller_name"], client["name"]);
-        assert_eq!(row["calls"], 1, "{row}");
-        assert_eq!(row["input_tokens"], 7, "{row}");
-        assert_eq!(row["output_tokens"], 3, "{row}");
-        assert_eq!(row["models"][0]["model"], "upstream-model");
-        let call = calls["records"]
-            .as_array()
-            .expect("call records")
-            .iter()
-            .find(|row| row["request_id"] == *request_id)
-            .expect("device call");
-        assert_eq!(call["caller_id"], client["id"], "{call}");
-        assert_eq!(call["caller_name"], client["name"]);
-        assert_eq!(call["provider_id"], "first");
-    }
-    let removed = emp.api(
-        "DELETE",
-        "/api/gateway/clients",
-        Some(&json!({"id":clients[0]["id"]})),
-    );
-    assert_eq!(removed.status, 200, "{}", removed.text());
-    for key in ["wrong-device-key", clients[0]["api_key"].as_str().unwrap()] {
-        let denied = routed(&emp, key, "first/model", "denied-device");
+        let emp = start_gateway(&workspace, &api2, next);
+        let module = next.unwrap_or(&api2);
+        let pid = emp.active(module);
+        if next.is_some() {
+            emp.assert_not_running(&api2);
+        }
+
+        let panel = emp.get(&format!(
+            "/assets/module-gateway.js?revision={}",
+            module.digest
+        ));
+        assert_eq!(panel.status, 200);
+        assert_eq!(
+            panel.body,
+            include_bytes!("../../../emp-mod-gateway/web/gateway-settings.js")
+        );
+        assert_eq!(
+            emp.status("gateway")["ui"]["factory"],
+            "createGatewaySettings"
+        );
+        let device = gateway_client(&emp, &json!({"name":"  Desktop  "}));
+        assert_eq!(device["name"], "Desktop");
+        let device_key = device["api_key"].as_str().unwrap();
+        for (key, id, name) in [
+            (SHARED_GATEWAY_KEY, "shared", ""),
+            (device_key, device["id"].as_str().unwrap(), "Desktop"),
+        ] {
+            assert_ok(&routed(&emp, key, "first/model", "gateway-http"), "first");
+            let forwarded = routes.assert_forwarded("first", "/v1/responses", "upstream-model");
+            assert_gateway_caller(&emp, &forwarded, id, name);
+        }
+        let denied = routed(&emp, device_key, "second/model", "gateway-forward");
         assert_eq!(denied.status, 401, "{}", denied.text());
+        assert!(
+            denied
+                .text()
+                .contains("forward provider requires an incoming Authorization header")
+        );
         routes.assert_idle();
+        assert_ok(
+            &routed(&emp, NATIVE_TOKEN, "second/model", "forward-control"),
+            "second",
+        );
+        let forwarded = routes.second.next_forwarded();
+        assert_eq!(
+            forwarded.headers["authorization"],
+            format!("Bearer {NATIVE_TOKEN}")
+        );
+        assert_eq!(emp.active(module), pid);
+        if next.is_some() {
+            emp.assert_not_running(&api2);
+        }
+
+        for (method, body, message) in [
+            (
+                "POST",
+                json!({"name":"   "}),
+                "Caller name must contain 1–64 characters",
+            ),
+            ("POST", json!({"id":""}), "A device key ID is required"),
+            ("DELETE", json!({}), "A device key ID is required"),
+            ("POST", json!({"id":"missing"}), "Device key was not found"),
+        ] {
+            let reply = emp.api(method, GATEWAY_CLIENTS, Some(&body));
+            assert_eq!(reply.status, 400, "{}", reply.text());
+            assert_eq!(reply.json()["error"]["message"], message);
+        }
+        let absent = emp.api("DELETE", GATEWAY_CLIENTS, Some(&json!({"id":"missing"})));
+        assert_eq!(absent.json(), json!({"ok":true}));
+        let replacement = gateway_client(&emp, &json!({"id":device["id"]}));
+        assert_eq!(replacement["id"], device["id"]);
+        assert_eq!(replacement["name"], device["name"]);
+        assert_ne!(replacement["api_key"], device["api_key"]);
+        assert_eq!(
+            routed(&emp, device_key, "first/model", "superseded").status,
+            401
+        );
+        routes.assert_idle();
+
+        gateway_websocket(&emp, &routes, &replacement);
+        assert_eq!(
+            routed(
+                &emp,
+                replacement["api_key"].as_str().unwrap(),
+                "first/model",
+                "revoked"
+            )
+            .status,
+            401
+        );
+        routes.assert_idle();
+        let remaining = gateway_client(&emp, &json!({"name":"Laptop"}));
+        emp.change("gateway", "disable");
+        emp.assert_gone(pid);
+        assert_unavailable(&emp, "gateway", &routes);
+        assert_eq!(
+            routed(
+                &emp,
+                remaining["api_key"].as_str().unwrap(),
+                "first/model",
+                "disabled"
+            )
+            .status,
+            401
+        );
+        let local = http(
+            emp.port,
+            "POST",
+            "/v1/decisions",
+            &[
+                ("Authorization", &format!("Bearer {SHARED_GATEWAY_KEY}")),
+                ("Content-Type", "application/json"),
+            ],
+            br#"{"questions":{}}"#,
+        );
+        assert_ok(&local, "first");
+        routes.assert_forwarded("first", "/v1/decisions", "first-decision");
+        emp.stop();
     }
-    let history = report(&emp, "/api/gateway/usage?start=0&end=4102444800");
-    for client in &clients {
-        let row = history["rows"]
+}
+
+fn gateway_fixture_config(routes: &Routes) -> Value {
+    let mut config = routes.config();
+    config["providers"][1]["auth_mode"] = json!("forward");
+    config["decision_provider"] = json!("first");
+    config["providers"][0]["decision_api"] = json!({"protocol":"openai","model":"first-decision"});
+    config
+}
+
+fn gateway_client(emp: &Emp, body: &Value) -> Value {
+    let reply = emp.post(GATEWAY_CLIENTS, body);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    reply.json()
+}
+
+fn assert_gateway_caller(emp: &Emp, forwarded: &UpstreamRequest, id: &str, name: &str) {
+    let request = &forwarded.headers["x-emp-request-id"];
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+    let matching = eventually(&deadline, "Gateway call receipt", || {
+        let calls = report(emp, REPORT_CALLS);
+        let records: Vec<_> = calls["records"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["caller_id"] == client["id"])
-            .expect("retained device usage");
-        assert_eq!(
-            row["calls"], 1,
-            "denied requests must not add device usage: {row}"
-        );
+            .filter(|row| row["request_id"] == *request)
+            .cloned()
+            .collect();
+        (!records.is_empty()).then_some(records)
+    });
+    assert_eq!(matching.len(), 1, "{matching:?}");
+    assert_eq!(matching[0]["caller_id"], id, "{matching:?}");
+    assert_eq!(
+        matching[0]["caller_name"].as_str().unwrap_or_default(),
+        name
+    );
+}
+
+fn gateway_websocket(emp: &Emp, routes: &Routes, client: &Value) {
+    routes.first.reply_response_script(&[1, 2, 3].map(|turn| {
+        json!({"id":format!("resp-device-{turn}"),"object":"response","status":"completed",
+            "model":"upstream-model","output":[],"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}})
+    }));
+    let budget = test_timeout(Duration::from_secs(5));
+    let key = client["api_key"].as_str().unwrap();
+    let connect = || {
+        ClientWebSocket::connect(
+            &format!("ws://127.0.0.1:{}/v1/responses", emp.port),
+            &BTreeMap::from([("Authorization".into(), format!("Bearer {key}"))]),
+            budget.duration(),
+        )
+        .unwrap()
+    };
+    let mut two_turns = connect();
+    let mut revoked = connect();
+    let body = json!({"type":"response.create","model":"first/model","input":"Gateway WS"});
+    let mut requests = Vec::new();
+    for turn in 1..=3 {
+        let socket = if turn == 3 {
+            &mut revoked
+        } else {
+            &mut two_turns
+        };
+        let deadline = Deadline::after(budget);
+        socket.send_json_before(&body, &deadline).unwrap();
+        loop {
+            let frame = socket
+                .poll_receive_text_with_timeout(deadline.remaining())
+                .unwrap();
+            let WebSocketPoll::Text(payload) = frame else {
+                panic!("unexpected Gateway WS frame: {frame:?}")
+            };
+            let event: Value = serde_json::from_str(&payload).unwrap();
+            assert_ne!(event["type"], "error", "{event}");
+            if event["type"] == "response.completed" {
+                assert_eq!(event["response"]["status"], "completed", "{event}");
+                break;
+            }
+            deadline.accept((), "Gateway WS completion").unwrap();
+        }
+        requests.push(routes.assert_forwarded("first", "/v1/responses", "upstream-model"));
     }
-    emp.change("gateway", "disable");
-    emp.assert_gone(pid);
-    assert_unavailable(&emp, "gateway", &routes);
-    let denied = routed(
-        &emp,
-        clients[1]["api_key"].as_str().unwrap(),
-        "first/model",
-        "disabled-device",
+    assert_ne!(
+        requests[0].headers["x-emp-request-id"],
+        requests[1].headers["x-emp-request-id"]
     );
-    assert_eq!(denied.status, 401, "{}", denied.text());
+    for request in &requests {
+        assert_gateway_caller(emp, request, client["id"].as_str().unwrap(), "Desktop");
+    }
+    let usage = report(
+        emp,
+        "/api/gateway/usage?group=device&start=0&end=4102444800",
+    );
+    let device = usage["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["caller_id"] == client["id"])
+        .unwrap();
+    assert_eq!(device["calls"], 5, "{device}");
+    assert_eq!(device["completed"], 4, "{device}");
+    assert_eq!(device["input_tokens"], 28, "{device}");
+    assert_eq!(device["output_tokens"], 12, "{device}");
+
+    let removed = emp.api("DELETE", GATEWAY_CLIENTS, Some(&json!({"id":client["id"]})));
+    assert_eq!(removed.status, 200, "{}", removed.text());
+    assert_eq!(removed.json(), json!({"ok":true}));
+    let exhausted = Deadline::after(budget);
+    revoked.send_json_before(&body, &exhausted).unwrap();
+    assert_eq!(
+        revoked
+            .poll_receive_text_with_timeout(exhausted.remaining())
+            .unwrap(),
+        WebSocketPoll::Closed { code: Some(1008) }
+    );
     routes.assert_idle();
-    assert_ok(
-        &routed(&emp, NATIVE_TOKEN, "first/model", "local-after-disable"),
-        "first",
-    );
-    routes.assert_forwarded("first", "/v1/responses", "upstream-model");
-    emp.stop();
-    release
-        .finish()
-        .expect("module release server worker panicked");
+    let history = report(emp, "/api/gateway/usage?start=0&end=4102444800");
+    let recorded: u64 = history["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["caller_id"] == client["id"])
+        .map(|row| row["calls"].as_u64().unwrap())
+        .sum();
+    assert_eq!(recorded, device["calls"].as_u64().unwrap(), "{history}");
+    two_turns.close();
+}
+
+#[test]
+#[ignore = "needs both real Gateway binaries; run cargo xtask module-e2e"]
+fn m02_gateway_api2_and_api3_preserve_a_bad_device_file() {
+    let api2 = BuiltModule::current("gateway");
+    let api3 = BuiltModule::gateway_api3();
+    for next in [None, Some(&api3)] {
+        let routes = Routes::new();
+        let workspace = routes.configured_workspace("priority");
+        let path = workspace.root.join("state/gateway-clients.json");
+        let bytes = format!("[{},", old_gateway_client());
+        write_file(&path, &bytes);
+        write_file(
+            &workspace.root.join("state/gateway-key"),
+            SHARED_GATEWAY_KEY,
+        );
+        let emp = start_gateway(&workspace, &api2, next);
+        let rejected = || {
+            assert_eq!(emp.status("gateway")["error"], "invalid_gateway_clients");
+            assert_unavailable(&emp, "gateway", &routes);
+            for key in [OLD_DEVICE_KEY, SHARED_GATEWAY_KEY] {
+                assert_eq!(
+                    routed(&emp, key, "first/model", "bad-device-store").status,
+                    401
+                );
+            }
+            for (method, body) in [
+                ("POST", json!({"name":"new device"})),
+                ("POST", json!({"id":"old-device"})),
+                ("DELETE", json!({"id":"old-device"})),
+            ] {
+                let reply = emp.api(method, GATEWAY_CLIENTS, Some(&body));
+                assert_eq!(reply.status, 404, "{}", reply.text());
+                assert_eq!(reply.json()["error"]["code"], "module_disabled");
+            }
+            routes.assert_idle();
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+        };
+        rejected();
+        emp.change("gateway", "disable");
+        let enabled = emp.post("/api/modules", &json!({"id":"gateway","action":"enable"}));
+        assert_eq!(enabled.status, 409, "{}", enabled.text());
+        assert_eq!(enabled.json()["error"]["code"], "invalid_gateway_clients");
+        rejected();
+        emp.stop();
+        assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+    }
 }
 
 #[test]

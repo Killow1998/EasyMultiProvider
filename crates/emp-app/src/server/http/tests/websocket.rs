@@ -514,8 +514,11 @@ fn slow_device_revalidation_leaves_other_websockets_responsive() {
                 (0x8a, b"ready".to_vec())
             );
         }
-        let (rechecking, release) =
-            crate::modules::legacy_policy(state).gate_next_gateway_identify_for_test();
+        let (rechecking, release) = state
+            .backend
+            .modules
+            .gateway_clients
+            .gate_next_identify_for_test();
         device
             .write_all(&websocket_frame(0x81, MASK, b"{}"))
             .await

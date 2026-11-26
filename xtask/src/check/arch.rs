@@ -27,6 +27,8 @@ const NORMAL_BUILD: &[(&str, &str)] = &[
     ("emp-mod-decision-api3", "emp-mod-decision"),
     ("emp-mod-decision-api3", "emp-modules"),
     ("emp-mod-gateway", "emp-modules"),
+    ("emp-mod-gateway-api3", "emp-mod-gateway"),
+    ("emp-mod-gateway-api3", "emp-modules"),
     ("emp-mod-team", "emp-modules"),
     ("emp-mod-team", "emp-state"),
     ("emp-modules", "emp-domain"),

@@ -1,0 +1,19 @@
+[package]
+name = "emp-mod-gateway-api3"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "empmod-gateway-api3"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+emp-mod-gateway = { path = "../emp-mod-gateway" }
+emp-modules = { path = "../emp-modules" }
+serde.workspace = true
+serde_json.workspace = true

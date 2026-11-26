@@ -266,7 +266,7 @@ async fn responses_turns(
         if request
             .source
             .and_then(|source| source.caller.as_ref())
-            .is_some_and(|caller| !matches!(caller.id.as_str(), "local" | "shared"))
+            .is_some_and(|caller| caller.used_device_key)
             && block_in_place(|| {
                 crate::http::auth::proxy_identity(request, state, crate::util::system_now(), None)
                     .is_none()

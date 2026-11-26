@@ -38,9 +38,8 @@ fn device_keys_remain_readable_across_restart_and_legacy_replacement_keeps_ident
     server.shutdown().unwrap();
     let server =
         ServerHandle::start_with_config(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &config).unwrap();
-    let identify = |server: &ServerHandle, key: &str| {
-        crate::modules::legacy_policy(&server.state).gateway_identity(key)
-    };
+    let identify =
+        |server: &ServerHandle, key: &str| crate::modules::gateway::identity(&server.state, key);
     let listed = value(&request(
         &server,
         "/api/gateway/clients",

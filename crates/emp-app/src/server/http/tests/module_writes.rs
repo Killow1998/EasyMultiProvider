@@ -399,8 +399,11 @@ fn submitted_gateway_issue_saves_once_after_disconnect_and_holds_drain() {
     Fixture::new().run_wire(async |fixture, _| {
         {
             let state = &fixture.server.state;
-            let (ready, release) =
-                crate::modules::legacy_policy(state).gate_next_gateway_save_for_test();
+            let (ready, release) = state
+                .backend
+                .modules
+                .gateway_clients
+                .gate_next_save_for_test();
             let (mut client, task) = connect_submitted_write(fixture).await;
             let wire = ISSUE.wire(
                 fixture.port(),

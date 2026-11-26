@@ -61,7 +61,7 @@ fn running_aero_callbacks_leave_head_capacity_for_public_and_callback_requests()
             let state = &fixture.server.state;
             let parent = state.lifecycle.admission.acquire_request().unwrap();
             let delegation = crate::modules::aero_callback(state).delegate_for_test(
-                Caller { id: "local".into(), name: String::new() },
+                Caller { id: "local".into(), name: String::new(), used_device_key: false },
                 None,
                 Some(CallLease {
                     connection: parent.slot().clone(),
@@ -133,6 +133,7 @@ fn aero_callback_in_public_intake_inherits_parent_leases_during_update_drain() {
                     Caller {
                         id: "local".into(),
                         name: String::new(),
+                        used_device_key: false,
                     },
                     None,
                     Some(CallLease {

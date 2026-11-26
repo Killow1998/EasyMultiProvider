@@ -6,9 +6,9 @@ use crate::{
         request::{Request, RequestMethod, RequestSource},
     },
     modules::{
-        aero_callback, decision,
+        aero_callback, decision, gateway, gateway_http,
         identity::{Caller, CallerDelegation},
-        legacy_policy, legacy_url,
+        legacy_url,
     },
     server::run_blocking,
     services::{connection_admission::BusinessToken, updates::RequestPermit},
@@ -99,7 +99,7 @@ pub(crate) fn proxy_identity(
     let token = request
         .header("Authorization")
         .and_then(|value| value.strip_prefix("Bearer "));
-    let gateway = token.and_then(|token| legacy_policy(state).gateway_identity(token));
+    let gateway = token.and_then(|token| gateway::identity(state, token));
     if gateway.is_some() && request.header("Origin").is_none() {
         return gateway;
     }
@@ -144,6 +144,7 @@ pub(super) fn local_caller() -> Caller {
     Caller {
         id: "local".into(),
         name: String::new(),
+        used_device_key: false,
     }
 }
 
@@ -252,6 +253,8 @@ impl RequestAccess {
         let legacy = legacy_url(state);
         if decision::owns_path(request.raw_path()) {
             decision::require_active(state, request.raw_path())?;
+        } else if gateway_http::GatewayRead::for_path(request.raw_path()).is_some() {
+            gateway_http::require_active(state)?;
         } else if let Some(module) = legacy.required_module(request.raw_path()) {
             legacy.require_active(module)?;
         }
@@ -302,6 +305,7 @@ impl FromRequestParts<Arc<ServerState>> for RequestAccess {
             .get::<AdmittedCallback>()
             .and_then(|call| call.work.as_ref());
         if !decision::owns_path(request.raw_path())
+            && gateway_http::GatewayRead::for_path(request.raw_path()).is_none()
             && legacy_url(state)
                 .required_module(request.raw_path())
                 .is_none()

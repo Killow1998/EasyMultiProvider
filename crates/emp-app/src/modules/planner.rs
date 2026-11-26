@@ -1,0 +1,72 @@
+use super::{
+    legacy_v2::V2Handle,
+    registry::{Protocol, Runtime},
+};
+use crate::services::modules::Modules;
+use emp_modules::{
+    Module,
+    peer::{CallError, PeerHandle},
+    reply_object,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use std::time::Duration;
+
+pub(super) enum Planner {
+    V2(V2Handle),
+    V3(PeerHandle),
+}
+
+impl Planner {
+    pub(super) fn active(modules: &Modules, module: Module, connection_only: bool) -> Option<Self> {
+        let slot = modules.registry.running(module);
+        if slot.protocol == Some(Protocol::V3) {
+            let Some(Runtime::V3(active)) = slot.runtime else {
+                return None;
+            };
+            return (active.has_plan || connection_only)
+                .then(|| Self::V3(active.connection.clone()));
+        }
+        modules.v2_in(module, slot).map(Self::V2)
+    }
+
+    pub(super) fn call<T: DeserializeOwned, P: Serialize>(
+        &self,
+        method: &str,
+        input: P,
+        legacy: impl FnOnce(&V2Handle, P) -> Result<T, String>,
+    ) -> Result<T, String> {
+        match self {
+            Self::V2(worker) => legacy(worker, input),
+            Self::V3(peer) => {
+                call(peer, method, input).map_err(|error| super::call_error_code(error).into())
+            }
+        }
+    }
+}
+
+const PLAN_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) fn call<T: DeserializeOwned>(
+    peer: &PeerHandle,
+    method: &str,
+    input: impl Serialize,
+) -> Result<T, CallError> {
+    let params = serde_json::to_value(input).expect("module plan input");
+    let reply = reply_object(peer.call(method, params, PLAN_TIMEOUT)?)
+        .map_err(|_| CallError::InvalidFrame)?;
+    serde_json::from_value(Value::Object(reply)).map_err(|_| CallError::InvalidFrame)
+}
+
+pub(super) fn probe<T: DeserializeOwned>(
+    peer: &PeerHandle,
+    method: &str,
+    input: impl Serialize,
+    valid: impl FnOnce(T) -> bool,
+) -> Result<(), CallError> {
+    if valid(call(peer, method, input)?) {
+        Ok(())
+    } else {
+        Err(CallError::InvalidFrame)
+    }
+}

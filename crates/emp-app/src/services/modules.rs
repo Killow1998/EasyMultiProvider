@@ -137,7 +137,7 @@ impl Modules {
                 let error = self
                     .registry_error()
                     .or_else(|| {
-                        (module == Module::Gateway && !v3)
+                        (module == Module::Gateway)
                             .then(|| self.gateway_clients.load_error())
                             .flatten()
                     })
@@ -294,6 +294,12 @@ impl Modules {
                 }
             }
         }
+        if module == Module::Gateway
+            && updated.get(&module).is_some_and(|install| install.enabled)
+            && let Some(error) = self.gateway_clients.load_error()
+        {
+            return Err(error.into());
+        }
         if action == Action::Enable
             && protocol != Some(Protocol::V2)
             && let Some(host) = self.v3.as_ref()
@@ -323,11 +329,6 @@ impl Modules {
         }
         let (next, rolled_back_from) =
             if let Some(install) = updated.get(&module).filter(|install| install.enabled) {
-                if module == Module::Gateway
-                    && let Some(error) = self.gateway_clients.load_error()
-                {
-                    return Err(error.into());
-                }
                 let [selected, previous] = install.start_candidates();
                 let candidates = [selected, previous.filter(|_| action == Action::Enable)];
                 let (worker, rolled_back_from) = legacy_runtime(module.id()).start_installed(
@@ -539,9 +540,7 @@ impl PendingModules {
             v3,
             changes: Mutex::new(()),
         };
-        if let Some(error) = gateway_error
-            && modules.registry.running(Module::Gateway).protocol != Some(Protocol::V3)
-        {
+        if let Some(error) = gateway_error {
             modules.mark_unavailable(Module::Gateway, error);
         }
         Ok(modules)

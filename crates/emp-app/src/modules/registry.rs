@@ -15,7 +15,7 @@ use axum::http::HeaderValue;
 use emp_modules::{
     Module,
     manifest::{Contribution, HookPhase, RouteAuth},
-    peer::PeerHandle,
+    peer::{CallError, PeerHandle},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -201,7 +201,7 @@ pub struct ActiveModule {
     installed: Option<InstalledV3>,
     pub hooks: BTreeSet<HookPhase>,
     pub catalog: bool,
-    pub(crate) decision_plan: bool,
+    pub(super) has_plan: bool,
     pub panels: BTreeMap<String, Panel>,
     pub(crate) routes: BTreeMap<String, BTreeMap<String, HttpRoute>>,
 }
@@ -240,11 +240,26 @@ impl ActiveModule {
     ) -> Result<Self, String> {
         let (id, contributions) = manifest.into_parts();
         let connection = process.connection();
-        let decision_plan =
-            id == Module::Decision.id() && contributions.contains(&Contribution::DecisionPlan {});
-        if decision_plan {
-            super::decision::probe(&connection).map_err(|error| error.to_string())?;
-        }
+        type PlanProbe = fn(&PeerHandle) -> Result<(), CallError>;
+        let probe = match id.as_str() {
+            "decision" => Some((
+                Contribution::DecisionPlan {},
+                super::decision::probe as PlanProbe,
+            )),
+            "gateway" => Some((
+                Contribution::GatewayPlan {},
+                super::gateway::probe as PlanProbe,
+            )),
+            _ => None,
+        };
+        let has_plan = if let Some((declaration, probe)) = probe
+            && contributions.contains(&declaration)
+        {
+            probe(&connection).map_err(|error| error.to_string())?;
+            true
+        } else {
+            false
+        };
         let mut module = Self {
             id: Arc::from(id),
             generation,
@@ -254,7 +269,7 @@ impl ActiveModule {
             installed: None,
             hooks: BTreeSet::new(),
             catalog: false,
-            decision_plan,
+            has_plan,
             panels: BTreeMap::new(),
             routes: BTreeMap::new(),
         };
@@ -288,7 +303,7 @@ impl ActiveModule {
                 Contribution::Hook { phase } => {
                     module.hooks.insert(phase);
                 }
-                Contribution::DecisionPlan {} => {}
+                Contribution::DecisionPlan {} | Contribution::GatewayPlan {} => {}
                 Contribution::Catalog => module.catalog = true,
                 Contribution::Panel {
                     id,

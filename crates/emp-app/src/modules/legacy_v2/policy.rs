@@ -3,10 +3,7 @@ use super::{
     runtime::V2Handle,
     team::{Failure, RequestDenied, TeamState},
 };
-use crate::{
-    app::ServerState, http::auth::constant_time_eq, modules::identity::Caller,
-    server::http::error::HttpReply, services::modules::Action,
-};
+use crate::{app::ServerState, server::http::error::HttpReply, services::modules::Action};
 use emp_domain::{ResolvedRoute, RouteResolutionError};
 use emp_modules::Module;
 use emp_updater::manager::UpdateManager;
@@ -20,19 +17,6 @@ pub(crate) fn legacy_policy(state: &ServerState) -> LegacyPolicy<'_> {
 }
 
 impl<'state> LegacyPolicy<'state> {
-    pub(crate) fn gateway_identity(&self, token: &str) -> Option<Caller> {
-        let backend = &self.0.backend;
-        let worker = backend.modules.v2(Module::Gateway)?;
-        if constant_time_eq(token.as_bytes(), backend.gateway_key.as_bytes()) {
-            Some(Caller {
-                id: "shared".into(),
-                name: String::new(),
-            })
-        } else {
-            backend.modules.gateway_clients.0.identify(token, &worker)
-        }
-    }
-
     pub(crate) fn select_source(
         &self,
         config: &Value,
@@ -277,34 +261,6 @@ mod tests {
                 .0
                 .local_status()
                 .ok()
-        }
-
-        pub(crate) fn gate_next_gateway_save_for_test(
-            &self,
-        ) -> (
-            tokio::sync::oneshot::Receiver<()>,
-            tokio::sync::oneshot::Sender<()>,
-        ) {
-            self.0
-                .backend
-                .modules
-                .gateway_clients
-                .0
-                .gate_next_save_for_test()
-        }
-
-        pub(crate) fn gate_next_gateway_identify_for_test(
-            &self,
-        ) -> (
-            tokio::sync::oneshot::Receiver<()>,
-            std::sync::mpsc::Sender<()>,
-        ) {
-            self.0
-                .backend
-                .modules
-                .gateway_clients
-                .0
-                .gate_next_identify_for_test()
         }
     }
 }

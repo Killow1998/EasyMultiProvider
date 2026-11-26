@@ -154,6 +154,13 @@ impl V2Handle {
         }
     }
 
+    pub(in crate::modules) fn plan_gateway<T: DeserializeOwned>(
+        &self,
+        request: emp_modules::gateway_plan::Request,
+    ) -> Result<T, String> {
+        self.call_typed(request.into())
+    }
+
     pub(super) fn call_typed<T: DeserializeOwned>(&self, command: Command) -> Result<T, String> {
         let reply = match &self.0 {
             V2Instance::Worker(worker) => worker.call(&command),
@@ -173,9 +180,6 @@ impl Modules {
         module: Module,
         slot: crate::modules::registry::Selection,
     ) -> Option<V2Handle> {
-        if module == Module::Gateway && self.gateway_clients.load_error().is_some() {
-            return None;
-        }
         match slot.runtime {
             Some(Runtime::V2(worker)) => Some(V2Handle(V2Instance::Worker(worker))),
             None if slot.error.is_none() && self.registry_error().is_none() => {

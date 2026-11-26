@@ -542,9 +542,7 @@ impl Fixture {
 }
 
 fn issue_gateway_fixture(state: &crate::app::ServerState, name: &str) -> Value {
-    let reply = crate::modules::legacy_url(state)
-        .issue_gateway_client(name, None)
-        .encode();
+    let reply = crate::modules::gateway_http::issue_gateway_client(state, name, None).encode();
     assert_status(&reply, 200);
     json_body(&reply)
 }
@@ -1866,6 +1864,7 @@ fn proxy_identity_rebuilds_headers_and_requires_live_delegation() {
                 Caller {
                     id: "trusted".into(),
                     name: "Trusted Caller".into(),
+                    used_device_key: false,
                 },
                 Some("Bearer restored".into()),
                 None,

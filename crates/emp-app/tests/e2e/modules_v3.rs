@@ -96,6 +96,30 @@ fn change(emp: &Emp, id: &str, action: &str, expected: u16) {
 }
 
 #[test]
+fn gateway_v3_requires_a_declared_and_valid_plan() {
+    for (mode, active) in [("control-only", true), ("gateway-wrong-plan", false)] {
+        let workspace = Workspace::new();
+        let artifact = v3(&workspace, "gateway", mode);
+        save(
+            &workspace,
+            &json!({"gateway":install(None,Some(&artifact))}),
+        );
+        let side = sideband();
+        let emp = start(&workspace, &side, None, None);
+        let _started = Observation::next(&side, &deadline());
+        let row = status(&emp, "gateway");
+        assert_eq!(row["active"], active, "{mode}: {row}");
+        if !active {
+            assert_eq!(row["error"], "incompatible_module", "{row}");
+        }
+        let reply = emp.get("/api/gateway/clients");
+        assert_eq!(reply.status, 404, "{mode}: {}", reply.text());
+        assert_eq!(reply.json()["error"]["code"], "module_disabled");
+        emp.stop();
+    }
+}
+
+#[test]
 fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
     let upstream = Upstream::start();
     let workspace = Workspace::with_routes(&upstream);

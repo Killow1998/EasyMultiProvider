@@ -72,12 +72,7 @@ pub struct Candidate {
     pub plan: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct GatewayIdentity {
-    pub id: String,
-    pub name: String,
-    pub digest: String,
-}
+pub use crate::gateway_plan::Candidate as GatewayIdentity;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]

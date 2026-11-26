@@ -3,8 +3,6 @@
 mod aero;
 mod aggregate;
 mod decision;
-mod gateway;
-mod gateway_http;
 mod policy;
 mod runtime;
 mod team;
@@ -24,7 +22,6 @@ pub(crate) use {
 };
 
 pub(crate) struct TeamStateHandle(team::TeamState);
-pub(crate) struct GatewayClientsHandle(gateway::GatewayClients);
 
 #[derive(Default)]
 pub(crate) struct AggregateAvailability(crate::services::auto_review::ReviewState);

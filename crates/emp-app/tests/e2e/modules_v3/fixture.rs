@@ -1,6 +1,7 @@
 use crate::support::{Workspace, modules::eventually};
 use emp_modules::{
     decision_plan::{DISCOVERY_PLAN, PLAN},
+    gateway_plan,
     handshake::{INITIALIZE, Initialize, OPERATION_HEADER},
 };
 use emp_test_support::{Deadline, DeadlineIo, test_timeout, write_executable};
@@ -195,10 +196,12 @@ fn child_process() {
         let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let mut ready = Socket::connect(control).await.unwrap();
         let decision = mode.starts_with("decision-");
+        let gateway = mode == "gateway-wrong-plan";
         let manifest = json!({
             "id":if mode == "wrong-id" { "wrong-id" } else { &id },
             "module_version":VERSION,"host_api":{"major":3,"min_minor":0},
             "contributions":if decision && mode != "decision-undeclared" { json!([{"type":"decision_plan"}]) }
+            else if gateway { json!([{"type":"gateway_plan"}]) }
             else if decision || mode == "control-only" { json!([]) } else { json!([
                 {"type":"http_route","id":"probe","method":"GET","path":"/probe","auth":"management"},
                 {"type":"http_route","id":"stream","method":"GET","path":"/stream","auth":"local_proxy"},
@@ -206,7 +209,7 @@ fn child_process() {
             ]) }
         });
         let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
-            "manifest":manifest,"data_port":(!decision && mode != "control-only").then(|| listener.local_addr().unwrap().port())
+            "manifest":manifest,"data_port":(!decision && !gateway && mode != "control-only").then(|| listener.local_addr().unwrap().port())
         }}).to_string();
         let started = json!({"pid":std::process::id(),"initialize":initialize});
         ready.write_all(format!("{started}\n").as_bytes()).await.unwrap();
@@ -214,6 +217,16 @@ fn child_process() {
         output.flush().unwrap();
         if decision {
             serve_plans(&mut input, &mut output, &mode, &mut ready).await;
+            return;
+        }
+        if gateway {
+            let request = read_control(&mut input).unwrap();
+            assert_eq!(request["method"], gateway_plan::PLAN);
+            let reply = json!({"jsonrpc":"2.0","id":request["id"],
+                "result":{"Ok":{"id":"wrong-device","name":"Probe device"}}}).to_string();
+            write!(output, "Content-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+            output.flush().unwrap();
+            let _ = ready.read_u8().await;
             return;
         }
         let mut tasks = JoinSet::new();

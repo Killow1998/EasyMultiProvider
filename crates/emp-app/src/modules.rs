@@ -1,5 +1,7 @@
 pub(crate) mod callbacks;
 pub(crate) mod decision;
+pub(crate) mod gateway;
+pub(crate) mod gateway_http;
 #[allow(
     dead_code,
     reason = "hooks are wired when their first module consumer migrates"
@@ -7,13 +9,15 @@ pub(crate) mod decision;
 pub(crate) mod hooks;
 pub(crate) mod identity;
 mod legacy_v2;
+mod planner;
 pub mod process;
 pub mod registry;
 
 pub use callbacks::CallbackHost;
+pub(crate) use gateway::GatewayClientsHandle;
 pub(crate) use legacy_v2::{
-    ActiveWorker, AggregateAvailability, Call, CallParent, Callers, GatewayClientsHandle,
-    TeamRequestDenied, TeamStateHandle, aero_callback, legacy_policy, legacy_runtime, legacy_url,
+    ActiveWorker, AggregateAvailability, Call, CallParent, Callers, TeamRequestDenied,
+    TeamStateHandle, aero_callback, legacy_policy, legacy_runtime, legacy_url,
 };
 
 fn call_error_code(error: emp_modules::peer::CallError) -> &'static str {
