@@ -125,6 +125,18 @@ mod tests {
     let scopes = super::test_scope::tests::fixture(path, source);
     check(path, source, &scopes, &mut errors).unwrap();
 
+    let source = r#"
+fn probe() -> bool { signal.cause().is_some() }
+
+#[::core::prelude::v1::test]
+fn full_path() { assert!(future.now_or_never().is_some()); }
+
+#[tokio::test]
+async fn runtime() { assert!(future.now_or_never().is_some()); }
+"#;
+    let scopes = super::test_scope::tests::fixture(path, source);
+    check(path, source, &scopes, &mut errors).unwrap();
+
     let path = "crates/emp-app/tests/probe.rs";
     let source = "fn fixture() { future.now_or_never(); }";
     let scopes = super::test_scope::tests::fixture(path, source);

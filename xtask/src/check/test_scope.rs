@@ -95,18 +95,20 @@ impl TestScopes {
     }
 }
 
+/// 测试属性：`#[cfg(test)]` 一类的配置，以及末段为 `test`、首段为 `test`、
+/// `tokio`、`core` 或 `std` 的属性路径（含 `#[::core::prelude::v1::test]` 等完整写法）。
 pub(super) fn test_only_attribute(attr: &syn::Attribute) -> bool {
     let path = attr.path();
-    path.is_ident("test")
+    let mut segments = path.segments.iter().map(|segment| &segment.ident);
+    let test_path = segments.next_back().is_some_and(|last| last == "test")
+        && segments
+            .next()
+            .is_none_or(|first| ["tokio", "core", "std"].iter().any(|name| first == name));
+    test_path
         || (path.is_ident("cfg")
             && attr
                 .parse_args::<syn::Meta>()
                 .is_ok_and(|meta| requires_test_scope(&meta, true)))
-        || path
-            .segments
-            .iter()
-            .map(|segment| &segment.ident)
-            .eq(["tokio", "test"])
 }
 
 pub(super) fn requires_test(meta: &syn::Meta) -> bool {

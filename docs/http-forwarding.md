@@ -60,9 +60,11 @@ context, network, timeout and generic 5xx failures do not establish a different
 protocol. Same-protocol retry decisions remain separate from negotiation.
 Successful protocol observations are scoped to endpoint, deployment and model.
 
-When the first account used for a Native HTTP request returns 401 and retries
-are enabled, EMP attempts to refresh its credentials. If the refresh fails, EMP
-returns the first upstream response's 401 status and authentication error body.
+For a buffered Native HTTP request with an account credential and retries
+enabled, a 401 on the first attempt makes EMP refresh that account's
+credentials; a 401 on a later attempt is returned without a refresh. If the
+refresh fails, the client receives an EMP authentication error built from that
+first-attempt 401 rejection, not the refresh error.
 
 Generation is never replayed after visible output or tool activity. Recovery of
 an existing task and requesting full input from Codex are distinct from replay.
