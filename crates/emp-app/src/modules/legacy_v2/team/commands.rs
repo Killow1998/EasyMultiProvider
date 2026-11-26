@@ -112,7 +112,7 @@ impl TeamState {
         if matches!(command, Command::Discover) {
             return self.discovery.find(state);
         }
-        let mut store = self.snapshot()?;
+        let mut store = self.profile.snapshot()?;
         let command = match command {
             Command::InvalidCredentials => return Err(Failure::invalid()),
             Command::Join { base, body } => {

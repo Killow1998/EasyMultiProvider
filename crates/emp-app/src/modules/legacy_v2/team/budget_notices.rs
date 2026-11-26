@@ -1,9 +1,10 @@
 use super::{Session, policy};
 use crate::app::ServerState;
+use crate::modules::team::{read_budget_notices, write_budget_notices};
 use emp_modules::team::{BudgetKind, BudgetNotice, BudgetOccurrence, BudgetStatus, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, sync::Mutex};
+use std::{path::PathBuf, sync::Mutex};
 
 #[derive(Deserialize, Serialize)]
 struct Notice {
@@ -27,10 +28,7 @@ pub(super) struct Notices {
 
 impl Notices {
     pub(super) fn open(path: PathBuf) -> Self {
-        let history = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let history = read_budget_notices(&path);
         Self {
             path,
             history: Mutex::new(history),
@@ -97,8 +95,7 @@ impl Notices {
             kind,
         });
         let expired = history.len().saturating_sub(50);
-        let raw = serde_json::to_vec(&history[expired..]).expect("budget notices serialize");
-        if emp_state::filesystem::atomic_write_private_state(&self.path, &raw).is_err() {
+        if write_budget_notices(&self.path, &history[expired..]).is_err() {
             history.pop();
             return;
         }

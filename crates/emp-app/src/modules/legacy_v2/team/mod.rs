@@ -10,25 +10,21 @@ mod subscriptions;
 mod transport;
 
 use crate::app::ServerState;
+pub(super) use crate::modules::team::Failure;
+use crate::modules::team::{
+    Imported, Profile, Result, Session, Store, can_migrate, valid_identifier,
+};
 use crate::services::configuration::{CommittedChange, after_commit};
 use emp_modules::{
     Module,
     team::{BudgetStatuses, IdentityKey, IdentityPlan, Operation, ReportPlan, Request},
     workspace::Role,
 };
-use emp_state::config::is_team_service_id;
-use emp_state::{FilesystemError, VaultStore};
-use serde::{Deserialize, Serialize};
+use emp_state::VaultStore;
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Duration};
+use std::{path::PathBuf, sync::Mutex, time::Duration};
 use transport::{policy, request, send};
-
-#[derive(Clone, Deserialize, Serialize)]
-struct Session {
-    base: String,
-    token: String,
-    identity: Value,
-}
 
 impl Session {
     fn workspace(&self) -> &str {
@@ -46,28 +42,6 @@ impl Session {
     fn scope(&self, device: &str) -> String {
         format!("{}:{}:{device}", self.workspace(), self.member())
     }
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-struct Imported {
-    workspace: String,
-    share: String,
-    version: i64,
-    available: bool,
-    #[serde(default)]
-    expires_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    account_identity: Option<String>,
-}
-
-#[derive(Clone, Deserialize, Serialize, Default)]
-struct Store {
-    #[serde(default, skip_serializing)]
-    device: String,
-    session: Option<Session>,
-    imported: BTreeMap<String, Imported>,
-    #[serde(skip)]
-    recovery_required: bool,
 }
 
 #[derive(Deserialize)]
@@ -103,9 +77,7 @@ impl TeamFixtureFlag {
 }
 
 pub(super) struct TeamState {
-    path: PathBuf,
-    store: Mutex<Option<Store>>,
-    configured_shares: std::collections::BTreeSet<String>,
+    pub(super) profile: Profile,
     operations: Mutex<()>,
     background: Mutex<()>,
     background_paused: TeamFixtureFlag,
@@ -114,93 +86,12 @@ pub(super) struct TeamState {
     budget_notices: budget_notices::Notices,
 }
 
-type Result<T> = std::result::Result<T, Failure>;
-
-pub(crate) struct Failure(
-    pub(in crate::modules::legacy_v2) u16,
-    pub(in crate::modules::legacy_v2) String,
-);
-
-impl Failure {
-    fn unavailable() -> Self {
-        Self(503, "workspace_local_storage_unavailable".into())
-    }
-
-    fn invalid() -> Self {
-        Self(400, "invalid_workspace_request".into())
-    }
-
-    fn signed_out() -> Self {
-        Self(401, "workspace_login_required".into())
-    }
-}
-
 impl super::TeamStateHandle {
     pub(crate) fn open(path: PathBuf, vault: &VaultStore, config: &Value) -> Self {
-        let configured_shares: std::collections::BTreeSet<String> = config["accounts"]
-            .as_array()
-            .expect("normalized accounts")
-            .iter()
-            .filter(|entry| entry["workspace_shared"] == true)
-            .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
-            .collect();
-        let damaged_store = || Store {
-            recovery_required: true,
-            ..Store::default()
-        };
-        let mut store: Option<Store> = match path.symlink_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Store {
-                recovery_required: !configured_shares.is_empty(),
-                ..Store::default()
-            }),
-            _ => match vault.read_encrypted_json(&path) {
-                Ok(raw) => Some(serde_json::from_value(raw).unwrap_or_else(|_| damaged_store())),
-                Err(
-                    FilesystemError::UnsupportedCredentialFormat
-                    | FilesystemError::CredentialDecryptFailed
-                    | FilesystemError::InvalidJson,
-                ) => Some(damaged_store()),
-                Err(_) => None,
-            },
-        };
-        if let Some(store) = &mut store
-            && store.device.is_empty()
-            && let Ok(device) = std::fs::read_to_string(path.with_file_name("team-device-id"))
-            && valid_identifier(&device)
-        {
-            store.device = device;
-        }
-        if let Some(store) = &mut store
-            && store.session.as_ref().is_some_and(|session| {
-                [
-                    &session.identity["workspace"]["id"],
-                    &session.identity["member"]["id"],
-                ]
-                .into_iter()
-                .any(|id| !id.as_str().is_some_and(valid_identifier))
-            })
-        {
-            store.session = None;
-            store.recovery_required = true;
-        }
-        if let Some(store) = &mut store {
-            for account in config["accounts"].as_array().expect("normalized accounts") {
-                if account["workspace_shared"] == true
-                    && let Some(id) = account["id"].as_str()
-                    && let Some(record) = store.imported.get_mut(id)
-                    && record.account_identity.is_none()
-                    && record.expires_at.is_some()
-                {
-                    record.account_identity = subscriptions::stored_identity(vault, account);
-                }
-            }
-        }
-        let budget_notices =
-            budget_notices::Notices::open(path.with_file_name("team-budget-notices.json"));
+        let profile = Profile::open(path, vault, config);
+        let budget_notices = budget_notices::Notices::open(profile.budget_notices_path());
         Self(TeamState {
-            path,
-            store: Mutex::new(store),
-            configured_shares,
+            profile,
             operations: Mutex::new(()),
             background: Mutex::new(()),
             background_paused: Default::default(),
@@ -217,67 +108,27 @@ impl TeamState {
         self.background_paused.enable();
     }
 
-    fn snapshot(&self) -> Result<Store> {
-        self.store
-            .lock()
-            .map_err(|_| Failure::unavailable())?
-            .clone()
-            .ok_or_else(Failure::unavailable)
-    }
-
-    fn write(
-        &self,
-        vault: &VaultStore,
-        store: &Store,
-    ) -> std::result::Result<(), emp_state::FilesystemError> {
-        self.persist_device(&store.device)?;
-        vault.write_encrypted_json(
-            &self.path,
-            &serde_json::to_value(store).expect("workspace profile is serializable"),
-        )
-    }
-
-    fn persist_device(&self, device: &str) -> std::result::Result<(), emp_state::FilesystemError> {
-        if device.is_empty() {
-            return Ok(());
-        }
-        emp_state::atomic_write_private_state(&self.device_path(), device.as_bytes())
-    }
-
-    fn device_path(&self) -> PathBuf {
-        self.path.with_file_name("team-device-id")
-    }
-
     fn save_store(&self, state: &ServerState, store: Store) -> Result<()> {
-        self.write(&state.backend.configuration.vault, &store)
+        let profile = &self.profile;
+        profile
+            .write(&state.backend.configuration.vault, &store)
             .map_err(|_| Failure::unavailable())?;
-        *self.store.lock().map_err(|_| Failure::unavailable())? = Some(store);
-        if self.migration_restricted() {
+        *profile.store.lock().map_err(|_| Failure::unavailable())? = Some(store);
+        if profile.migration_restricted() {
             state.backend.lan_migration.cancel();
         }
         Ok(())
     }
 
-    pub(in crate::modules::legacy_v2) fn migration_restricted(&self) -> bool {
-        self.store.lock().map_or(true, |store| {
-            store.as_ref().is_none_or(|store| {
-                store.session.as_ref().map_or(
-                    store.recovery_required || !store.imported.is_empty(),
-                    |session| !can_migrate(&session.identity),
-                )
-            })
-        })
-    }
-
     pub(in crate::modules::legacy_v2) fn check_migration(&self, state: &ServerState) -> Result<()> {
         let denied = || Failure(403, "workspace_migration_permission_required".into());
-        if self.migration_restricted() {
+        if self.profile.migration_restricted() {
             return Err(denied());
         }
         if self.local_status()?["joined"] == true {
             let _operation = self.operations.lock().map_err(|_| Failure::unavailable())?;
             if !self
-                .refresh_status(state, self.snapshot()?)?
+                .refresh_status(state, self.profile.snapshot()?)?
                 .migration_allowed
             {
                 return Err(denied());
@@ -302,7 +153,8 @@ impl TeamState {
     }
 
     pub(super) fn local_status(&self) -> Result<Value> {
-        let store = self.store.lock().map_err(|_| Failure::unavailable())?;
+        let profile = &self.profile;
+        let store = profile.store.lock().map_err(|_| Failure::unavailable())?;
         let Some(store) = store.as_ref() else {
             return Err(Failure::unavailable());
         };
@@ -322,7 +174,7 @@ impl TeamState {
     }
 
     pub(in crate::modules::legacy_v2) fn notices(&self) -> Value {
-        let Ok(store) = self.store.lock() else {
+        let Ok(store) = self.profile.store.lock() else {
             return json!([]);
         };
         match store.as_ref().and_then(|store| store.session.as_ref()) {
@@ -399,12 +251,12 @@ impl TeamState {
         if std::time::Instant::now() >= *next_budget_check {
             *next_budget_check = std::time::Instant::now() + Duration::from_secs(60);
             if let Ok(_operation) = self.operations.try_lock()
-                && let Ok(store) = self.snapshot()
+                && let Ok(store) = self.profile.snapshot()
                 && store.session.is_some()
             {
                 let _ = self.refresh_status(state, store);
             }
-            if let Ok(store) = self.snapshot()
+            if let Ok(store) = self.profile.snapshot()
                 && let Some(session) = store.session
                 && let Ok(reply) = request(
                     state,
@@ -428,7 +280,7 @@ impl TeamState {
     }
 
     fn flush(&self, state: &ServerState, worker: &super::runtime::V2Handle) -> Result<()> {
-        let store = self.snapshot()?;
+        let store = self.profile.snapshot()?;
         if let Some(session) = store.session {
             self.flush_batch(state, &session, &session.scope(&store.device), worker)?;
         }
@@ -482,7 +334,7 @@ impl TeamState {
             .configuration
             .read()
             .is_ok_and(|config| config["language"] == "en");
-        if let Ok(store) = self.store.lock()
+        if let Ok(store) = self.profile.store.lock()
             && store
                 .as_ref()
                 .and_then(|store| store.session.as_ref())
@@ -504,17 +356,6 @@ impl Imported {
                 .expires_at
                 .is_none_or(|expiry| expiry > crate::util::system_now() as i64)
     }
-}
-
-fn can_migrate(identity: &Value) -> bool {
-    matches!(
-        identity["member"]["role"].as_str(),
-        Some("team_admin" | "vps_admin")
-    )
-}
-
-fn valid_identifier(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn identity_key(identity: &Value) -> IdentityKey {

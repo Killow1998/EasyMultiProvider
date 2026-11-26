@@ -135,7 +135,7 @@ impl TeamState {
         {
             return None;
         }
-        let store = self.store.lock().ok()?;
+        let store = self.profile.store.lock().ok()?;
         let store = store.as_ref()?;
         let workspace = store.session.as_ref()?.workspace();
         let shares = store.imported.iter().filter(|(_, record)| {
@@ -175,10 +175,10 @@ impl TeamState {
         self.check_route(&source, active, tier)?;
         if active
             && tier.is_some()
-            && !self.shared_subscription(&source)
+            && !self.profile.shared_subscription(&source)
             && let Some(identity) =
                 subscriptions::stored_identity(&state.backend.configuration.vault, account)
-            && let Ok(store) = self.store.lock()
+            && let Ok(store) = self.profile.store.lock()
             && let Some((session, _)) = store
                 .as_ref()
                 .and_then(|store| store.native_usage_grant(&identity))
@@ -198,12 +198,13 @@ impl TeamState {
             return Ok(());
         }
         let store = self
+            .profile
             .store
             .lock()
             .map_err(|_| RequestDenied::ShareUnavailable)?;
         let store = store.as_ref().ok_or(RequestDenied::ShareUnavailable)?;
         let Some(record) = store.imported.get(provider) else {
-            return if self.configured_shares.contains(provider) {
+            return if self.profile.configured_shares.contains(provider) {
                 Err(RequestDenied::ShareUnavailable)
             } else {
                 Ok(())
@@ -231,16 +232,6 @@ impl TeamState {
             .filter_map(|entry| entry["id"].as_str())
             .filter(|id| self.check_route(id, active, None).is_err())
             .collect()
-    }
-
-    pub(in crate::modules::legacy_v2) fn shared_subscription(&self, id: &str) -> bool {
-        is_team_service_id(id)
-            && (self.configured_shares.contains(id)
-                || self.store.lock().map_or(true, |store| {
-                    store
-                        .as_ref()
-                        .is_none_or(|store| store.imported.contains_key(id))
-                }))
     }
 }
 
@@ -313,7 +304,7 @@ impl LegacyPolicy<'_> {
 
     pub(crate) fn native_usage_scope(&self, identity: &str) -> Option<Value> {
         let team = &self.0.backend.team.0;
-        let store = team.store.lock().ok()?;
+        let store = team.profile.store.lock().ok()?;
         let store = store.as_ref()?;
         let (session, share) = store.native_usage_grant(identity)?;
         Some(json!({"scope":session.scope(&store.device),"share":share}))
@@ -328,12 +319,12 @@ impl LegacyPolicy<'_> {
         let worker = state.backend.modules.v2(Module::Team)?;
         let account = route.provider.value().get("account")?;
         let provider = team.subscription_source(state, &route.provider_id, account, Some(&worker));
-        if !team.shared_subscription(&provider) {
+        if !team.profile.shared_subscription(&provider) {
             let identity =
                 subscriptions::stored_identity(&state.backend.configuration.vault, account)?;
             return self.native_usage_scope(&identity);
         }
-        let store = team.store.lock().ok()?;
+        let store = team.profile.store.lock().ok()?;
         let store = store.as_ref()?;
         let record = store
             .imported
@@ -348,7 +339,7 @@ impl LegacyPolicy<'_> {
 
     pub(crate) fn exclude_shared_migration_providers(&self, config: &mut Value) -> Result<()> {
         let team = &self.0.backend.team.0;
-        let store = team.snapshot()?;
+        let store = team.profile.snapshot()?;
         let shared = |id: &str| {
             store
                 .imported
@@ -380,13 +371,13 @@ impl LegacyPolicy<'_> {
 
     pub(crate) fn account_permissions(&self, accounts: &mut Value) {
         let team = &self.0.backend.team.0;
-        let Ok(store) = team.store.lock() else {
+        let Ok(store) = team.profile.store.lock() else {
             return;
         };
         let Some(store) = store.as_ref() else { return };
         for account in accounts.as_array_mut().expect("public account list") {
             let Some(id) = account["id"].as_str().filter(|id| {
-                store.imported.contains_key(*id) || team.configured_shares.contains(*id)
+                store.imported.contains_key(*id) || team.profile.configured_shares.contains(*id)
             }) else {
                 continue;
             };
@@ -404,10 +395,10 @@ impl LegacyPolicy<'_> {
     pub(crate) fn shared_subscription_reset(&self, id: &str) -> bool {
         let state = self.0;
         let team = &state.backend.team.0;
-        if !team.shared_subscription(id) {
+        if !team.profile.shared_subscription(id) {
             return true;
         }
-        let Ok(store) = team.snapshot() else {
+        let Ok(store) = team.profile.snapshot() else {
             return false;
         };
         let Some(record) = store.imported.get(id) else {

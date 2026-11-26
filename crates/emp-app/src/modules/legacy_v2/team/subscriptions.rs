@@ -1,7 +1,8 @@
 use super::*;
+use crate::modules::team::owns_credential;
+pub(super) use crate::modules::team::{stored_auth, stored_identity};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use emp_modules::workspace::{SharedService, SubscriptionSnapshot};
-use emp_state::{ConfigError, filesystem::FileTransaction};
 
 mod upload;
 pub(super) use upload::{publish, upload_details};
@@ -38,17 +39,6 @@ fn plan(value: &str) -> Option<String> {
     Some(plan.to_owned())
 }
 
-pub(super) fn stored_auth(vault: &VaultStore, account: &Value) -> Option<Value> {
-    let path = std::path::Path::new(account["auth_file"].as_str()?);
-    vault.read_encrypted_json(path).ok()
-}
-
-pub(super) fn stored_identity(vault: &VaultStore, account: &Value) -> Option<String> {
-    let document = stored_auth(vault, account)?;
-    emp_codex::account_auth_headers(&document)?;
-    Some(emp_state::accounts::account_auth_identity(&document))
-}
-
 pub(super) fn mark_expired_private(
     vault: &VaultStore,
     config: &mut Value,
@@ -72,13 +62,6 @@ pub(super) fn mark_expired_private(
             account["credential_status"] = json!("invalid");
         }
     }
-}
-
-pub(super) fn owns_credential(account: &Value, path: &std::path::Path) -> bool {
-    account["workspace_shared"] == true
-        && account["auth_file"]
-            .as_str()
-            .is_some_and(|configured| std::path::Path::new(configured) == path)
 }
 
 pub(super) fn stage(
@@ -185,19 +168,4 @@ pub(super) fn stage(
     }
     credentials.push((path, document));
     Ok(true)
-}
-
-pub(super) fn persist(
-    vault: &VaultStore,
-    files: &mut FileTransaction,
-    credentials: Vec<(PathBuf, Value)>,
-) -> std::result::Result<(), ConfigError> {
-    for (path, auth) in credentials {
-        let config = path.with_file_name("config.toml");
-        files.remember(&path)?;
-        files.remember(&config)?;
-        vault.write_encrypted_json(&path, &auth)?;
-        emp_state::atomic_write_private_state(&config, b"cli_auth_credentials_store = \"file\"\n")?;
-    }
-    Ok(())
 }

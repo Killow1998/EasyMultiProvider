@@ -52,7 +52,7 @@ impl LegacyPolicy<'_> {
         } else {
             let granted = active
                 && identity().is_some_and(|identity| {
-                    team.store.lock().is_ok_and(|store| {
+                    team.profile.store.lock().is_ok_and(|store| {
                         store
                             .as_ref()
                             .is_some_and(|store| store.native_usage_grant(&identity).is_some())
@@ -73,6 +73,7 @@ impl LegacyPolicy<'_> {
             _ => RequestDenied::BudgetUnavailable,
         };
         let (session, scope) = team
+            .profile
             .store
             .lock()
             .ok()

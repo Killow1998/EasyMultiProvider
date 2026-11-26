@@ -136,7 +136,7 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     pub(crate) fn shared_subscription(&self, provider: &str) -> bool {
-        self.0.backend.team.0.shared_subscription(provider)
+        self.0.backend.team.0.profile.shared_subscription(provider)
     }
 
     pub(crate) fn run_team(&self) {
@@ -149,7 +149,7 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     pub(crate) fn migration_restricted(&self) -> bool {
-        self.0.backend.team.0.migration_restricted()
+        self.0.backend.team.0.profile.migration_restricted()
     }
 
     pub(crate) fn check_migration(&self) -> Result<(), HttpReply> {

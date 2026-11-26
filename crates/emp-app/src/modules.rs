@@ -13,6 +13,7 @@ mod legacy_v2;
 mod planner;
 pub mod process;
 pub mod registry;
+mod team;
 
 pub(crate) use aggregate::AggregateAvailability;
 pub use callbacks::CallbackHost;

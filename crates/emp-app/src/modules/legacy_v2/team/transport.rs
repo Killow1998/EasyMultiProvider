@@ -155,8 +155,8 @@ pub(super) fn send(
             && code == "workspace_authentication_required"
             && let Some(token) = token
         {
-            let team = &state.backend.team.0;
-            let mut locked = team.store.lock().map_err(|_| Failure::unavailable())?;
+            let profile = &state.backend.team.0.profile;
+            let mut locked = profile.store.lock().map_err(|_| Failure::unavailable())?;
             if let Some(store) = locked.as_mut()
                 && store
                     .session
@@ -164,7 +164,8 @@ pub(super) fn send(
                     .is_some_and(|session| session.token == token)
             {
                 store.session = None;
-                team.write(&state.backend.configuration.vault, store)
+                profile
+                    .write(&state.backend.configuration.vault, store)
                     .map_err(|_| Failure::unavailable())?;
                 drop(locked);
                 let _ = after_commit(state, CommittedChange::Team);
