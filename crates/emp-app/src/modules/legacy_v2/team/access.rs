@@ -145,7 +145,7 @@ impl TeamState {
         let auth = if provider == "codex-native" {
             crate::services::accounts::native_auth_document(&state.backend.codex.auth_path)?
         } else {
-            subscriptions::stored_auth(&state.backend.configuration.vault, account)?
+            crate::modules::team::stored_auth(&state.backend.configuration.vault, account)?
         };
         emp_codex::account_auth_headers(&auth)?;
         let identity = emp_state::accounts::account_auth_identity(&auth);
@@ -177,7 +177,7 @@ impl TeamState {
             && tier.is_some()
             && !self.profile.shared_subscription(&source)
             && let Some(identity) =
-                subscriptions::stored_identity(&state.backend.configuration.vault, account)
+                crate::modules::team::stored_identity(&state.backend.configuration.vault, account)
             && let Ok(store) = self.profile.store.lock()
             && let Some((session, _)) = store
                 .as_ref()
@@ -321,7 +321,7 @@ impl LegacyPolicy<'_> {
         let provider = team.subscription_source(state, &route.provider_id, account, Some(&worker));
         if !team.profile.shared_subscription(&provider) {
             let identity =
-                subscriptions::stored_identity(&state.backend.configuration.vault, account)?;
+                crate::modules::team::stored_identity(&state.backend.configuration.vault, account)?;
             return self.native_usage_scope(&identity);
         }
         let store = team.profile.store.lock().ok()?;

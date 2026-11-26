@@ -1,13 +1,15 @@
-use super::*;
-use crate::modules::team::owns_credential;
-pub(super) use crate::modules::team::{stored_auth, stored_identity};
+use super::{Failure, Imported, Result, Session, owns_credential, stored_auth};
+use crate::app::ServerState;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use emp_modules::workspace::{SharedService, SubscriptionSnapshot};
+use emp_modules::team_host::{SharedService, SubscriptionSnapshot};
+use emp_state::VaultStore;
+use serde_json::{Value, json};
+use std::path::PathBuf;
 
 mod upload;
-pub(super) use upload::{publish, upload_details};
+pub(in crate::modules) use upload::{export, publish, upload_details};
 
-pub(super) fn subscription(auth: &Value) -> Option<SubscriptionSnapshot> {
+pub(in crate::modules) fn subscription(auth: &Value) -> Option<SubscriptionSnapshot> {
     let headers = emp_codex::account_auth_headers(auth)?;
     let access_token = headers.get("Authorization")?.strip_prefix("Bearer ")?;
     let claims = URL_SAFE_NO_PAD
@@ -39,7 +41,7 @@ fn plan(value: &str) -> Option<String> {
     Some(plan.to_owned())
 }
 
-pub(super) fn mark_expired_private(
+pub(in crate::modules) fn mark_expired_private(
     vault: &VaultStore,
     config: &mut Value,
     shared_identities: &std::collections::BTreeSet<&str>,
@@ -64,7 +66,7 @@ pub(super) fn mark_expired_private(
     }
 }
 
-pub(super) fn stage(
+pub(in crate::modules) fn stage(
     state: &ServerState,
     updated: &mut Value,
     session: &Session,

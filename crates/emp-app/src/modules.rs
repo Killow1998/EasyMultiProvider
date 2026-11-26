@@ -8,6 +8,7 @@ pub(crate) mod gateway_http;
     reason = "hooks are wired when their first module consumer migrates"
 )]
 pub(crate) mod hooks;
+pub(crate) mod host;
 pub(crate) mod identity;
 mod legacy_v2;
 mod planner;

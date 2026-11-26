@@ -6,6 +6,7 @@ pub mod legacy_v2;
 pub mod manifest;
 pub mod peer;
 mod strict_json;
+pub mod team_host;
 
 pub use legacy_v2::{
     Command, GatewayIdentity, Module, aggregate, decision, gateway, team, worker, workspace,

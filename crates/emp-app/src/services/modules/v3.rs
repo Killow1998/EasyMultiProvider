@@ -1,10 +1,9 @@
 use super::{Artifact, Installs, Packages};
 use crate::modules::{
-    CallbackHost,
+    CallbackHost, host,
     process::{ModuleProcess, StartError as ProcessStartError},
     registry::{ActiveModule, ModuleRegistry},
 };
-use emp_modules::peer::Handlers;
 use std::{
     io,
     num::NonZeroU16,
@@ -64,12 +63,14 @@ impl V3Host {
         let state_dir = packages
             .v3_state_dir(id)
             .map_err(|error| StartError::Host(io::Error::other(error)))?;
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
+        let handlers = host::handlers(registry, id, generation).map_err(StartError::Host)?;
         let (process, manifest) = self
             .runtime
             .block_on(ModuleProcess::start(
                 Command::new(path),
                 &state_dir,
-                Handlers::default(),
+                handlers,
                 Duration::from_secs(5),
                 registry.callbacks.get(),
             ))
@@ -81,7 +82,7 @@ impl V3Host {
         let candidate = (manifest.id() == id).then(|| {
             ActiveModule::from_manifest(
                 manifest,
-                self.generation.fetch_add(1, Ordering::Relaxed),
+                generation,
                 &process,
                 self.public_port,
                 self.key_len,
@@ -117,6 +118,9 @@ impl V3Host {
             let _ = self.runtime.block_on(process.stop());
         }
         let active = result?;
+        if id == host::TEAM && registry.host_state.get().is_some() {
+            host::usage_ready(&active);
+        }
         let registry = Arc::downgrade(registry);
         let mut disconnected = active.disconnected.clone();
         let generation = active.generation;

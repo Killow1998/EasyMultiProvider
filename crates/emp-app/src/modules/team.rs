@@ -1,3 +1,6 @@
+pub(super) mod subscriptions;
+mod transaction;
+
 use crate::app::ServerState;
 use crate::services::{configuration::ConfigurationEdit, modules::SaveUninstall};
 use emp_state::config::is_team_service_id;
@@ -11,14 +14,14 @@ use std::{
     sync::Mutex,
 };
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub(super) struct Session {
     pub(super) base: String,
     pub(super) token: String,
     pub(super) identity: Value,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub(super) struct Imported {
     pub(super) workspace: String,
     pub(super) share: String,
@@ -30,7 +33,7 @@ pub(super) struct Imported {
     pub(super) account_identity: Option<String>,
 }
 
-#[derive(Clone, Deserialize, Serialize, Default)]
+#[derive(Clone, Deserialize, PartialEq, Serialize, Default)]
 pub(super) struct Store {
     #[serde(default, skip_serializing)]
     pub(super) device: String,
@@ -38,6 +41,24 @@ pub(super) struct Store {
     pub(super) imported: BTreeMap<String, Imported>,
     #[serde(skip)]
     pub(super) recovery_required: bool,
+}
+
+impl Session {
+    pub(super) fn workspace(&self) -> &str {
+        self.identity["workspace"]["id"]
+            .as_str()
+            .expect("workspace ID")
+    }
+
+    pub(super) fn member(&self) -> &str {
+        self.identity["member"]["id"]
+            .as_str()
+            .expect("workspace member ID")
+    }
+
+    pub(super) fn scope(&self, device: &str) -> String {
+        format!("{}:{}:{device}", self.workspace(), self.member())
+    }
 }
 
 pub(super) type Result<T> = std::result::Result<T, Failure>;
@@ -151,6 +172,19 @@ impl Profile {
         )
     }
 
+    fn write_transactional(
+        &self,
+        vault: &VaultStore,
+        files: &mut FileTransaction,
+        store: &Store,
+    ) -> std::result::Result<(), FilesystemError> {
+        files.remember(&self.path)?;
+        if !store.device.is_empty() {
+            files.remember(&self.device_path())?;
+        }
+        self.write(vault, store)
+    }
+
     fn persist_device(&self, device: &str) -> std::result::Result<(), emp_state::FilesystemError> {
         if device.is_empty() {
             return Ok(());
@@ -202,8 +236,7 @@ impl Profile {
                     remove_private_file(files, path)?;
                 }
                 persist(vault, files, credentials)?;
-                files.remember(&self.path)?;
-                self.write(vault, &store)?;
+                self.write_transactional(vault, files, &store)?;
                 Ok::<_, ConfigError>(())
             })
             .map_err(|_| Failure::unavailable())?;

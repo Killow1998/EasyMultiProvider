@@ -1,7 +1,12 @@
 use super::super::{Failure, Result};
 use super::{plan, stored_auth, subscription};
-use crate::{app::ServerState, services::native_login::RetainedSelection as Selection};
-use emp_modules::workspace::{NATIVE_SHARE, SharePayload, SubscriptionSnapshot};
+use crate::{
+    app::ServerState, modules::registry::ActiveModule,
+    services::native_login::RetainedSelection as Selection,
+};
+use emp_modules::team_host::{
+    ExportRequest, ExportResult, ExportSelection, NATIVE_SHARE, SharePayload, SubscriptionSnapshot,
+};
 use serde_json::{Value, json};
 
 struct UploadSource {
@@ -93,7 +98,7 @@ fn upload_source(state: &ServerState) -> Result<Upload> {
     })
 }
 
-pub(in crate::modules::legacy_v2::team) fn upload_details(state: &ServerState) -> Result<Value> {
+pub(in crate::modules) fn upload_details(state: &ServerState) -> Result<Value> {
     Ok(match upload_source(state)? {
         Upload::Native(snapshot) => {
             json!({"source":{"id":null,"name":"Native · Codex","plan":snapshot.plan}})
@@ -106,7 +111,7 @@ pub(in crate::modules::legacy_v2::team) fn upload_details(state: &ServerState) -
     })
 }
 
-pub(in crate::modules::legacy_v2::team) fn publish(
+pub(in crate::modules) fn publish(
     state: &ServerState,
     account_id: Result<Option<String>>,
 ) -> Result<SharePayload> {
@@ -154,4 +159,27 @@ pub(in crate::modules::legacy_v2::team) fn publish(
         models: Vec::new(),
         subscription: Some(snapshot),
     })
+}
+
+pub(in crate::modules) fn export(
+    state: &ServerState,
+    active: &ActiveModule,
+    request: ExportRequest,
+) -> Result<ExportResult> {
+    if !active
+        .data_endpoint
+        .as_ref()
+        .and_then(|endpoint| endpoint.callbacks.as_ref())
+        .is_some_and(|callbacks| callbacks.allows_team_publish(&request.authorized_operation))
+    {
+        return Err(Failure(403, "workspace_publish_not_authorized".into()));
+    }
+    match request.selection {
+        ExportSelection::Describe => Ok(ExportResult::Description {
+            details: upload_details(state)?,
+        }),
+        ExportSelection::Select { account_ref } => Ok(ExportResult::Selected {
+            payload: publish(state, Ok(account_ref))?,
+        }),
+    }
 }

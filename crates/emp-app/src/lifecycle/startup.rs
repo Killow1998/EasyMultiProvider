@@ -388,6 +388,11 @@ impl ServerHandle {
             port: local_addr.port(),
             base_url: crate::services::integration::endpoint::codex_base_url(local_addr),
         });
+        let registry = &state.backend.modules.registry;
+        assert!(registry.host_state.set(Arc::downgrade(&state)).is_ok());
+        if let Some(team) = registry.get(crate::modules::host::TEAM) {
+            crate::modules::host::usage_ready(&team);
+        }
         let journal = &state.backend.diagnostics.journal;
         journal.event(
             "info",

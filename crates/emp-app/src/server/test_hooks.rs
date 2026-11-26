@@ -30,6 +30,8 @@ mod implementation {
     impl ModuleHooks {
         pub(crate) fn before_aero_status(&self) {}
 
+        pub(crate) fn before_team_host_write(&self) {}
+
         pub(crate) fn save_install(
             &self,
             save: impl FnOnce() -> Result<(), &'static str>,
@@ -270,6 +272,7 @@ mod implementation {
     #[derive(Default)]
     pub(crate) struct ModuleHooks {
         pub(crate) before_aero_status: Mutex<Option<OutputProbe>>,
+        pub(crate) before_team_host_write: Mutex<Option<OutputProbe>>,
         pub(crate) before_install_save: Mutex<Option<OutputProbe>>,
         pub(crate) after_install_save: Mutex<Option<OutputProbe>>,
         pub(crate) fail_after_install_save: AtomicBool,
@@ -291,6 +294,10 @@ mod implementation {
     impl ModuleHooks {
         pub(crate) fn before_aero_status(&self) {
             take_probe(&self.before_aero_status);
+        }
+
+        pub(crate) fn before_team_host_write(&self) {
+            take_probe(&self.before_team_host_write);
         }
 
         /// `fail_after_install_save` models a save that replaced the file and then reported an

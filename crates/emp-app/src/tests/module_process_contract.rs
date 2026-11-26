@@ -114,6 +114,10 @@ fn module_fixture() {
         descendant.wait().unwrap();
         return;
     }
+    if mode == "team-host" {
+        registry::team_host::child(output);
+        return;
+    }
     if mode == "registry" {
         let mut input = BufReader::new(io::stdin());
         let initialize = read_request(&mut input, "module.initialize");

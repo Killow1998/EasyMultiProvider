@@ -1,5 +1,9 @@
 use super::RequestOutcome;
-use crate::{app::ServerState, modules::legacy_policy, services::memory_routing};
+use crate::{
+    app::ServerState,
+    modules::{host, legacy_policy},
+    services::memory_routing,
+};
 use serde_json::json;
 
 pub(super) fn finish_request(state: &ServerState, outcome: RequestOutcome) {
@@ -41,6 +45,11 @@ fn record_billing(state: &ServerState, outcome: &RequestOutcome) {
     {
         Ok(()) => {
             legacy_policy(state).completion_recorded(event);
+            if event["team_usage"].is_object()
+                && let Some(team) = state.backend.modules.registry.get(host::TEAM)
+            {
+                host::usage_ready(&team);
+            }
         }
         Err(_) => state.backend.diagnostics.journal.event(
             "error",

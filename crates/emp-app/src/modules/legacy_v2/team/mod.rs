@@ -6,13 +6,12 @@ mod commands;
 pub(in crate::modules::legacy_v2) use commands::Command;
 mod discovery;
 mod sharing;
-mod subscriptions;
 mod transport;
 
 use crate::app::ServerState;
 pub(super) use crate::modules::team::Failure;
 use crate::modules::team::{
-    Imported, Profile, Result, Session, Store, can_migrate, valid_identifier,
+    Imported, Profile, Result, Session, Store, can_migrate, subscriptions, valid_identifier,
 };
 use crate::services::configuration::{CommittedChange, after_commit};
 use emp_modules::{
@@ -25,24 +24,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Mutex, time::Duration};
 use transport::{policy, request, send};
-
-impl Session {
-    fn workspace(&self) -> &str {
-        self.identity["workspace"]["id"]
-            .as_str()
-            .expect("workspace ID")
-    }
-
-    fn member(&self) -> &str {
-        self.identity["member"]["id"]
-            .as_str()
-            .expect("workspace member ID")
-    }
-
-    fn scope(&self, device: &str) -> String {
-        format!("{}:{}:{device}", self.workspace(), self.member())
-    }
-}
 
 #[derive(Deserialize)]
 struct ReportReceipt {

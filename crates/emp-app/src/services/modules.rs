@@ -16,7 +16,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use v3::StartError;
 
@@ -35,6 +38,7 @@ pub(crate) struct Modules {
     pub(crate) gateway_clients: GatewayClientsHandle,
     save_error: Option<&'static str>,
     changes: Mutex<()>,
+    team_stopping: AtomicUsize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,7 +63,34 @@ pub(crate) struct PendingModules {
     installs: Result<Option<Installs>, &'static str>,
 }
 
+struct TeamStop<'a>(&'a AtomicUsize);
+
+impl Drop for TeamStop<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl Modules {
+    fn team_stop(&self) -> TeamStop<'_> {
+        self.team_stopping.fetch_add(1, Ordering::AcqRel);
+        TeamStop(&self.team_stopping)
+    }
+
+    pub(crate) fn team_host_change(&self) -> Result<MutexGuard<'_, ()>, &'static str> {
+        let check = || {
+            if self.team_stopping.load(Ordering::Acquire) == 0 {
+                Ok(())
+            } else {
+                Err("module_generation_stopping")
+            }
+        };
+        check()?;
+        let change = self.changes.lock().map_err(|_| "module_unavailable")?;
+        check()?;
+        Ok(change)
+    }
+
     pub(crate) fn open(root: PathBuf) -> PendingModules {
         let packages = Packages::new(root);
         let installs = packages.load();
@@ -71,6 +102,8 @@ impl Modules {
     }
 
     pub(crate) fn stop(&self) {
+        let _stopping = self.team_stop();
+        let _change = self.changes.lock().expect("module changes");
         for module in Module::ALL {
             self.retire(self.registry.clear(module, None));
         }
@@ -227,6 +260,8 @@ impl Modules {
         if let Some(error) = self.registry_error() {
             return Err(error.into());
         }
+        let _stopping =
+            (module == Module::Team && action == Action::Disable).then(|| self.team_stop());
         let _change = self
             .registry
             .probes
@@ -539,6 +574,7 @@ impl PendingModules {
             save_error,
             v3,
             changes: Mutex::new(()),
+            team_stopping: AtomicUsize::new(0),
         };
         if let Some(error) = gateway_error {
             modules.mark_unavailable(Module::Gateway, error);

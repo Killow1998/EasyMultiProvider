@@ -22,6 +22,12 @@ pub(crate) use {
 
 pub(crate) struct TeamStateHandle(team::TeamState);
 
+impl TeamStateHandle {
+    pub(super) fn profile(&self) -> &super::team::Profile {
+        &self.0.profile
+    }
+}
+
 fn module_by_id(id: &str) -> emp_modules::Module {
     emp_modules::Module::ALL
         .into_iter()

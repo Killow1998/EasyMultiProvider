@@ -8,6 +8,7 @@ use crate::http::{
     request::{MODULE_RUNTIME_PREFIX, REQUEST_VERSION, request_head_end},
 };
 use crate::{
+    app::ServerState,
     server::ModuleHooks,
     services::modules::{Artifact, Installs},
 };
@@ -20,7 +21,7 @@ use emp_modules::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -34,6 +35,7 @@ pub struct ModuleRegistry {
     pub(crate) saved: Mutex<Installs>,
     pub(crate) load_error: Option<&'static str>,
     pub(crate) callbacks: OnceLock<CallbackHost>,
+    pub(crate) host_state: OnceLock<Weak<ServerState>>,
     pub(crate) probes: ModuleHooks,
 }
 
@@ -53,6 +55,7 @@ impl Default for ModuleRegistry {
             saved: Mutex::default(),
             load_error: None,
             callbacks: OnceLock::new(),
+            host_state: OnceLock::new(),
             probes: ModuleHooks::default(),
         }
     }

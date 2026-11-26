@@ -18,7 +18,7 @@ impl LegacyPolicy<'_> {
                 let account = &route.provider.value()["account"];
                 let source = self.subscription_source(&route.provider_id, account);
                 self.subscription_budget(&source, || {
-                    super::subscriptions::stored_identity(
+                    crate::modules::team::stored_identity(
                         &state.backend.configuration.vault,
                         account,
                     )

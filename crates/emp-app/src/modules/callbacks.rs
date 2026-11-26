@@ -35,6 +35,7 @@ struct Operation {
     identity: CallerDelegation,
     lease: CallLease,
     parent: ForwardSignal,
+    team_publish: bool,
 }
 
 pub(crate) struct OperationRef {
@@ -154,6 +155,7 @@ impl GenerationCallbacks {
         identity: CallerDelegation,
         lease: CallLease,
         parent: ForwardSignal,
+        team_publish: bool,
         business: impl FnOnce() -> BusinessToken,
     ) -> io::Result<Option<OperationRef>> {
         let key = crate::util::random_hex(32).map_err(io::Error::other)?;
@@ -167,6 +169,7 @@ impl GenerationCallbacks {
                 identity,
                 lease,
                 parent: parent.clone(),
+                team_publish,
             },
         );
         Ok(Some(OperationRef {
@@ -175,6 +178,15 @@ impl GenerationCallbacks {
             parent,
             business: Some(business()),
         }))
+    }
+
+    pub(super) fn allows_team_publish(&self, key: &str) -> bool {
+        self.generations
+            .lock()
+            .expect("callback generations")
+            .get(&self.bearer)
+            .and_then(|generation| generation.operations.get(key))
+            .is_some_and(|operation| operation.team_publish && operation.parent.cause().is_none())
     }
 
     pub(super) fn revoke(&self) {
