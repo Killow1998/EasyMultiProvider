@@ -13,7 +13,7 @@ fn role_models<'a>(profile: &Value, models: &'a Value, key: &str) -> Option<[&'a
     ])
 }
 
-pub(crate) fn augment_catalog(config: &Value, catalog: &mut Value) {
+pub(in crate::modules::legacy_v2) fn augment_catalog(config: &Value, catalog: &mut Value) {
     for profile in config["aero_profiles"].as_array().into_iter().flatten() {
         let route = route_name(profile);
         if route_profile(config, &route).is_none() {
@@ -60,7 +60,7 @@ pub(crate) fn augment_catalog(config: &Value, catalog: &mut Value) {
     }
 }
 
-pub(crate) fn augment_public(config: &Value, public: &mut Value) {
+pub(in crate::modules::legacy_v2) fn augment_public(config: &Value, public: &mut Value) {
     public["catalog_models"]
         .as_array_mut()
         .expect("model views")
@@ -101,7 +101,7 @@ pub(crate) fn augment_public(config: &Value, public: &mut Value) {
     }
 }
 
-pub(crate) fn validate_update(
+pub(in crate::modules::legacy_v2) fn validate_update(
     previous: &Value,
     updated: &Value,
     read_catalog: impl FnOnce() -> Value,

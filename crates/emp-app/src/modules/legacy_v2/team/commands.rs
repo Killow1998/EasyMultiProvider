@@ -9,7 +9,7 @@ use crate::{
 use emp_modules::{Module, team::Operation, workspace::NATIVE_SHARE};
 use serde_json::{Value, json};
 
-pub(crate) enum Command {
+pub(in crate::modules::legacy_v2) enum Command {
     Discover,
     Join {
         base: String,
@@ -38,7 +38,7 @@ pub(crate) enum Command {
 }
 
 impl Command {
-    pub(crate) fn parse(name: &str, mut body: Value) -> Self {
+    pub(in crate::modules::legacy_v2) fn parse(name: &str, mut body: Value) -> Self {
         match name {
             "discover" => Self::Discover,
             "join" => match body["base"].as_str() {
@@ -100,7 +100,11 @@ impl Command {
 }
 
 impl TeamState {
-    pub(crate) fn command(&self, state: &ServerState, command: Command) -> Result<Value> {
+    pub(in crate::modules::legacy_v2) fn command(
+        &self,
+        state: &ServerState,
+        command: Command,
+    ) -> Result<Value> {
         let _operation = self.operations.lock().map_err(|_| Failure::unavailable())?;
         if !state.backend.modules.legacy_active(Module::Team) {
             return Err(Failure(404, "module_disabled".into()));

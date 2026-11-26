@@ -8,14 +8,14 @@ use serde::Serialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-pub(crate) enum GatewayRead {
+pub(super) enum GatewayRead {
     Connection,
     Clients,
     Usage,
 }
 
 impl GatewayRead {
-    pub(crate) fn for_path(path: &str) -> Option<Self> {
+    pub(super) fn for_path(path: &str) -> Option<Self> {
         match path {
             "/api/gateway" | "/api/decisions/connection" => Some(Self::Connection),
             "/api/gateway/clients" => Some(Self::Clients),
@@ -24,7 +24,7 @@ impl GatewayRead {
         }
     }
 
-    pub(crate) fn read(self, request: Request<'_>, state: &ServerState) -> JsonReply {
+    pub(super) fn read(self, request: Request<'_>, state: &ServerState) -> JsonReply {
         match self {
             Self::Connection => json_reply(&json!({"api_key":state.backend.gateway_key})),
             Self::Clients => json_reply(&json!({"clients":state.backend.gateway_clients.list()})),
@@ -98,7 +98,7 @@ fn read_usage(request: Request<'_>, state: &ServerState) -> JsonReply {
     }
 }
 
-pub(crate) fn json_reply(value: &impl Serialize) -> JsonReply {
+pub(super) fn json_reply(value: &impl Serialize) -> JsonReply {
     JsonReply::new(200, serde_json::to_vec(value).expect("gateway response"))
         .with_header("Cache-Control", "no-store")
 }

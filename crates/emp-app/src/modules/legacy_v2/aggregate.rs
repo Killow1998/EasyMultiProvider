@@ -11,7 +11,7 @@ use emp_modules::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) fn resolve(
+pub(super) fn resolve(
     state: &ServerState,
     config: &Value,
     body: &serde_json::Map<String, Value>,

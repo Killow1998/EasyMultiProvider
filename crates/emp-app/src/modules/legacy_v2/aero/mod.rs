@@ -6,7 +6,7 @@ mod catalog;
 mod http;
 mod websocket;
 
-pub(crate) use catalog::{augment_catalog, augment_public, validate_update};
+pub(in crate::modules::legacy_v2) use catalog::{augment_catalog, augment_public, validate_update};
 
 use crate::{
     app::ServerState,
@@ -26,7 +26,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub(crate) struct Endpoint {
+pub(in crate::modules::legacy_v2) struct Endpoint {
     url: String,
     inbound_key: String,
     profiles: Value,
@@ -90,7 +90,7 @@ impl Callers {
         })
     }
 
-    pub(crate) fn classifies_callbacks(&self) -> bool {
+    pub(in crate::modules::legacy_v2) fn classifies_callbacks(&self) -> bool {
         self.active
             .lock()
             .is_ok_and(|calls| calls.values().any(|(_, lease)| lease.is_some()))
@@ -106,7 +106,7 @@ impl Callers {
         Some(identity.clone())
     }
 
-    pub(crate) fn identify_callback(
+    pub(in crate::modules::legacy_v2) fn identify_callback(
         &self,
         key: &str,
         hooks: &ServerHooks,

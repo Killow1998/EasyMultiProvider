@@ -3,7 +3,7 @@ mod budget;
 pub(crate) use access::RequestDenied;
 mod budget_notices;
 mod commands;
-pub(crate) use commands::Command;
+pub(in crate::modules::legacy_v2) use commands::Command;
 mod discovery;
 mod sharing;
 mod subscriptions;
@@ -116,7 +116,10 @@ pub(crate) struct TeamState {
 
 type Result<T> = std::result::Result<T, Failure>;
 
-pub(crate) struct Failure(pub(crate) u16, pub(crate) String);
+pub(crate) struct Failure(
+    pub(in crate::modules::legacy_v2) u16,
+    pub(in crate::modules::legacy_v2) String,
+);
 
 impl Failure {
     fn unavailable() -> Self {
@@ -252,7 +255,7 @@ impl TeamState {
         Ok(())
     }
 
-    pub(crate) fn migration_restricted(&self) -> bool {
+    pub(in crate::modules::legacy_v2) fn migration_restricted(&self) -> bool {
         self.store.lock().map_or(true, |store| {
             store.as_ref().is_none_or(|store| {
                 store.session.as_ref().map_or(
@@ -263,7 +266,7 @@ impl TeamState {
         })
     }
 
-    pub(crate) fn check_migration(&self, state: &ServerState) -> Result<()> {
+    pub(in crate::modules::legacy_v2) fn check_migration(&self, state: &ServerState) -> Result<()> {
         let denied = || Failure(403, "workspace_migration_permission_required".into());
         if self.migration_restricted() {
             return Err(denied());
@@ -280,7 +283,7 @@ impl TeamState {
         Ok(())
     }
 
-    pub(crate) fn change_module(
+    pub(in crate::modules::legacy_v2) fn change_module(
         &self,
         state: &ServerState,
         change: impl FnOnce() -> std::result::Result<(), String>,
@@ -315,7 +318,7 @@ impl TeamState {
         })
     }
 
-    pub(crate) fn notices(&self) -> Value {
+    pub(in crate::modules::legacy_v2) fn notices(&self) -> Value {
         let Ok(store) = self.store.lock() else {
             return json!([]);
         };
@@ -326,7 +329,7 @@ impl TeamState {
     }
 
     #[cfg(windows)]
-    pub(crate) fn take_desktop_notice(&self) -> Option<(String, String)> {
+    pub(in crate::modules::legacy_v2) fn take_desktop_notice(&self) -> Option<(String, String)> {
         self.budget_notices.take_desktop()
     }
 
@@ -345,11 +348,11 @@ impl TeamState {
         Ok(plan)
     }
 
-    pub(crate) fn event_ready(&self) {
+    pub(in crate::modules::legacy_v2) fn event_ready(&self) {
         self.events.notify_one();
     }
 
-    pub(crate) fn run(state: &ServerState) {
+    pub(in crate::modules::legacy_v2) fn run(state: &ServerState) {
         let team = &state.backend.team;
         let runtime = &state.backend.transport.runtime;
         let mut next_budget_check = std::time::Instant::now();

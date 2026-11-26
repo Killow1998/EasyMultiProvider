@@ -149,7 +149,7 @@ fn gateway_write_reply(result: std::io::Result<JsonReply>) -> JsonReply {
 }
 
 impl super::runtime::LegacyRuntime {
-    pub(crate) fn panel_entry(&self, runtime: &Option<Runtime>) -> Option<ui::Entry> {
+    pub(crate) fn panel_entry(&self, runtime: &Option<Runtime>) -> Option<impl serde::Serialize> {
         if matches!(runtime, Some(Runtime::V3(_))) {
             None
         } else {

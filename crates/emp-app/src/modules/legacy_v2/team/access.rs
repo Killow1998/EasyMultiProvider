@@ -109,7 +109,7 @@ impl Store {
 }
 
 impl TeamState {
-    pub(crate) fn subscription_source<'a>(
+    pub(in crate::modules::legacy_v2) fn subscription_source<'a>(
         &self,
         state: &ServerState,
         provider: &'a str,
@@ -154,7 +154,7 @@ impl TeamState {
         Some((id.clone(), record.expires_at, auth))
     }
 
-    pub(crate) fn check_model_route(
+    pub(in crate::modules::legacy_v2) fn check_model_route(
         &self,
         state: &ServerState,
         route: &emp_domain::ResolvedRoute,
@@ -186,7 +186,7 @@ impl TeamState {
         Ok(())
     }
 
-    pub(crate) fn check_route(
+    pub(in crate::modules::legacy_v2) fn check_route(
         &self,
         provider: &str,
         active: bool,
@@ -218,7 +218,7 @@ impl TeamState {
         check_tier(&session.identity["member"], tier)
     }
 
-    pub(crate) fn unavailable_providers<'a>(
+    pub(in crate::modules::legacy_v2) fn unavailable_providers<'a>(
         &self,
         active: bool,
         config: &'a Value,
@@ -231,7 +231,7 @@ impl TeamState {
             .collect()
     }
 
-    pub(crate) fn shared_subscription(&self, id: &str) -> bool {
+    pub(in crate::modules::legacy_v2) fn shared_subscription(&self, id: &str) -> bool {
         is_team_service_id(id)
             && (self.configured_shares.contains(id)
                 || self.store.lock().map_or(true, |store| {

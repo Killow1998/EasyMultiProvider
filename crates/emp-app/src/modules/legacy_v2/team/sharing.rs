@@ -198,7 +198,7 @@ impl TeamState {
         }))
     }
 
-    pub(crate) fn purge_local(&self, state: &ServerState) -> Result<()> {
+    pub(in crate::modules::legacy_v2) fn purge_local(&self, state: &ServerState) -> Result<()> {
         let settings = &state.backend.configuration;
         let mut config = settings.edit().map_err(|_| Failure::unavailable())?;
         let mut updated = config.clone();

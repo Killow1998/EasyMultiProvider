@@ -8,7 +8,7 @@ use std::{io, path::PathBuf, sync::Mutex};
 use crate::{modules::identity::Caller, services::modules::Modules};
 
 #[derive(Serialize)]
-pub(crate) struct ListedClient {
+struct ListedClient {
     id: String,
     name: String,
     created_at: f64,
@@ -16,7 +16,7 @@ pub(crate) struct ListedClient {
 }
 
 #[derive(Serialize)]
-pub(crate) struct IssuedClient {
+struct IssuedClient {
     id: String,
     name: String,
     api_key: String,
@@ -141,7 +141,7 @@ impl GatewayClients {
             .flatten()
     }
 
-    pub(crate) fn list(&self) -> Vec<ListedClient> {
+    pub(crate) fn list(&self) -> Vec<impl Serialize> {
         self.clients
             .lock()
             .expect("gateway clients")
@@ -155,7 +155,7 @@ impl GatewayClients {
             .collect()
     }
 
-    pub(crate) fn devices(&self) -> Vec<Caller> {
+    pub(super) fn devices(&self) -> Vec<Caller> {
         self.clients
             .lock()
             .expect("gateway clients")
@@ -173,7 +173,7 @@ impl GatewayClients {
         replace: Option<&str>,
         vault: &emp_state::VaultStore,
         modules: &Modules,
-    ) -> io::Result<IssuedClient> {
+    ) -> io::Result<impl Serialize> {
         let mut clients = self
             .clients
             .lock()
@@ -217,7 +217,7 @@ impl GatewayClients {
         Ok(result)
     }
 
-    pub(crate) fn remove(
+    pub(super) fn remove(
         &self,
         id: &str,
         vault: &emp_state::VaultStore,

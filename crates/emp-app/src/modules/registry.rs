@@ -1,6 +1,6 @@
 use super::{
+    ActiveWorker,
     callbacks::CallbackHost,
-    legacy_v2::runtime::ActiveWorker,
     process::{DataEndpoint, ModuleProcess, ValidatedManifest},
 };
 use crate::http::{

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use url::Url;
 
-pub(crate) fn validate_headers(request: Request<'_>) -> Result<(), HttpReply> {
+pub(super) fn validate_headers(request: Request<'_>) -> Result<(), HttpReply> {
     if request.header_count("X-EMP-Provider") > 1 || request.header("X-EMP-Provider") == Some("") {
         return Err(HttpReply::error(
             400,
@@ -24,7 +24,7 @@ pub(crate) fn validate_headers(request: Request<'_>) -> Result<(), HttpReply> {
     Ok(())
 }
 
-pub(crate) fn execute(
+pub(super) fn execute(
     disconnect: impl FnOnce() -> Option<crate::services::disconnect::DisconnectMonitor>,
     request: Request<'_>,
     mut body: Value,
@@ -295,13 +295,13 @@ fn endpoint_error_response(status: u16, code: &str) -> HttpReply {
     HttpReply::error(status, "Decision endpoint is unavailable", Some(code))
 }
 
-pub(crate) struct DecisionDiscovery {
+pub(super) struct DecisionDiscovery {
     provider_id: String,
     protocol: Option<Protocol>,
 }
 
 impl DecisionDiscovery {
-    pub(crate) fn parse(body: &Value) -> Result<Self, DiscoveryError> {
+    pub(super) fn parse(body: &Value) -> Result<Self, DiscoveryError> {
         let provider_id = body["provider"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -313,7 +313,7 @@ impl DecisionDiscovery {
     }
 }
 
-pub(crate) fn discover(
+pub(super) fn discover(
     state: &ServerState,
     operation: DecisionDiscovery,
 ) -> Result<Value, DiscoveryError> {

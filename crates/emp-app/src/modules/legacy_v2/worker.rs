@@ -13,21 +13,21 @@ use std::{
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-pub(crate) struct Worker {
+pub(super) struct Worker {
     module: Module,
-    pub(crate) module_version: String,
-    pub(crate) panel: String,
+    pub(super) module_version: String,
+    pub(super) panel: String,
     child: Child,
     commands: Option<SyncSender<Vec<u8>>>,
     replies: Receiver<Vec<u8>>,
 }
 
 impl Worker {
-    pub(crate) fn is_running(&mut self) -> bool {
+    pub(super) fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    pub(crate) fn open(path: &Path, module: Module) -> Result<Self, &'static str> {
+    pub(super) fn open(path: &Path, module: Module) -> Result<Self, &'static str> {
         let mut process = Process::new(path);
         #[cfg(windows)]
         {
@@ -97,7 +97,7 @@ impl Worker {
         Ok(worker)
     }
 
-    pub(crate) fn call(
+    pub(super) fn call(
         &mut self,
         command: &Command,
     ) -> Result<Result<Value, String>, &'static str> {
