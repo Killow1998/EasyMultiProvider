@@ -85,7 +85,9 @@ impl<'a> RequestGuard<'a> {
         self.owner(&account_owner(headers));
         if route.provider_id == "codex-native" {
             let scope = native_account
-                .and_then(|identity| self.services.team.native_usage_scope(identity))
+                .and_then(|identity| {
+                    crate::modules::legacy_policy(self.services.state).native_usage_scope(identity)
+                })
                 .unwrap_or(Value::Null);
             self.pending_mut().event["team_usage"] = scope;
         }
@@ -115,12 +117,11 @@ impl<'a> RequestGuard<'a> {
         let backend = &state.backend;
         let services = CompletionServices {
             activity: &backend.activity,
-            aggregate: &backend.aggregate_availability,
             auto_review: &backend.auto_review,
             diagnostics: &backend.diagnostics,
             events: &backend.management_events,
             memory: &backend.memory_status,
-            team: &backend.team,
+            state,
             usage: &backend.usage,
         };
         let memory_kind = request_facts::memory_kind(body, incoming);
@@ -208,7 +209,7 @@ impl<'a> RequestGuard<'a> {
                 body.get("client_metadata")
             }
         ));
-        if let Some(team) = services.team.usage_scope(state, route) {
+        if let Some(team) = crate::modules::legacy_policy(state).usage_scope(route) {
             event["team_usage"] = team;
         }
         event["selected_name"] = route

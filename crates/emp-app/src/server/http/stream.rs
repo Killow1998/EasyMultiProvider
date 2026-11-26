@@ -1,10 +1,6 @@
 use crate::{
     http::response::status_text,
-    modules::{
-        Call, CallParent, Callers,
-        callbacks::CallbackCancel,
-        identity::{CallLease, Caller},
-    },
+    modules::{Call, CallParent, callbacks::CallbackCancel},
     server::{
         disconnect::{DisconnectMonitor, UpstreamCancel},
         http::error::response_head,
@@ -148,13 +144,13 @@ pub(crate) struct BodyOutput<'a> {
 
 enum ResponseWork {
     Request(BusinessToken),
-    Aero(Call),
+    Delegated(Call),
 }
 
 impl ResponseWork {
     fn handoff(work: Option<Self>, publish: impl FnOnce()) {
         match work {
-            Some(Self::Aero(mut call)) => call.finish_with(publish),
+            Some(Self::Delegated(mut call)) => call.finish_with(publish),
             Some(Self::Request(business)) => business.finish_with(publish),
             None => publish(),
         }
@@ -207,19 +203,16 @@ impl<'a> BodyOutput<'a> {
 
     pub(crate) fn delegate(
         &mut self,
-        callers: &Callers,
-        caller: Caller,
-        authorization: Option<String>,
-        lease: Option<CallLease>,
+        delegate: impl FnOnce(&mut dyn FnMut() -> CallParent) -> Option<Call>,
     ) -> Option<String> {
-        let call = callers.delegate(caller, authorization, lease, || {
+        let call = delegate(&mut || {
             let Some(ResponseWork::Request(business)) = self.work.take() else {
-                unreachable!("Aero delegates an active inference request once");
+                unreachable!("an inference request delegates once");
             };
             CallParent::Request(business)
         })?;
         let key = call.key.clone();
-        self.work = Some(ResponseWork::Aero(call));
+        self.work = Some(ResponseWork::Delegated(call));
         Some(key)
     }
 
@@ -297,7 +290,7 @@ impl<'a> BodyOutput<'a> {
     }
 
     pub(crate) fn finish_producing(&mut self) -> io::Result<()> {
-        if matches!(self.work, Some(ResponseWork::Aero(_))) {
+        if matches!(self.work, Some(ResponseWork::Delegated(_))) {
             return self.finish_output(None);
         }
         ResponseWork::handoff(self.work.take(), || {

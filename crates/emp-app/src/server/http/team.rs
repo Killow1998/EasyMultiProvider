@@ -6,9 +6,8 @@ use super::{
     raw_head,
 };
 use crate::{
-    api::team,
     app::ServerState,
-    modules::TeamCommand as Command,
+    modules::legacy_url,
     server::{connection::ConnectionContext, run_blocking},
 };
 use axum::{
@@ -20,15 +19,19 @@ use serde_json::Value;
 use std::sync::Arc;
 
 const READS: [(&str, ManagementRead); 2] = [
-    ("/api/team/status", team::read),
-    ("/api/team/notices", team::notices),
+    ("/api/team/status", |state| {
+        legacy_url(state).team_read(false)
+    }),
+    ("/api/team/notices", |state| {
+        legacy_url(state).team_read(true)
+    }),
 ];
 const WRITE_PREFIX: &str = "/api/team/";
 const PUBLISH_SOURCE: &str = "/api/team/publish_source";
 
 pub(in crate::server) fn routes() -> Router<Arc<ServerState>> {
-    let write = write_route(MethodFilter::POST, |command, state, _| {
-        team::command(state, command)
+    let write = write_route(MethodFilter::POST, |write: TeamWrite, state, _| {
+        legacy_url(state).team_write(&write.path, write.body)
     });
     READS.into_iter().fold(
         Router::new()
@@ -44,22 +47,20 @@ async fn publish_source(
     _session: ManagementSession,
     State(state): State<Arc<ServerState>>,
     Extension(connection): Extension<ConnectionContext>,
-    JsonBody(command): JsonBody<Command>,
+    JsonBody(write): JsonBody<TeamWrite>,
 ) -> Result<JsonReply, EntryError> {
     connection.retain_request_access(access);
-    run_blocking(move || team::command(&state, command))
+    run_blocking(move || legacy_url(&state).team_write(&write.path, write.body))
         .await
         .map_err(|_| EntryError::internal())
 }
 
-fn parse(path: &str, body: Value) -> Command {
-    Command::parse(
-        path.strip_prefix(WRITE_PREFIX).expect("team write path"),
-        body,
-    )
+struct TeamWrite {
+    path: String,
+    body: Value,
 }
 
-impl FromRequest<Arc<ServerState>> for JsonBody<Command> {
+impl FromRequest<Arc<ServerState>> for JsonBody<TeamWrite> {
     type Rejection = EntryError;
 
     async fn from_request(
@@ -68,6 +69,9 @@ impl FromRequest<Arc<ServerState>> for JsonBody<Command> {
     ) -> Result<Self, EntryError> {
         let raw = raw_head(request.extensions())?.clone();
         let JsonBody(body) = JsonBody::<Value>::from_request(request, state).await?;
-        Ok(Self(parse(raw.request().raw_path(), body)))
+        Ok(Self(TeamWrite {
+            path: raw.request().raw_path().to_owned(),
+            body,
+        }))
     }
 }

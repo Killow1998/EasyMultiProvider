@@ -1,5 +1,4 @@
 use super::RequestOutcome;
-use crate::modules::TeamState;
 use crate::services::{
     activity::ActivityService,
     auto_review::ReviewState,
@@ -8,16 +7,16 @@ use crate::services::{
     observation::diagnostics::Diagnostics,
     usage::UsageState,
 };
+use crate::{app::ServerState, modules::legacy_policy};
 use serde_json::json;
 
 pub(super) struct CompletionServices<'a> {
     pub(super) activity: &'a ActivityService,
-    pub(super) aggregate: &'a ReviewState,
     pub(super) auto_review: &'a ReviewState,
     pub(super) diagnostics: &'a Diagnostics,
     pub(super) events: &'a ManagementEvents,
     pub(super) memory: &'a MemoryStatus,
-    pub(super) team: &'a TeamState,
+    pub(super) state: &'a ServerState,
     pub(super) usage: &'a UsageState,
 }
 
@@ -58,9 +57,7 @@ fn record_billing(services: &CompletionServices<'_>, outcome: &RequestOutcome) {
         .record_completion(event, now, started, finished)
     {
         Ok(()) => {
-            if event["team_usage"].is_object() {
-                services.team.event_ready();
-            }
+            legacy_policy(services.state).completion_recorded(event);
         }
         Err(_) => services.diagnostics.journal.event(
             "error",
@@ -75,11 +72,7 @@ fn record_route_feedback(services: &CompletionServices<'_>, outcome: &RequestOut
     let success = event["success"] == true;
     let reason = event["failure_reason"].as_str().unwrap_or_default();
     let class = event["error_class"].as_str().unwrap_or_default();
-    if let Some(owner) = &outcome.aggregate_owner {
-        services
-            .aggregate
-            .record_source_result(owner, success, reason, class);
-    }
+    legacy_policy(services.state).source_finished(outcome.aggregate_owner.as_deref(), event);
     if matches!(emp_state::usage::call_state(event), "completed" | "failed") {
         services.auto_review.record_result(
             event["client_model"].as_str().unwrap_or_default(),

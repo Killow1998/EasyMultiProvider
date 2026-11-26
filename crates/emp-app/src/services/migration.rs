@@ -94,9 +94,7 @@ pub(crate) fn export(
                 .configuration
                 .snapshot()
                 .map_err(|_| MigrationError::Internal)?;
-            state
-                .backend
-                .team
+            crate::modules::legacy_policy(state)
                 .exclude_shared_migration_providers(&mut config)
                 .map_err(|_| MigrationError::Internal)?;
             if let Some(selection) = &options.selection {

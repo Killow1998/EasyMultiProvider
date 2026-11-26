@@ -73,10 +73,8 @@ pub(super) fn prepare_with_config(
         request.insert("model".to_owned(), canonical.into());
     }
     let model = request["model"].as_str().expect("validated model");
-    state
-        .backend
-        .team
-        .project_subscription_credentials(state, &mut config);
+    let modules = crate::modules::legacy_policy(state);
+    modules.project_credentials(&mut config);
     hydrate_provider_keys(&mut config, &state.backend.configuration.vault);
     if let Some(config) = config.as_object_mut() {
         if emp_codex::configuration::local_auth::mode(&state.backend.codex.auth_path) == "api_key" {
@@ -93,12 +91,11 @@ pub(super) fn prepare_with_config(
             Value::String(state.backend.codex.auth_path.to_string_lossy().into_owned()),
         );
     }
-    let automatic =
-        crate::modules::resolve_aggregate(state, &config, request, incoming).or_else(|| {
-            match operation {
-                RequestOperation::Responses => resolve_auto_review_route(state, &mut config, model),
-                RequestOperation::Compact | RequestOperation::Images => None,
-            }
+    let automatic = modules
+        .select_source(&config, request, incoming)
+        .or_else(|| match operation {
+            RequestOperation::Responses => resolve_auto_review_route(state, &mut config, model),
+            RequestOperation::Compact | RequestOperation::Images => None,
         });
     let mut route = automatic
         .unwrap_or_else(|| {
@@ -107,22 +104,13 @@ pub(super) fn prepare_with_config(
             })
         })
         .map_err(RequestPreparationError::Route)?;
-    state
-        .backend
-        .team
-        .check_model_route(
-            state,
+    modules
+        .check_route(
             &route,
             request.get("service_tier").and_then(Value::as_str),
+            !matches!(operation, RequestOperation::Images),
         )
         .map_err(RequestPreparationError::TeamAccess)?;
-    if !matches!(operation, RequestOperation::Images) {
-        state
-            .backend
-            .team
-            .check_route_budget(state, &route)
-            .map_err(RequestPreparationError::TeamAccess)?;
-    }
     prepare_external_request(&config, &mut route, request)?;
     Ok(PreparedRequest {
         config,

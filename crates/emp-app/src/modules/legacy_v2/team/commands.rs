@@ -102,7 +102,7 @@ impl Command {
 impl TeamState {
     pub(crate) fn command(&self, state: &ServerState, command: Command) -> Result<Value> {
         let _operation = self.operations.lock().map_err(|_| Failure::unavailable())?;
-        if !state.backend.modules.active(Module::Team) {
+        if !state.backend.modules.legacy_active(Module::Team) {
             return Err(Failure(404, "module_disabled".into()));
         }
         if matches!(command, Command::Discover) {

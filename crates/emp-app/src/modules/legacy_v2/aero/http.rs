@@ -1,4 +1,4 @@
-use super::{Relay, profile};
+use super::{Relay, callback::AeroCallback};
 use crate::{
     app::ServerState,
     http::request::Request,
@@ -14,15 +14,6 @@ use axum::body::Bytes;
 use emp_transport::{HttpMethod, HttpResponse, SseFrame, SseJsonParser};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-
-pub(crate) fn selected_config(state: &ServerState, body: &Value) -> Option<Value> {
-    let model = body["model"]
-        .as_str()
-        .filter(|model| model.starts_with("aero/"))?;
-    let config = state.backend.configuration.snapshot().ok()?;
-    profile(&config, model)?;
-    Some(config)
-}
 
 pub(super) enum RelayError {
     Disconnected,
@@ -57,111 +48,129 @@ pub(super) async fn await_module<F: std::future::Future>(
     }
 }
 
-pub(crate) fn relay(
-    downstream: &mut BodyOutput,
-    state: &ServerState,
-    config: &Value,
-    body: &Value,
-    (request, incoming): (Request<'_>, &BTreeMap<String, String>),
-    observation: &mut RequestObservation,
-    compact: bool,
-) -> InferenceOutcome {
-    let monitor = downstream
-        .disconnect()
-        .map_err(|_| RelayError::unavailable());
-    let upstream = monitor.and_then(|mut monitor| {
-        state
-            .backend
-            .transport
-            .runtime
-            .block_on(open(
-                state,
-                config,
-                body,
-                (request, incoming),
-                observation,
-                (compact, |caller, authorization, lease| {
-                    downstream.delegate(&state.backend.aero_callers, caller, authorization, lease)
-                }),
-                &mut monitor,
-            ))
-            .map(|upstream| (upstream, monitor))
-    });
-    let (mut upstream, mut monitor) = match upstream {
-        Ok(upstream) => upstream,
-        Err(RelayError::Disconnected) => return InferenceOutcome::NoBufferedReply,
-        Err(RelayError::History(error)) => {
-            return InferenceOutcome::Buffered(crate::api::history_http_error(&error, observation));
+impl AeroCallback<'_> {
+    pub(crate) fn relay(
+        &self,
+        downstream: &mut BodyOutput,
+        config: &Value,
+        body: &Value,
+        (request, incoming): (Request<'_>, &BTreeMap<String, String>),
+        observation: &mut RequestObservation,
+        compact: bool,
+    ) -> InferenceOutcome {
+        let state = self.0;
+        let monitor = downstream
+            .disconnect()
+            .map_err(|_| RelayError::unavailable());
+        let upstream = monitor.and_then(|mut monitor| {
+            state
+                .backend
+                .transport
+                .runtime
+                .block_on(open(
+                    state,
+                    config,
+                    body,
+                    (request, incoming),
+                    observation,
+                    (compact, |caller, authorization, lease| {
+                        downstream.delegate(|take_parent| {
+                            state.backend.aero_callers.delegate(
+                                caller,
+                                authorization,
+                                lease,
+                                take_parent,
+                            )
+                        })
+                    }),
+                    &mut monitor,
+                ))
+                .map(|upstream| (upstream, monitor))
+        });
+        let (mut upstream, mut monitor) = match upstream {
+            Ok(upstream) => upstream,
+            Err(RelayError::Disconnected) => return InferenceOutcome::NoBufferedReply,
+            Err(RelayError::History(error)) => {
+                return InferenceOutcome::Buffered(crate::api::history_http_error(
+                    &error,
+                    observation,
+                ));
+            }
+            Err(RelayError::Request(status, code, message)) => {
+                return InferenceOutcome::Buffered(HttpReply::error(status, message, Some(code)));
+            }
+        };
+        let status = upstream.response.status();
+        let content_type = upstream
+            .response
+            .header("content-type")
+            .unwrap_or("application/json");
+        let sse = content_type.starts_with("text/event-stream");
+        if observation
+            .written(
+                downstream.head(status, content_type, std::iter::empty()),
+                false,
+            )
+            .is_err()
+        {
+            return InferenceOutcome::NoBufferedReply;
         }
-        Err(RelayError::Request(status, code, message)) => {
-            return InferenceOutcome::Buffered(HttpReply::error(status, message, Some(code)));
-        }
-    };
-    let status = upstream.response.status();
-    let content_type = upstream
-        .response
-        .header("content-type")
-        .unwrap_or("application/json");
-    let sse = content_type.starts_with("text/event-stream");
-    if observation
-        .written(
-            downstream.head(status, content_type, std::iter::empty()),
-            false,
-        )
-        .is_err()
-    {
-        return InferenceOutcome::NoBufferedReply;
-    }
-    let mut parser = sse.then(SseJsonParser::new);
-    loop {
-        let next = state
-            .backend
-            .transport
-            .runtime
-            .block_on(monitor.race(upstream.response.next_chunk()));
-        match next {
-            DisconnectRace::Ready(Ok(Some(chunk))) => {
-                let mut events = Vec::new();
-                if let Some(parser) = &mut parser {
-                    let mut malformed = false;
-                    for frame in parser.push_frame_results(&chunk) {
-                        match frame {
-                            Ok(SseFrame::Json(event)) => {
-                                observation.observe_aero_terminal(&event);
-                                events.push(event);
+        let mut parser = sse.then(SseJsonParser::new);
+        loop {
+            let next = state
+                .backend
+                .transport
+                .runtime
+                .block_on(monitor.race(upstream.response.next_chunk()));
+            match next {
+                DisconnectRace::Ready(Ok(Some(chunk))) => {
+                    let mut events = Vec::new();
+                    if let Some(parser) = &mut parser {
+                        let mut malformed = false;
+                        for frame in parser.push_frame_results(&chunk) {
+                            match frame {
+                                Ok(SseFrame::Json(event)) => {
+                                    observation.observe_terminal_event(
+                                        event
+                                            .get("type")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default(),
+                                    );
+                                    events.push(event);
+                                }
+                                Ok(SseFrame::Done) => {}
+                                Err(_) => malformed = true,
                             }
-                            Ok(SseFrame::Done) => {}
-                            Err(_) => malformed = true,
+                        }
+                        if malformed {
+                            events.clear();
                         }
                     }
-                    if malformed {
-                        events.clear();
+                    if downstream.flush_frame().is_err() {
+                        break;
+                    }
+                    let diagnostics = observation.frame_chunk(events);
+                    if downstream
+                        .write_frame(Bytes::from(chunk), Some(diagnostics))
+                        .is_err()
+                    {
+                        break;
                     }
                 }
-                if downstream.flush_frame().is_err() {
+                DisconnectRace::Ready(Ok(None)) => {
+                    if downstream.finish_producing().is_ok() && !sse {
+                        observation.http_response(&json!(status), Ok(()));
+                    }
                     break;
                 }
-                let diagnostics = observation.aero_chunk(events);
-                if downstream
-                    .write_frame(Bytes::from(chunk), Some(diagnostics))
-                    .is_err()
-                {
+                _ => {
+                    let _ = downstream.finish_producing();
                     break;
                 }
-            }
-            DisconnectRace::Ready(Ok(None)) => {
-                if downstream.finish_producing().is_ok() && !sse {
-                    observation.http_response(&json!(status), Ok(()));
-                }
-                break;
-            }
-            _ => {
-                let _ = downstream.finish_producing();
-                break;
             }
         }
+        InferenceOutcome::NoBufferedReply
     }
-    InferenceOutcome::NoBufferedReply
 }
 
 pub(super) async fn open(
@@ -176,7 +185,7 @@ pub(super) async fn open(
     ),
     monitor: &mut DisconnectMonitor,
 ) -> Result<Upstream, RelayError> {
-    observation.aero_parent();
+    observation.delegated_route("aero");
     observation.phase(Phase::ValidateInput);
     let anchor =
         emp_context::request_history_anchor(body.as_object().expect("request body"), incoming).ok();

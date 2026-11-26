@@ -25,7 +25,7 @@ pub(crate) fn prepare_call(
     let Some(mut headers) = native_headers(state) else {
         return Err(super::native_subscription_unavailable().into());
     };
-    if let Err(denial) = state.backend.team.check_native_budget(state) {
+    if let Err(denial) = crate::modules::legacy_policy(state).native_budget() {
         return Err(crate::api::native_response::error_reply(
             denial.public_error(state),
         ));

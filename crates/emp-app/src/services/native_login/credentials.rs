@@ -10,7 +10,7 @@ pub(super) fn switch(state: &ServerState, source: Source) -> Result<Value, &'sta
     let auth = match source {
         Source::ApiKey(key) => json!({"auth_mode":"apikey","OPENAI_API_KEY":key}),
         Source::Account(id) => {
-            if state.backend.team.shared_subscription(&id) {
+            if crate::modules::legacy_policy(state).shared_subscription(&id) {
                 return Err("login_account_required");
             }
             let config = state

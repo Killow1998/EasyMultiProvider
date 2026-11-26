@@ -219,13 +219,9 @@ fn record_quota_snapshot(state: &ServerState, account_id: &str, quota: &Value) {
 }
 
 fn refresh_imported_account(state: &ServerState, account_id: &str) -> Result<Value, QuotaError> {
-    let shared = state.backend.team.shared_subscription(account_id);
+    let shared = crate::modules::legacy_policy(state).shared_subscription(account_id);
     if shared
-        && let Err(message) = state.backend.team.check_route(
-            account_id,
-            state.backend.modules.active(emp_modules::Module::Team),
-            None,
-        )
+        && let Err(message) = crate::modules::legacy_policy(state).subscription_access(account_id)
     {
         let error = message.public_error(state);
         let message = error.body["error"]["message"]
@@ -319,10 +315,7 @@ fn replacement_account(state: &ServerState, account_id: &str) -> Option<String> 
     let account = accounts
         .iter()
         .find(|account| account["id"] == account_id)?;
-    state
-        .backend
-        .team
-        .replacement_subscription(state, accounts, account)?["id"]
+    crate::modules::legacy_policy(state).replacement_subscription(accounts, account)?["id"]
         .as_str()
         .map(str::to_owned)
 }

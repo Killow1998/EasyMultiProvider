@@ -20,10 +20,7 @@ impl CatalogSources {
             .iter()
             .map(|(id, auth)| (id.as_str(), auth))
             .collect();
-        state
-            .backend
-            .team
-            .project_subscription_credentials(state, config);
+        crate::modules::legacy_policy(state).project_credentials(config);
         let mut accounts = BTreeMap::new();
         let configured_accounts = config["accounts"].as_array().expect("normalized accounts");
         for record in configured_accounts {
@@ -82,10 +79,7 @@ impl CatalogSources {
             &self.duplicates,
             regular_file,
         );
-        state
-            .backend
-            .team
-            .label_subscription_permissions(&mut public["accounts"]);
+        crate::modules::legacy_policy(state).account_permissions(&mut public["accounts"]);
         public["claude_quota"] = state
             .backend
             .claude_quota

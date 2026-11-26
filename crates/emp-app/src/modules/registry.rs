@@ -1,25 +1,79 @@
 use super::{
     callbacks::CallbackHost,
+    legacy_v2::runtime::ActiveWorker,
     process::{DataEndpoint, ModuleProcess, ValidatedManifest},
 };
 use crate::http::{
     auth::SESSION_HEADER,
     request::{MODULE_RUNTIME_PREFIX, REQUEST_VERSION, request_head_end},
 };
+use crate::services::modules::Artifact;
 use axum::http::HeaderValue;
 use emp_modules::{
+    Module,
     manifest::{Contribution, HookPhase, RouteAuth},
     peer::PeerHandle,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-#[derive(Default)]
 pub struct ModuleRegistry {
-    active: Mutex<BTreeMap<Arc<str>, Arc<ActiveModule>>>,
+    slots: Mutex<BTreeMap<Arc<str>, Arc<Mutex<Slot>>>>,
     pub(crate) callbacks: OnceLock<CallbackHost>,
+}
+
+impl Default for ModuleRegistry {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::new(
+                Module::ALL
+                    .into_iter()
+                    .map(|module| (Arc::from(module.id()), Arc::default()))
+                    .collect(),
+            ),
+            callbacks: OnceLock::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Slot {
+    pub(crate) runtime: Option<Runtime>,
+    pub(crate) error: Option<&'static str>,
+    pub(crate) rolled_back_from: Option<String>,
+    pub(crate) draining: Option<Arc<AtomicBool>>,
+}
+
+impl Slot {
+    pub(crate) fn draining(&self) -> bool {
+        self.draining
+            .as_ref()
+            .is_some_and(|stopped| !stopped.load(Ordering::Acquire))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum Runtime {
+    V2(Arc<ActiveWorker>),
+    V3(Arc<ActiveModule>),
+}
+
+impl Runtime {
+    pub(crate) fn v2(&self) -> Option<&Arc<ActiveWorker>> {
+        match self {
+            Self::V2(worker) => Some(worker),
+            Self::V3(_) => None,
+        }
+    }
+
+    pub(crate) fn artifact(&self) -> Option<&Artifact> {
+        self.v2().map(|worker| worker.artifact())
+    }
 }
 
 pub struct ActiveModule {
@@ -53,6 +107,34 @@ pub(crate) fn shortest_credential_header(auth: RouteAuth, local_proxy_key_len: u
 }
 
 impl ModuleRegistry {
+    pub(crate) fn official_slot(&self, module: Module) -> Arc<Mutex<Slot>> {
+        self.slots.lock().expect("module registry")[module.id()].clone()
+    }
+
+    pub(crate) fn running(&self, id: &str) -> Option<Runtime> {
+        let slot = self.slots.lock().expect("module registry").get(id)?.clone();
+        loop {
+            let runtime = slot.lock().ok()?.runtime.clone()?;
+            let Some(worker) = runtime.v2() else {
+                return Some(runtime);
+            };
+            if worker.is_running() {
+                return Some(runtime);
+            }
+            let mut slot = slot.lock().ok()?;
+            if slot
+                .runtime
+                .as_ref()
+                .and_then(Runtime::v2)
+                .is_some_and(|current| Arc::ptr_eq(current, worker))
+            {
+                slot.runtime = None;
+                slot.error = Some("module_stopped");
+                return None;
+            }
+        }
+    }
+
     pub fn publish(
         &self,
         manifest: ValidatedManifest,
@@ -112,22 +194,28 @@ impl ModuleRegistry {
                 }
             }
         }
-        let module = Arc::new(module);
-        let replaced = self
-            .active
+        let slot = self
+            .slots
             .lock()
             .expect("module registry")
-            .insert(module.id.clone(), module);
+            .entry(module.id.clone())
+            .or_default()
+            .clone();
+        let replaced = slot
+            .lock()
+            .expect("module runtime")
+            .runtime
+            .replace(Runtime::V3(Arc::new(module)));
         drop(replaced);
         Ok(())
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<ActiveModule>> {
-        self.active
-            .lock()
-            .expect("module registry")
-            .get(id)
-            .cloned()
+        let slot = self.slots.lock().expect("module registry").get(id)?.clone();
+        match &slot.lock().ok()?.runtime {
+            Some(Runtime::V3(module)) => Some(module.clone()),
+            _ => None,
+        }
     }
 
     #[allow(
@@ -135,25 +223,26 @@ impl ModuleRegistry {
         reason = "hook snapshots are used by the unwired dispatcher"
     )]
     pub(crate) fn hooks(&self) -> Vec<Arc<ActiveModule>> {
-        self.active
+        self.slots
             .lock()
             .expect("module registry")
             .values()
-            .filter(|module| !module.hooks.is_empty())
-            .cloned()
+            .filter_map(|slot| match &slot.lock().expect("module runtime").runtime {
+                Some(Runtime::V3(module)) if !module.hooks.is_empty() => Some(module.clone()),
+                _ => None,
+            })
             .collect()
     }
 
     pub fn revoke(&self, id: &str, generation: u64) {
+        let Some(slot) = self.slots.lock().expect("module registry").get(id).cloned() else {
+            return;
+        };
         let removed = {
-            let mut active = self.active.lock().expect("module registry");
-            if active
-                .get(id)
-                .is_some_and(|module| module.generation == generation)
-            {
-                active.remove(id)
-            } else {
-                None
+            let mut slot = slot.lock().expect("module runtime");
+            match &slot.runtime {
+                Some(Runtime::V3(module)) if module.generation == generation => slot.runtime.take(),
+                _ => None,
             }
         };
         drop(removed);

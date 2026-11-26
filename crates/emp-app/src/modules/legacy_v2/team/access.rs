@@ -1,3 +1,4 @@
+use super::super::policy::LegacyPolicy;
 use super::{
     Imported, Result, Session, Store, TeamState, can_migrate, subscriptions, transport::request,
 };
@@ -108,94 +109,6 @@ impl Store {
 }
 
 impl TeamState {
-    pub(crate) fn replacement_subscription<'a>(
-        &self,
-        state: &ServerState,
-        accounts: &'a [Value],
-        account: &Value,
-    ) -> Option<&'a Value> {
-        if account["workspace_shared"] == true || account["_emp_shared_source"].is_string() {
-            return None;
-        }
-        let id = account["id"].as_str()?;
-        let (source, shared_expiry, private_auth) =
-            self.matching_subscription(state, id, account)?;
-        if self.check_route(&source, true, None).is_err() {
-            return None;
-        }
-        if account["credential_status"] != "invalid"
-            && subscriptions::subscription(&private_auth)
-                .is_none_or(|private| Some(private.expires_at) >= shared_expiry)
-        {
-            return None;
-        }
-        accounts.iter().find(|candidate| {
-            candidate["id"] == source
-                && candidate["workspace_shared"] == true
-                && candidate["enabled"] != false
-                && candidate["credential_status"] != "invalid"
-        })
-    }
-
-    pub(crate) fn project_subscription_credentials(&self, state: &ServerState, config: &mut Value) {
-        let accounts = config["accounts"]
-            .as_array_mut()
-            .expect("normalized accounts");
-        let replacements = accounts
-            .iter()
-            .enumerate()
-            .filter_map(|(index, account)| {
-                self.replacement_subscription(state, accounts, account)
-                    .map(|source| (index, source.clone()))
-            })
-            .collect::<Vec<_>>();
-        for (index, source) in replacements {
-            let account = &mut accounts[index];
-            account["_emp_catalog_auth_file"] = account["auth_file"].clone();
-            account["auth_file"] = source["auth_file"].clone();
-            account["credential_status"] = source["credential_status"].clone();
-            if !source["quota"].is_null() {
-                account["quota"] = source["quota"].clone();
-            }
-            account["_emp_shared_source"] = source["id"].clone();
-        }
-    }
-
-    pub(crate) fn native_usage_scope(&self, identity: &str) -> Option<Value> {
-        let store = self.store.lock().ok()?;
-        let store = store.as_ref()?;
-        let (session, share) = store.native_usage_grant(identity)?;
-        Some(json!({"scope":session.scope(&store.device),"share":share}))
-    }
-
-    pub(crate) fn usage_scope(
-        &self,
-        state: &ServerState,
-        route: &emp_domain::ResolvedRoute,
-    ) -> Option<Value> {
-        if route.provider_id == "codex-native" || !state.backend.modules.active(Module::Team) {
-            return None;
-        }
-        let account = route.provider.value().get("account")?;
-        let provider = self.subscription_source(state, &route.provider_id, account);
-        if !self.shared_subscription(&provider) {
-            let identity =
-                subscriptions::stored_identity(&state.backend.configuration.vault, account)?;
-            return self.native_usage_scope(&identity);
-        }
-        let store = self.store.lock().ok()?;
-        let store = store.as_ref()?;
-        let record = store
-            .imported
-            .get(provider.as_ref())
-            .filter(|source| source.usable())?;
-        let session = store
-            .session
-            .as_ref()
-            .filter(|session| session.can_sync(record))?;
-        Some(json!({"scope":session.scope(&store.device),"share":record.share}))
-    }
-
     pub(crate) fn subscription_source<'a>(
         &self,
         state: &ServerState,
@@ -217,7 +130,7 @@ impl TeamState {
     ) -> Option<(String, Option<i64>, Value)> {
         if account["workspace_shared"] == true
             || (account.is_null() && provider != "codex-native")
-            || !state.backend.modules.active(Module::Team)
+            || !state.backend.modules.legacy_active(Module::Team)
         {
             return None;
         }
@@ -250,7 +163,7 @@ impl TeamState {
         if route.provider.value().get("implicit_native") == Some(&Value::Bool(true)) {
             return Ok(());
         }
-        let active = state.backend.modules.active(Module::Team);
+        let active = state.backend.modules.legacy_active(Module::Team);
         let account = route
             .provider
             .value()
@@ -327,9 +240,109 @@ impl TeamState {
                         .is_none_or(|store| store.imported.contains_key(id))
                 }))
     }
+}
+
+fn check_tier(member: &Value, tier: Option<&str>) -> std::result::Result<(), RequestDenied> {
+    match tier {
+        Some("ultrafast") if member["ultrafast"] != true => Err(RequestDenied::Ultrafast),
+        Some("priority" | "fast") if member["fast"] != true => Err(RequestDenied::Fast),
+        _ => Ok(()),
+    }
+}
+
+impl LegacyPolicy<'_> {
+    pub(crate) fn replacement_subscription<'a>(
+        &self,
+        accounts: &'a [Value],
+        account: &Value,
+    ) -> Option<&'a Value> {
+        let state = self.0;
+        let team = &state.backend.team;
+        if account["workspace_shared"] == true || account["_emp_shared_source"].is_string() {
+            return None;
+        }
+        let id = account["id"].as_str()?;
+        let (source, shared_expiry, private_auth) =
+            team.matching_subscription(state, id, account)?;
+        if team.check_route(&source, true, None).is_err() {
+            return None;
+        }
+        if account["credential_status"] != "invalid"
+            && subscriptions::subscription(&private_auth)
+                .is_none_or(|private| Some(private.expires_at) >= shared_expiry)
+        {
+            return None;
+        }
+        accounts.iter().find(|candidate| {
+            candidate["id"] == source
+                && candidate["workspace_shared"] == true
+                && candidate["enabled"] != false
+                && candidate["credential_status"] != "invalid"
+        })
+    }
+
+    pub(crate) fn project_credentials(&self, config: &mut Value) {
+        let accounts = config["accounts"]
+            .as_array_mut()
+            .expect("normalized accounts");
+        let replacements = accounts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, account)| {
+                self.replacement_subscription(accounts, account)
+                    .map(|source| (index, source.clone()))
+            })
+            .collect::<Vec<_>>();
+        for (index, source) in replacements {
+            let account = &mut accounts[index];
+            account["_emp_catalog_auth_file"] = account["auth_file"].clone();
+            account["auth_file"] = source["auth_file"].clone();
+            account["credential_status"] = source["credential_status"].clone();
+            if !source["quota"].is_null() {
+                account["quota"] = source["quota"].clone();
+            }
+            account["_emp_shared_source"] = source["id"].clone();
+        }
+    }
+
+    pub(crate) fn native_usage_scope(&self, identity: &str) -> Option<Value> {
+        let team = &self.0.backend.team;
+        let store = team.store.lock().ok()?;
+        let store = store.as_ref()?;
+        let (session, share) = store.native_usage_grant(identity)?;
+        Some(json!({"scope":session.scope(&store.device),"share":share}))
+    }
+
+    pub(crate) fn usage_scope(&self, route: &emp_domain::ResolvedRoute) -> Option<Value> {
+        let state = self.0;
+        let team = &state.backend.team;
+        if route.provider_id == "codex-native" || !state.backend.modules.legacy_active(Module::Team)
+        {
+            return None;
+        }
+        let account = route.provider.value().get("account")?;
+        let provider = team.subscription_source(state, &route.provider_id, account);
+        if !team.shared_subscription(&provider) {
+            let identity =
+                subscriptions::stored_identity(&state.backend.configuration.vault, account)?;
+            return self.native_usage_scope(&identity);
+        }
+        let store = team.store.lock().ok()?;
+        let store = store.as_ref()?;
+        let record = store
+            .imported
+            .get(provider.as_ref())
+            .filter(|source| source.usable())?;
+        let session = store
+            .session
+            .as_ref()
+            .filter(|session| session.can_sync(record))?;
+        Some(json!({"scope":session.scope(&store.device),"share":record.share}))
+    }
 
     pub(crate) fn exclude_shared_migration_providers(&self, config: &mut Value) -> Result<()> {
-        let store = self.snapshot()?;
+        let team = &self.0.backend.team;
+        let store = team.snapshot()?;
         let shared = |id: &str| {
             store
                 .imported
@@ -359,14 +372,15 @@ impl TeamState {
         Ok(())
     }
 
-    pub(crate) fn label_subscription_permissions(&self, accounts: &mut Value) {
-        let Ok(store) = self.store.lock() else {
+    pub(crate) fn account_permissions(&self, accounts: &mut Value) {
+        let team = &self.0.backend.team;
+        let Ok(store) = team.store.lock() else {
             return;
         };
         let Some(store) = store.as_ref() else { return };
         for account in accounts.as_array_mut().expect("public account list") {
             let Some(id) = account["id"].as_str().filter(|id| {
-                store.imported.contains_key(*id) || self.configured_shares.contains(*id)
+                store.imported.contains_key(*id) || team.configured_shares.contains(*id)
             }) else {
                 continue;
             };
@@ -381,11 +395,13 @@ impl TeamState {
         }
     }
 
-    pub(crate) fn shared_subscription_reset(&self, state: &ServerState, id: &str) -> bool {
-        if !self.shared_subscription(id) {
+    pub(crate) fn shared_subscription_reset(&self, id: &str) -> bool {
+        let state = self.0;
+        let team = &state.backend.team;
+        if !team.shared_subscription(id) {
             return true;
         }
-        let Ok(store) = self.snapshot() else {
+        let Ok(store) = team.snapshot() else {
             return false;
         };
         let Some(record) = store.imported.get(id) else {
@@ -398,7 +414,7 @@ impl TeamState {
         }) else {
             return false;
         };
-        state.backend.modules.active(Module::Team)
+        state.backend.modules.legacy_active(Module::Team)
             && request(
                 state,
                 &session.base,
@@ -407,13 +423,5 @@ impl TeamState {
                 Some(&json!({"share":record.share,"version":record.version})),
             )
             .is_ok_and(|reply| reply["workspace"] == record.workspace)
-    }
-}
-
-fn check_tier(member: &Value, tier: Option<&str>) -> std::result::Result<(), RequestDenied> {
-    match tier {
-        Some("ultrafast") if member["ultrafast"] != true => Err(RequestDenied::Ultrafast),
-        Some("priority" | "fast") if member["fast"] != true => Err(RequestDenied::Fast),
-        _ => Ok(()),
     }
 }

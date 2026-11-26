@@ -1,7 +1,6 @@
 pub(crate) mod accounts;
 pub(crate) mod catalog;
 pub(crate) mod compact;
-pub(crate) mod gateway;
 pub(crate) mod images;
 pub(crate) mod inspection;
 pub(crate) mod integration;
@@ -12,7 +11,6 @@ pub(crate) mod responses;
 pub(crate) mod search;
 pub(crate) mod streaming;
 pub(crate) mod support_report;
-pub(crate) mod team;
 pub(crate) mod websocket;
 
 pub(crate) mod runtime;

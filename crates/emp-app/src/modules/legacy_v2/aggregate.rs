@@ -22,7 +22,7 @@ pub(crate) fn resolve(
         .as_array()?
         .iter()
         .find(|group| group["id"] == requested)?;
-    if !state.backend.modules.active(Module::Aggregate) {
+    if !state.backend.modules.legacy_active(Module::Aggregate) {
         return Some(Err(RouteResolutionError::ProviderUnavailable(format!(
             "{requested}: Aggregate Routing is disabled"
         ))));

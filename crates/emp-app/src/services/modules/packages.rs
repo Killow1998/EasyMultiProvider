@@ -1,5 +1,5 @@
-use crate::modules::Worker;
-use emp_modules::{Module, legacy_v2::HOST_API};
+use crate::modules::legacy_runtime;
+use emp_modules::Module;
 use emp_updater::{manager::UpdateManager, release::module_version as module_version_rank};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,9 +22,9 @@ pub(super) struct Install {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct Artifact {
-    pub(super) digest: String,
-    pub(super) version: String,
+pub(crate) struct Artifact {
+    pub(crate) digest: String,
+    pub(crate) version: String,
 }
 
 impl Install {
@@ -90,10 +90,6 @@ impl Install {
 }
 
 pub(super) type Installs = BTreeMap<Module, Install>;
-
-pub(super) fn release_channel(module: Module) -> String {
-    format!("emp-mod-{}-api{}-v", module.id(), HOST_API)
-}
 
 fn is_artifact_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -228,7 +224,7 @@ impl Packages {
             .join(format!("module{}", std::env::consts::EXE_SUFFIX));
         let (digest, release_version) = updater
             .download_official_module(
-                &release_channel(module),
+                &legacy_runtime(module).release_channel(),
                 version,
                 &module.asset(),
                 &downloaded,
@@ -241,9 +237,7 @@ impl Packages {
             fs::set_permissions(&downloaded, fs::Permissions::from_mode(0o700))
                 .map_err(|_| "module_directory_unavailable")?;
         }
-        let worker = Worker::open(&downloaded, module)?;
-        let module_version = worker.module_version.clone();
-        drop(worker);
+        let module_version = legacy_runtime(module).probe_version(&downloaded)?;
         let rank = module_version_rank(&module_version).ok_or("incompatible_module")?;
         if release_version.is_some_and(|version| module_version_rank(&version) != Some(rank)) {
             return Err("incompatible_module".into());

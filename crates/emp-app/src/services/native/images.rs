@@ -26,10 +26,8 @@ pub(crate) fn execute(
         .transport
         .image_routes
         .resolve(state, body, incoming)?;
-    state
-        .backend
-        .team
-        .check_route_budget(state, &route)
+    crate::modules::legacy_policy(state)
+        .model_budget(&route)
         .map_err(|error| error.public_error(state))?;
     let base = route
         .provider

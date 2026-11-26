@@ -56,39 +56,12 @@ pub(crate) fn client_catalog(state: &ServerState, config: &Value) -> Value {
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn server_catalog(state: &ServerState, config: &Value) -> Value {
     let mut catalog = source_catalog(state, config);
-    if state.backend.modules.active(emp_modules::Module::Aero) {
-        crate::modules::augment_aero_catalog(config, &mut catalog);
-    }
+    crate::modules::legacy_policy(state).augment_catalog(config, &mut catalog);
     catalog
 }
 
 pub(crate) fn source_catalog(state: &ServerState, config: &Value) -> Value {
-    let hide_aggregates = !state.backend.modules.active(emp_modules::Module::Aggregate)
-        && config["model_groups"]
-            .as_array()
-            .is_some_and(|groups| !groups.is_empty());
-    let unavailable = state.backend.team.unavailable_providers(
-        state.backend.modules.active(emp_modules::Module::Team),
-        config,
-    );
-    let mut visible = config.clone();
-    if hide_aggregates {
-        visible["model_groups"] = serde_json::json!([]);
-    }
-    if !unavailable.is_empty() {
-        visible["accounts"]
-            .as_array_mut()
-            .expect("normalized accounts")
-            .retain(|account| !unavailable.iter().any(|id| account["id"] == *id));
-        visible["models"]
-            .as_array_mut()
-            .expect("normalized models")
-            .retain(|model| {
-                !unavailable
-                    .iter()
-                    .any(|provider| model["provider"] == *provider)
-            });
-    }
+    let mut visible = crate::modules::legacy_policy(state).visible_sources(config);
     CatalogSources::load(state, &mut visible).merged(&visible)
 }
 
@@ -96,13 +69,7 @@ pub(crate) fn public_configuration(state: &ServerState, config: &Value) -> Value
     let mut effective = config.clone();
     let sources = CatalogSources::load(state, &mut effective);
     let mut public = sources.public_configuration(state, &effective);
-    if state.backend.modules.active(emp_modules::Module::Aero) {
-        public["aero_profiles"] = config
-            .get("aero_profiles")
-            .cloned()
-            .unwrap_or(serde_json::json!([]));
-        crate::modules::augment_aero_public(config, &mut public);
-    }
+    crate::modules::legacy_policy(state).augment_public(config, &mut public);
     public
 }
 

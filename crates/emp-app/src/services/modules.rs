@@ -1,19 +1,16 @@
 mod packages;
 
-use crate::modules::{AeroEndpoint, Worker, panel_entry, registry::ModuleRegistry};
-use emp_modules::{Command, Module};
-use emp_updater::{manager::UpdateManager, release::module_version as module_version_rank};
-use packages::{Artifact, Install, Installs, Packages, release_channel};
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+use crate::modules::{
+    legacy_runtime,
+    registry::{ModuleRegistry, Runtime, Slot},
 };
+use emp_modules::Module;
+use emp_updater::{manager::UpdateManager, release::module_version as module_version_rank};
+pub(crate) use packages::Artifact;
+use packages::{Install, Installs, Packages};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{path::PathBuf, sync::Mutex};
 
 const MODULE_UPDATE_ROLLED_BACK: &str = "module_update_rolled_back";
 
@@ -21,70 +18,8 @@ pub(crate) struct Modules {
     pub(crate) registry: ModuleRegistry,
     packages: Packages,
     saved: Mutex<Installs>,
-    registry_error: Option<&'static str>,
+    pub(crate) registry_error: Option<&'static str>,
     changes: Mutex<()>,
-    runtime: BTreeMap<Module, Mutex<Runtime>>,
-}
-
-#[derive(Default)]
-struct Runtime {
-    worker: Option<Arc<ActiveWorker>>,
-    error: Option<&'static str>,
-    rolled_back_from: Option<String>,
-    draining: Option<Arc<AtomicBool>>,
-}
-
-pub(crate) struct ActiveWorker {
-    artifact: Artifact,
-    process: Mutex<Option<Worker>>,
-    pub(crate) aero: Mutex<Option<AeroEndpoint>>,
-    stopped: Arc<AtomicBool>,
-}
-
-impl Drop for ActiveWorker {
-    fn drop(&mut self) {
-        self.process
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        self.stopped.store(true, Ordering::Release);
-    }
-}
-
-impl ActiveWorker {
-    pub(crate) fn call(&self, command: &Command) -> Result<Value, String> {
-        let mut process = self.process.lock().map_err(|_| "module_unavailable")?;
-        match process.as_mut().ok_or("module_unavailable")?.call(command) {
-            Ok(result) => result,
-            Err(error) => {
-                *process = None;
-                Err(error.into())
-            }
-        }
-    }
-}
-
-impl Runtime {
-    fn draining(&self) -> bool {
-        self.draining
-            .as_ref()
-            .is_some_and(|stopped| !stopped.load(Ordering::Acquire))
-    }
-
-    fn active(&mut self) -> Option<Arc<ActiveWorker>> {
-        let worker = self.worker.as_ref()?;
-        let running = worker
-            .process
-            .lock()
-            .ok()
-            .is_some_and(|mut process| process.as_mut().is_some_and(Worker::is_running));
-        if running {
-            return Some(Arc::clone(worker));
-        }
-        self.worker = None;
-        self.error = Some("module_stopped");
-        None
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,23 +39,6 @@ pub(crate) enum Action {
     Uninstall,
 }
 
-type TestModuleHandler = fn(Command) -> Result<Value, &'static str>;
-
-#[cfg(test)]
-fn test_module_handler(module: Module) -> Option<TestModuleHandler> {
-    match module {
-        Module::Decision => Some(emp_mod_decision::handle),
-        Module::Gateway => Some(emp_mod_gateway::handle),
-        Module::Aggregate => Some(emp_mod_aggregate::handle),
-        Module::Team | Module::Aero => None,
-    }
-}
-
-#[cfg(not(test))]
-fn test_module_handler(_: Module) -> Option<TestModuleHandler> {
-    None
-}
-
 impl Modules {
     pub(crate) fn open(
         root: PathBuf,
@@ -135,9 +53,6 @@ impl Modules {
             saved: Mutex::new(Installs::new()),
             registry_error: None,
             changes: Mutex::new(()),
-            runtime: Module::ALL
-                .map(|module| (module, Mutex::new(Runtime::default())))
-                .into(),
         };
         let saved = match modules.packages.load() {
             Ok(saved) => saved,
@@ -159,16 +74,18 @@ impl Modules {
             let [selected, previous] = install.start_candidates();
             let require_selected = update && (!bundled_transition || selected.is_some());
             let candidates = [selected, previous.filter(|_| !require_selected)];
-            let (worker, rolled_back_from) = match modules.start_installed(module, candidates, None)
-            {
-                Ok(started) => started,
-                Err(error) if require_selected => return Err(error.into()),
-                Err(error) => {
-                    modules.mark_unavailable(module, error);
-                    continue;
-                }
-            };
-            let artifact = &worker.artifact;
+            let (worker, rolled_back_from) =
+                match legacy_runtime(module).start_installed(candidates, None, |digest| {
+                    modules.packages.verified_path(module, digest)
+                }) {
+                    Ok(started) => started,
+                    Err(error) if require_selected => return Err(error.into()),
+                    Err(error) => {
+                        modules.mark_unavailable(module, error);
+                        continue;
+                    }
+                };
+            let artifact = worker.artifact();
             if !bundled_transition
                 && install.artifact.as_ref().map(|old| &old.digest) != Some(&artifact.digest)
             {
@@ -176,10 +93,14 @@ impl Modules {
                 install.previous = None;
                 changed = true;
             }
-            *modules.runtime[&module].lock().expect("module runtime") = Runtime {
-                worker: Some(worker),
+            *modules
+                .registry
+                .official_slot(module)
+                .lock()
+                .expect("module runtime") = Slot {
+                runtime: Some(Runtime::V2(worker)),
                 rolled_back_from,
-                ..Runtime::default()
+                ..Slot::default()
             };
         }
         if changed && let Err(error) = modules.packages.save(&saved) {
@@ -193,101 +114,22 @@ impl Modules {
     }
 
     pub(crate) fn stop(&self) {
-        for runtime in self.runtime.values() {
-            let worker = runtime
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .worker
-                .take();
-            drop(worker);
+        for module in Module::ALL {
+            let slot = self.registry.official_slot(module);
+            legacy_runtime(module).stop(&slot);
         }
-    }
-
-    fn start(&self, module: Module, digest: &str) -> Result<Arc<ActiveWorker>, &'static str> {
-        let path = self.packages.verified_path(module, digest)?;
-        let worker = Worker::open(&path, module)?;
-        Ok(Arc::new(ActiveWorker {
-            artifact: Artifact {
-                digest: digest.to_owned(),
-                version: worker.module_version.clone(),
-            },
-            process: Mutex::new(Some(worker)),
-            aero: Mutex::new(None),
-            stopped: Arc::new(AtomicBool::new(false)),
-        }))
-    }
-
-    fn start_installed(
-        &self,
-        module: Module,
-        [selected, previous]: [Option<&str>; 2],
-        current: Option<&Arc<ActiveWorker>>,
-    ) -> Result<(Arc<ActiveWorker>, Option<String>), &'static str> {
-        let start = |digest: &str| match current {
-            Some(worker) if worker.artifact.digest == digest => Ok(Arc::clone(worker)),
-            _ => self.start(module, digest),
-        };
-        let error = match selected.ok_or("incompatible_module").and_then(start) {
-            Ok(worker) => return Ok((worker, None)),
-            Err(error) => error,
-        };
-        match previous.and_then(|digest| start(digest).ok()) {
-            Some(worker) => Ok((worker, selected.map(str::to_owned))),
-            None => Err(error),
-        }
-    }
-
-    pub(crate) fn worker(&self, module: Module) -> Option<Arc<ActiveWorker>> {
-        self.runtime[&module].lock().ok()?.active()
-    }
-
-    pub(crate) fn active(&self, module: Module) -> bool {
-        if test_module_handler(module).is_some()
-            && self.runtime[&module]
-                .lock()
-                .expect("module runtime")
-                .error
-                .is_none()
-            && self.registry_error.is_none()
-        {
-            return true;
-        }
-        self.worker(module).is_some()
     }
 
     pub(crate) fn mark_unavailable(&self, module: Module, error: &'static str) {
-        *self.runtime[&module].lock().expect("module runtime") = Runtime {
-            worker: None,
-            error: Some(error),
-            ..Runtime::default()
-        };
-    }
-
-    pub(crate) fn call(&self, module: Module, command: Command) -> Result<Value, String> {
-        if let Some(run) = test_module_handler(module) {
-            return run(command).map_err(str::to_owned);
-        }
-        let worker = self.worker(module).ok_or("module_disabled")?;
-        worker.call(&command)
-    }
-
-    pub(crate) fn call_typed<T: DeserializeOwned>(
-        &self,
-        module: Module,
-        command: Command,
-    ) -> Result<T, String> {
-        self.call(module, command).and_then(|reply| {
-            serde_json::from_value(reply).map_err(|_| "invalid_module_reply".into())
-        })
-    }
-
-    pub(crate) fn panel(&self, module: Module, revision: Option<&str>) -> Option<String> {
-        let worker = self.worker(module)?;
-        if revision.is_some_and(|revision| revision != worker.artifact.digest) {
-            return None;
-        }
-        let process = worker.process.lock().ok()?;
-        Some(process.as_ref()?.panel.clone())
+        let slot = self.registry.official_slot(module);
+        let retired = std::mem::replace(
+            &mut *slot.lock().expect("module runtime"),
+            Slot {
+                error: Some(error),
+                ..Slot::default()
+            },
+        );
+        drop(retired);
     }
 
     pub(crate) fn status(&self) -> Vec<Value> {
@@ -297,9 +139,10 @@ impl Modules {
             .map(|module| {
                 let current = saved.get(&module);
                 let enabled = current.is_some_and(|install| install.enabled);
-                let mut runtime = self.runtime[&module].lock().expect("module runtime");
-                let running = runtime.active();
-                let artifact = running.as_ref().map(|worker| &worker.artifact);
+                let running = self.registry.running(module.id());
+                let slot = self.registry.official_slot(module);
+                let runtime = slot.lock().expect("module runtime");
+                let artifact = running.as_ref().and_then(Runtime::artifact);
                 let installed_version = current.and_then(|install| {
                     artifact
                         .map(|artifact| artifact.version.as_str())
@@ -317,7 +160,7 @@ impl Modules {
                     .or(rolled_back.then_some(MODULE_UPDATE_ROLLED_BACK));
                 json!({
                     "id":module,
-                    "ui":panel_entry(module),
+                    "ui":legacy_runtime(module).panel_entry(&running),
                     "version":module.version(),
                     "installed_version":installed_version,
                     "active_version": artifact.map(|artifact| &artifact.version),
@@ -347,15 +190,16 @@ impl Modules {
             .into_iter()
             .filter_map(|(module, saved_version)| {
                 let version = self
-                    .worker(module)
-                    .map(|worker| worker.artifact.version.clone())
+                    .registry
+                    .running(module.id())
+                    .and_then(|runtime| runtime.artifact().map(|artifact| artifact.version.clone()))
                     .or(saved_version)?;
                 Some((module, version))
             })
             .collect();
         let targets: Vec<_> = installed
             .iter()
-            .map(|(module, _)| (release_channel(*module), module.asset()))
+            .map(|(module, _)| (legacy_runtime(*module).release_channel(), module.asset()))
             .collect();
         let targets: Vec<_> = targets
             .iter()
@@ -395,7 +239,7 @@ impl Modules {
         }
         let _change = self.changes.lock().map_err(|_| "module_unavailable")?;
         let mut updated = self.saved.lock().map_err(|_| "module_unavailable")?.clone();
-        let mut current = self.worker(module);
+        let mut current = self.registry.running(module.id());
         match action {
             Action::Install | Action::Update => {
                 if action == Action::Update && !updated.contains_key(&module) {
@@ -416,7 +260,7 @@ impl Modules {
                 if install.selected_digest() != Some(&artifact.digest) {
                     install.previous = current
                         .as_ref()
-                        .map(|worker| worker.artifact.clone())
+                        .and_then(|runtime| runtime.artifact().cloned())
                         .or_else(|| install.artifact.take());
                     install.artifact = Some(artifact);
                 }
@@ -434,7 +278,8 @@ impl Modules {
                 updated.remove(&module);
             }
         }
-        let blocked = self.runtime[&module]
+        let slot = self.registry.official_slot(module);
+        let blocked = slot
             .lock()
             .map_err(|_| "module_unavailable")?
             .error
@@ -446,47 +291,28 @@ impl Modules {
                 }
                 let [selected, previous] = install.start_candidates();
                 let candidates = [selected, previous.filter(|_| action == Action::Enable)];
-                let (worker, rolled_back_from) =
-                    self.start_installed(module, candidates, current.as_ref())?;
-                (Some(worker), rolled_back_from)
+                let (worker, rolled_back_from) = legacy_runtime(module).start_installed(
+                    candidates,
+                    current.as_ref().and_then(Runtime::v2),
+                    |digest| self.packages.verified_path(module, digest),
+                )?;
+                (Some(Runtime::V2(worker)), rolled_back_from)
             } else {
                 (None, None)
             };
-        {
+        let retired = {
             let mut saved = self.saved.lock().map_err(|_| "module_unavailable")?;
-            let mut runtime = self.runtime[&module]
-                .lock()
-                .map_err(|_| "module_unavailable")?;
-            let replacing = match (&current, &next) {
-                (Some(current), Some(next)) => !Arc::ptr_eq(current, next),
-                _ => false,
-            };
-            if module == Module::Aero
-                && ((replacing
-                    && current
-                        .as_ref()
-                        .is_some_and(|worker| Arc::strong_count(worker) > 2))
-                    || (next.is_some() && runtime.draining())
-                    || (action == Action::Uninstall && runtime.draining()))
-            {
-                return Err("module_busy".into());
-            }
-            self.packages.save(&updated)?;
-            if module == Module::Aero
-                && next.is_none()
-                && let Some(current) = &current
-            {
-                runtime.draining = Some(Arc::clone(&current.stopped));
-            }
-            if module == Module::Aero && replacing {
-                runtime.worker.take();
-                current.take();
-            }
-            runtime.worker = next;
-            runtime.error = blocked;
-            runtime.rolled_back_from = rolled_back_from;
+            let mut slot = slot.lock().map_err(|_| "module_unavailable")?;
+            let retired =
+                legacy_runtime(module).replace(&mut slot, &mut current, next, action, || {
+                    self.packages.save(&updated)
+                })?;
+            slot.error = blocked;
+            slot.rolled_back_from = rolled_back_from;
             *saved = updated;
-        }
+            retired
+        };
+        drop(retired);
         drop(current);
         if matches!(action, Action::Install | Action::Update | Action::Uninstall) {
             let saved = self.saved.lock().map_err(|_| "module_unavailable")?;
@@ -529,7 +355,10 @@ impl Modules {
                 .download(module, version, updater, None, None)
                 .map_err(|_| UpdateError("module_update_failed"))?
                 .ok_or(UpdateError("module_update_failed"))?;
-            install.previous = self.worker(module).map(|worker| worker.artifact.clone());
+            install.previous = self
+                .registry
+                .running(module.id())
+                .and_then(|runtime| runtime.artifact().cloned());
             install.artifact = Some(artifact);
         }
         self.packages
@@ -545,35 +374,36 @@ impl Modules {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{Action, Installs, Module, Modules, Packages, Startup, UpdateManager, json};
+    use super::{
+        Action, Installs, Module, Modules, Packages, Startup, UpdateManager, json, legacy_runtime,
+    };
     use emp_updater::release::UpdateEndpoints;
-    use sha2::{Digest, Sha256};
-    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
-    fn team_artifact(root: &Path, version: &str) -> String {
-        let hello = json!({
-            "module": "team",
-            "version": version,
-            "module_version": version,
-            "protocol": emp_modules::legacy_v2::PROTOCOL,
-            "host_api": emp_modules::legacy_v2::HOST_API,
-        });
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' '{hello}'\nwhile read -r request; do\n\
-             printf '%s\\n' '{{\"value\":\"export default {{}}\",\"error\":null}}'\ndone\n"
-        );
-        let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
-        let path = root.join(format!("team-{digest}"));
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        digest
+    #[test]
+    fn v2_slot_has_no_v3_declarations() {
+        let fixture = emp_test_support::fixture_dir().unwrap();
+        let root = fixture.path();
+        let digest = legacy_runtime(Module::Team).team_artifact(root, "0.10.1");
+        let saved: Installs = serde_json::from_value(json!({
+            "team": {
+                "enabled": true,
+                "versions": {},
+                "artifact": {"digest": digest, "version": "0.10.1"}
+            }
+        }))
+        .unwrap();
+        Packages::new(root.to_owned()).save(&saved).unwrap();
+        let modules = Modules::open(root.to_owned(), Startup::Normal, &json!({}), None).unwrap();
+        assert!(modules.registry.running("team").is_some());
+        assert!(modules.registry.get("team").is_none());
+        assert!(modules.registry.hooks().is_empty());
     }
 
     #[test]
     fn team_rollback_status_follows_the_current_selection() {
         let fixture = emp_test_support::fixture_dir().unwrap();
         let root = fixture.path();
-        let previous = team_artifact(root, "0.10.1");
+        let previous = legacy_runtime(Module::Team).team_artifact(root, "0.10.1");
         let saved: Installs = serde_json::from_value(json!({
             "team": {
                 "enabled": false,
@@ -611,10 +441,14 @@ mod tests {
         );
         assert_eq!(rolled_back["restart_required"], false, "{rolled_back}");
 
-        let next_digest = team_artifact(root, "0.10.3");
-        let next = modules.start(Module::Team, &next_digest).unwrap();
+        let next_digest = legacy_runtime(Module::Team).team_artifact(root, "0.10.3");
+        let (next, _) = legacy_runtime(Module::Team)
+            .start_installed([Some(&next_digest), None], None, |digest| {
+                modules.packages.verified_path(Module::Team, digest)
+            })
+            .unwrap();
         let mut updated = modules.saved.lock().unwrap().clone();
-        updated.get_mut(&Module::Team).unwrap().artifact = Some(next.artifact.clone());
+        updated.get_mut(&Module::Team).unwrap().artifact = Some(next.artifact().clone());
         drop(next);
         modules.packages.save(&updated).unwrap();
         *modules.saved.lock().unwrap() = updated;

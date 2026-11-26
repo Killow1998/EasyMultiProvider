@@ -36,15 +36,9 @@ pub(crate) fn update(
             canonicalize_private_paths(&mut updated, &state.backend.configuration.config_path)
                 .map_err(ChangeError::invalid)?;
             validate_update(state, &updated, &current).map_err(ChangeError::invalid)?;
-            if current["aero_profiles"] != updated["aero_profiles"] {
-                if !state.backend.modules.active(emp_modules::Module::Aero) {
-                    return Err(ChangeError::invalid("module_disabled"));
-                }
-                crate::modules::validate_aero_update(&current, &updated, || {
-                    crate::services::catalog::source_catalog(state, &updated)
-                })
+            crate::modules::legacy_policy(state)
+                .validate_aero_update(&current, &updated)
                 .map_err(ChangeError::invalid)?;
-            }
             let before = current.clone();
             let preferences = &state.backend.integration.preferences;
             let preferences_changed = (before["background_compaction"]

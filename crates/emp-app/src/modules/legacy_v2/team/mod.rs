@@ -288,7 +288,7 @@ impl TeamState {
         let _operation = self.operations.lock().map_err(|_| "module_unavailable")?;
         let _background = self.background.lock().map_err(|_| "module_unavailable")?;
         change()?;
-        if !state.backend.modules.active(Module::Team) {
+        if !state.backend.modules.legacy_active(Module::Team) {
             self.discovery.stop();
         }
         self.event_ready();
@@ -354,7 +354,7 @@ impl TeamState {
         let runtime = &state.backend.transport.runtime;
         let mut next_budget_check = std::time::Instant::now();
         loop {
-            let active = state.backend.modules.active(Module::Team);
+            let active = super::policy::legacy_policy(state).team_active();
             let stopped = runtime.block_on(async {
                 tokio::select! {
                     () = state.wait_for_shutdown() => true,
@@ -371,7 +371,7 @@ impl TeamState {
             let Ok(_background) = team.background.lock() else {
                 break;
             };
-            if !state.backend.modules.active(Module::Team) {
+            if !super::policy::legacy_policy(state).team_active() {
                 next_budget_check = std::time::Instant::now();
                 continue;
             }

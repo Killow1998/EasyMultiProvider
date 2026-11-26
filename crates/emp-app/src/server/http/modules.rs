@@ -51,17 +51,7 @@ impl ModulePanel {
     }
 
     pub(crate) fn read(self, request: Request<'_>, state: &ServerState) -> HttpReply {
-        let revision = request.target.split_once('?').and_then(|(_, query)| {
-            query
-                .split('&')
-                .find_map(|part| part.strip_prefix("revision="))
-        });
-        match state.backend.modules.panel(self.0, revision) {
-            Some(source) => HttpReply::new(200, source.into_bytes())
-                .with_content_type("text/javascript; charset=utf-8")
-                .with_header("Cache-Control", "no-store"),
-            None => HttpReply::new(404, Vec::new()).with_content_type("text/plain"),
-        }
+        crate::modules::legacy_url(state).panel(self.0, request)
     }
 }
 
@@ -96,7 +86,7 @@ pub(in crate::server) fn routes() -> Router<Arc<ServerState>> {
 fn module_status(state: &ServerState) -> JsonReply {
     JsonReply::ok_json(&json!({
         "modules":state.backend.modules.status(),
-        "migration_allowed":!state.backend.team.migration_restricted(),
+        "migration_allowed":!crate::modules::legacy_policy(state).migration_restricted(),
     }))
     .with_header("Cache-Control", "no-store")
 }
@@ -144,7 +134,6 @@ impl ModuleAction {
     }
 
     pub(crate) fn execute(self, state: &ServerState) -> JsonReply {
-        let backend = &state.backend;
         let updater = &state.lifecycle.updates().manager;
         let Self::Change {
             module,
@@ -152,7 +141,7 @@ impl ModuleAction {
             revision,
         } = self
         else {
-            return match backend.modules.check_updates(updater) {
+            return match state.backend.modules.check_updates(updater) {
                 Ok(updates) => JsonReply::new(200, json!({"updates":updates}).to_string())
                     .with_header("Cache-Control", "no-store"),
                 Err(error) => {
@@ -160,21 +149,12 @@ impl ModuleAction {
                 }
             };
         };
-        let change = || {
-            backend
-                .modules
-                .change(module, action, revision.as_deref(), updater, || {
-                    if module == Module::Team {
-                        backend.team.purge_local(state).map_err(|error| error.1)?;
-                    }
-                    Ok(())
-                })
-        };
-        let result = if module == Module::Team {
-            backend.team.change_module(state, change)
-        } else {
-            change()
-        };
+        let result = crate::modules::legacy_policy(state).change_module(
+            module,
+            action,
+            revision.as_deref(),
+            updater,
+        );
         match result {
             Ok(()) => {
                 let _ = after_commit(state, CommittedChange::Module(module));

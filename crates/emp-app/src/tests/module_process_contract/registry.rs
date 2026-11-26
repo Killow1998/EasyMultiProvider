@@ -96,6 +96,99 @@ fn half_closed_requests_receive_complete_module_route_errors() {
     });
 }
 
+#[test]
+fn v3_slots_close_legacy_urls_policies_and_writers() {
+    with_registry_server(async |server, state_dir| {
+        let state = &server.state;
+        let backend = &state.backend;
+        let registry = &backend.modules.registry;
+        let address = server.local_addr();
+        let port = address.port();
+        let session = format!("X-EMP-Session: {}", server.session_token());
+        let issue = json_request(
+            port,
+            "/api/gateway/clients",
+            &[&session],
+            br#"{"name":"Device"}"#,
+        );
+        let issued = json_body(&assert_wire(address, &issue, false, 200).await);
+        let device_key = format!(
+            "Authorization: Bearer {}",
+            issued["api_key"].as_str().unwrap()
+        );
+        let inference = json_request(port, "/v1/responses", &[&device_key], b"{}");
+        assert_wire(address, &inference, false, 400).await;
+
+        let contributions = json!([
+            {"type":"http_route","id":"status","method":"GET","path":"/","auth":"management"},
+            {"type":"hook","phase":"check_access"}, {"type":"catalog"},
+            {"type":"panel","id":"settings","entry":"status.js","revision":"1"},
+        ]);
+        let mut processes = Vec::new();
+        for id in ["decision", "gateway", "team", "aero"] {
+            let (process, manifest) = start(state_dir, id, contributions.clone()).await;
+            registry
+                .publish(manifest, 1, &process, port, backend.gateway_key.len())
+                .unwrap();
+            processes.push(process);
+        }
+
+        for (method, path, body) in [
+            ("GET", "/api/gateway/clients", b"".as_slice()),
+            ("POST", "/v1/decisions", b"{}".as_slice()),
+            ("POST", "/api/team/logout", b"{}".as_slice()),
+        ] {
+            let wire = if method == "POST" {
+                json_request(port, path, &[&session], body)
+            } else {
+                request(port, method, path, &[&session], body)
+            };
+            let reply = assert_wire(address, &wire, false, 404).await;
+            assert_eq!(
+                json_body(&reply)["error"]["code"],
+                "module_disabled",
+                "{path}"
+            );
+        }
+        assert_wire(address, &inference, false, 401).await;
+        assert!(!crate::modules::legacy_policy(state).team_active());
+
+        let mut config = backend.configuration.read().unwrap().clone();
+        config["aero_profiles"] = json!([{
+            "name":"fixture", "route_names":[],
+            "planner":{"model":"demo/model"}, "executor":{"model":"demo/model"}
+        }]);
+        let mut catalog = json!({"models":[{"slug":"demo/model"}]});
+        crate::modules::legacy_policy(state).augment_catalog(&config, &mut catalog);
+        assert_eq!(catalog["models"], json!([{"slug":"demo/model"}]));
+
+        let wire = request(
+            port,
+            "GET",
+            "/api/module-runtime/gateway/",
+            &[&session],
+            b"",
+        );
+        let reply = assert_wire(address, &wire, false, 503).await;
+        assert_eq!(
+            json_body(&reply)["error"]["message"],
+            "module data endpoint is unavailable"
+        );
+        assert_eq!(
+            std::mem::take(&mut *state.lifecycle.test_hooks.module_routes.lock().unwrap()),
+            [("gateway".into(), "status".into(), 1, "local".into())]
+        );
+        let active = registry.get("gateway").unwrap();
+        assert!(active.catalog);
+        assert!(active.hooks.contains(&HookPhase::CheckAccess));
+        assert_eq!(active.panels["settings"].entry, "status.js");
+
+        for process in processes {
+            process.stop().await.unwrap();
+        }
+    });
+}
+
 async fn check_routes(server: &ServerHandle, state_dir: &Path) {
     let address = server.local_addr();
     let port = address.port();

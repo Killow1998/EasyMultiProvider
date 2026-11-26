@@ -1,26 +1,21 @@
-use super::{Failure, RequestDenied, TeamState, transport::request};
-use crate::app::ServerState;
+use super::super::policy::LegacyPolicy;
+use super::{Failure, RequestDenied, transport::request};
 use emp_domain::{ResolvedRoute, RouteSource};
-use emp_modules::{
-    Module,
-    team::{BudgetStatuses, Operation},
-};
+use emp_modules::team::{BudgetStatuses, Operation};
 
-impl TeamState {
-    pub(crate) fn check_route_budget(
-        &self,
-        state: &ServerState,
-        route: &ResolvedRoute,
-    ) -> Result<(), RequestDenied> {
-        if !state.backend.modules.active(Module::Team) {
+impl LegacyPolicy<'_> {
+    pub(crate) fn model_budget(&self, route: &ResolvedRoute) -> Result<(), RequestDenied> {
+        let state = self.0;
+        let team = &state.backend.team;
+        if !self.team_active() {
             return Ok(());
         }
         match route.source {
-            RouteSource::ImplicitNative => self.check_native_budget(state),
+            RouteSource::ImplicitNative => self.native_budget(),
             RouteSource::SubscriptionAccount => {
                 let account = &route.provider.value()["account"];
-                let source = self.subscription_source(state, &route.provider_id, account);
-                self.check_subscription_budget(state, &source, || {
+                let source = team.subscription_source(state, &route.provider_id, account);
+                self.subscription_budget(&source, || {
                     super::subscriptions::stored_identity(
                         &state.backend.configuration.vault,
                         account,
@@ -31,8 +26,9 @@ impl TeamState {
         }
     }
 
-    pub(crate) fn check_native_budget(&self, state: &ServerState) -> Result<(), RequestDenied> {
-        self.check_subscription_budget(state, "codex-native", || {
+    pub(crate) fn native_budget(&self) -> Result<(), RequestDenied> {
+        let state = self.0;
+        self.subscription_budget("codex-native", || {
             let auth =
                 crate::services::accounts::native_auth_document(&state.backend.codex.auth_path)?;
             emp_codex::account_auth_headers(&auth)?;
@@ -40,19 +36,20 @@ impl TeamState {
         })
     }
 
-    pub(crate) fn check_subscription_budget(
+    pub(crate) fn subscription_budget(
         &self,
-        state: &ServerState,
         provider: &str,
         identity: impl FnOnce() -> Option<String>,
     ) -> Result<(), RequestDenied> {
-        let active = state.backend.modules.active(Module::Team);
+        let state = self.0;
+        let team = &state.backend.team;
+        let active = self.team_active();
         if self.shared_subscription(provider) {
-            self.check_route(provider, active, None)?;
+            team.check_route(provider, active, None)?;
         } else {
             let granted = active
                 && identity().is_some_and(|identity| {
-                    self.store.lock().is_ok_and(|store| {
+                    team.store.lock().is_ok_and(|store| {
                         store
                             .as_ref()
                             .is_some_and(|store| store.native_usage_grant(&identity).is_some())
@@ -62,15 +59,17 @@ impl TeamState {
                 return Ok(());
             }
         }
-        self.check_budget(state)
+        self.check_budget()
     }
 
-    fn check_budget(&self, state: &ServerState) -> Result<(), RequestDenied> {
+    fn check_budget(&self) -> Result<(), RequestDenied> {
+        let state = self.0;
+        let team = &state.backend.team;
         let unavailable = |Failure(status, _)| match status {
             401 | 403 => RequestDenied::ShareUnavailable,
             _ => RequestDenied::BudgetUnavailable,
         };
-        let (session, scope) = self
+        let (session, scope) = team
             .store
             .lock()
             .ok()
@@ -80,7 +79,7 @@ impl TeamState {
                 Some((session.clone(), session.scope(&store.device)))
             })
             .ok_or(RequestDenied::BudgetUnavailable)?;
-        while self
+        while team
             .flush_batch(state, &session, &scope)
             .map_err(unavailable)?
         {}
@@ -99,7 +98,7 @@ impl TeamState {
             .limit
             .is_some_and(|limit| active.used.unwrap_or(0) >= limit);
         let kind = active.kind;
-        self.observe_budget(state, &session, budgets);
+        team.observe_budget(state, &session, budgets);
         if reached {
             return Err(RequestDenied::BudgetReached(kind));
         }

@@ -5,7 +5,11 @@ use crate::{
         auth::{constant_time_eq, valid_caller_authorization},
         request::{Request, RequestMethod, RequestSource},
     },
-    modules::identity::{Caller, CallerDelegation},
+    modules::{
+        aero_callback,
+        identity::{Caller, CallerDelegation},
+        legacy_policy, legacy_url,
+    },
     server::run_blocking,
     services::{connection_admission::BusinessToken, updates::RequestPermit},
     util::system_now,
@@ -14,7 +18,6 @@ use axum::{
     extract::{ConnectInfo, FromRequestParts},
     http::request::Parts,
 };
-use emp_modules::Module;
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
@@ -26,30 +29,6 @@ fn proxy_allowed(request: Request<'_>, state: &ServerState, now: f64) -> bool {
         || proxy_identity(request, state, now, None).is_some(),
         |source| source.caller.is_some(),
     )
-}
-
-fn aero_delegation_key<'a>(
-    request: Request<'a>,
-    state: &ServerState,
-    peer: Option<std::net::IpAddr>,
-) -> Option<&'a str> {
-    if !peer.is_some_and(|address| address.is_loopback())
-        || request.header("Origin").is_some()
-        || !same_origin(request, state.port)
-        || request.header_count("Authorization") != 1
-        || !matches!(
-            request.raw_path(),
-            "/v1/responses"
-                | "/v1/responses/compact"
-                | "/v1/images/generations"
-                | "/v1/images/edits"
-                | "/v1/audio/transcriptions"
-                | "/v1/realtime/calls"
-        )
-    {
-        return None;
-    }
-    request.header("Authorization")?.strip_prefix("Bearer ")
 }
 
 #[derive(Clone)]
@@ -65,11 +44,7 @@ pub(crate) enum ConnectionIntake {
 
 impl ConnectionIntake {
     pub(crate) fn accept(state: &ServerState, peer: IpAddr) -> Option<Self> {
-        let callers = &state.backend.aero_callers;
-        if peer.is_loopback()
-            && callers.classifies_callbacks()
-            && let Some(header) = callers.acquire_header()
-        {
+        if let Some(header) = aero_callback(state).callback_head(peer) {
             return Some(Self::CallbackHead(header));
         }
         state
@@ -85,15 +60,7 @@ impl ConnectionIntake {
         state: &ServerState,
         peer: Option<IpAddr>,
     ) -> Option<(BusinessToken, Option<AdmittedCallback>)> {
-        let callback = request
-            .filter(|request| request.method == RequestMethod::Post)
-            .and_then(|request| aero_delegation_key(request, state, peer))
-            .and_then(|key| {
-                state
-                    .backend
-                    .aero_callers
-                    .identify_callback(key, &state.lifecycle.test_hooks)
-            });
+        let callback = request.and_then(|request| aero_callback(state).admit(request, peer));
         if let Some((identity, Some(lease))) = callback {
             drop(self);
             return Some((
@@ -132,21 +99,7 @@ pub(crate) fn proxy_identity(
     let token = request
         .header("Authorization")
         .and_then(|value| value.strip_prefix("Bearer "));
-    let gateway = token
-        .filter(|_| state.backend.modules.active(emp_modules::Module::Gateway))
-        .and_then(|value| {
-            if constant_time_eq(value.as_bytes(), state.backend.gateway_key.as_bytes()) {
-                Some(Caller {
-                    id: "shared".into(),
-                    name: String::new(),
-                })
-            } else {
-                state
-                    .backend
-                    .gateway_clients
-                    .identify(value, &state.backend.modules)
-            }
-        });
+    let gateway = token.and_then(|token| legacy_policy(state).gateway_identity(token));
     if gateway.is_some() && request.header("Origin").is_none() {
         return gateway;
     }
@@ -157,9 +110,8 @@ pub(crate) fn proxy_identity(
     if gateway.is_some() {
         return gateway;
     }
-    let local_decision = matches!(request.raw_path(), "/v1/decisions" | "/v1/systemone")
-        && state.backend.modules.active(emp_modules::Module::Decision)
-        && local_key_matches(token, state);
+    let local_decision =
+        legacy_url(state).allows_local_key(request.raw_path()) && local_key_matches(token, state);
     let local_image = request.method == RequestMethod::Post
         && matches!(
             request.raw_path(),
@@ -222,10 +174,7 @@ pub(crate) fn request_source(
     peer: Option<IpAddr>,
     admitted: Option<CallerDelegation>,
 ) -> RequestSource {
-    let delegation = admitted.or_else(|| {
-        let key = aero_delegation_key(request, state, peer)?;
-        state.backend.aero_callers.identify(key)
-    });
+    let delegation = admitted.or_else(|| aero_callback(state).identify(request, peer));
     let caller = delegation
         .as_ref()
         .map(|delegate| delegate.caller.clone())
@@ -293,43 +242,22 @@ pub(crate) struct RequestAccess {
     pub(crate) permit: Option<Arc<RequestPermit>>,
 }
 
-fn required_module(path: &str) -> Option<Module> {
-    match path {
-        "/v1/decisions"
-        | "/v1/systemone"
-        | "/api/decisions/models"
-        | "/api/decisions/connection" => Some(Module::Decision),
-        "/api/gateway" | "/api/gateway/clients" | "/api/gateway/usage" => Some(Module::Gateway),
-        _ if path.starts_with("/api/team/") => Some(Module::Team),
-        _ => None,
-    }
-}
-
 impl RequestAccess {
     pub(crate) fn require(
         request: Request<'_>,
         state: &ServerState,
         work: Option<&Arc<RequestPermit>>,
     ) -> Result<Self, EntryError> {
-        Self::require_with_module(request, state, required_module(request.raw_path()), work)
+        legacy_url(state).require(request.raw_path())?;
+        Self::permit(request, state, work)
     }
 
-    fn require_with_module(
+    fn permit(
         request: Request<'_>,
         state: &ServerState,
-        module: Option<Module>,
         work: Option<&Arc<RequestPermit>>,
     ) -> Result<Self, EntryError> {
         let path = request.raw_path();
-        if let Some(module) = module
-            && !state.backend.modules.active(module)
-        {
-            return Err(EntryError::Json(
-                404,
-                "This EMP module is not active",
-                Some("module_disabled"),
-            ));
-        }
         if (request.method == RequestMethod::Post && !path.starts_with("/api/updates/"))
             || matches!(
                 request.method,
@@ -367,12 +295,12 @@ impl FromRequestParts<Arc<ServerState>> for RequestAccess {
             .extensions
             .get::<AdmittedCallback>()
             .and_then(|call| call.work.as_ref());
-        let Some(module) = required_module(request.raw_path()) else {
-            return Self::require_with_module(request, state, None, work);
-        };
+        if !legacy_url(state).has_worker_gate(request.raw_path()) {
+            return Self::permit(request, state, work);
+        }
         let raw = raw.clone();
         let state = state.clone();
-        run_blocking(move || Self::require_with_module(raw.request(), &state, Some(module), None))
+        run_blocking(move || Self::require(raw.request(), &state, None))
             .await
             .map_err(|_| EntryError::internal())?
     }

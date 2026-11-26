@@ -35,16 +35,13 @@ pub(super) fn automatic(
         .and_then(|auth| emp_state::validate_auth_json(&auth).ok())
         .and_then(|auth| emp_codex::account_auth_headers(&auth))
         .map(|_| ("@native", native_quota.as_ref(), &Value::Null));
-    let team_active = state.backend.modules.active(emp_modules::Module::Team);
     let mut first_highest_headroom: Option<(&str, Option<f64>)> = None;
     for (id, quota, account) in native.into_iter().chain(imported) {
-        let source = state.backend.team.subscription_source(state, id, account);
+        let source = crate::modules::legacy_policy(state).subscription_source(id, account);
         if limited.contains_key(id)
             || !image_supported(quota)
-            || state
-                .backend
-                .team
-                .check_route(&source, team_active, None)
+            || crate::modules::legacy_policy(state)
+                .subscription_access(&source)
                 .is_err()
         {
             continue;
@@ -99,15 +96,9 @@ pub(super) fn account_route(
                     "The configured image account is disabled, removed or unavailable",
                 )
             })?;
-        let source = state.backend.team.subscription_source(state, id, account);
-        state
-            .backend
-            .team
-            .check_route(
-                &source,
-                state.backend.modules.active(emp_modules::Module::Team),
-                None,
-            )
+        let source = crate::modules::legacy_policy(state).subscription_source(id, account);
+        crate::modules::legacy_policy(state)
+            .subscription_access(&source)
             .map_err(|error| error.public_error(state))?;
         if !image_supported(account.get("quota")) {
             return Err(NativeHttpError::router(

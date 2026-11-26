@@ -117,7 +117,7 @@ pub(super) fn resolve_headers(
                 .ok()
                 .and_then(|auth| {
                     let headers = account_auth_headers(&auth)?;
-                    if state.backend.modules.active(emp_modules::Module::Team) {
+                    if crate::modules::legacy_policy(state).team_active() {
                         native_account = Some(emp_state::accounts::account_auth_identity(&auth));
                     }
                     Some(headers)

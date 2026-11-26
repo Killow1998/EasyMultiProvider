@@ -1,3 +1,7 @@
+use super::runtime::ActiveWorker;
+
+mod callback;
+pub(crate) use callback::aero_callback;
 mod catalog;
 mod http;
 mod websocket;
@@ -10,19 +14,17 @@ use crate::{
     server::ServerHooks,
     services::{
         connection_admission::{BusinessToken, ConnectionSlot},
-        modules::{ActiveWorker, Modules},
+        modules::Modules,
         updates::RequestPermit,
     },
 };
 use emp_modules::{Command, Module};
-pub(crate) use http::{relay, selected_config};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
-pub(crate) use websocket::serve;
 
 pub(crate) struct Endpoint {
     url: String,

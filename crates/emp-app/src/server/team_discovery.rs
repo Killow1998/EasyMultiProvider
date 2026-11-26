@@ -1,4 +1,3 @@
-use emp_modules::team::DiscoveredWorkspace;
 use serde::Deserialize;
 use std::{
     io,
@@ -12,9 +11,9 @@ const QUERY: &[u8] = b"EMP-team-origin-v1";
 const DISCOVERY_WINDOW: Duration = Duration::from_millis(900);
 
 #[derive(Deserialize)]
-struct Announcement {
-    base: String,
-    workspace: String,
+pub(crate) struct Announcement {
+    pub(crate) base: String,
+    pub(crate) workspace: String,
 }
 
 pub(crate) struct AnnouncementSocket(UdpSocket);
@@ -55,7 +54,7 @@ impl AnnouncementSocket {
 
 pub(crate) async fn find_announcements(
     networks: &[(Ipv4Addr, Ipv4Addr)],
-) -> io::Result<Vec<DiscoveredWorkspace>> {
+) -> io::Result<Vec<Announcement>> {
     let socket = AsyncSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
     socket.set_broadcast(true)?;
     for (ip, mask) in networks {
@@ -70,10 +69,7 @@ pub(crate) async fn find_announcements(
                 continue;
             }
             if let Ok(info) = serde_json::from_slice::<Announcement>(&buffer[..size]) {
-                found.push(DiscoveredWorkspace {
-                    base: info.base,
-                    name: info.workspace,
-                });
+                found.push(info);
             }
         }
     })

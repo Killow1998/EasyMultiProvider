@@ -56,8 +56,18 @@ impl Discovery {
             .runtime
             .block_on(find_announcements(&networks))
             .map_err(network_error)?;
-        let workspaces: Vec<DiscoveredWorkspace> =
-            policy(state, Request::Discovery { candidates: found })?;
+        let workspaces: Vec<DiscoveredWorkspace> = policy(
+            state,
+            Request::Discovery {
+                candidates: found
+                    .into_iter()
+                    .map(|info| DiscoveredWorkspace {
+                        base: info.base,
+                        name: info.workspace,
+                    })
+                    .collect(),
+            },
+        )?;
         Ok(json!({"workspaces":workspaces}))
     }
 

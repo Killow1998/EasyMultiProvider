@@ -81,11 +81,13 @@ fn image_credit_uses_the_project_key_and_stops_dispatch_at_the_local_limit() {
     let url = "/v1/images/generations";
     let access = session_header(&server);
     assert!(
-        !server
+        server
             .state
             .backend
             .modules
-            .active(emp_modules::Module::Gateway)
+            .registry
+            .running("gateway")
+            .is_none()
     );
     let timestamp = crate::util::system_now();
     let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));

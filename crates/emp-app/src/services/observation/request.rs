@@ -120,7 +120,7 @@ impl RequestDelivery {
 
 enum FrameEvents {
     Event(EventDelivery),
-    AeroChunk(Vec<EventDelivery>),
+    Chunk(Vec<EventDelivery>),
 }
 
 pub(crate) struct FrameDiagnostics {
@@ -143,7 +143,7 @@ impl FrameDiagnostics {
             FrameEvents::Event(event) => self
                 .delivery
                 .event(&mut facts, event, self.phase, delivered),
-            FrameEvents::AeroChunk(events) => {
+            FrameEvents::Chunk(events) => {
                 facts.written(delivered, false);
                 for event in events {
                     self.delivery
@@ -219,9 +219,9 @@ impl RequestObservation {
     pub(crate) fn errors(&self) -> &crate::services::error_presentation::ErrorPresentation {
         &self.errors
     }
-    pub(crate) fn aero_parent(&mut self) {
+    pub(crate) fn delegated_route(&mut self, route: &str) {
         self.delivery_recorder = None;
-        self.fields["route"] = json!("aero");
+        self.fields["route"] = json!(route);
     }
 
     pub(crate) fn with_delivery_recorder(mut self, recorder: DeliveryRecorder) -> Self {
@@ -398,13 +398,8 @@ impl RequestObservation {
         }
     }
 
-    pub(crate) fn observe_aero_terminal(&mut self, event: &serde_json::Map<String, Value>) {
-        if self.fields["terminal_event_observed"] == true
-            || event
-                .get("type")
-                .and_then(Value::as_str)
-                .and_then(terminal_outcome)
-                .is_none()
+    pub(crate) fn observe_terminal_event(&mut self, event_type: &str) {
+        if self.fields["terminal_event_observed"] == true || terminal_outcome(event_type).is_none()
         {
             return;
         }
@@ -421,7 +416,7 @@ impl RequestObservation {
         );
     }
 
-    pub(crate) fn aero_chunk(
+    pub(crate) fn frame_chunk(
         &self,
         events: Vec<serde_json::Map<String, Value>>,
     ) -> FrameDiagnostics {
@@ -439,7 +434,7 @@ impl RequestObservation {
         FrameDiagnostics {
             delivery: self.delivery.clone(),
             phase: self.phase,
-            events: Some(FrameEvents::AeroChunk(events)),
+            events: Some(FrameEvents::Chunk(events)),
         }
     }
 

@@ -31,8 +31,7 @@ pub(crate) fn execute(request: Request<'_>, body: Value, state: &ServerState) ->
         ("User-Agent".to_owned(), format!("EMP/{VERSION}")),
     ]);
     let mut denied = false;
-    let team = &state.backend.team;
-    let team_active = state.backend.modules.active(emp_modules::Module::Team);
+    let team = crate::modules::legacy_policy(state);
     let credentials = native_subscription_headers(&state.backend.codex.auth_path)
         .map(|headers| (headers, None))
         .or_else(|| {
@@ -43,8 +42,8 @@ pub(crate) fn execute(request: Request<'_>, body: Value, state: &ServerState) ->
                 .filter(|account| account["enabled"] != false)
                 .find_map(|account| {
                     let id = account["id"].as_str().expect("normalized account ID");
-                    let source = team.subscription_source(state, id, account);
-                    if team.check_route(&source, team_active, None).is_err() {
+                    let source = team.subscription_source(id, account);
+                    if team.subscription_access(&source).is_err() {
                         denied = true;
                         return None;
                     }
@@ -60,10 +59,10 @@ pub(crate) fn execute(request: Request<'_>, body: Value, state: &ServerState) ->
         });
     if let Some((credentials, source)) = credentials {
         let budget = match source {
-            Some((source, auth)) => team.check_subscription_budget(state, &source, || {
+            Some((source, auth)) => team.subscription_budget(&source, || {
                 Some(emp_state::accounts::account_auth_identity(&auth))
             }),
-            None => team.check_native_budget(state),
+            None => team.native_budget(),
         };
         if let Err(denial) = budget {
             return super::native_response::error_reply(denial.public_error(state));

@@ -380,11 +380,11 @@ async fn responses_turns(
         let etag = response_catalog_etag(state).unwrap_or_default();
         if websocket.send_json(&serde_json::json!({"type":"codex.response.metadata","headers":{"x-models-etag":etag}})).await.is_err(){return;}
         websocket.observation.phase(Phase::ResolveRoute);
-        if let Some(config) = crate::modules::selected_aero_config(state, &request_body) {
+        let aero = crate::modules::aero_callback(state);
+        if let Some(config) = aero.selected_config(&request_body) {
             let generate = request_body.as_object_mut().unwrap().remove("generate");
             if generate == Some(Value::Bool(false)) {
-                websocket.observation.aero_parent();
-                let result = if state.backend.modules.active(emp_modules::Module::Aero) {
+                let result = if aero.prewarm_enabled(websocket.observation) {
                     websocket.warmup().await
                 } else {
                     websocket
@@ -412,15 +412,15 @@ async fn responses_turns(
                 source: Some(&source),
                 ..request
             };
-            let result = crate::modules::serve_aero_websocket(
-                state,
-                &config,
-                &request_body,
-                (request, &request_headers),
-                &mut websocket,
-                &mut monitor,
-            )
-            .await;
+            let result = aero
+                .serve(
+                    &config,
+                    &request_body,
+                    (request, &request_headers),
+                    &mut websocket,
+                    &mut monitor,
+                )
+                .await;
             let result = control
                 .finish(&mut websocket, &mut native_session.pending_request, result)
                 .await;

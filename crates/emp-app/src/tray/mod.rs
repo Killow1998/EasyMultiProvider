@@ -210,7 +210,8 @@ pub(crate) fn wait(state: Arc<ServerState>) -> bool {
     while !state.lifecycle.shutdown.load(Ordering::Acquire) {
         tray.pump();
         #[cfg(windows)]
-        if let Some((title, message)) = state.backend.team.take_desktop_notice() {
+        if let Some((title, message)) = crate::modules::legacy_policy(&state).take_desktop_notice()
+        {
             tray.notify_budget(&title, &message);
         }
         let revision = state.backend.app_icon.revision.load(Ordering::Acquire);

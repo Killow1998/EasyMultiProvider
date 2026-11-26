@@ -5,17 +5,13 @@ use super::{
     proxy::RequestAccess,
     raw_head,
 };
-use crate::{
-    api::gateway::{GatewayRead, json_reply},
-    app::ServerState,
-    server::run_blocking,
-};
+use crate::{app::ServerState, modules::legacy_url, server::run_blocking};
 use axum::{
     Router,
     extract::{FromRequest, State},
     routing::{MethodFilter, get},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::sync::Arc;
 
 pub(crate) const CLIENTS_PATH: &str = "/api/gateway/clients";
@@ -39,10 +35,9 @@ async fn read(
     request: axum::extract::Request,
 ) -> Result<JsonReply, EntryError> {
     let raw = raw_head(request.extensions())?.clone();
-    let read = GatewayRead::for_path(raw.request().raw_path()).ok_or(EntryError::NotFound)?;
-    run_blocking(move || read.read(raw.request(), &state))
+    run_blocking(move || legacy_url(&state).gateway_read(raw.request()))
         .await
-        .map_err(|_| EntryError::internal())
+        .map_err(|_| EntryError::internal())?
 }
 
 pub(crate) enum GatewayClientWrite {
@@ -74,24 +69,10 @@ impl GatewayClientWrite {
     }
 
     pub(crate) fn execute(self, state: &ServerState) -> JsonReply {
-        let backend = &state.backend;
-        let clients = &backend.gateway_clients;
-        let vault = &backend.configuration.vault;
-        let modules = &backend.modules;
-        let result = match self {
-            Self::Issue { name, replace } => clients
-                .issue(&name, replace.as_deref(), vault, modules)
-                .map(|client| json_reply(&client)),
-            Self::Remove { id } => clients
-                .remove(&id, vault, modules)
-                .map(|()| json_reply(&json!({"ok":true}))),
-        };
-        match result {
-            Ok(reply) => reply,
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-                JsonReply::error(400, &error.to_string(), None)
-            }
-            Err(_) => JsonReply::error(503, "Gateway clients could not be saved", None),
+        let url = legacy_url(state);
+        match self {
+            Self::Issue { name, replace } => url.issue_gateway_client(&name, replace.as_deref()),
+            Self::Remove { id } => url.remove_gateway_client(&id),
         }
     }
 }

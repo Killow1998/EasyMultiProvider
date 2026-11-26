@@ -32,44 +32,58 @@ const SDK_EXPORTS: &[&str] = &[
 const SDK: &[&str] = &["emp_modules"];
 const HOST: &[&str] = &["emp_app", "modules"];
 const HOST_EXPORTS: &[(&str, &str, &str)] = &[
-    ("aero", "Endpoint", "AeroEndpoint"),
     ("aero", "Call", "Call"),
     ("aero", "CallParent", "CallParent"),
     ("aero", "Callers", "Callers"),
-    ("aero", "augment_catalog", "augment_aero_catalog"),
-    ("aero", "augment_public", "augment_aero_public"),
-    ("aero", "relay", "relay_aero"),
-    ("aero", "selected_config", "selected_aero_config"),
-    ("aero", "serve", "serve_aero_websocket"),
-    ("aero", "validate_update", "validate_aero_update"),
-    ("aggregate", "resolve", "resolve_aggregate"),
-    ("decision", "DecisionDiscovery", "DecisionDiscovery"),
-    ("decision", "discover", "discover_decision"),
-    ("decision", "execute", "execute_decision"),
-    ("decision", "validate_headers", "validate_decision_headers"),
+    ("aero", "aero_callback", "aero_callback"),
     ("gateway", "GatewayClients", "GatewayClients"),
-    ("team", "Command", "TeamCommand"),
-    ("team", "Failure", "TeamFailure"),
+    ("policy", "legacy_policy", "legacy_policy"),
+    ("runtime", "legacy_runtime", "legacy_runtime"),
     ("team", "RequestDenied", "TeamRequestDenied"),
     ("team", "TeamState", "TeamState"),
-    ("ui", "entry", "panel_entry"),
-    ("worker", "Worker", "Worker"),
+    ("url", "legacy_url", "legacy_url"),
 ];
-const TRANSITION_FILES: &[&str] = &[
+const ENTRY_FILES: &[&str] = &[
     "crates/emp-app/src/api/compact.rs",
+    "crates/emp-app/src/api/realtime/call.rs",
     "crates/emp-app/src/api/responses.rs",
     "crates/emp-app/src/api/search.rs",
-    "crates/emp-app/src/api/team.rs",
     "crates/emp-app/src/api/websocket.rs",
     "crates/emp-app/src/app.rs",
     "crates/emp-app/src/lifecycle/startup.rs",
+    "crates/emp-app/src/modules/registry.rs",
     "crates/emp-app/src/server/http/catalog.rs",
+    "crates/emp-app/src/server/http/gateway.rs",
     "crates/emp-app/src/server/http/inference.rs",
     "crates/emp-app/src/server/http/migration.rs",
     "crates/emp-app/src/server/http/modules.rs",
     "crates/emp-app/src/server/http/proxy.rs",
     "crates/emp-app/src/server/http/stream.rs",
     "crates/emp-app/src/server/http/team.rs",
+    "crates/emp-app/src/services/accounts.rs",
+    "crates/emp-app/src/services/catalog.rs",
+    "crates/emp-app/src/services/catalog/accounts/pipeline.rs",
+    "crates/emp-app/src/services/catalog/sources.rs",
+    "crates/emp-app/src/services/configuration/publication.rs",
+    "crates/emp-app/src/services/configuration/settings.rs",
+    "crates/emp-app/src/services/migration.rs",
+    "crates/emp-app/src/services/modules.rs",
+    "crates/emp-app/src/services/modules/packages.rs",
+    "crates/emp-app/src/services/native/auth.rs",
+    "crates/emp-app/src/services/native/images.rs",
+    "crates/emp-app/src/services/native/images/routing.rs",
+    "crates/emp-app/src/services/native/images/routing/selection.rs",
+    "crates/emp-app/src/services/native_login/credentials.rs",
+    "crates/emp-app/src/services/quota.rs",
+    "crates/emp-app/src/services/quota/commands.rs",
+    "crates/emp-app/src/services/request_outcome.rs",
+    "crates/emp-app/src/services/request_outcome/recording.rs",
+    "crates/emp-app/src/services/request_preparation.rs",
+    "crates/emp-app/src/tests/module_process_contract/registry.rs",
+    "crates/emp-app/src/tray/mod.rs",
+];
+
+const LEGACY_FILES: &[&str] = &[
     "crates/emp-app/src/server/http/tests.rs",
     "crates/emp-app/src/server/http/tests/catalog_writes.rs",
     "crates/emp-app/src/server/http/tests/drain.rs",
@@ -77,22 +91,9 @@ const TRANSITION_FILES: &[&str] = &[
     "crates/emp-app/src/server/http/tests/lifecycle.rs",
     "crates/emp-app/src/server/http/tests/module_writes.rs",
     "crates/emp-app/src/server/http/tests/team_writes.rs",
-    "crates/emp-app/src/server/team_discovery.rs",
-    "crates/emp-app/src/services/catalog.rs",
-    "crates/emp-app/src/services/configuration/publication.rs",
-    "crates/emp-app/src/services/configuration/settings.rs",
-    "crates/emp-app/src/services/modules.rs",
-    "crates/emp-app/src/services/modules/packages.rs",
-    "crates/emp-app/src/services/native/auth.rs",
-    "crates/emp-app/src/services/native/images/routing.rs",
-    "crates/emp-app/src/services/native/images/routing/selection.rs",
-    "crates/emp-app/src/services/quota.rs",
     "crates/emp-app/src/services/quota/locks_tests.rs",
-    "crates/emp-app/src/services/request_outcome/recording.rs",
-    "crates/emp-app/src/services/request_preparation.rs",
     "crates/emp-app/src/startup_recovery/tests.rs",
     "crates/emp-app/src/tests/catalog_api_contract/routes.rs",
-    "crates/emp-app/src/tests/native_api_contract/images.rs",
     "crates/emp-mod-aggregate/src/lib.rs",
     "crates/emp-mod-aggregate/src/main.rs",
     "crates/emp-mod-decision/src/lib.rs",
@@ -167,7 +168,7 @@ fn forwarded_paths(root: &std::path::Path) -> Result<ForwardedPaths> {
     let mut declarations = Vec::new();
     for path in [SDK_ROOT, HOST_ROOT]
         .into_iter()
-        .chain(TRANSITION_FILES.iter().copied())
+        .chain(ENTRY_FILES.iter().chain(LEGACY_FILES).copied())
     {
         if root.join(path).is_file() {
             let source = super::read(root, path)?;
@@ -238,6 +239,7 @@ fn approved_export(module: &[String], source: &[String], exported_as: &str) -> b
 struct LegacyImports<'source> {
     imports: Imports<'source>,
     crate_name: String,
+    file: &'source str,
     allowed: bool,
     forwarding_entry: bool,
     forwarded: Option<&'source ForwardedPaths>,
@@ -255,11 +257,39 @@ impl<'source> LegacyImports<'source> {
         Self {
             imports: Imports::file(path, &syntax.items),
             crate_name,
-            allowed: forwarding_entry || TRANSITION_FILES.contains(&path),
+            file: path,
+            allowed: forwarding_entry || LEGACY_FILES.contains(&path),
             forwarding_entry,
             forwarded: None,
             declarations: Vec::new(),
             lines: BTreeSet::new(),
+        }
+    }
+
+    fn allowed_entry(&self, source: &[String]) -> bool {
+        if !ENTRY_FILES.contains(&self.file) {
+            return false;
+        }
+        if let Some([name, ..]) = module_tail(source, SDK) {
+            return name == "Module";
+        }
+        match module_tail(source, HOST) {
+            Some([name, ..]) => match name.as_str() {
+                "aero_callback" | "legacy_policy" | "legacy_runtime" | "legacy_url" => true,
+                "legacy_v2" => source.get(HOST.len() + 1..).is_some_and(|tail| {
+                    tail == ["runtime", "ActiveWorker"]
+                        && self.file == "crates/emp-app/src/modules/registry.rs"
+                }),
+                "Callers" | "GatewayClients" | "TeamState" => {
+                    self.file == "crates/emp-app/src/app.rs"
+                }
+                "Call" | "CallParent" => self.file == "crates/emp-app/src/server/http/stream.rs",
+                "TeamRequestDenied" => {
+                    self.file == "crates/emp-app/src/services/request_preparation.rs"
+                }
+                _ => false,
+            },
+            _ => false,
         }
     }
 
@@ -284,6 +314,7 @@ impl<'source> LegacyImports<'source> {
             return;
         };
         if legacy_path(&source, entire_module, forwarded)
+            && (public || !self.allowed_entry(&source))
             && !export.is_some_and(|name| {
                 self.forwarding_entry
                     && approved_export(

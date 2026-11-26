@@ -12,7 +12,7 @@ use crate::{
     },
     app::ServerState,
     http::request::percent_decode,
-    modules::{DecisionDiscovery, discover_decision},
+    modules::legacy_url,
     server::run_blocking,
     services::{
         catalog::{DiscoveryError, ProviderDiscovery, discover, refresh_for_management},
@@ -146,19 +146,19 @@ impl CatalogWriteRoute {
         }
     }
 
-    fn with_body(self, body: &Value) -> Result<CatalogWrite, EntryError> {
+    fn with_body(self, body: Value) -> Result<CatalogWrite, EntryError> {
         Ok(match self {
-            Self::Discover => CatalogWrite::Discover(ProviderDiscovery::parse(body)),
-            Self::DecisionModels => CatalogWrite::DecisionModels(DecisionDiscovery::parse(body)),
+            Self::Discover => CatalogWrite::Discover(ProviderDiscovery::parse(&body)),
+            Self::DecisionModels => CatalogWrite::DecisionModels(body),
             Self::Refresh => CatalogWrite::Refresh,
-            Self::ContextPreference => CatalogWrite::ContextPreference(context_preference(body)),
+            Self::ContextPreference => CatalogWrite::ContextPreference(context_preference(&body)),
             Self::Quota(id) => CatalogWrite::Quota {
                 id,
-                force: force(body)?,
+                force: force(&body)?,
             },
             Self::Balance(id) => CatalogWrite::Balance {
                 id,
-                force: force(body)?,
+                force: force(&body)?,
             },
         })
     }
@@ -166,7 +166,7 @@ impl CatalogWriteRoute {
 
 enum CatalogWrite {
     Discover(Result<ProviderDiscovery, DiscoveryError>),
-    DecisionModels(Result<DecisionDiscovery, DiscoveryError>),
+    DecisionModels(Value),
     Refresh,
     ContextPreference(Result<bool, ChangeError>),
     Quota { id: String, force: bool },
@@ -179,10 +179,7 @@ impl CatalogWrite {
             Self::Discover(operation) => {
                 discovery_reply(discover(request_id, state, operation), router_error_reply)
             }
-            Self::DecisionModels(operation) => discovery_reply(
-                operation.and_then(|operation| discover_decision(state, operation)),
-                router_error_reply,
-            ),
+            Self::DecisionModels(body) => legacy_url(state).decision_models(&body),
             Self::Refresh => match refresh_for_management(request_id, state) {
                 Ok((path, count)) => JsonReply::ok_json(
                     &json!({"status":"ok","catalog_path":path,"model_count":count}),
@@ -241,6 +238,6 @@ impl FromRequest<Arc<ServerState>> for JsonBody<CatalogWrite> {
             .ok_or(EntryError::NotFound)?,
         };
         let JsonBody(body) = JsonBody::<Value>::from_request(request, state).await?;
-        Ok(Self(route.with_body(&body)?))
+        Ok(Self(route.with_body(body)?))
     }
 }

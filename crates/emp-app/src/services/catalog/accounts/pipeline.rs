@@ -313,10 +313,8 @@ pub(in crate::services::catalog) fn catalog_headers(
     account: &Value,
 ) -> Option<BTreeMap<String, String>> {
     let accounts = config["accounts"].as_array()?;
-    let source = state
-        .backend
-        .team
-        .replacement_subscription(state, accounts, account)
+    let source = crate::modules::legacy_policy(state)
+        .replacement_subscription(accounts, account)
         .unwrap_or(account);
     crate::services::accounts::subscription_auth_headers(
         source.as_object()?,

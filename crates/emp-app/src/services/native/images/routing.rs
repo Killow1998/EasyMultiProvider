@@ -96,14 +96,8 @@ impl ImageRoutes {
             .get("X-EMP-Provider")
             .or_else(|| incoming.get("x-emp-provider"))
         {
-            state
-                .backend
-                .team
-                .check_route(
-                    provider_id,
-                    state.backend.modules.active(emp_modules::Module::Team),
-                    None,
-                )
+            crate::modules::legacy_policy(state)
+                .subscription_access(provider_id)
                 .map_err(|error| error.public_error(state))?;
             if config["image_routing"]["mode"] == "credit"
                 && config["image_routing"]["credit"]["provider"] == *provider_id

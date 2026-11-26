@@ -414,7 +414,7 @@ impl ServerHandle {
             crate::services::catalog::request_refresh(&self.state, false);
         }
         self.spawn_worker("emp-team-usage", |state| {
-            crate::modules::TeamState::run(&state);
+            crate::modules::legacy_policy(&state).run_team();
         })?;
         self.spawn_worker("emp-quota-sampler", |state| {
             crate::services::quota::run_sampler(&state);
