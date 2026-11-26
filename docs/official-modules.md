@@ -137,7 +137,7 @@ python3 -B scripts/shadow_frontend/e2e_official_modules.py \
 ### 多设备网关
 
 - `GET /api/gateway`、`GET/POST/DELETE /api/gateway/clients` 和 `GET /api/gateway/usage` 要求同源管理会话。代理入口接受有效的设备 Bearer 密钥，调用归到相应设备。参见 [管理路由](../crates/emp-app/src/server/http/gateway.rs#L21)和[代理身份](../crates/emp-app/src/server/http/proxy.rs#L125)。
-- Core 从 `state/gateway-clients.json` 读取设备 ID、名称和密钥摘要，兼容旧明文列表，写入时使用凭据库加密。共用的本机密钥另存在 `state/gateway-key`。参见 [设备读写](../crates/emp-app/src/modules/legacy_v2/gateway.rs#L98)和[本机密钥](../crates/emp-app/src/app.rs#L217)。
+- Core 从 `state/gateway-clients.json` 读取设备 ID、名称和密钥摘要，兼容旧明文列表，写入时使用凭据库加密。共用的本机密钥另存在 `state/gateway-key`。参见 [设备读写](../crates/emp-app/src/modules/gateway.rs#L143)和[本机密钥](../crates/emp-app/src/app.rs#L217)。
 - 旧版升级时，设备列表非空或设备文件无法读取均视为已有设置。停用关闭设备管理与设备密钥鉴权。更新保留设备身份，卸载保留设备文件和本机密钥。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)和[生命周期操作](../crates/emp-app/src/services/modules.rs#L354)。
 
 ### 聚合路由

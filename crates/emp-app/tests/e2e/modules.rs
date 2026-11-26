@@ -14,7 +14,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, time::Duration};
 #[cfg(target_os = "linux")]
-use std::{path::Path, thread, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    thread,
+    time::Instant,
+};
 
 const OLD_DEVICE_KEY: &str = "old-device-key";
 
@@ -1004,31 +1008,33 @@ const SHARED_GATEWAY_KEY: &str =
 
 fn start_gateway(
     workspace: &Workspace,
-    api2: &BuiltModule,
-    api3: Option<&BuiltModule>,
-) -> ModuleEmp {
+    api2: &mut BuiltModule,
+    api3: Option<&mut BuiltModule>,
+) -> (ModuleEmp, PathBuf) {
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
-    let decision = BuiltModule::current("decision");
+    let (decision, _) = BuiltModule::current("decision").stage_with_start_log(&directory);
+    let (legacy, api2_starts) = api2.stage_with_start_log(&directory);
     let mut installs = json!({
-        "decision":{"enabled":true,"versions":{},"artifact":decision.stage(&directory)},
-        "gateway":{"enabled":true,"versions":{},"artifact":api2.stage(&directory)}
+        "decision":{"enabled":true,"versions":{},"artifact":decision},
+        "gateway":{"enabled":true,"versions":{},"artifact":legacy}
     });
     if let Some(api3) = api3 {
-        installs["gateway"]["by_host_api"] = json!({"3":{"artifact":api3.stage(&directory)}});
+        let (current, _) = api3.stage_with_start_log(&directory);
+        installs["gateway"]["by_host_api"] = json!({"3":{"artifact":current}});
     }
     write_file(&directory.join("modules.json"), &installs.to_string());
     let mut command = workspace.command();
     command.args(workspace.serve_arguments());
-    ModuleEmp::spawn(workspace, command)
+    (ModuleEmp::spawn(workspace, command), api2_starts)
 }
 
 #[test]
 #[ignore = "needs both real Gateway binaries; run cargo xtask module-e2e"]
 fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
-    let api2 = BuiltModule::current("gateway");
-    let api3 = BuiltModule::gateway_api3();
-    for next in [None, Some(&api3)] {
+    for v3 in [false, true] {
+        let mut api2 = BuiltModule::current("gateway");
+        let mut api3 = v3.then(BuiltModule::gateway_api3);
         let routes = Routes::new();
         let workspace = Workspace::new();
         workspace.write_config(gateway_fixture_config(&routes));
@@ -1042,10 +1048,10 @@ fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
                 "digest":format!("{:x}", Sha256::digest(SHARED_GATEWAY_KEY.as_bytes()))}])
             .to_string(),
         );
-        let emp = start_gateway(&workspace, &api2, next);
-        let module = next.unwrap_or(&api2);
+        let (emp, api2_starts) = start_gateway(&workspace, &mut api2, api3.as_mut());
+        let module = api3.as_ref().unwrap_or(&api2);
         let pid = emp.active(module);
-        if next.is_some() {
+        if v3 {
             emp.assert_not_running(&api2);
         }
 
@@ -1091,7 +1097,7 @@ fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
             format!("Bearer {NATIVE_TOKEN}")
         );
         assert_eq!(emp.active(module), pid);
-        if next.is_some() {
+        if v3 {
             emp.assert_not_running(&api2);
         }
 
@@ -1160,6 +1166,9 @@ fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
         assert_ok(&local, "first");
         routes.assert_forwarded("first", "/v1/decisions", "first-decision");
         emp.stop();
+        if v3 {
+            assert_eq!(fs::read_to_string(api2_starts).unwrap(), "");
+        }
     }
 }
 
@@ -1292,9 +1301,9 @@ fn gateway_websocket(emp: &Emp, routes: &Routes, client: &Value) {
 #[test]
 #[ignore = "needs both real Gateway binaries; run cargo xtask module-e2e"]
 fn m02_gateway_api2_and_api3_preserve_a_bad_device_file() {
-    let api2 = BuiltModule::current("gateway");
-    let api3 = BuiltModule::gateway_api3();
-    for next in [None, Some(&api3)] {
+    for v3 in [false, true] {
+        let mut api2 = BuiltModule::current("gateway");
+        let mut api3 = v3.then(BuiltModule::gateway_api3);
         let routes = Routes::new();
         let workspace = routes.configured_workspace("priority");
         let path = workspace.root.join("state/gateway-clients.json");
@@ -1304,7 +1313,7 @@ fn m02_gateway_api2_and_api3_preserve_a_bad_device_file() {
             &workspace.root.join("state/gateway-key"),
             SHARED_GATEWAY_KEY,
         );
-        let emp = start_gateway(&workspace, &api2, next);
+        let (emp, _) = start_gateway(&workspace, &mut api2, api3.as_mut());
         let rejected = || {
             assert_eq!(emp.status("gateway")["error"], "invalid_gateway_clients");
             assert_unavailable(&emp, "gateway", &routes);
