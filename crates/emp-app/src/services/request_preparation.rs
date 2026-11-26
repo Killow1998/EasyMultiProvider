@@ -23,7 +23,7 @@ pub(crate) enum RequestPreparationError {
     Route(RouteResolutionError),
     ModelSnapshotTooLarge,
     MemoryUnavailable(&'static str),
-    TeamAccess(super::team::RequestDenied),
+    TeamAccess(crate::modules::TeamRequestDenied),
 }
 
 #[derive(Clone, Copy)]
@@ -94,7 +94,7 @@ pub(super) fn prepare_with_config(
         );
     }
     let automatic =
-        super::aggregate_routing::resolve(state, &config, request, incoming).or_else(|| {
+        crate::modules::resolve_aggregate(state, &config, request, incoming).or_else(|| {
             match operation {
                 RequestOperation::Responses => resolve_auto_review_route(state, &mut config, model),
                 RequestOperation::Compact | RequestOperation::Images => None,

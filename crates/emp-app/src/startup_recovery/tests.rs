@@ -44,8 +44,7 @@ fn saved_device_keys_use_credential_recovery_without_rotating_the_master_key() {
     fs::write(&path, b"[]").unwrap();
     let config = json!({"providers": [], "accounts": []});
     let vault = open_vault(&config, &state, false).unwrap();
-    let clients =
-        crate::services::gateway_clients::GatewayClients::open(path.clone(), &vault).unwrap();
+    let clients = crate::modules::GatewayClients::open(path.clone(), &vault).unwrap();
     use crate::services::modules::{Modules, Startup};
     let modules =
         Modules::open(state.join("modules"), Startup::Normal, &config, Some(false)).unwrap();
@@ -64,11 +63,11 @@ fn saved_device_keys_use_credential_recovery_without_rotating_the_master_key() {
             FilesystemError::CredentialDecryptFailed
         ))
     ));
-    let error = crate::services::gateway_clients::GatewayClients::open(path.clone(), &wrong)
+    let error = crate::modules::GatewayClients::open(path.clone(), &wrong)
         .err()
         .unwrap();
     assert!(recoverable(&error));
-    let restored = crate::services::gateway_clients::GatewayClients::open(path, &vault).unwrap();
+    let restored = crate::modules::GatewayClients::open(path, &vault).unwrap();
     assert_eq!(
         serde_json::to_value(restored.list()).unwrap()[0]["api_key"],
         saved["api_key"]

@@ -274,12 +274,12 @@ fn build_modules(
                 .stdin(Stdio::null())
                 .output()
                 .map_err(|error| error.to_string())?;
-            let hello: emp_modules::Hello = serde_json::from_slice(&handshake.stdout)
+            let hello: emp_modules::legacy_v2::Hello = serde_json::from_slice(&handshake.stdout)
                 .map_err(|_| format!("Invalid module handshake for {}", module.id()))?;
             if !handshake.status.success()
                 || hello.module != *module
-                || hello.protocol != emp_modules::PROTOCOL
-                || hello.host_api != Some(emp_modules::HOST_API)
+                || hello.protocol != emp_modules::legacy_v2::PROTOCOL
+                || hello.host_api != Some(emp_modules::legacy_v2::HOST_API)
                 || hello.module_version.as_deref().is_none_or(str::is_empty)
                 || legacy_core.is_some_and(|version| hello.version != version)
             {

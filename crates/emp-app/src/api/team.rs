@@ -1,7 +1,7 @@
 use crate::{
     app::ServerState,
+    modules::{TeamCommand as Command, TeamFailure as Failure},
     server::http::error::JsonReply,
-    services::team::{Command, Failure},
 };
 use serde_json::Value;
 

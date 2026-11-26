@@ -22,7 +22,6 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::block_in_place;
 
-mod aero;
 mod claude;
 mod control;
 
@@ -34,9 +33,9 @@ use socket::{Downstream, DownstreamEvent};
 use native_socket::{NativeSession, NativeTurnResult, native_stream_error_value};
 
 /// The downstream sender owns delivery evidence; upstream accounting is separate.
-struct ObservedWebSocket<'a> {
+pub(crate) struct ObservedWebSocket<'a> {
     inner: &'a Downstream,
-    observation: &'a mut RequestObservation,
+    pub(crate) observation: &'a mut RequestObservation,
     control: Option<std::sync::Arc<control::Control>>,
     last_response_id: &'a mut Option<String>,
     codex: bool,
@@ -71,7 +70,10 @@ impl ObservedWebSocket<'_> {
         outcome.observe(event);
         let _ = self.send_json(event).await;
     }
-    async fn send_json(&mut self, event: &Value) -> Result<(), emp_transport::WebSocketError> {
+    pub(crate) async fn send_json(
+        &mut self,
+        event: &Value,
+    ) -> Result<(), emp_transport::WebSocketError> {
         self.send(event, false).await
     }
     async fn send_upstream_json(
@@ -126,7 +128,7 @@ impl ObservedWebSocket<'_> {
         }
         Ok(())
     }
-    fn interrupted(&self) -> bool {
+    pub(crate) fn interrupted(&self) -> bool {
         self.control.as_ref().is_some_and(|control| {
             control
                 .interrupted
@@ -144,7 +146,7 @@ struct Turn {
     scope: (Option<String>, Option<String>),
 }
 
-enum TurnResult {
+pub(crate) enum TurnResult {
     Finished,
     Closed,
 }
@@ -378,7 +380,7 @@ async fn responses_turns(
         let etag = response_catalog_etag(state).unwrap_or_default();
         if websocket.send_json(&serde_json::json!({"type":"codex.response.metadata","headers":{"x-models-etag":etag}})).await.is_err(){return;}
         websocket.observation.phase(Phase::ResolveRoute);
-        if let Some(config) = crate::api::aero::selected_config(state, &request_body) {
+        if let Some(config) = crate::modules::selected_aero_config(state, &request_body) {
             let generate = request_body.as_object_mut().unwrap().remove("generate");
             if generate == Some(Value::Bool(false)) {
                 websocket.observation.aero_parent();
@@ -402,7 +404,7 @@ async fn responses_turns(
             let request_headers = websocket.observation.headers(incoming.clone());
             let (control, mut monitor) = control::TurnControl::start(state, &mut websocket);
             let mut source = request.source.expect("authorized WebSocket caller").clone();
-            source.aero_lease = Some(crate::services::modules::aero::CallLease {
+            source.aero_lease = Some(crate::modules::identity::CallLease {
                 connection: permit.clone(),
                 work: Arc::new(work),
             });
@@ -410,7 +412,7 @@ async fn responses_turns(
                 source: Some(&source),
                 ..request
             };
-            let result = aero::serve(
+            let result = crate::modules::serve_aero_websocket(
                 state,
                 &config,
                 &request_body,

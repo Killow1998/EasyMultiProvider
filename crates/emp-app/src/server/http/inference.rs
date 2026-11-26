@@ -6,12 +6,13 @@ use super::{
     stream::{BodyOutput, InferencePeer, StreamConnection},
 };
 use crate::{
-    api::{compact, decisions, images, responses, search},
+    api::{compact, images, responses, search},
     app::ServerState,
     http::{
         auth::same_origin,
         request::{Request, RequestMethod},
     },
+    modules::{execute_decision, validate_decision_headers},
     server::{connection::ConnectionContext, run_blocking},
     services::observation::request::{Phase, RequestObservation},
     util::system_now,
@@ -117,7 +118,7 @@ impl InferenceRoute {
     ) -> Result<(), HttpReply> {
         require_proxy(request, state, now).map_err(EntryError::reply)?;
         if matches!(self, Self::Decisions) {
-            decisions::validate_headers(request)?;
+            validate_decision_headers(request)?;
         }
         if let Some(observation) = observation {
             if matches!(self, Self::Responses)
@@ -159,7 +160,7 @@ impl InferenceRoute {
                 state,
                 observation.expect("model observation"),
             ),
-            Self::Decisions => decisions::execute(disconnect, request, body, state).into(),
+            Self::Decisions => execute_decision(disconnect, request, body, state).into(),
             Self::Images(operation) => {
                 images::execute(disconnect, request, body, state, operation).into()
             }

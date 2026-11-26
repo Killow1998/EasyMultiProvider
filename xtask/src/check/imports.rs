@@ -158,6 +158,13 @@ impl<'source> Imports<'source> {
                     );
                     continue;
                 }
+                Item::ExternCrate(item) => (
+                    item.rename.as_ref().map_or(&item.ident, |(_, alias)| alias),
+                    Binding::Import {
+                        absolute: true,
+                        segments: vec![item.ident.unraw().to_string()],
+                    },
+                ),
                 Item::Mod(item) => {
                     let Some((_, items)) = &item.content else {
                         continue;

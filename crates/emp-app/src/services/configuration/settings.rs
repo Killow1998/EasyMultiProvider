@@ -40,7 +40,7 @@ pub(crate) fn update(
                 if !state.backend.modules.active(emp_modules::Module::Aero) {
                     return Err(ChangeError::invalid("module_disabled"));
                 }
-                crate::services::modules::aero::validate_update(&current, &updated, || {
+                crate::modules::validate_aero_update(&current, &updated, || {
                     crate::services::catalog::source_catalog(state, &updated)
                 })
                 .map_err(ChangeError::invalid)?;

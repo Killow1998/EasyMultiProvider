@@ -8,11 +8,11 @@ use super::{
 use crate::{
     api::{
         catalog::{self, discovery_reply},
-        decisions::{self, DecisionDiscovery},
         provider_quota, router_error_reply,
     },
     app::ServerState,
     http::request::percent_decode,
+    modules::{DecisionDiscovery, discover_decision},
     server::run_blocking,
     services::{
         catalog::{DiscoveryError, ProviderDiscovery, discover, refresh_for_management},
@@ -180,7 +180,7 @@ impl CatalogWrite {
                 discovery_reply(discover(request_id, state, operation), router_error_reply)
             }
             Self::DecisionModels(operation) => discovery_reply(
-                operation.and_then(|operation| decisions::discover(state, operation)),
+                operation.and_then(|operation| discover_decision(state, operation)),
                 router_error_reply,
             ),
             Self::Refresh => match refresh_for_management(request_id, state) {

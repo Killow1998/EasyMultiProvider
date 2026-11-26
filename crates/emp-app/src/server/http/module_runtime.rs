@@ -7,13 +7,12 @@ use super::{
 use crate::{
     app::ServerState,
     http::request::{module_runtime_target, request_body_timeout},
-    modules::{process::DataEndpoint, registry::HttpRoute},
+    modules::{identity::CallerDelegation, process::DataEndpoint, registry::HttpRoute},
     server::{
         connection::{ConnectionContext, ForwardCancellation, wait_for_read_close},
         head::RawRequestHead,
         run_blocking,
     },
-    services::modules::aero::CallerDelegation,
     util::system_now,
 };
 use axum::{

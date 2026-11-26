@@ -4,6 +4,7 @@ mod ci_profiles;
 mod comments;
 mod doc_links;
 mod imports;
+mod legacy_v2_imports;
 mod module_paths;
 mod modules;
 mod production_sockets;
@@ -37,6 +38,7 @@ const RULES: &[&str] = &[
     "doc-links",
     "docs-prose",
     "domain-purity",
+    "legacy-v2-imports",
     "module-path-extension",
     "module-paths",
     "module-sdk-deps",
@@ -140,6 +142,7 @@ fn check_files(
         let scopes = test_scopes.get(path);
         if let Ok(source) = source {
             single_http_driver(path, source, errors);
+            legacy_v2_imports::check(path, source, errors)?;
             production_sockets::check(path, source, scopes, errors)?;
             test_drop::check(path, source, scopes, errors)?;
             test_http_chunked::check(path, source, scopes, errors)?;

@@ -725,7 +725,7 @@ fn team_upstream_401_clears_the_persisted_session_and_refreshes_the_catalog() {
         {
             let state = &fixture.server.state;
             let config = state.backend.configuration.read().unwrap();
-            let reopened = crate::services::team::TeamState::open(
+            let reopened = crate::modules::TeamState::open(
                 fixture.directory.path().join(PROFILE),
                 &state.backend.configuration.vault,
                 &config,

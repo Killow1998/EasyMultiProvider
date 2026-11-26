@@ -5,11 +5,9 @@ use crate::{
         auth::{constant_time_eq, valid_caller_authorization},
         request::{Request, RequestMethod, RequestSource},
     },
+    modules::identity::{Caller, CallerDelegation},
     server::run_blocking,
-    services::{
-        connection_admission::BusinessToken, gateway_clients::Caller,
-        modules::aero::CallerDelegation, updates::RequestPermit,
-    },
+    services::{connection_admission::BusinessToken, updates::RequestPermit},
     util::system_now,
 };
 use axum::{
@@ -127,7 +125,7 @@ pub(crate) fn proxy_identity(
     state: &ServerState,
     now: f64,
     peer: Option<std::net::IpAddr>,
-) -> Option<crate::services::gateway_clients::Caller> {
+) -> Option<Caller> {
     if request.header_count("Authorization") > 1 {
         return None;
     }

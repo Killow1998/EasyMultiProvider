@@ -85,7 +85,7 @@ impl Deref for ConfigurationRead<'_> {
     }
 }
 
-pub(super) struct ConfigurationEdit<'a> {
+pub(crate) struct ConfigurationEdit<'a> {
     current: ConfigurationRead<'a>,
     store: &'a ConfigurationState,
 }
@@ -129,7 +129,7 @@ impl ConfigurationState {
         Ok(())
     }
 
-    pub(super) fn edit(&self) -> Result<ConfigurationEdit<'_>, ()> {
+    pub(crate) fn edit(&self) -> Result<ConfigurationEdit<'_>, ()> {
         Ok(ConfigurationEdit {
             current: self.read()?,
             store: self,
@@ -166,7 +166,7 @@ impl ConfigurationEdit<'_> {
 
     /// Include derived files in the same transaction, using normalized saved
     /// configuration. Failed persistence or derived writes leave memory intact.
-    pub(super) fn commit_with<T>(
+    pub(crate) fn commit_with<T>(
         &mut self,
         candidate: &Value,
         derived: impl FnOnce(&Value, &mut FileTransaction) -> Result<T, ConfigError>,

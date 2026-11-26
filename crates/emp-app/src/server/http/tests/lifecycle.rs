@@ -289,8 +289,8 @@ fn wrong_methods_keep_status_before_and_during_update_drain() {
 #[test]
 fn idle_delegated_websocket_does_not_hold_parent_update_lease() {
     use crate::{
+        modules::{CallParent, identity::CallLease},
         server::raw_tcp::RawClient,
-        services::modules::aero::{CallLease, CallParent},
     };
 
     {

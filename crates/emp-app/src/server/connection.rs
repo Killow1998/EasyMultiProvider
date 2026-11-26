@@ -20,10 +20,12 @@ use crate::{
         MAX_HEADER_BYTES, REQUEST_HEAD_DEADLINE, RequestMethod, RequestMethods,
         module_runtime_target,
     },
-    modules::callbacks::{AdmittedOperation, OperationRef},
+    modules::{
+        callbacks::{AdmittedOperation, OperationRef},
+        identity::CallLease,
+    },
     services::{
         connection_admission::{BusinessToken, ConnectionSlot},
-        modules::aero::CallLease,
         observation::http::HttpObservation,
     },
 };

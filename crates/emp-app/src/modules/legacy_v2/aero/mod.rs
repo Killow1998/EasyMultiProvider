@@ -1,28 +1,32 @@
 mod catalog;
+mod http;
+mod websocket;
 
 pub(crate) use catalog::{augment_catalog, augment_public, validate_update};
 
-use super::{ActiveWorker, Modules};
 use crate::{
     app::ServerState,
+    modules::identity::{CallLease, Caller, CallerDelegation},
     server::ServerHooks,
     services::{
         connection_admission::{BusinessToken, ConnectionSlot},
-        gateway_clients::Caller,
+        modules::{ActiveWorker, Modules},
         updates::RequestPermit,
     },
 };
 use emp_modules::{Command, Module};
+pub(crate) use http::{relay, selected_config};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
+pub(crate) use websocket::serve;
 
-pub(super) struct Endpoint {
-    pub(crate) url: String,
-    pub(crate) inbound_key: String,
+pub(crate) struct Endpoint {
+    url: String,
+    inbound_key: String,
     profiles: Value,
 }
 
@@ -42,21 +46,9 @@ impl Default for Callers {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct CallLease {
-    pub(crate) connection: Arc<ConnectionSlot>,
-    pub(crate) work: Arc<RequestPermit>,
-}
-
 pub(crate) struct CallbackLease {
     pub(crate) business: BusinessToken,
     pub(crate) work: Arc<RequestPermit>,
-}
-
-#[derive(Clone)]
-pub(crate) struct CallerDelegation {
-    pub(crate) caller: Caller,
-    pub(crate) authorization: Option<String>,
 }
 
 pub(crate) enum CallParent {
@@ -156,14 +148,14 @@ impl Drop for Call {
     }
 }
 
-pub(crate) fn route_name(profile: &Value) -> String {
+fn route_name(profile: &Value) -> String {
     format!(
         "aero/{}",
         profile["name"].as_str().expect("normalized aero name")
     )
 }
 
-pub(crate) fn profile<'a>(config: &'a Value, model: &str) -> Option<&'a Value> {
+fn profile<'a>(config: &'a Value, model: &str) -> Option<&'a Value> {
     let matches =
         |route: &str| route == model || emp_state::config::client_model_id(route).as_ref() == model;
     let profile = config["aero_profiles"].as_array()?.iter().find(|profile| {
@@ -185,14 +177,14 @@ pub(crate) fn profile<'a>(config: &'a Value, model: &str) -> Option<&'a Value> {
     .then_some(profile)
 }
 
-pub(crate) struct Relay {
-    pub(crate) url: String,
-    pub(crate) inbound_key: String,
+struct Relay {
+    url: String,
+    inbound_key: String,
     _worker: Arc<ActiveWorker>,
 }
 
 impl Modules {
-    pub(crate) fn aero(&self, state: &ServerState, config: &Value) -> Result<Relay, String> {
+    fn aero(&self, state: &ServerState, config: &Value) -> Result<Relay, String> {
         let worker = self.worker(Module::Aero).ok_or("module_disabled")?;
         let mut endpoint = worker.aero.lock().map_err(|_| "module_unavailable")?;
         let mut profiles = BTreeMap::new();

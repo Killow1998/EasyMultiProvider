@@ -8,8 +8,8 @@ use super::{
 use crate::{
     api::team,
     app::ServerState,
+    modules::TeamCommand as Command,
     server::{connection::ConnectionContext, run_blocking},
-    services::team::Command,
 };
 use axum::{
     Extension, Router,

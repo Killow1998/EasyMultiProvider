@@ -1,6 +1,6 @@
+use super::super::{Failure, Result};
 use super::{plan, stored_auth, subscription};
-use crate::services::team::{Failure, Result};
-use crate::{app::ServerState, services::native_login::retained::Selection};
+use crate::{app::ServerState, services::native_login::RetainedSelection as Selection};
 use emp_modules::workspace::{NATIVE_SHARE, SharePayload, SubscriptionSnapshot};
 use serde_json::{Value, json};
 
@@ -93,7 +93,7 @@ fn upload_source(state: &ServerState) -> Result<Upload> {
     })
 }
 
-pub(in crate::services::team) fn upload_details(state: &ServerState) -> Result<Value> {
+pub(in crate::modules::legacy_v2::team) fn upload_details(state: &ServerState) -> Result<Value> {
     Ok(match upload_source(state)? {
         Upload::Native(snapshot) => {
             json!({"source":{"id":null,"name":"Native · Codex","plan":snapshot.plan}})
@@ -106,7 +106,7 @@ pub(in crate::services::team) fn upload_details(state: &ServerState) -> Result<V
     })
 }
 
-pub(in crate::services::team) fn publish(
+pub(in crate::modules::legacy_v2::team) fn publish(
     state: &ServerState,
     account_id: Result<Option<String>>,
 ) -> Result<SharePayload> {

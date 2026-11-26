@@ -1,14 +1,17 @@
 //! Resolve a conversation's source before authentication or history preparation.
-use crate::app::ServerState;
+use crate::{
+    app::ServerState,
+    services::{accounts, catalog, current_headroom},
+};
 use emp_domain::{ResolvedRoute, RouteResolutionError, RouteSource, resolve_route};
 use emp_modules::{
     Command, Module,
-    aggregate::{BindingPlan, Candidate, Policy, Request, Source},
+    legacy_v2::aggregate::{BindingPlan, Candidate, Policy, Request, Source},
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn resolve(
+pub(crate) fn resolve(
     state: &ServerState,
     config: &Value,
     body: &serde_json::Map<String, Value>,
@@ -56,7 +59,7 @@ pub(super) fn resolve(
         for source in group["sources"].as_array().expect("normalized sources") {
             let source = source.as_str().expect("normalized source");
             let Ok(route) = resolve_route(config, source, |config, slug, account| {
-                super::catalog::subscription_model(state, config, slug, account)
+                catalog::subscription_model(state, config, slug, account)
             }) else {
                 continue;
             };
@@ -70,8 +73,7 @@ pub(super) fn resolve(
             }
             let (owner, quota, source) = match route.source {
                 RouteSource::ImplicitNative => {
-                    let Some(auth) =
-                        super::accounts::native_auth_document(&state.backend.codex.auth_path)
+                    let Some(auth) = accounts::native_auth_document(&state.backend.codex.auth_path)
                     else {
                         continue;
                     };
@@ -146,7 +148,7 @@ pub(super) fn resolve(
                 owner_id,
                 source,
                 cooling_down: cooling.contains(&owner),
-                headroom: super::subscription_quota::current_headroom(quota),
+                headroom: current_headroom(quota),
                 subscription_plan: quota
                     .and_then(|quota| quota["plan_type"].as_str())
                     .map(str::to_owned),
@@ -193,7 +195,7 @@ pub(super) fn resolve(
         let mut model = route.model.value().clone();
         model.insert("_emp_aggregate_source".into(), json!(source));
         model.insert("_emp_aggregate_owner".into(), json!(owner));
-        if let Some(entry) = super::catalog::server_catalog(state, config)["models"]
+        if let Some(entry) = catalog::server_catalog(state, config)["models"]
             .as_array()
             .into_iter()
             .flatten()

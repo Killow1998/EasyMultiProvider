@@ -1,9 +1,6 @@
-pub(crate) mod aero;
 mod packages;
-mod ui;
-mod worker;
 
-use crate::modules::registry::ModuleRegistry;
+use crate::modules::{AeroEndpoint, Worker, panel_entry, registry::ModuleRegistry};
 use emp_modules::{Command, Module};
 use emp_updater::{manager::UpdateManager, release::module_version as module_version_rank};
 use packages::{Artifact, Install, Installs, Packages, release_channel};
@@ -17,7 +14,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use worker::Worker;
 
 const MODULE_UPDATE_ROLLED_BACK: &str = "module_update_rolled_back";
 
@@ -38,10 +34,10 @@ struct Runtime {
     draining: Option<Arc<AtomicBool>>,
 }
 
-struct ActiveWorker {
+pub(crate) struct ActiveWorker {
     artifact: Artifact,
     process: Mutex<Option<Worker>>,
-    aero: Mutex<Option<aero::Endpoint>>,
+    pub(crate) aero: Mutex<Option<AeroEndpoint>>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -56,7 +52,7 @@ impl Drop for ActiveWorker {
 }
 
 impl ActiveWorker {
-    fn call(&self, command: &Command) -> Result<Value, String> {
+    pub(crate) fn call(&self, command: &Command) -> Result<Value, String> {
         let mut process = self.process.lock().map_err(|_| "module_unavailable")?;
         match process.as_mut().ok_or("module_unavailable")?.call(command) {
             Ok(result) => result,
@@ -241,7 +237,7 @@ impl Modules {
         }
     }
 
-    fn worker(&self, module: Module) -> Option<Arc<ActiveWorker>> {
+    pub(crate) fn worker(&self, module: Module) -> Option<Arc<ActiveWorker>> {
         self.runtime[&module].lock().ok()?.active()
     }
 
@@ -321,7 +317,7 @@ impl Modules {
                     .or(rolled_back.then_some(MODULE_UPDATE_ROLLED_BACK));
                 json!({
                     "id":module,
-                    "ui":ui::entry(module),
+                    "ui":panel_entry(module),
                     "version":module.version(),
                     "installed_version":installed_version,
                     "active_version": artifact.map(|artifact| &artifact.version),
@@ -559,8 +555,8 @@ mod tests {
             "module": "team",
             "version": version,
             "module_version": version,
-            "protocol": emp_modules::PROTOCOL,
-            "host_api": emp_modules::HOST_API,
+            "protocol": emp_modules::legacy_v2::PROTOCOL,
+            "host_api": emp_modules::legacy_v2::HOST_API,
         });
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' '{hello}'\nwhile read -r request; do\n\

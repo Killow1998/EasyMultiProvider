@@ -2,7 +2,7 @@ use emp_modules::Module;
 use serde::Serialize;
 
 #[derive(Serialize)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
     copy_key: &'static str,
     icon: &'static str,
     toolbar: Option<Toolbar>,
@@ -18,7 +18,7 @@ struct Toolbar {
     icon: &'static str,
 }
 
-pub(super) fn entry(module: Module) -> Entry {
+pub(crate) fn entry(module: Module) -> Entry {
     let (copy_key, icon, toolbar, factory) = match module {
         Module::Decision => (
             "modules.decision_api",

@@ -1,12 +1,12 @@
+use super::{Relay, profile};
 use crate::{
     app::ServerState,
     http::request::Request,
+    modules::identity::{CallLease, Caller},
     server::http::stream::BodyOutput,
     server::http::{error::HttpReply, inference::InferenceOutcome},
     services::{
         disconnect::{DisconnectMonitor, DisconnectRace},
-        gateway_clients::Caller,
-        modules::aero::{CallLease, Relay},
         observation::request::{Phase, RequestObservation},
     },
 };
@@ -15,12 +15,12 @@ use emp_transport::{HttpMethod, HttpResponse, SseFrame, SseJsonParser};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub(super) fn selected_config(state: &ServerState, body: &Value) -> Option<Value> {
+pub(crate) fn selected_config(state: &ServerState, body: &Value) -> Option<Value> {
     let model = body["model"]
         .as_str()
         .filter(|model| model.starts_with("aero/"))?;
     let config = state.backend.configuration.snapshot().ok()?;
-    crate::services::modules::aero::profile(&config, model)?;
+    profile(&config, model)?;
     Some(config)
 }
 
@@ -31,7 +31,7 @@ pub(super) enum RelayError {
 }
 
 impl RelayError {
-    pub(super) fn unavailable() -> Self {
+    fn unavailable() -> Self {
         Self::Request(
             503,
             "aero_runtime_unavailable",
@@ -91,10 +91,7 @@ pub(crate) fn relay(
         Ok(upstream) => upstream,
         Err(RelayError::Disconnected) => return InferenceOutcome::NoBufferedReply,
         Err(RelayError::History(error)) => {
-            return InferenceOutcome::Buffered(crate::api::history_response::history_http_error(
-                &error,
-                observation,
-            ));
+            return InferenceOutcome::Buffered(crate::api::history_http_error(&error, observation));
         }
         Err(RelayError::Request(status, code, message)) => {
             return InferenceOutcome::Buffered(HttpReply::error(status, message, Some(code)));
@@ -227,7 +224,7 @@ pub(super) async fn open(
     let caller = request
         .source
         .and_then(|source| source.caller.clone())
-        .unwrap_or_else(|| crate::services::gateway_clients::Caller {
+        .unwrap_or_else(|| Caller {
             id: "local".into(),
             name: String::new(),
         });

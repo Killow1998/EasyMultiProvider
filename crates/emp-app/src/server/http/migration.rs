@@ -323,7 +323,7 @@ impl FromRequest<Arc<ServerState>> for JsonBody<MigrationRequest> {
 
 fn check_permission(state: &ServerState) -> Result<(), HttpReply> {
     state.backend.team.check_migration(state).map_err(
-        |crate::services::team::Failure(status, code)| {
+        |crate::modules::TeamFailure(status, code)| {
             let message = if code == "workspace_migration_permission_required" {
                 "Service migration requires a team administrator"
             } else {

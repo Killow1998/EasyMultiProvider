@@ -13,11 +13,11 @@ use super::{
 use crate::server::raw_tcp::wire_timeout;
 use crate::{
     lifecycle::ServerHandle as RunningServer,
+    modules::identity::Caller,
     server::{
         ServerHandle,
         tests::{LOOPBACK, admission},
     },
-    services::gateway_clients::Caller,
     util::system_now,
 };
 use axum::{
@@ -708,7 +708,7 @@ fn install_worker_fixture(
     panel: &str,
     handler: &str,
 ) -> String {
-    use emp_modules::{HOST_API, Hello, PROTOCOL, Reply};
+    use emp_modules::legacy_v2::{HOST_API, Hello, PROTOCOL, Reply};
     use sha2::{Digest, Sha256};
     use std::{fs, os::unix::fs::PermissionsExt};
 
@@ -1872,7 +1872,7 @@ fn proxy_identity_rebuilds_headers_and_requires_live_delegation() {
                 },
                 Some("Bearer restored".into()),
                 None,
-                || crate::services::modules::aero::CallParent::Connection(parent.slot().clone()),
+                || crate::modules::CallParent::Connection(parent.slot().clone()),
             )
             .unwrap();
         drop(parent);

@@ -9,7 +9,7 @@ use std::{
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub(in crate::services) enum Selection {
+pub(crate) enum Selection {
     Kept {
         account_id: String,
         identity: String,
@@ -35,7 +35,7 @@ impl Selection {
         }
     }
 
-    pub(in crate::services) fn load(state: &ServerState) -> io::Result<Option<Self>> {
+    pub(crate) fn load(state: &ServerState) -> io::Result<Option<Self>> {
         match emp_state::filesystem::read_file_limited(&path(state), 4096) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map(Some)
@@ -45,10 +45,7 @@ impl Selection {
         }
     }
 
-    pub(in crate::services) fn save(
-        &self,
-        state: &ServerState,
-    ) -> Result<(), emp_state::FilesystemError> {
+    pub(crate) fn save(&self, state: &ServerState) -> Result<(), emp_state::FilesystemError> {
         emp_state::atomic_write_private_state(
             &path(state),
             &serde_json::to_vec(self).expect("retained account reference"),

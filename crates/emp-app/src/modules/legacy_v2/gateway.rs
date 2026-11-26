@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{io, path::PathBuf, sync::Mutex};
 
-use super::modules::Modules;
-pub(crate) use emp_modules::gateway::Caller;
+use crate::{modules::identity::Caller, services::modules::Modules};
 
 #[derive(Serialize)]
 pub(crate) struct ListedClient {

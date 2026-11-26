@@ -387,7 +387,7 @@ pub(crate) struct ConnectionSlot {
 }
 
 impl ConnectionSlot {
-    pub(in crate::services) fn with_admission<T>(&self, handoff: impl FnOnce() -> T) -> T {
+    pub(crate) fn with_admission<T>(&self, handoff: impl FnOnce() -> T) -> T {
         let _state = self
             .pool
             .state

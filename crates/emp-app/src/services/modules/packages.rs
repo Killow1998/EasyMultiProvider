@@ -1,5 +1,5 @@
-use super::worker::Worker;
-use emp_modules::Module;
+use crate::modules::Worker;
+use emp_modules::{Module, legacy_v2::HOST_API};
 use emp_updater::{manager::UpdateManager, release::module_version as module_version_rank};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -92,7 +92,7 @@ impl Install {
 pub(super) type Installs = BTreeMap<Module, Install>;
 
 pub(super) fn release_channel(module: Module) -> String {
-    format!("emp-mod-{}-api{}-v", module.id(), emp_modules::HOST_API)
+    format!("emp-mod-{}-api{}-v", module.id(), HOST_API)
 }
 
 fn is_artifact_digest(digest: &str) -> bool {

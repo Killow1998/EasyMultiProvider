@@ -1,8 +1,6 @@
 pub(crate) mod accounts;
-pub(crate) mod aero;
 pub(crate) mod catalog;
 pub(crate) mod compact;
-pub(crate) mod decisions;
 pub(crate) mod gateway;
 pub(crate) mod images;
 pub(crate) mod inspection;
@@ -27,6 +25,7 @@ pub(crate) mod usage;
 mod claude_response;
 mod claude_stream;
 mod failure_response;
-pub(crate) use failure_response::router_error_reply;
+pub(crate) use failure_response::{emp_websocket_error, router_error_reply};
 mod history_response;
+pub(crate) use history_response::{history_http_error, history_stream_error};
 mod native_response;

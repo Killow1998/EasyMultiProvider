@@ -1,16 +1,20 @@
-use super::{ObservedWebSocket, TurnResult};
-use crate::api::aero::{RelayError, await_module, open};
-use crate::api::failure_response::emp_websocket_error;
-use crate::api::history_response::history_stream_error;
+use super::{
+    CallParent,
+    http::{RelayError, await_module, open},
+};
+use crate::api::{
+    emp_websocket_error, history_stream_error,
+    websocket::{ObservedWebSocket, TurnResult},
+};
 use crate::app::ServerState;
 use crate::http::request::Request;
 use crate::services::disconnect::{DisconnectMonitor, DisconnectRace};
-use crate::services::{events::terminal_stream_event, modules::aero::CallParent};
+use crate::services::events::terminal_stream_event;
 use emp_transport::SseJsonParser;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub(super) async fn serve(
+pub(crate) async fn serve(
     state: &ServerState,
     config: &Value,
     body: &Value,

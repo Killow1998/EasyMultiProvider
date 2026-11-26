@@ -26,7 +26,7 @@ fn replacement_quota_refresh_waits_in_migration_lock_order() {
     let team = emp_modules::Module::Team;
     let hello = json!({
         "module":team,"version":crate::VERSION,"module_version":team.version(),
-        "protocol":emp_modules::PROTOCOL,"host_api":emp_modules::HOST_API,
+        "protocol":emp_modules::legacy_v2::PROTOCOL,"host_api":emp_modules::legacy_v2::HOST_API,
     });
     let worker = format!(
         "#!/bin/sh\nprintf '%s\\n' '{}'\nwhile read -r line; do printf '%s\\n' '{{\"value\":\"panel\",\"error\":null}}'; done\n",

@@ -1,4 +1,7 @@
-use emp_modules::{Command, Hello, Module, Reply};
+use emp_modules::{
+    Command, Module,
+    legacy_v2::{HOST_API, Hello, PROTOCOL, Reply},
+};
 use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -10,21 +13,21 @@ use std::{
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) struct Worker {
+pub(crate) struct Worker {
     module: Module,
-    pub(super) module_version: String,
-    pub(super) panel: String,
+    pub(crate) module_version: String,
+    pub(crate) panel: String,
     child: Child,
     commands: Option<SyncSender<Vec<u8>>>,
     replies: Receiver<Vec<u8>>,
 }
 
 impl Worker {
-    pub(super) fn is_running(&mut self) -> bool {
+    pub(crate) fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    pub(super) fn open(path: &Path, module: Module) -> Result<Self, &'static str> {
+    pub(crate) fn open(path: &Path, module: Module) -> Result<Self, &'static str> {
         let mut process = Process::new(path);
         #[cfg(windows)]
         {
@@ -76,9 +79,7 @@ impl Worker {
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "module_start_failed")?;
         let hello: Hello = serde_json::from_slice(&line).map_err(|_| "invalid_module_handshake")?;
-        if hello.module != module
-            || hello.protocol != emp_modules::PROTOCOL
-            || hello.host_api != Some(emp_modules::HOST_API)
+        if hello.module != module || hello.protocol != PROTOCOL || hello.host_api != Some(HOST_API)
         {
             return Err("incompatible_module");
         }
@@ -96,7 +97,7 @@ impl Worker {
         Ok(worker)
     }
 
-    pub(super) fn call(
+    pub(crate) fn call(
         &mut self,
         command: &Command,
     ) -> Result<Result<Value, String>, &'static str> {

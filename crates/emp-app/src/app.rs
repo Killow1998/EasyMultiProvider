@@ -66,10 +66,10 @@ impl ServerState {
 pub(crate) struct BackendState {
     pub(crate) history_summaries: emp_context::context::SummaryCache,
     pub(crate) modules: Arc<crate::services::modules::Modules>,
-    pub(crate) team: crate::services::team::TeamState,
-    pub(crate) aero_callers: crate::services::modules::aero::Callers,
+    pub(crate) team: crate::modules::TeamState,
+    pub(crate) aero_callers: crate::modules::Callers,
     pub(crate) gateway_key: String,
-    pub(crate) gateway_clients: crate::services::gateway_clients::GatewayClients,
+    pub(crate) gateway_clients: crate::modules::GatewayClients,
     pub(crate) claude_turns: crate::services::claude_cli::tui::TurnPool,
     pub(crate) configuration: ConfigurationState,
     pub(crate) transport: TransportState,
@@ -192,8 +192,7 @@ impl BackendState {
         let management_events =
             Arc::new(crate::services::management_events::ManagementEvents::default());
         let gateway_path = state_root.join("gateway-clients.json");
-        let gateway_clients =
-            crate::services::gateway_clients::GatewayClients::open(gateway_path.clone(), &vault);
+        let gateway_clients = crate::modules::GatewayClients::open(gateway_path.clone(), &vault);
         let modules = crate::services::modules::Modules::open(
             state_root.join("modules"),
             updating,
@@ -208,7 +207,7 @@ impl BackendState {
             Ok(clients) => clients,
             Err(AppError::Filesystem(emp_state::FilesystemError::InvalidJson)) => {
                 modules.mark_unavailable(emp_modules::Module::Gateway, "invalid_gateway_clients");
-                crate::services::gateway_clients::GatewayClients::empty(gateway_path)
+                crate::modules::GatewayClients::empty(gateway_path)
             }
             Err(error) => return Err(error),
         };
@@ -216,7 +215,7 @@ impl BackendState {
             history_summaries: Default::default(),
             modules: Arc::new(modules),
             aero_callers: Default::default(),
-            team: crate::services::team::TeamState::open(
+            team: crate::modules::TeamState::open(
                 state_root.join("team-profile.json"),
                 &vault,
                 &config,

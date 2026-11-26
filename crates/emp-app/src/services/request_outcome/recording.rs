@@ -1,11 +1,11 @@
 use super::RequestOutcome;
+use crate::modules::TeamState;
 use crate::services::{
     activity::ActivityService,
     auto_review::ReviewState,
     management_events::ManagementEvents,
     memory_routing::{self, MemoryStatus},
     observation::diagnostics::Diagnostics,
-    team::TeamState,
     usage::UsageState,
 };
 use serde_json::json;

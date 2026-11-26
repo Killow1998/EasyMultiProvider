@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 mod credentials;
 pub(super) mod retained;
+pub(crate) use retained::Selection as RetainedSelection;
 
 #[derive(Default)]
 pub(crate) struct LoginSession(Mutex<LoginState>);

@@ -1,6 +1,6 @@
 use super::{ConnectionAdmission, ServerMode, transport::ConnectionIo};
+use crate::modules::{identity::Caller, registry::ActiveModule};
 use crate::services::observation::http::HttpObservation;
-use crate::{modules::registry::ActiveModule, services::gateway_clients::Caller};
 use axum::body::Bytes;
 use emp_storage::diagnostics::Journal;
 use std::{

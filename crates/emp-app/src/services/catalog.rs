@@ -57,7 +57,7 @@ pub(crate) fn client_catalog(state: &ServerState, config: &Value) -> Value {
 pub(crate) fn server_catalog(state: &ServerState, config: &Value) -> Value {
     let mut catalog = source_catalog(state, config);
     if state.backend.modules.active(emp_modules::Module::Aero) {
-        super::modules::aero::augment_catalog(config, &mut catalog);
+        crate::modules::augment_aero_catalog(config, &mut catalog);
     }
     catalog
 }
@@ -101,7 +101,7 @@ pub(crate) fn public_configuration(state: &ServerState, config: &Value) -> Value
             .get("aero_profiles")
             .cloned()
             .unwrap_or(serde_json::json!([]));
-        super::modules::aero::augment_public(config, &mut public);
+        crate::modules::augment_aero_public(config, &mut public);
     }
     public
 }

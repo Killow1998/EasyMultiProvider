@@ -131,30 +131,30 @@ python3 -B scripts/shadow_frontend/e2e_official_modules.py \
 ### Decision API
 
 - `POST /v1/decisions` 和 `POST /v1/systemone` 走 Core 代理鉴权，可用本机密钥。`POST /api/decisions/models` 和 `GET /api/decisions/connection` 要求同源管理会话。参见 [推理路由](../crates/emp-app/src/server/http/inference.rs#L60)、[代理鉴权](../crates/emp-app/src/server/http/proxy.rs#L125)、[模型发现](../crates/emp-app/src/server/http/catalog.rs#L55)和[连接信息](../crates/emp-app/src/server/http/gateway.rs#L23)。
-- Core 读取 `decision_provider`、`providers[].decision_api` 的 `protocol` 和 `model`，从 Core 凭据库取 provider 密钥。配置和用量共用 Core 文件。参见 [配置规范化](../crates/emp-config/src/config.rs#L674)、[服务字段](../crates/emp-config/src/config/model_provider/provider.rs#L204)和[上游调用](../crates/emp-app/src/api/decisions.rs#L47)。
-- 旧版升级时，`decision_provider` 非空或任一 provider 含 `decision_api` 字段即视为已有设置。停用关闭新请求入口，已发往上游的请求可完成。更新替换模组制品，卸载保留 Core 配置与用量。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)和[上游调用](../crates/emp-app/src/api/decisions.rs#L132)。
+- Core 读取 `decision_provider`、`providers[].decision_api` 的 `protocol` 和 `model`，从 Core 凭据库取 provider 密钥。配置和用量共用 Core 文件。参见 [配置规范化](../crates/emp-config/src/config.rs#L674)、[服务字段](../crates/emp-config/src/config/model_provider/provider.rs#L204)和[上游调用](../crates/emp-app/src/modules/legacy_v2/decision.rs#L47)。
+- 旧版升级时，`decision_provider` 非空或任一 provider 含 `decision_api` 字段即视为已有设置。停用关闭新请求入口，已发往上游的请求可完成。更新替换模组制品，卸载保留 Core 配置与用量。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)和[上游调用](../crates/emp-app/src/modules/legacy_v2/decision.rs#L132)。
 
 ### 多设备网关
 
 - `GET /api/gateway`、`GET/POST/DELETE /api/gateway/clients` 和 `GET /api/gateway/usage` 要求同源管理会话。代理入口接受有效的设备 Bearer 密钥，调用归到相应设备。参见 [管理路由](../crates/emp-app/src/server/http/gateway.rs#L21)和[代理身份](../crates/emp-app/src/server/http/proxy.rs#L125)。
-- Core 从 `state/gateway-clients.json` 读取设备 ID、名称和密钥摘要，兼容旧明文列表，写入时使用凭据库加密。共用的本机密钥另存在 `state/gateway-key`。参见 [设备读写](../crates/emp-app/src/services/gateway_clients.rs#L95)和[本机密钥](../crates/emp-app/src/app.rs#L217)。
+- Core 从 `state/gateway-clients.json` 读取设备 ID、名称和密钥摘要，兼容旧明文列表，写入时使用凭据库加密。共用的本机密钥另存在 `state/gateway-key`。参见 [设备读写](../crates/emp-app/src/modules/legacy_v2/gateway.rs#L98)和[本机密钥](../crates/emp-app/src/app.rs#L217)。
 - 旧版升级时，设备列表非空或设备文件无法读取均视为已有设置。停用关闭设备管理与设备密钥鉴权。更新保留设备身份，卸载保留设备文件和本机密钥。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)和[生命周期操作](../crates/emp-app/src/services/modules.rs#L354)。
 
 ### 聚合路由
 
 - 分组使用 Core 的 `/v1/models` 与 Responses HTTP/WebSocket 入口，继承目录访问及代理鉴权。参见 [目录访问](../crates/emp-app/src/server/http/proxy.rs#L213)、[HTTP 推理](../crates/emp-app/src/server/http/inference.rs#L84)和[WebSocket 鉴权](../crates/emp-app/src/server/http/websocket.rs#L51)。
-- Core 解释 `model_groups` 的来源、名称和选源策略。会话绑定与轮转游标以事务写入 `state/usage.sqlite3`。参见 [分组配置](../crates/emp-config/src/config/aggregates.rs#L20)、[选源](../crates/emp-app/src/services/aggregate_routing.rs#L11)、[账本路径](../crates/emp-app/src/services/usage.rs#L43)和[绑定事务](../crates/emp-storage/src/usage/ledger/affinity.rs#L5)。
-- 旧版升级时，`model_groups` 非空即视为已有设置。停用隐藏分组目录并拒绝分组请求。更新和卸载保留分组设置及既有绑定。参见 [目录过滤](../crates/emp-app/src/services/catalog.rs#L76)、[请求门禁](../crates/emp-app/src/services/aggregate_routing.rs#L17)和[生命周期操作](../crates/emp-app/src/services/modules.rs#L354)。
+- Core 解释 `model_groups` 的来源、名称和选源策略。会话绑定与轮转游标以事务写入 `state/usage.sqlite3`。参见 [分组配置](../crates/emp-config/src/config/aggregates.rs#L20)、[选源](../crates/emp-app/src/modules/legacy_v2/aggregate.rs#L14)、[账本路径](../crates/emp-app/src/services/usage.rs#L43)和[绑定事务](../crates/emp-storage/src/usage/ledger/affinity.rs#L5)。
+- 旧版升级时，`model_groups` 非空即视为已有设置。停用隐藏分组目录并拒绝分组请求。更新和卸载保留分组设置及既有绑定。参见 [目录过滤](../crates/emp-app/src/services/catalog.rs#L76)、[请求门禁](../crates/emp-app/src/modules/legacy_v2/aggregate.rs#L20)和[生命周期操作](../crates/emp-app/src/services/modules.rs#L354)。
 
 ### 团队空间
 
 - 桌面端 `GET /api/team/status`、`GET /api/team/notices` 和 `POST /api/team/*` 要求同源管理会话。VPS 的 `/workspace/v1/*` 除登录与加入入口外核验团队 Bearer 会话，再按操作检查角色和权限。参见 [桌面路由](../crates/emp-app/src/server/http/team.rs#L22)、[管理鉴权](../crates/emp-app/src/server/http/management.rs#L139)和[VPS 分派](../crates/emp-mod-team/src/server/mod.rs#L270)。
-- Core 解释 `accounts[].workspace_shared`，并用账号和密钥存储路径管理同步凭据。桌面状态包括加密的 `state/team-profile.json`、`state/team-device-id`、`state/team-budget-notices.json` 和用量账本的待上报队列。VPS 使用 `workspace.sqlite3`。参见 [桌面状态](../crates/emp-app/src/services/team.rs#L135)、[共享配置提交](../crates/emp-app/src/services/team/sharing.rs#L36)、[待上报队列](../crates/emp-storage/src/usage/ledger/team.rs#L34)和[VPS 存储](../crates/emp-mod-team/src/server/mod.rs#L231)。
-- 单独安装启用后，Core 运行用量补报与预算轮询。停用关闭入口并停止后台同步，更新与在途后台工作串行。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)、[切换锁](../crates/emp-app/src/services/team.rs#L282)和[后台循环](../crates/emp-app/src/services/team.rs#L351)。
-- Team 卸载钩子调用 `purge_local`，清除本机团队登录、共享配置和 Team 持有的同步凭据，保留设备 ID、个人凭据和账本。**退役或切换 Team 实例时不得走 Uninstall**。参见 [卸载钩子](../crates/emp-app/src/server/http/modules.rs#L162)和[本机清理](../crates/emp-app/src/services/team/sharing.rs#L201)。
+- Core 解释 `accounts[].workspace_shared`，并用账号和密钥存储路径管理同步凭据。桌面状态包括加密的 `state/team-profile.json`、`state/team-device-id`、`state/team-budget-notices.json` 和用量账本的待上报队列。VPS 使用 `workspace.sqlite3`。参见 [桌面状态](../crates/emp-app/src/modules/legacy_v2/team/mod.rs#L135)、[共享配置提交](../crates/emp-app/src/modules/legacy_v2/team/sharing.rs#L36)、[待上报队列](../crates/emp-storage/src/usage/ledger/team.rs#L34)和[VPS 存储](../crates/emp-mod-team/src/server/mod.rs#L231)。
+- 单独安装启用后，Core 运行用量补报与预算轮询。停用关闭入口并停止后台同步，更新与在途后台工作串行。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)、[切换锁](../crates/emp-app/src/modules/legacy_v2/team/mod.rs#L282)和[后台循环](../crates/emp-app/src/modules/legacy_v2/team/mod.rs#L351)。
+- Team 卸载钩子调用 `purge_local`，清除本机团队登录、共享配置和 Team 持有的同步凭据，保留设备 ID、个人凭据和账本。**退役或切换 Team 实例时不得走 Uninstall**。参见 [卸载钩子](../crates/emp-app/src/server/http/modules.rs#L162)和[本机清理](../crates/emp-app/src/modules/legacy_v2/team/sharing.rs#L201)。
 
 ### Aero 上令下效
 
-- Core 用 `/v1/models` 发布配对，通过 `POST /v1/responses`、`POST /v1/responses/compact` 和 `GET /v1/responses` 的 WebSocket 处理请求，继承代理鉴权。私有 HTTP 转发使用 Core 生成的 Bearer 密钥，回调使用绑定当前调用的委托凭据。参见 [HTTP 转发](../crates/emp-app/src/api/aero.rs#L170)、[WebSocket 转发](../crates/emp-app/src/api/websocket/aero.rs)和[回调鉴权](../crates/emp-app/src/server/http/proxy.rs#L33)。
-- Core 解释 `aero_profiles` 的配对名称、别名和规划／执行模型。模组在配置目录的 `aero/sessions.sqlite3` 保存会话。参见 [配对校验](../crates/emp-app/src/services/modules/aero/catalog.rs#L109)、[启动参数](../crates/emp-app/src/services/modules/aero.rs#L195)和[会话库](../modules/aero/gateway.py#L184)。
-- 单独安装启用后启动 worker，首个配对请求启动私有端点。停用移出配对目录并排空在途请求，繁忙时更新或卸载会返回 `module_busy`。更新和卸载保留配对配置与会话库。参见 [目录过滤](../crates/emp-app/src/services/catalog.rs#L68)、[端点启动](../crates/emp-app/src/services/modules/aero.rs#L218)和[排空与切换](../crates/emp-app/src/services/modules.rs#L431)。
+- Core 用 `/v1/models` 发布配对，通过 `POST /v1/responses`、`POST /v1/responses/compact` 和 `GET /v1/responses` 的 WebSocket 处理请求，继承代理鉴权。私有 HTTP 转发使用 Core 生成的 Bearer 密钥，回调使用绑定当前调用的委托凭据。参见 [HTTP 转发](../crates/emp-app/src/modules/legacy_v2/aero/http.rs#L167)、[WebSocket 转发](../crates/emp-app/src/modules/legacy_v2/aero/websocket.rs)和[回调鉴权](../crates/emp-app/src/server/http/proxy.rs#L33)。
+- Core 解释 `aero_profiles` 的配对名称、别名和规划／执行模型。模组在配置目录的 `aero/sessions.sqlite3` 保存会话。参见 [配对校验](../crates/emp-app/src/modules/legacy_v2/aero/catalog.rs#L109)、[启动参数](../crates/emp-app/src/modules/legacy_v2/aero/mod.rs#L230)和[会话库](../modules/aero/gateway.py#L184)。
+- 单独安装启用后启动 worker，首个配对请求启动私有端点。停用移出配对目录并排空在途请求，繁忙时更新或卸载会返回 `module_busy`。更新和卸载保留配对配置与会话库。参见 [目录过滤](../crates/emp-app/src/services/catalog.rs#L68)、[端点启动](../crates/emp-app/src/modules/legacy_v2/aero/mod.rs#L187)和[排空与切换](../crates/emp-app/src/services/modules.rs#L431)。

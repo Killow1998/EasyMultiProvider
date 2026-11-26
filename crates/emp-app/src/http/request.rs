@@ -54,10 +54,10 @@ pub(crate) struct Request<'a> {
 
 #[derive(Clone)]
 pub(crate) struct RequestSource {
-    pub(crate) caller: Option<crate::services::gateway_clients::Caller>,
+    pub(crate) caller: Option<crate::modules::identity::Caller>,
     pub(crate) peer: Option<std::net::IpAddr>,
-    pub(crate) delegation: Option<crate::services::modules::aero::CallerDelegation>,
-    pub(crate) aero_lease: Option<crate::services::modules::aero::CallLease>,
+    pub(crate) delegation: Option<crate::modules::identity::CallerDelegation>,
+    pub(crate) aero_lease: Option<crate::modules::identity::CallLease>,
 }
 
 impl<'a> Request<'a> {

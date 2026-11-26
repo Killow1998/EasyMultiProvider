@@ -19,7 +19,7 @@ const CHAT_COMPLETE: &[u8] = br#"{"id":"chat_fixture","model":"upstream-model","
 
 #[test]
 fn running_aero_callbacks_leave_head_capacity_for_public_and_callback_requests() {
-    use crate::services::modules::aero::{CallLease, CallParent};
+    use crate::modules::{CallParent, identity::CallLease};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     {
@@ -107,7 +107,7 @@ fn running_aero_callbacks_leave_head_capacity_for_public_and_callback_requests()
 #[cfg(unix)]
 #[test]
 fn aero_callback_in_public_intake_inherits_parent_leases_during_update_drain() {
-    use crate::services::modules::aero::{CallLease, CallParent};
+    use crate::modules::{CallParent, identity::CallLease};
 
     let (release, released) = mpsc::channel();
     let upstream = OneShotUpstream::serve(1, move |socket| {
