@@ -5,6 +5,7 @@ use crate::api::streaming::serve_native_stream;
 use crate::api::streaming::{ModelSse, ObservedSse};
 use crate::app::ServerState;
 use crate::http::request::Request;
+use crate::modules::{AccessContext, CallHooks, legacy_policy};
 use crate::proxy::workflow::{self, ContextPreparation};
 use crate::server::http::stream::BodyOutput;
 use crate::server::http::{
@@ -67,6 +68,7 @@ pub(crate) fn execute<'a>(
             Err(unavailable) => unavailable.reply(&body, (request, &incoming), observation),
         };
     }
+    let hooks = legacy_policy(state).call_hooks_for(&incoming);
     let PreparedRequest {
         config,
         route,
@@ -75,7 +77,7 @@ pub(crate) fn execute<'a>(
         state,
         body,
         RequestOperation::Responses,
-        crate::modules::AccessContext::new(&incoming, downstream.buffered_cancel().as_mut()),
+        AccessContext::new(&incoming, downstream.buffered_cancel().as_mut()).with_hooks(&hooks),
         observation,
     ) {
         Ok(prepared) => prepared,
@@ -124,7 +126,8 @@ pub(crate) fn execute<'a>(
     observation.phase(Phase::Execute);
     if route.dialect != emp_domain::Dialect::CodexNative && has_trailing_compaction_trigger(&body) {
         let downstream = ObservedSse::new(downstream, observation, &incoming);
-        return execute_compaction(downstream, state, &route, &body, &incoming, &ids).into();
+        return execute_compaction(downstream, state, &route, &body, (&incoming, &hooks), &ids)
+            .into();
     }
     if claude_cli {
         let downstream = ObservedSse::new(downstream, observation, &incoming);
@@ -133,7 +136,7 @@ pub(crate) fn execute<'a>(
             state,
             &route,
             &body,
-            &incoming,
+            (&incoming, &hooks),
             &ids,
             stream_requested,
         )
@@ -144,9 +147,17 @@ pub(crate) fn execute<'a>(
     if streaming {
         let downstream = ObservedSse::new(downstream, observation, &incoming);
         return if native {
-            serve_native_stream(downstream, state, &route, &config, &body, &incoming, &ids)
+            serve_native_stream(
+                downstream,
+                state,
+                &route,
+                &config,
+                &body,
+                (&incoming, &hooks),
+                &ids,
+            )
         } else {
-            serve_external_stream(downstream, state, &route, &body, &incoming, &ids)
+            serve_external_stream(downstream, state, &route, &body, (&incoming, &hooks), &ids)
         }
         .into();
     }
@@ -157,7 +168,7 @@ pub(crate) fn execute<'a>(
             &route,
             &config,
             &body,
-            &incoming,
+            (&incoming, &hooks),
             false,
             monitor.as_mut(),
         )
@@ -166,13 +177,19 @@ pub(crate) fn execute<'a>(
         });
     }
     let cancel = downstream.callback_cancel();
-    let result =
-        match crate::services::external::complete(state, &route, &body, &incoming, &ids, cancel) {
-            Ok(result) => result,
-            Err(error) => {
-                return crate::api::failure_response::external_complete_error(error).into();
-            }
-        };
+    let result = match crate::services::external::complete(
+        state,
+        &route,
+        &body,
+        (&incoming, &hooks),
+        &ids,
+        cancel,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            return crate::api::failure_response::external_complete_error(error).into();
+        }
+    };
     let body = match serde_json::to_vec(&result.body) {
         Ok(body) => body,
         Err(_) => {
@@ -193,17 +210,18 @@ fn execute_compaction<'a>(
     state: &'a ServerState,
     route: &ResolvedRoute,
     body: &Value,
-    incoming: &BTreeMap<String, String>,
+    (incoming, hooks): (&BTreeMap<String, String>, &CallHooks),
     ids: &ProjectionIds,
 ) -> ModelOutcome {
     let started = std::time::Instant::now();
-    let mut usage = crate::services::request_outcome::RequestGuard::deferred(
+    let mut usage = crate::services::request_outcome::RequestGuard::deferred_with_hooks(
         state,
         route,
         body,
         incoming,
         None,
         "responses",
+        Some(hooks),
     )
     .started_at(started);
     let (compacted, candidate) = if crate::services::claude_cli::selected(route) {
@@ -295,19 +313,19 @@ fn execute_claude<'a>(
     state: &'a ServerState,
     route: &ResolvedRoute,
     body: &Value,
-    incoming: &BTreeMap<String, String>,
+    (incoming, hooks): (&BTreeMap<String, String>, &CallHooks),
     ids: &ProjectionIds,
     stream_requested: bool,
 ) -> ModelOutcome {
     let started = std::time::Instant::now();
     let mut monitor = downstream.upstream_cancel();
-    let usage = crate::services::request_outcome::RequestGuard::new(
+    let usage = crate::services::request_outcome::RequestGuard::prepared(
         state,
         route,
         body,
         incoming,
-        None,
         "responses",
+        hooks,
     )
     .started_at(started);
     let mut downstream = downstream.with_request(usage);

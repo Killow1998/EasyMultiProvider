@@ -1,8 +1,6 @@
 use crate::app::ServerState;
 use crate::services::accounts::subscription_auth_headers;
-use emp_codex::merged_catalog::CatalogOrigin;
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -41,12 +39,13 @@ pub(crate) fn generated_catalog_path(state: &ServerState) -> PathBuf {
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn response_catalog_etag(state: &ServerState) -> Option<String> {
     let config = state.backend.configuration.read().ok()?.clone();
-    let shared_catalog = emp_state::config::client_catalog(&config, server_catalog(state, &config));
+    let shared_catalog =
+        emp_codex::merged_catalog::client_catalog(&config, server_catalog(state, &config));
     emp_state::catalog_etag(&shared_catalog).ok()
 }
 
 pub(crate) fn client_catalog(state: &ServerState, config: &Value) -> Value {
-    let catalog = emp_state::config::client_catalog(config, server_catalog(state, config));
+    let catalog = emp_codex::merged_catalog::client_catalog(config, server_catalog(state, config));
     emp_codex::merged_catalog::for_client_version(
         catalog,
         state
@@ -60,32 +59,17 @@ pub(crate) fn client_catalog(state: &ServerState, config: &Value) -> Value {
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn server_catalog(state: &ServerState, config: &Value) -> Value {
-    crate::modules::legacy_policy(state).project_catalog(config, |origins| {
-        unprojected_catalog(state, config, origins)
+    let policy = crate::modules::legacy_policy(state);
+    policy.project_catalog(config, |mut effective, origins| {
+        let mut catalog = CatalogSources::load(state, &mut effective).merged(&effective, origins);
+        policy.augment_catalog(config, &mut catalog);
+        (catalog, effective)
     })
 }
 
-fn unprojected_catalog(
-    state: &ServerState,
-    config: &Value,
-    origins: Option<&mut BTreeMap<String, CatalogOrigin>>,
-) -> Value {
-    let mut catalog = source_catalog_with_origins(state, config, origins);
-    crate::modules::legacy_policy(state).augment_catalog(config, &mut catalog);
-    catalog
-}
-
-pub(crate) fn source_catalog(state: &ServerState, config: &Value) -> Value {
-    source_catalog_with_origins(state, config, None)
-}
-
-fn source_catalog_with_origins(
-    state: &ServerState,
-    config: &Value,
-    origins: Option<&mut BTreeMap<String, CatalogOrigin>>,
-) -> Value {
-    let mut visible = crate::modules::legacy_policy(state).visible_sources(config);
-    CatalogSources::load(state, &mut visible).merged(&visible, origins)
+pub(crate) fn source_catalog(state: &ServerState, config: &Value, team_projects: bool) -> Value {
+    let mut visible = crate::modules::legacy_policy(state).visible_sources(config, team_projects);
+    CatalogSources::load(state, &mut visible).merged(&visible, None)
 }
 
 pub(crate) fn public_configuration(state: &ServerState, config: &Value) -> Value {
@@ -93,8 +77,11 @@ pub(crate) fn public_configuration(state: &ServerState, config: &Value) -> Value
     let sources = CatalogSources::load(state, &mut effective);
     let mut public = sources.public_configuration(state, &effective);
     let policy = crate::modules::legacy_policy(state);
-    policy.augment_public(config, &mut public, |origins| {
-        let mut catalog = sources.merged(&policy.visible_sources(&effective), Some(origins));
+    policy.augment_public(config, &effective, &mut public, |team_projects, origins| {
+        let mut catalog = sources.merged(
+            &policy.visible_sources(&effective, team_projects),
+            Some(origins),
+        );
         policy.augment_catalog(config, &mut catalog);
         catalog
     });

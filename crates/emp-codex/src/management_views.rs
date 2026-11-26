@@ -72,8 +72,7 @@ pub fn model_views(
 /// Subscription edit controls use the owner's catalog limits without EMP overrides or visibility.
 pub fn subscription_model_options(catalog: &Value, include_retained: bool) -> Vec<Value> {
     array(catalog, "models").iter().filter(|model| {
-        model.is_object() && !text(model, "slug").trim().is_empty()
-            && visible(model) && model.get("supported_in_api") != Some(&Value::Bool(false))
+        api_visible(model) && !text(model, "slug").trim().is_empty()
             && (include_retained || model["_emp_catalog_retained"] != true)
     }).map(|model| {
         let percentage = model.get("effective_context_window_percent")
@@ -97,7 +96,7 @@ pub fn subscription_model_options(catalog: &Value, include_retained: bool) -> Ve
 
 fn catalog_models(config: &Value, native: &Value, catalog: &Value, baseline: &Value) -> Vec<Value> {
     array(catalog,"models").iter().filter(|model| {
-        model.is_object() && visible(model) && model.get("supported_in_api")!=Some(&Value::Bool(false))
+        api_visible(model)
             && !text(model,"slug").is_empty()
     }).map(|model| {
         let route = text(model,"slug");
@@ -135,12 +134,11 @@ pub fn project_catalog(
     views: &mut Value,
     catalog: &Value,
     hidden: &BTreeSet<String>,
-    added: &[Value],
-    owner: &str,
+    added: &[(String, Value)],
 ) {
     let visible_ids: BTreeSet<_> = array(catalog, "models")
         .iter()
-        .filter(|model| visible(model) && model["supported_in_api"] != false)
+        .filter(|model| api_visible(model))
         .map(|model| text(model, "slug"))
         .collect();
     let models = views["catalog_models"].as_array_mut().expect("model views");
@@ -153,11 +151,12 @@ pub fn project_catalog(
         }
         keep
     });
-    let additions = json!({"models":added});
+    let additions = json!({"models":added.iter().map(|(_, model)| model).collect::<Vec<_>>()});
     models.extend(
         catalog_models(&Value::Null, &additions, &additions, &additions)
             .into_iter()
-            .map(|mut model| {
+            .zip(added)
+            .map(|(mut model, (owner, _))| {
                 model["source_type"] = json!("module");
                 model["source_id"] = json!(owner);
                 affected.insert(family_id(&model).to_owned());
@@ -323,8 +322,10 @@ fn rank(source: &str) -> usize {
         _ => 9,
     }
 }
-fn visible(model: &Value) -> bool {
-    model.get("visibility").is_none_or(|value| value == "list")
+pub fn api_visible(model: &Value) -> bool {
+    model.is_object()
+        && model.get("visibility").is_none_or(|value| value == "list")
+        && model["supported_in_api"] != false
 }
 fn native_model<'a>(native: &'a Value, route: &str) -> &'a Value {
     array(native, "models")

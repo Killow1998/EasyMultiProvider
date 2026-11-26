@@ -8,7 +8,7 @@ mod aggregates;
 mod client;
 mod external;
 pub(crate) use aggregates::append as append_aggregates;
-pub use client::for_client_version;
+pub use client::{client_catalog, for_client_version};
 
 /// Compose resolved source snapshots without reading credentials or touching Codex files.
 /// Account snapshot ownership and duplicate identity are resolved by the caller.

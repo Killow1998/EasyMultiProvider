@@ -1,9 +1,13 @@
 //! Refresh one subscription's entitlements, checking ownership before persistence.
-use super::{client_catalog, generated_catalog_path};
+use super::{DiscoveryError, client_catalog, generated_catalog_path};
 use crate::app::ServerState;
+use crate::services::configuration::ConfigurationEdit;
 use emp_state::filesystem::write_catalog_json;
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 mod pipeline;
 mod refresh_state;
@@ -14,7 +18,7 @@ pub(crate) use pipeline::retry_catalog_publication;
 use pipeline::{
     FetchAndPersistOutcome, PersistError, RefreshSource, fetch_and_persist, publish_pending_catalog,
 };
-use refresh_state::CatalogRefreshState;
+use refresh_state::{CatalogRefreshState, CatalogTicket};
 pub(crate) use worker::run_refresh_worker;
 
 #[derive(Default)]
@@ -38,14 +42,8 @@ pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), (
     publish_catalog(state)
 }
 
-/// Takes the publication ticket before reading anything, then captures its own account
-/// projection, so a later ticket always reflects later projection and cache state.
 fn publish_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
-    let ticket = state
-        .catalog
-        .refresh
-        .begin_catalog_publication()
-        .ok_or(())?;
+    let publication = CatalogPublication::begin(state).ok_or(())?;
     let configuration = &state.backend.configuration;
     let snapshot = configuration.snapshot()?;
     let projection = crate::modules::legacy_policy(state).account_projection(&snapshot);
@@ -59,23 +57,75 @@ fn publish_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
         return Err(());
     }
     let path = generated_catalog_path(state);
-    let models = |catalog: &Value| catalog["models"].as_array().map_or(0, Vec::len);
-    let previous = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let Some(slot) = state.catalog.refresh.publication_slot(ticket) else {
-        return Ok((path, previous.as_ref().map_or(0, models)));
-    };
-    let changed = previous.as_ref() != Some(&catalog);
-    if changed {
-        write_catalog_json(&path, &catalog).map_err(|_| ())?;
-    }
-    slot.succeeded();
+    let published = publication.commit(&path, catalog, None).map_err(|_| ())?;
     drop(current);
-    if changed {
-        crate::services::runtime::mark_active_pending(state, "EMP model catalog changed");
+    let count = match published {
+        Some((count, changed)) => {
+            if changed {
+                crate::services::runtime::mark_active_pending(state, "EMP model catalog changed");
+            }
+            count
+        }
+        None => read_catalog(&path).as_ref().map_or(0, model_count),
+    };
+    Ok((path, count))
+}
+
+pub(super) struct CatalogPublication<'a> {
+    refresh: &'a CatalogRefreshState,
+    ticket: CatalogTicket,
+}
+
+impl<'a> CatalogPublication<'a> {
+    pub(super) fn begin(state: &'a ServerState) -> Option<Self> {
+        let refresh = &state.catalog.refresh;
+        Some(Self {
+            refresh,
+            ticket: refresh.begin_catalog_publication()?,
+        })
     }
-    Ok((path, models(&catalog)))
+
+    pub(super) fn commit(
+        self,
+        path: &Path,
+        catalog: Value,
+        selection: Option<(&mut ConfigurationEdit<'_>, &Value, &Value)>,
+    ) -> Result<Option<(usize, bool)>, DiscoveryError> {
+        let Some(slot) = self.refresh.publication_slot(self.ticket) else {
+            return Ok(None);
+        };
+        let write = |catalog: &Value| write_catalog_json(path, catalog);
+        let result = if let Some((edit, baseline, selection)) = selection {
+            if **edit != *baseline {
+                return Err(DiscoveryError::Invalid(
+                    "Service changed; update the model list".into(),
+                ));
+            }
+            edit.commit_with(selection, |saved, transaction| {
+                let catalog = emp_codex::merged_catalog::client_catalog(saved, catalog);
+                transaction.remember(path)?;
+                write(&catalog)?;
+                Ok::<_, emp_state::ConfigError>((model_count(&catalog), true))
+            })
+            .map_err(|_| DiscoveryError::Unavailable)?
+        } else {
+            let changed = read_catalog(path).as_ref() != Some(&catalog);
+            if changed {
+                write(&catalog).map_err(|_| DiscoveryError::Unavailable)?;
+            }
+            (model_count(&catalog), changed)
+        };
+        slot.succeeded();
+        Ok(Some(result))
+    }
+}
+
+fn read_catalog(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+fn model_count(catalog: &Value) -> usize {
+    catalog["models"].as_array().map_or(0, Vec::len)
 }
 
 #[derive(Debug)]

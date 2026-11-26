@@ -1,9 +1,8 @@
 //! Selecting discovered models commits their config and generated catalog together.
-use super::{generated_catalog_path, server_catalog, unprojected_catalog};
+use super::{DiscoveryError, accounts::CatalogPublication, generated_catalog_path, server_catalog};
 use crate::app::ServerState;
 use crate::services::configuration::ChangeError;
 use emp_state::discovery_merge::{SelectedModels, merge_model_selection};
-use emp_state::filesystem::write_catalog_json;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -21,55 +20,44 @@ pub(super) fn select_models(
     discovered: &[Value],
     selected: Result<SelectedModels, emp_state::ConfigError>,
     expected_provider: &Value,
-) -> Result<ModelSelection, ChangeError> {
-    let config = state
-        .backend
-        .configuration
-        .edit()
-        .map_err(|_| ChangeError::Unavailable)?;
-    if !super::provider_models::unchanged(state, &config, expected_provider) {
-        return Err(ChangeError::Invalid(
-            "Service changed; update the model list".into(),
-        ));
-    }
-    let merged = merge_model_selection(
-        &config,
-        provider_id,
-        discovered,
-        &selected.map_err(ChangeError::invalid)?,
-        &emp_state::observed_at_now(),
-        state.backend.configuration.official_models,
-    )
-    .map_err(ChangeError::invalid)?;
+) -> Result<ModelSelection, DiscoveryError> {
+    let configuration = &state.backend.configuration;
+    let selected = selected.map_err(ChangeError::invalid)?;
     let catalog_path = generated_catalog_path(state);
-    let (mut config, projected) = crate::modules::legacy_policy(state).prepare_projection(
-        config,
-        || {
-            state
-                .backend
-                .configuration
-                .edit()
-                .map_err(|_| ChangeError::Unavailable)
-        },
-        ChangeError::Invalid("Service changed; update the model list".into()),
-        |_| Ok(server_catalog(state, &merged.config)),
-    )?;
-    let catalog = config
-        .commit_with(&merged.config, |saved, transaction| {
-            let catalog = emp_state::config::client_catalog(
-                saved,
-                projected.unwrap_or_else(|| unprojected_catalog(state, saved, None)),
-            );
-            transaction.remember(&catalog_path)?;
-            write_catalog_json(&catalog_path, &catalog)?;
-            Ok::<_, emp_state::ConfigError>(catalog)
-        })
-        .map_err(|_| ChangeError::Unavailable)?;
-    Ok(ModelSelection {
-        available: merged.available,
-        added: merged.added,
-        hidden: merged.hidden,
-        catalog_path,
-        model_count: catalog["models"].as_array().map_or(0, Vec::len),
-    })
+    for _ in 0..3 {
+        let publication = CatalogPublication::begin(state).ok_or(ChangeError::Unavailable)?;
+        let snapshot = configuration
+            .snapshot()
+            .map_err(|_| ChangeError::Unavailable)?;
+        if !super::provider_models::unchanged(state, &snapshot, expected_provider) {
+            return Err(DiscoveryError::Invalid(
+                "Service changed; update the model list".into(),
+            ));
+        }
+        let merged = merge_model_selection(
+            &snapshot,
+            provider_id,
+            discovered,
+            &selected,
+            &emp_state::observed_at_now(),
+            configuration.official_models,
+        )
+        .map_err(ChangeError::invalid)?;
+        let catalog = server_catalog(state, &merged.config);
+        let mut config = configuration.edit().map_err(|_| ChangeError::Unavailable)?;
+        if let Some((model_count, _)) = publication.commit(
+            &catalog_path,
+            catalog,
+            Some((&mut config, &snapshot, &merged.config)),
+        )? {
+            return Ok(ModelSelection {
+                available: merged.available,
+                added: merged.added,
+                hidden: merged.hidden,
+                catalog_path,
+                model_count,
+            });
+        }
+    }
+    Err(DiscoveryError::CatalogConflict)
 }

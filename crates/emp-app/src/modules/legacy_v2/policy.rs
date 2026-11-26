@@ -4,8 +4,8 @@ use super::{
     team::{Failure, RequestDenied, TeamState},
 };
 use crate::modules::{
-    AccessContext, AccessFacts, AccessOperation, TeamDelegation, UsageAttachment, catalog_hook,
-    hooks::HookOperation, host, team_access as team_hooks,
+    AccessContext, AccessFacts, AccessOperation, CallHooks, TeamDelegation, UsageAttachment,
+    catalog_hook, hooks::HookOperation, host, team_access as team_hooks,
 };
 use crate::server::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::{app::ServerState, server::http::error::HttpReply, services::modules::Action};
@@ -13,13 +13,13 @@ use emp_codex::merged_catalog::CatalogOrigin;
 use emp_domain::{Dialect, ResolvedRoute, RouteResolutionError};
 use emp_modules::{
     Module,
-    manifest::HookPhase::{CallFinished, ProjectCatalog},
+    manifest::HookPhase::ProjectCatalog,
     team_hooks::{AccessDecision, CallFinished as Completion, CallOutcome},
 };
 use emp_router::native_http::NativeHttpError;
 use emp_updater::manager::UpdateManager;
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 pub(crate) struct LegacyPolicy<'a>(pub(super) &'a ServerState);
 
@@ -364,22 +364,39 @@ impl<'state> LegacyPolicy<'state> {
     pub(crate) fn project_catalog(
         &self,
         config: &Value,
-        build: impl FnOnce(Option<&mut BTreeMap<String, CatalogOrigin>>) -> Value,
+        build: impl FnOnce(Value, Option<&mut BTreeMap<String, CatalogOrigin>>) -> (Value, Value),
     ) -> Value {
         let operation = catalog_hook::capture(self.0);
         let mut origins = BTreeMap::new();
-        let mut catalog = build(operation.as_ref().map(|_| &mut origins));
-        if let Some((_, hidden, added)) = operation.and_then(|operation| {
-            catalog_hook::project(self.0, &operation, config, &catalog, &origins)
-        }) {
+        let sources = self.visible_sources(
+            config,
+            operation
+                .as_deref()
+                .is_some_and(catalog_hook::team_projects),
+        );
+        let (mut catalog, effective) = build(sources, operation.as_ref().map(|_| &mut origins));
+        if let Some(operation) = operation {
+            let (hidden, added) = catalog_hook::project(
+                self.0,
+                &operation,
+                config,
+                &effective[team_hooks::PERMISSIONS],
+                &catalog,
+                &origins,
+                || self.0.backend.team.0.unavailable_providers(true, config),
+            );
             let models = catalog["models"].as_array_mut().expect("catalog models");
-            models.retain(|model| !hidden.contains(model["slug"].as_str().expect("catalog slug")));
-            models.extend(added);
+            models.retain(|model| {
+                model["slug"]
+                    .as_str()
+                    .is_none_or(|slug| !hidden.contains(slug))
+            });
+            models.extend(added.into_iter().map(|(_, model)| model));
         }
         catalog
     }
 
-    pub(crate) fn visible_sources(&self, config: &Value) -> Value {
+    pub(crate) fn visible_sources(&self, config: &Value, team_projects: bool) -> Value {
         let hide_aggregates = super::super::planner::Planner::active(
             &self.0.backend.modules,
             Module::Aggregate,
@@ -393,14 +410,7 @@ impl<'state> LegacyPolicy<'state> {
         if hide_aggregates {
             visible["model_groups"] = serde_json::json!([]);
         }
-        if self
-            .0
-            .backend
-            .modules
-            .registry
-            .get(host::TEAM)
-            .is_some_and(|team| team.catalog && team.hooks.contains(&ProjectCatalog))
-        {
+        if team_projects {
             return visible;
         }
         let unavailable = self
@@ -431,12 +441,15 @@ impl<'state> LegacyPolicy<'state> {
     pub(crate) fn augment_public(
         &self,
         config: &Value,
+        effective: &Value,
         public: &mut Value,
-        build: impl FnOnce(&mut BTreeMap<String, CatalogOrigin>) -> Value,
+        build: impl FnOnce(bool, &mut BTreeMap<String, CatalogOrigin>) -> Value,
     ) {
         let operation = catalog_hook::capture(self.0);
         let mut origins = BTreeMap::new();
-        let catalog = operation.as_ref().map(|_| build(&mut origins));
+        let catalog = operation
+            .as_deref()
+            .map(|operation| build(catalog_hook::team_projects(operation), &mut origins));
         if let Some(worker) = self.0.backend.modules.v2(Module::Aero) {
             public["aero_profiles"] = config
                 .get("aero_profiles")
@@ -445,12 +458,16 @@ impl<'state> LegacyPolicy<'state> {
             aero::augment_public(&worker, config, public, catalog.as_ref());
         }
         if let Some((operation, catalog)) = operation.zip(catalog) {
-            let (owner, hidden, added) =
-                catalog_hook::project(self.0, &operation, config, &catalog, &origins)
-                    .unwrap_or_default();
-            emp_codex::management_views::project_catalog(
-                config, public, &catalog, &hidden, &added, &owner,
+            let (hidden, added) = catalog_hook::project(
+                self.0,
+                &operation,
+                config,
+                &effective[team_hooks::PERMISSIONS],
+                &catalog,
+                &origins,
+                || self.0.backend.team.0.unavailable_providers(true, config),
             );
+            emp_codex::management_views::project_catalog(config, public, &catalog, &hidden, &added);
         }
     }
 
@@ -469,7 +486,16 @@ impl<'state> LegacyPolicy<'state> {
             .v2(Module::Aero)
             .ok_or("module_disabled")?;
         aero::validate_update(&worker, current, updated, || {
-            crate::services::catalog::source_catalog(self.0, updated)
+            crate::services::catalog::source_catalog(
+                self.0,
+                updated,
+                self.0
+                    .backend
+                    .modules
+                    .registry
+                    .get(host::TEAM)
+                    .is_some_and(|team| team.catalog && team.hooks.contains(&ProjectCatalog)),
+            )
         })
     }
 
@@ -598,14 +624,17 @@ impl<'state> LegacyPolicy<'state> {
         }
     }
 
-    pub(crate) fn capture_completion(&self, event: &Value) -> Option<Arc<HookOperation>> {
+    pub(crate) fn call_hooks_for(&self, headers: &BTreeMap<String, String>) -> CallHooks {
+        self.call_hooks(headers.get("X-EMP-Request-ID").map(String::as_str))
+    }
+
+    pub(crate) fn call_hooks(&self, id: Option<&str>) -> CallHooks {
         HookOperation::capture(
             &self.0.backend.modules.registry,
             &self.0.backend.diagnostics,
-            event["request_id"].as_str(),
+            id,
             None,
         )
-        .filter(|operation| operation.has_phase(CallFinished))
     }
 
     pub(crate) fn call_finished(&self, operation: &HookOperation, event: &Value, recorded: bool) {

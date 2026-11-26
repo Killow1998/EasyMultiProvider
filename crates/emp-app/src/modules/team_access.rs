@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub(crate) type CallHooks = Option<Arc<HookOperation>>;
+
 pub(crate) use emp_modules::team_hooks::{AccessFacts, AccessOperation, UsageAttachment};
 
 use crate::server::disconnect::UpstreamCancel;
@@ -29,6 +31,7 @@ pub(crate) struct AccessContext<'a, 'peer> {
     pub(super) deadline: Option<Instant>,
     pub(super) cancel: Option<&'a mut UpstreamCancel<'peer>>,
     pub(super) delegation: TeamDelegation,
+    hooks: Option<&'a CallHooks>,
 }
 
 impl<'a, 'peer> AccessContext<'a, 'peer> {
@@ -41,6 +44,7 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
             deadline: None,
             cancel,
             delegation: TeamDelegation::default(),
+            hooks: None,
         }
     }
 
@@ -54,12 +58,18 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
         self
     }
 
+    pub(crate) fn with_hooks(mut self, hooks: &'a CallHooks) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
     pub(crate) fn reborrow(&mut self) -> AccessContext<'_, 'peer> {
         AccessContext {
             incoming: self.incoming,
             deadline: self.deadline,
             cancel: self.cancel.as_deref_mut(),
             delegation: self.delegation,
+            hooks: self.hooks,
         }
     }
 }
@@ -116,7 +126,8 @@ pub(super) fn project_accounts(state: &ServerState, config: &mut Value) -> bool 
             emp_state::config::is_team_service_id(id) && account["workspace_shared"] == true
         })
     };
-    let (permissions, sources) = capture(state, &AccessContext::default())
+    let (permissions, sources) = super::legacy_policy(state)
+        .call_hooks(None)
         .and_then(|hooks| {
             hooks
                 .dispatch(
@@ -195,18 +206,6 @@ pub(super) fn public_permissions(config: &Value, accounts: &mut Value) {
             account["team_shared"] = true.into();
         }
     }
-}
-
-fn capture(state: &ServerState, context: &AccessContext<'_, '_>) -> Option<Arc<HookOperation>> {
-    HookOperation::capture(
-        &state.backend.modules.registry,
-        &state.backend.diagnostics,
-        context
-            .incoming
-            .and_then(|headers| headers.get("X-EMP-Request-ID"))
-            .map(String::as_str),
-        context.deadline,
-    )
 }
 
 pub(super) fn route_facts(
@@ -290,7 +289,14 @@ pub(super) async fn access_decision(
     context: &AccessContext<'_, '_>,
 ) -> Result<Option<AccessDecision>, NativeHttpError> {
     let unavailable = || super::TeamRequestDenied::BudgetUnavailable.public_error(state);
-    let captured = capture(state, context);
+    let captured = context.hooks.cloned().unwrap_or_else(|| {
+        super::legacy_policy(state).call_hooks(
+            context
+                .incoming
+                .and_then(|headers| headers.get("X-EMP-Request-ID"))
+                .map(String::as_str),
+        )
+    });
     let team = captured
         .as_ref()
         .and_then(|hooks| hooks.module(TEAM))
@@ -316,20 +322,21 @@ pub(super) async fn access_decision(
         }
         return Ok(None);
     };
-    if let Some(caller) = context
+    let caller = context
         .incoming
         .and_then(|headers| headers.get("x-emp-caller-id"))
-    {
-        facts.caller = Some(caller.clone());
-        hooks.bind_caller(caller);
-    }
-    struct Cancel(Arc<HookOperation>);
+        .cloned();
+    facts.caller = caller.clone();
+    struct Cancel(CallHooks);
     impl Drop for Cancel {
         fn drop(&mut self) {
-            self.0.cancel();
+            if let Some(hooks) = &self.0 {
+                hooks.cancel();
+            }
         }
     }
-    let _cancel = Cancel(hooks.clone());
+    let mut cancel = Cancel(Some(hooks.clone()));
+    let deadline = context.deadline;
     let expected_scope = state
         .backend
         .team
@@ -337,9 +344,9 @@ pub(super) async fn access_decision(
         .snapshot()
         .ok()
         .and_then(|profile| profile.scope());
-    let decision = tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         let mut allowed = None;
-        let denied = hooks.dispatch(
+        let denied = hooks.dispatch_until(
             HookPhase::CheckAccess,
             || json!(facts),
             |module, value: Value| {
@@ -364,12 +371,16 @@ pub(super) async fn access_decision(
                 }
                 Ok(Some(decision))
             },
+            deadline,
+            caller.as_deref(),
         )?;
         Ok(denied.or(allowed))
     })
-    .await
-    .map_err(|_| unavailable())?
-    .map_err(|()| unavailable())?;
+    .await;
+    cancel.0 = None;
+    let decision = result
+        .map_err(|_| unavailable())?
+        .map_err(|()| unavailable())?;
     if decision.is_none() && team_required {
         return Err(super::TeamRequestDenied::ShareUnavailable.public_error(state));
     }

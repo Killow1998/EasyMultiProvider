@@ -3,6 +3,7 @@ use crate::api::failure_response::pre_output_router_error_response_for_route;
 use crate::api::failure_response::stream_failure_value_for_route;
 use crate::app::ServerState;
 use crate::http::response::is_security_header;
+use crate::modules::CallHooks;
 use crate::server::http::{error::HttpReply, inference::ModelOutcome};
 use crate::services::context;
 use crate::services::disconnect::DisconnectRace;
@@ -210,13 +211,13 @@ pub(super) fn serve_external_stream<'a>(
     state: &'a ServerState,
     route: &ResolvedRoute,
     body: &Value,
-    incoming: &BTreeMap<String, String>,
+    (incoming, hooks): (&BTreeMap<String, String>, &CallHooks),
     ids: &ProjectionIds,
 ) -> ModelOutcome {
     let mut monitor = downstream.upstream_cancel();
     let started = std::time::Instant::now();
-    let mut usage =
-        RequestGuard::new(state, route, body, incoming, None, "responses").started_at(started);
+    let mut usage = RequestGuard::prepared(state, route, body, incoming, "responses", hooks)
+        .started_at(started);
     let (upstream, candidate) =
         match state
             .backend
@@ -268,11 +269,11 @@ pub(super) fn serve_native_stream<'a>(
     route: &ResolvedRoute,
     config: &Value,
     body: &Value,
-    incoming: &BTreeMap<String, String>,
+    (incoming, hooks): (&BTreeMap<String, String>, &CallHooks),
     ids: &ProjectionIds,
 ) -> ModelOutcome {
     let mut monitor = downstream.upstream_cancel();
-    let mut usage = RequestGuard::new(state, route, body, incoming, None, "responses");
+    let mut usage = RequestGuard::prepared(state, route, body, incoming, "responses", hooks);
     let upstream = match state
         .backend
         .transport

@@ -251,3 +251,314 @@ fn project_catalog_errors_leave_the_unprojected_catalog_available() {
         drop(module);
     }
 }
+
+fn shared_catalog_server(available: bool, base_url: &str) -> (TempDir, ServerHandle) {
+    image_server_with(
+        "http://127.0.0.1:1",
+        "missing-test-codex",
+        |root, config| {
+            configure(config);
+            config["providers"][0]["base_url"] = json!(base_url);
+            seed_profile(
+                root,
+                json!([]),
+                json!({
+                    (SHARED):{"workspace":WORKSPACE,"share":SHARE,"version":1,
+                        "available":available,"expires_at":253402300799i64}
+                }),
+            );
+        },
+    )
+}
+
+fn published_catalog(server: &ServerHandle) -> Value {
+    let (path, _) = crate::services::catalog::refresh_catalog(&server.state).unwrap();
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn plain_catalog(server: &ServerHandle) -> Value {
+    let wire = request(server, "/v1/models", &[&session_header(server)]);
+    assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+    parsed_body(&wire)
+}
+
+#[test]
+fn failed_team_catalog_projection_keeps_revoked_models_hidden() {
+    let (root, server) = shared_catalog_server(false, "https://example.test/v1");
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), |request| {
+        if request["method"] == HookPhase::ProjectCatalog.method() {
+            assert!(contains(
+                &request["params"]["input"]["entries"],
+                "id",
+                SHARED_MODEL
+            ));
+        }
+        Ok(claim(json!(["invalid delta"])))
+    });
+    let plain = plain_catalog(&server);
+    let public = parsed_body(&request(
+        &server,
+        "/api/config",
+        &[&session_header(&server)],
+    ));
+    let published = published_catalog(&server);
+    for (models, key, ordinary) in [
+        (&plain["data"], "id", ALIAS),
+        (&public["catalog_models"], "id", MODEL),
+        (&published["models"], "slug", ALIAS),
+    ] {
+        assert!(contains(models, key, ordinary), "{models}");
+        assert!(!contains(models, key, SHARED_MODEL), "{models}");
+    }
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+#[test]
+fn catalog_projection_collects_empty_and_rejected_modules_before_team() {
+    let (root, server) = shared_catalog_server(true, "https://example.test/v1");
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), |_| {
+        Ok(claim(
+            json!({"hide":[SHARED_MODEL],"add":[addition(CONTRIBUTED, "team")]}),
+        ))
+    });
+    let conflict = Arc::new(AtomicBool::new(false));
+    let enabled = Arc::clone(&conflict);
+    let alpha = install_contract(
+        &server,
+        root.path(),
+        "alpha",
+        1,
+        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+        json!({(HookPhase::ProjectCatalog.method()):"host_reply"}),
+        move |_| {
+            let additions = if enabled.load(Ordering::Acquire) {
+                vec![addition("alpha/valid", "alpha"), addition(MODEL, "alpha")]
+            } else {
+                Vec::new()
+            };
+            Ok(claim(json!({"hide":[],"add":additions})))
+        },
+    );
+    for rejected in [false, true] {
+        conflict.store(rejected, Ordering::Release);
+        let catalog = client(&server, "0.168.0").0;
+        let models = &catalog["models"];
+        assert!(!contains(models, "slug", SHARED_MODEL), "{models}");
+        assert!(contains(models, "slug", CONTRIBUTED), "{models}");
+        assert!(!contains(models, "slug", "alpha/valid"), "{models}");
+        assert!(contains(models, "slug", ALIAS), "{models}");
+    }
+    server.shutdown().unwrap();
+    drop((alpha, team));
+}
+
+#[test]
+fn selection_rebuilds_after_a_newer_catalog_publication() {
+    let upstream = OneShotUpstream::serve(1, |stream| {
+        let body = br#"{"data":[{"id":"new"}]}"#;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+        stream.write_all(body).unwrap();
+    });
+    let (root, server) = shared_catalog_server(true, &upstream.base_url());
+    let revoked = Arc::new(AtomicBool::new(false));
+    let revoked_for_hook = Arc::clone(&revoked);
+    let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let builds_for_hook = Arc::clone(&builds);
+    let (entered, waiting) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = std::sync::Mutex::new(released);
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), move |request| {
+        let hide = if revoked_for_hook.load(Ordering::Acquire) {
+            vec![SHARED_MODEL]
+        } else {
+            Vec::new()
+        };
+        if request["method"] == HookPhase::ProjectCatalog.method()
+            && contains(&request["params"]["input"]["entries"], "id", "provider/new")
+            && builds_for_hook.fetch_add(1, Ordering::AcqRel) == 0
+        {
+            entered.send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
+                .unwrap();
+        }
+        Ok(claim(json!({"hide":hide,"add":[]})))
+    });
+    assert!(contains(
+        &published_catalog(&server)["models"],
+        "slug",
+        SHARED_MODEL
+    ));
+    let mut response = open_post_stream(
+        &server,
+        "/api/providers/discover",
+        br#"{"provider":"provider","selected":["new"]}"#,
+        &[&session_header(&server)],
+    );
+    assert_eq!(upstream.observed().0, "/v1/models");
+    waiting
+        .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
+        .unwrap();
+    revoked.store(true, Ordering::Release);
+    assert!(!contains(
+        &published_catalog(&server)["models"],
+        "slug",
+        SHARED_MODEL
+    ));
+    release.send(()).unwrap();
+    let wire = complete_response(&mut response);
+    assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+    let saved: Value = serde_json::from_slice(
+        &std::fs::read(parsed_body(&wire)["catalog_path"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        contains(&saved["models"], "slug", "Friendly/new"),
+        "{saved}"
+    );
+    assert!(!contains(&saved["models"], "slug", SHARED_MODEL), "{saved}");
+    assert_eq!(builds.load(Ordering::Acquire), 2);
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+#[test]
+fn malformed_native_catalog_models_are_preserved_without_reaching_the_hook() {
+    let (root, server) = image_server_with(
+        "http://127.0.0.1:1",
+        "missing-test-codex",
+        |root, _| {
+            std::fs::write(root.join("codex/models.json"), json!({"models":[
+            {"slug":"gpt-6.1-sol"}, {"display_name":"Missing slug"}, {"slug":17,"display_name":"Numeric slug"}
+        ]}).to_string()).unwrap();
+        },
+    );
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), |request| {
+        if request["method"] != HookPhase::ProjectCatalog.method() {
+            return Ok(Value::Null);
+        }
+        let entries = &request["params"]["input"]["entries"];
+        assert!(contains(entries, "id", "gpt-6.1-sol"), "{entries}");
+        assert!(
+            entries
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["id"].as_str().is_some_and(|id| !id.is_empty())),
+            "{entries}"
+        );
+        Ok(claim(json!({"hide":[],"add":[]})))
+    });
+    let wire = request(&server, "/api/config", &[&session_header(&server)]);
+    assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+    assert!(contains(
+        &parsed_body(&wire)["catalog_models"],
+        "id",
+        "gpt-6.1-sol"
+    ));
+    let plain = plain_catalog(&server);
+    assert!(contains(&plain["data"], "id", "gpt-6.1-sol"));
+    assert!(
+        plain["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|model| model["id"].is_string())
+    );
+    for catalog in [client(&server, "0.168.0").0, published_catalog(&server)] {
+        let models = catalog["models"].as_array().unwrap();
+        assert!(contains(&catalog["models"], "slug", "gpt-6.1-sol"));
+        assert!(
+            models.iter().any(|model| model["display_name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("Missing slug"))
+                && model.get("slug").is_none()),
+            "{models:?}"
+        );
+        assert!(
+            models.iter().any(|model| model["display_name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("Numeric slug"))
+                && model["slug"] == 17),
+            "{models:?}"
+        );
+    }
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+#[test]
+fn catalog_projection_cannot_claim_a_services_historical_alias() {
+    let (root, server) =
+        image_server_with("http://127.0.0.1:1", "missing-test-codex", |_, config| {
+            configure(config);
+            config["providers"][0]["name"] = json!("Old");
+        });
+    let session = session_header(&server);
+    let mut public = parsed_body(&request(&server, "/api/config", &[&session]));
+    public["providers"][0]["name"] = json!("New");
+    let wire = post(
+        &server,
+        "/api/config",
+        &serde_json::to_vec(&public).unwrap(),
+        &[&session],
+    );
+    assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), |_| {
+        Ok(claim(
+            json!({"hide":[],"add":[addition(CONTRIBUTED, "team"),addition("Old/demo", "team")]}),
+        ))
+    });
+    let models = plain_catalog(&server);
+    assert!(contains(&models["data"], "id", "New/demo"), "{models}");
+    for rejected in ["Old/demo", CONTRIBUTED] {
+        assert!(!contains(&models["data"], "id", rejected), "{models}");
+    }
+    let wire = request(&server, "/v1/models/Old%2Fdemo", &[&session]);
+    assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+#[test]
+fn unsupported_catalog_addition_is_absent_from_all_views_and_etag() {
+    let (root, server) =
+        image_server_with("http://127.0.0.1:1", "missing-test-codex", |_, config| {
+            configure(config)
+        });
+    let before = client(&server, "0.168.0");
+    let older = client(&server, "0.167.0");
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), |_| {
+        let mut unsupported = addition(CONTRIBUTED, "team");
+        unsupported["model"]["supported_in_api"] = json!(false);
+        Ok(claim(json!({"hide":[],"add":[unsupported]})))
+    });
+    let session = session_header(&server);
+    let public = parsed_body(&request(&server, "/api/config", &[&session]));
+    let wire = post(
+        &server,
+        "/api/config",
+        &serde_json::to_vec(&public).unwrap(),
+        &[&session],
+    );
+    assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+    for view in [public, parsed_body(&wire)] {
+        assert!(
+            !contains(&view["catalog_models"], "id", CONTRIBUTED),
+            "{view}"
+        );
+    }
+    assert!(!contains(
+        &plain_catalog(&server)["data"],
+        "id",
+        CONTRIBUTED
+    ));
+    assert_eq!(client(&server, "0.168.0"), before);
+    assert_eq!(client(&server, "0.167.0"), older);
+    assert_eq!(published_catalog(&server), older.0);
+    server.shutdown().unwrap();
+    drop(team);
+}

@@ -53,6 +53,7 @@ impl NativeSession {
             body: request_body,
             headers: request_headers,
             scope: request_scope,
+            hooks,
             ..
         } = turn;
         let mut fallback_usage = None;
@@ -61,7 +62,7 @@ impl NativeSession {
         }) {
             Ok(plan) => plan,
             Err(error) => {
-                websocket.reject(state, route, request_body, request_headers,
+                websocket.reject(state, route, request_body, request_headers, hooks,
                     &serde_json::json!({"type":"error","status":error.status,"error":error.body["error"]})).await;
                 return NativeTurnResult::Finished;
             }
@@ -81,7 +82,8 @@ impl NativeSession {
                 AccessContext::new(
                     request_headers,
                     Some(&mut UpstreamCancel::WebSocketPeer(&mut monitor)),
-                ),
+                )
+                .with_hooks(hooks),
             )
             .await;
         if matches!(
@@ -98,7 +100,7 @@ impl NativeSession {
         let attachment = match checked {
             Ok(attachment) => attachment,
             Err(error) => {
-                websocket.reject(state, route, request_body, request_headers,
+                websocket.reject(state, route, request_body, request_headers, hooks,
                     &serde_json::json!({"type":"error","status":error.status,"error":error.body["error"]})).await;
                 return NativeTurnResult::Finished;
             }
@@ -123,6 +125,7 @@ impl NativeSession {
                         route,
                         request_body,
                         request_headers,
+                        hooks,
                         &previous_response_error(reason),
                     )
                     .await;
@@ -156,13 +159,13 @@ impl NativeSession {
             let traffic_before = client.traffic();
             let compression = client.compression_enabled();
             let mut idle_deadline = Instant::now() + UPSTREAM_IDLE;
-            let mut usage = RequestGuard::new(
+            let mut usage = RequestGuard::prepared(
                 state,
                 route,
                 request_body,
                 request_headers,
-                None,
                 "responses",
+                hooks,
             )
             .started_at(websocket.observation.execution_started())
             .transport("websocket");
@@ -443,6 +446,7 @@ impl NativeSession {
                     route,
                     request_body,
                     request_headers,
+                    hooks,
                     &previous_response_error(reason),
                 )
                 .await;

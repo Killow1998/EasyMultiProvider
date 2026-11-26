@@ -55,15 +55,16 @@ impl ObservedWebSocket<'_> {
         route: &emp_domain::ResolvedRoute,
         body: &Value,
         headers: &BTreeMap<String, String>,
+        hooks: &crate::modules::CallHooks,
         event: &Value,
     ) {
-        let mut outcome = crate::services::request_outcome::RequestGuard::new(
+        let mut outcome = crate::services::request_outcome::RequestGuard::prepared(
             state,
             route,
             body,
             headers,
-            None,
             "responses",
+            hooks,
         )
         .started_at(self.observation.execution_started())
         .transport("websocket");
@@ -144,6 +145,7 @@ struct Turn {
     headers: BTreeMap<String, String>,
     ids: emp_router::ProjectionIds,
     scope: (Option<String>, Option<String>),
+    hooks: crate::modules::CallHooks,
 }
 
 pub(crate) enum TurnResult {
@@ -443,16 +445,19 @@ async fn responses_turns(
         }
         let (control, mut preparation) = control::TurnControl::start(state, &mut websocket, None);
         let route_headers = websocket.observation.headers(incoming.clone());
-        let resolved = block_in_place(|| {
+        let (hooks, resolved) = block_in_place(|| {
+            let hooks = crate::modules::legacy_policy(state).call_hooks_for(&route_headers);
             let mut cancel =
                 crate::server::disconnect::UpstreamCancel::WebSocketPeer(&mut preparation);
-            workflow::resolve(
+            let resolved = workflow::resolve(
                 state,
                 request_body,
                 RequestOperation::Responses,
-                crate::modules::AccessContext::new(&route_headers, Some(&mut cancel)),
+                crate::modules::AccessContext::new(&route_headers, Some(&mut cancel))
+                    .with_hooks(&hooks),
                 websocket.observation,
-            )
+            );
+            (hooks, resolved)
         });
         if matches!(
             control
@@ -544,6 +549,7 @@ async fn responses_turns(
                     &route,
                     &request_body,
                     &request_headers,
+                    &hooks,
                     &native_socket::previous_response_error(reason),
                 )
                 .await;
@@ -573,6 +579,7 @@ async fn responses_turns(
             headers: request_headers,
             ids,
             scope: request_scope,
+            hooks,
         };
         let native_usage = if turn.route.dialect == emp_domain::Dialect::CodexNative {
             match native_session.serve(state, &turn, &mut websocket).await {
@@ -616,13 +623,13 @@ async fn responses_turns(
             let started = std::time::Instant::now();
             let native = turn.route.dialect == emp_domain::Dialect::CodexNative;
             let mut usage = native_usage.map(|usage| *usage).unwrap_or_else(|| {
-                let usage = crate::services::request_outcome::RequestGuard::new(
+                let usage = crate::services::request_outcome::RequestGuard::prepared(
                     state,
                     &turn.route,
                     &turn.body,
                     &turn.headers,
-                    None,
                     "responses",
+                    &turn.hooks,
                 );
                 if native {
                     usage

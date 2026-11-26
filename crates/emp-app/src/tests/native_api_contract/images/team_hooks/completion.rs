@@ -195,3 +195,75 @@ fn call_finished_and_ready_are_suppressed_when_outbox_commit_fails() {
     server.shutdown().unwrap();
     drop(module);
 }
+
+#[test]
+fn websocket_completion_uses_access_generation_even_during_upstream_handshake() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let upstream = Observation::spawn(move |probe| {
+        let Some(connect) = probe.next_request() else {
+            return;
+        };
+        let socket = accept_before(&listener, connect.deadline());
+        let mut io = connect.deadline().io(&socket);
+        let raw = read_request_head_with(|buffer| io.read(buffer)).unwrap();
+        let head = parse_request(&raw.head).unwrap();
+        let accept = websocket_accept(head.header("Sec-WebSocket-Key").unwrap()).unwrap();
+        assert_eq!(
+            head.header("Authorization"),
+            Some("Bearer selected-fixture")
+        );
+        connect.complete(());
+        probe.observe(|deadline| {
+            let mut io = deadline.io(&socket);
+            write!(io, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+            io.flush().unwrap();
+            let mut websocket = WebSocketConnection::new(&mut io);
+            let request = receive_upstream_websocket_text(&mut websocket, deadline).unwrap().unwrap();
+            let request: Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(request["model"], "gpt-6.1-sol");
+            websocket.send_json(&json!({"type":"response.completed","response":serde_json::from_slice::<Value>(SUCCESS).unwrap()})).unwrap();
+        });
+    });
+    let (root, server) = image_server_with(&base, "missing-test-codex", |root, _| {
+        seed_profile(root, json!([]), json!({}));
+    });
+    let scope = format!("{WORKSPACE}:{MEMBER}:{DEVICE}");
+    let old = completion_contract(&server, root.path(), &scope, 1);
+    let mut client = image_socket(&server);
+    let connecting = upstream.begin(
+        Deadline::after(test_timeout(Duration::from_secs(5))),
+        "upstream WebSocket handshake",
+    );
+    send_masked_websocket_text(
+        &mut client,
+        &json!({
+            "type":"response.create","model":"selected/gpt-6.1-sol","input":"fixture"
+        }),
+    );
+    connecting.wait().unwrap();
+    server.state.backend.modules.registry.revoke("team", 1);
+    let current = completion_contract(&server, root.path(), &scope, 2);
+    let completed = upstream.begin(
+        Deadline::after(test_timeout(Duration::from_secs(5))),
+        "release upstream WebSocket handshake",
+    );
+    loop {
+        let event = receive_websocket_json(&mut client);
+        assert_ne!(event["type"], "error", "{event}");
+        if event["type"] == "response.completed" {
+            break;
+        }
+    }
+    completed.wait().unwrap();
+    let frames = notifications(&old);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].0, HookPhase::CallFinished.method());
+    assert_eq!(frames[0].1["input"]["outcome"]["state"], "completed");
+    assert_eq!(frames[0].1["input"]["recorded"], true);
+    assert_eq!(notifications(&current), [(USAGE_READY.into(), Value::Null)]);
+    drop(client);
+    server.shutdown().unwrap();
+    drop((current, old));
+}

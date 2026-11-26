@@ -20,7 +20,7 @@ mod team_access;
 
 pub(crate) use aggregate::AggregateAvailability;
 pub(crate) use team_access::{
-    AccessContext, AccessFacts, AccessOperation, TeamDelegation, UsageAttachment,
+    AccessContext, AccessFacts, AccessOperation, CallHooks, TeamDelegation, UsageAttachment,
 };
 
 pub use callbacks::CallbackHost;

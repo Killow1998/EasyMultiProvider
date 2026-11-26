@@ -37,9 +37,11 @@ pub(crate) fn execute(
         ("Accept".to_owned(), "application/json".to_owned()),
         ("User-Agent".to_owned(), format!("EMP/{VERSION}")),
     ]);
-    let scan = legacy_policy(state).subscription_scan();
+    let policy = legacy_policy(state);
+    let scan = policy.subscription_scan();
     let mut denied = scan.project_accounts(&mut config);
     let incoming = request.incoming();
+    let hooks = policy.call_hooks_for(&incoming);
     let credentials = native_auth_document(&state.backend.codex.auth_path)
         .and_then(|auth| emp_state::validate_auth_json(&auth).ok())
         .and_then(|auth| {
@@ -58,7 +60,7 @@ pub(crate) fn execute(
                         .search_candidate(
                             id,
                             account,
-                            AccessContext::new(&incoming, cancel.as_mut()),
+                            AccessContext::new(&incoming, cancel.as_mut()).with_hooks(&hooks),
                         )
                         .inspect_err(|_| denied = true)
                         .ok()?;
@@ -77,7 +79,7 @@ pub(crate) fn execute(
             &source,
             account,
             &auth,
-            AccessContext::new(&incoming, cancel.as_mut()),
+            AccessContext::new(&incoming, cancel.as_mut()).with_hooks(&hooks),
         );
         if let Err(denial) = budget {
             return super::native_response::error_reply(denial);

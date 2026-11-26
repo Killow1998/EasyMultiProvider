@@ -1,6 +1,7 @@
 use crate::api::history_response::{PreparationOutput, prepare_http_error};
 use crate::app::ServerState;
 use crate::http::request::Request;
+use crate::modules::{AccessContext, legacy_policy};
 use crate::proxy::workflow::{self, ContextPreparation};
 use crate::server::http::stream::BodyOutput;
 use crate::server::http::{error::HttpReply, inference::InferenceOutcome};
@@ -36,6 +37,7 @@ pub(crate) fn execute(
             Err(unavailable) => unavailable.reply(&body, (request, &incoming), observation),
         };
     }
+    let hooks = legacy_policy(state).call_hooks_for(&incoming);
     let PreparedRequest {
         config,
         route,
@@ -44,7 +46,7 @@ pub(crate) fn execute(
         state,
         body,
         RequestOperation::Compact,
-        crate::modules::AccessContext::new(&incoming, downstream.buffered_cancel().as_mut()),
+        AccessContext::new(&incoming, downstream.buffered_cancel().as_mut()).with_hooks(&hooks),
         observation,
     ) {
         Ok(prepared) => prepared,
@@ -73,7 +75,7 @@ pub(crate) fn execute(
             &route,
             &config,
             &body,
-            &incoming,
+            (&incoming, &hooks),
             true,
             monitor.as_mut(),
         )
@@ -91,8 +93,14 @@ pub(crate) fn execute(
             ));
         }
     };
-    let mut usage = crate::services::request_outcome::RequestGuard::deferred(
-        state, &route, &body, &incoming, None, "compact",
+    let mut usage = crate::services::request_outcome::RequestGuard::deferred_with_hooks(
+        state,
+        &route,
+        &body,
+        &incoming,
+        None,
+        "compact",
+        Some(&hooks),
     );
     let mut monitor = downstream.upstream_cancel();
     let (compacted, candidate) = match external_compaction_response(

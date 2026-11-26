@@ -24,12 +24,13 @@ pub(crate) fn execute(
     mut monitor: Option<&mut crate::services::disconnect::DisconnectMonitor>,
 ) -> Result<NativeCompleteResponse, NativeHttpError> {
     let mut cancel = monitor.as_deref_mut().map(UpstreamCancel::WebSocketPeer);
+    let team = legacy_policy(state);
+    let hooks = team.call_hooks_for(incoming);
     let route = state.backend.transport.image_routes.resolve(
         state,
         body,
-        AccessContext::new(incoming, cancel.as_mut()),
+        AccessContext::new(incoming, cancel.as_mut()).with_hooks(&hooks),
     )?;
-    let team = legacy_policy(state);
     let delegation = team.image_budget(&route)?;
     let base = route
         .provider
@@ -61,17 +62,17 @@ pub(crate) fn execute(
     };
     let encoded = serde_json::to_vec(routed_body)
         .map_err(|_| NativeHttpError::router(400, "image request is invalid"))?;
-    let mut usage = RequestGuard::new(
+    let mut usage = RequestGuard::prepared(
         state,
         &route,
         body,
         incoming,
-        None,
         if operation == "edits" {
             "image_edit"
         } else {
             "image_generation"
         },
+        &hooks,
     );
     let result =
         (|| {
@@ -99,13 +100,16 @@ pub(crate) fn execute(
             for attempt in 0..2 {
                 usage.native_credentials(&route, &auth.headers, auth.native_account.as_deref());
                 let mut cancel = monitor.as_deref_mut().map(UpstreamCancel::WebSocketPeer);
+                let context = AccessContext::new(&incoming, cancel.as_mut())
+                    .with_delegation(delegation)
+                    .with_hooks(&hooks);
                 usage.access_usage(state.backend.transport.runtime.block_on(
                     team.check_outbound(
                         &route,
                         AccessOperation::Images,
                         auth.identity.clone(),
                         routed_body["service_tier"].as_str(),
-                        AccessContext::new(&incoming, cancel.as_mut()).with_delegation(delegation),
+                        context,
                     ),
                 )?);
                 usage.dispatch();

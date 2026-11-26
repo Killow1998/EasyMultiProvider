@@ -1,5 +1,5 @@
 use crate::app::ServerState;
-use crate::modules::callbacks::CallbackCancel;
+use crate::modules::{CallHooks, callbacks::CallbackCancel};
 use crate::services::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::services::providers::save_learned_protocol;
 use crate::services::request_outcome::RequestGuard;
@@ -23,7 +23,7 @@ pub(crate) fn complete(
     state: &ServerState,
     route: &ResolvedRoute,
     body: &Value,
-    incoming: &BTreeMap<String, String>,
+    (incoming, hooks): (&BTreeMap<String, String>, &CallHooks),
     ids: &ProjectionIds,
     cancel: Option<&CallbackCancel>,
 ) -> Result<CompleteResponse, ExternalRequestError> {
@@ -31,8 +31,8 @@ pub(crate) fn complete(
     let cancelled = || cancel.is_some_and(CallbackCancel::is_cancelled);
     let router = router(state, &cancelled);
     let router = &router;
-    let mut outcome =
-        RequestGuard::new(state, route, body, incoming, None, "responses").started_at(started);
+    let mut outcome = RequestGuard::prepared(state, route, body, incoming, "responses", hooks)
+        .started_at(started);
     let execution = Execution { state, route, body };
     let mut cancel = cancel.cloned().map(UpstreamCancel::Callback);
     let (result, candidate) = state.backend.transport.runtime.block_on(execution.run(

@@ -15,6 +15,11 @@ pub(crate) fn discovery_reply(
     match result {
         Ok(value) => JsonReply::ok_json(&value),
         Err(DiscoveryError::Invalid(message)) => JsonReply::error(400, &message, None),
+        Err(DiscoveryError::CatalogConflict) => JsonReply::error(
+            409,
+            "Model catalog changed during selection; retry the selection",
+            None,
+        ),
         Err(DiscoveryError::Unavailable) => EntryError::internal().reply(),
         Err(DiscoveryError::LocalCli(code)) => {
             let (status, code, message) = crate::services::claude_cli::failure_details(code);
@@ -77,16 +82,27 @@ pub(crate) fn models_request(
             json_error_body(&format!("unknown model: {id}"), None),
         ));
     }
-    let catalog = emp_state::config::client_catalog(&config, catalog);
+    let catalog = emp_codex::merged_catalog::client_catalog(&config, catalog);
     if rich {
         let etag = emp_state::catalog_etag(&catalog);
         let catalog = emp_codex::merged_catalog::for_client_version(catalog, client_version);
         return Ok(JsonReply::ok_json(&catalog)
             .with_header("ETag", etag.map_err(|_| EntryError::internal())?));
     }
-    let models = catalog["models"].as_array().expect("catalog models").iter()
-        .filter(|model|model.get("visibility").and_then(Value::as_str).unwrap_or("list")=="list")
-        .map(|model|json!({"id":model.get("slug"),"object":"model","created":0,"owned_by":"easy-multi-provider"})).collect::<Vec<_>>();
+    let models = catalog["models"]
+        .as_array()
+        .expect("catalog models")
+        .iter()
+        .filter(|model| {
+            model
+                .get("visibility")
+                .and_then(Value::as_str)
+                .unwrap_or("list")
+                == "list"
+        })
+        .filter_map(|model| model["slug"].as_str())
+        .map(|id| json!({"id":id,"object":"model","created":0,"owned_by":"easy-multi-provider"}))
+        .collect::<Vec<_>>();
     Ok(JsonReply::ok_json(&json!({"object":"list","data":models})))
 }
 

@@ -41,15 +41,16 @@ pub(super) async fn serve(
             body,
             headers,
             ids,
+            hooks,
             ..
         } = turn;
-        let mut usage = crate::services::request_outcome::RequestGuard::new(
+        let mut usage = crate::services::request_outcome::RequestGuard::prepared(
             &state,
             &route,
             &body,
             &headers,
-            None,
             "responses",
+            &hooks,
         )
         .started_at(started)
         .transport("websocket");

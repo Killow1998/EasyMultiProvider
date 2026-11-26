@@ -1,5 +1,5 @@
 use crate::app::ServerState;
-use crate::modules::{AccessContext, AccessOperation, legacy_policy};
+use crate::modules::{AccessContext, AccessOperation, CallHooks, legacy_policy};
 use crate::services::catalog::response_catalog_etag;
 use crate::services::disconnect::DisconnectMonitor;
 use crate::services::disconnect::{DisconnectRace, UpstreamCancel};
@@ -95,7 +95,7 @@ pub(crate) fn buffered(
     route: &ResolvedRoute,
     config: &Value,
     body: &Value,
-    incoming: &BTreeMap<String, String>,
+    (incoming, hooks): (&BTreeMap<String, String>, &CallHooks),
     compact: bool,
     monitor: Option<&mut UpstreamCancel<'_>>,
 ) -> Option<Result<NativeCompleteResponse, NativeHttpError>> {
@@ -104,7 +104,7 @@ pub(crate) fn buffered(
     } else {
         (AccessOperation::Responses, "responses")
     };
-    let mut usage = RequestGuard::new(state, route, body, incoming, None, label);
+    let mut usage = RequestGuard::prepared(state, route, body, incoming, label, hooks);
     let result = state.backend.transport.runtime.block_on(authorized_http(
         state,
         route,
@@ -206,9 +206,10 @@ async fn authorized_http<T>(
         .as_deref()
         .and_then(UpstreamCancel::callback)
         .cloned();
+    let hooks = usage.hooks().clone();
     let attempt = Mutex::new((usage, None::<String>));
     let before_request = |tier: Option<String>, deadline| -> Authorization<'_> {
-        let (attempt, cancel, team) = (&attempt, cancel.as_ref(), &team);
+        let (attempt, cancel, team, hooks) = (&attempt, cancel.as_ref(), &team, &hooks);
         Box::pin(async move {
             auth::check_cancelled(cancel)?;
             let identity = attempt.lock().unwrap().1.clone();
@@ -218,7 +219,9 @@ async fn authorized_http<T>(
                     operation,
                     identity,
                     tier.as_deref(),
-                    AccessContext::new(incoming, None).with_deadline(deadline),
+                    AccessContext::new(incoming, None)
+                        .with_deadline(deadline)
+                        .with_hooks(hooks),
                 )
                 .await?;
             let mut attempt = attempt.lock().unwrap();

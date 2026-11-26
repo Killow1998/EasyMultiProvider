@@ -1,6 +1,7 @@
 use super::activity::{ActivityGuard, ActivityIdentity};
 use super::request_facts;
 use crate::app::ServerState;
+use crate::modules::CallHooks;
 use crate::services::observation::diagnostics::schema;
 use emp_domain::ResolvedRoute;
 use emp_state::usage::{account_owner, reported_usage};
@@ -22,7 +23,7 @@ pub(crate) struct RequestGuard<'a> {
     state: &'a ServerState,
     pending: Option<PendingRequest>,
     route_activity: Option<RequestActivity<'a>>,
-    completion: Option<Arc<crate::modules::hooks::HookOperation>>,
+    completion: CallHooks,
 }
 
 enum RequestActivity<'a> {
@@ -123,6 +124,36 @@ impl<'a> RequestGuard<'a> {
         incoming: &BTreeMap<String, String>,
         owner: Option<&str>,
         operation: &str,
+    ) -> Self {
+        Self::deferred_with_hooks(state, route, body, incoming, owner, operation, None)
+    }
+
+    pub(crate) fn prepared(
+        state: &'a ServerState,
+        route: &ResolvedRoute,
+        body: &Value,
+        incoming: &BTreeMap<String, String>,
+        operation: &str,
+        hooks: &CallHooks,
+    ) -> Self {
+        let mut request =
+            Self::deferred_with_hooks(state, route, body, incoming, None, operation, Some(hooks));
+        request.track_route();
+        request
+    }
+
+    pub(crate) fn hooks(&self) -> &CallHooks {
+        &self.completion
+    }
+
+    pub(crate) fn deferred_with_hooks(
+        state: &'a ServerState,
+        route: &ResolvedRoute,
+        body: &Value,
+        incoming: &BTreeMap<String, String>,
+        owner: Option<&str>,
+        operation: &str,
+        hooks: Option<&CallHooks>,
     ) -> Self {
         let memory_kind = request_facts::memory_kind(body, incoming);
         let operation = if operation == "responses" && body["generate"] == false {
@@ -242,7 +273,9 @@ impl<'a> RequestGuard<'a> {
             "request_id":record["request_id"], "protocol":record["protocol"], "transport":record["transport"],
             "provider_id":record["provider_id"], "model_id":record["model_id"], "route":operation,
         }));
-        let completion = crate::modules::legacy_policy(state).capture_completion(&event);
+        let completion = hooks.cloned().unwrap_or_else(|| {
+            crate::modules::legacy_policy(state).call_hooks(event["request_id"].as_str())
+        });
         let pending = PendingRequest {
             aggregate_owner: route
                 .model

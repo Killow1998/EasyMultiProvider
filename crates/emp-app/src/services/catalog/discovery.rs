@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 pub(crate) enum DiscoveryError {
     Invalid(String),
     Unavailable,
+    CatalogConflict,
     Upstream(emp_router::RouterError),
     LocalCli(&'static str),
 }
@@ -207,7 +208,7 @@ fn discover_inner(
                 "model_count":selected.model_count,
             }))
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error),
     }
 }
 

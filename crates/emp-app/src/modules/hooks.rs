@@ -127,10 +127,53 @@ impl HookOperation {
         &self,
         phase: HookPhase,
         input: impl FnOnce() -> Value,
-        mut claim: impl FnMut(&ActiveModule, T) -> Result<Option<R>, ()>,
+        claim: impl FnMut(&ActiveModule, T) -> Result<Option<R>, ()>,
     ) -> Result<Option<R>, ()> {
-        let local = Instant::now() + phase.local_budget();
-        let deadline = Some(self.deadline.map_or(local, |parent| parent.min(local)));
+        self.dispatch_until(
+            phase,
+            input,
+            claim,
+            None,
+            self.caller.get().map(String::as_str),
+        )
+    }
+
+    pub(crate) fn dispatch_until<T: DeserializeOwned, R>(
+        &self,
+        phase: HookPhase,
+        input: impl FnOnce() -> Value,
+        claim: impl FnMut(&ActiveModule, T) -> Result<Option<R>, ()>,
+        deadline: Option<Instant>,
+        caller: Option<&str>,
+    ) -> Result<Option<R>, ()> {
+        self.dispatch_hooks(phase, input, claim, (deadline, caller), false)
+    }
+
+    pub(super) fn collect<T: DeserializeOwned>(
+        &self,
+        phase: HookPhase,
+        input: impl FnOnce() -> Value,
+        mut accept: impl FnMut(&ActiveModule, T) -> Result<(), ()>,
+    ) {
+        let _ = self.dispatch_hooks::<T, ()>(
+            phase,
+            input,
+            |module, value| accept(module, value).map(|()| None),
+            (None, self.caller.get().map(String::as_str)),
+            true,
+        );
+    }
+
+    fn dispatch_hooks<T: DeserializeOwned, R>(
+        &self,
+        phase: HookPhase,
+        input: impl FnOnce() -> Value,
+        mut claim: impl FnMut(&ActiveModule, T) -> Result<Option<R>, ()>,
+        (deadline, caller): (Option<Instant>, Option<&str>),
+        collect: bool,
+    ) -> Result<Option<R>, ()> {
+        let deadline = self.deadline.into_iter().chain(deadline).min();
+        let start = Instant::now();
         let mut input = Some(input);
         let mut params = Value::Null;
         for module in self
@@ -139,9 +182,13 @@ impl HookOperation {
             .filter(|module| module.hooks.contains(&phase))
         {
             if let Some(input) = input.take() {
-                params =
-                    json!({"operation_id":self.id, "caller_id":self.caller.get(), "input":input()});
+                params = json!({"operation_id":self.id, "caller_id":caller, "input":input()});
             }
+            let local = if collect { Instant::now() } else { start } + phase.local_budget();
+            let deadline = std::iter::once(local)
+                .chain(self.deadline)
+                .chain(deadline)
+                .min();
             let result = if phase == HookPhase::CallFinished {
                 module
                     .connection
@@ -203,7 +250,8 @@ impl HookOperation {
                             "phase":phase.method(), "reason":format!("{reason:?}")
                         }),
                     );
-                    if matches!(phase, HookPhase::ResolveRoute | HookPhase::CheckAccess) {
+                    if !collect && matches!(phase, HookPhase::ResolveRoute | HookPhase::CheckAccess)
+                    {
                         return Err(());
                     }
                 }
