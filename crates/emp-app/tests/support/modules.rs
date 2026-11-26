@@ -58,6 +58,13 @@ impl BuiltModule {
         )
     }
 
+    pub fn aggregate_api3() -> Self {
+        Self::api3(
+            "aggregate",
+            include_str!("../../../emp-mod-aggregate-api3/Cargo.toml"),
+        )
+    }
+
     fn api3(id: &str, manifest: &str) -> Self {
         let binary = Path::new(env!("CARGO_BIN_EXE_EMP"))
             .with_file_name(format!("empmod-{id}-api3{}", std::env::consts::EXE_SUFFIX));

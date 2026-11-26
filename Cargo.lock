@@ -995,9 +995,19 @@ dependencies = [
 
 [[package]]
 name = "emp-mod-aggregate"
-version = "0.10.0-beta"
+version = "0.10.1-beta"
 dependencies = [
  "emp-modules",
+ "serde_json",
+]
+
+[[package]]
+name = "emp-mod-aggregate-api3"
+version = "0.1.0"
+dependencies = [
+ "emp-mod-aggregate",
+ "emp-modules",
+ "serde",
  "serde_json",
 ]
 

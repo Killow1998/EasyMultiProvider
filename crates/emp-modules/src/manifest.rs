@@ -82,6 +82,7 @@ pub enum Contribution<RouteId = String> {
         path: String,
         auth: RouteAuth,
     },
+    AggregatePlan {},
     DecisionPlan {},
     GatewayPlan {},
     Hook {
@@ -368,7 +369,9 @@ impl ModuleManifest {
                         });
                     }
                 }
-                Contribution::DecisionPlan {} | Contribution::GatewayPlan {} => {}
+                Contribution::AggregatePlan {}
+                | Contribution::DecisionPlan {}
+                | Contribution::GatewayPlan {} => {}
                 Contribution::Hook { phase } => {
                     if !hooks.insert(*phase) {
                         errors.push(ManifestError::DuplicateHook {

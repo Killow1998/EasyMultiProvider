@@ -83,6 +83,7 @@ impl ValidatedManifest {
                         }
                     }
                     Contribution::Hook { phase } => Contribution::Hook { phase },
+                    Contribution::AggregatePlan {} => Contribution::AggregatePlan {},
                     Contribution::DecisionPlan {} => Contribution::DecisionPlan {},
                     Contribution::GatewayPlan {} => Contribution::GatewayPlan {},
                     Contribution::Catalog => Contribution::Catalog,

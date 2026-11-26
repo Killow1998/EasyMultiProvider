@@ -161,6 +161,17 @@ impl V2Handle {
         self.call_typed(request.into())
     }
 
+    pub(in crate::modules) fn plan_aggregate(
+        &self,
+        input: emp_modules::aggregate_plan::Request,
+    ) -> Result<Result<emp_modules::aggregate_plan::BindingPlan, String>, String> {
+        let (request, ids) = input.into_indexed();
+        self.call_typed::<emp_modules::aggregate::BindingPlan>(Command::Aggregate { request })?
+            .resolve_ids(&ids)
+            .map(Ok)
+            .ok_or_else(|| "invalid_module_reply".into())
+    }
+
     pub(super) fn call_typed<T: DeserializeOwned>(&self, command: Command) -> Result<T, String> {
         let reply = match &self.0 {
             V2Instance::Worker(worker) => worker.call(&command),

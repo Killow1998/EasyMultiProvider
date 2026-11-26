@@ -13,6 +13,7 @@ use syn::ext::IdentExt as _;
 
 const SDK_SRC: &str = "crates/emp-modules/src/";
 const API3: &[&str] = &[
+    "aggregate_plan",
     "decision_plan",
     "gateway_plan",
     "handshake",
@@ -23,6 +24,7 @@ const API3: &[&str] = &[
 const SDK_EXPORTS: &str = "Command , GatewayIdentity , Module , aggregate , decision , gateway , team , worker , workspace ,";
 const MODULE_FILES: &[&str] = &[
     "crates/emp-app/src/app.rs",
+    "crates/emp-app/src/modules/aggregate.rs",
     "crates/emp-app/src/modules/decision.rs",
     "crates/emp-app/src/modules/gateway.rs",
     "crates/emp-app/src/modules/planner.rs",

@@ -1,15 +1,43 @@
-//! Resolve a conversation's source before authentication or history preparation.
+use super::{
+    legacy_policy,
+    legacy_v2::V2Handle,
+    planner::{self, Planner},
+};
 use crate::{
     app::ServerState,
     services::{accounts, catalog, current_headroom},
 };
 use emp_domain::{ResolvedRoute, RouteResolutionError, RouteSource, resolve_route};
 use emp_modules::{
-    Command, Module,
-    legacy_v2::aggregate::{BindingPlan, Candidate, Policy, Request, Source},
+    Module,
+    aggregate_plan::{BindingPlan, Candidate, PLAN, Policy, Request, Source},
+    peer::{CallError, PeerHandle},
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+pub(crate) struct AggregateAvailability(pub(super) crate::services::auto_review::ReviewState);
+
+pub(super) fn probe(peer: &PeerHandle) -> Result<(), CallError> {
+    let candidate: Candidate = Candidate {
+        id: "probe/model".into(),
+        owner_id: "o0".into(),
+        source: Source::Provider,
+        cooling_down: false,
+        headroom: None,
+        subscription_plan: None,
+    };
+    planner::probe(
+        peer,
+        PLAN,
+        Request {
+            policy: Policy::Priority,
+            candidates: vec![candidate],
+        },
+        |reply: Result<BindingPlan, String>| matches!(reply, Ok(plan) if plan.candidate_ids == ["probe/model"] && !plan.rotate),
+    )
+}
 
 pub(super) fn resolve(
     state: &ServerState,
@@ -22,7 +50,7 @@ pub(super) fn resolve(
         .as_array()?
         .iter()
         .find(|group| group["id"] == requested)?;
-    let Some(worker) = state.backend.modules.v2(Module::Aggregate) else {
+    let Some(planner) = Planner::active(&state.backend.modules, Module::Aggregate, false) else {
         return Some(Err(RouteResolutionError::ProviderUnavailable(format!(
             "{requested}: Aggregate Routing is disabled"
         ))));
@@ -50,7 +78,7 @@ pub(super) fn resolve(
             .as_str()
             .and_then(Policy::parse)
             .ok_or_else(unavailable)?;
-        let mut routes = Vec::new();
+        let mut routes = BTreeMap::new();
         let mut candidates = Vec::new();
         let mut owner_ids = BTreeMap::new();
         let cooling = state.backend.aggregate_availability.0.cooling();
@@ -63,16 +91,13 @@ pub(super) fn resolve(
             }) else {
                 continue;
             };
-            if state
-                .backend
-                .team
-                .0
-                .check_model_route(state, &route, tier)
+            if legacy_policy(state)
+                .check_route(&route, tier, false)
                 .is_err()
             {
                 continue;
             }
-            let (owner, quota, source) = match route.source {
+            let (owner, quota, kind) = match route.source {
                 RouteSource::ImplicitNative => {
                     let Some(auth) = accounts::native_auth_document(&state.backend.codex.auth_path)
                     else {
@@ -145,20 +170,37 @@ pub(super) fn resolve(
             let next_owner_id = owner_ids.len();
             let owner_id = *owner_ids.entry(owner.clone()).or_insert(next_owner_id);
             candidates.push(Candidate {
-                id: routes.len(),
-                owner_id,
-                source,
+                id: source.into(),
+                owner_id: format!("o{owner_id}"),
+                source: kind,
                 cooling_down: cooling.contains(&owner),
                 headroom: current_headroom(quota),
                 subscription_plan: quota
                     .and_then(|quota| quota["plan_type"].as_str())
                     .map(str::to_owned),
             });
-            routes.push((route, owner));
+            routes.insert(source, (route, owner));
         }
-        let plan: BindingPlan = worker
-            .call_typed(Command::Aggregate {
-                request: Request { policy, candidates },
+        let (plan, owners) = planner
+            .call(
+                PLAN,
+                Request { policy, candidates },
+                V2Handle::plan_aggregate,
+            )
+            .and_then(std::convert::identity)
+            .and_then(|plan| {
+                let mut seen_owners = BTreeSet::new();
+                let owners = plan
+                    .candidate_ids
+                    .iter()
+                    .map(|id| {
+                        let (_, owner) = routes.get(id.as_str())?;
+                        seen_owners.insert(owner.as_str()).then(|| owner.clone())
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .filter(|owners| !owners.is_empty())
+                    .ok_or("invalid_module_reply")?;
+                Ok((plan, owners))
             })
             .map_err(|error| {
                 if error == "mixed_subscription_plans" {
@@ -169,23 +211,15 @@ pub(super) fn resolve(
                     unavailable()
                 }
             })?;
-        let mut seen_owners = BTreeSet::new();
-        let owners = plan
-            .candidate_ids
-            .iter()
-            .map(|&id| {
-                let (_, owner) = routes.get(id)?;
-                seen_owners.insert(owner.as_str()).then(|| owner.clone())
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(unavailable)?;
         let index = state
             .backend
             .usage
             .ledger
             .bind_aggregate(caller, thread, requested, &owners, plan.rotate)
             .map_err(|_| unavailable())?;
-        let (mut route, owner) = routes.swap_remove(plan.candidate_ids[index]);
+        let (mut route, owner) = routes
+            .remove(plan.candidate_ids[index].as_str())
+            .expect("validated candidate");
         let source = route.requested_model.clone();
         route.requested_model = requested.into();
         let mut model = route.model.value().clone();

@@ -1,3 +1,4 @@
+pub mod aggregate_plan;
 pub mod decision_plan;
 pub mod gateway_plan;
 pub mod handshake;

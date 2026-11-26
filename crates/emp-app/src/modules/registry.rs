@@ -242,6 +242,10 @@ impl ActiveModule {
         let connection = process.connection();
         type PlanProbe = fn(&PeerHandle) -> Result<(), CallError>;
         let probe = match id.as_str() {
+            "aggregate" => Some((
+                Contribution::AggregatePlan {},
+                super::aggregate::probe as PlanProbe,
+            )),
             "decision" => Some((
                 Contribution::DecisionPlan {},
                 super::decision::probe as PlanProbe,
@@ -303,7 +307,9 @@ impl ActiveModule {
                 Contribution::Hook { phase } => {
                     module.hooks.insert(phase);
                 }
-                Contribution::DecisionPlan {} | Contribution::GatewayPlan {} => {}
+                Contribution::AggregatePlan {}
+                | Contribution::DecisionPlan {}
+                | Contribution::GatewayPlan {} => {}
                 Contribution::Catalog => module.catalog = true,
                 Contribution::Panel {
                     id,

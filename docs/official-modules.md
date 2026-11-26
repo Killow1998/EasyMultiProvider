@@ -143,8 +143,8 @@ python3 -B scripts/shadow_frontend/e2e_official_modules.py \
 ### 聚合路由
 
 - 分组使用 Core 的 `/v1/models` 与 Responses HTTP/WebSocket 入口，继承目录访问及代理鉴权。参见 [目录访问](../crates/emp-app/src/server/http/proxy.rs#L213)、[HTTP 推理](../crates/emp-app/src/server/http/inference.rs#L84)和[WebSocket 鉴权](../crates/emp-app/src/server/http/websocket.rs#L51)。
-- Core 解释 `model_groups` 的来源、名称和选源策略。会话绑定与轮转游标以事务写入 `state/usage.sqlite3`。参见 [分组配置](../crates/emp-config/src/config/aggregates.rs#L20)、[选源](../crates/emp-app/src/modules/legacy_v2/aggregate.rs#L14)、[账本路径](../crates/emp-app/src/services/usage.rs#L43)和[绑定事务](../crates/emp-storage/src/usage/ledger/affinity.rs#L5)。
-- 旧版升级时，`model_groups` 非空即视为已有设置。停用隐藏分组目录并拒绝分组请求。更新和卸载保留分组设置及既有绑定。参见 [目录过滤](../crates/emp-app/src/services/catalog.rs#L76)、[请求门禁](../crates/emp-app/src/modules/legacy_v2/aggregate.rs#L20)和[生命周期操作](../crates/emp-app/src/services/modules.rs#L354)。
+- Core 解释 `model_groups` 的来源、名称和选源策略。会话绑定与轮转游标以事务写入 `state/usage.sqlite3`。参见 [分组配置](../crates/emp-config/src/config/aggregates.rs#L20)、[选源](../crates/emp-app/src/modules/aggregate.rs#L42)、[账本路径](../crates/emp-app/src/services/usage.rs#L43)和[绑定事务](../crates/emp-storage/src/usage/ledger/affinity.rs#L5)。
+- 旧版升级时，`model_groups` 非空即视为已有设置。停用隐藏分组目录并拒绝分组请求。更新和卸载保留分组设置及既有绑定。参见 [目录过滤](../crates/emp-app/src/services/catalog.rs#L76)、[请求门禁](../crates/emp-app/src/modules/aggregate.rs#L48)和[生命周期操作](../crates/emp-app/src/services/modules.rs#L354)。
 
 ### 团队空间
 

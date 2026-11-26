@@ -1347,49 +1347,212 @@ fn m02_gateway_api2_and_api3_preserve_a_bad_device_file() {
 }
 
 #[test]
-#[ignore = "needs current and next-version module binaries; see tests/support/modules.rs"]
-fn m02_aggregate_selects_candidates_pins_sessions_and_disables_routes() {
-    let module = BuiltModule::current("aggregate");
-    let release = ModuleRelease::start(std::slice::from_ref(&module));
-    let routes = Routes::new();
-    for (policy, choices) in [
-        ("priority", ["first", "first", "first", "first"]),
-        ("round_robin", ["first", "second", "first", "second"]),
-    ] {
-        let workspace = routes.configured_workspace(policy);
-        let emp = release.start_emp(&workspace);
-        emp.change("aggregate", "install");
-        let pid = emp.active(&module);
-        for (session, selected) in ["session-a", "session-b", "session-a", "session-b"]
-            .into_iter()
-            .zip(choices)
-        {
-            assert_ok(&routed(&emp, NATIVE_TOKEN, "auto/probe", session), selected);
-            routes.assert_forwarded(selected, "/v1/responses", "upstream-model");
+#[ignore = "needs both real Aggregate binaries; run cargo xtask module-e2e"]
+fn m02_aggregate_api2_and_api3_enforce_the_same_routing_contract() {
+    for use_api3 in [false, true] {
+        let routes = Routes::new();
+        let workspace = aggregate_workspace(&routes);
+        let directory = workspace.root.join("state/modules");
+        fs::create_dir_all(&directory).unwrap();
+        let mut api2 = BuiltModule::current("aggregate");
+        let (legacy, api2_starts) = api2.stage_with_start_log(&directory);
+        let mut installs = json!({"aggregate":{"enabled":true,"versions":{},"artifact":legacy}});
+        let api3 = use_api3.then(|| {
+            let mut module = BuiltModule::aggregate_api3();
+            let (artifact, starts) = module.stage_with_start_log(&directory);
+            installs["aggregate"]["by_host_api"] = json!({"3":{"artifact":artifact}});
+            (module, starts)
+        });
+        write_file(&directory.join("modules.json"), &installs.to_string());
+        let mut command = workspace.command();
+        command.args(workspace.serve_arguments());
+        let emp = ModuleEmp::spawn(&workspace, command);
+        let module = api3.as_ref().map_or(&api2, |(module, _)| module);
+        let pid = emp.active(module);
+        let panel = emp.get(&format!(
+            "/assets/module-aggregate.js?revision={}",
+            module.digest
+        ));
+        assert_eq!(panel.status, 200, "{}", panel.text());
+        assert_eq!(
+            panel.body,
+            include_bytes!("../../../emp-mod-aggregate/web/aggregate-settings.js")
+        );
+        assert_aggregate_catalog(&emp, true);
+
+        for (group, thread, session, account) in [
+            ("probe", "priority", "window", "a"),
+            ("balanced", "balanced", "window", "b"),
+            ("rotate", "thread-a", "window-1", "a"),
+            ("rotate", "thread-a", "window-2", "a"),
+            ("rotate", "thread-b", "window-2", "b"),
+            ("rotate", "thread-a", "window-3", "a"),
+            ("exhausted", "exhausted", "window", "a"),
+            ("local", "local", "window", "b"),
+        ] {
+            let reply = aggregate_request(&emp, group, thread, session);
+            assert_ok(&reply, "first");
+            assert_aggregate_account(&routes, account);
+        }
+        let mixed = aggregate_request(&emp, "mixed", "mixed", "window");
+        assert_eq!(mixed.status, 503, "{}", mixed.text());
+        assert_eq!(
+            mixed.json()["error"]["message"],
+            "EMP 请求处理出错\n[EMP] provider for model is missing or disabled: auto/mixed: quota balance requires accounts on the same subscription plan"
+        );
+        routes.assert_idle();
+
+        routes.first.configure(
+            429,
+            "application/json",
+            br#"{"error":{"code":"rate_limit_exceeded","message":"fixture rate limit"}}"#,
+        );
+        let limited = aggregate_request(&emp, "probe", "cooled", "window");
+        assert_eq!(limited.status, 429, "{}", limited.text());
+        assert_aggregate_account(&routes, "a");
+        routes
+            .first
+            .reply_json(&json!({"id":"resp-first","object":"response",
+            "status":"completed","model":"upstream-model","output":[]}));
+        assert_ok(
+            &aggregate_request(&emp, "probe", "cooled", "window"),
+            "first",
+        );
+        assert_aggregate_account(&routes, "b");
+
+        assert_eq!(emp.active(module), pid);
+        if let Some((_, starts)) = &api3 {
+            emp.assert_not_running(&api2);
+            assert_eq!(fs::read_to_string(&api2_starts).unwrap(), "");
+            assert_eq!(fs::read_to_string(starts).unwrap(), format!("{pid}\n"));
         }
         emp.change("aggregate", "disable");
         emp.assert_gone(pid);
-        assert_unavailable(&emp, "aggregate", &routes);
-        for session in ["session-a", "session-b"] {
-            let denied = routed(&emp, NATIVE_TOKEN, "auto/probe", session);
-            assert_eq!(denied.status, 503, "{}", denied.text());
-            routes.assert_idle();
-        }
+        assert_aggregate_catalog(&emp, false);
+        let disabled = aggregate_request(&emp, "probe", "cooled", "window");
+        assert_eq!(disabled.status, 503, "{}", disabled.text());
+        assert_eq!(
+            disabled.json()["error"]["message"],
+            "EMP 请求处理出错\n[EMP] provider for model is missing or disabled: auto/probe: Aggregate Routing is disabled"
+        );
+        routes.assert_idle();
         assert_ok(
-            &routed(&emp, NATIVE_TOKEN, "first/model", "direct-route"),
+            &routed(&emp, SHARED_GATEWAY_KEY, "first/model", "direct-route"),
             "first",
         );
         routes.assert_forwarded("first", "/v1/responses", "upstream-model");
         emp.change("aggregate", "enable");
-        emp.active(&module);
+        emp.active(module);
         assert_ok(
-            &routed(&emp, NATIVE_TOKEN, "auto/probe", "session-b"),
-            choices[1],
+            &aggregate_request(&emp, "rotate", "thread-b", "window-3"),
+            "first",
         );
-        routes.assert_forwarded(choices[1], "/v1/responses", "upstream-model");
+        assert_aggregate_account(&routes, "b");
         emp.stop();
     }
-    release
-        .finish()
-        .expect("module release server worker panicked");
+}
+
+fn aggregate_workspace(routes: &Routes) -> Workspace {
+    let workspace = Workspace::new();
+    write_file(
+        &workspace.codex_home.join("auth.json"),
+        &json!({
+            "auth_mode":"apikey","OPENAI_API_KEY":SHARED_GATEWAY_KEY,"emp_local_connection":true
+        })
+        .to_string(),
+    );
+    write_file(
+        &workspace.root.join("native.json"),
+        &json!({"models":[{
+            "slug":"upstream-model","supported_in_api":true,"context_window":128000
+        }]})
+        .to_string(),
+    );
+    let state = workspace.root.join("state");
+    emp_state::filesystem::create_private_directory(&state).unwrap();
+    let vault = emp_state::VaultStore::from_sources(None, &state.join("master.key")).unwrap();
+    let mut config = routes.config();
+    config["accounts"] = json!(
+        [
+            ("a", "pro", 80),
+            ("b", "pro", 10),
+            ("zero", "pro", 100),
+            ("other", "plus", 30)
+        ]
+        .map(|(id, plan, used)| {
+            let path = emp_state::account_auth_path(&config, id, &workspace.config_path).unwrap();
+            vault
+                .write_encrypted_json(
+                    &path,
+                    &json!({"tokens":{
+                        "access_token":format!("{id}-token"),"account_id":format!("{id}-owner")
+                    }}),
+                )
+                .unwrap();
+            json!({"id":id,"prefix":id,"auth_file":path,"quota":{
+                "plan_type":plan,"rate_limits":{"primary":{"usedPercent":used}}
+            }})
+        })
+    );
+    config["model_groups"] = json!([
+        ("probe", "priority", ["a/upstream-model", "b/upstream-model"]),
+        ("balanced", "balanced", ["a/upstream-model", "b/upstream-model"]),
+        ("rotate", "round_robin", ["a/upstream-model", "b/upstream-model"]),
+        ("exhausted", "priority", ["zero/upstream-model", "a/upstream-model"]),
+        ("local", "priority", ["upstream-model", "b/upstream-model"]),
+        ("mixed", "balanced", ["a/upstream-model", "other/upstream-model"]),
+    ].map(|(id, policy, sources)| json!({"id":format!("auto/{id}"),"name":id,"policy":policy,"sources":sources})));
+    workspace.write_config(config);
+    workspace
+}
+
+fn assert_aggregate_catalog(emp: &Emp, visible: bool) {
+    let catalog = http(
+        emp.port,
+        "GET",
+        "/v1/models?client_version=0.169.0",
+        &[("Authorization", &format!("Bearer {SHARED_GATEWAY_KEY}"))],
+        b"",
+    );
+    assert_eq!(catalog.status, 200, "{}", catalog.text());
+    assert_eq!(
+        catalog.json()["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["slug"] == "auto/probe"),
+        visible
+    );
+}
+
+fn aggregate_request(emp: &Emp, group: &str, thread: &str, session: &str) -> Response {
+    http(
+        emp.port,
+        "POST",
+        "/v1/responses",
+        &[
+            ("Authorization", &format!("Bearer {SHARED_GATEWAY_KEY}")),
+            ("Content-Type", "application/json"),
+            ("thread-id", thread),
+            ("session-id", session),
+        ],
+        json!({"model":format!("auto/{group}"),"input":"aggregate fixture","stream":false})
+            .to_string()
+            .as_bytes(),
+    )
+}
+
+fn assert_aggregate_account(routes: &Routes, account: &str) {
+    let forwarded = routes.first.next_forwarded();
+    assert_eq!(forwarded.path, "/v1/responses");
+    assert_eq!(
+        forwarded.headers["authorization"],
+        format!("Bearer {account}-token")
+    );
+    assert_eq!(
+        forwarded.headers["chatgpt-account-id"],
+        format!("{account}-owner")
+    );
+    assert_eq!(forwarded.body.unwrap()["model"], "upstream-model");
+    routes.assert_idle();
 }

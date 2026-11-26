@@ -50,7 +50,7 @@ pub fn run(args: &[String]) -> Result {
             .arg("HEAD"),
     )?;
     let next = (|| {
-        bump_versions(&source)?;
+        bump_versions(&root, &source)?;
         build_modules(&source, Some(&next_target))
     })();
     let removed = execute(
@@ -130,7 +130,9 @@ fn build_modules(root: &Path, target: Option<&Path>) -> Result<PathBuf> {
     if let Some(target) = target {
         command.env("CARGO_TARGET_DIR", target);
     } else {
-        command.args(["-p", "emp-mod-decision-api3", "-p", "emp-mod-gateway-api3"]);
+        for id in ["aggregate", "decision", "gateway"] {
+            command.arg("-p").arg(format!("emp-mod-{id}-api3"));
+        }
     }
     eprintln!("module-e2e: {command:?}");
     let output = command
@@ -159,24 +161,39 @@ fn build_modules(root: &Path, target: Option<&Path>) -> Result<PathBuf> {
     directory.ok_or_else(|| format!("{command:?}: no empmod-decision executable in Cargo output"))
 }
 
-fn bump_versions(root: &Path) -> Result {
+fn package_version(manifest: &str) -> Option<&str> {
+    manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
+}
+
+fn bump_versions(current: &Path, root: &Path) -> Result {
     let lock_path = root.join("Cargo.lock");
     let mut lock = fs::read_to_string(&lock_path).map_err(|error| error.to_string())?;
     for id in MODULES {
         let name = format!("emp-mod-{id}");
-        let path = root.join(format!("crates/{name}/Cargo.toml"));
+        let relative = format!("crates/{name}/Cargo.toml");
+        let path = root.join(&relative);
         let manifest = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-        let old = manifest
-            .lines()
-            .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
+        let old = package_version(&manifest)
             .ok_or_else(|| format!("{}: missing package version", path.display()))?;
-        let boundary = old.find(['-', '+']).unwrap_or(old.len());
-        let numbers = old[..boundary].split('.').collect::<Vec<_>>();
+        let current_path = current.join(&relative);
+        let current_manifest =
+            fs::read_to_string(&current_path).map_err(|error| error.to_string())?;
+        let current_version = package_version(&current_manifest)
+            .ok_or_else(|| format!("{}: missing package version", current_path.display()))?;
+        let boundary = current_version
+            .find(['-', '+'])
+            .unwrap_or(current_version.len());
+        let numbers = current_version[..boundary].split('.').collect::<Vec<_>>();
         let [major, minor, patch] = numbers.as_slice() else {
-            return Err(format!("{}: invalid semver {old}", path.display()));
+            return Err(format!(
+                "{}: invalid semver {current_version}",
+                current_path.display()
+            ));
         };
         let patch = patch.parse::<u64>().map_err(|error| error.to_string())? + 1;
-        let next = format!("{major}.{minor}.{patch}{}", &old[boundary..]);
+        let next = format!("{major}.{minor}.{patch}{}", &current_version[boundary..]);
         fs::write(
             &path,
             manifest.replacen(

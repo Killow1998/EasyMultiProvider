@@ -1,3 +1,4 @@
+mod aggregate_plan;
 mod decision_plan;
 mod fixture;
 

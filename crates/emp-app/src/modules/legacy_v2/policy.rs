@@ -1,5 +1,5 @@
 use super::{
-    aero, aggregate,
+    aero,
     runtime::V2Handle,
     team::{Failure, RequestDenied, TeamState},
 };
@@ -23,7 +23,7 @@ impl<'state> LegacyPolicy<'state> {
         request: &Map<String, Value>,
         incoming: &BTreeMap<String, String>,
     ) -> Option<Result<ResolvedRoute, RouteResolutionError>> {
-        aggregate::resolve(self.0, config, request, incoming)
+        super::super::aggregate::resolve(self.0, config, request, incoming)
     }
 
     pub(crate) fn check_route(
@@ -47,7 +47,12 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     pub(crate) fn visible_sources(&self, config: &Value) -> Value {
-        let hide_aggregates = !self.0.backend.modules.legacy_active(Module::Aggregate)
+        let hide_aggregates = super::super::planner::Planner::active(
+            &self.0.backend.modules,
+            Module::Aggregate,
+            false,
+        )
+        .is_none()
             && config["model_groups"]
                 .as_array()
                 .is_some_and(|groups| !groups.is_empty());

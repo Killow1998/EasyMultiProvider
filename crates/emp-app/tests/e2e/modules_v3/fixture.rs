@@ -1,5 +1,6 @@
 use crate::support::{Workspace, modules::eventually};
 use emp_modules::{
+    aggregate_plan,
     decision_plan::{DISCOVERY_PLAN, PLAN},
     gateway_plan,
     handshake::{INITIALIZE, Initialize, OPERATION_HEADER},
@@ -197,14 +198,16 @@ fn child_process() {
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let mut ready = Socket::connect(control).await.unwrap();
+        let aggregate = mode.starts_with("aggregate-");
         let decision = mode.starts_with("decision-");
         let gateway = mode == "gateway-wrong-plan";
         let mut manifest = json!({
             "id":if mode == "wrong-id" { "wrong-id" } else { &id },
             "module_version":VERSION,"host_api":{"major":3,"min_minor":0},
             "contributions":if decision && mode != "decision-undeclared" { json!([{"type":"decision_plan"}]) }
+            else if aggregate && mode != "aggregate-undeclared" { json!([{"type":"aggregate_plan"}]) }
             else if gateway { json!([{"type":"gateway_plan"}]) }
-            else if decision || mode == "control-only" { json!([]) } else { json!([
+            else if aggregate || decision || mode == "control-only" { json!([]) } else { json!([
                 {"type":"http_route","id":"probe","method":"GET","path":"/probe","auth":"management"},
                 {"type":"http_route","id":"stream","method":"GET","path":"/stream","auth":"local_proxy"},
                 {"type":"http_route","id":"callback","method":"POST","path":"/callback","auth":"local_proxy"}
@@ -216,13 +219,13 @@ fn child_process() {
             }));
         }
         let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
-            "manifest":manifest,"data_port":(!decision && !gateway && mode != "control-only").then(|| listener.local_addr().unwrap().port())
+            "manifest":manifest,"data_port":(!aggregate && !decision && !gateway && mode != "control-only").then(|| listener.local_addr().unwrap().port())
         }}).to_string();
         let started = json!({"pid":std::process::id(),"initialize":initialize});
         ready.write_all(format!("{started}\n").as_bytes()).await.unwrap();
         write!(output, "Content-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
         output.flush().unwrap();
-        if decision {
+        if aggregate || decision {
             serve_plans(&mut input, &mut output, &mode, &mut ready).await;
             return;
         }
@@ -279,6 +282,37 @@ async fn serve_plans(
         }
         let params = &request["params"];
         let result = match request["method"].as_str().unwrap() {
+            aggregate_plan::PLAN => {
+                let candidates = params["candidates"].as_array().unwrap();
+                let ids: Vec<_> = candidates
+                    .iter()
+                    .map(|candidate| &candidate["id"])
+                    .collect();
+                let ids = if ids == [&json!("probe/model")] {
+                    json!(["probe/model"])
+                } else {
+                    assert_eq!(
+                        ids,
+                        [
+                            &json!("first/model"),
+                            &json!("first/alias"),
+                            &json!("second/model")
+                        ]
+                    );
+                    let owners: Vec<_> = candidates
+                        .iter()
+                        .map(|candidate| &candidate["owner_id"])
+                        .collect();
+                    assert_eq!(owners, [&json!("o0"), &json!("o0"), &json!("o1")]);
+                    match mode {
+                        "aggregate-unknown" => json!(["second/model", "unknown/model"]),
+                        "aggregate-duplicate-owner" => json!(["first/model", "first/alias"]),
+                        "aggregate-empty" => json!([]),
+                        _ => json!(["second/model"]),
+                    }
+                };
+                Some(json!({"Ok":{"candidate_ids":ids,"rotate":false}}))
+            }
             READ_PANEL if *params == json!({"entry":"decision-settings.js"}) => match mode {
                 "decision-panel" => Some(json!(DECISION_PANEL_SOURCE)),
                 "decision-empty-panel" => Some(json!("")),

@@ -1,7 +1,6 @@
 #![deny(private_interfaces, private_bounds)]
 
 mod aero;
-mod aggregate;
 mod decision;
 mod policy;
 mod runtime;
@@ -22,9 +21,6 @@ pub(crate) use {
 };
 
 pub(crate) struct TeamStateHandle(team::TeamState);
-
-#[derive(Default)]
-pub(crate) struct AggregateAvailability(crate::services::auto_review::ReviewState);
 
 fn module_by_id(id: &str) -> emp_modules::Module {
     emp_modules::Module::ALL

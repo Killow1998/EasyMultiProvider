@@ -1,3 +1,4 @@
+mod aggregate;
 pub(crate) mod callbacks;
 pub(crate) mod decision;
 pub(crate) mod gateway;
@@ -13,11 +14,12 @@ mod planner;
 pub mod process;
 pub mod registry;
 
+pub(crate) use aggregate::AggregateAvailability;
 pub use callbacks::CallbackHost;
 pub(crate) use gateway::GatewayClientsHandle;
 pub(crate) use legacy_v2::{
-    ActiveWorker, AggregateAvailability, Call, CallParent, Callers, TeamRequestDenied,
-    TeamStateHandle, aero_callback, legacy_policy, legacy_runtime, legacy_url,
+    ActiveWorker, Call, CallParent, Callers, TeamRequestDenied, TeamStateHandle, aero_callback,
+    legacy_policy, legacy_runtime, legacy_url,
 };
 
 fn call_error_code(error: emp_modules::peer::CallError) -> &'static str {
