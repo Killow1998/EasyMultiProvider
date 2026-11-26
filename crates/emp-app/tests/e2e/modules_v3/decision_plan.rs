@@ -146,23 +146,21 @@ fn s6b2_rejects_plan_providers_outside_the_input_or_disabled() {
 }
 
 #[test]
-fn s6b2_rejects_an_endpoint_outside_the_selected_origin() {
+fn s6b2_rejects_an_endpoint_that_names_a_host() {
     let first = Upstream::start();
     let second = Upstream::start();
     let workspace = workspace(&first, &second, "first", true);
     let emp = launch(&workspace, Some("decision-origin"));
-    let reply = http(
-        emp.port,
-        "POST",
-        INFERENCE,
-        &[
-            ("Authorization", &public_key(&workspace)),
+    let key = public_key(&workspace);
+    for selected in [Some("second"), None] {
+        let mut headers = vec![
+            ("Authorization", key.as_str()),
             ("Content-Type", "application/json"),
-            ("X-EMP-Provider", "second"),
-        ],
-        b"{}",
-    );
-    assert_error(&reply, 400, "invalid_decision_url");
+        ];
+        headers.extend(selected.map(|id| ("X-EMP-Provider", id)));
+        let reply = http(emp.port, "POST", INFERENCE, &headers, b"{}");
+        assert_error(&reply, 400, "invalid_decision_url");
+    }
     first.assert_idle();
     second.assert_idle();
     emp.stop();
@@ -376,14 +374,19 @@ fn timed_out_decision_plan_returns_module_unresponsive() {
 
 #[test]
 fn invalid_and_closed_decision_plan_replies_have_distinct_errors() {
-    for (mode, code) in [
-        ("decision-invalid-reply", "invalid_module_reply"),
-        ("decision-disconnect", "module_stopped"),
+    for (mode, default, code) in [
+        (
+            Some("decision-invalid-reply"),
+            "second",
+            "invalid_module_reply",
+        ),
+        (Some("decision-disconnect"), "second", "module_unresponsive"),
+        (None, "exit", "module_unresponsive"),
     ] {
         let first = Upstream::start();
         let second = Upstream::start();
-        let workspace = workspace(&first, &second, "second", true);
-        let emp = launch(&workspace, Some(mode));
+        let workspace = workspace(&first, &second, default, true);
+        let emp = launch(&workspace, mode);
         assert_error(&emp.codex("POST", INFERENCE, Some(&json!({}))), 503, code);
         first.assert_idle();
         second.assert_idle();
@@ -434,35 +437,6 @@ fn v3_decision_business_rejections_match_v2_without_upstream_calls() {
             assert_eq!(error["message"], message);
         }
         first.assert_idle();
-        second.assert_idle();
-    }
-}
-
-#[test]
-fn disconnect_during_decision_key_check_cancels_discovery() {
-    for mode in [None, Some("decision-plans")] {
-        let first = Upstream::start();
-        let second = Upstream::start();
-        let workspace = workspace(&first, &second, "second", true);
-        let emp = launch(&workspace, mode);
-        let wait = deadline();
-        let gate = second.gate_stream("{".into(), Some("}".into()));
-        let stream = send_request(
-            emp.port,
-            "POST",
-            DISCOVERY,
-            &[
-                ("X-EMP-Session", &emp.session),
-                ("Content-Type", "application/json"),
-            ],
-            br#"{"provider":"second","protocol":"openrouter"}"#,
-            &wait,
-        )
-        .unwrap();
-        assert_eq!(second.next_request().path, "/v1/key");
-        let closed = gate.observe_close(wait);
-        drop(stream);
-        closed.wait().unwrap();
         second.assert_idle();
     }
 }

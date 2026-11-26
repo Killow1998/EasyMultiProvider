@@ -323,6 +323,15 @@ pub(crate) fn execute(
 }
 
 fn decision_endpoint(base: &str, path: &str) -> Option<Url> {
+    let reference: String = path
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .skip_while(|c| *c <= ' ')
+        .take(2)
+        .collect();
+    if reference.len() == 2 && reference.chars().all(|c| matches!(c, '/' | '\\')) {
+        return None;
+    }
     let base = Url::parse(&format!("{}/", base.trim_end_matches('/'))).ok()?;
     let endpoint = base.join(path).ok()?;
     (endpoint.origin() == base.origin() && Url::parse(path).is_err()).then_some(endpoint)
@@ -409,12 +418,7 @@ fn endpoint_error_response(status: u16, code: &str) -> HttpReply {
     HttpReply::error(status, "Decision endpoint is unavailable", Some(code))
 }
 
-fn discover(
-    state: &ServerState,
-    body: &Value,
-    planner: Planner,
-    monitor: Option<&mut DisconnectMonitor>,
-) -> Result<Option<Value>, DiscoveryError> {
+fn discover(state: &ServerState, body: &Value, planner: Planner) -> Result<Value, DiscoveryError> {
     let id = body["provider"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -473,34 +477,26 @@ fn discover(
         }
     }?;
     let transport = &state.backend.transport;
-    match raced(
-        &transport.runtime,
-        monitor,
-        discover_decision_models_with_plan(
+    let models = transport
+        .runtime
+        .block_on(discover_decision_models_with_plan(
             &transport.client,
             &base,
             &key,
             protocol.as_str(),
             plan.check_key,
             plan.filter_decisions,
-        ),
-    ) {
-        DisconnectRace::Ready(models) => models
-            .map(|models| Some(json!({"models":models})))
-            .map_err(DiscoveryError::Upstream),
-        DisconnectRace::Disconnected => Ok(None),
-    }
+        ))
+        .map_err(DiscoveryError::Upstream)?;
+    Ok(json!({"models":models}))
 }
 
-pub(crate) fn models(
-    state: &ServerState,
-    body: &Value,
-    monitor: Option<&mut DisconnectMonitor>,
-) -> Option<JsonReply> {
+pub(crate) fn models(state: &ServerState, body: &Value) -> JsonReply {
     let Some(planner) = Planner::active(state, false) else {
-        return Some(EntryError::MODULE_DISABLED.reply());
+        return EntryError::MODULE_DISABLED.reply();
     };
-    discover(state, body, planner, monitor)
-        .transpose()
-        .map(|result| crate::api::catalog::discovery_reply(result, crate::api::router_error_reply))
+    crate::api::catalog::discovery_reply(
+        discover(state, body, planner),
+        crate::api::router_error_reply,
+    )
 }

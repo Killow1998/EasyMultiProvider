@@ -58,7 +58,7 @@ struct HttpRequestContext {
     observation: HttpObservation,
     write_hook: WriteHook,
     delegation: Option<AdmittedCallback>,
-    request_probe: Option<Arc<TcpStream>>,
+    report_socket: Option<Arc<TcpStream>>,
     websocket_probe: Option<WebSocketDisconnect>,
     inference: Option<Arc<InferenceConnection>>,
     stream: Option<Arc<StreamConnection>>,
@@ -332,8 +332,7 @@ pub(super) async fn drive_http(
         .flatten();
     let streaming =
         inference || head.account_events || report.is_some_and(|report| report.is_stream(request));
-    let watch_peer = report.is_some()
-        || (request.method == RequestMethod::Post && request.raw_path() == "/api/decisions/models");
+    let watch_report = report.is_some();
     observation.received(request);
     state
         .lifecycle
@@ -342,7 +341,7 @@ pub(super) async fn drive_http(
     if !callback {
         crate::services::runtime::codex_contacted(request, &state);
     }
-    let socket = if !callback && (watch_peer || inference || responses_upgrade) {
+    let socket = if !callback && (watch_report || inference || responses_upgrade) {
         match io.probe() {
             Ok(socket) => Some(socket),
             Err(_) if streaming => {
@@ -355,7 +354,7 @@ pub(super) async fn drive_http(
         None
     };
     let stream = streaming.then(|| Arc::new(StreamConnection::new(io.write_hook.clone())));
-    let (inference, request_probe, websocket_probe) = if inference {
+    let (inference, report_socket, websocket_probe) = if inference {
         (
             Some(Arc::new(InferenceConnection {
                 peer: match &cancellation {
@@ -378,7 +377,7 @@ pub(super) async fn drive_http(
         observation,
         write_hook: io.write_hook.clone(),
         delegation,
-        request_probe,
+        report_socket,
         websocket_probe,
         inference,
         stream,
@@ -542,9 +541,9 @@ async fn drive_connection(
         .as_mut()
         .and_then(|request| request.delegation.take());
     let admitted_callback = delegation.as_ref();
-    let request_probe = http_context
+    let report_socket = http_context
         .as_ref()
-        .and_then(|request| request.request_probe.as_ref());
+        .and_then(|request| request.report_socket.as_ref());
     let websocket_probe = http_context
         .as_ref()
         .and_then(|request| request.websocket_probe.as_ref());
@@ -611,7 +610,7 @@ async fn drive_connection(
             if let Some(delegation) = admitted_callback {
                 request.extensions_mut().insert(delegation.clone());
             }
-            if let Some(socket) = request_probe {
+            if let Some(socket) = report_socket {
                 request.extensions_mut().insert(Arc::clone(socket));
             }
             if let Some(probe) = websocket_probe {

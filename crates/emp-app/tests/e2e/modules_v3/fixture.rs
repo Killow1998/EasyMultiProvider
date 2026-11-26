@@ -125,6 +125,7 @@ while IFS= read -r line; do
     case "$line" in
         *'"command":"read_panel"'*) printf '%s\n' '{panel}' ;;
         *'"command":"decision"'*'"default_service":null,"override_service":null'*) printf '%s\n' '{unchosen}' ;;
+        *'"command":"decision"'*'"default_service":{{"id":"exit"'*) exit 0 ;;
         *'"command":"decision"'*'"operation":"discover"'*) printf '%s\n' '{discovery}' ;;
         *'"command":"decision"'*'"override_service":{{"id":"disabled-service","access":"disabled"}}'*) printf '%s\n' '{disabled}' ;;
         *'"command":"decision"'*'"override_service":{{"id":"team-'*'"access":"workspace"}}'*) printf '%s\n' '{workspace_provider}' ;;
