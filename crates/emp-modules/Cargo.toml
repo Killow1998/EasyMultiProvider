@@ -16,6 +16,7 @@ emp-domain = { path = "../emp-domain" }
 lsp-server = "=0.10.0"
 serde.workspace = true
 serde_json.workspace = true
+tokio = { version = "1.53.1", features = ["sync"] }
 
 [dev-dependencies]
 emp-modules = { path = ".", features = ["test-support"] }

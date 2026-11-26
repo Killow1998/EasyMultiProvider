@@ -79,14 +79,14 @@ pub(crate) fn native_account_snapshot(state: &ServerState, config: &Value) -> Va
 }
 
 pub(crate) fn project_public_accounts(state: &ServerState, config: &mut Value) -> Vec<Value> {
-    crate::modules::legacy_policy(state).project_credentials(config);
+    crate::modules::team_hooks::project_accounts(state, config);
     let duplicates = duplicate_accounts(
         config,
         &state.backend.configuration.vault,
         &state.backend.codex.auth_path,
     );
     let mut accounts = emp_state::config::public_accounts(config, &duplicates);
-    crate::modules::legacy_policy(state).account_permissions(&mut accounts);
+    crate::modules::team_hooks::public_permissions(state, config, &mut accounts);
     let Value::Array(accounts) = accounts else {
         unreachable!("public account list");
     };

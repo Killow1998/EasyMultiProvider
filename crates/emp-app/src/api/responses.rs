@@ -150,13 +150,25 @@ pub(crate) fn execute<'a>(
         }
         .into();
     }
-    let cancel = downstream.callback_cancel();
     if native {
-        return native::buffered(state, &route, &config, &body, &incoming, false, cancel)
-            .map_or(InferenceOutcome::Closed, |result| {
-                crate::api::native_response::complete_response(result).into()
-            });
+        let mut monitor = (downstream.callback_cancel().is_some()
+            || crate::modules::team_hooks::access_active(state))
+        .then(|| downstream.upstream_cancel())
+        .flatten();
+        return native::buffered(
+            state,
+            &route,
+            &config,
+            &body,
+            &incoming,
+            false,
+            monitor.as_mut(),
+        )
+        .map_or(InferenceOutcome::Closed, |result| {
+            crate::api::native_response::complete_response(result).into()
+        });
     }
+    let cancel = downstream.callback_cancel();
     let result =
         match crate::services::external::complete(state, &route, &body, &incoming, &ids, cancel) {
             Ok(result) => result,

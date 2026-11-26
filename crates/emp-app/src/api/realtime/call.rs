@@ -5,9 +5,11 @@ use super::{
 use crate::VERSION;
 use crate::app::ServerState;
 use crate::http::request::Request;
+use crate::modules::team_hooks;
 use crate::server::http::error::HttpReply;
 use crate::services::accounts::native_auth_document;
 use emp_codex::account_auth_headers;
+use emp_modules::team_hooks::{AccessFacts, AccessOperation};
 use emp_transport::{HttpMethod, HttpTransportErrorKind};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -15,6 +17,7 @@ pub(crate) struct PreparedCall {
     endpoint: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
+    access: Option<(AccessFacts, BTreeMap<String, String>)>,
 }
 
 pub(crate) fn prepare_call(
@@ -22,14 +25,29 @@ pub(crate) fn prepare_call(
     incoming: BTreeMap<String, String>,
     call: RealtimeCall,
 ) -> Result<PreparedCall, HttpReply> {
-    let Some(mut headers) = native_headers(state) else {
+    let auth = native_auth_document(&state.backend.codex.auth_path)
+        .and_then(|auth| emp_state::validate_auth_json(&auth).ok());
+    let Some((mut headers, auth)) =
+        auth.and_then(|auth| account_auth_headers(&auth).map(|headers| (headers, auth)))
+    else {
         return Err(super::native_subscription_unavailable().into());
     };
-    if let Err(denial) = crate::modules::legacy_policy(state).native_budget() {
-        return Err(crate::api::native_response::error_reply(
-            denial.public_error(state),
-        ));
-    }
+    let facts = if team_hooks::access_active(state) {
+        Some(team_hooks::account_facts(
+            state,
+            AccessOperation::Realtime,
+            "codex-native",
+            &Value::Null,
+            Some(emp_state::accounts::account_auth_identity(&auth)),
+        ))
+    } else {
+        crate::modules::legacy_policy(state)
+            .native_budget()
+            .map_err(|denial| {
+                crate::api::native_response::error_reply(denial.public_error(state))
+            })?;
+        None
+    };
     let forwarded = safe_forwarded_headers(&incoming)?;
     headers.extend(forwarded);
     headers.insert("Content-Type".to_owned(), "application/json".to_owned());
@@ -73,12 +91,20 @@ pub(crate) fn prepare_call(
         endpoint,
         headers,
         body: request_body,
+        access: facts.map(|facts| (facts, incoming)),
     })
 }
 
 impl PreparedCall {
     pub(crate) async fn send(self, state: &ServerState) -> HttpReply {
-        let result = tokio::time::timeout(REALTIME_TIMEOUT, async {
+        let deadline = tokio::time::Instant::now() + REALTIME_TIMEOUT;
+        if let Some((facts, incoming)) = self.access
+            && let Err(error) =
+                team_hooks::check(state, facts, &incoming, Some(deadline.into_std())).await
+        {
+            return crate::api::native_response::error_reply(error);
+        }
+        let result = tokio::time::timeout_at(deadline, async {
             let upstream = state
                 .backend
                 .transport

@@ -182,10 +182,17 @@ fn compact_endpoint(provider: &Map<String, Value>) -> Result<String, NativeHttpE
     })
 }
 
+type BeforeRequest<'a> = dyn Fn(
+        Option<String>,
+        Option<std::time::Instant>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), NativeHttpError>> + Send + 'a>>
+    + Sync
+    + 'a;
+
 pub struct NativeRouter<'a> {
     client: &'a HttpClient,
     retry_observer: Option<&'a (dyn Fn(NativeRetryDecision) + Sync)>,
-    before_request: Option<&'a (dyn Fn() -> Result<(), NativeHttpError> + Sync)>,
+    before_request: Option<&'a BeforeRequest<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -221,10 +228,7 @@ impl<'a> NativeRouter<'a> {
     }
 
     /// Called after projection and authentication, immediately before HTTP dispatch.
-    pub fn with_before_request(
-        mut self,
-        check: &'a (dyn Fn() -> Result<(), NativeHttpError> + Sync),
-    ) -> Self {
+    pub fn with_before_request(mut self, check: &'a BeforeRequest<'a>) -> Self {
         self.before_request = Some(check);
         self
     }
@@ -361,7 +365,14 @@ impl<'a> NativeRouter<'a> {
                 headers = Some(resolve_headers(false)?);
             }
             let request_headers = headers.as_ref().expect("resolved headers").clone();
-            let send = self.send(&url, request_headers, data.clone(), compress, false)?;
+            if let Some(check) = self.before_request {
+                check(
+                    payload["service_tier"].as_str().map(str::to_owned),
+                    Some(deadline.into_std()),
+                )
+                .await?;
+            }
+            let send = self.send(&url, request_headers, data.clone(), compress, false);
             let opened = timeout_at(deadline, send).await;
             let response = match opened {
                 Ok(Ok(response)) => response,
@@ -517,19 +528,13 @@ impl<'a> NativeRouter<'a> {
         data: Vec<u8>,
         compress: bool,
         stream: bool,
-    ) -> Result<
-        impl Future<Output = Result<HttpResponse, emp_transport::HttpTransportError>> + 'request,
-        NativeHttpError,
-    > {
+    ) -> impl Future<Output = Result<HttpResponse, emp_transport::HttpTransportError>> + 'request
+    {
         if compress {
             headers.insert("Content-Encoding".to_owned(), "zstd".to_owned());
         }
-        if let Some(check) = self.before_request {
-            check()?;
-        }
-        Ok(self
-            .client
-            .open(HttpMethod::Post, url, headers, Some(data), stream))
+        self.client
+            .open(HttpMethod::Post, url, headers, Some(data), stream)
     }
 
     pub async fn open_stream<F>(
@@ -561,8 +566,11 @@ impl<'a> NativeRouter<'a> {
         let url = endpoint(route.provider.value(), Protocol::Responses)
             .map_err(|error| NativeHttpError::router(error.status(), error.to_string()))?;
         let request_headers = resolve_headers(false)?;
+        if let Some(check) = self.before_request {
+            check(payload["service_tier"].as_str().map(str::to_owned), None).await?;
+        }
         let response = self
-            .send(&url, request_headers, data, compress, true)?
+            .send(&url, request_headers, data, compress, true)
             .await
             .map_err(|error| send_error(error.kind()))?;
         let status = response.status();

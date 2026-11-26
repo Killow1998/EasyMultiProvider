@@ -1,7 +1,10 @@
 //! Native image forwarding shares account authentication, never response projection.
 use super::resolve_headers;
 use crate::app::ServerState;
+use crate::modules::team_hooks;
+use crate::server::disconnect::UpstreamCancel;
 use crate::services::request_outcome::RequestGuard;
+use emp_modules::team_hooks::AccessOperation;
 use emp_router::native_http::{NativeCompleteResponse, NativeHttpError};
 use emp_transport::{HttpMethod, HttpTransportErrorKind};
 use serde_json::{Value, json};
@@ -26,9 +29,11 @@ pub(crate) fn execute(
         .transport
         .image_routes
         .resolve(state, body, incoming)?;
-    crate::modules::legacy_policy(state)
-        .model_budget(&route)
-        .map_err(|error| error.public_error(state))?;
+    if !team_hooks::active(state) {
+        crate::modules::legacy_policy(state)
+            .model_budget(&route)
+            .map_err(|error| error.public_error(state))?;
+    }
     let base = route
         .provider
         .value()
@@ -88,12 +93,27 @@ pub(crate) fn execute(
                 )
                 .map_err(|error| NativeHttpError::router(error.status(), error.to_string()))?,
                 native_account: None,
+                identity: None,
             }
         } else {
             resolve_headers(state, &route, &incoming, false, false, None)?
         };
         for attempt in 0..2 {
             usage.native_credentials(&route, &auth.headers, auth.native_account.as_deref());
+            let facts = team_hooks::facts(
+                state,
+                &route,
+                AccessOperation::Images,
+                auth.identity.clone(),
+                routed_body["service_tier"].as_str(),
+            );
+            let mut cancel = monitor.as_deref_mut().map(UpstreamCancel::WebSocketPeer);
+            usage.access_usage(team_hooks::check_blocking(
+                state,
+                facts,
+                &incoming,
+                cancel.as_mut(),
+            )?);
             usage.dispatch();
             let runtime = &state.backend.transport.runtime;
             let request = async {

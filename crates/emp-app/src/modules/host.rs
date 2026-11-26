@@ -88,10 +88,9 @@ impl TeamHost {
                 .ok_or_else(inactive)
         };
         active()?;
-        let _change = state
-            .backend
-            .modules
-            .team_host_change()
+        let _change = (method != STATE_READ)
+            .then(|| state.backend.modules.team_host_change())
+            .transpose()
             .map_err(|code| Failure(409, code.into()))?;
         let active = registry.probes.admit_team_host_call(method, || {
             let active = active()?;

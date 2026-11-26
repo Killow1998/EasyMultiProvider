@@ -5,12 +5,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex, OnceLock},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use super::registry::{ActiveModule, ModuleRegistry};
-
-const PHASE_BUDGET: Duration = Duration::from_secs(5);
 
 pub(crate) struct HookOperation {
     modules: Vec<Arc<ActiveModule>>,
@@ -97,6 +95,12 @@ impl HookOperation {
         })
     }
 
+    pub(crate) fn has_phase(&self, phase: HookPhase) -> bool {
+        self.modules
+            .iter()
+            .any(|module| module.hooks.contains(&phase))
+    }
+
     pub(crate) fn bind_caller(&self, caller: &str) {
         self.caller.get_or_init(|| caller.to_owned());
     }
@@ -118,11 +122,8 @@ impl HookOperation {
         input: impl FnOnce() -> Value,
         mut claim: impl FnMut(&ActiveModule, T) -> Result<Option<R>, ()>,
     ) -> Result<Option<R>, ()> {
-        let now = Instant::now();
-        let deadline = self
-            .deadline
-            .unwrap_or(now + PHASE_BUDGET)
-            .min(now + PHASE_BUDGET);
+        let local = phase.local_budget().map(|budget| Instant::now() + budget);
+        let deadline = self.deadline.into_iter().chain(local).min();
         let mut input = Some(input);
         let mut params = Value::Null;
         for module in self
@@ -150,7 +151,7 @@ impl HookOperation {
                     {
                         return Err(Failure::Cancelled);
                     }
-                    if Instant::now() >= deadline {
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         return Err(Failure::Timeout);
                     }
                     let prepared = module
@@ -160,12 +161,12 @@ impl HookOperation {
                     if cancellation.cancelled {
                         return Err(Failure::Cancelled);
                     }
-                    let pending = prepared.enqueue(Some(deadline))?;
+                    let pending = prepared.enqueue(deadline)?;
                     cancellation.pending = Some(pending.canceller());
                     Ok(pending)
                 })();
                 pending.and_then(|pending| {
-                    let result = pending.wait(deadline.saturating_duration_since(Instant::now()));
+                    let result = pending.wait_until(deadline);
                     self.cancellation.lock().expect("hook cancellation").pending = None;
                     Reply::decode(result?).map(Some)
                 })

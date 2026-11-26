@@ -15,7 +15,7 @@ use std::path::Path;
 fn account_headers(
     state: &ServerState,
     account: &Map<String, Value>,
-) -> Result<BTreeMap<String, String>, NativeHttpError> {
+) -> Result<(BTreeMap<String, String>, String), NativeHttpError> {
     let path = account
         .get("auth_file")
         .and_then(Value::as_str)
@@ -47,12 +47,14 @@ fn account_headers(
     let auth = emp_state::validate_auth_json(&auth)
         .map_err(|error| NativeHttpError::router(503, error.to_string()))?;
     account_auth_headers(&auth)
+        .map(|headers| (headers, emp_state::accounts::account_auth_identity(&auth)))
         .ok_or_else(|| NativeHttpError::router(503, "stored auth.json has no access token"))
 }
 
 pub(super) struct ResolvedHeaders {
     pub headers: BTreeMap<String, String>,
     pub native_account: Option<String>,
+    pub identity: Option<String>,
 }
 
 pub(super) fn check_cancelled(cancel: Option<&CallbackCancel>) -> Result<(), NativeHttpError> {
@@ -74,6 +76,7 @@ pub(super) fn resolve_headers(
     let provider = route.provider.value();
     let selected;
     let mut native_account = None;
+    let mut identity = None;
     let auth = if provider.get("auth_mode").and_then(Value::as_str) == Some("account") {
         let account = provider
             .get("account")
@@ -99,7 +102,9 @@ pub(super) fn resolve_headers(
                 .map_err(|error| NativeHttpError::router(503, error.to_string()))?;
             check_cancelled(cancel)?;
         }
-        selected = Some(account_headers(state, account)?);
+        let (headers, account_identity) = account_headers(state, account)?;
+        identity = Some(account_identity);
+        selected = Some(headers);
         NativeAuth::Account(selected.as_ref().expect("account headers"))
     } else if provider.get("implicit_native") == Some(&Value::Bool(true)) {
         let document = native_auth_document(&state.backend.codex.auth_path);
@@ -117,8 +122,9 @@ pub(super) fn resolve_headers(
                 .ok()
                 .and_then(|auth| {
                     let headers = account_auth_headers(&auth)?;
+                    identity = Some(emp_state::accounts::account_auth_identity(&auth));
                     if crate::modules::legacy_policy(state).team_active() {
-                        native_account = Some(emp_state::accounts::account_auth_identity(&auth));
+                        native_account.clone_from(&identity);
                     }
                     Some(headers)
                 })
@@ -148,5 +154,6 @@ pub(super) fn resolve_headers(
     Ok(ResolvedHeaders {
         headers,
         native_account,
+        identity,
     })
 }

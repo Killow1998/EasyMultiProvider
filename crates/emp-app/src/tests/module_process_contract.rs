@@ -38,7 +38,7 @@ fn budget() -> Duration {
     test_timeout(Duration::from_secs(5)).duration()
 }
 
-fn fixture(mode: &str) -> Command {
+pub(super) fn fixture(mode: &str) -> Command {
     let mut command = Command::new("sh");
     command
         .args(["-c", r#"exec "$@" 3>&1 1>&2"#, "sh"])

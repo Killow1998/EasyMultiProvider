@@ -20,6 +20,7 @@ const API3: &[&str] = &[
     "manifest",
     "peer",
     "reply_object",
+    "team_hooks",
     "team_host",
 ];
 const SDK_EXPORTS: &str = "Command , GatewayIdentity , Module , aggregate , decision , gateway , team , worker , workspace ,";

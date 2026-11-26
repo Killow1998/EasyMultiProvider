@@ -97,13 +97,51 @@ fn quota_control(state: &ServerState) -> QuotaControl<'_> {
     }
 }
 
+enum QuotaSnapshot {
+    Public(Value),
+    Configuration(Value),
+}
+
+impl QuotaSnapshot {
+    fn imported(state: &ServerState, account: &str) -> Result<Self, QuotaError> {
+        if crate::modules::team_hooks::active(state) {
+            state
+                .backend
+                .configuration
+                .snapshot()
+                .map(Self::Configuration)
+                .map_err(|()| QuotaError::new("Codex account quota check failed", "quota_error"))
+        } else {
+            account_public_snapshot(state, account)
+                .map(Self::Public)
+                .ok_or_else(|| {
+                    QuotaError::new("account changed during quota refresh", "quota_error")
+                })
+        }
+    }
+
+    fn public(self, state: &ServerState, id: &str) -> Result<Value, QuotaError> {
+        match self {
+            Self::Public(account) => Ok(account),
+            Self::Configuration(mut config) => {
+                crate::services::accounts::project_public_accounts(state, &mut config)
+                    .into_iter()
+                    .find(|account| account["id"] == id)
+                    .ok_or_else(|| {
+                        QuotaError::new("account changed during quota refresh", "quota_error")
+                    })
+            }
+        }
+    }
+}
+
 fn save_account_quota_state(
     state: &ServerState,
     account_id: &str,
     auth_file: &str,
     status: &str,
     quota: Option<&Value>,
-) -> Result<Value, QuotaError> {
+) -> Result<QuotaSnapshot, QuotaError> {
     let mut config = state
         .backend
         .configuration
@@ -129,8 +167,7 @@ fn save_account_quota_state(
         && quota.is_none_or(|quota| account.get("quota") == Some(quota));
     if unchanged {
         drop(config);
-        return account_public_snapshot(state, account_id)
-            .ok_or_else(|| QuotaError::new("account changed during quota refresh", "quota_error"));
+        return QuotaSnapshot::imported(state, account_id);
     }
     account["credential_status"] = Value::String(status.to_owned());
     if let Some(quota) = quota {
@@ -140,8 +177,7 @@ fn save_account_quota_state(
         .commit(&updated)
         .map_err(|_| QuotaError::new("Codex account quota check failed", "quota_error"))?;
     drop(config);
-    account_public_snapshot(state, account_id)
-        .ok_or_else(|| QuotaError::new("account changed during quota refresh", "quota_error"))
+    QuotaSnapshot::imported(state, account_id)
 }
 
 /// Adopt an imported account's legacy rows into its credential identity; no rows is also success.
@@ -218,9 +254,13 @@ fn record_quota_snapshot(state: &ServerState, account_id: &str, quota: &Value) {
     }
 }
 
-fn refresh_imported_account(state: &ServerState, account_id: &str) -> Result<Value, QuotaError> {
+fn refresh_imported_account(
+    state: &ServerState,
+    account_id: &str,
+) -> Result<QuotaSnapshot, QuotaError> {
     let shared = crate::modules::legacy_policy(state).shared_subscription(account_id);
     if shared
+        && !crate::modules::team_hooks::active(state)
         && let Err(message) = crate::modules::legacy_policy(state).subscription_access(account_id)
     {
         let error = message.public_error(state);
@@ -323,10 +363,45 @@ fn replacement_account(state: &ServerState, account_id: &str) -> Option<String> 
 fn with_refresh_target<T>(
     state: &ServerState,
     account_id: &str,
-    refresh: impl FnOnce(Option<&str>) -> T,
+    refresh: impl FnOnce(Option<&str>, Result<(), QuotaError>) -> T,
 ) -> Option<T> {
+    use crate::modules::team_hooks;
     loop {
-        let replacement = replacement_account(state, account_id);
+        let api3 = team_hooks::active(state);
+        let (replacement, baseline, authorized) = if api3 {
+            let snapshot = state.backend.configuration.snapshot().ok()?;
+            let mut projection = snapshot.clone();
+            team_hooks::project_accounts(state, &mut projection);
+            let account = projection["accounts"]
+                .as_array()?
+                .iter()
+                .find(|entry| entry["id"] == account_id)
+                .unwrap_or(&Value::Null);
+            let facts = team_hooks::account_facts(
+                state,
+                emp_modules::team_hooks::AccessOperation::Refresh,
+                account_id,
+                account,
+                None,
+            );
+            let authorized = team_hooks::check_blocking(state, facts, &Default::default(), None)
+                .map(|_| ())
+                .map_err(|error| {
+                    QuotaError::new(
+                        error.body["error"]["message"]
+                            .as_str()
+                            .expect("public error message"),
+                        "quota_auth_required",
+                    )
+                });
+            (
+                account["_emp_shared_source"].as_str().map(str::to_owned),
+                Some(snapshot),
+                authorized,
+            )
+        } else {
+            (replacement_account(state, account_id), None, Ok(()))
+        };
         let locks = quota_refresh_locks(
             state,
             std::iter::once(account_id).chain(replacement.as_deref()),
@@ -335,8 +410,16 @@ fn with_refresh_target<T>(
             .iter()
             .map(|lock| lock.lock().ok())
             .collect::<Option<Vec<_>>>()?;
-        if replacement_account(state, account_id) == replacement {
-            return Some(refresh(replacement.as_deref()));
+        let unchanged = match baseline {
+            Some(snapshot) => state
+                .backend
+                .configuration
+                .read()
+                .is_ok_and(|current| *current == snapshot),
+            None => replacement_account(state, account_id) == replacement,
+        };
+        if unchanged {
+            return Some(refresh(replacement.as_deref(), authorized));
         }
     }
 }
@@ -345,11 +428,10 @@ fn refresh_locked_account_inner(
     state: &ServerState,
     account_id: &str,
     replacement: Option<&str>,
-) -> Result<Value, QuotaError> {
+) -> Result<QuotaSnapshot, QuotaError> {
     if let Some(source) = replacement {
         refresh_locked_account(state, source, None)?;
-        return account_public_snapshot(state, account_id)
-            .ok_or_else(|| QuotaError::new("account changed during quota refresh", "quota_error"));
+        return QuotaSnapshot::imported(state, account_id);
     }
     if account_id != "@native" {
         return refresh_imported_account(state, account_id);
@@ -367,14 +449,16 @@ fn refresh_locked_account_inner(
         .map_err(|_| QuotaError::new("Codex account quota check failed", "quota_error"))?
         .clone();
     record_quota_snapshot(state, account_id, &quota);
-    Ok(native_account_snapshot(state, &config))
+    Ok(QuotaSnapshot::Public(native_account_snapshot(
+        state, &config,
+    )))
 }
 
 fn refresh_locked_account(
     state: &ServerState,
     account_id: &str,
     replacement: Option<&str>,
-) -> Result<Value, QuotaError> {
+) -> Result<QuotaSnapshot, QuotaError> {
     let started = std::time::Instant::now();
     let result = refresh_locked_account_inner(state, account_id, replacement);
     let journal = &state.backend.diagnostics.journal;
@@ -522,10 +606,12 @@ pub(crate) fn refresh_account_serialized(
     state: &ServerState,
     account_id: &str,
 ) -> Result<Value, QuotaError> {
-    with_refresh_target(state, account_id, |replacement| {
+    with_refresh_target(state, account_id, |replacement, authorized| {
+        authorized?;
         refresh_locked_account(state, account_id, replacement)
     })
-    .ok_or_else(|| QuotaError::new("Codex account quota check failed", "quota_error"))?
+    .ok_or_else(|| QuotaError::new("Codex account quota check failed", "quota_error"))??
+    .public(state, account_id)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

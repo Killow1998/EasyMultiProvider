@@ -14,6 +14,7 @@ members = [
     "crates/emp-mod-gateway",
     "crates/emp-mod-gateway-api3",
     "crates/emp-mod-team",
+    "crates/emp-mod-team-api3",
     "crates/emp-modules",
     "crates/emp-protocol",
     "crates/emp-router",

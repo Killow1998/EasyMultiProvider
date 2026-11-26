@@ -11,6 +11,9 @@ pub(crate) fn validate_update(
 ) -> Result<(), String> {
     let mut base = updated.clone();
     base["model_groups"] = json!([]);
+    if crate::modules::team_hooks::active(state) {
+        crate::modules::team_hooks::project_accounts(state, &mut base);
+    }
     let sources = CatalogSources::load(state, &mut base);
     validate_subscription_contexts(updated, Some(previous), &sources.native, &sources.accounts)
         .map_err(|error| error.to_string())?;

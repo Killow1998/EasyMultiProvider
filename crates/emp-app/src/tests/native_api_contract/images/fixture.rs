@@ -182,8 +182,21 @@ pub(super) fn image_server(base_url: &str) -> (TempDir, ServerHandle) {
 }
 
 pub(super) fn select_turn(server: &ServerHandle, model: &str, turn: &str, websocket: bool) {
-    let body = json!({"model":model,"input":[], "client_metadata":{
+    select_turn_with_tier(server, model, turn, websocket, None);
+}
+
+pub(super) fn select_turn_with_tier(
+    server: &ServerHandle,
+    model: &str,
+    turn: &str,
+    websocket: bool,
+    tier: Option<&str>,
+) {
+    let mut body = json!({"model":model,"input":[], "client_metadata":{
         "x-codex-turn-metadata":json!({"turn_id":turn}).to_string()}});
+    if let Some(tier) = tier {
+        body["service_tier"] = json!(tier);
+    }
     if !websocket {
         let response = post(
             server,
@@ -204,7 +217,6 @@ pub(super) fn select_turn(server: &ServerHandle, model: &str, turn: &str, websoc
         handshake.push(byte[0]);
     }
     assert!(handshake.starts_with(b"HTTP/1.1 101"));
-    let mut body = body;
     body["type"] = json!("response.create");
     send_masked_websocket_text(&mut socket, &body);
     loop {

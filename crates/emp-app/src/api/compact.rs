@@ -67,6 +67,10 @@ pub(crate) fn execute(
     };
     observation.phase(Phase::Execute);
     if route.dialect == emp_domain::Dialect::CodexNative {
+        let mut monitor = (downstream.callback_cancel().is_some()
+            || crate::modules::team_hooks::access_active(state))
+        .then(|| downstream.upstream_cancel())
+        .flatten();
         return native::buffered(
             state,
             &route,
@@ -74,7 +78,7 @@ pub(crate) fn execute(
             &body,
             &incoming,
             true,
-            downstream.callback_cancel(),
+            monitor.as_mut(),
         )
         .map_or(InferenceOutcome::Closed, |result| {
             crate::api::native_response::complete_response(result).into()

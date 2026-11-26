@@ -42,7 +42,7 @@ impl NativeSession {
 
     pub(super) async fn serve<'a>(
         &mut self,
-        state: &'a ServerState,
+        state: &'a std::sync::Arc<ServerState>,
         turn: &Turn,
         websocket: &mut super::ObservedWebSocket<'_>,
     ) -> NativeTurnResult<'a> {
@@ -56,7 +56,7 @@ impl NativeSession {
             ..
         } = turn;
         let mut fallback_usage = None;
-        let (mut plan, native_account) = match tokio::task::block_in_place(|| {
+        let (mut plan, native_account, identity) = match tokio::task::block_in_place(|| {
             native::websocket_plan(state, route, config, request_body, request_headers)
         }) {
             Ok(plan) => plan,
@@ -65,6 +65,45 @@ impl NativeSession {
                     &serde_json::json!({"type":"error","status":error.status,"error":error.body["error"]})).await;
                 return NativeTurnResult::Finished;
             }
+        };
+        use crate::{modules::team_hooks, server::disconnect::DisconnectRace};
+        let facts = team_hooks::facts(
+            state,
+            route,
+            emp_modules::team_hooks::AccessOperation::Websocket,
+            identity,
+            plan.payload["service_tier"].as_str(),
+        );
+        let attachment = if facts.credential_source.projected || team_hooks::access_active(state) {
+            let (control, mut monitor) = super::control::TurnControl::start(state, websocket);
+            let checked = monitor
+                .race(team_hooks::check(state, facts, request_headers, None))
+                .await;
+            let outcome =
+                if matches!(checked, DisconnectRace::Disconnected) && !monitor.is_interrupted() {
+                    super::TurnResult::Closed
+                } else {
+                    super::TurnResult::Finished
+                };
+            if matches!(
+                control
+                    .finish(websocket, &mut self.pending_request, outcome)
+                    .await,
+                super::TurnResult::Closed
+            ) {
+                return NativeTurnResult::Closed;
+            }
+            match checked {
+                DisconnectRace::Ready(Ok(attachment)) => attachment,
+                DisconnectRace::Ready(Err(error)) => {
+                    websocket.reject(state, route, request_body, request_headers,
+                        &serde_json::json!({"type":"error","status":error.status,"error":error.body["error"]})).await;
+                    return NativeTurnResult::Finished;
+                }
+                DisconnectRace::Disconnected => return NativeTurnResult::Finished,
+            }
+        } else {
+            None
         };
         let previous = request_body
             .get("previous_response_id")
@@ -130,6 +169,7 @@ impl NativeSession {
             .started_at(websocket.observation.execution_started())
             .transport("websocket");
             usage.native_credentials(route, &plan.headers, native_account.as_deref());
+            usage.access_usage(attachment);
             let payload = if let Some(prefill) = prefill::Prefill::plan(&plan.payload, &plan.url) {
                 let result = prefill
                     .run(

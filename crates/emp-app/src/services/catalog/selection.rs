@@ -42,9 +42,30 @@ pub(super) fn select_models(
     )
     .map_err(ChangeError::invalid)?;
     let catalog_path = generated_catalog_path(state);
+    let projected = if crate::modules::team_hooks::active(state) {
+        let expected = (*config).clone();
+        drop(config);
+        let catalog = server_catalog(state, &merged.config);
+        config = state
+            .backend
+            .configuration
+            .edit()
+            .map_err(|_| ChangeError::Unavailable)?;
+        if *config != expected {
+            return Err(ChangeError::Invalid(
+                "Service changed; update the model list".into(),
+            ));
+        }
+        Some(catalog)
+    } else {
+        None
+    };
     let catalog = config
         .commit_with(&merged.config, |saved, transaction| {
-            let catalog = emp_state::config::client_catalog(saved, server_catalog(state, saved));
+            let catalog = emp_state::config::client_catalog(
+                saved,
+                projected.unwrap_or_else(|| server_catalog(state, saved)),
+            );
             transaction.remember(&catalog_path)?;
             write_catalog_json(&catalog_path, &catalog)?;
             Ok::<_, emp_state::ConfigError>(catalog)

@@ -1,6 +1,8 @@
 //! Freeze image account choice per turn; never replay an ambiguous image outcome.
 use crate::app::ServerState;
-use crate::services::request_preparation::{RequestOperation, prepare_request};
+use crate::services::request_preparation::{
+    RequestOperation, prepare_request, prepare_with_config,
+};
 use emp_domain::{Dialect, ResolvedRoute, RouteSource, resolved_route_from_parts};
 use emp_router::native_http::NativeHttpError;
 use serde_json::{Map, Value, json};
@@ -84,7 +86,7 @@ impl ImageRoutes {
             .as_str()
             .filter(|model| !model.trim().is_empty())
             .ok_or_else(|| NativeHttpError::router(400, "image request.model is required"))?;
-        let config = state
+        let mut config = state
             .backend
             .configuration
             .read()
@@ -92,13 +94,19 @@ impl ImageRoutes {
                 NativeHttpError::router(503, "image routing configuration is unavailable")
             })?
             .clone();
+        let api3 = crate::modules::team_hooks::active(state);
+        if api3 {
+            crate::modules::team_hooks::project_accounts(state, &mut config);
+        }
         if let Some(provider_id) = incoming
             .get("X-EMP-Provider")
             .or_else(|| incoming.get("x-emp-provider"))
         {
-            crate::modules::legacy_policy(state)
-                .subscription_access(provider_id)
-                .map_err(|error| error.public_error(state))?;
+            if !api3 {
+                crate::modules::legacy_policy(state)
+                    .subscription_access(provider_id)
+                    .map_err(|error| error.public_error(state))?;
+            }
             if config["image_routing"]["mode"] == "credit"
                 && config["image_routing"]["credit"]["provider"] == *provider_id
             {
@@ -194,12 +202,12 @@ impl ImageRoutes {
                 model: selected,
                 provider,
             } => {
-                let prepared = prepare_request(
-                    state,
-                    json!({"model":selected}),
-                    RequestOperation::Images,
-                    &Default::default(),
-                )
+                let input = json!({"model":selected});
+                let prepared = if api3 {
+                    prepare_with_config(state, config, input, RequestOperation::Images, incoming)
+                } else {
+                    prepare_request(state, input, RequestOperation::Images, &Default::default())
+                }
                 .map_err(|_| {
                     NativeHttpError::router(
                         409,

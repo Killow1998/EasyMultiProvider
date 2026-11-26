@@ -65,11 +65,18 @@ pub(crate) fn server_catalog(state: &ServerState, config: &Value) -> Value {
 
 pub(crate) fn source_catalog(state: &ServerState, config: &Value) -> Value {
     let mut visible = crate::modules::legacy_policy(state).visible_sources(config);
+    if crate::modules::team_hooks::active(state) {
+        visible["accounts"] = config["accounts"].clone();
+        crate::modules::team_hooks::project_accounts(state, &mut visible);
+    }
     CatalogSources::load(state, &mut visible).merged(&visible)
 }
 
 pub(crate) fn public_configuration(state: &ServerState, config: &Value) -> Value {
     let mut effective = config.clone();
+    if crate::modules::team_hooks::active(state) {
+        crate::modules::team_hooks::project_accounts(state, &mut effective);
+    }
     let sources = CatalogSources::load(state, &mut effective);
     let mut public = sources.public_configuration(state, &effective);
     crate::modules::legacy_policy(state).augment_public(config, &mut public);

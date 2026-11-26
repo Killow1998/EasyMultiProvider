@@ -53,8 +53,11 @@ pub(super) fn call<T: DeserializeOwned>(
     input: impl Serialize,
 ) -> Result<T, CallError> {
     let params = serde_json::to_value(input).expect("module plan input");
-    let reply = reply_object(peer.call(method, params, PLAN_TIMEOUT)?)
-        .map_err(|_| CallError::InvalidFrame)?;
+    decode(peer.call(method, params, PLAN_TIMEOUT)?)
+}
+
+pub(super) fn decode<T: DeserializeOwned>(reply: Value) -> Result<T, CallError> {
+    let reply = reply_object(reply).map_err(|_| CallError::InvalidFrame)?;
     if reply.len() == 1
         && reply
             .get("Ok")

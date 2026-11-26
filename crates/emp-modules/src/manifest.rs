@@ -125,6 +125,13 @@ pub enum HookPhase {
 }
 
 impl HookPhase {
+    pub const fn local_budget(self) -> Option<std::time::Duration> {
+        match self {
+            Self::CheckAccess => None,
+            _ => Some(std::time::Duration::from_secs(5)),
+        }
+    }
+
     pub const fn method(self) -> &'static str {
         match self {
             Self::Authenticate => "module.auth.authenticate",

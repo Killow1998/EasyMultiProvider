@@ -2,17 +2,25 @@ use crate::VERSION;
 use crate::api::failure_response::request_router_error_response;
 use crate::app::ServerState;
 use crate::http::request::Request;
+use crate::modules::team_hooks;
+use crate::server::disconnect::UpstreamCancel;
 use crate::server::http::error::HttpReply;
-use crate::services::accounts::native_subscription_headers;
+use crate::services::accounts::native_auth_document;
 use crate::util::random_hex;
 use emp_codex::account_auth_headers;
+use emp_modules::team_hooks::AccessOperation;
 use emp_transport::HttpMethod;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(crate) fn execute(request: Request<'_>, body: Value, state: &ServerState) -> HttpReply {
-    let config = match state.backend.configuration.read() {
+pub(crate) fn execute(
+    request: Request<'_>,
+    body: Value,
+    state: &ServerState,
+    mut cancel: Option<UpstreamCancel<'_>>,
+) -> HttpReply {
+    let mut config = match state.backend.configuration.read() {
         Ok(config) => config.clone(),
         Err(_) => {
             return HttpReply::error(500, "internal server error", None);
@@ -30,10 +38,20 @@ pub(crate) fn execute(request: Request<'_>, body: Value, state: &ServerState) ->
         ("Accept".to_owned(), "application/json".to_owned()),
         ("User-Agent".to_owned(), format!("EMP/{VERSION}")),
     ]);
+    let api3 = team_hooks::active(state);
+    let access = api3 || team_hooks::access_active(state);
+    if api3 {
+        team_hooks::project_accounts(state, &mut config);
+    }
+    let incoming = request.incoming();
     let mut denied = false;
     let team = crate::modules::legacy_policy(state);
-    let credentials = native_subscription_headers(&state.backend.codex.auth_path)
-        .map(|headers| (headers, None))
+    let credentials = native_auth_document(&state.backend.codex.auth_path)
+        .and_then(|auth| emp_state::validate_auth_json(&auth).ok())
+        .and_then(|auth| {
+            account_auth_headers(&auth)
+                .map(|headers| (headers, "codex-native".into(), Value::Null, auth))
+        })
         .or_else(|| {
             let scan = team.subscription_scan();
             config["accounts"]
@@ -43,8 +61,24 @@ pub(crate) fn execute(request: Request<'_>, body: Value, state: &ServerState) ->
                 .filter(|account| account["enabled"] != false)
                 .find_map(|account| {
                     let id = account["id"].as_str().expect("normalized account ID");
-                    let source = scan.source(id, account);
-                    if scan.access(&source).is_err() {
+                    let source = if api3 {
+                        id.into()
+                    } else {
+                        scan.source(id, account)
+                    };
+                    let eligible = if api3 {
+                        let facts = team_hooks::account_facts(
+                            state,
+                            AccessOperation::Candidate,
+                            id,
+                            account,
+                            None,
+                        );
+                        team_hooks::check_blocking(state, facts, &incoming, cancel.as_mut()).is_ok()
+                    } else {
+                        scan.access(&source).is_ok()
+                    };
+                    if !eligible {
                         denied = true;
                         return None;
                     }
@@ -55,18 +89,31 @@ pub(crate) fn execute(request: Request<'_>, body: Value, state: &ServerState) ->
                         .vault
                         .read_encrypted_json(Path::new(path))
                         .ok()?;
-                    account_auth_headers(&auth).map(|headers| (headers, Some((source, auth))))
+                    account_auth_headers(&auth)
+                        .map(|headers| (headers, source.into_owned(), account.clone(), auth))
                 })
         });
-    if let Some((credentials, source)) = credentials {
-        let budget = match source {
-            Some((source, auth)) => team.subscription_budget(&source, || {
-                Some(emp_state::accounts::account_auth_identity(&auth))
-            }),
-            None => team.native_budget(),
+    if let Some((credentials, source, account, auth)) = credentials {
+        let identity = || emp_state::accounts::account_auth_identity(&auth);
+        let budget = if access {
+            let facts = team_hooks::account_facts(
+                state,
+                AccessOperation::Search,
+                &source,
+                &account,
+                Some(identity()),
+            );
+            team_hooks::check_blocking(state, facts, &incoming, cancel.as_mut()).map(|_| ())
+        } else {
+            let result = if source == "codex-native" {
+                team.native_budget()
+            } else {
+                team.subscription_budget(&source, || Some(identity()))
+            };
+            result.map_err(|denial| denial.public_error(state))
         };
         if let Err(denial) = budget {
-            return super::native_response::error_reply(denial.public_error(state));
+            return super::native_response::error_reply(denial);
         }
         headers.extend(credentials);
     } else if denied

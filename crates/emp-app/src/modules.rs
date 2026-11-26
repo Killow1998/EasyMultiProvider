@@ -15,6 +15,7 @@ mod planner;
 pub mod process;
 pub mod registry;
 mod team;
+pub(crate) mod team_hooks;
 
 pub(crate) use aggregate::AggregateAvailability;
 pub use callbacks::CallbackHost;

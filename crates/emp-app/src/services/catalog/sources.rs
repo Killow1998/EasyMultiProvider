@@ -15,12 +15,29 @@ impl CatalogSources {
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(super) fn load(state: &ServerState, config: &mut Value) -> Self {
         let native = emp_codex::load_native_catalog(config);
-        let credentials = account_credentials(config, &state.backend.configuration.vault);
+        let original = crate::modules::team_hooks::active(state).then(|| {
+            let mut original = config.clone();
+            for account in original["accounts"]
+                .as_array_mut()
+                .expect("normalized accounts")
+            {
+                if let Some(path) = account.get("_emp_catalog_auth_file") {
+                    account["auth_file"] = path.clone();
+                }
+            }
+            original
+        });
+        let credentials = account_credentials(
+            original.as_ref().unwrap_or(config),
+            &state.backend.configuration.vault,
+        );
         let by_id: BTreeMap<_, _> = credentials
             .iter()
             .map(|(id, auth)| (id.as_str(), auth))
             .collect();
-        crate::modules::legacy_policy(state).project_credentials(config);
+        if !crate::modules::team_hooks::active(state) {
+            crate::modules::legacy_policy(state).project_credentials(config);
+        }
         let mut accounts = BTreeMap::new();
         let configured_accounts = config["accounts"].as_array().expect("normalized accounts");
         for record in configured_accounts {
@@ -79,7 +96,11 @@ impl CatalogSources {
             &self.duplicates,
             regular_file,
         );
-        crate::modules::legacy_policy(state).account_permissions(&mut public["accounts"]);
+        crate::modules::team_hooks::public_permissions(state, config, &mut public["accounts"]);
+        public
+            .as_object_mut()
+            .expect("public config")
+            .remove(crate::modules::team_hooks::PERMISSIONS);
         public["claude_quota"] = state
             .backend
             .claude_quota

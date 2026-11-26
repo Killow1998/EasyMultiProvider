@@ -115,15 +115,29 @@ impl Handlers {
 }
 
 #[derive(Clone, Default)]
-pub struct CancellationToken(Arc<AtomicBool>);
+pub struct CancellationToken(Arc<CancellationState>);
+
+#[derive(Default)]
+struct CancellationState {
+    cancelled: AtomicBool,
+    signal: tokio::sync::Notify,
+}
 
 impl CancellationToken {
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
+        let signal = self.0.signal.notified();
+        if !self.is_cancelled() {
+            signal.await;
+        }
     }
 
     fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.cancelled.store(true, Ordering::Release);
+        self.0.signal.notify_waiters();
     }
 }
 
@@ -729,12 +743,12 @@ impl PendingRequest {
     }
 
     pub fn wait(self, timeout: Duration) -> CallResult {
-        self.wait_inner(timeout, || {})
+        self.wait_inner(Some(timeout), || {})
     }
 
     #[cfg(feature = "test-support")]
     pub fn wait_registered(self, timeout: Duration, registered: impl FnOnce()) -> CallResult {
-        self.wait_inner(timeout, registered)
+        self.wait_inner(Some(timeout), registered)
     }
 
     #[cfg(feature = "test-support")]
@@ -749,22 +763,36 @@ impl PendingRequest {
         result
     }
 
-    fn wait_inner(self, timeout: Duration, registered: impl FnOnce()) -> CallResult {
+    pub fn wait_until(self, deadline: Option<Instant>) -> CallResult {
+        self.wait_inner(
+            deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
+            || {},
+        )
+    }
+
+    fn wait_inner(self, timeout: Option<Duration>, registered: impl FnOnce()) -> CallResult {
         let mut registered = Some(registered);
         let reply = &self.canceller.reply;
         let state = reply.state.lock().unwrap();
-        let (mut state, _) = reply
-            .ready
-            .wait_timeout_while(state, timeout, |state| {
-                if state.result.is_some() {
-                    return false;
-                }
-                if let Some(registered) = registered.take() {
-                    registered();
-                }
-                true
-            })
-            .unwrap();
+        let waiting = |state: &mut ReplyState| {
+            if state.result.is_some() {
+                return false;
+            }
+            if let Some(registered) = registered.take() {
+                registered();
+            }
+            true
+        };
+        let mut state = match timeout {
+            Some(timeout) => {
+                reply
+                    .ready
+                    .wait_timeout_while(state, timeout, waiting)
+                    .unwrap()
+                    .0
+            }
+            None => reply.ready.wait_while(state, waiting).unwrap(),
+        };
         if let Some(result) = state.result.take() {
             return result;
         }

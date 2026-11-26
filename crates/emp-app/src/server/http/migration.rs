@@ -322,7 +322,42 @@ impl FromRequest<Arc<ServerState>> for JsonBody<MigrationRequest> {
 }
 
 fn check_permission(state: &ServerState) -> Result<(), HttpReply> {
-    crate::modules::legacy_policy(state).check_migration()
+    use crate::modules::team_hooks;
+    if !team_hooks::active(state) {
+        return crate::modules::legacy_policy(state).check_migration();
+    }
+    let facts = team_hooks::account_facts(
+        state,
+        emp_modules::team_hooks::AccessOperation::Migration,
+        "",
+        &Value::Null,
+        None,
+    );
+    let decision = state
+        .backend
+        .transport
+        .runtime
+        .block_on(team_hooks::access_decision(
+            state,
+            facts,
+            &Default::default(),
+            None,
+        ))
+        .map_err(|error| {
+            HttpReply::error(
+                error.status,
+                "Could not confirm team permissions for service migration",
+                error.body["error"]["code"].as_str(),
+            )
+        })?;
+    if let Some(emp_modules::team_hooks::AccessDecision::Deny { error }) = decision {
+        return Err(HttpReply::error(
+            error.status,
+            &error.message,
+            Some(&error.code),
+        ));
+    }
+    Ok(())
 }
 
 async fn write(

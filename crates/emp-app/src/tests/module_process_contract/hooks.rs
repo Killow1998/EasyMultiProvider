@@ -4,7 +4,9 @@ use crate::{
     services::observation::diagnostics::Diagnostics,
 };
 use emp_modules::{
-    manifest::HookPhase::{self, CallFinished, CheckAccess, ProjectCatalog, ResolveRoute},
+    manifest::HookPhase::{
+        self, CallFinished, CheckAccess, ProjectAccounts, ProjectCatalog, ResolveRoute,
+    },
     peer::{CallError, Handlers, Message, Peer, Side},
 };
 use emp_storage::diagnostics::ServiceOwner;
@@ -40,7 +42,13 @@ pub(super) fn child(output: File) {
     let gated = Arc::new(Mutex::new(gated));
     let gate_budget = PHASE_BUDGET + test_timeout(Duration::from_secs(25)).duration();
     let mut handlers = Handlers::default();
-    for phase in [CallFinished, CheckAccess, ProjectCatalog, ResolveRoute] {
+    for phase in [
+        CallFinished,
+        CheckAccess,
+        ProjectAccounts,
+        ProjectCatalog,
+        ResolveRoute,
+    ] {
         let method = phase.method();
         let behavior = behaviors[method].clone();
         let gated = gated.clone();
@@ -51,6 +59,18 @@ pub(super) fn child(output: File) {
                 budget(),
             )
             .unwrap();
+            if behavior == "disconnect" {
+                std::process::exit(0);
+            }
+            if let Some(expected) = behavior.get("expect") {
+                let input = &params["input"];
+                let matches = expected
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .all(|(pointer, expected)| input.pointer(pointer) == Some(expected));
+                return Ok(behavior[if matches { "matched" } else { "other" }].clone());
+            }
             if matches!(behavior.as_str(), Some("exit" | "block")) {
                 gated.lock().unwrap().recv_timeout(gate_budget).unwrap();
                 if behavior == "exit" {

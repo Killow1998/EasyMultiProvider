@@ -35,9 +35,20 @@ pub(crate) fn stop_refresh_worker(state: &ServerState) {
 }
 
 pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
-    let config = state.backend.configuration.read().map_err(|_| ())?;
+    let mut current = state.backend.configuration.read().map_err(|_| ())?;
     state.catalog.refresh.mark_catalog_publication_pending();
-    let catalog = client_catalog(state, &config);
+    let catalog = if crate::modules::team_hooks::active(state) {
+        let snapshot = (*current).clone();
+        drop(current);
+        let catalog = client_catalog(state, &snapshot);
+        current = state.backend.configuration.read().map_err(|_| ())?;
+        if *current != snapshot {
+            return Err(());
+        }
+        catalog
+    } else {
+        client_catalog(state, &current)
+    };
     let path = generated_catalog_path(state);
     let previous = std::fs::read(&path)
         .ok()
@@ -47,7 +58,7 @@ pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), (
         write_catalog_json(&path, &catalog).map_err(|_| ())?;
     }
     state.catalog.refresh.catalog_publication_succeeded();
-    drop(config);
+    drop(current);
     if changed {
         crate::services::runtime::mark_active_pending(state, "EMP model catalog changed");
     }

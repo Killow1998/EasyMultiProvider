@@ -74,7 +74,7 @@ pub(super) fn prepare_with_config(
     }
     let model = request["model"].as_str().expect("validated model");
     let modules = crate::modules::legacy_policy(state);
-    modules.project_credentials(&mut config);
+    crate::modules::team_hooks::project_accounts(state, &mut config);
     hydrate_provider_keys(&mut config, &state.backend.configuration.vault);
     if let Some(config) = config.as_object_mut() {
         if emp_codex::configuration::local_auth::mode(&state.backend.codex.auth_path) == "api_key" {
@@ -104,13 +104,15 @@ pub(super) fn prepare_with_config(
             })
         })
         .map_err(RequestPreparationError::Route)?;
-    modules
-        .check_route(
-            &route,
-            request.get("service_tier").and_then(Value::as_str),
-            !matches!(operation, RequestOperation::Images),
-        )
-        .map_err(RequestPreparationError::TeamAccess)?;
+    if route.dialect != Dialect::CodexNative || !crate::modules::team_hooks::active(state) {
+        modules
+            .check_route(
+                &route,
+                request.get("service_tier").and_then(Value::as_str),
+                !matches!(operation, RequestOperation::Images),
+            )
+            .map_err(RequestPreparationError::TeamAccess)?;
+    }
     prepare_external_request(&config, &mut route, request)?;
     Ok(PreparedRequest {
         config,
