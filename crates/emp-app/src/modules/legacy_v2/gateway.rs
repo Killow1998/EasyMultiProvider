@@ -348,13 +348,14 @@ mod tests {
         let vault = open_vault(&config, &state, false).unwrap();
         let (clients, _) = super::super::GatewayClientsHandle::open(path.clone(), &vault).unwrap();
         use crate::services::modules::{Modules, Startup};
-        let modules = Modules::open(
-            state.join("modules"),
-            Startup::Normal,
-            &config,
-            super::super::GatewayClientsHandle::open(path.clone(), &vault),
-        )
-        .unwrap();
+        let modules = Modules::open(state.join("modules"))
+            .activate(
+                Startup::Normal,
+                &config,
+                super::super::GatewayClientsHandle::open(path.clone(), &vault),
+                None,
+            )
+            .unwrap();
         let saved = serde_json::to_value(
             clients
                 .0

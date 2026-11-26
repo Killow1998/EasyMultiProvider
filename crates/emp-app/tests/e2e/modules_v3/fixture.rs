@@ -1,0 +1,242 @@
+use crate::support::{Workspace, modules::eventually};
+use emp_modules::handshake::{INITIALIZE, Initialize, OPERATION_HEADER};
+use emp_test_support::{Deadline, DeadlineIo, test_timeout, write_executable};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener as Listener, TcpStream as Socket},
+    task::JoinSet,
+};
+
+pub(super) const CONTROL: &str = "EMP_M01_CONTROL";
+const MODE: &str = "EMP_M01_MODE";
+const ID: &str = "EMP_M01_MODULE_ID";
+const VERSION: &str = "3.1.0";
+const MODULE_TEST: &str = "e2e::modules_v3::fixture::child_process";
+pub(super) const CALLBACK_BODY: &[u8] =
+    br#"{"model":"responses/model","input":"M01 callback","stream":true}"#;
+
+pub(super) fn deadline() -> Deadline {
+    Deadline::after(test_timeout(Duration::from_secs(15)))
+}
+
+pub(super) fn sideband() -> TcpListener {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    listener
+}
+
+pub(super) struct Observation {
+    channel: BufReader<DeadlineIo<TcpStream>>,
+    pub value: Value,
+}
+
+impl Observation {
+    pub fn next(listener: &TcpListener, deadline: &Deadline) -> Self {
+        let socket = eventually(deadline, "module fixture sideband", || {
+            match listener.accept() {
+                Ok((socket, _)) => Some(socket),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
+                Err(error) => panic!("module fixture sideband: {error}"),
+            }
+        });
+        socket.set_nonblocking(false).unwrap();
+        let mut channel = BufReader::new(deadline.io(socket));
+        let mut line = String::new();
+        channel.read_line(&mut line).unwrap();
+        let value = serde_json::from_str(&line).unwrap();
+        Self { channel, value }
+    }
+
+    pub fn send(&mut self, byte: u8, deadline: &Deadline) {
+        self.channel.get_mut().set_deadline(deadline);
+        self.channel.get_mut().write_all(&[byte]).unwrap();
+    }
+
+    pub fn read(&mut self, deadline: &Deadline) -> Option<u8> {
+        self.channel.get_mut().set_deadline(deadline);
+        let mut byte = [0];
+        (self.channel.read(&mut byte).unwrap() == 1).then_some(byte[0])
+    }
+}
+
+fn shell_argument(path: &Path) -> String {
+    format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
+}
+
+pub(super) fn v3(workspace: &Workspace, id: &str, mode: &str) -> Value {
+    let binary = shell_argument(&std::env::current_exe().unwrap());
+    let script = format!(
+        "#!/bin/sh\n{MODE}={mode} {ID}={id} exec {binary} --exact {MODULE_TEST} --nocapture 3>&1 1>&2\n"
+    );
+    store(workspace, id, &script, "3.0.0")
+}
+
+pub(super) fn v2(workspace: &Workspace, id: &str, stopped_first: bool) -> Value {
+    let child = shell_argument(&workspace.root.join("failed-v3.pid"));
+    let mark = shell_argument(&workspace.root.join(format!("v2-{id}.starts")));
+    let guard = if stopped_first {
+        format!("read -r old < {child}\nif kill -0 \"$old\" 2>/dev/null; then exit 1; fi\n")
+    } else {
+        String::new()
+    };
+    let hello = json!({"module":id,"version":env!("CARGO_PKG_VERSION"),"module_version":"2.0.0",
+        "protocol":1,"host_api":2});
+    let panel = json!({"value":"export const protocol = 2;"});
+    let script = format!(
+        "#!/bin/sh\n{guard}printf '%s\\n' \"$$\" >> {mark}\nprintf '%s\\n' '{hello}'\nwhile read -r line; do printf '%s\\n' '{panel}'; done\n"
+    );
+    store(workspace, id, &script, "2.0.0")
+}
+
+fn store(workspace: &Workspace, id: &str, script: &str, version: &str) -> Value {
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
+    write_executable(&directory.join(format!("{id}-{digest}")), script);
+    json!({"digest":digest,"version":version})
+}
+
+#[test]
+fn child_process() {
+    let Ok(mode) = std::env::var(MODE) else {
+        return;
+    };
+    let id = std::env::var(ID).unwrap();
+    let mut input = BufReader::new(io::stdin());
+    let mut line = String::new();
+    input.read_line(&mut line).unwrap();
+    let length: u64 = line
+        .trim_end()
+        .strip_prefix("Content-Length: ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    line.clear();
+    input.read_line(&mut line).unwrap();
+    assert_eq!(line, "\r\n");
+    let request: Value = serde_json::from_reader(input.take(length)).unwrap();
+    assert_eq!(request["method"], INITIALIZE);
+    let initialize: Initialize = serde_json::from_value(request["params"].clone()).unwrap();
+    if mode == "wrong-id" {
+        let workspace = initialize.state_dir.ancestors().nth(4).unwrap();
+        fs::write(
+            workspace.join("failed-v3.pid"),
+            format!("{}\n", std::process::id()),
+        )
+        .unwrap();
+    }
+    let control = std::env::var(CONTROL).unwrap().parse().unwrap();
+    let mut output = OpenOptions::new().write(true).open("/dev/fd/3").unwrap();
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut ready = Socket::connect(control).await.unwrap();
+        let manifest = json!({
+            "id":if mode == "wrong-id" { "wrong-id" } else { &id },
+            "module_version":VERSION,"host_api":{"major":3,"min_minor":0},
+            "contributions":if mode == "control-only" { json!([]) } else { json!([
+                {"type":"http_route","id":"probe","method":"GET","path":"/probe","auth":"management"},
+                {"type":"http_route","id":"stream","method":"GET","path":"/stream","auth":"local_proxy"},
+                {"type":"http_route","id":"callback","method":"POST","path":"/callback","auth":"local_proxy"}
+            ]) }
+        });
+        let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
+            "manifest":manifest,"data_port":(mode != "control-only").then(|| listener.local_addr().unwrap().port())
+        }}).to_string();
+        let started = json!({"pid":std::process::id(),"initialize":initialize});
+        ready.write_all(format!("{started}\n").as_bytes()).await.unwrap();
+        write!(output, "Content-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+        output.flush().unwrap();
+        let mut tasks = JoinSet::new();
+        let initialize = Arc::new(initialize);
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    tasks.spawn(serve(accepted.unwrap().0, initialize.clone(), control));
+                }
+                _ = ready.read_u8() => return,
+                Some(result) = tasks.join_next() => result.unwrap(),
+            }
+        }
+    });
+}
+
+async fn serve(mut client: Socket, initialize: Arc<Initialize>, control: std::net::SocketAddr) {
+    let mut target = String::new();
+    let mut authorization = String::new();
+    let mut operation = String::new();
+    let mut read = tokio::io::BufReader::new(&mut client);
+    read.read_line(&mut target).await.unwrap();
+    loop {
+        let mut line = String::new();
+        if read.read_line(&mut line).await.unwrap() == 0 {
+            return;
+        }
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((key, value)) = line.trim_end().split_once(':') {
+            if key.eq_ignore_ascii_case("authorization") {
+                authorization = value.trim().to_owned();
+            } else if key.eq_ignore_ascii_case(OPERATION_HEADER) {
+                operation = value.trim().to_owned();
+            }
+        }
+    }
+    assert_eq!(
+        authorization,
+        format!("Bearer {}", initialize.module_bearer)
+    );
+    let target = target.split_whitespace().nth(1).unwrap();
+    if target == "/probe" {
+        let _ = client
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nAPI3")
+            .await;
+        return;
+    }
+
+    let mut side = Socket::connect(control).await.unwrap();
+    let message = json!({"target":target,"operation":operation});
+    side.write_all(format!("{message}\n").as_bytes())
+        .await
+        .unwrap();
+    let (mut input, mut output) = client.split();
+    tokio::select! {
+        result = input.read_u8() => {
+            assert!(result.is_err_and(|error| matches!(error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset)));
+            let _ = side.write_all(b"x").await;
+        }
+        _ = async {
+            if target == "/stream" {
+                output.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nf\r\ndata: \"first\"\n\n\r\n").await?;
+                assert_eq!(side.read_u8().await?, b'f');
+                output.write_all(b"e\r\ndata: \"tail\"\n\n\r\n0\r\n\r\n").await?;
+            } else {
+                assert_eq!(side.read_u8().await?, b'c');
+                let port = initialize.callback_port.unwrap().get();
+                let mut callback = Socket::connect((Ipv4Addr::LOCALHOST, port)).await?;
+                let head = format!(
+                    "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n{OPERATION_HEADER}: {operation}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    initialize.core_bearer, CALLBACK_BODY.len()
+                );
+                callback.write_all(head.as_bytes()).await?;
+                callback.write_all(CALLBACK_BODY).await?;
+                if target == "/callback?wait" {
+                    assert_eq!(side.read_u8().await?, b'f');
+                }
+                tokio::io::copy(&mut callback, &mut output).await?;
+            }
+            Ok::<_, io::Error>(())
+        } => {}
+    }
+}

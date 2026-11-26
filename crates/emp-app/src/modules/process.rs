@@ -54,6 +54,7 @@ impl Generation {
 
 pub struct ValidatedManifest {
     id: String,
+    pub(crate) module_version: String,
     contributions: Vec<Contribution<HeaderValue>>,
 }
 
@@ -97,6 +98,7 @@ impl ValidatedManifest {
             .collect::<Result<_, Vec<ManifestError>>>()?;
         Ok(Self {
             id: manifest.id,
+            module_version: manifest.module_version,
             contributions,
         })
     }
@@ -292,6 +294,10 @@ impl ModuleProcess {
 
     pub fn connection(&self) -> PeerHandle {
         self.connection.clone()
+    }
+
+    pub(crate) fn disconnected(&self) -> watch::Receiver<bool> {
+        self.generation.disconnected.subscribe()
     }
 
     pub async fn stop(mut self) -> io::Result<ExitStatus> {

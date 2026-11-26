@@ -993,11 +993,11 @@ fn prepared_update_validates_gateway_artifact_even_with_corrupt_credentials() {
     let vault = emp_state::VaultStore::from_sources(None, &state.join("master.key")).unwrap();
     fs::write(&clients, b"{invalid gateway credentials").unwrap();
     fs::remove_file(modules.join(format!("gateway-{digest}"))).unwrap();
-    let opened = Modules::open(
-        modules,
+    let opened = Modules::open(modules).activate(
         Startup::PreparedUpdate,
         &json!({}),
         crate::modules::GatewayClientsHandle::open(clients, &vault),
+        None,
     );
     assert_eq!(
         opened

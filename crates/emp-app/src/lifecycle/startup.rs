@@ -269,7 +269,7 @@ impl ServerHandle {
             ..context
         };
         let enable_catalog_refresh_worker = context.enable_catalog_refresh_worker;
-        let (mut handle, listener) =
+        let (mut handle, listener, callbacks) =
             Self::start_recorded(context, Arc::clone(&diagnostics), Arc::clone(&owner))
                 .inspect_err(|error| {
                     diagnostics.journal.close_with_event_blocking(
@@ -279,7 +279,7 @@ impl ServerHandle {
                     );
                 })?;
         let started = listener
-            .start(Arc::clone(&handle.state))
+            .start(callbacks, Arc::clone(&handle.state))
             .map_err(AppError::Io)
             .and_then(|listener| {
                 handle.listener = Some(listener);
@@ -302,7 +302,7 @@ impl ServerHandle {
         context: StartupContext<'_>,
         diagnostics: Arc<Diagnostics>,
         service_owner: Arc<ServiceOwner>,
-    ) -> Result<(Self, HttpListener), AppError> {
+    ) -> Result<(Self, HttpListener, HttpListener), AppError> {
         let StartupContext {
             host,
             port,
@@ -334,7 +334,7 @@ impl ServerHandle {
                 }
             }
         };
-        let backend = BackendState::new(
+        let (backend, listener, callbacks, local_addr) = BackendState::open(
             config_path,
             codex_binary,
             native_auth_path,
@@ -342,11 +342,11 @@ impl ServerHandle {
             diagnostics,
             update,
             BackendSources {
+                listen: (host, port),
                 external_key,
                 official_models,
             },
         )?;
-        let (listener, local_addr) = HttpListener::bind(host, port)?;
         let sessions = Arc::new(SessionStore::new(session, session_path));
         let mut random = [0_u8; WEB_SESSION_TOKEN_BYTES];
         getrandom::getrandom(&mut random).map_err(|_| AppError::RandomUnavailable)?;
@@ -403,7 +403,7 @@ impl ServerHandle {
             workers: Vec::new(),
             service_owner,
         };
-        Ok((handle, listener))
+        Ok((handle, listener, callbacks))
     }
 
     fn spawn_workers(&mut self, enable_catalog_refresh_worker: bool) -> Result<(), AppError> {

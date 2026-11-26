@@ -1,9 +1,12 @@
 mod packages;
+mod v3;
+
+pub(crate) use v3::V3Host;
 
 use crate::error::AppError;
 use crate::modules::{
     GatewayClientsHandle, legacy_runtime,
-    registry::{ModuleRegistry, Runtime},
+    registry::{ModuleRegistry, Protocol, Runtime},
 };
 use emp_modules::Module;
 use emp_updater::{manager::UpdateManager, release::module_version as module_version_rank};
@@ -11,7 +14,10 @@ pub(crate) use packages::{Artifact, Installs};
 use packages::{Install, Packages};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 const MODULE_UPDATE_ROLLED_BACK: &str = "module_update_rolled_back";
 
@@ -22,7 +28,8 @@ pub(crate) type SaveUninstall<'a> =
     &'a dyn Fn(&mut emp_state::FileTransaction) -> Result<(), &'static str>;
 
 pub(crate) struct Modules {
-    pub(crate) registry: ModuleRegistry,
+    pub(crate) registry: Arc<ModuleRegistry>,
+    v3: Option<V3Host>,
     packages: Packages,
     pub(crate) gateway_clients: GatewayClientsHandle,
     save_error: Option<&'static str>,
@@ -46,86 +53,16 @@ pub(crate) enum Action {
     Uninstall,
 }
 
+pub(crate) struct PendingModules {
+    packages: Packages,
+    installs: Result<Option<Installs>, &'static str>,
+}
+
 impl Modules {
-    pub(crate) fn open(
-        root: PathBuf,
-        startup: Startup,
-        config: &Value,
-        gateway_clients: Result<(GatewayClientsHandle, Option<bool>), AppError>,
-    ) -> Result<Self, AppError> {
-        let update = startup != Startup::Normal;
+    pub(crate) fn open(root: PathBuf) -> PendingModules {
         let packages = Packages::new(root);
-        let mut registry = ModuleRegistry::default();
-        let mut save_error = None;
-        match packages.load() {
-            Ok(saved) => {
-                let bundled_transition = startup == Startup::BundledUpdate;
-                let mut changed = saved.is_none() || bundled_transition;
-                let mut saved = saved.unwrap_or_default();
-                if bundled_transition {
-                    let devices = gateway_clients
-                        .as_ref()
-                        .ok()
-                        .and_then(|(_, devices)| *devices);
-                    packages
-                        .bundled_transition(config, devices, &mut saved)
-                        .map_err(std::io::Error::other)?;
-                }
-                for (&module, install) in saved.iter_mut().filter(|(_, install)| install.enabled) {
-                    let [selected, previous] = install.start_candidates();
-                    let require_selected = update && (!bundled_transition || selected.is_some());
-                    let candidates = [selected, previous.filter(|_| !require_selected)];
-                    let (worker, rolled_back_from) = match legacy_runtime(module.id())
-                        .start_installed(candidates, None, |digest| {
-                            packages.verified_path(module, digest)
-                        }) {
-                        Ok(started) => started,
-                        Err(error) if require_selected => {
-                            return Err(std::io::Error::other(error).into());
-                        }
-                        Err(error) => {
-                            registry.clear(module, Some(error));
-                            continue;
-                        }
-                    };
-                    let artifact = worker.artifact();
-                    if !bundled_transition
-                        && install.artifact.as_ref().map(|old| &old.digest)
-                            != Some(&artifact.digest)
-                    {
-                        install.artifact = Some(artifact.clone());
-                        install.previous = None;
-                        changed = true;
-                    }
-                    registry
-                        .official(module)
-                        .lock()
-                        .expect("module runtime")
-                        .configure_v2(module, Some(worker), rolled_back_from);
-                }
-                if changed && let Err(error) = packages.save(&saved) {
-                    if update {
-                        return Err(std::io::Error::other(error).into());
-                    }
-                    save_error = Some(error);
-                }
-                *registry.saved.get_mut().expect("module settings") = saved;
-            }
-            Err(error) if update => return Err(std::io::Error::other(error).into()),
-            Err(error) => registry.load_error = Some(error),
-        }
-        let (gateway_clients, _) = gateway_clients?;
-        let modules = Self {
-            registry,
-            packages,
-            gateway_clients,
-            save_error,
-            changes: Mutex::new(()),
-        };
-        if let Some(error) = modules.gateway_clients.load_error() {
-            modules.mark_unavailable(Module::Gateway, error);
-        }
-        Ok(modules)
+        let installs = packages.load();
+        PendingModules { packages, installs }
     }
 
     pub(crate) fn registry_error(&self) -> Option<&'static str> {
@@ -134,12 +71,25 @@ impl Modules {
 
     pub(crate) fn stop(&self) {
         for module in Module::ALL {
-            self.registry.clear(module, None);
+            self.retire(self.registry.clear(module, None));
         }
     }
 
     pub(crate) fn mark_unavailable(&self, module: Module, error: &'static str) {
-        self.registry.clear(module, Some(error));
+        self.retire(self.registry.clear(module, Some(error)));
+    }
+
+    fn retire(&self, retired: Option<Runtime>) {
+        if let Some(Runtime::V3(active)) = retired
+            && let Some(process) = active.take_process()
+        {
+            let _ = self
+                .v3
+                .as_ref()
+                .expect("API3 host")
+                .runtime
+                .block_on(process.stop());
+        }
     }
 
     pub(crate) fn status(&self) -> Vec<Value> {
@@ -154,14 +104,23 @@ impl Modules {
                 let current = saved.get(&module);
                 let enabled = current.is_some_and(|install| install.enabled);
                 let artifact = runtime.artifact.as_ref();
-                let installed_version = current.and_then(|install| {
-                    artifact
-                        .map(|artifact| artifact.version.as_str())
-                        .or_else(|| install.version())
-                });
-                let pending = current
-                    .and_then(Install::selected_digest)
-                    .filter(|digest| artifact.is_some_and(|artifact| *digest != artifact.digest));
+                let api3 = current
+                    .and_then(Install::v3)
+                    .and_then(|record| record.artifact.as_ref());
+                let installed_version = artifact
+                    .map(|artifact| artifact.version.as_str())
+                    .or_else(|| {
+                        (!runtime.v3)
+                            .then(|| current.and_then(Install::version))
+                            .flatten()
+                    })
+                    .or_else(|| api3.map(|artifact| artifact.version.as_str()));
+                let pending = if runtime.v3 {
+                    api3.map(|artifact| artifact.digest.as_str())
+                } else {
+                    current.and_then(Install::selected_digest)
+                }
+                .filter(|digest| artifact.is_some_and(|artifact| *digest != artifact.digest));
                 if module == Module::Aero {
                     self.registry.probes.before_aero_status();
                 }
@@ -171,7 +130,7 @@ impl Modules {
                 let error = self
                     .registry_error()
                     .or_else(|| {
-                        (module == Module::Gateway)
+                        (module == Module::Gateway && !runtime.v3)
                             .then(|| self.gateway_clients.load_error())
                             .flatten()
                     })
@@ -274,7 +233,14 @@ impl Modules {
             .lock()
             .map_err(|_| "module_unavailable")?
             .clone();
-        let current = self.registry.running(module).runtime;
+        let selection = self.registry.running(module);
+        let protocol = selection.protocol;
+        let current = selection.runtime;
+        if (protocol == Some(Protocol::V3) || matches!(current, Some(Runtime::V3(_))))
+            && matches!(action, Action::Install | Action::Update)
+        {
+            return Err("module_busy".into());
+        }
         match action {
             Action::Install | Action::Update => {
                 if action == Action::Update && !updated.contains_key(&module) {
@@ -295,7 +261,8 @@ impl Modules {
                 if install.selected_digest() != Some(&artifact.digest) {
                     install.previous = current
                         .as_ref()
-                        .and_then(|runtime| runtime.artifact().cloned())
+                        .and_then(Runtime::v2)
+                        .map(|worker| worker.artifact().clone())
                         .or_else(|| install.artifact.take());
                     install.artifact = Some(artifact);
                 }
@@ -322,6 +289,33 @@ impl Modules {
                 }
             }
         }
+        if action == Action::Enable
+            && protocol != Some(Protocol::V2)
+            && let Some(host) = self.v3.as_ref()
+            && let Some(install) = updated.get(&module)
+            && let Some(record) = install.v3()
+        {
+            if let Some(Runtime::V3(_)) = current {
+                return Ok(());
+            }
+            match host.try_start(
+                &self.packages,
+                &self.registry,
+                module.id(),
+                record,
+                false,
+                Some(&updated),
+            ) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if protocol == Some(Protocol::V3)
+                        || install.start_candidates() == [None, None] =>
+                {
+                    return Err(error.into());
+                }
+                Err(_) => {}
+            }
+        }
         let (next, rolled_back_from) =
             if let Some(install) = updated.get(&module).filter(|install| install.enabled) {
                 if module == Module::Gateway
@@ -334,7 +328,7 @@ impl Modules {
                 let (worker, rolled_back_from) = legacy_runtime(module.id()).start_installed(
                     candidates,
                     current.as_ref().and_then(Runtime::v2),
-                    |digest| self.packages.verified_path(module, digest),
+                    |digest| self.packages.verified_path(module.id(), digest),
                 )?;
                 (Some(worker), rolled_back_from)
             } else {
@@ -364,7 +358,7 @@ impl Modules {
             *saved = updated;
             retired
         };
-        drop(retired);
+        self.retire(retired);
         if matches!(action, Action::Install | Action::Update | Action::Uninstall) {
             let saved = self
                 .registry
@@ -401,7 +395,7 @@ impl Modules {
         for (&module, install) in updated.iter_mut().filter(|(_, install)| install.enabled) {
             if install.artifact.as_ref().is_some_and(|artifact| {
                 self.packages
-                    .verified_path(module, &artifact.digest)
+                    .verified_path(module.id(), &artifact.digest)
                     .is_ok()
             }) {
                 continue;
@@ -415,7 +409,7 @@ impl Modules {
                 .registry
                 .running(module)
                 .runtime
-                .and_then(|runtime| runtime.artifact().cloned());
+                .and_then(|runtime| runtime.v2().map(|worker| worker.artifact().clone()));
             install.artifact = Some(artifact);
         }
         self.packages
@@ -430,18 +424,182 @@ impl Modules {
     }
 }
 
-#[cfg(all(test, unix))]
+impl PendingModules {
+    pub(crate) fn activate(
+        self,
+        startup: Startup,
+        config: &Value,
+        gateway_clients: Result<(GatewayClientsHandle, Option<bool>), AppError>,
+        v3: Option<V3Host>,
+    ) -> Result<Modules, AppError> {
+        let Self { packages, installs } = self;
+        let update = startup != Startup::Normal;
+        let bundled_transition = startup == Startup::BundledUpdate;
+        let mut registry = ModuleRegistry::default();
+        let mut changed =
+            installs.as_ref().is_ok_and(|saved| saved.is_none()) || bundled_transition;
+        let mut saved = match installs {
+            Ok(saved) => saved.unwrap_or_default(),
+            Err(error) if update => return Err(std::io::Error::other(error).into()),
+            Err(error) => {
+                registry.load_error = Some(error);
+                Installs::new()
+            }
+        };
+        if bundled_transition {
+            let devices = gateway_clients
+                .as_ref()
+                .ok()
+                .and_then(|(_, devices)| *devices);
+            packages
+                .bundled_transition(config, devices, &mut saved)
+                .map_err(std::io::Error::other)?;
+        }
+        if let Some(host) = &v3 {
+            assert!(registry.callbacks.set(host.callbacks()).is_ok());
+        }
+        let registry = Arc::new(registry);
+        let mut save_error = None;
+        for (&module, install) in saved.iter_mut().filter(|(_, install)| install.enabled) {
+            let [selected, previous] = install.start_candidates();
+            let require_selected = update && (!bundled_transition || selected.is_some());
+            let v3_record = v3.as_ref().zip(install.v3());
+            if let Some((host, record)) = v3_record {
+                let require_v3 = update && record.artifact.is_some();
+                match host.try_start(
+                    &packages,
+                    &registry,
+                    module.id(),
+                    record,
+                    require_v3 || require_selected,
+                    None,
+                ) {
+                    Ok(()) => continue,
+                    Err(error) if require_v3 => return Err(std::io::Error::other(error).into()),
+                    Err(error) if !require_selected && selected.is_none() && previous.is_none() => {
+                        registry.clear(module, Some(error));
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+            }
+            let candidates = [selected, previous.filter(|_| !require_selected)];
+            let (worker, rolled_back_from) =
+                match legacy_runtime(module.id()).start_installed(candidates, None, |digest| {
+                    packages.verified_path(module.id(), digest)
+                }) {
+                    Ok(started) => started,
+                    Err(error) if require_selected => {
+                        return Err(std::io::Error::other(error).into());
+                    }
+                    Err(error) => {
+                        registry.clear(module, Some(error));
+                        continue;
+                    }
+                };
+            let artifact = worker.artifact();
+            if v3_record.is_none()
+                && !bundled_transition
+                && install.artifact.as_ref().map(|old| &old.digest) != Some(&artifact.digest)
+            {
+                install.artifact = Some(artifact.clone());
+                install.previous = None;
+                changed = true;
+            }
+            registry
+                .official(module)
+                .lock()
+                .expect("module runtime")
+                .configure_v2(module, Some(worker), rolled_back_from);
+        }
+        if changed && let Err(error) = packages.save(&saved) {
+            if update {
+                return Err(std::io::Error::other(error).into());
+            }
+            save_error = Some(error);
+        }
+        *registry.saved.lock().expect("module settings") = saved;
+        let (gateway_clients, _) = gateway_clients?;
+        let modules = Modules {
+            registry,
+            packages,
+            gateway_clients,
+            save_error,
+            v3,
+            changes: Mutex::new(()),
+        };
+        if let Some(error) = modules.gateway_clients.load_error()
+            && modules.registry.running(Module::Gateway).protocol != Some(Protocol::V3)
+        {
+            modules.mark_unavailable(Module::Gateway, error);
+        }
+        Ok(modules)
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{
-        Action, Installs, Module, Modules, Packages, Startup, UpdateManager, json, legacy_runtime,
-    };
+    #[cfg(unix)]
+    use super::{Action, Installs, Modules, Startup, UpdateManager, legacy_runtime};
+    use super::{Module, Packages, json};
+    #[cfg(unix)]
     use emp_updater::release::UpdateEndpoints;
 
+    #[test]
+    fn install_records_preserve_both_protocols_and_keep_their_artifacts() {
+        let fixture = emp_test_support::fixture_dir().unwrap();
+        let root = fixture.path();
+        let packages = Packages::new(root.to_owned());
+        let legacy = "1".repeat(64);
+        let current = "2".repeat(64);
+        let previous = "3".repeat(64);
+        let orphan = "4".repeat(64);
+        let mut record = json!({"gateway":{"enabled":true,"versions":{},
+            "artifact":{"digest":legacy,"version":"2.0.0"}}});
+        std::fs::write(packages.settings_path(), record.to_string()).unwrap();
+        let old = packages.load().unwrap().unwrap();
+        assert!(old[&Module::Gateway].v3().is_none());
+        assert_eq!(
+            old[&Module::Gateway].selected_digest(),
+            Some(legacy.as_str())
+        );
+        packages.save(&old).unwrap();
+        assert_eq!(serde_json::to_value(&old).unwrap(), record);
+
+        record["gateway"]["by_host_api"] = json!({"3":{
+            "artifact":{"digest":current,"version":"3.1.0"},
+            "previous":{"digest":previous,"version":"3.0.0"}
+        }});
+        std::fs::write(packages.settings_path(), record.to_string()).unwrap();
+        let mut loaded = packages.load().unwrap().unwrap();
+        let install = loaded.get_mut(&Module::Gateway).unwrap();
+        install.enabled = false;
+        record["gateway"]["enabled"] = json!(false);
+        packages.save(&loaded).unwrap();
+        let round_trip: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(packages.settings_path()).unwrap()).unwrap();
+        assert_eq!(round_trip, record);
+
+        let path = |digest| root.join(format!("gateway-{digest}{}", std::env::consts::EXE_SUFFIX));
+        for digest in [&legacy, &current, &previous, &orphan] {
+            std::fs::write(path(digest), digest.as_bytes()).unwrap();
+        }
+        packages
+            .remove_unused(Module::Gateway, loaded.get(&Module::Gateway))
+            .unwrap();
+        for digest in [&legacy, &current, &previous] {
+            assert_eq!(std::fs::read(path(digest)).unwrap(), digest.as_bytes());
+        }
+        assert!(!path(&orphan).exists());
+    }
+
+    #[cfg(unix)]
     fn gateway_fixture(root: &std::path::Path) -> (super::GatewayClientsHandle, Option<bool>) {
         let vault = emp_state::VaultStore::from_sources(None, &root.join("master.key")).unwrap();
         super::GatewayClientsHandle::open(root.join("gateway-clients.json"), &vault).unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn v2_slot_has_no_v3_declarations() {
         let fixture = emp_test_support::fixture_dir().unwrap();
@@ -456,18 +614,15 @@ mod tests {
         }))
         .unwrap();
         Packages::new(root.to_owned()).save(&saved).unwrap();
-        let modules = Modules::open(
-            root.to_owned(),
-            Startup::Normal,
-            &json!({}),
-            Ok(gateway_fixture(root)),
-        )
-        .unwrap();
+        let modules = Modules::open(root.to_owned())
+            .activate(Startup::Normal, &json!({}), Ok(gateway_fixture(root)), None)
+            .unwrap();
         assert!(modules.registry.running(Module::Team).runtime.is_some());
         assert!(modules.registry.get("team").is_none());
         assert!(modules.registry.hooks().is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn team_rollback_status_follows_the_current_selection() {
         let fixture = emp_test_support::fixture_dir().unwrap();
@@ -483,13 +638,9 @@ mod tests {
         }))
         .unwrap();
         Packages::new(root.to_owned()).save(&saved).unwrap();
-        let modules = Modules::open(
-            root.to_owned(),
-            Startup::Normal,
-            &json!({}),
-            Ok(gateway_fixture(root)),
-        )
-        .unwrap();
+        let modules = Modules::open(root.to_owned())
+            .activate(Startup::Normal, &json!({}), Ok(gateway_fixture(root)), None)
+            .unwrap();
         let updater = UpdateManager::with_endpoints(
             root.join("EMP"),
             Vec::new(),
@@ -519,7 +670,7 @@ mod tests {
         let next_digest = legacy_runtime(Module::Team.id()).team_artifact(root, "0.10.3");
         let (next, _) = legacy_runtime(Module::Team.id())
             .start_installed([Some(&next_digest), None], None, |digest| {
-                modules.packages.verified_path(Module::Team, digest)
+                modules.packages.verified_path(Module::Team.id(), digest)
             })
             .unwrap();
         let mut updated = modules.registry.saved.lock().unwrap().clone();

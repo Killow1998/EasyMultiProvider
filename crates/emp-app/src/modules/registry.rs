@@ -24,6 +24,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use tokio::sync::watch;
 
 type Slots = BTreeMap<Arc<str>, Arc<Mutex<Slot>>>;
 
@@ -57,8 +58,15 @@ impl Default for ModuleRegistry {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    V2,
+    V3,
+}
+
 #[derive(Default)]
 pub(crate) struct Slot {
+    protocol: Option<Protocol>,
     runtime: Option<Runtime>,
     error: Option<&'static str>,
     rolled_back_from: Option<String>,
@@ -86,6 +94,13 @@ impl Slot {
         next: Option<&Arc<ActiveWorker>>,
         uninstalling: bool,
     ) -> Result<bool, &'static str> {
+        if self.protocol == Some(Protocol::V3) {
+            return if next.is_some() {
+                Err("module_busy")
+            } else {
+                Ok(false)
+            };
+        }
         if matches!(self.runtime, Some(Runtime::V3(_))) {
             return Err("module_busy");
         }
@@ -122,7 +137,14 @@ impl Slot {
         error: Option<&'static str>,
         rolled_back_from: Option<String>,
     ) -> Option<Runtime> {
-        if next.is_some() {
+        if let Some(runtime) = &next {
+            match runtime {
+                Runtime::V2(_) => self.protocol = Some(Protocol::V2),
+                Runtime::V3(module) if module.installed.is_some() => {
+                    self.protocol = Some(Protocol::V3)
+                }
+                Runtime::V3(_) => {}
+            }
             self.draining = None;
         } else if id == Module::Aero.id()
             && let Some(Runtime::V2(worker)) = &self.runtime
@@ -136,6 +158,7 @@ impl Slot {
 }
 
 pub(crate) struct Selection {
+    pub(crate) protocol: Option<Protocol>,
     pub(crate) runtime: Option<Runtime>,
     pub(crate) error: Option<&'static str>,
 }
@@ -164,7 +187,13 @@ impl Runtime {
     }
 
     pub(crate) fn artifact(&self) -> Option<&Artifact> {
-        self.v2().map(|worker| worker.artifact())
+        match self {
+            Self::V2(worker) => Some(worker.artifact()),
+            Self::V3(module) => module
+                .installed
+                .as_ref()
+                .map(|installed| &installed.artifact),
+        }
     }
 }
 
@@ -173,10 +202,17 @@ pub struct ActiveModule {
     pub generation: u64,
     pub connection: PeerHandle,
     pub(crate) data_endpoint: Option<DataEndpoint>,
+    pub(crate) disconnected: watch::Receiver<bool>,
+    installed: Option<InstalledV3>,
     pub hooks: BTreeSet<HookPhase>,
     pub catalog: bool,
     pub panels: BTreeMap<String, Panel>,
     pub(crate) routes: BTreeMap<String, BTreeMap<String, HttpRoute>>,
+}
+
+struct InstalledV3 {
+    artifact: Artifact,
+    process: Mutex<Option<ModuleProcess>>,
 }
 
 pub struct Panel {
@@ -198,61 +234,22 @@ pub(crate) fn shortest_credential_header(auth: RouteAuth, local_proxy_key_len: u
     format!("{header}:{prefix}{}", "x".repeat(token_len))
 }
 
-impl ModuleRegistry {
-    pub(crate) fn official(&self, module: Module) -> &Mutex<Slot> {
-        &self.official[&module]
-    }
-
-    pub(crate) fn official_snapshot(&self) -> [Status; Module::ALL.len()] {
-        let _slots = self.slots.lock().expect("module registry");
-        Module::ALL.map(|module| {
-            let mut slot = self.official(module).lock().expect("module runtime");
-            slot.refresh(module);
-            Status {
-                active: slot.runtime.is_some(),
-                v3: matches!(slot.runtime, Some(Runtime::V3(_))),
-                artifact: slot.runtime.as_ref().and_then(Runtime::artifact).cloned(),
-                error: slot.error,
-                rolled_back_from: slot.rolled_back_from.clone(),
-                draining: slot.draining(),
-            }
-        })
-    }
-
-    pub(crate) fn running(&self, module: Module) -> Selection {
-        let mut slot = self.probes.read_slot(self.official(module), module.id());
-        slot.refresh(module);
-        Selection {
-            runtime: slot.runtime.clone(),
-            error: slot.error,
-        }
-    }
-
-    pub(crate) fn clear(&self, module: Module, error: Option<&'static str>) {
-        let retired = {
-            let _slots = self.slots.lock().expect("module registry");
-            self.official(module)
-                .lock()
-                .expect("module runtime")
-                .transition(module.id(), None, error, None)
-        };
-        drop(retired);
-    }
-
-    pub fn publish(
-        &self,
+impl ActiveModule {
+    pub(crate) fn from_manifest(
         manifest: ValidatedManifest,
         generation: u64,
         process: &ModuleProcess,
         port: u16,
         local_proxy_key_len: usize,
-    ) -> Result<(), String> {
+    ) -> Result<Self, String> {
         let (id, contributions) = manifest.into_parts();
-        let mut module = ActiveModule {
+        let mut module = Self {
             id: Arc::from(id),
             generation,
             connection: process.connection(),
             data_endpoint: process.data_endpoint.clone(),
+            disconnected: process.disconnected(),
+            installed: None,
             hooks: BTreeSet::new(),
             catalog: false,
             panels: BTreeMap::new(),
@@ -298,6 +295,103 @@ impl ModuleRegistry {
                 }
             }
         }
+        Ok(module)
+    }
+
+    pub(crate) fn attach(&mut self, artifact: Artifact, process: ModuleProcess) {
+        self.installed = Some(InstalledV3 {
+            artifact,
+            process: Mutex::new(Some(process)),
+        });
+    }
+
+    pub(crate) fn take_process(&self) -> Option<ModuleProcess> {
+        self.installed
+            .as_ref()?
+            .process
+            .lock()
+            .expect("module process")
+            .take()
+    }
+}
+
+impl ModuleRegistry {
+    pub(crate) fn configure_v3(
+        &self,
+        active: &Arc<ActiveModule>,
+        rolled_back_from: Option<String>,
+        save: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let id = &active.id;
+        self.probes.publish(&self.slots, id, |slots| {
+            let mut slot = slots[id].lock().expect("module runtime");
+            if slot.protocol == Some(Protocol::V2) || slot.runtime.is_some() {
+                return Err("module_busy");
+            }
+            let disconnected = active.disconnected.borrow();
+            if *disconnected {
+                return Err("module_stopped");
+            }
+            save()?;
+            slot.transition(
+                id,
+                Some(Runtime::V3(active.clone())),
+                None,
+                rolled_back_from,
+            );
+            Ok(())
+        })
+    }
+
+    pub(crate) fn official(&self, module: Module) -> &Mutex<Slot> {
+        &self.official[&module]
+    }
+
+    pub(crate) fn official_snapshot(&self) -> [Status; Module::ALL.len()] {
+        let _slots = self.slots.lock().expect("module registry");
+        Module::ALL.map(|module| {
+            let mut slot = self.official(module).lock().expect("module runtime");
+            slot.refresh(module);
+            Status {
+                active: slot.runtime.is_some(),
+                v3: slot.protocol == Some(Protocol::V3)
+                    || matches!(slot.runtime, Some(Runtime::V3(_))),
+                artifact: slot.runtime.as_ref().and_then(Runtime::artifact).cloned(),
+                error: slot.error,
+                rolled_back_from: slot.rolled_back_from.clone(),
+                draining: slot.draining(),
+            }
+        })
+    }
+
+    pub(crate) fn running(&self, module: Module) -> Selection {
+        let mut slot = self.probes.read_slot(self.official(module), module.id());
+        slot.refresh(module);
+        Selection {
+            protocol: slot.protocol,
+            runtime: slot.runtime.clone(),
+            error: slot.error,
+        }
+    }
+
+    pub(crate) fn clear(&self, module: Module, error: Option<&'static str>) -> Option<Runtime> {
+        let _slots = self.slots.lock().expect("module registry");
+        self.official(module)
+            .lock()
+            .expect("module runtime")
+            .transition(module.id(), None, error, None)
+    }
+
+    pub fn publish(
+        &self,
+        manifest: ValidatedManifest,
+        generation: u64,
+        process: &ModuleProcess,
+        port: u16,
+        local_proxy_key_len: usize,
+    ) -> Result<(), String> {
+        let module =
+            ActiveModule::from_manifest(manifest, generation, process, port, local_proxy_key_len)?;
         let id = module.id.clone();
         let _saved = if let Some(official) = Module::ALL
             .into_iter()
@@ -373,7 +467,8 @@ impl ModuleRegistry {
             {
                 return;
             }
-            let retired = slot.transition(id, None, None, None);
+            let error = (slot.protocol == Some(Protocol::V3)).then_some("module_stopped");
+            let retired = slot.transition(id, None, error, None);
             drop(slot);
             if !Module::ALL.iter().any(|module| module.id() == id) {
                 slots.remove(id);

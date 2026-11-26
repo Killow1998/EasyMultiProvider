@@ -10,6 +10,7 @@ mod e2e {
     mod management;
     mod migration;
     mod modules;
+    mod modules_v3;
     #[cfg(target_os = "linux")]
     mod native;
     mod streams;

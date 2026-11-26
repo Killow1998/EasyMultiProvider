@@ -18,7 +18,17 @@ pub(crate) struct Install {
     pub(super) artifact: Option<Artifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) previous: Option<Artifact>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    by_host_api: BTreeMap<String, Artifacts>,
     pub(crate) enabled: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct Artifacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) artifact: Option<Artifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) previous: Option<Artifact>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -80,12 +90,22 @@ impl Install {
         ]
     }
 
+    pub(super) fn v3(&self) -> Option<&Artifacts> {
+        self.by_host_api.get("3")
+    }
+
     fn retains(&self, digest: &str) -> bool {
         self.start_candidates()
             .into_iter()
             .flatten()
             .any(|candidate| candidate == digest)
             || self.versions.values().any(|value| value == digest)
+            || self.by_host_api.values().any(|artifacts| {
+                [&artifacts.artifact, &artifacts.previous]
+                    .into_iter()
+                    .flatten()
+                    .any(|artifact| artifact.digest == digest)
+            })
     }
 }
 
@@ -106,6 +126,10 @@ impl Packages {
 
     pub(super) fn new(root: PathBuf) -> Self {
         Self { root }
+    }
+
+    pub(super) fn v3_state_dir(&self, id: &str) -> PathBuf {
+        self.root.join("api3").join(id)
     }
 
     pub(super) fn load(&self) -> Result<Option<Installs>, &'static str> {
@@ -136,6 +160,13 @@ impl Packages {
         emp_state::filesystem::create_private_directory(&self.root)
             .map_err(|_| "module_directory_unavailable")?;
         for &(module, bytes, digest) in payload {
+            if saved
+                .get(&module)
+                .and_then(Install::v3)
+                .is_some_and(|record| record.artifact.is_some())
+            {
+                continue;
+            }
             let configured = match module {
                 Module::Decision => {
                     config["decision_provider"]
@@ -156,8 +187,8 @@ impl Packages {
             if !configured && !saved.get(&module).is_some_and(|install| install.enabled) {
                 continue;
             }
-            let path = self.root.join(Self::filename(module, digest));
-            if self.verified_path(module, digest).is_err() {
+            let path = self.root.join(Self::filename(module.id(), digest));
+            if self.verified_path(module.id(), digest).is_err() {
                 emp_state::filesystem::atomic_write_private_state(&path, bytes)
                     .map_err(|_| "module_directory_unavailable")?;
                 #[cfg(unix)]
@@ -252,8 +283,8 @@ impl Packages {
         {
             return Ok(None);
         }
-        if self.verified_path(module, &digest).is_err() {
-            let path = self.root.join(Self::filename(module, &digest));
+        if self.verified_path(module.id(), &digest).is_err() {
+            let path = self.root.join(Self::filename(module.id(), &digest));
             if path.exists() {
                 fs::remove_file(&path).map_err(|_| "module_directory_unavailable")?;
             }
@@ -265,19 +296,15 @@ impl Packages {
         }))
     }
 
-    fn filename(module: Module, digest: &str) -> String {
-        format!("{}-{digest}{}", module.id(), std::env::consts::EXE_SUFFIX)
+    fn filename(id: &str, digest: &str) -> String {
+        format!("{id}-{digest}{}", std::env::consts::EXE_SUFFIX)
     }
 
-    pub(super) fn verified_path(
-        &self,
-        module: Module,
-        digest: &str,
-    ) -> Result<PathBuf, &'static str> {
+    pub(super) fn verified_path(&self, id: &str, digest: &str) -> Result<PathBuf, &'static str> {
         if !is_artifact_digest(digest) {
             return Err("module_checksum_failed");
         }
-        let path = self.root.join(Self::filename(module, digest));
+        let path = self.root.join(Self::filename(id, digest));
         let metadata = path
             .symlink_metadata()
             .map_err(|_| "module_not_installed")?;

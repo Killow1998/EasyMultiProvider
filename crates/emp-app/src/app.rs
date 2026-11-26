@@ -1,4 +1,5 @@
 use crate::error::AppError;
+use crate::server::transport::HttpListener;
 use crate::services::accounts::AccountState;
 use crate::services::activity::ActivityService;
 use crate::services::configuration::{ConfigurationState, load_server_configuration};
@@ -11,7 +12,10 @@ use emp_state::official_registry::RegistrySource;
 use emp_transport::{
     HttpClientPolicy, ProxyEnvironment, ProxyPolicy, RequestLimitsConfig, TimeoutPolicy,
 };
-use std::path::Path;
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::Path,
+};
 use tokio::runtime::Builder as RuntimeBuilder;
 
 use crate::http::auth::BootstrapToken;
@@ -110,12 +114,13 @@ pub(crate) struct TransportState {
 }
 
 pub(crate) struct BackendSources {
+    pub(crate) listen: (IpAddr, u16),
     pub(crate) external_key: bool,
     pub(crate) official_models: RegistrySource,
 }
 
 impl BackendState {
-    pub(crate) fn new(
+    pub(crate) fn open(
         config_path: &Path,
         codex_binary: &str,
         native_auth_path: PathBuf,
@@ -123,7 +128,7 @@ impl BackendState {
         diagnostics: Arc<Diagnostics>,
         updating: crate::services::modules::Startup,
         sources: BackendSources,
-    ) -> Result<Self, AppError> {
+    ) -> Result<(Self, HttpListener, HttpListener, SocketAddr), AppError> {
         crate::startup_recovery::check_pending(config_path)?;
         let mut config = load_server_configuration(config_path, sources.official_models)?;
         let state_root = config_path
@@ -192,13 +197,26 @@ impl BackendState {
             Arc::new(crate::services::management_events::ManagementEvents::default());
         let gateway_path = state_root.join("gateway-clients.json");
         let gateway_clients = crate::modules::GatewayClientsHandle::open(gateway_path, &vault);
-        let modules = crate::services::modules::Modules::open(
-            state_root.join("modules"),
+        let modules = crate::services::modules::Modules::open(state_root.join("modules"));
+        let gateway_key = emp_state::gateway_key::load_or_create(&state_root.join("gateway-key"))?;
+        let (host, port) = sources.listen;
+        let (listener, local_addr) = HttpListener::bind(host, port)?;
+        let (callbacks, callback_addr) = HttpListener::bind(Ipv4Addr::LOCALHOST.into(), 0)?;
+        let modules = modules.activate(
             updating,
             &config,
             gateway_clients,
+            Some(crate::services::modules::V3Host::new(
+                runtime.handle().clone(),
+                local_addr.port(),
+                callback_addr
+                    .port()
+                    .try_into()
+                    .expect("bound callback port"),
+                gateway_key.len(),
+            )),
         )?;
-        Ok(Self {
+        let backend = Self {
             history_summaries: Default::default(),
             modules: Arc::new(modules),
             aero_callers: Default::default(),
@@ -207,7 +225,7 @@ impl BackendState {
                 &vault,
                 &config,
             ),
-            gateway_key: emp_state::gateway_key::load_or_create(&state_root.join("gateway-key"))?,
+            gateway_key,
             claude_turns: Default::default(),
             usage: crate::services::usage::UsageState::new(
                 &state_root,
@@ -254,6 +272,7 @@ impl BackendState {
             ),
             management_events,
             integration: IntegrationState::new(integration, codex_home, codex_binary),
-        })
+        };
+        Ok((backend, listener, callbacks, local_addr))
     }
 }
