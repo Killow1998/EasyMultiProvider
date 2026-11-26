@@ -232,6 +232,11 @@ fn decision_probe_rejects_a_success_plan_without_an_endpoint() {
 }
 
 #[test]
+fn decision_probe_rejects_positional_success_plans() {
+    assert_decision_fallback("decision-positional-probe");
+}
+
+#[test]
 fn decision_probe_rejects_positional_discovery_replies() {
     assert_decision_fallback("decision-discovery-array");
 }
@@ -376,6 +381,11 @@ fn timed_out_decision_plan_returns_module_unresponsive() {
 #[test]
 fn invalid_and_closed_decision_plan_replies_have_distinct_errors() {
     for (mode, default, code) in [
+        (
+            Some("decision-positional"),
+            "second",
+            "invalid_module_reply",
+        ),
         (
             Some("decision-invalid-reply"),
             "second",

@@ -1461,24 +1461,6 @@ fn m02_aggregate_api2_and_api3_enforce_the_same_routing_contract() {
         );
         routes.assert_idle();
 
-        routes.first.configure(
-            429,
-            "application/json",
-            br#"{"error":{"code":"rate_limit_exceeded","message":"fixture rate limit"}}"#,
-        );
-        let limited = aggregate_request(&emp, "probe", "cooled", "window");
-        assert_eq!(limited.status, 429, "{}", limited.text());
-        assert_aggregate_account(&routes, "a");
-        routes
-            .first
-            .reply_json(&json!({"id":"resp-first","object":"response",
-            "status":"completed","model":"upstream-model","output":[]}));
-        assert_ok(
-            &aggregate_request(&emp, "probe", "cooled", "window"),
-            "first",
-        );
-        assert_aggregate_account(&routes, "b");
-
         assert_eq!(emp.active(module), pid);
         if let Some((_, starts)) = &api3 {
             emp.assert_not_running(&api2);
@@ -1504,6 +1486,35 @@ fn m02_aggregate_api2_and_api3_enforce_the_same_routing_contract() {
         emp.active(module);
         assert_ok(
             &aggregate_request(&emp, "rotate", "thread-b", "window-3"),
+            "first",
+        );
+        assert_aggregate_account(&routes, "b");
+
+        for (session, account) in [
+            ("session-a", "a"),
+            ("session-b", "b"),
+            ("session-a", "a"),
+            ("session-b", "b"),
+        ] {
+            let reply = routed(&emp, SHARED_GATEWAY_KEY, "auto/rotate", session);
+            assert_ok(&reply, "first");
+            assert_aggregate_account(&routes, account);
+        }
+
+        routes.first.configure(
+            429,
+            "application/json",
+            br#"{"error":{"code":"rate_limit_exceeded","message":"fixture rate limit"}}"#,
+        );
+        let limited = aggregate_request(&emp, "probe", "cooled", "window");
+        assert_eq!(limited.status, 429, "{}", limited.text());
+        assert_aggregate_account(&routes, "a");
+        routes
+            .first
+            .reply_json(&json!({"id":"resp-first","object":"response",
+            "status":"completed","model":"upstream-model","output":[]}));
+        assert_ok(
+            &aggregate_request(&emp, "probe", "cooled", "window"),
             "first",
         );
         assert_aggregate_account(&routes, "b");

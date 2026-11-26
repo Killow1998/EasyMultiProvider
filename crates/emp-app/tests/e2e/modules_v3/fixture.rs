@@ -326,7 +326,8 @@ async fn serve_plans(
                     .iter()
                     .map(|candidate| &candidate["id"])
                     .collect();
-                let ids = if ids == [&json!("probe/model")] {
+                let is_probe = ids == [&json!("probe/model")];
+                let ids = if is_probe {
                     json!(["probe/model"])
                 } else {
                     assert_eq!(
@@ -349,7 +350,14 @@ async fn serve_plans(
                         _ => json!(["second/model"]),
                     }
                 };
-                Some(json!({"Ok":{"candidate_ids":ids,"rotate":false}}))
+                if matches!(
+                    (mode, is_probe),
+                    ("aggregate-positional-probe", true) | ("aggregate-positional", false)
+                ) {
+                    Some(json!({"Ok":[ids,false]}))
+                } else {
+                    Some(json!({"Ok":{"candidate_ids":ids,"rotate":false}}))
+                }
             }
             READ_PANEL if *params == json!({"entry":"decision-settings.js"}) => match mode {
                 "decision-panel" => Some(json!(DECISION_PANEL_SOURCE)),
@@ -404,12 +412,21 @@ async fn serve_plans(
                             "model":{"default":if is_probe {"decision-probe-model"} else {"decision-model"}},
                             "headers":params["context"]
                         }});
-                        if mode != "decision-api2-reply"
-                            && (is_probe || mode != "decision-invalid-reply")
-                        {
-                            plan["Ok"]["endpoint"] = json!(endpoint);
+                        if matches!(
+                            (mode, is_probe),
+                            ("decision-positional-probe", true) | ("decision-positional", false)
+                        ) {
+                            let plan = &plan["Ok"];
+                            Some(json!({"Ok":[plan["provider"],plan["protocol"],
+                                plan["model"],plan["headers"],endpoint]}))
+                        } else {
+                            if mode != "decision-api2-reply"
+                                && (is_probe || mode != "decision-invalid-reply")
+                            {
+                                plan["Ok"]["endpoint"] = json!(endpoint);
+                            }
+                            Some(plan)
                         }
-                        Some(plan)
                     }
                 }
             }

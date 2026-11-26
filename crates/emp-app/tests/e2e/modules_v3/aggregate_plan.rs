@@ -8,6 +8,7 @@ fn aggregate_v3_resolves_only_declared_plans_with_known_distinct_owners() {
         ("aggregate-unknown", Some("auto/probe")),
         ("aggregate-duplicate-owner", Some("auto/probe")),
         ("aggregate-empty", Some("auto/probe")),
+        ("aggregate-positional", Some("auto/probe")),
         (
             "aggregate-undeclared",
             Some("auto/probe: Aggregate Routing is disabled"),
@@ -72,4 +73,21 @@ fn aggregate_v3_resolves_only_declared_plans_with_known_distinct_owners() {
         upstream.assert_idle();
         emp.stop();
     }
+}
+
+#[test]
+fn aggregate_probe_rejects_positional_success_plans() {
+    let workspace = Workspace::new();
+    let artifact = v3(&workspace, "aggregate", "aggregate-positional-probe");
+    save(
+        &workspace,
+        &json!({"aggregate":install(None, Some(&artifact))}),
+    );
+    let side = sideband();
+    let emp = start(&workspace, &side, None, None);
+    let _started = Observation::next(&side, &deadline());
+    let active = status(&emp, "aggregate");
+    assert_eq!(active["active"], false, "{active}");
+    assert_eq!(active["error"], "incompatible_module", "{active}");
+    emp.stop();
 }

@@ -88,13 +88,20 @@ impl Request {
 
 impl BindingPlan<usize> {
     pub fn resolve_ids(self, ids: &[String]) -> Option<BindingPlan> {
-        let candidate_ids = self
-            .candidate_ids
-            .into_iter()
-            .map(|id| ids.get(id).cloned())
-            .collect::<Option<_>>()?;
+        self.map_ids(|id| ids.get(id).cloned())
+    }
+
+    pub fn take_ids(self, ids: &mut [Option<String>]) -> Option<BindingPlan> {
+        self.map_ids(|id| ids.get_mut(id)?.take())
+    }
+
+    fn map_ids(self, resolve: impl FnMut(usize) -> Option<String>) -> Option<BindingPlan> {
         Some(BindingPlan {
-            candidate_ids,
+            candidate_ids: self
+                .candidate_ids
+                .into_iter()
+                .map(resolve)
+                .collect::<Option<_>>()?,
             rotate: self.rotate,
         })
     }

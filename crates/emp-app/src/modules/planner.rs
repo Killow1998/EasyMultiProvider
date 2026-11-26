@@ -55,6 +55,13 @@ pub(super) fn call<T: DeserializeOwned>(
     let params = serde_json::to_value(input).expect("module plan input");
     let reply = reply_object(peer.call(method, params, PLAN_TIMEOUT)?)
         .map_err(|_| CallError::InvalidFrame)?;
+    if reply.len() == 1
+        && reply
+            .get("Ok")
+            .is_some_and(|plan| !matches!(plan, Value::Object(_) | Value::Null))
+    {
+        return Err(CallError::InvalidFrame);
+    }
     serde_json::from_value(Value::Object(reply)).map_err(|_| CallError::InvalidFrame)
 }
 

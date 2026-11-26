@@ -166,8 +166,9 @@ impl V2Handle {
         input: emp_modules::aggregate_plan::Request,
     ) -> Result<Result<emp_modules::aggregate_plan::BindingPlan, String>, String> {
         let (request, ids) = input.into_indexed();
+        let mut ids: Vec<_> = ids.into_iter().map(Some).collect();
         self.call_typed::<emp_modules::aggregate::BindingPlan>(Command::Aggregate { request })?
-            .resolve_ids(&ids)
+            .take_ids(&mut ids)
             .map(Ok)
             .ok_or_else(|| "invalid_module_reply".into())
     }
