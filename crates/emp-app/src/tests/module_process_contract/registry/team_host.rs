@@ -154,8 +154,12 @@ fn save(view: &Value, token: &str) -> Value {
 }
 
 fn payload(account: &str) -> SharePayload {
+    payload_until(account, 4_102_444_800)
+}
+
+fn payload_until(account: &str, expires_at: i64) -> SharePayload {
     let claims =
-        json!({"exp":4_102_444_800_i64,"https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}});
+        json!({"exp":expires_at,"https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}});
     SharePayload {
         provider: json!({"id":NATIVE_SHARE,"name":"Native","auth_mode":"codex_subscription"}),
         models: Vec::new(),
@@ -166,7 +170,7 @@ fn payload(account: &str) -> SharePayload {
             ),
             id_token: None,
             account_id: account.into(),
-            expires_at: 4_102_444_800,
+            expires_at,
             plan: Some("pro".into()),
         }),
     }
@@ -291,15 +295,21 @@ fn shared_apply_rolls_back_config_credentials_and_profile() {
         let original = paths.each_ref().map(|path| fs::read(path).unwrap());
         let mut request = apply(&view);
         upsert(&mut request, SHARE, "changed", 2);
-        upsert(&mut request, OTHER, "blocked", 1);
-        let blocked = auth_path(root, OTHER).with_file_name("config.toml");
-        fs::create_dir_all(&blocked).unwrap();
+        upsert(&mut request, OTHER, "added", 1);
         let device = root.join("state/team-device-id");
         fs::remove_file(&device).unwrap();
         for prior in [None, Some(b"prior device file".as_slice())] {
             if let Some(bytes) = prior {
                 fs::write(&device, bytes).unwrap();
             }
+            server
+                .state
+                .backend
+                .modules
+                .registry
+                .probes
+                .fail_team_commit
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             error(
                 &call(&peer, CREDENTIALS_APPLY, request.clone()).await,
                 "workspace_local_storage_unavailable",
@@ -315,7 +325,6 @@ fn shared_apply_rolls_back_config_credentials_and_profile() {
             assert_eq!(read(&peer).await, view);
             assert!(!auth_path(root, OTHER).exists());
         }
-        fs::remove_dir(&blocked).unwrap();
         let reply = call(&peer, CREDENTIALS_APPLY, request).await;
         let committed = read(&peer).await;
         assert_ne!(committed["revision"], view["revision"]);
@@ -392,12 +401,26 @@ fn legacy_share_can_be_revoked_with_another_change() {
     let dir = fixture_dir().unwrap();
     install(dir.path());
     let id = format!("team-{SHARE}");
+    let elsewhere = format!("team-{DEVICE}");
     super::seed_team_profile(
         dir.path(),
-        json!({(&id):{
-            "workspace":WORKSPACE,"share":SHARE,"version":1,"available":true
-        }}),
+        json!({
+            (&id):{"workspace":WORKSPACE,"share":SHARE,"version":1,"available":true},
+            (&elsewhere):{"workspace":MEMBER,"share":DEVICE,"version":1,"available":true}
+        }),
     );
+    let provider = |id: &str| {
+        json!({"id":id,"name":id,"base_url":"http://127.0.0.1:1/v1",
+        "protocol":"chat_completions","auth_mode":"api_key","api_key":"legacy"})
+    };
+    let model = |id: &str| json!({"id":format!("{id}/model"),"provider":id,"upstream_id":"model","enabled":true});
+    fs::write(
+        dir.path().join("config.json"),
+        json!({"account_store_path":dir.path().join("accounts"),
+            "providers":[provider(&id),provider(&elsewhere)],"models":[model(&id),model(&elsewhere)]})
+        .to_string(),
+    )
+    .unwrap();
     with_runtime_fixture(dir, async |server, root| {
         let peer = &active(server).connection;
         let first = read(peer).await;
@@ -412,36 +435,108 @@ fn legacy_share_can_be_revoked_with_another_change() {
         assert_eq!(reply["value"]["profile_revision"], after["revision"]);
         assert!(after["profile"]["imported"].get(&id).is_none());
         assert_eq!(
+            after["profile"]["imported"][&elsewhere],
+            first["profile"]["imported"][&elsewhere]
+        );
+        assert_eq!(
             after["profile"]["imported"][format!("team-{OTHER}")]["version"],
             1
         );
         assert!(auth_path(root, OTHER).is_file());
+        let config: Value =
+            serde_json::from_slice(&fs::read(root.join("config.json")).unwrap()).unwrap();
+        let ids = |key: &str| {
+            config[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("providers"), [elsewhere.as_str()]);
+        assert_eq!(ids("models"), [format!("{elsewhere}/model")]);
     });
+}
+
+/// Keeps the generated catalog read-only until dropped, so a failing test still cleans up.
+struct ReadOnlyCatalog {
+    file: PathBuf,
+    directory: PathBuf,
+}
+
+impl ReadOnlyCatalog {
+    fn new(path: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = path.parent().unwrap().to_owned();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+        Self {
+            file: path.to_owned(),
+            directory,
+        }
+    }
+}
+
+impl Drop for ReadOnlyCatalog {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.directory, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&self.file, fs::Permissions::from_mode(0o600));
+    }
 }
 
 #[test]
 fn unchanged_apply_retries_catalog_publication() {
     fixture(async |server, _| {
-        let path = crate::services::catalog::generated_catalog_path(&server.state);
-        fs::create_dir_all(&path).unwrap();
         let peer = &active(server).connection;
+        let path = crate::services::catalog::generated_catalog_path(&server.state);
+        let mut first = apply(&read(peer).await);
+        upsert(&mut first, SHARE, "first", 1);
+        assert_eq!(
+            call(peer, CREDENTIALS_APPLY, first).await["value"]["catalog_published"],
+            true
+        );
+        let stale = json!({"stale":true}).to_string();
+        fs::write(&path, &stale).unwrap();
+        let read_only = ReadOnlyCatalog::new(&path);
         let mut request = apply(&read(peer).await);
-        upsert(&mut request, SHARE, "shared", 1);
+        upsert(&mut request, OTHER, "second", 1);
         let receipt = call(peer, CREDENTIALS_APPLY, request).await;
         assert_eq!(receipt["value"]["catalog_published"], false);
         let committed = read(peer).await;
         assert_eq!(receipt["value"]["profile_revision"], committed["revision"]);
+        crate::services::catalog::forget_pending_catalog_publication(&server.state);
         let mut retry = apply(&committed);
-        upsert(&mut retry, SHARE, "shared", 1);
+        upsert(&mut retry, OTHER, "second", 1);
         assert_eq!(call(peer, CREDENTIALS_APPLY, retry.clone()).await, receipt);
-        fs::remove_dir(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), stale);
+        drop(read_only);
         let published = call(peer, CREDENTIALS_APPLY, retry).await;
         assert_eq!(published["value"]["catalog_published"], true);
         assert_eq!(
             published["value"]["profile_revision"],
             committed["revision"]
         );
-        assert!(path.is_file());
+        assert_ne!(fs::read_to_string(&path).unwrap(), stale);
+    });
+}
+
+#[test]
+fn replayed_older_version_conflicts_before_subscription_expiry() {
+    fixture(async |server, _| {
+        let peer = &active(server).connection;
+        let mut current = apply(&read(peer).await);
+        upsert(&mut current, SHARE, "current", 2);
+        assert!(call(peer, CREDENTIALS_APPLY, current).await["value"].is_object());
+        let installed = read(peer).await;
+        let mut replay = apply(&installed);
+        replay["changes"] = json!([{"change":"upsert","share_ref":SHARE,"version":1,
+            "owner":"Owner current","payload":payload_until("current", 1_000_000_000)}]);
+        error(
+            &call(peer, CREDENTIALS_APPLY, replay).await,
+            "workspace_share_version_conflict",
+        );
+        assert_eq!(read(peer).await, installed);
     });
 }
 

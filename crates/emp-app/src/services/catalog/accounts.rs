@@ -10,8 +10,9 @@ mod refresh_state;
 mod worker;
 
 pub(super) use pipeline::catalog_headers;
-pub(crate) use pipeline::publish_pending_catalog;
-use pipeline::{FetchAndPersistOutcome, PersistError, RefreshSource, fetch_and_persist};
+use pipeline::{
+    FetchAndPersistOutcome, PersistError, RefreshSource, fetch_and_persist, publish_pending_catalog,
+};
 use refresh_state::CatalogRefreshState;
 pub(crate) use worker::run_refresh_worker;
 

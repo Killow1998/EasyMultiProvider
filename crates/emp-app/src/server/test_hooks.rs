@@ -45,6 +45,10 @@ mod implementation {
             save()
         }
 
+        pub(crate) fn team_commit_fails(&self) -> bool {
+            false
+        }
+
         pub(crate) fn after_first_hook(&self) {}
 
         pub(crate) fn revoke(&self, revoke: impl FnOnce()) {
@@ -282,6 +286,7 @@ mod implementation {
         pub(crate) before_install_save: Mutex<Option<OutputProbe>>,
         pub(crate) after_install_save: Mutex<Option<OutputProbe>>,
         pub(crate) fail_after_install_save: AtomicBool,
+        pub(crate) fail_team_commit: AtomicBool,
         pub(crate) aero_slot_contended: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) changes_contended: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) after_first_hook: Mutex<Option<OutputProbe>>,
@@ -335,6 +340,12 @@ mod implementation {
                 }
                 result => result,
             }
+        }
+
+        /// `fail_team_commit` fails one shared-credential commit after credentials, the profile
+        /// and the device file are all written, so the whole file transaction must roll back.
+        pub(crate) fn team_commit_fails(&self) -> bool {
+            self.fail_team_commit.swap(false, Ordering::SeqCst)
         }
 
         pub(crate) fn after_first_hook(&self) {

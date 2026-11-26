@@ -341,7 +341,7 @@ pub(super) fn managed_account_catalog_path(
     Some(expected.parent()?.join("models_cache.json"))
 }
 
-pub(crate) fn publish_pending_catalog(state: &ServerState) -> Result<(), ()> {
+pub(super) fn publish_pending_catalog(state: &ServerState) -> Result<(), ()> {
     let path = super::generated_catalog_path(state);
     if !state.catalog.refresh.catalog_publication_pending() && path.is_file() {
         return Ok(());

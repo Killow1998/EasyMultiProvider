@@ -10,9 +10,10 @@ mod provider_models;
 mod selection;
 mod sources;
 mod validation;
-pub(crate) use accounts::publish_pending_catalog;
 #[cfg(all(test, unix))]
-pub(crate) use accounts::tests::assert_subscription_refresh_receipt;
+pub(crate) use accounts::tests::{
+    assert_subscription_refresh_receipt, forget_pending_catalog_publication,
+};
 pub(crate) use accounts::{
     CatalogRefreshError, CatalogState, account_source_changed, refresh_catalog,
     refresh_subscription, request_refresh, run_refresh_worker, stop_refresh_worker,

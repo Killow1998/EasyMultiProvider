@@ -156,8 +156,14 @@ impl TeamState {
             emp_state::config::preserve_service_route_names(&config, &mut updated);
             emp_state::config::validate_service_names(&config, &updated)
                 .map_err(|_| Failure(409, "workspace_service_name_conflict".into()))?;
-            self.profile
-                .apply_sync(&mut config, &updated, &legacy_paths, credentials, store)?;
+            self.profile.apply_sync(
+                &mut config,
+                &updated,
+                &legacy_paths,
+                credentials,
+                store,
+                &state.backend.modules.registry.probes,
+            )?;
             drop(config);
             after_commit(state, CommittedChange::Team).map_err(|_| Failure::unavailable())?;
         }

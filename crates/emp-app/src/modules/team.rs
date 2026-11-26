@@ -239,6 +239,7 @@ impl Profile {
         legacy_paths: &[PathBuf],
         credentials: Vec<(PathBuf, Value)>,
         store: Store,
+        probes: &crate::server::ModuleHooks,
     ) -> Result<()> {
         let vault = config.vault();
         config
@@ -246,8 +247,11 @@ impl Profile {
                 for path in legacy_paths {
                     remove_private_file(files, path)?;
                 }
-                self.write_transactional(vault, files, &store)?;
                 persist(vault, files, credentials)?;
+                self.write_transactional(vault, files, &store)?;
+                if probes.team_commit_fails() {
+                    return Err(FilesystemError::ManagedFileUnavailable.into());
+                }
                 Ok::<_, ConfigError>(())
             })
             .map_err(|_| Failure::unavailable())?;

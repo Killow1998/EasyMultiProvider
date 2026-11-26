@@ -10,7 +10,7 @@ use emp_modules::team_host::{
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl Store {
     fn shared_authorization(&self) -> Option<[&Value; 6]> {
@@ -148,11 +148,16 @@ impl Profile {
         let workspace = session.workspace();
         let mut updated = config.clone();
         let cleanup_legacy = !request.changes.is_empty();
-        let legacy_paths = if cleanup_legacy {
-            super::remove_team_entries(&settings.config_path, &mut updated, &old.imported, false)?
-        } else {
-            Vec::new()
-        };
+        let legacy: BTreeMap<_, _> = old
+            .imported
+            .iter()
+            .filter(|(_, record)| {
+                cleanup_legacy && record.expires_at.is_none() && record.workspace == workspace
+            })
+            .map(|(id, record)| (id.clone(), record.clone()))
+            .collect();
+        let legacy_paths =
+            super::remove_team_entries(&settings.config_path, &mut updated, &legacy, false)?;
         let imported = &mut next.imported;
         let native =
             crate::services::accounts::native_auth_document(&state.backend.codex.auth_path);
@@ -191,6 +196,7 @@ impl Profile {
                         return Err(Failure(502, "invalid_workspace_share".into()));
                     }
                     let previous = previous.filter(|record| record.expires_at.is_some());
+                    subscriptions::check_share(previous, workspace, &share_ref, Some(version))?;
                     if updated["accounts"]
                         .as_array()
                         .expect("normalized accounts")
@@ -221,9 +227,7 @@ impl Profile {
                     let duplicates_native = native
                         .as_ref()
                         .is_some_and(|native| emp_state::same_account_auth(native, &document));
-                    if duplicates_native {
-                        subscriptions::check_share(previous, workspace, &share.id, Some(version))?;
-                    } else {
+                    if !duplicates_native {
                         subscriptions::stage(
                             state,
                             &mut updated,
@@ -238,9 +242,7 @@ impl Profile {
                 }
             }
         }
-        if cleanup_legacy {
-            imported.retain(|_, record| record.expires_at.is_some());
-        }
+        imported.retain(|id, record| record.expires_at.is_some() || !legacy.contains_key(id));
         if next.session.is_none() && imported.values().any(|record| record.available) {
             return Err(Failure(409, "workspace_profile_shares_mismatch".into()));
         }
@@ -255,7 +257,14 @@ impl Profile {
             || !credentials.is_empty();
         if changed {
             next.check_size()?;
-            self.apply_sync(&mut config, &updated, &legacy_paths, credentials, next)?;
+            self.apply_sync(
+                &mut config,
+                &updated,
+                &legacy_paths,
+                credentials,
+                next,
+                &state.backend.modules.registry.probes,
+            )?;
         }
         let config_revision = revision(&*config);
         drop(config);
@@ -268,7 +277,7 @@ impl Profile {
             catalog_published: if changed {
                 after_commit(state, CommittedChange::Team).is_ok()
             } else {
-                crate::services::catalog::publish_pending_catalog(state).is_ok()
+                crate::services::catalog::refresh_catalog(state).is_ok()
             },
         })
     }

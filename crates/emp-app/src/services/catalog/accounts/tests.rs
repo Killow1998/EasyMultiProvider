@@ -283,3 +283,8 @@ pub(crate) fn assert_subscription_refresh_receipt(records: &[serde_json::Value])
         1,
     );
 }
+
+/// Drop the in-memory pending flag, as a Core restart would.
+pub(crate) fn forget_pending_catalog_publication(state: &crate::app::ServerState) {
+    state.catalog.refresh.catalog_publication_succeeded();
+}
