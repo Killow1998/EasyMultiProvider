@@ -129,7 +129,7 @@ impl ModuleTarget {
                         .and_then(|methods| methods.get(route.method))
                         .filter(|route| route.public)
                         .cloned()
-                        .ok_or(EntryError::NotFound)?;
+                        .ok_or(EntryError::MODULE_DISABLED)?;
                     Ok(Some(Self::Public {
                         route: declared,
                         module,
