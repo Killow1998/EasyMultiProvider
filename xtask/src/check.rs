@@ -343,6 +343,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_v2_imports_reports_every_violating_line() {
+        let path = "crates/emp-app/src/modules/probe.rs";
+        let source = "use emp_modules::manifest;\nuse emp_modules::Module;\nfn ok() {}\njson!(emp_modules::team);\n";
+        let mut errors = Vec::new();
+        legacy_v2_imports::check(path, source, &mut errors).unwrap();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].starts_with(&format!("[legacy-v2-imports] {path}:2:")));
+        assert!(errors[1].starts_with(&format!("[legacy-v2-imports] {path}:4:")));
+    }
+
+    #[test]
     fn legacy_v2_imports_requires_explicit_sdk_permissions() {
         let app = "crates/emp-app/src/modules/probe.rs";
         let module = "crates/emp-app/src/services/modules.rs";
@@ -358,6 +369,13 @@ mod tests {
             (app, "use emp_modules::unknown;"),
             (app, "use emp_modules::{manifest, worker};"),
             (app, "emit!(use emp_modules::{manifest worker});"),
+            (
+                app,
+                "emit!(use emp_modules::{manifest::ModuleManifest worker});",
+            ),
+            (app, "use emp_modules::{manifest::{ModuleManifest} worker};"),
+            (root, "pub fn old_runner() -> impl Copy { worker }"),
+            (root, "fn enabled(team: bool) -> bool { true }"),
             (
                 app,
                 "use {::emp_modules::legacy_v2::Hello, std::fmt::Debug};",
@@ -416,7 +434,7 @@ mod tests {
             (app, "use super::modules::*;"),
             (app, "json!(legacy_v2);"),
             (module, "use emp_modules::{Module, manifest};"),
-            (root, "fn enabled(team: bool) -> bool { team }"),
+            (app, "use emp_modules::{manifest::*, peer::Peer as P};"),
             (
                 "crates/emp-mod-decision/src/main.rs",
                 "pub use emp_modules::legacy_v2::*;",

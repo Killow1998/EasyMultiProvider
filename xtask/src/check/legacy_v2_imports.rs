@@ -2,7 +2,8 @@
 //! 每个 `emp_modules` 后必须是 `::` 加许可名称，或仅含许可名称的导入组。
 //! MODULE_FILES 额外允许 Module，旧实现和 LEGACY_FILES 整文件豁免。
 //! SDK 的 legacy_v2 实现之外，禁止 legacy_v2、经 crate/self/super 引用的旧根名称及相对根通配导入。
-//! SDK lib.rs 中的旧根名称只允许用于登记重导出，普通函数的具名参数及作为整个函数体的单名参数引用除外。
+//! SDK lib.rs 中的旧根名称只允许出现在登记的模块声明和重导出里；局部变量或参数同名也报错，请改名。
+//! 导入组的每个成员必须是完整路径：名称、`名称 as 别名`，或以 `::` 连接的路径（可以 `{...}` 或 `*` 结尾），多余 token 报错。
 //! 使用显式路径和命名导入，保留 SDK 根的登记模块声明和重导出。检查不跟踪名称绑定或生成的代码。
 
 use super::Result;
@@ -111,14 +112,26 @@ fn allowed_path(tokens: &[TokenTree], module_allowed: bool) -> bool {
         [TokenTree::Group(group), ..] if group.delimiter() == Delimiter::Brace => {
             let tokens: Vec<_> = group.stream().into_iter().collect();
             members(&tokens).all(|member| match member {
-                [name, rest @ ..] => api3_name(name, module_allowed)
-                    && (rest.is_empty() || path_tail(rest).is_some_and(|tail| !tail.is_empty())
-                        || matches!(rest, [TokenTree::Ident(keyword), TokenTree::Ident(_)] if keyword == "as")),
+                [name, rest @ ..] => api3_name(name, module_allowed) && path_rest(rest),
                 _ => false,
             })
         }
         [name, ..] => api3_name(name, module_allowed),
         _ => false,
+    }
+}
+
+/// 名称之后的部分：空、`as 别名`，或 `::` 接下一段（名称、末尾的 `{...}` 或 `*`）。
+fn path_rest(tokens: &[TokenTree]) -> bool {
+    match tokens {
+        [] => true,
+        [TokenTree::Ident(keyword), TokenTree::Ident(_)] => keyword == "as",
+        _ => match path_tail(tokens) {
+            Some([TokenTree::Ident(_), rest @ ..]) => path_rest(rest),
+            Some([TokenTree::Group(group)]) => group.delimiter() == Delimiter::Brace,
+            Some([star]) => punct(star, '*'),
+            _ => false,
+        },
     }
 }
 
@@ -151,7 +164,6 @@ fn scan(stream: TokenStream, file: &str, scope: Option<Delimiter>, lines: &mut B
     let tokens: Vec<_> = stream.into_iter().collect();
     let root = file.strip_prefix(SDK_SRC) == Some("lib.rs");
     let sdk = file.starts_with(SDK_SRC);
-    let mut function = false;
     let mut index = 0;
     while let Some(token) = tokens.get(index) {
         if root
@@ -163,41 +175,22 @@ fn scan(stream: TokenStream, file: &str, scope: Option<Delimiter>, lines: &mut B
         }
         index += 1;
         if let TokenTree::Group(group) = token {
-            let scope = if function {
-                group.delimiter()
-            } else {
-                Delimiter::None
-            };
-            function &= scope != Delimiter::Brace;
-            scan(group.stream(), file, Some(scope), lines);
+            scan(group.stream(), file, Some(group.delimiter()), lines);
         } else if let TokenTree::Ident(name) = token {
             let word = name.unraw().to_string();
             let rest = &tokens[index..];
             let tail = path_tail(rest);
-            function |= root && scope.is_none() && word == "fn";
             let denied = match word.as_str() {
                 "emp_modules" => {
                     !tail.is_some_and(|tail| allowed_path(tail, MODULE_FILES.contains(&file)))
                 }
                 "legacy_v2" => sdk,
                 "crate" | "self" | "super" => sdk && tail.is_some_and(sdk_relative),
-                _ => {
-                    root && registered(&word)
-                        && !(word.as_bytes()[0].is_ascii_lowercase()
-                            && match (scope, rest) {
-                                (Some(Delimiter::Parenthesis), [colon, ..]) => {
-                                    punct(colon, ':') && tail.is_none()
-                                }
-                                (Some(Delimiter::Brace), []) => tokens.len() == 1,
-                                _ => false,
-                            })
-                }
+                _ => root && registered(&word),
             };
             if denied {
                 lines.insert(name.span().start().line);
             }
-        } else if punct(token, ';') {
-            function = false;
         }
     }
 }
