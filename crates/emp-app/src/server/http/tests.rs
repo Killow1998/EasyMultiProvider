@@ -111,7 +111,9 @@ pub(crate) async fn connect_wire_from(
         tokio::time::Instant::now(),
         http_router(state.clone()),
         state.clone(),
-        super::proxy::ConnectionIntake::Public(admission.acquire_request().unwrap()),
+        crate::server::connection::HttpIntake::Public(super::proxy::ConnectionIntake::Public(
+            admission.acquire_request().unwrap(),
+        )),
     ));
     (client, task)
 }
@@ -2516,6 +2518,7 @@ fn http_router_receives_original_query() {
                 router,
                 state.lifecycle.clone(),
                 Some(state.clone()),
+                None,
             ));
             for (target, path, query) in [
                 ("/healthz?k=a+b&k=%2f?", "/healthz", Some("k=a+b&k=%2f?")),

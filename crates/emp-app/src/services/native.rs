@@ -100,8 +100,9 @@ pub(crate) fn complete(
     config: &Value,
     body: &Value,
     incoming: &BTreeMap<String, String>,
-) -> Result<NativeCompleteResponse, NativeHttpError> {
-    buffered(state, route, config, body, incoming, "responses")
+    monitor: Option<&mut DisconnectMonitor>,
+) -> Option<Result<NativeCompleteResponse, NativeHttpError>> {
+    buffered(state, route, config, body, incoming, "responses", monitor)
 }
 
 pub(crate) fn compact(
@@ -110,8 +111,9 @@ pub(crate) fn compact(
     config: &Value,
     body: &Value,
     incoming: &BTreeMap<String, String>,
-) -> Result<NativeCompleteResponse, NativeHttpError> {
-    buffered(state, route, config, body, incoming, "compact")
+    monitor: Option<&mut DisconnectMonitor>,
+) -> Option<Result<NativeCompleteResponse, NativeHttpError>> {
+    buffered(state, route, config, body, incoming, "compact", monitor)
 }
 
 fn buffered(
@@ -121,7 +123,8 @@ fn buffered(
     body: &Value,
     incoming: &BTreeMap<String, String>,
     operation: &str,
-) -> Result<NativeCompleteResponse, NativeHttpError> {
+    monitor: Option<&mut DisconnectMonitor>,
+) -> Option<Result<NativeCompleteResponse, NativeHttpError>> {
     let mut usage = RequestGuard::new(state, route, body, incoming, None, operation);
     let result = {
         let receipt = Mutex::new(&mut usage);
@@ -139,25 +142,35 @@ fn buffered(
             );
             Ok(headers.headers)
         };
-        let runtime = &state.backend.transport.runtime;
-        if operation == "compact" {
-            runtime.block_on(router.execute_compact(
-                route,
-                body.as_object().unwrap(),
-                plaintext_collaboration(config),
-                &mut headers,
-            ))
-        } else {
-            runtime.block_on(router.execute_complete(
-                route,
-                body.as_object().unwrap(),
-                plaintext_collaboration(config),
-                true,
-                &mut headers,
-            ))
-        }
+        let execute = async {
+            if operation == "compact" {
+                router
+                    .execute_compact(
+                        route,
+                        body.as_object().unwrap(),
+                        plaintext_collaboration(config),
+                        &mut headers,
+                    )
+                    .await
+            } else {
+                router
+                    .execute_complete(
+                        route,
+                        body.as_object().unwrap(),
+                        plaintext_collaboration(config),
+                        true,
+                        &mut headers,
+                    )
+                    .await
+            }
+        };
+        crate::services::disconnect::raced(&state.backend.transport.runtime, monitor, execute)
     };
-    match result {
+    let DisconnectRace::Ready(result) = result else {
+        usage.disconnected_before_delivery();
+        return None;
+    };
+    Some(match result {
         Ok(mut result) => {
             usage.http_status(result.status);
             usage.upstream_observation(&result.observation);
@@ -188,7 +201,7 @@ fn buffered(
             crate::services::failure_feedback::annotate_native(&mut error, route);
             Err(error)
         }
-    }
+    })
 }
 
 pub(crate) fn websocket_plan(

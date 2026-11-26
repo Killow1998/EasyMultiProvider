@@ -132,13 +132,21 @@ pub(crate) fn execute<'a>(
         }
         .into();
     }
+    let mut monitor = downstream.callback_disconnect();
     if native {
-        return crate::api::native_response::complete_response(native::complete(
-            state, &route, &config, &body, &incoming,
-        ))
-        .into();
+        return native::complete(state, &route, &config, &body, &incoming, monitor.as_mut())
+            .map_or(InferenceOutcome::Closed, |result| {
+                crate::api::native_response::complete_response(result).into()
+            });
     }
-    let result = match crate::services::external::complete(state, &route, &body, &incoming, &ids) {
+    let result = match crate::services::external::complete(
+        state,
+        &route,
+        &body,
+        &incoming,
+        &ids,
+        monitor.as_mut(),
+    ) {
         Ok(result) => result,
         Err(error) => {
             return crate::api::failure_response::external_complete_error(error).into();

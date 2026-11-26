@@ -1,0 +1,583 @@
+use super::{
+    FIRST_EVENT, LAST_EVENT, accept_sideband, assert_stream_bytes, budget, fields, finish_sse,
+    public_request, read_head, send, start, start_sse,
+};
+use crate::{
+    lifecycle::ServerHandle,
+    server::http::tests::{assert_status, assert_wire, json_body, json_request, request},
+    services::connection_admission::{ConnectionAdmissionConfig, SlotLimits},
+};
+use emp_modules::handshake::{Initialize, OPERATION_HEADER};
+use serde_json::json;
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    time::timeout,
+};
+
+const RESPONSES: &str = "/v1/responses";
+const COMPACT: &str = "/v1/responses/compact";
+const STREAM: &[u8] = br#"{"model":"demo/model","stream":true,"input":"fixture"}"#;
+const COMPACT_BODY: &[u8] = br#"{"model":"native/alias","input":"fixture","stream":false}"#;
+const COMPACT_RESULT: &[u8] = br#"{"type":"compaction","encrypted_content":"opaque"}"#;
+const FIRST: &[u8] = b"data: {\"id\":\"chat_fixture\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n";
+const LAST: &[u8] = b"data: {\"id\":\"chat_fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n";
+const PARENT_STREAM: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+const PARENT_COMPLETE: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+struct Credentials {
+    address: SocketAddr,
+    bearer: String,
+    operation: String,
+}
+
+impl Credentials {
+    fn headers(&self) -> [&str; 2] {
+        [&self.bearer, &self.operation]
+    }
+
+    async fn reject(&self, headers: &[&str], status: u16) {
+        assert_wire(
+            self.address,
+            &json_request(self.address.port(), RESPONSES, headers, STREAM),
+            false,
+            status,
+        )
+        .await;
+    }
+
+    async fn send(&self, path: &str, body: &[u8]) -> BufReader<TcpStream> {
+        let mut socket = TcpStream::connect(self.address).await.unwrap();
+        socket
+            .write_all(&json_request(
+                self.address.port(),
+                path,
+                &self.headers(),
+                body,
+            ))
+            .await
+            .unwrap();
+        BufReader::new(socket)
+    }
+}
+
+pub(super) async fn child(
+    mut parent: BufReader<TcpStream>,
+    mut side: TcpStream,
+    target: &[u8],
+    head: &[u8],
+    params: &Initialize,
+) {
+    let port = params.callback_port.expect("Core callback listener").get();
+    let [operation] = fields(head, OPERATION_HEADER).try_into().unwrap();
+    let credentials = Credentials {
+        address: (Ipv4Addr::LOCALHOST, port).into(),
+        bearer: format!("Authorization: Bearer {}", params.core_bearer),
+        operation: format!("{OPERATION_HEADER}: {}", str::from_utf8(operation).unwrap()),
+    };
+    side.write_all(format!("{}\r\n{}\r\n\r\n", credentials.bearer, port).as_bytes())
+        .await
+        .unwrap();
+    let sse = target.starts_with(b"/callback?sse");
+    if sse {
+        parent.write_all(PARENT_STREAM).await.unwrap();
+        parent.write_all(FIRST_EVENT).await.unwrap();
+    }
+    match side.read_u8().await.unwrap() {
+        b'f' => {}
+        b'c' => {
+            let mut callback = credentials.send(RESPONSES, STREAM).await;
+            assert_status(&read_head(&mut callback).await.unwrap(), 200);
+            side.write_u8(b'a').await.unwrap();
+            if target.ends_with(b"disconnect") {
+                assert_closed(&mut parent).await;
+                side.write_u8(b'x').await.unwrap();
+                assert_eq!(side.read_u8().await.unwrap(), b'r');
+            } else {
+                let mut response = Vec::new();
+                callback.read_to_end(&mut response).await.unwrap();
+                assert!(String::from_utf8_lossy(&response).contains("response.completed"));
+            }
+        }
+        _ => panic!("unexpected callback gate"),
+    }
+    if target.ends_with(b"disconnect") {
+        return;
+    }
+    parent
+        .write_all(if sse { LAST_EVENT } else { PARENT_COMPLETE })
+        .await
+        .unwrap();
+}
+
+fn run(slots: usize, check: impl AsyncFnOnce(&ServerHandle, &Path, &TcpListener, &str, &str)) {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let upstream = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let base = format!("http://{}/v1", upstream.local_addr().unwrap());
+    let config = root.path().join("config.json");
+    std::fs::write(&config, json!({
+        "codex_base_url":base,
+        "providers":[
+            {"id":"native","base_url":base,"protocol":"responses","auth_mode":"forward"},
+            {"id":"demo","base_url":base,"protocol":"chat_completions","auth_mode":"api_key","api_key":"fixture"}
+        ],
+        "models":[
+            {"id":"demo/model","provider":"demo","upstream_id":"upstream-model","enabled":true},
+            {"id":"native/alias","provider":"native","upstream_id":"upstream","enabled":true}
+        ],
+        "aero_profiles":[{"id":"aero/fixture","name":"fixture","planner":{"model":"demo/model"},"executor":{"model":"demo/model"}}]
+    }).to_string()).unwrap();
+    let limits = SlotLimits {
+        initial: slots,
+        maximum: slots,
+        growth: 1,
+    };
+    let server = ServerHandle::start_with_connection_admission_for_test(
+        Ipv4Addr::LOCALHOST.into(),
+        0,
+        &config,
+        ConnectionAdmissionConfig {
+            requests: limits,
+            websockets: limits,
+        },
+    )
+    .unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let upstream = TcpListener::from_std(upstream).unwrap();
+            let address = server.local_addr();
+            let session = format!("X-EMP-Session: {}", server.session_token());
+            let wire = json_request(
+                address.port(),
+                "/api/gateway/clients",
+                &[&session],
+                br#"{"name":"Parent device"}"#,
+            );
+            let device = json_body(&assert_wire(address, &wire, false, 200).await);
+            let bearer = format!(
+                "Authorization: Bearer {}",
+                device["api_key"].as_str().unwrap()
+            );
+            settled(&server).await;
+            timeout(
+                budget(),
+                check(
+                    &server,
+                    root.path(),
+                    &upstream,
+                    &bearer,
+                    device["id"].as_str().unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+    server.shutdown().unwrap();
+}
+
+async fn settled(server: &ServerHandle) {
+    let state = server.state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _idle = state
+            .lifecycle
+            .admission
+            .quiesce(0, budget())
+            .expect("all parent and callback slots released");
+        assert_eq!(state.lifecycle.updates().active_for_test(), 0);
+    })
+    .await
+    .unwrap();
+}
+
+async fn parent(
+    server: &ServerHandle,
+    listener: &TcpListener,
+    target: &str,
+    auth: &str,
+) -> (BufReader<TcpStream>, BufReader<TcpStream>, Credentials) {
+    let mut client = send(
+        server,
+        &public_request(
+            server,
+            "POST",
+            target,
+            &[auth, "X-EMP-Operation: forged"],
+            b"",
+        ),
+    )
+    .await;
+    let mut side = BufReader::new(accept_sideband(listener).await);
+    let head = read_head(&mut side).await.unwrap();
+    assert!(
+        fields(&head, "authorization")
+            .iter()
+            .all(|value| !auth.as_bytes().ends_with(value))
+    );
+    let [operation] = fields(&head, OPERATION_HEADER).try_into().unwrap();
+    assert_ne!(operation, b"forged");
+    assert_eq!(operation.len(), 64);
+    let params = read_head(&mut side).await.unwrap();
+    let mut params = str::from_utf8(&params).unwrap().lines();
+    let bearer = params.next().unwrap().to_owned();
+    let port = params.next().unwrap().parse().unwrap();
+    assert_eq!(
+        port,
+        server
+            .state
+            .backend
+            .modules
+            .registry
+            .callbacks
+            .get()
+            .unwrap()
+            .port
+            .get()
+    );
+    if target.starts_with("/callback?sse") {
+        assert_status(&read_head(&mut client).await.unwrap(), 200);
+        assert_stream_bytes(&mut client, b"data:a\n\n").await;
+    }
+    (
+        client,
+        side,
+        Credentials {
+            address: (Ipv4Addr::LOCALHOST, port).into(),
+            bearer,
+            operation: format!("{OPERATION_HEADER}: {}", str::from_utf8(operation).unwrap()),
+        },
+    )
+}
+
+async fn upstream_request(listener: &TcpListener, path: &str) -> (BufReader<TcpStream>, Vec<u8>) {
+    let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+    let head = read_head(&mut socket).await.unwrap();
+    assert!(
+        head.starts_with(format!("POST {path} HTTP/1.1\r\n").as_bytes()),
+        "{:?}",
+        String::from_utf8_lossy(&head)
+    );
+    let [length] = fields(&head, "content-length").try_into().unwrap();
+    socket
+        .read_exact(&mut vec![
+            0;
+            str::from_utf8(length).unwrap().parse().unwrap()
+        ])
+        .await
+        .unwrap();
+    assert!(fields(&head, OPERATION_HEADER).is_empty());
+    (socket, head)
+}
+
+async fn upstream_stream(listener: &TcpListener) -> BufReader<TcpStream> {
+    let (mut socket, _) = upstream_request(listener, "/v1/chat/completions").await;
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        FIRST.len() + LAST.len()
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket.write_all(FIRST).await.unwrap();
+    socket
+}
+
+async fn assert_closed(socket: &mut BufReader<TcpStream>) {
+    let read = socket.read(&mut [0]).await;
+    assert!(
+        matches!(read, Ok(0))
+            || read.is_err_and(|error| matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            )),
+        "expected peer close"
+    );
+}
+
+async fn assert_public_refused(server: &ServerHandle, wire: &[u8]) {
+    let refused = async {
+        let mut socket = TcpStream::connect(server.local_addr()).await?;
+        socket.write_all(wire).await?;
+        socket.read(&mut [0]).await
+    }
+    .await;
+    assert!(
+        matches!(refused, Ok(0))
+            || refused.is_err_and(|error| matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+            )),
+        "expected public admission rejection"
+    );
+}
+
+async fn assert_health_refused(server: &ServerHandle) {
+    let wire = request(server.local_addr().port(), "GET", "/healthz", &[], b"");
+    assert_public_refused(server, &wire).await;
+}
+
+async fn complete_stream(
+    side: &mut BufReader<TcpStream>,
+    upstream: &TcpListener,
+    parent: &mut BufReader<TcpStream>,
+) {
+    side.write_all(b"c").await.unwrap();
+    let mut socket = upstream_stream(upstream).await;
+    assert_eq!(side.read_u8().await.unwrap(), b'a');
+    socket.write_all(LAST).await.unwrap();
+    assert_stream_bytes(parent, b"data:z\n\n").await;
+    let mut tail = Vec::new();
+    parent.read_to_end(&mut tail).await.unwrap();
+    assert_eq!(tail, b"0\r\n\r\n");
+}
+
+fn pause_finish(
+    server: &ServerHandle,
+) -> (
+    oneshot::Receiver<()>,
+    oneshot::Sender<()>,
+    oneshot::Receiver<()>,
+) {
+    let (entered, at_finish) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    let (finished, revoked) = oneshot::channel();
+    *server
+        .state
+        .lifecycle
+        .test_hooks
+        .module_operation_finish
+        .lock()
+        .unwrap() = Some((entered, release, finished));
+    (at_finish, resume, revoked)
+}
+
+#[test]
+fn callbacks_use_the_parent_slot_and_record_the_parent_caller() {
+    run(2, async |server, root, upstream, auth, caller| {
+        let (process, listener) = start(server, root, 1).await;
+        let (mut other, mut other_side) = start_sse(server, &listener, "/sse").await;
+        let (mut client, mut side, _) = parent(server, &listener, "/callback?sse", auth).await;
+        assert_eq!(server.state.lifecycle.admission.active_requests(), 2);
+        assert_eq!(server.state.lifecycle.updates().active_for_test(), 1);
+        assert_health_refused(server).await;
+        complete_stream(&mut side, upstream, &mut client).await;
+        other_side.write_all(b"r").await.unwrap();
+        assert_stream_bytes(&mut other, b"data:z\n\n").await;
+        let mut tail = Vec::new();
+        other.read_to_end(&mut tail).await.unwrap();
+        settled(server).await;
+        let ledger = &server.state.backend.usage.ledger;
+        let now = crate::util::system_now();
+        assert_eq!(
+            ledger.query(0.0, now, "external", now, None).unwrap()["totals"]["requests"],
+            1
+        );
+        let report = ledger.query_callers(0.0, now, None).unwrap();
+        let [row] = report["rows"].as_array().unwrap().as_slice() else {
+            panic!("expected one accounted callback: {report}");
+        };
+        assert_eq!(row["caller_id"], caller);
+        assert_eq!(row["calls"], 1);
+        assert_eq!(row["input_tokens"], 3);
+        assert_eq!(row["output_tokens"], 2);
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn disconnect_cancels_the_inference_without_waiting_for_the_module() {
+    run(1, async |server, root, upstream, auth, _| {
+        let (process, listener) = start(server, root, 1).await;
+        for target in ["/callback?before-disconnect", "/callback?sse-disconnect"] {
+            let (client, mut side, credentials) = parent(server, &listener, target, auth).await;
+            side.write_all(b"c").await.unwrap();
+            let mut socket = upstream_stream(upstream).await;
+            assert_eq!(side.read_u8().await.unwrap(), b'a');
+            drop(client);
+            assert_eq!(side.read_u8().await.unwrap(), b'x');
+            assert_closed(&mut socket).await;
+            credentials.reject(&credentials.headers(), 403).await;
+            settled(server).await;
+            side.write_all(b"r").await.unwrap();
+        }
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn callback_admission_and_parent_completion_share_the_slot_handoff() {
+    run(1, async |server, root, upstream, auth, _| {
+        let (process, listener) = start(server, root, 1).await;
+        let (client, mut side, credentials) = parent(server, &listener, "/callback", auth).await;
+        let (at_finish, resume, revoked) = pause_finish(server);
+        side.write_all(b"f").await.unwrap();
+        at_finish.await.unwrap();
+        assert!(server.state.lifecycle.admission.has_business_work());
+        let mut callback = credentials.send(RESPONSES, STREAM).await;
+        let mut socket = upstream_stream(upstream).await;
+        assert_status(&read_head(&mut callback).await.unwrap(), 200);
+        resume.send(()).unwrap();
+        revoked.await.unwrap();
+        drop(client);
+        credentials.reject(&credentials.headers(), 403).await;
+        assert_eq!(server.state.lifecycle.admission.active_requests(), 1);
+        assert!(server.state.lifecycle.admission.has_business_work());
+        assert_eq!(server.state.lifecycle.updates().active_for_test(), 1);
+        assert_health_refused(server).await;
+        socket.write_all(LAST).await.unwrap();
+        let mut body = Vec::new();
+        callback.read_to_end(&mut body).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("response.completed"));
+        settled(server).await;
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn callbacks_validate_both_credentials_and_their_route_scope() {
+    run(2, async |server, root, upstream, auth, _| {
+        let (process, listener) = start(server, root, 1).await;
+        let (get, get_side) = start_sse(server, &listener, "/sse?no-operation").await;
+        finish_sse(get, get_side).await;
+        settled(server).await;
+        let (mut client, mut side, credentials) =
+            parent(server, &listener, "/callback", auth).await;
+        for (headers, status) in [
+            (vec![], 401),
+            (
+                vec!["Authorization: Bearer invalid", &credentials.operation],
+                401,
+            ),
+            (vec![&credentials.bearer], 403),
+            (vec![&credentials.bearer, "X-EMP-Operation: unknown"], 403),
+        ] {
+            credentials.reject(&headers, status).await;
+        }
+        for (method, path) in [
+            ("GET", "/"),
+            ("GET", "/healthz"),
+            ("POST", "/api/config"),
+            ("POST", "/api/module-runtime/data/callback"),
+            ("POST", "/v1/images/generations"),
+            ("POST", "/v1/audio/transcriptions"),
+            ("POST", "/v1/realtime/calls"),
+            ("OPTIONS", RESPONSES),
+        ] {
+            assert_wire(
+                credentials.address,
+                &request(
+                    credentials.address.port(),
+                    method,
+                    path,
+                    &credentials.headers(),
+                    b"",
+                ),
+                false,
+                404,
+            )
+            .await;
+        }
+        let address = server.local_addr();
+        assert_wire(
+            address,
+            &json_request(address.port(), RESPONSES, &credentials.headers(), STREAM),
+            false,
+            401,
+        )
+        .await;
+        let mut recursive = credentials
+            .send(
+                RESPONSES,
+                br#"{"model":"aero/fixture","prompt_cache_key":"fixture","input":"fixture"}"#,
+            )
+            .await;
+        let mut reply = Vec::new();
+        recursive.read_to_end(&mut reply).await.unwrap();
+        assert_status(&reply, 403);
+        assert_eq!(json_body(&reply)["error"]["code"], "aero_recursive_route");
+
+        let mut compact = credentials.send(COMPACT, COMPACT_BODY).await;
+        let (mut socket, head) = upstream_request(upstream, COMPACT).await;
+        let parent_bearer = auth.strip_prefix("Authorization: ").unwrap();
+        assert_eq!(fields(&head, "authorization"), [parent_bearer.as_bytes()]);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            COMPACT_RESULT.len()
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(COMPACT_RESULT).await.unwrap();
+        let mut reply = Vec::new();
+        compact.read_to_end(&mut reply).await.unwrap();
+        assert_status(&reply, 200);
+        assert_eq!(json_body(&reply)["type"], "compaction");
+        side.write_all(b"f").await.unwrap();
+        assert_status(&read_head(&mut client).await.unwrap(), 200);
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn generation_exit_revokes_only_its_own_callbacks_and_inflight_work() {
+    run(2, async |server, root, upstream, auth, _| {
+        let (old, old_listener) = start(server, root, 1).await;
+        let (mut old_parent, mut old_side, old_key) =
+            parent(server, &old_listener, "/callback", auth).await;
+        let mut old_callback = old_key.send(RESPONSES, STREAM).await;
+        let mut old_upstream = upstream_stream(upstream).await;
+        assert_status(&read_head(&mut old_callback).await.unwrap(), 200);
+
+        let (new, new_listener) = start(server, root, 2).await;
+        let (mut new_parent, mut new_side, new_key) =
+            parent(server, &new_listener, "/callback?sse", auth).await;
+        old_key
+            .reject(&[&old_key.bearer, &new_key.operation], 403)
+            .await;
+        new_key
+            .reject(&[&new_key.bearer, &old_key.operation], 403)
+            .await;
+        let (at_finish, resume, revoked) = pause_finish(server);
+        old_side.write_all(b"f").await.unwrap();
+        assert_status(&read_head(&mut old_parent).await.unwrap(), 200);
+        at_finish.await.unwrap();
+        resume.send(()).unwrap();
+        revoked.await.unwrap();
+        old_key.reject(&old_key.headers(), 403).await;
+        old.stop().await.unwrap();
+        server.state.backend.modules.registry.revoke("data", 1);
+        assert_closed(&mut old_upstream).await;
+        old_key.reject(&old_key.headers(), 401).await;
+        new_key
+            .reject(&[&old_key.bearer, &new_key.operation], 401)
+            .await;
+        new_key
+            .reject(&[&new_key.bearer, &old_key.operation], 403)
+            .await;
+        complete_stream(&mut new_side, upstream, &mut new_parent).await;
+        settled(server).await;
+        new.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn draining_refuses_new_parents_and_serves_admitted_callbacks() {
+    run(1, async |server, root, upstream, auth, _| {
+        let (process, listener) = start(server, root, 1).await;
+        let (mut client, mut side, _) = parent(server, &listener, "/callback?sse", auth).await;
+        server.state.request_shutdown();
+        let new_parent = public_request(server, "POST", "/callback", &[auth], b"");
+        assert_public_refused(server, &new_parent).await;
+        complete_stream(&mut side, upstream, &mut client).await;
+        settled(server).await;
+        process.stop().await.unwrap();
+    });
+}

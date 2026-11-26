@@ -46,7 +46,7 @@ impl ServerHandle {
         let socket = TcpListener::bind(address).await?;
         let address = socket.local_addr()?;
         let control = Arc::new(ServerControl::new(admission));
-        let listener = tokio::spawn(serve(socket, router, Arc::clone(&control), None));
+        let listener = tokio::spawn(serve(socket, router, Arc::clone(&control), None, None));
         Ok(Self {
             address,
             control,

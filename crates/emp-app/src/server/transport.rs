@@ -95,18 +95,34 @@ impl HttpListener {
         state: Arc<crate::app::ServerState>,
     ) -> io::Result<std::thread::JoinHandle<Result<(), super::ServeError>>> {
         self.0.set_nonblocking(true)?;
-        let listener = {
+        let (callbacks, address) = Self::bind(std::net::Ipv4Addr::LOCALHOST.into(), 0)?;
+        callbacks.0.set_nonblocking(true)?;
+        let (listener, callbacks) = {
             let _entered = state.backend.transport.runtime.enter();
-            tokio::net::TcpListener::from_std(self.0)?
+            (
+                tokio::net::TcpListener::from_std(self.0)?,
+                tokio::net::TcpListener::from_std(callbacks.0)?,
+            )
         };
+        assert!(
+            state
+                .backend
+                .modules
+                .registry
+                .callbacks
+                .set(crate::modules::callbacks::CallbackHost::new(
+                    address.port().try_into().expect("bound callback port")
+                ))
+                .is_ok()
+        );
         std::thread::Builder::new()
             .name("emp-http".into())
             .spawn(move || {
-                state
-                    .backend
-                    .transport
-                    .runtime
-                    .block_on(super::serve_http(listener, state.clone()))
+                state.backend.transport.runtime.block_on(super::serve_http(
+                    listener,
+                    state.clone(),
+                    Some(callbacks),
+                ))
             })
     }
 }

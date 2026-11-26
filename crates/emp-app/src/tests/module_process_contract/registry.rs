@@ -32,7 +32,7 @@ async fn start(
     });
     let mut command = fixture("registry");
     command.env("EMP_TEST_API3_REGISTRY_MANIFEST", manifest.to_string());
-    ModuleProcess::start(command, state_dir, Handlers::default(), budget())
+    ModuleProcess::start(command, state_dir, Handlers::default(), budget(), None)
         .await
         .unwrap()
 }

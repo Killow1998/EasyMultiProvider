@@ -151,7 +151,14 @@ async fn read_report(
                 return;
             };
             let socket = socket.expect("report stream socket").0;
-            let mut output = BodyOutput::new(socket, delivery, sender, business, hooks.shared());
+            let mut output = BodyOutput::new(
+                socket,
+                delivery,
+                sender,
+                Some(business),
+                hooks.shared(),
+                None,
+            );
             let query = match report.prepare_stream(raw.request(), &state, system_now()) {
                 Ok(query) => query,
                 Err(reply) => {

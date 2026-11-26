@@ -1,3 +1,4 @@
+use super::callbacks::{CallbackHost, GenerationCallbacks};
 use crate::{process_tree::ProcessTree, util::random_hex};
 use axum::http::HeaderValue;
 use emp_modules::{
@@ -32,6 +33,7 @@ pub struct ModuleProcess {
 struct Generation {
     tree: ProcessTree,
     disconnected: watch::Sender<bool>,
+    callbacks: Option<GenerationCallbacks>,
 }
 
 impl Generation {
@@ -41,6 +43,9 @@ impl Generation {
                 return false;
             }
             self.tree.request_group_stop();
+            if let Some(callbacks) = &self.callbacks {
+                callbacks.revoke();
+            }
             *closed = true;
             true
         });
@@ -110,6 +115,7 @@ pub(crate) struct DataEndpoint {
     pub(crate) port: NonZeroU16,
     pub(crate) authorization: HeaderValue,
     pub(crate) disconnected: watch::Receiver<bool>,
+    pub(crate) callbacks: Option<GenerationCallbacks>,
 }
 
 #[derive(Debug)]
@@ -145,9 +151,18 @@ impl ModuleProcess {
         state_dir: &Path,
         handlers: Handlers,
         timeout: Duration,
+        callbacks: Option<&CallbackHost>,
     ) -> Result<(Self, ValidatedManifest), StartError> {
-        Self::start_with_connector(command, state_dir, handlers, timeout, Peer::connect, || {})
-            .await
+        Self::start_with_connector(
+            command,
+            state_dir,
+            handlers,
+            timeout,
+            Peer::connect,
+            || {},
+            callbacks,
+        )
+        .await
     }
 
     pub(crate) async fn start_with_connector(
@@ -157,11 +172,12 @@ impl ModuleProcess {
         timeout: Duration,
         connect: impl FnOnce(Side, BufReader<Reader>, Writer, Handlers) -> io::Result<Peer>,
         process_exited: impl FnOnce() + Send + 'static,
+        callbacks: Option<&CallbackHost>,
     ) -> Result<(Self, ValidatedManifest), StartError> {
         let initialize = Initialize {
             host_api: HOST_API_V3,
             state_dir: state_dir.to_path_buf(),
-            callback_port: None,
+            callback_port: callbacks.map(|host| host.port),
             module_bearer: random_hex(32)
                 .map_err(|error| StartError::Io(io::Error::other(error)))?,
             core_bearer: random_hex(32).map_err(|error| StartError::Io(io::Error::other(error)))?,
@@ -170,7 +186,7 @@ impl ModuleProcess {
             HeaderValue::from_str(&format!("Bearer {}", initialize.module_bearer))
                 .expect("hex bearer is a valid header value");
         authorization.set_sensitive(true);
-        let params = serde_json::to_value(initialize)
+        let params = serde_json::to_value(&initialize)
             .map_err(|error| StartError::Io(io::Error::new(io::ErrorKind::InvalidInput, error)))?;
         let (module_stdin, writer) = io::pipe().map_err(StartError::Io)?;
         let (reader, module_stdout) = io::pipe().map_err(StartError::Io)?;
@@ -209,6 +225,8 @@ impl ModuleProcess {
         let generation = Arc::new(Generation {
             tree,
             disconnected: signal,
+            callbacks: callbacks
+                .map(|host| host.register(&initialize.core_bearer, disconnected.clone())),
         });
         let peer = match connect(Side::Host, BufReader::new(reader), writer, handlers) {
             Ok(peer) => peer,
@@ -261,6 +279,7 @@ impl ModuleProcess {
                     port,
                     authorization,
                     disconnected,
+                    callbacks: process.generation.callbacks.clone(),
                 });
                 Ok((process, manifest))
             }

@@ -66,9 +66,17 @@ pub(crate) fn execute(
     };
     observation.phase(Phase::Execute);
     if route.dialect == emp_domain::Dialect::CodexNative {
-        return InferenceOutcome::Buffered(crate::api::native_response::complete_response(
-            native::compact(state, &route, &config, &body, &incoming),
-        ));
+        return native::compact(
+            state,
+            &route,
+            &config,
+            &body,
+            &incoming,
+            downstream.callback_disconnect().as_mut(),
+        )
+        .map_or(InferenceOutcome::Closed, |result| {
+            crate::api::native_response::complete_response(result).into()
+        });
     }
     let ids = match projection_ids() {
         Ok(ids) => ids,

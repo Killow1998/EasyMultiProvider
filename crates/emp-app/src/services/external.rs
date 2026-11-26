@@ -24,6 +24,7 @@ pub(crate) fn complete(
     body: &Value,
     incoming: &BTreeMap<String, String>,
     ids: &ProjectionIds,
+    monitor: Option<&mut DisconnectMonitor>,
 ) -> Result<CompleteResponse, ExternalRequestError> {
     let started = Instant::now();
     let router = ExternalRouter::new(
@@ -36,7 +37,7 @@ pub(crate) fn complete(
         RequestGuard::new(state, route, body, incoming, None, "responses").started_at(started);
     let execution = Execution { state, route, body };
     let (result, candidate) = state.backend.transport.runtime.block_on(execution.run(
-        None,
+        monitor,
         &mut outcome,
         |candidate| async move {
             router

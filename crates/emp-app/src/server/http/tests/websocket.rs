@@ -57,7 +57,7 @@ fn slow_model_journal_leaves_other_connections_responsive_and_cancellable() {
         let listener = listener.into_std().unwrap();
         let state = fixture.server.state.clone();
         let server = runtime.spawn(async move {
-            crate::server::serve_http(AsyncListener::from_std(listener).unwrap(), state).await
+            crate::server::serve_http(AsyncListener::from_std(listener).unwrap(), state, None).await
         });
         let state = &fixture.server.state;
         let port = fixture.port();

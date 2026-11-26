@@ -5,6 +5,7 @@ use std::{num::NonZeroU16, path::PathBuf};
 
 pub const INITIALIZE: &str = "module.initialize";
 pub const ROUTE_ID_HEADER: &str = "x-emp-route-id";
+pub const OPERATION_HEADER: &str = "x-emp-operation";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

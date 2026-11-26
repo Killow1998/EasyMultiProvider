@@ -12,6 +12,7 @@ use crate::{
         auth::same_origin,
         request::{Request, RequestMethod},
     },
+    modules::callbacks::CallbackCancellation,
     server::{connection::ConnectionContext, run_blocking},
     services::observation::request::{Phase, RequestObservation},
     util::system_now,
@@ -169,7 +170,21 @@ impl InferenceRoute {
 }
 
 pub(in crate::server) fn routes() -> Router<Arc<ServerState>> {
-    ROUTES.iter().fold(Router::new(), |router, &(path, route)| {
+    inference_routes(ROUTES.iter().copied())
+}
+
+pub(in crate::server) fn callback_routes() -> Router<Arc<ServerState>> {
+    inference_routes(
+        ROUTES.iter().copied().filter(|(_, route)| {
+            matches!(route, InferenceRoute::Responses | InferenceRoute::Compact)
+        }),
+    )
+}
+
+fn inference_routes(
+    routes: impl Iterator<Item = (&'static str, InferenceRoute)>,
+) -> Router<Arc<ServerState>> {
+    routes.fold(Router::new(), |router, (path, route)| {
         router.route(path, post(handle).layer(Extension(route)))
     })
 }
@@ -179,6 +194,7 @@ pub(in crate::server) struct InferenceConnection {
     pub(in crate::server) stream: Arc<StreamConnection>,
     pub(in crate::server) model: Mutex<Option<RequestObservation>>,
     pub(in crate::server) receipt: OnceLock<BufferedReceipt>,
+    pub(in crate::server) callback_cancellation: Option<CallbackCancellation>,
 }
 
 pub(in crate::server) enum BufferedReceipt {
@@ -222,7 +238,11 @@ async fn submit(
         .extensions()
         .get::<AdmittedCallback>()
         .map(|call| call.identity.clone());
-    let lease = context.aero_call_lease();
+    let lease = if inference.callback_cancellation.is_none() {
+        context.aero_call_lease()
+    } else {
+        None
+    };
     let source = run_blocking({
         let state = state.clone();
         let inference = inference.clone();
@@ -254,6 +274,11 @@ async fn submit(
         let state = state.clone();
         let inference = inference.clone();
         move |business| {
+            let (business, _callback_work) = if inference.callback_cancellation.is_some() {
+                (None, Some(business))
+            } else {
+                (Some(business), None)
+            };
             let mut observation = inference.model.lock().expect("model observation").take();
             let mut request = raw.request();
             request.source = Some(&source);
@@ -264,6 +289,7 @@ async fn submit(
                 sender,
                 business,
                 state.lifecycle.test_hooks.shared(),
+                inference.callback_cancellation.clone(),
             );
             let reply = route.execute(&mut sink, request, body, &state, observation.as_mut());
             let _ = sink.finish(|| match reply {

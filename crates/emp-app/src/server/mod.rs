@@ -197,9 +197,20 @@ pub(crate) enum ServeError {
     AdmissionNotDrained,
 }
 
-async fn serve_http(listener: TcpListener, state: Arc<ServerState>) -> Result<(), ServeError> {
+async fn serve_http(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    callbacks: Option<TcpListener>,
+) -> Result<(), ServeError> {
     let router = http_router(state.clone());
-    serve(listener, router, state.lifecycle.clone(), Some(state)).await
+    serve(
+        listener,
+        router,
+        state.lifecycle.clone(),
+        Some(state),
+        callbacks,
+    )
+    .await
 }
 
 pub(crate) async fn serve_recovery(
@@ -207,7 +218,7 @@ pub(crate) async fn serve_recovery(
     router: Router,
     control: Arc<ServerControl>,
 ) -> Result<(), ServeError> {
-    serve(listener, router, control, None).await
+    serve(listener, router, control, None, None).await
 }
 
 fn http_router(state: Arc<ServerState>) -> Router {
@@ -246,10 +257,21 @@ async fn serve(
     router: Router,
     control: Arc<ServerControl>,
     http_state: Option<Arc<ServerState>>,
+    callback_listener: Option<TcpListener>,
 ) -> Result<(), ServeError> {
     let mut connections = JoinSet::new();
     let (blocking_work, pending_work) = watch::channel(());
     let (cancel_transport, cancelled) = watch::channel(());
+    let (stop_callbacks, callbacks_stopped) = watch::channel(());
+    if let Some(listener) = callback_listener {
+        let state = http_state.as_ref().expect("HTTP server state").clone();
+        connections.spawn(serve_callbacks(
+            listener,
+            state,
+            pending_work.clone(),
+            callbacks_stopped,
+        ));
+    }
     let mut worker_failure = None;
     let shutdown = control.signal();
     let mut accept_log = AcceptLog::default();
@@ -279,7 +301,7 @@ async fn serve(
                 biased;
                 (_, deadline) = shutdown.clone().wait_for_stop() => break 'accepting deadline,
                 completed = connections.join_next(), if !connections.is_empty() => {
-                    if let Some(Err(error)) = completed {
+                    if let Some(Err(error) | Ok(Err(error))) = completed {
                         worker_failure.get_or_insert(error);
                     }
                 }
@@ -293,8 +315,9 @@ async fn serve(
                                 let cancelled = cancelled.clone();
                                 async move {
                                     drain_connection(stream, cancelled, |stream| {
-                                        connection::drive_http(stream, peer, accepted, router, state.clone(), intake)
+                                        connection::drive_http(stream, peer, accepted, router, state, connection::HttpIntake::Public(intake))
                                     }).await;
+                                    Ok(())
                                 }
                             }));
                         } else {
@@ -310,6 +333,7 @@ async fn serve(
                             drain_connection(stream, cancelled, |stream| {
                                 connection::drive(stream, peer, accepted, router, control, permit)
                             }).await;
+                            Ok(())
                         }));
                     }
                     break;
@@ -329,7 +353,7 @@ async fn serve(
     let cutoff_result = {
         let finish_connections = async {
             while let Some(completed) = connections.join_next().await {
-                if let Err(error) = completed {
+                if let Err(error) | Ok(Err(error)) = completed {
                     worker_failure.get_or_insert(error);
                 }
             }
@@ -340,12 +364,14 @@ async fn serve(
             biased;
             () = control.drain_clock.wait_until(deadline) => {
                 let result = verdict();
+                stop_callbacks.send_replace(());
                 cancel_transport.send_replace(());
                 finish_connections.await;
                 result
             }
             () = async {
                 control.admission.wait_for_business_idle().await;
+                stop_callbacks.send_replace(());
                 finish_connections.as_mut().await;
             } => verdict(),
         }
@@ -356,6 +382,52 @@ async fn serve(
     cutoff_result
 }
 
+async fn serve_callbacks(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    pending_work: watch::Receiver<()>,
+    mut stopped: watch::Receiver<()>,
+) -> Result<(), JoinError> {
+    let router = http::inference::callback_routes().with_state(state.clone());
+    let host = state
+        .backend
+        .modules
+        .registry
+        .callbacks
+        .get()
+        .expect("callback listener");
+    let mut connections = JoinSet::new();
+    let mut worker_failure = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stopped.changed() => break,
+            Some(result) = connections.join_next() => {
+                if let Err(error) = result { worker_failure.get_or_insert(error); }
+            }
+            ((stream, peer), accepted) = accept_with_retry(|| listener.accept(), |_| {}) => {
+                if let Ok(head) = host.pending_heads.clone().try_acquire_owned() {
+                    let state = state.clone();
+                    let router = router.clone();
+                    let stopped = stopped.clone();
+                    connections.spawn(BLOCKING_WORK.scope(pending_work.clone(), async move {
+                        drain_connection(stream, stopped, |stream| {
+                            connection::drive_http(stream, peer, accepted, router, state, connection::HttpIntake::Callback(head))
+                        }).await;
+                    }));
+                }
+            }
+        }
+    }
+    drop(listener);
+    while let Some(result) = connections.join_next().await {
+        if let Err(error) = result {
+            worker_failure.get_or_insert(error);
+        }
+    }
+    worker_failure.map_or(Ok(()), Err)
+}
+
 async fn drain_connection<F: Future<Output = ()>>(
     stream: TcpStream,
     mut cancelled: watch::Receiver<()>,
@@ -363,10 +435,18 @@ async fn drain_connection<F: Future<Output = ()>>(
 ) {
     let socket = transport::ConnectionIo::new(stream);
     let drive = drive(socket.clone());
+    drive_until_cancelled(socket, cancelled.changed(), drive).await;
+}
+
+async fn drive_until_cancelled<F: Future<Output = ()>>(
+    socket: transport::ConnectionIo,
+    cancelled: impl Future,
+    drive: F,
+) {
     tokio::pin!(drive);
     tokio::select! {
         biased;
-        _ = cancelled.changed() => {
+        _ = cancelled => {
             socket.cancel();
             drive.await;
         }

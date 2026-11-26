@@ -50,6 +50,11 @@ mod implementation {
         pub(in crate::server) async fn before_response_receive(&self) {}
 
         #[inline]
+        pub(in crate::server) async fn finish_module_operation(&self, finish: impl FnOnce()) {
+            finish();
+        }
+
+        #[inline]
         pub(in crate::server) fn stream_handoff(&self, _: bool) {}
 
         #[inline]
@@ -197,12 +202,18 @@ mod implementation {
 
     type UpgradeHandoffGate = (oneshot::Sender<(usize, usize)>, oneshot::Receiver<()>);
     type HandlerProbe = (oneshot::Sender<()>, oneshot::Receiver<()>);
+    type OperationFinishProbe = (
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+        oneshot::Sender<()>,
+    );
     type OutputProbe = Box<dyn FnOnce() + Send>;
     type PriceSpawnFailure = Box<dyn FnOnce(&Journal) -> io::Error + Send>;
 
     #[derive(Default)]
     pub(crate) struct ServerHooks {
         pub(crate) module_routes: Mutex<Vec<(String, String, u64, String)>>,
+        pub(crate) module_operation_finish: Mutex<Option<OperationFinishProbe>>,
         pub(in crate::server) report_gate: Mutex<Option<ReportGate>>,
         pub(crate) upgrade_handoff: Mutex<Option<UpgradeHandoffGate>>,
         pub(in crate::server) request: Mutex<Option<RequestProbe>>,
@@ -318,6 +329,18 @@ mod implementation {
             if let Some((paused, resume)) = resume {
                 let _ = paused.send(());
                 let _ = resume.await;
+            }
+        }
+
+        pub(in crate::server) async fn finish_module_operation(&self, finish: impl FnOnce()) {
+            let gate = self.module_operation_finish.lock().unwrap().take();
+            if let Some((entered, release, finished)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+                finish();
+                let _ = finished.send(());
+            } else {
+                finish();
             }
         }
 

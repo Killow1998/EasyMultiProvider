@@ -233,7 +233,7 @@ async fn connect_passes_the_host_api_and_state_dir_and_accepts_a_valid_manifest(
     let state_dir = fixture_dir().unwrap();
     let (handlers, report) = host_handlers();
     let (process, manifest) =
-        ModuleProcess::start(fixture("valid"), state_dir.path(), handlers, budget())
+        ModuleProcess::start(fixture("valid"), state_dir.path(), handlers, budget(), None)
             .await
             .unwrap();
     let params = report.recv_timeout(budget()).unwrap();
@@ -252,8 +252,14 @@ async fn connect_passes_the_host_api_and_state_dir_and_accepts_a_valid_manifest(
 async fn handshake_rejects_a_positional_reply_with_a_valid_manifest_and_port() {
     let state_dir = fixture_dir().unwrap();
     let (handlers, _report) = host_handlers();
-    let outcome =
-        ModuleProcess::start(fixture("array-reply"), state_dir.path(), handlers, budget()).await;
+    let outcome = ModuleProcess::start(
+        fixture("array-reply"),
+        state_dir.path(),
+        handlers,
+        budget(),
+        None,
+    )
+    .await;
     assert!(matches!(outcome, Err(StartError::InvalidManifest(_))));
 }
 
@@ -267,6 +273,7 @@ async fn a_modules_final_response_is_delivered_before_disconnect() {
             state_dir.path(),
             Handlers::default(),
             budget(),
+            None,
         )
         .await
         .unwrap();
@@ -310,6 +317,7 @@ async fn module_exit_terminates_the_descendant_in_its_process_group() {
         state_dir.path(),
         Handlers::default(),
         budget(),
+        None,
     )
     .await
     .unwrap();
@@ -368,6 +376,7 @@ async fn duplicate_keys_in_the_handshake_manifest_disconnect() {
             )
         },
         || {},
+        None,
     );
     let (outcome, ()) = tokio::join!(start, async {
         let _report = accept_sideband(&listener).await;
@@ -402,7 +411,13 @@ async fn accept_sideband(listener: &TcpListener) -> tokio::net::TcpStream {
 async fn handshake_timeout_stops_even_when_a_detached_descendant_holds_the_pipes() {
     let state_dir = fixture_dir().unwrap();
     let (command, listener) = fixture_with_sideband("escape-timeout").await;
-    let start = ModuleProcess::start(command, state_dir.path(), Handlers::default(), budget());
+    let start = ModuleProcess::start(
+        command,
+        state_dir.path(),
+        Handlers::default(),
+        budget(),
+        None,
+    );
     let handshake_and_cleanup =
         (test_timeout(Duration::from_secs(5)) + test_timeout(Duration::from_secs(5))).duration();
     let (outcome, descendant) = tokio::join!(
@@ -490,6 +505,7 @@ async fn stop_waits_for_each_io_thread_after_interrupting_detached_pipes() {
                 )
             },
             || {},
+            None,
         )
         .await
         .unwrap();
@@ -581,6 +597,7 @@ async fn a_final_response_is_drained_after_exit_even_with_a_detached_descendant(
         move || {
             pipes_closed.send(()).unwrap();
         },
+        None,
     )
     .await
     .unwrap();
@@ -693,7 +710,7 @@ async fn rejected_manifests_report_all_validation_errors_and_reap_the_child() {
     ] {
         let (handlers, report) = host_handlers();
         let outcome =
-            ModuleProcess::start(fixture(mode), state_dir.path(), handlers, budget()).await;
+            ModuleProcess::start(fixture(mode), state_dir.path(), handlers, budget(), None).await;
         let Err(ref error @ StartError::Manifest(ref errors)) = outcome else {
             panic!("{mode}: expected manifest validation errors");
         };

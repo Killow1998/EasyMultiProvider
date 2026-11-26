@@ -1,4 +1,7 @@
-use super::process::{DataEndpoint, ModuleProcess, ValidatedManifest};
+use super::{
+    callbacks::CallbackHost,
+    process::{DataEndpoint, ModuleProcess, ValidatedManifest},
+};
 use crate::http::{
     auth::SESSION_HEADER,
     request::{MODULE_RUNTIME_PREFIX, REQUEST_VERSION, request_head_end},
@@ -10,12 +13,13 @@ use emp_modules::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 #[derive(Default)]
 pub struct ModuleRegistry {
     active: Mutex<BTreeMap<Arc<str>, Arc<ActiveModule>>>,
+    pub(crate) callbacks: OnceLock<CallbackHost>,
 }
 
 pub struct ActiveModule {

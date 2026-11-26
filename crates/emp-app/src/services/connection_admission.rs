@@ -396,7 +396,7 @@ impl ConnectionSlot {
         handoff()
     }
 
-    pub(in crate::services) fn admit_callback(self: &Arc<Self>) -> BusinessToken {
+    pub(crate) fn admit_callback(self: &Arc<Self>) -> BusinessToken {
         self.pool
             .state
             .lock()

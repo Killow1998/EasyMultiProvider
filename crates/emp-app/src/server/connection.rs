@@ -4,7 +4,7 @@ use super::{
     handoff_response,
     head::GuardedHead,
     http::{
-        error::{BufferedResponse, EntryWire},
+        error::{BufferedResponse, EntryError, EntryWire},
         inference::{BufferedReceipt, InferenceConnection, InferenceRoute},
         proxy::{AdmittedCallback, ConnectionIntake, RequestAccess},
         stream::{Flushed, StreamConnection},
@@ -20,6 +20,7 @@ use crate::{
         MAX_HEADER_BYTES, REQUEST_HEAD_DEADLINE, RequestMethod, RequestMethods,
         module_runtime_target,
     },
+    modules::callbacks::{AdmittedOperation, OperationRef},
     services::{
         connection_admission::{BusinessToken, ConnectionSlot},
         modules::aero::CallLease,
@@ -45,7 +46,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest},
-    sync::{oneshot, watch},
+    sync::{OwnedSemaphorePermit, oneshot, watch},
     task::JoinSet,
     time::{Duration, Instant},
 };
@@ -60,6 +61,11 @@ struct HttpRequestContext {
     inference: Option<Arc<InferenceConnection>>,
     stream: Option<Arc<StreamConnection>>,
     module_read_probe: Option<TcpStream>,
+}
+
+pub(super) enum HttpIntake {
+    Public(ConnectionIntake),
+    Callback(OwnedSemaphorePermit),
 }
 
 type UpgradeSession = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -80,8 +86,8 @@ pub(crate) struct ConnectionContext(Arc<Connection>);
 struct Connection {
     control: Arc<ServerControl>,
     upgrade: Mutex<Option<PendingUpgrade>>,
-    request_slot: Mutex<Option<Arc<ConnectionSlot>>>,
     request_access: OnceLock<RequestAccess>,
+    request_slot: Mutex<Option<Arc<ConnectionSlot>>>,
     request_id: Option<String>,
     module_forwarding: Option<ModuleForwarding>,
     shutdown_after_response: Mutex<Option<oneshot::Receiver<ShutdownReason>>>,
@@ -91,10 +97,11 @@ pub(super) struct ModuleForwarding {
     pub(super) signal: ForwardSignal,
     pub(super) driver: OnceLock<JoinSet<()>>,
     pub(super) read_probe: Mutex<Option<TcpStream>>,
+    pub(super) operation: Mutex<Option<OperationRef>>,
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum ForwardCancellation {
+pub(crate) enum ForwardCancellation {
     Peer,
     Generation,
     UploadTimeout,
@@ -102,29 +109,50 @@ pub(super) enum ForwardCancellation {
 }
 
 #[derive(Clone)]
-pub(super) struct ForwardSignal(watch::Sender<Option<ForwardCancellation>>);
+pub(crate) struct ForwardSignal(watch::Sender<ForwardState>);
+
+#[derive(Clone, Copy)]
+enum ForwardState {
+    Open,
+    Delivered,
+    Cancelled(ForwardCancellation),
+}
+
+impl ForwardState {
+    fn cause(self) -> Option<ForwardCancellation> {
+        match self {
+            Self::Cancelled(reason) => Some(reason),
+            Self::Open | Self::Delivered => None,
+        }
+    }
+}
 
 impl ForwardSignal {
-    pub(super) fn cancel(&self, reason: ForwardCancellation) {
+    pub(crate) fn cancel(&self, reason: ForwardCancellation) {
+        self.finish(ForwardState::Cancelled(reason));
+    }
+
+    fn finish(&self, end: ForwardState) -> bool {
         self.0.send_if_modified(|current| {
-            if current.is_some() {
+            if !matches!(current, ForwardState::Open) {
                 return false;
             }
-            *current = Some(reason);
+            *current = end;
             true
-        });
+        })
     }
 
-    pub(super) fn cause(&self) -> Option<ForwardCancellation> {
-        *self.0.borrow()
+    pub(crate) fn cause(&self) -> Option<ForwardCancellation> {
+        self.0.borrow().cause()
     }
 
-    pub(super) async fn cancelled(&self) -> ForwardCancellation {
+    pub(crate) async fn cancelled(&self) -> ForwardCancellation {
         let mut receiver = self.0.subscribe();
         receiver
-            .wait_for(Option::is_some)
+            .wait_for(|state| state.cause().is_some())
             .await
             .expect("forwarding owns the cancellation signal")
+            .cause()
             .expect("forwarding cancelled")
     }
 }
@@ -205,7 +233,7 @@ pub(super) async fn drive_http(
     accepted: Instant,
     router: Router,
     state: Arc<ServerState>,
-    intake: ConnectionIntake,
+    intake: HttpIntake,
 ) {
     let Ok(mut observation) = run_blocking({
         let state = state.clone();
@@ -219,30 +247,75 @@ pub(super) async fn drive_http(
         let _ = run_blocking(move || observation.failure("socket_setup_failed")).await;
         return;
     }
+    let callback = matches!(intake, HttpIntake::Callback(_));
     let head = GuardedHead::read(
         &mut io,
         accepted + REQUEST_HEAD_DEADLINE,
-        RequestMethods::ExtendedFor(|target| module_runtime_target(target).is_some()),
+        if callback {
+            RequestMethods::ExtendedFor(|_| true)
+        } else {
+            RequestMethods::ExtendedFor(|target| module_runtime_target(target).is_some())
+        },
     )
     .await;
-    let Some((permit, delegation)) = intake.admit(
-        head.as_ref().ok().map(|head| head.raw.request()),
-        &state,
-        Some(peer.ip()),
-    ) else {
-        let _ = run_blocking(move || super::request_rejected(&state, "connection_capacity")).await;
-        return;
+    let request = head.as_ref().ok().map(|head| head.raw.request());
+    let (permit, delegation, cancellation) = match intake {
+        HttpIntake::Public(intake) => {
+            let Some((permit, delegation)) = intake.admit(request, &state, Some(peer.ip())) else {
+                let _ =
+                    run_blocking(move || super::request_rejected(&state, "connection_capacity"))
+                        .await;
+                return;
+            };
+            (permit, delegation, None)
+        }
+        HttpIntake::Callback(head_permit) => {
+            drop(head_permit);
+            let Some(request) = request else {
+                return reject_head(io, observation, head.err().expect("invalid head")).await;
+            };
+            if !request.is_model_http() {
+                return reject_head(io, observation, EntryError::NotFound).await;
+            }
+            let callbacks = state
+                .backend
+                .modules
+                .registry
+                .callbacks
+                .get()
+                .expect("callback listener");
+            let AdmittedOperation {
+                business,
+                identity,
+                work,
+                cancellation,
+            } = match callbacks.admit(request) {
+                Ok(admitted) => admitted,
+                Err(status) => {
+                    return reject_head(
+                        io,
+                        observation,
+                        EntryError::Json(status, "module callback authorization failed", None),
+                    )
+                    .await;
+                }
+            };
+            (
+                business,
+                Some(AdmittedCallback {
+                    identity,
+                    work: Some(work),
+                }),
+                Some(cancellation),
+            )
+        }
     };
     let head = match head {
         Ok(head) => head,
         Err(error) => {
             let _slot = permit.slot().clone();
-            let bytes = error.reply().encode();
             drop(permit);
-            let result = io.write_all(&bytes).await;
-            let _ = io.shutdown().await;
-            let _ = run_blocking(move || observation.response_finished(&bytes, result)).await;
-            return;
+            return reject_head(io, observation, error).await;
         }
     };
     let request = head.raw.request();
@@ -259,7 +332,9 @@ pub(super) async fn drive_http(
         .lifecycle
         .test_hooks
         .request(request.raw_path(), &observation, &io);
-    crate::services::runtime::codex_contacted(request, &state);
+    if !callback {
+        crate::services::runtime::codex_contacted(request, &state);
+    }
     let socket = if watch_report || inference || responses_upgrade {
         match io.probe() {
             Ok(socket) => Some(socket),
@@ -280,6 +355,7 @@ pub(super) async fn drive_http(
                 stream: stream.as_ref().expect("inference stream").clone(),
                 model: Mutex::new(observation.model.take()),
                 receipt: OnceLock::new(),
+                callback_cancellation: cancellation.clone(),
             })),
             None,
             None,
@@ -302,16 +378,27 @@ pub(super) async fn drive_http(
             .then(|| io.probe().ok())
             .flatten(),
     };
-    drive_connection(
-        io,
+    let drive = drive_connection(
+        io.clone(),
         peer,
         router,
         state.lifecycle.clone(),
         permit,
         head,
         Some(http_context),
-    )
-    .await;
+    );
+    if let Some(cancellation) = cancellation {
+        super::drive_until_cancelled(io, cancellation.cancelled(), drive).await;
+    } else {
+        drive.await;
+    }
+}
+
+async fn reject_head(mut io: ConnectionIo, mut observation: HttpObservation, error: EntryError) {
+    let bytes = error.reply().encode();
+    let result = io.write_all(&bytes).await;
+    let _ = io.shutdown().await;
+    let _ = run_blocking(move || observation.response_finished(&bytes, result)).await;
 }
 
 pub(super) async fn drive(
@@ -441,6 +528,10 @@ async fn drive_connection(
     let module_runtime = module_runtime_target(raw_request.raw_path()).is_some();
     let half_close =
         matches!(mode, ServerMode::Recovery) || (http_context.is_some() && !head.account_events);
+    let delegation = http_context
+        .as_mut()
+        .and_then(|request| request.delegation.take());
+    let admitted_callback = delegation.as_ref();
     let report_socket = http_context
         .as_ref()
         .and_then(|request| request.report_socket.as_ref());
@@ -453,9 +544,6 @@ async fn drive_connection(
     let stream = http_context
         .as_ref()
         .and_then(|request| request.stream.as_ref());
-    let delegation = http_context
-        .as_ref()
-        .and_then(|request| request.delegation.as_ref());
     let delivery = stream.map(|stream| stream.delivery.clone());
     let permit = if head.account_events {
         drop(permit);
@@ -476,9 +564,10 @@ async fn drive_connection(
         request_access: OnceLock::new(),
         request_id,
         module_forwarding: module_runtime.then(|| ModuleForwarding {
-            signal: ForwardSignal(watch::Sender::new(None)),
+            signal: ForwardSignal(watch::Sender::new(ForwardState::Open)),
             driver: OnceLock::new(),
             read_probe: Mutex::new(read_probe),
+            operation: Mutex::default(),
         }),
         shutdown_after_response: Mutex::default(),
     }));
@@ -509,7 +598,7 @@ async fn drive_connection(
             request.extensions_mut().insert(ConnectInfo(peer));
             request.extensions_mut().insert(raw.clone());
             request.extensions_mut().insert(context.clone());
-            if let Some(delegation) = delegation {
+            if let Some(delegation) = admitted_callback {
                 request.extensions_mut().insert(delegation.clone());
             }
             if let Some(socket) = report_socket {
@@ -607,7 +696,24 @@ async fn drive_connection(
             result = connection => result.map_err(std::io::Error::other),
         }
     };
+    drop(delegation);
     let written = result.is_ok();
+    if let Some(forwarding) = &context.0.module_forwarding {
+        let operation = forwarding
+            .operation
+            .lock()
+            .expect("module operation")
+            .take();
+        if let Some(mut operation) = operation {
+            let delivered = written && forwarding.signal.finish(ForwardState::Delivered);
+            context
+                .0
+                .control
+                .test_hooks
+                .finish_module_operation(|| operation.finish(delivered))
+                .await;
+        }
+    }
     let upgrade = context
         .0
         .upgrade

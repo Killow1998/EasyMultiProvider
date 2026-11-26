@@ -134,6 +134,8 @@ pub(crate) struct BodyOutput<'a> {
     after_handoff: Option<Box<dyn FnOnce() + Send + 'a>>,
     request_activity: Option<RequestGuard<'a>>,
     frame_pending: bool,
+    pub(in crate::server) callback_cancellation:
+        Option<crate::modules::callbacks::CallbackCancellation>,
     hooks: ServerHooksHandle,
 }
 
@@ -157,24 +159,35 @@ impl<'a> BodyOutput<'a> {
         socket: Arc<TcpStream>,
         delivery: Arc<Delivery>,
         response: oneshot::Sender<Response>,
-        business: BusinessToken,
+        business: Option<BusinessToken>,
         hooks: ServerHooksHandle,
+        callback_cancellation: Option<crate::modules::callbacks::CallbackCancellation>,
     ) -> Self {
         Self {
             socket,
             delivery,
             response: Some(response),
             stream: None,
-            work: Some(ResponseWork::Request(business)),
+            work: business.map(ResponseWork::Request),
             after_handoff: None,
             request_activity: None,
             frame_pending: false,
+            callback_cancellation,
             hooks,
         }
     }
 
     pub(crate) fn socket(&self) -> &TcpStream {
         &self.socket
+    }
+
+    pub(crate) fn callback_disconnect(
+        &self,
+    ) -> Option<crate::server::disconnect::DisconnectMonitor> {
+        self.callback_cancellation
+            .is_some()
+            .then(|| self.disconnect().ok())
+            .flatten()
     }
 
     pub(crate) fn delegate(

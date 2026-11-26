@@ -88,12 +88,26 @@ impl<'a> Request<'a> {
         headers
     }
     pub(crate) fn header(&self, name: &str) -> Option<&'a str> {
+        (!reserved_source_header(name))
+            .then(|| self.unfiltered_header(name))
+            .flatten()
+    }
+
+    fn unfiltered_header(&self, name: &str) -> Option<&'a str> {
         self.headers.lines().skip(1).find_map(|line| {
             let (header_name, value) = line.split_once(':')?;
-            let header_name = header_name.trim();
-            (!reserved_source_header(header_name) && header_name.eq_ignore_ascii_case(name))
+            header_name
+                .trim()
+                .eq_ignore_ascii_case(name)
                 .then(|| value.trim())
         })
+    }
+
+    pub(crate) fn operation_reference(&self) -> Option<&'a str> {
+        let name = emp_modules::handshake::OPERATION_HEADER;
+        (self.header_count(name) == 1)
+            .then(|| self.unfiltered_header(name))
+            .flatten()
     }
 
     pub(crate) fn header_count(&self, name: &str) -> usize {
@@ -134,6 +148,7 @@ impl<'a> Request<'a> {
 
 pub(crate) fn reserved_source_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("x-emp-peer-ip")
+        || name.eq_ignore_ascii_case(emp_modules::handshake::OPERATION_HEADER)
         || name
             .get(.."x-emp-caller-".len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-emp-caller-"))

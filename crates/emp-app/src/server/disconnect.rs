@@ -1,4 +1,5 @@
 use super::http::stream::BodyOutput;
+use crate::modules::callbacks::CallbackCancellation;
 use polling::{Event, Events, Poller};
 use std::future::Future;
 use std::net::TcpStream;
@@ -91,6 +92,7 @@ pub(crate) struct DisconnectMonitor {
     worker: Option<(JoinHandle<()>, Arc<Poller>)>,
     interrupted: Option<Arc<AtomicBool>>,
     reason: Option<DisconnectReason>,
+    callback_cancellation: Option<CallbackCancellation>,
 }
 
 pub(crate) enum DisconnectReason {
@@ -119,6 +121,7 @@ impl DisconnectMonitor {
             worker: None,
             interrupted,
             reason: None,
+            callback_cancellation: None,
         }
     }
     pub(crate) fn is_draining(&self) -> bool {
@@ -142,6 +145,7 @@ impl DisconnectMonitor {
             worker: None,
             interrupted: None,
             reason: None,
+            callback_cancellation: None,
         })
     }
 
@@ -168,8 +172,19 @@ impl DisconnectMonitor {
 
     pub(crate) async fn race<F: Future>(&mut self, future: F) -> DisconnectRace<F::Output> {
         self.start_worker_for_io();
+        let callback = async {
+            if let Some(cancellation) = &self.callback_cancellation {
+                cancellation.cancelled().await;
+            } else {
+                std::future::pending().await
+            }
+        };
         tokio::select! {
             biased;
+            () = callback => {
+                self.reason = Some(DisconnectReason::Client);
+                DisconnectRace::Disconnected
+            }
             reason = &mut self.disconnected => {
                 self.reason = reason.ok();
                 DisconnectRace::Disconnected
@@ -214,7 +229,11 @@ impl Drop for DisconnectMonitor {
 
 impl BodyOutput<'_> {
     pub(crate) fn disconnect(&self) -> std::io::Result<DisconnectMonitor> {
-        DisconnectMonitor::start(self.socket())
+        let mut monitor = DisconnectMonitor::start(self.socket())?;
+        monitor
+            .callback_cancellation
+            .clone_from(&self.callback_cancellation);
+        Ok(monitor)
     }
 }
 

@@ -13,6 +13,7 @@ use crate::{
         head::RawRequestHead,
         run_blocking,
     },
+    services::modules::aero::CallerDelegation,
     util::system_now,
 };
 use axum::{
@@ -23,7 +24,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use emp_modules::{handshake::ROUTE_ID_HEADER, manifest::RouteAuth};
+use emp_modules::{
+    handshake::{OPERATION_HEADER, ROUTE_ID_HEADER},
+    manifest::RouteAuth,
+};
 use emp_transport::TimeoutPolicy;
 use futures_util::{StreamExt as _, stream};
 use hyper::client::conn::http1;
@@ -148,18 +152,43 @@ async fn dispatch(
     if length > MANAGEMENT_BODY_LIMIT {
         return Err(body_size_error(MANAGEMENT_BODY_LIMIT, false).into());
     }
-    forward(incoming, target, raw, endpoint, route, &connection, length).await
+    let identity = CallerDelegation {
+        caller,
+        authorization: request.header("Authorization").map(str::to_owned),
+    };
+    let result = forward(
+        incoming,
+        target,
+        endpoint,
+        route,
+        &connection,
+        length,
+        identity,
+    )
+    .await;
+    if result.is_err()
+        && let Some(mut operation) = connection
+            .module_forwarding()
+            .operation
+            .lock()
+            .expect("module operation")
+            .take()
+    {
+        operation.finish(false);
+    }
+    result
 }
 
 async fn forward(
     request: Request,
     target: Uri,
-    raw: RawRequestHead,
     endpoint: DataEndpoint,
     route: &HttpRoute,
     public: &ConnectionContext,
     length: usize,
+    identity: CallerDelegation,
 ) -> Result<Response, EntryError> {
+    let raw = super::raw_head(request.extensions())?.clone();
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port.get()));
     let deadline = Instant::now() + request_body_timeout(length);
     let forwarding = public.module_forwarding();
@@ -187,6 +216,20 @@ async fn forward(
         .headers
         .insert(header::AUTHORIZATION, endpoint.authorization);
     parts.headers.insert(ROUTE_ID_HEADER, route.id.clone());
+    if let Some(callbacks) = &endpoint.callbacks
+        && let Some(lease) = public.aero_call_lease()
+    {
+        let operation = callbacks
+            .issue(identity, lease, forwarding.signal.clone(), || {
+                super::super::take_business().expect("forwarding owns the parent request")
+            })
+            .map_err(|_| EntryError::internal())?
+            .ok_or(UNAVAILABLE)?;
+        let mut header = HeaderValue::from_str(&operation.key).expect("hex operation reference");
+        header.set_sensitive(true);
+        parts.headers.insert(OPERATION_HEADER, header);
+        *forwarding.operation.lock().expect("module operation") = Some(operation);
+    }
     if let Some(request_id) = public.request_id() {
         parts.headers.insert(
             "x-emp-request-id",

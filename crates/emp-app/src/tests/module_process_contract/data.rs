@@ -38,6 +38,8 @@ use tokio::{
     time::timeout,
 };
 
+mod callbacks;
+
 const PREFIX: &str = "/api/module-runtime/data";
 const LEADER_EXIT_GATE: &str = "EMP_TEST_API3_DATA_LEADER_EXIT_GATE";
 const MANIFEST: &str = r#"{
@@ -47,6 +49,7 @@ const MANIFEST: &str = r#"{
         {"type":"http_route","id":"wait","method":"GET","path":"/wait","auth":"management"},
         {"type":"http_route","id":"upload","method":"POST","path":"/upload","auth":"management"},
         {"type":"http_route","id":"sse","method":"GET","path":"/sse","auth":"management"},
+        {"type":"http_route","id":"callback","method":"POST","path":"/callback","auth":"proxy"},
         {"type":"http_route","id":"probe","method":"GET","path":"/probe","auth":"management"},
         {"type":"http_route","id":"drop","method":"GET","path":"/drop","auth":"management"},
         {"type":"http_route","id":"redirect","method":"GET","path":"/redirect","auth":"management"},
@@ -94,6 +97,7 @@ pub(super) fn child(mut output: File) {
             let initialize = read_control_request(&mut input, INITIALIZE);
             let params: Initialize = serde_json::from_value(initialize["params"].clone()).unwrap();
             let authorization: Arc<str> = format!("Bearer {}", params.module_bearer).into();
+            let params = Arc::new(params);
             let initialized = Initialized {
                 manifest: ModuleManifest::from_json(MANIFEST.as_bytes()).unwrap(),
                 data_port: Some(data_port),
@@ -114,6 +118,7 @@ pub(super) fn child(mut output: File) {
                             client.unwrap().0,
                             authorization.clone(),
                             close_control.clone(),
+                            params.clone(),
                         ));
                     }
                     Some(result) = requests.join_next() => result.unwrap(),
@@ -134,7 +139,12 @@ fn fields<'a>(head: &'a [u8], name: &str) -> Vec<&'a [u8]> {
         .collect()
 }
 
-async fn serve(socket: TcpStream, authorization: Arc<str>, close_control: Arc<Notify>) {
+async fn serve(
+    socket: TcpStream,
+    authorization: Arc<str>,
+    close_control: Arc<Notify>,
+    params: Arc<Initialize>,
+) {
     let mut socket = BufReader::new(socket);
     let head = read_head(&mut socket).await.unwrap();
     if fields(&head, "authorization") != [authorization.as_bytes()] {
@@ -179,6 +189,10 @@ async fn serve(socket: TcpStream, authorization: Arc<str>, close_control: Arc<No
         .unwrap();
     side.write_all(&head).await.unwrap();
     match path {
+        b"/callback" => {
+            callbacks::child(socket, side, target, &head, &params).await;
+            return;
+        }
         b"/items/%61" => {
             let mut bytes = [0; 6];
             socket.read_exact(&mut bytes[..2]).await.unwrap();
@@ -266,9 +280,15 @@ async fn publish(
     generation: u64,
     command: Command,
 ) -> ModuleProcess {
-    let (process, manifest) = ModuleProcess::start(command, root, Handlers::default(), budget())
-        .await
-        .unwrap();
+    let (process, manifest) = ModuleProcess::start(
+        command,
+        root,
+        Handlers::default(),
+        budget(),
+        server.state.backend.modules.registry.callbacks.get(),
+    )
+    .await
+    .unwrap();
     server
         .state
         .backend
@@ -465,6 +485,7 @@ async fn start_sse(
     let mut side = BufReader::new(accept_sideband(side).await);
     let request = read_head(&mut side).await.unwrap();
     assert!(request.starts_with(format!("GET {target} HTTP/1.1\r\n").as_bytes()));
+    assert!(fields(&request, emp_modules::handshake::OPERATION_HEADER).is_empty());
     let reply = read_head(&mut client).await.unwrap();
     assert_status(&reply, 200);
     assert_eq!(
