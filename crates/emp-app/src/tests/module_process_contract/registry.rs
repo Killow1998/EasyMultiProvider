@@ -405,10 +405,9 @@ async fn check_routes(server: &ServerHandle, state_dir: &Path) {
     let (invalid, manifest) = start(state_dir, "fixture-module", json!([
         {"type":"http_route","id":"invalid","method":"GET","path":"/cannot match","auth":"management"},
     ])).await;
-    assert!(
-        registry
-            .publish_for_test(manifest, 2, &invalid, port, key_len)
-            .is_err()
+    assert_eq!(
+        registry.publish_for_test(manifest, 2, &invalid, port, key_len),
+        Err("route invalid cannot be represented in an HTTP request".into())
     );
     invalid.stop().await.unwrap();
     send("GET", "/", &[&session], 503).await;
@@ -492,10 +491,9 @@ fn module_routes_fit_the_authenticated_request_head_before_publication() {
             contribution("oversized", &oversized),
         )
         .await;
-        assert!(
-            registry
-                .publish_for_test(manifest, 2, &invalid, port, key_len)
-                .is_err()
+        assert_eq!(
+            registry.publish_for_test(manifest, 2, &invalid, port, key_len),
+            Err("route oversized cannot be represented in an HTTP request".into())
         );
         invalid.stop().await.unwrap();
         assert_wire(address, &wire(&oversized), false, 400).await;
@@ -582,10 +580,9 @@ fn proxy_route_publication_allows_the_shortest_native_bearer() {
             contribution("oversized", &oversized),
         )
         .await;
-        assert!(
-            registry
-                .publish_for_test(manifest, 2, &invalid, port, key_len)
-                .is_err()
+        assert_eq!(
+            registry.publish_for_test(manifest, 2, &invalid, port, key_len),
+            Err("route oversized cannot be represented in an HTTP request".into())
         );
         invalid.stop().await.unwrap();
         assert_wire(address, &wire(&oversized, bearer), false, 400).await;
@@ -973,6 +970,40 @@ fn core_update_rejects_enabled_api3_before_downloading_api2() {
         change_module(server, "gateway", "enable", 200).await;
         let original = fs::read(&settings).unwrap();
         let modules = server.state.backend.modules.clone();
+        let releases = OneShotUpstream::start_repeated_wire(403, "text/plain", None, 1, vec![]);
+        let updater = test_updater(root, &releases);
+        let error =
+            tokio::task::spawn_blocking(move || modules.prepare_update(&updater, crate::VERSION))
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert_eq!(error.0, "module_update_api3_unsupported");
+        assert!(releases.observed.try_recv().is_err());
+        assert_eq!(fs::read(&settings).unwrap(), original);
+    });
+}
+
+#[test]
+fn core_update_rejects_an_api3_record_even_after_falling_back_to_api2() {
+    use crate::modules::registry::Protocol;
+    use emp_modules::Module;
+    use std::fs;
+    let dir = fixture_dir().unwrap();
+    install_worker_fixture(
+        dir.path(),
+        Module::Decision,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    let settings = dir.path().join("state/modules/modules.json");
+    let mut installs: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    installs["decision"]["by_host_api"] =
+        json!({"3":{"artifact":{"digest":"a".repeat(64),"version":"3.1.0"}}});
+    fs::write(&settings, installs.to_string()).unwrap();
+    with_runtime_fixture(dir, async |server, root| {
+        let modules = server.state.backend.modules.clone();
+        assert!(modules.registry.running(Module::Decision).protocol == Some(Protocol::V2));
+        let original = fs::read(&settings).unwrap();
         let releases = OneShotUpstream::start_repeated_wire(403, "text/plain", None, 1, vec![]);
         let updater = test_updater(root, &releases);
         let error =
@@ -1762,13 +1793,13 @@ fn hook_snapshot_excludes_modules_published_during_the_read() {
         let publishers = [Mutex::new(first), Mutex::new(second)];
         let contributions = json!([{"type":"hook","phase":"check_access"}]);
         let mut changes = Vec::new();
-        for (old_id, new_id) in [("fixture-a", "fixture-c"), ("fixture-b", "fixture-d")] {
-            let (old, manifest) = start(root, old_id, contributions.clone()).await;
+        for id in ["fixture-a", "fixture-b"] {
+            let (old, manifest) = start(root, id, contributions.clone()).await;
             registry.publish_for_test(manifest, 0, &old, 0, 0).unwrap();
-            changes.push((start(root, new_id, contributions.clone()).await, old));
+            changes.push((id, old));
         }
         *registry.probes.publish_probe.lock().unwrap() = Some(Arc::new(move |id, prepared| {
-            let mut gate = publishers[usize::from(id == "fixture-d")].lock().unwrap();
+            let mut gate = publishers[usize::from(id == "fixture-b")].lock().unwrap();
             if prepared {
                 let (ready, released) = gate.0.take().unwrap();
                 ready.send(()).unwrap();
@@ -1785,14 +1816,11 @@ fn hook_snapshot_excludes_modules_published_during_the_read() {
         }));
         let writes = changes
             .into_iter()
-            .map(|((process, manifest), old)| {
+            .map(|(id, old)| {
                 let modules = Arc::clone(modules);
                 tokio::task::spawn_blocking(move || {
-                    modules
-                        .registry
-                        .publish_for_test(manifest, 1, &process, 0, 0)
-                        .unwrap();
-                    (process, old)
+                    modules.registry.revoke(id, 0);
+                    old
                 })
             })
             .collect::<Vec<_>>();
@@ -1807,12 +1835,10 @@ fn hook_snapshot_excludes_modules_published_during_the_read() {
             .map(|module| module.generation)
             .collect::<Vec<_>>();
         for writer in writes {
-            let (process, old) = writer.await.unwrap();
-            process.stop().await.unwrap();
-            old.stop().await.unwrap();
+            writer.await.unwrap().stop().await.unwrap();
         }
         assert_eq!(generations, [0, 0]);
-        assert_eq!(registry.get("fixture-c").unwrap().generation, 1);
-        assert_eq!(registry.get("fixture-d").unwrap().generation, 1);
+        assert!(registry.get("fixture-a").is_none());
+        assert!(registry.get("fixture-b").is_none());
     });
 }

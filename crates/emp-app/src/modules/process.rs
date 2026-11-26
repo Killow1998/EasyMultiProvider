@@ -225,6 +225,12 @@ impl ModuleProcess {
             #[cfg(unix)]
             let invalid_executable = invalid_executable
                 || error.raw_os_error() == Some(rustix::io::Errno::NOEXEC.raw_os_error());
+            #[cfg(target_os = "macos")]
+            let invalid_executable = invalid_executable
+                || matches!(
+                    error.raw_os_error(),
+                    Some(libc::EBADEXEC | libc::EBADARCH | libc::EBADMACHO)
+                );
             #[cfg(windows)]
             let invalid_executable = invalid_executable
                 || matches!(

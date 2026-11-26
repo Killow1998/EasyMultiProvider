@@ -444,21 +444,19 @@ impl ModuleRegistry {
     pub fn revoke(&self, id: &str, generation: u64) {
         let official = official_module(id);
         let _saved = official.map(|_| self.saved.lock().expect("module settings"));
-        let retired = {
-            let mut slots = self.slots.lock().expect("module registry");
-            let Some(slot) = slots.get(id) else { return };
-            let mut slot = slot.lock().expect("module runtime");
+        let retired = self.probes.publish(&self.slots, id, |slots| {
+            let mut slot = slots.get(id)?.lock().expect("module runtime");
             if !matches!(&slot.runtime, Some(Runtime::V3(active)) if active.generation == generation)
             {
-                return;
+                return None;
             }
             let retired = slot.transition(id, None, official.map(|_| "module_stopped"), None);
             drop(slot);
             if official.is_none() {
                 slots.remove(id);
             }
-            retired
-        };
+            Some(retired)
+        });
         drop(retired);
     }
 }

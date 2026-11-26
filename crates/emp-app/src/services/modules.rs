@@ -172,10 +172,10 @@ impl Modules {
         let installed: Vec<_> = saved
             .iter()
             .filter_map(|(&module, install)| {
-                let running = self.registry.running(module);
-                if running.protocol == Some(Protocol::V3) {
+                if install.has_v3() {
                     return None;
                 }
+                let running = self.registry.running(module);
                 let artifact = running.runtime.as_ref().and_then(Runtime::artifact);
                 let version = install.version(artifact)?;
                 Some((module, version.to_owned()))
@@ -401,9 +401,7 @@ impl Modules {
         if enabled.peek().is_none() {
             return Ok(());
         }
-        if enabled.any(|(&module, install)| {
-            self.protocol(self.registry.running(module).protocol, Some(install)) == Protocol::V3
-        }) {
+        if enabled.any(|(_, install)| install.has_v3()) {
             return Err(UpdateError("module_update_api3_unsupported"));
         }
         for (&module, install) in updated.iter_mut().filter(|(_, install)| install.enabled) {

@@ -280,7 +280,7 @@ fn m01_api3_rejected_current_uses_api2_and_keeps_device_credentials() {
 }
 
 #[test]
-fn m01_api2_versions_drive_status_and_release_offers_until_v3_is_pinned() {
+fn m01_api2_versions_drive_status_and_release_offers_only_for_ids_without_v3_records() {
     let workspace = Workspace::new();
     let gateway = v3(&workspace, "gateway", "valid");
     let aero = v3(&workspace, "aero", "valid");
@@ -288,7 +288,7 @@ fn m01_api2_versions_drive_status_and_release_offers_until_v3_is_pinned() {
     save(
         &workspace,
         &json!({
-            "gateway": install(None, Some(&gateway)),
+            "gateway": install(Some(&json!({"version":"2.2.0","digest":digest})), Some(&gateway)),
             "decision": {"enabled":false,"versions":{},"previous":{"version":"2.0.0","digest":digest}},
             "aggregate": {"enabled":false,"versions":{"0.1.0":digest}},
             "team": {"enabled":false,"versions":{"0.1.0":digest},"module_versions":{"0.1.0":"1.0.0"}},
@@ -341,8 +341,7 @@ fn m01_api2_versions_drive_status_and_release_offers_until_v3_is_pinned() {
             vec![
                 ("decision", "2.0.0"),
                 ("aggregate", "0.1.0"),
-                ("team", "1.0.0"),
-                ("aero", "2.1.0")
+                ("team", "1.0.0")
             ],
             [
                 json!("2.0.0"),
