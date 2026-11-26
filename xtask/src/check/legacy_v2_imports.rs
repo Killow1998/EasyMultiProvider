@@ -1,8 +1,18 @@
-use super::{Result, imports::Imports};
+//! 非许可文件引用 API2 或宿主重导出的旧入口时，报告文件和行号。
+//! 检查 use 树（含别名、通配、嵌套和 crate/self/super 相对路径）、限定表达式和
+//! 类型路径、宏参数中的 Rust 路径，以及可见的 type 别名和 pub use 重导出。
+//! 许可文件的导出只允许登记模块按登记来源和名称声明。
+//! 过程宏生成的代码、include!、#[path] 和构建脚本生成的源码由其他规则或评审处理。
+
+use super::{
+    Result,
+    imports::{Imports, type_path, use_paths},
+};
 use proc_macro2::{TokenStream, TokenTree};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::OnceLock};
 use syn::{
     ext::IdentExt,
+    parse::{ParseStream, Parser, discouraged::Speculative},
     visit::{self, Visit},
 };
 
@@ -19,29 +29,31 @@ const SDK_EXPORTS: &[&str] = &[
     "worker",
     "workspace",
 ];
-const HOST_EXPORTS: &[&str] = &[
-    "AeroEndpoint",
-    "Call",
-    "CallParent",
-    "Callers",
-    "DecisionDiscovery",
-    "GatewayClients",
-    "TeamCommand",
-    "TeamFailure",
-    "TeamRequestDenied",
-    "TeamState",
-    "Worker",
-    "augment_aero_catalog",
-    "augment_aero_public",
-    "discover_decision",
-    "execute_decision",
-    "panel_entry",
-    "relay_aero",
-    "resolve_aggregate",
-    "selected_aero_config",
-    "serve_aero_websocket",
-    "validate_aero_update",
-    "validate_decision_headers",
+const SDK: &[&str] = &["emp_modules"];
+const HOST: &[&str] = &["emp_app", "modules"];
+const HOST_EXPORTS: &[(&str, &str, &str)] = &[
+    ("aero", "Endpoint", "AeroEndpoint"),
+    ("aero", "Call", "Call"),
+    ("aero", "CallParent", "CallParent"),
+    ("aero", "Callers", "Callers"),
+    ("aero", "augment_catalog", "augment_aero_catalog"),
+    ("aero", "augment_public", "augment_aero_public"),
+    ("aero", "relay", "relay_aero"),
+    ("aero", "selected_config", "selected_aero_config"),
+    ("aero", "serve", "serve_aero_websocket"),
+    ("aero", "validate_update", "validate_aero_update"),
+    ("aggregate", "resolve", "resolve_aggregate"),
+    ("decision", "DecisionDiscovery", "DecisionDiscovery"),
+    ("decision", "discover", "discover_decision"),
+    ("decision", "execute", "execute_decision"),
+    ("decision", "validate_headers", "validate_decision_headers"),
+    ("gateway", "GatewayClients", "GatewayClients"),
+    ("team", "Command", "TeamCommand"),
+    ("team", "Failure", "TeamFailure"),
+    ("team", "RequestDenied", "TeamRequestDenied"),
+    ("team", "TeamState", "TeamState"),
+    ("ui", "entry", "panel_entry"),
+    ("worker", "Worker", "Worker"),
 ];
 const TRANSITION_FILES: &[&str] = &[
     "crates/emp-app/src/api/compact.rs",
@@ -81,36 +93,67 @@ const TRANSITION_FILES: &[&str] = &[
     "crates/emp-app/src/startup_recovery/tests.rs",
     "crates/emp-app/src/tests/catalog_api_contract/routes.rs",
     "crates/emp-app/src/tests/native_api_contract/images.rs",
+    "crates/emp-mod-aggregate/src/lib.rs",
+    "crates/emp-mod-aggregate/src/main.rs",
+    "crates/emp-mod-decision/src/lib.rs",
+    "crates/emp-mod-decision/src/main.rs",
+    "crates/emp-mod-gateway/src/lib.rs",
+    "crates/emp-mod-gateway/src/main.rs",
+    "crates/emp-mod-team/src/lib.rs",
+    "crates/emp-mod-team/src/main.rs",
+    "crates/emp-mod-team/src/server/accounts.rs",
+    "crates/emp-mod-team/src/server/audit.rs",
+    "crates/emp-mod-team/src/server/backup.rs",
+    "crates/emp-mod-team/src/server/enrollment.rs",
+    "crates/emp-mod-team/src/server/mod.rs",
+    "crates/emp-mod-team/src/server/profiles.rs",
+    "crates/emp-mod-team/src/server/shares.rs",
+    "crates/emp-mod-team/src/server/tests.rs",
+    "crates/emp-mod-team/src/server/usage.rs",
+    "crates/emp-mod-team/src/server/weekly_budget.rs",
     "xtask/src/package.rs",
     "xtask/src/release.rs",
     "xtask/src/smoke.rs",
 ];
 
+type ModulePath = Vec<String>;
+type ForwardedPaths = BTreeSet<ModulePath>;
+
+enum Reference<'ast> {
+    Path,
+    Glob {
+        public: bool,
+    },
+    Named {
+        name: &'ast syn::Ident,
+        public: bool,
+    },
+}
+
 pub(super) fn check(path: &str, source: &str, errors: &mut Vec<String>) -> Result {
     if !path.ends_with(".rs")
         || path.starts_with("crates/emp-app/src/modules/legacy_v2/")
         || path.starts_with("crates/emp-modules/src/legacy_v2/")
-        || path.strip_prefix("crates/").is_some_and(|path| {
-            matches!(
-                path.split('/').next(),
-                Some("emp-mod-aggregate" | "emp-mod-decision" | "emp-mod-gateway" | "emp-mod-team")
-            )
-        })
     {
         return Ok(());
     }
-    let facade_exports = match path {
-        SDK_ROOT => SDK_EXPORTS,
-        HOST_ROOT => HOST_EXPORTS,
-        _ => &[],
-    };
+    static FORWARDED: OnceLock<Result<ForwardedPaths>> = OnceLock::new();
+    let forwarded = FORWARDED
+        .get_or_init(|| forwarded_paths(&crate::project_root()))
+        .as_ref()
+        .map_err(String::clone)?;
+    check_with_forwarded(path, source, forwarded, errors)
+}
+
+fn check_with_forwarded(
+    path: &str,
+    source: &str,
+    forwarded: &ForwardedPaths,
+    errors: &mut Vec<String>,
+) -> Result {
     let syntax = syn::parse_file(source).map_err(|error| format!("{path}: {error}"))?;
-    let mut visitor = LegacyImports {
-        imports: Imports::file(path, &syntax.items),
-        allowed: !facade_exports.is_empty() || TRANSITION_FILES.contains(&path),
-        facade_exports,
-        lines: BTreeSet::new(),
-    };
+    let mut visitor = LegacyImports::new(path, &syntax);
+    visitor.forwarded = Some(forwarded);
     visitor.visit_file(&syntax);
     errors.extend(visitor.lines.into_iter().map(|line| {
         format!(
@@ -120,106 +163,216 @@ pub(super) fn check(path: &str, source: &str, errors: &mut Vec<String>) -> Resul
     Ok(())
 }
 
+fn forwarded_paths(root: &std::path::Path) -> Result<ForwardedPaths> {
+    let mut declarations = Vec::new();
+    for path in [SDK_ROOT, HOST_ROOT]
+        .into_iter()
+        .chain(TRANSITION_FILES.iter().copied())
+    {
+        if root.join(path).is_file() {
+            let source = super::read(root, path)?;
+            let syntax = syn::parse_file(&source).map_err(|error| format!("{path}: {error}"))?;
+            let mut visitor = LegacyImports::new(path, &syntax);
+            visitor.visit_file(&syntax);
+            declarations.extend(visitor.declarations);
+        }
+    }
+    Ok(legacy_exports(declarations))
+}
+
+fn legacy_exports(mut declarations: Vec<(ModulePath, ModulePath)>) -> ForwardedPaths {
+    let mut forwarded = BTreeSet::new();
+    loop {
+        let count = forwarded.len();
+        declarations.retain(|(export, source)| {
+            if legacy_path(source, false, &forwarded) {
+                forwarded.insert(export.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if forwarded.len() == count {
+            return forwarded;
+        }
+    }
+}
+
+fn legacy_path(path: &[String], entire_module: bool, forwarded: &ForwardedPaths) -> bool {
+    module_tail(path, SDK).is_some_and(|tail| {
+        tail.first().map_or(entire_module, |name| {
+            name == "legacy_v2" || SDK_EXPORTS.contains(&name.as_str())
+        })
+    }) || module_tail(path, HOST).is_some_and(|tail| {
+        tail.first().map_or(entire_module, |name| {
+            name == "legacy_v2" || HOST_EXPORTS.iter().any(|&(_, _, alias)| alias == name)
+        })
+    }) || (1..=path.len()).any(|len| forwarded.contains(&path[..len]))
+        || (entire_module
+            && forwarded
+                .iter()
+                .any(|export| export.len() == path.len() + 1 && export.starts_with(path)))
+}
+
+fn module_tail<'path>(path: &'path [String], module: &[&str]) -> Option<&'path [String]> {
+    (path.get(..module.len())? == module).then_some(&path[module.len()..])
+}
+
+fn approved_export(module: &[String], source: &[String], exported_as: &str) -> bool {
+    if module == SDK
+        && let Some([legacy, symbol]) = module_tail(source, SDK)
+    {
+        return legacy == "legacy_v2"
+            && symbol == exported_as
+            && SDK_EXPORTS.contains(&exported_as);
+    }
+    if module == HOST
+        && let Some([legacy, submodule, symbol]) = module_tail(source, HOST)
+    {
+        return legacy == "legacy_v2"
+            && HOST_EXPORTS.contains(&(submodule.as_str(), symbol.as_str(), exported_as));
+    }
+    false
+}
+
 struct LegacyImports<'source> {
     imports: Imports<'source>,
+    crate_name: String,
     allowed: bool,
-    facade_exports: &'static [&'static str],
+    forwarding_entry: bool,
+    forwarded: Option<&'source ForwardedPaths>,
+    declarations: Vec<(ModulePath, ModulePath)>,
     lines: BTreeSet<usize>,
 }
 
-impl LegacyImports<'_> {
-    fn check_path(&mut self, path: &syn::Path, glob: bool, reexport: bool) {
-        let path_names = self.imports.resolve(path);
-        let names: Vec<_> = path_names.iter().map(String::as_str).collect();
-        let (exports, tail) = match names.as_slice() {
-            ["emp_modules", rest @ ..] => (SDK_EXPORTS, rest),
-            ["crate", "modules", rest @ ..] | ["modules", rest @ ..] => (HOST_EXPORTS, rest),
-            _ => (&[][..], &[][..]),
+impl<'source> LegacyImports<'source> {
+    fn new(path: &'source str, syntax: &syn::File) -> Self {
+        let crate_name = match path.split('/').collect::<Vec<_>>().as_slice() {
+            ["crates", name, "src", ..] | [name, "src", ..] => name.replace('-', "_"),
+            _ => String::new(),
         };
-        let exposes_root = !exports.is_empty() && tail.is_empty() && (glob || reexport);
-        if (!self.allowed || glob || reexport)
-            && (names.contains(&"legacy_v2")
-                || exposes_root
-                || tail.first().is_some_and(|name| exports.contains(name)))
+        let forwarding_entry = matches!(path, SDK_ROOT | HOST_ROOT);
+        Self {
+            imports: Imports::file(path, &syntax.items),
+            crate_name,
+            allowed: forwarding_entry || TRANSITION_FILES.contains(&path),
+            forwarding_entry,
+            forwarded: None,
+            declarations: Vec::new(),
+            lines: BTreeSet::new(),
+        }
+    }
+
+    fn check_path(&mut self, path: &syn::Path, reference: Reference<'_>) {
+        let (entire_module, public, export) = match reference {
+            Reference::Path => (false, false, None),
+            Reference::Glob { public } => (true, public, None),
+            Reference::Named { name, public } => (public, public, Some(name)),
+        };
+        if self.forwarded.is_some() && self.allowed && !public {
+            return;
+        }
+        let source = self
+            .imports
+            .qualify(path, &self.crate_name, &["emp_app", "emp_modules"]);
+        let Some(forwarded) = self.forwarded else {
+            if let Some(name) = export {
+                let mut module = self.imports.module_path(&self.crate_name);
+                module.push(name.unraw().to_string());
+                self.declarations.push((module, source));
+            }
+            return;
+        };
+        if legacy_path(&source, entire_module, forwarded)
+            && !export.is_some_and(|name| {
+                self.forwarding_entry
+                    && approved_export(
+                        &self.imports.module_path(&self.crate_name),
+                        &source,
+                        &name.unraw().to_string(),
+                    )
+            })
         {
             self.lines
                 .insert(path.segments[0].ident.span().start().line);
         }
     }
 
-    fn use_tree(&mut self, tree: &syn::UseTree, path: &mut syn::Path, reexport: bool) {
-        let (ident, exported_as) = match tree {
-            syn::UseTree::Path(part) => {
-                path.segments.push(part.ident.clone().into());
-                self.use_tree(&part.tree, path, reexport);
-                path.segments.pop();
-                path.segments.pop_punct();
-                return;
-            }
-            syn::UseTree::Group(group) => {
-                for part in &group.items {
-                    self.use_tree(part, path, reexport);
-                }
-                return;
-            }
-            syn::UseTree::Glob(_) => (None, None),
-            syn::UseTree::Name(part) => (Some(&part.ident), Some(&part.ident)),
-            syn::UseTree::Rename(part) => (Some(&part.ident), Some(&part.rename)),
-        };
-        let leaf = ident.filter(|ident| *ident != "self");
-        if let Some(leaf) = leaf {
-            path.segments.push(leaf.clone().into());
-        }
-        if !path.segments.is_empty() {
-            let approved_export = exported_as.is_some_and(|name| {
-                self.facade_exports
-                    .contains(&name.unraw().to_string().as_str())
-            });
-            self.check_path(path, ident.is_none(), reexport && !approved_export);
-        }
-        if leaf.is_some() {
-            path.segments.pop();
-            path.segments.pop_punct();
-        }
-    }
-
     fn macro_tokens(&mut self, tokens: TokenStream) {
-        for token in tokens {
-            match token {
-                TokenTree::Ident(ident) if ident.unraw() == "legacy_v2" => {
-                    self.lines.insert(ident.span().start().line);
+        let parse = |input: ParseStream| {
+            while !input.is_empty() {
+                let mut candidate = input.fork();
+                let target = candidate.parse::<syn::TypePath>().or_else(|_| {
+                    candidate = input.fork();
+                    let expression = candidate.parse::<syn::ExprPath>()?;
+                    Ok::<_, syn::Error>(syn::TypePath {
+                        qself: expression.qself,
+                        path: expression.path,
+                    })
+                });
+                if let Ok(target) = target {
+                    input.advance_to(&candidate);
+                    if target.path.leading_colon.is_some() || target.path.segments.len() > 1 {
+                        self.check_path(&target.path, Reference::Path);
+                    }
+                    if let Some(qualified) = &target.qself {
+                        self.visit_type(&qualified.ty);
+                    }
+                    for segment in &target.path.segments {
+                        self.visit_path_arguments(&segment.arguments);
+                    }
+                } else if let TokenTree::Group(group) = input.parse()? {
+                    self.macro_tokens(group.stream());
                 }
-                TokenTree::Group(group) => self.macro_tokens(group.stream()),
-                _ => {}
             }
-        }
+            Ok(())
+        };
+        parse.parse2(tokens).expect("parser consumes every token");
     }
 }
 
 impl<'ast> Visit<'ast> for LegacyImports<'_> {
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
-        let mut path = syn::Path {
-            leading_colon: item.leading_colon,
-            segments: Default::default(),
-        };
-        self.use_tree(
-            &item.tree,
-            &mut path,
-            !matches!(item.vis, syn::Visibility::Inherited),
-        );
+        let public = !matches!(item.vis, syn::Visibility::Inherited);
+        use_paths(item, |path, name| {
+            self.check_path(
+                path,
+                match name {
+                    Some(name) => Reference::Named { name, public },
+                    None => Reference::Glob { public },
+                },
+            );
+        });
     }
 
     fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
-        self.check_path(
-            &item.ident.clone().into(),
-            false,
-            !matches!(item.vis, syn::Visibility::Inherited),
-        );
+        let public = !matches!(item.vis, syn::Visibility::Inherited);
+        let name = item.rename.as_ref().map_or(&item.ident, |(_, alias)| alias);
+        let mut path: syn::Path = item.ident.clone().into();
+        path.leading_colon = Some(syn::Token![::](item.ident.span()));
+        self.check_path(&path, Reference::Named { name, public });
+    }
+
+    fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
+        if let Some(target) = type_path(&item.ty) {
+            self.check_path(
+                &target.path,
+                Reference::Named {
+                    name: &item.ident,
+                    public: !matches!(item.vis, syn::Visibility::Inherited),
+                },
+            );
+        }
+        if self.forwarded.is_some() {
+            visit::visit_item_type(self, item);
+        }
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
-        self.check_path(path, false, false);
-        visit::visit_path(self, path);
+        if self.forwarded.is_some() && !self.allowed {
+            self.check_path(path, Reference::Path);
+            visit::visit_path(self, path);
+        }
     }
 
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
@@ -231,22 +384,25 @@ impl<'ast> Visit<'ast> for LegacyImports<'_> {
     }
 
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        self.imports.enter_block(block);
-        visit::visit_block(self, block);
-        self.imports.leave_scope();
+        if self.forwarded.is_some() {
+            self.imports.enter_block(block);
+            visit::visit_block(self, block);
+            self.imports.leave_scope();
+        }
     }
 
     fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
-        if !self.allowed {
+        if self.forwarded.is_some() && !self.allowed {
             self.macro_tokens(invocation.tokens.clone());
+            visit::visit_macro(self, invocation);
         }
-        visit::visit_macro(self, invocation);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::check;
+    use super::{SDK_ROOT, check, check_with_forwarded, forwarded_paths};
+    use std::fs;
 
     #[test]
     fn rejects_legacy_imports_and_qualified_paths() {
@@ -304,5 +460,146 @@ mod tests {
         .unwrap();
         assert_eq!(errors.len(), 3, "{errors:?}");
         assert!(errors[2].starts_with("[legacy-v2-imports] crates/emp-modules/src/lib.rs:1:"));
+    }
+
+    #[test]
+    fn rejects_relative_api2_paths_and_parent_globs() {
+        for (path, source, line) in [
+            (
+                "crates/emp-app/src/modules/hooks.rs",
+                "use super::TeamState;",
+                1,
+            ),
+            (
+                "crates/emp-app/src/modules/hooks.rs",
+                "use super::*;\nfn probe(_: TeamState) {}",
+                1,
+            ),
+            (
+                "crates/emp-app/src/modules/hooks.rs",
+                "use super::{self as host};\nfn probe(_: host::TeamState) {}",
+                2,
+            ),
+            (
+                "crates/emp-app/src/modules/hooks.rs",
+                "mod nested { use super::super::TeamState; }",
+                1,
+            ),
+            (
+                "crates/emp-app/src/lib.rs",
+                "use self::modules::TeamState;",
+                1,
+            ),
+            (
+                "crates/emp-app/src/modules/hooks/mod.rs",
+                "use super::TeamState;",
+                1,
+            ),
+            (
+                "crates/emp-modules/src/handshake.rs",
+                "fn probe(_: crate::Module) {}",
+                1,
+            ),
+        ] {
+            let mut errors = Vec::new();
+            check(path, source, &mut errors).unwrap();
+            assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+            assert!(errors[0].starts_with(&format!("[legacy-v2-imports] {path}:{line}:")));
+        }
+    }
+
+    #[test]
+    fn rejects_visible_type_aliases_and_their_consumers() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let declaring = "crates/emp-app/src/services/modules.rs";
+        let source = "pub(crate) type CompatHello = emp_modules::legacy_v2::Hello;";
+        let file = directory.path().join(declaring);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+
+        let forwarded = forwarded_paths(directory.path()).unwrap();
+        let mut errors = Vec::new();
+        let consumer = "crates/emp-app/src/modules/hooks.rs";
+        check_with_forwarded(declaring, source, &forwarded, &mut errors).unwrap();
+        check_with_forwarded(
+            consumer,
+            "use crate::services::modules::CompatHello;",
+            &forwarded,
+            &mut errors,
+        )
+        .unwrap();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].starts_with(&format!("[legacy-v2-imports] {declaring}:1:")));
+        assert!(errors[1].starts_with(&format!("[legacy-v2-imports] {consumer}:1:")));
+    }
+
+    #[test]
+    fn matches_sdk_root_exports_by_module_source_and_name() {
+        let source = "pub use crate::legacy_v2 as workspace;\n\
+                      pub mod compat { pub use crate::legacy_v2::workspace; }\n\
+                      pub mod wrong { pub use crate::legacy_v2 as workspace; }\n\
+                      pub use crate::legacy_v2::worker as team;\n\
+                      pub use crate::legacy_v2::{Command, Module};";
+        let mut errors = Vec::new();
+        check(SDK_ROOT, source, &mut errors).unwrap();
+        assert_eq!(errors.len(), 4, "{errors:?}");
+        for (error, line) in errors.iter().zip(1..=4) {
+            assert!(error.starts_with(&format!("[legacy-v2-imports] {SDK_ROOT}:{line}:")));
+        }
+    }
+
+    #[test]
+    fn checks_macro_paths_without_flagging_local_identifiers() {
+        let source = "use emp_modules as sdk;\n\
+                      fn probe(legacy_v2: bool) {\n\
+                          json!(emp_modules::Module::Team);\n\
+                          json!({\"module\": sdk::Module::Team});\n\
+                          json!(legacy_v2);\n\
+                          assert!(emp_modules::legacy_v2::HOST_API < 3);\n\
+                      }";
+        let path = "crates/emp-app/src/modules/hooks.rs";
+        let mut errors = Vec::new();
+        check(path, source, &mut errors).unwrap();
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        for (error, line) in errors.iter().zip([3, 4, 6]) {
+            assert!(error.starts_with(&format!("[legacy-v2-imports] {path}:{line}:")));
+        }
+    }
+
+    #[test]
+    fn rejects_new_files_in_legacy_module_crates() {
+        let path = "crates/emp-mod-decision/src/api3.rs";
+        let mut errors = Vec::new();
+        check(path, "pub use emp_modules::legacy_v2::*;", &mut errors).unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with(&format!("[legacy-v2-imports] {path}:1:")));
+    }
+
+    #[test]
+    fn repository_has_no_unapproved_api2_references() {
+        let root = crate::project_root();
+        let mut files = ["crates", "tests", "xtask/src"]
+            .map(|path| root.join(path))
+            .to_vec();
+        let mut errors = Vec::new();
+        while let Some(file) = files.pop() {
+            if file.is_dir() {
+                files.extend(
+                    fs::read_dir(file)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+            } else if file.extension().is_some_and(|extension| extension == "rs") {
+                let path = file
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .replace('\\', "/");
+                check(&path, &fs::read_to_string(file).unwrap(), &mut errors).unwrap();
+            }
+        }
+        errors.sort();
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
     }
 }
