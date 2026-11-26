@@ -17,7 +17,7 @@ pub(super) enum GatewayRead {
 impl GatewayRead {
     pub(super) fn for_path(path: &str) -> Option<Self> {
         match path {
-            "/api/gateway" | "/api/decisions/connection" => Some(Self::Connection),
+            "/api/gateway" => Some(Self::Connection),
             "/api/gateway/clients" => Some(Self::Clients),
             "/api/gateway/usage" => Some(Self::Usage),
             _ => None,

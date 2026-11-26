@@ -168,7 +168,7 @@ impl Modules {
         self.v2_in(module, self.registry.running(module))
     }
 
-    pub(super) fn v2_in(
+    pub(in crate::modules) fn v2_in(
         &self,
         module: Module,
         slot: crate::modules::registry::Selection,

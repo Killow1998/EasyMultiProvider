@@ -3,7 +3,6 @@ pub(crate) mod body;
 pub(crate) mod catalog;
 pub(crate) mod error;
 pub(crate) mod gateway;
-pub(super) mod host;
 pub(crate) mod inference;
 pub(crate) mod inspection;
 pub(super) mod lifecycle;
@@ -24,6 +23,7 @@ pub(super) mod websocket;
 
 use super::head::RawRequestHead;
 use crate::app::ServerState;
+use crate::http::request::module_runtime_target;
 use axum::{
     Extension, Router,
     extract::{FromRequestParts, Request, State},
@@ -62,23 +62,17 @@ pub(super) async fn unmatched(
 
 pub(super) async fn guard_route_method(
     state: State<Arc<ServerState>>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Response {
-    if let Some(module) = request
-        .extensions_mut()
-        .remove::<module_runtime::ModuleTarget>()
-    {
-        return module_runtime::dispatch(state.0, module, request)
-            .await
-            .unwrap_or_else(IntoResponse::into_response);
-    }
     let path = match raw_head(request.extensions()) {
         Ok(raw) => raw.request().raw_path(),
         Err(error) => return error.into_response(),
     };
     if path.starts_with('/')
-        && (request.method() != Method::HEAD || matches!(path, "/" | "/index.html" | "/healthz"))
+        && (request.method() != Method::HEAD
+            || module_runtime_target(path).is_some()
+            || matches!(path, "/" | "/index.html" | "/healthz"))
     {
         return next.run(request).await;
     }

@@ -12,10 +12,17 @@ use std::collections::BTreeSet;
 use syn::ext::IdentExt as _;
 
 const SDK_SRC: &str = "crates/emp-modules/src/";
-const API3: &[&str] = &["handshake", "host", "manifest", "peer", "reply_object"];
+const API3: &[&str] = &[
+    "decision_plan",
+    "handshake",
+    "manifest",
+    "peer",
+    "reply_object",
+];
 const SDK_EXPORTS: &str = "Command , GatewayIdentity , Module , aggregate , decision , gateway , team , worker , workspace ,";
 const MODULE_FILES: &[&str] = &[
     "crates/emp-app/src/app.rs",
+    "crates/emp-app/src/modules/decision.rs",
     "crates/emp-app/src/modules/registry.rs",
     "crates/emp-app/src/server/http/modules.rs",
     "crates/emp-app/src/services/configuration/publication.rs",

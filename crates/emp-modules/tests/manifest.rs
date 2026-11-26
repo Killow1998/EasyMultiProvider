@@ -211,9 +211,7 @@ fn ids_are_unique_across_route_and_panel_declarations() {
         },
     ] {
         let id = match &extra {
-            Contribution::HttpRoute { id, .. }
-            | Contribution::PublicHttpRoute { id, .. }
-            | Contribution::Panel { id, .. } => id.clone(),
+            Contribution::HttpRoute { id, .. } | Contribution::Panel { id, .. } => id.clone(),
             _ => unreachable!(),
         };
         let mut manifest = manifest();

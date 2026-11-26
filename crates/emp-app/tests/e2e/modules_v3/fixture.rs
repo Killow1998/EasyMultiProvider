@@ -1,5 +1,8 @@
 use crate::support::{Workspace, modules::eventually};
-use emp_modules::handshake::{INITIALIZE, Initialize, OPERATION_HEADER};
+use emp_modules::{
+    decision_plan::{DISCOVERY_PLAN, PLAN},
+    handshake::{INITIALIZE, Initialize, OPERATION_HEADER},
+};
 use emp_test_support::{Deadline, DeadlineIo, test_timeout, write_executable};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -95,6 +98,11 @@ pub(super) fn v2(workspace: &Workspace, id: &str, stopped_first: bool) -> Value 
     let panel = json!({"value":"export const protocol = 2;"});
     let decision = json!({"value":{"Ok":{"provider":"responses","protocol":"systemone",
         "model":{"default":"m01-decision-model"},"headers":[]}}});
+    let second = json!({"value":{"Ok":{"provider":"second","protocol":"openrouter",
+        "model":{"default":"decision-model"},"headers":["images"]}}});
+    let first = json!({"value":{"Ok":{"provider":"first","protocol":"openrouter",
+        "model":{"default":"decision-model"},"headers":[]}}});
+    let discovery = json!({"value":{"check_key":true,"filter_decisions":true}});
     let unchosen = json!({"value":{"Err":"provider_required"}});
     let caller = json!({"value":{"id":"retained","name":"Retained device"}});
     let digest = format!("{:x}", Sha256::digest(DEVICE_TOKEN));
@@ -106,6 +114,9 @@ while IFS= read -r line; do
     case "$line" in
         *'"command":"read_panel"'*) printf '%s\n' '{panel}' ;;
         *'"command":"decision"'*'"default_service":null,"override_service":null'*) printf '%s\n' '{unchosen}' ;;
+        *'"command":"decision"'*'"operation":"discover"'*) printf '%s\n' '{discovery}' ;;
+        *'"command":"decision"'*'"override_service":{{"id":"first"'*) printf '%s\n' '{first}' ;;
+        *'"command":"decision"'*'"default_service":{{"id":"second"'*) printf '%s\n' '{second}' ;;
         *'"command":"decision"'*'"operation":"plan"'*) printf '%s\n' '{decision}' ;;
         *'"command":"gateway"'*'"operation":"identify"'*'"digest":"{digest}"'*'"id":"retained"'*) printf '%s\n' '{caller}' ;;
         *) printf '%s\n' '{{"value":null,"error":"invalid_module_command"}}' ;;
@@ -131,18 +142,7 @@ fn child_process() {
     };
     let id = std::env::var(ID).unwrap();
     let mut input = BufReader::new(io::stdin());
-    let mut line = String::new();
-    input.read_line(&mut line).unwrap();
-    let length: u64 = line
-        .trim_end()
-        .strip_prefix("Content-Length: ")
-        .unwrap()
-        .parse()
-        .unwrap();
-    line.clear();
-    input.read_line(&mut line).unwrap();
-    assert_eq!(line, "\r\n");
-    let request: Value = serde_json::from_reader(input.take(length)).unwrap();
+    let request = read_control(&mut input).unwrap();
     assert_eq!(request["method"], INITIALIZE);
     let initialize: Initialize = serde_json::from_value(request["params"].clone()).unwrap();
     if mode == "wrong-id" {
@@ -158,26 +158,19 @@ fn child_process() {
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let mut ready = Socket::connect(control).await.unwrap();
-        let mut manifest = json!({
+        let decision = mode.starts_with("decision-");
+        let manifest = json!({
             "id":if mode == "wrong-id" { "wrong-id" } else { &id },
             "module_version":VERSION,"host_api":{"major":3,"min_minor":0},
-            "contributions":if mode == "control-only" { json!([]) } else { json!([
+            "contributions":if decision && mode != "decision-undeclared" { json!([{"type":"decision_plan"}]) }
+            else if decision || mode == "control-only" { json!([]) } else { json!([
                 {"type":"http_route","id":"probe","method":"GET","path":"/probe","auth":"management"},
                 {"type":"http_route","id":"stream","method":"GET","path":"/stream","auth":"local_proxy"},
                 {"type":"http_route","id":"callback","method":"POST","path":"/callback","auth":"local_proxy"}
             ]) }
         });
-        if mode.starts_with("decision") {
-            manifest["contributions"] = json!([
-                {"type":"public_http_route","id":"decisions","method":"POST",
-                    "path":if mode == "decision-path" { "/v1/decision-probe" } else { "/v1/decisions" },
-                    "auth":if mode == "decision-auth" { "management" } else { "proxy" }},
-                {"type":"public_http_route","id":"systemone","method":"POST","path":"/v1/systemone","auth":"proxy"},
-                {"type":"public_http_route","id":"models","method":"POST","path":"/api/decisions/models","auth":"management"}
-            ]);
-        }
         let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
-            "manifest":manifest,"data_port":(mode != "control-only").then(|| listener.local_addr().unwrap().port())
+            "manifest":manifest,"data_port":(!decision && mode != "control-only").then(|| listener.local_addr().unwrap().port())
         }}).to_string();
         let started = json!({"pid":std::process::id(),"initialize":initialize});
         ready.write_all(format!("{started}\n").as_bytes()).await.unwrap();
@@ -186,6 +179,10 @@ fn child_process() {
         }
         write!(output, "Content-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
         output.flush().unwrap();
+        if decision {
+            serve_plans(&mut input, &mut output, &mode);
+            return;
+        }
         let mut tasks = JoinSet::new();
         let initialize = Arc::new(initialize);
         loop {
@@ -200,12 +197,84 @@ fn child_process() {
     });
 }
 
+fn read_control(input: &mut impl BufRead) -> Option<Value> {
+    let mut line = String::new();
+    if input.read_line(&mut line).unwrap() == 0 {
+        return None;
+    }
+    let length = line
+        .trim_end()
+        .strip_prefix("Content-Length: ")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    line.clear();
+    input.read_line(&mut line).unwrap();
+    assert_eq!(line, "\r\n");
+    Some(serde_json::from_reader(input.take(length)).unwrap())
+}
+
+fn serve_plans(input: &mut impl BufRead, output: &mut impl Write, mode: &str) {
+    while let Some(request) = read_control(input) {
+        let params = &request["params"];
+        let result = match request["method"].as_str().unwrap() {
+            PLAN if mode != "decision-plan-missing" => {
+                let service = if params["override_service"].is_null() {
+                    &params["default_service"]
+                } else {
+                    &params["override_service"]
+                };
+                if service.is_null() {
+                    Some(json!({"Err":"provider_required"}))
+                } else {
+                    let endpoint = if mode == "decision-origin" {
+                        params["default_service"]["access"]["api_key"]["base"]
+                            .as_str()
+                            .unwrap()
+                            .strip_prefix("http:")
+                            .unwrap()
+                            .replace("/v1", "/alpha/decisions")
+                    } else {
+                        "../alpha/decisions".into()
+                    };
+                    let provider = if mode == "decision-outside" {
+                        "first"
+                    } else {
+                        service["id"].as_str().unwrap()
+                    };
+                    Some(json!({"Ok":{
+                        "provider":provider,
+                        "protocol":"openrouter","model":{"default":"decision-model"},
+                        "headers":params["context"],"endpoint":endpoint
+                    }}))
+                }
+            }
+            DISCOVERY_PLAN if mode != "decision-discovery-missing" => {
+                Some(json!({"check_key":true,"filter_decisions":true}))
+            }
+            _ => None,
+        };
+        let response = match result {
+            Some(result) => json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
+            None => json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                "code":-32601,"message":"method not found"
+            }}),
+        }
+        .to_string();
+        write!(
+            output,
+            "Content-Length: {}\r\n\r\n{response}",
+            response.len()
+        )
+        .unwrap();
+        output.flush().unwrap();
+    }
+}
+
 async fn serve(mut client: Socket, initialize: Arc<Initialize>, control: std::net::SocketAddr) {
     let mut target = String::new();
     let mut authorization = String::new();
     let mut operation = String::new();
-    let mut length = 0;
-    let mut route = String::new();
     let mut read = tokio::io::BufReader::new(&mut client);
     read.read_line(&mut target).await.unwrap();
     loop {
@@ -221,10 +290,6 @@ async fn serve(mut client: Socket, initialize: Arc<Initialize>, control: std::ne
                 authorization = value.trim().to_owned();
             } else if key.eq_ignore_ascii_case(OPERATION_HEADER) {
                 operation = value.trim().to_owned();
-            } else if key.eq_ignore_ascii_case("content-length") {
-                length = value.trim().parse().unwrap();
-            } else if key.eq_ignore_ascii_case("x-emp-route-id") {
-                route = value.trim().to_owned();
             }
         }
     }
@@ -233,25 +298,6 @@ async fn serve(mut client: Socket, initialize: Arc<Initialize>, control: std::ne
         format!("Bearer {}", initialize.module_bearer)
     );
     let target = target.split_whitespace().nth(1).unwrap();
-    if matches!(route.as_str(), "decisions" | "systemone" | "models") {
-        let mut body = vec![0; length];
-        read.read_exact(&mut body).await.unwrap();
-        if target.ends_with("?hold") {
-            let mut side = Socket::connect(control).await.unwrap();
-            let message = json!({"target":target,"operation":operation});
-            side.write_all(format!("{message}\n").as_bytes())
-                .await
-                .unwrap();
-            assert_eq!(side.read_u8().await.unwrap(), b'f');
-        }
-        let reply = json!({"route":route,"target":target,"body":serde_json::from_slice::<Value>(&body).unwrap()});
-        let wire = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-            reply.to_string().len()
-        );
-        client.write_all(wire.as_bytes()).await.unwrap();
-        return;
-    }
     if target == "/probe" {
         let _ = client
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nAPI3")

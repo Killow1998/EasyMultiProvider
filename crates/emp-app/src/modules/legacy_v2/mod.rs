@@ -13,6 +13,8 @@ mod ui;
 mod url;
 mod worker;
 
+pub(super) use runtime::V2Handle;
+
 pub(crate) use {
     aero::{Call, CallParent, Callers, aero_callback},
     policy::legacy_policy,

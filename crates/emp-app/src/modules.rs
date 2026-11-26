@@ -1,5 +1,5 @@
-pub(crate) mod accounts;
 pub(crate) mod callbacks;
+pub(crate) mod decision;
 #[allow(
     dead_code,
     reason = "hooks are wired when their first module consumer migrates"

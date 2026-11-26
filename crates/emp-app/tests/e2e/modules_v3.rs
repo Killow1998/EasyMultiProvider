@@ -1,4 +1,4 @@
-mod decision_host;
+mod decision_plan;
 mod fixture;
 
 use crate::support::{

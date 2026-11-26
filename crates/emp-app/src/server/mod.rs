@@ -235,6 +235,7 @@ fn http_router(state: Arc<ServerState>) -> Router {
             .merge(http::catalog::routes())
             .merge(http::updates::routes())
             .merge(http::lifecycle::routes())
+            .merge(http::module_runtime::routes())
             .merge(http::modules::routes())
             .merge(http::gateway::routes())
             .merge(http::inspection::routes())
@@ -274,9 +275,7 @@ async fn serve(
         .zip(http_state.clone())
         .map(|(socket, state)| Listener {
             socket,
-            router: http::inference::callback_routes()
-                .merge(http::host::routes())
-                .with_state(state.clone()),
+            router: http::inference::callback_routes().with_state(state.clone()),
             intake: ListenerIntake::Callback(state),
         });
     let public = Listener {

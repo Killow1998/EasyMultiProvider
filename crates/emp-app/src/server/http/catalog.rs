@@ -12,7 +12,7 @@ use crate::{
     },
     app::ServerState,
     http::request::percent_decode,
-    modules::legacy_url,
+    modules::decision,
     server::run_blocking,
     services::{
         catalog::{DiscoveryError, ProviderDiscovery, discover, refresh_for_management},
@@ -179,7 +179,7 @@ impl CatalogWrite {
             Self::Discover(operation) => {
                 discovery_reply(discover(request_id, state, operation), router_error_reply)
             }
-            Self::DecisionModels(body) => legacy_url(state).decision_models(&body),
+            Self::DecisionModels(body) => decision::models(state, &body),
             Self::Refresh => match refresh_for_management(request_id, state) {
                 Ok((path, count)) => JsonReply::ok_json(
                     &json!({"status":"ok","catalog_path":path,"model_count":count}),

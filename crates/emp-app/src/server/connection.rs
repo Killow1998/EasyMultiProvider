@@ -5,9 +5,7 @@ use super::{
     head::GuardedHead,
     http::{
         error::{BufferedResponse, EntryError, EntryWire},
-        host,
         inference::{BufferedReceipt, InferenceConnection, InferenceRoute},
-        module_runtime::ModuleTarget,
         proxy::{AdmittedCallback, ConnectionIntake, RequestAccess},
         stream::{Flushed, InferencePeer, StreamConnection},
         usage, websocket,
@@ -65,7 +63,6 @@ struct HttpRequestContext {
     inference: Option<Arc<InferenceConnection>>,
     stream: Option<Arc<StreamConnection>>,
     module_read_probe: Option<TcpStream>,
-    module_target: Option<ModuleTarget>,
 }
 
 pub(super) enum HttpIntake {
@@ -283,7 +280,7 @@ pub(super) async fn drive_http(
             let Some(request) = request else {
                 return reject_head(io, observation, head.err().expect("invalid head")).await;
             };
-            if !request.is_model_http() && !host::is_callback(request) {
+            if !request.is_model_http() {
                 return reject_head(io, observation, EntryError::NotFound).await;
             }
             let callbacks = state
@@ -298,7 +295,6 @@ pub(super) async fn drive_http(
                 identity,
                 work,
                 cancellation,
-                accounts,
             } = match callbacks.admit(request, cutoff, &state.lifecycle.test_hooks) {
                 Ok(admitted) => admitted,
                 Err(status) => {
@@ -315,7 +311,6 @@ pub(super) async fn drive_http(
                 Some(AdmittedCallback {
                     identity,
                     work: Some(work),
-                    accounts: accounts.map(|accounts| (accounts, cancellation.clone())),
                 }),
                 Some(cancellation),
             )
@@ -330,23 +325,15 @@ pub(super) async fn drive_http(
         }
     };
     let request = head.raw.request();
-    observation.received(request);
-    let module_target = if callback {
-        None
-    } else {
-        match ModuleTarget::resolve(request, &state).await {
-            Ok(target) => target,
-            Err(error) => return reject_head(io, observation, error).await,
-        }
-    };
     let responses_upgrade = websocket::is_responses_upgrade(request);
-    let inference = module_target.is_none() && InferenceRoute::for_request(request).is_some();
+    let inference = InferenceRoute::for_request(request).is_some();
     let report = (request.method == RequestMethod::Get)
         .then(|| usage::Report::for_path(request.raw_path()))
         .flatten();
     let streaming =
         inference || head.account_events || report.is_some_and(|report| report.is_stream(request));
     let watch_report = report.is_some();
+    observation.received(request);
     state
         .lifecycle
         .test_hooks
@@ -394,8 +381,10 @@ pub(super) async fn drive_http(
         websocket_probe,
         inference,
         stream,
-        module_read_probe: module_target.as_ref().and_then(|_| io.probe().ok()),
-        module_target,
+        module_read_probe: module_runtime_target(request.raw_path())
+            .is_some()
+            .then(|| io.probe().ok())
+            .flatten(),
     };
     let drive = drive_connection(
         io.clone(),
@@ -544,10 +533,8 @@ async fn drive_connection(
     let read_probe = http_context
         .as_mut()
         .and_then(|request| request.module_read_probe.take());
-    let module_target = http_context
-        .as_mut()
-        .and_then(|request| request.module_target.take());
-    let module_target = module_target.as_ref();
+    let raw_request = head.raw.request();
+    let module_runtime = module_runtime_target(raw_request.raw_path()).is_some();
     let half_close =
         matches!(mode, ServerMode::Recovery) || (http_context.is_some() && !head.account_events);
     let delegation = http_context
@@ -585,7 +572,7 @@ async fn drive_connection(
         request_slot: Mutex::new(permit.as_ref().map(|permit| permit.slot().clone())),
         request_access: OnceLock::new(),
         request_id,
-        module_forwarding: module_target.map(|_| ModuleForwarding {
+        module_forwarding: module_runtime.then(|| ModuleForwarding {
             signal: ForwardSignal::open(),
             driver: OnceLock::new(),
             read_probe: Mutex::new(read_probe),
@@ -620,9 +607,6 @@ async fn drive_connection(
             request.extensions_mut().insert(ConnectInfo(peer));
             request.extensions_mut().insert(raw.clone());
             request.extensions_mut().insert(context.clone());
-            if let Some(target) = module_target {
-                request.extensions_mut().insert(target.clone());
-            }
             if let Some(delegation) = admitted_callback {
                 request.extensions_mut().insert(delegation.clone());
             }
@@ -665,7 +649,7 @@ async fn drive_connection(
             if local_upgrade {
                 let _ = unbuffered_status.set(response.status().as_u16());
             }
-            if module_target.is_some() && response.extensions().get::<EntryWire>().is_none() {
+            if module_runtime && response.extensions().get::<EntryWire>().is_none() {
                 let _ = unbuffered_status.set(response.status().as_u16());
             }
             let _ = encoded_reply.set(

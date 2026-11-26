@@ -291,26 +291,6 @@ impl<'a> RequestGuard<'a> {
     pub(crate) fn observe_upstream(&mut self, event: &Value) {
         self.observe_event(event, Some("upstream"));
     }
-    pub(crate) fn observe_decision_reply(&mut self, status: u16, raw: &[u8]) {
-        self.http_status(status);
-        if let Ok(mut reported) = serde_json::from_slice::<Value>(raw) {
-            if let Some(usage) = reported.get_mut("usage").and_then(Value::as_object_mut) {
-                for (canonical, alternate) in [
-                    ("input_tokens", "prompt_tokens"),
-                    ("output_tokens", "completion_tokens"),
-                ] {
-                    if !usage.contains_key(canonical)
-                        && let Some(value) = usage.get(alternate).cloned()
-                    {
-                        usage.insert(canonical.into(), value);
-                    }
-                }
-            }
-            self.observe_upstream(&reported);
-            self.http_status(status);
-        }
-    }
-
     fn observe_event(&mut self, event: &Value, origin: Option<&str>) {
         if let Some(pending) = &mut self.pending
             && pending.observe_event(self.route_activity.as_ref(), event, origin)

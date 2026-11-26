@@ -1,9 +1,6 @@
 use crate::{
     http::{auth::constant_time_eq, request::Request},
-    modules::{
-        accounts::{AccountOperation, AccountScope},
-        identity::{CallLease, CallerDelegation},
-    },
+    modules::identity::{CallLease, CallerDelegation},
     server::connection::{ForwardCancellation, ForwardSignal},
     services::{connection_admission::BusinessToken, updates::RequestPermit},
 };
@@ -38,7 +35,6 @@ struct Operation {
     identity: CallerDelegation,
     lease: CallLease,
     parent: ForwardSignal,
-    accounts: Option<Arc<AccountOperation>>,
 }
 
 pub(crate) struct OperationRef {
@@ -53,7 +49,6 @@ pub(crate) struct AdmittedOperation {
     pub(crate) identity: CallerDelegation,
     pub(crate) work: Arc<RequestPermit>,
     pub(crate) cancellation: CallbackCancel,
-    pub(crate) accounts: Option<Arc<AccountOperation>>,
 }
 
 #[derive(Clone)]
@@ -144,7 +139,6 @@ impl CallbackHost {
             business: operation.lease.connection.admit_callback(),
             identity: operation.identity.clone(),
             work: operation.lease.work.clone(),
-            accounts: operation.accounts.clone(),
             cancellation: CallbackCancel {
                 parent: operation.parent.clone(),
                 generation: generation.disconnected.clone(),
@@ -160,7 +154,6 @@ impl GenerationCallbacks {
         identity: CallerDelegation,
         lease: CallLease,
         parent: ForwardSignal,
-        accounts: Option<AccountScope>,
         business: impl FnOnce() -> BusinessToken,
     ) -> io::Result<Option<OperationRef>> {
         let key = crate::util::random_hex(32).map_err(io::Error::other)?;
@@ -174,13 +167,6 @@ impl GenerationCallbacks {
                 identity,
                 lease,
                 parent: parent.clone(),
-                accounts: accounts.map(|scope| {
-                    Arc::new(AccountOperation {
-                        reference: key.clone(),
-                        scope,
-                        accounts: Default::default(),
-                    })
-                }),
             },
         );
         Ok(Some(OperationRef {

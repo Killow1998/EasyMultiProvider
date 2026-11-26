@@ -23,7 +23,7 @@ use serde_json::Value;
 use std::{future::poll_fn, pin::Pin, sync::Arc};
 use tokio::time::{Instant, timeout_at};
 
-pub(crate) const MANAGEMENT_BODY_LIMIT: usize = 5 * 1024 * 1024;
+pub(super) const MANAGEMENT_BODY_LIMIT: usize = 5 * 1024 * 1024;
 
 pub(crate) enum BodyError {
     Invalid(String),
@@ -89,11 +89,7 @@ impl BodyError {
     }
 }
 
-fn prepare_json(
-    request: Request<'_>,
-    limits: &Arc<RequestLimits>,
-    limit: Option<usize>,
-) -> Result<JsonRead, BodyError> {
+fn prepare_json(request: Request<'_>, limits: &Arc<RequestLimits>) -> Result<JsonRead, BodyError> {
     let content_type = request
         .header("Content-Type")
         .and_then(|value| value.split(';').next())
@@ -105,13 +101,11 @@ fn prepare_json(
         ));
     }
     let management = request.raw_path().starts_with("/api/");
-    let limit = limit.unwrap_or_else(|| {
-        if management {
-            MANAGEMENT_BODY_LIMIT
-        } else {
-            RequestLimitsConfig::default().maximum
-        }
-    });
+    let limit = if management {
+        MANAGEMENT_BODY_LIMIT
+    } else {
+        RequestLimitsConfig::default().maximum
+    };
     let length = request_length(request, limit)?;
     let mut prepared = JsonRead {
         length,
@@ -190,16 +184,8 @@ impl JsonBody {
         request: AxumRequest,
         limits: &Arc<RequestLimits>,
     ) -> Result<Self, EntryError> {
-        Self::read_with_limit(request, limits, None).await
-    }
-
-    pub(super) async fn read_with_limit(
-        request: AxumRequest,
-        limits: &Arc<RequestLimits>,
-        limit: Option<usize>,
-    ) -> Result<Self, EntryError> {
         let raw = raw_head(request.extensions())?;
-        let mut config = prepare_json(raw.request(), limits, limit)?;
+        let mut config = prepare_json(raw.request(), limits)?;
         let encoding = raw
             .request()
             .header("Content-Encoding")
@@ -352,7 +338,7 @@ mod body_capacity_tests {
         let raw = json_head(target_length).await;
         let limits =
             RequestLimits::new(RequestLimitsConfig::default(), || None, || 0, "body-test").unwrap();
-        let mut config = prepare_json(raw.request(), &limits, None)
+        let mut config = prepare_json(raw.request(), &limits)
             .ok()
             .expect("valid declared length");
         let mut body = Vec::new();
@@ -396,7 +382,7 @@ mod body_capacity_tests {
         let raw = json_head(length).await;
         let limits =
             RequestLimits::new(RequestLimitsConfig::default(), || None, || 0, "body-test").unwrap();
-        let mut config = prepare_json(raw.request(), &limits, None)
+        let mut config = prepare_json(raw.request(), &limits)
             .ok()
             .expect("valid declared length");
         let result = read_json_body(

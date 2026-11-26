@@ -55,16 +55,52 @@ impl Generation {
 pub struct ValidatedManifest {
     id: String,
     pub(crate) module_version: String,
-    contributions: Vec<Contribution>,
+    contributions: Vec<Contribution<HeaderValue>>,
 }
 
 impl ValidatedManifest {
     fn validate(manifest: ModuleManifest) -> Result<Self, Vec<ManifestError>> {
         manifest.validate(HOST_API_V3)?;
+        let contributions = manifest
+            .contributions
+            .into_iter()
+            .enumerate()
+            .map(|(index, contribution)| {
+                Ok(match contribution {
+                    Contribution::HttpRoute {
+                        id,
+                        method,
+                        path,
+                        auth,
+                    } => {
+                        let id = HeaderValue::from_str(&id)
+                            .map_err(|_| vec![ManifestError::InvalidRouteId { index, id }])?;
+                        Contribution::HttpRoute {
+                            id,
+                            method,
+                            path,
+                            auth,
+                        }
+                    }
+                    Contribution::Hook { phase } => Contribution::Hook { phase },
+                    Contribution::DecisionPlan {} => Contribution::DecisionPlan {},
+                    Contribution::Catalog => Contribution::Catalog,
+                    Contribution::Panel {
+                        id,
+                        entry,
+                        revision,
+                    } => Contribution::Panel {
+                        id,
+                        entry,
+                        revision,
+                    },
+                })
+            })
+            .collect::<Result<_, Vec<ManifestError>>>()?;
         Ok(Self {
             id: manifest.id,
             module_version: manifest.module_version,
-            contributions: manifest.contributions,
+            contributions,
         })
     }
 
@@ -72,7 +108,7 @@ impl ValidatedManifest {
         &self.id
     }
 
-    pub(super) fn into_parts(self) -> (String, Vec<Contribution>) {
+    pub(super) fn into_parts(self) -> (String, Vec<Contribution<HeaderValue>>) {
         (self.id, self.contributions)
     }
 }

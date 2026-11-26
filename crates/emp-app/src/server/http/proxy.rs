@@ -6,9 +6,7 @@ use crate::{
         request::{Request, RequestMethod, RequestSource},
     },
     modules::{
-        accounts::AccountOperation,
-        aero_callback,
-        callbacks::CallbackCancel,
+        aero_callback, decision,
         identity::{Caller, CallerDelegation},
         legacy_policy, legacy_url,
     },
@@ -37,7 +35,6 @@ fn proxy_allowed(request: Request<'_>, state: &ServerState, now: f64) -> bool {
 pub(crate) struct AdmittedCallback {
     pub(crate) identity: CallerDelegation,
     pub(crate) work: Option<Arc<RequestPermit>>,
-    pub(crate) accounts: Option<(Arc<AccountOperation>, CallbackCancel)>,
 }
 
 pub(crate) enum ConnectionIntake {
@@ -71,7 +68,6 @@ impl ConnectionIntake {
                 Some(AdmittedCallback {
                     identity,
                     work: Some(lease.work),
-                    accounts: None,
                 }),
             ));
         }
@@ -84,7 +80,6 @@ impl ConnectionIntake {
                 let identity = callback.map(|(identity, _)| AdmittedCallback {
                     identity,
                     work: None,
-                    accounts: None,
                 });
                 Some((permit, identity))
             }
@@ -97,16 +92,6 @@ pub(crate) fn proxy_identity(
     state: &ServerState,
     now: f64,
     peer: Option<std::net::IpAddr>,
-) -> Option<Caller> {
-    proxy_identity_with_decision(request, state, now, peer, false)
-}
-
-pub(super) fn proxy_identity_with_decision(
-    request: Request<'_>,
-    state: &ServerState,
-    now: f64,
-    peer: Option<IpAddr>,
-    public_decision: bool,
 ) -> Option<Caller> {
     if request.header_count("Authorization") > 1 {
         return None;
@@ -125,9 +110,9 @@ pub(super) fn proxy_identity_with_decision(
     if gateway.is_some() {
         return gateway;
     }
-    let local_decision = (public_decision
-        || legacy_url(state).allows_local_key(request.raw_path()))
-        && local_key_matches(token, state);
+    let local_decision = decision::proxy_path(request.raw_path())
+        && local_key_matches(token, state)
+        && decision::require_active(state, request.raw_path()).is_ok();
     let local_image = request.method == RequestMethod::Post
         && matches!(
             request.raw_path(),
@@ -265,13 +250,15 @@ impl RequestAccess {
         work: Option<&Arc<RequestPermit>>,
     ) -> Result<Self, EntryError> {
         let legacy = legacy_url(state);
-        if let Some(module) = legacy.required_module(request.raw_path()) {
+        if decision::owns_path(request.raw_path()) {
+            decision::require_active(state, request.raw_path())?;
+        } else if let Some(module) = legacy.required_module(request.raw_path()) {
             legacy.require_active(module)?;
         }
         Self::permit(request, state, work)
     }
 
-    pub(super) fn permit(
+    fn permit(
         request: Request<'_>,
         state: &ServerState,
         work: Option<&Arc<RequestPermit>>,
@@ -314,17 +301,18 @@ impl FromRequestParts<Arc<ServerState>> for RequestAccess {
             .extensions
             .get::<AdmittedCallback>()
             .and_then(|call| call.work.as_ref());
-        let Some(module) = legacy_url(state).required_module(request.raw_path()) else {
+        if !decision::owns_path(request.raw_path())
+            && legacy_url(state)
+                .required_module(request.raw_path())
+                .is_none()
+        {
             return Self::permit(request, state, work);
-        };
+        }
         let raw = raw.clone();
         let state = state.clone();
-        run_blocking(move || {
-            legacy_url(&state).require_active(module)?;
-            Self::permit(raw.request(), &state, None)
-        })
-        .await
-        .map_err(|_| EntryError::internal())?
+        run_blocking(move || Self::require(raw.request(), &state, None))
+            .await
+            .map_err(|_| EntryError::internal())?
     }
 }
 

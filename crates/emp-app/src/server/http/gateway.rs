@@ -5,7 +5,11 @@ use super::{
     proxy::RequestAccess,
     raw_head,
 };
-use crate::{app::ServerState, modules::legacy_url, server::run_blocking};
+use crate::{
+    app::ServerState,
+    modules::{decision, legacy_url},
+    server::run_blocking,
+};
 use axum::{
     Router,
     extract::{FromRequest, State},
@@ -35,9 +39,19 @@ async fn read(
     request: axum::extract::Request,
 ) -> Result<JsonReply, EntryError> {
     let raw = raw_head(request.extensions())?.clone();
-    run_blocking(move || legacy_url(&state).gateway_read(raw.request()))
-        .await
-        .map_err(|_| EntryError::internal())?
+    run_blocking(move || {
+        if raw.request().raw_path() == "/api/decisions/connection" {
+            decision::require_active(&state, raw.request().raw_path())?;
+            Ok(
+                JsonReply::ok_json(&serde_json::json!({"api_key":state.backend.gateway_key}))
+                    .with_header("Cache-Control", "no-store"),
+            )
+        } else {
+            legacy_url(&state).gateway_read(raw.request())
+        }
+    })
+    .await
+    .map_err(|_| EntryError::internal())?
 }
 
 pub(crate) enum GatewayClientWrite {

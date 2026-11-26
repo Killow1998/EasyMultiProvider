@@ -12,7 +12,7 @@ use crate::{
         auth::same_origin,
         request::{Request, RequestMethod},
     },
-    modules::legacy_url,
+    modules::decision,
     server::{connection::ConnectionContext, run_blocking},
     services::observation::request::{Phase, RequestObservation},
     util::system_now,
@@ -118,7 +118,7 @@ impl InferenceRoute {
     ) -> Result<(), HttpReply> {
         require_proxy(request, state, now).map_err(EntryError::reply)?;
         if matches!(self, Self::Decisions) {
-            legacy_url(state).validate_decision(request)?;
+            decision::validate_headers(state, request)?;
         }
         if let Some(observation) = observation {
             if matches!(self, Self::Responses)
@@ -160,7 +160,7 @@ impl InferenceRoute {
                 state,
                 observation.expect("model observation"),
             ),
-            Self::Decisions => legacy_url(state).decide(disconnect, request, body).into(),
+            Self::Decisions => decision::execute(disconnect, request, body, state).into(),
             Self::Images(operation) => {
                 images::execute(disconnect, request, body, state, operation).into()
             }
