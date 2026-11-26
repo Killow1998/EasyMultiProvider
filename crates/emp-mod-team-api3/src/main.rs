@@ -2,7 +2,7 @@ use emp_modules::{
     handshake::{INITIALIZE, Initialize, Initialized},
     manifest::{ApiRequirement, Contribution, HookPhase, ModuleManifest},
     peer::{ErrorCode, Handlers, Peer, ResponseError, Side},
-    team_hooks::{AccessFacts, AccessOperation, AccountsSnapshot, HookInput},
+    team_hooks::{AccessFacts, AccessOperation, AccountsSnapshot, CatalogSnapshot, HookInput},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -28,10 +28,15 @@ fn main() -> io::Result<()> {
                 id: "team".into(),
                 module_version: env!("CARGO_PKG_VERSION").into(),
                 host_api: api,
-                contributions: [HookPhase::ProjectAccounts, HookPhase::CheckAccess]
-                    .into_iter()
-                    .map(|phase| Contribution::Hook { phase })
-                    .collect(),
+                contributions: [
+                    HookPhase::ProjectAccounts,
+                    HookPhase::CheckAccess,
+                    HookPhase::ProjectCatalog
+                ]
+                .into_iter()
+                .map(|phase| Contribution::Hook { phase })
+                .chain([Contribution::Catalog])
+                .collect(),
             },
             data_port: None,
         }))
@@ -40,6 +45,11 @@ fn main() -> io::Result<()> {
         let HookInput::<AccountsSnapshot> { input, .. } = decode(params)?;
         let profile = workspace::profile(peer)?;
         Ok(json!({"status":"claimed", "value":rules::project(&profile, input)}))
+    });
+    handlers.register(HookPhase::ProjectCatalog.method(), |params, _, peer| {
+        let HookInput::<CatalogSnapshot> { input, .. } = decode(params)?;
+        let profile = workspace::profile(peer)?;
+        Ok(json!({"status":"claimed", "value":rules::project_catalog(&profile, input)}))
     });
     handlers.register(
         HookPhase::CheckAccess.method(),

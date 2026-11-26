@@ -53,6 +53,7 @@ const RULES: &[&str] = &[
     "rust-extension-case",
     "shared-test-module",
     "single-http-driver",
+    "team-hooks-boundary",
     "test-boundary",
     "test-deadlines",
     "test-drop",
@@ -145,6 +146,7 @@ fn check_files(
         if let Ok(source) = source {
             single_http_driver(path, source, errors);
             legacy_v2_imports::check(path, source, errors)?;
+            team_hooks_boundary(path, source, scopes, errors)?;
             no_now_or_never::check(path, source, scopes, errors)?;
             production_sockets::check(path, source, scopes, errors)?;
             test_drop::check(path, source, scopes, errors)?;
@@ -336,6 +338,43 @@ fn contains_ident(tokens: TokenStream, expected: &str) -> bool {
         TokenTree::Group(group) => contains_ident(group.stream(), expected),
         _ => false,
     })
+}
+
+fn team_hooks_boundary(
+    path: &str,
+    source: &str,
+    scopes: &test_scope::TestScopes,
+    errors: &mut Vec<String>,
+) -> Result {
+    if !path.starts_with("crates/emp-app/src/")
+        || path.starts_with("crates/emp-app/src/modules/")
+        || !path.ends_with(".rs")
+        || scopes.entire_file()
+        || !source.contains("team_hooks")
+    {
+        return Ok(());
+    }
+    let file = syn::parse_file(source).map_err(|error| format!("{path}: {error}"))?;
+    let mut pending = vec![file.into_token_stream()];
+    let mut lines = BTreeSet::new();
+    while let Some(tokens) = pending.pop() {
+        for token in tokens {
+            match token {
+                TokenTree::Ident(name) if name.unraw() == "team_hooks" => {
+                    let line = name.span().start().line;
+                    if !scopes.contains(line) {
+                        lines.insert(line);
+                    }
+                }
+                TokenTree::Group(group) => pending.push(group.stream()),
+                _ => {}
+            }
+        }
+    }
+    errors.extend(lines.into_iter().map(|line| {
+        format!("[team-hooks-boundary] {path}:{line}: 通过 modules::legacy_policy 使用 Team 钩子")
+    }));
+    Ok(())
 }
 
 #[cfg(test)]

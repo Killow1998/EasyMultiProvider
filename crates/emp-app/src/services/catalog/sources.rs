@@ -1,5 +1,6 @@
 use crate::app::ServerState;
 use crate::services::accounts::{credentials_from, native_auth_document, regular_file};
+use emp_codex::merged_catalog::CatalogOrigin;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -65,13 +66,18 @@ impl CatalogSources {
         }
     }
 
-    pub(super) fn merged(&self, config: &Value) -> Value {
-        let mut catalog = emp_codex::merged_catalog::build_catalog_with_registry(
+    pub(super) fn merged(
+        &self,
+        config: &Value,
+        origins: Option<&mut BTreeMap<String, CatalogOrigin>>,
+    ) -> Value {
+        let mut catalog = emp_codex::merged_catalog::build_catalog_with_origins(
             config,
             &self.native,
             &self.accounts,
             &self.duplicates,
             self.registry,
+            origins,
         );
         if self.native_is_local_key {
             emp_codex::merged_catalog::hide_native_models(&mut catalog, &self.native);

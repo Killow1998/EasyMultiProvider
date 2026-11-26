@@ -1,6 +1,7 @@
 use emp_modules::team_hooks::{
     AccessDecision, AccessFacts, AccessOperation, AccountPermissions, AccountProjection,
-    AccountsSnapshot, PublicError, RouteSource, UsageAttachment,
+    AccountsSnapshot, CatalogProjection, CatalogSnapshot, CatalogSource, PublicError, RouteSource,
+    UsageAttachment,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -60,6 +61,40 @@ impl Imported {
     }
 }
 
+fn available(profile: &Profile, record: &Imported) -> bool {
+    record.expires_at.is_some()
+        && record.usable()
+        && profile
+            .session
+            .as_ref()
+            .is_some_and(|session| session.syncs(record))
+}
+
+pub(super) fn project_catalog(profile: &Profile, snapshot: CatalogSnapshot) -> CatalogProjection {
+    let hide = snapshot
+        .entries
+        .into_iter()
+        .filter_map(|entry| {
+            if entry.owner.as_deref() != Some("team") {
+                return None;
+            }
+            let id = match entry.source {
+                CatalogSource::Account(id) | CatalogSource::Provider(id) => id,
+                _ => return None,
+            };
+            (!profile
+                .imported
+                .get(&id)
+                .is_some_and(|record| available(profile, record)))
+            .then_some(entry.id)
+        })
+        .collect();
+    CatalogProjection {
+        hide,
+        add: Vec::new(),
+    }
+}
+
 pub(super) fn administrator(identity: &Value) -> bool {
     matches!(
         identity["member"]["role"].as_str(),
@@ -71,13 +106,10 @@ pub(super) fn project(profile: &Profile, snapshot: AccountsSnapshot) -> AccountP
     let mut projection = AccountProjection::default();
     for (id, account) in &snapshot.accounts {
         if account.shared {
-            let record = profile.imported.get(id);
-            let available =
-                record
-                    .zip(profile.session.as_ref())
-                    .is_some_and(|(record, session)| {
-                        record.expires_at.is_some() && record.usable() && session.syncs(record)
-                    });
+            let available = profile
+                .imported
+                .get(id)
+                .is_some_and(|record| available(profile, record));
             projection.permissions.insert(
                 id.clone(),
                 AccountPermissions {

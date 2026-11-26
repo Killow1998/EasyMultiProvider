@@ -4,14 +4,15 @@ use emp_domain::{ResolvedRoute, RouteSource};
 use emp_modules::{
     manifest::HookPhase,
     team_hooks::{
-        AccessDecision, AccessFacts, AccessOperation, AccountFacts, AccountProjection,
-        AccountsSnapshot, CredentialSource,
+        AccessDecision, AccountFacts, AccountProjection, AccountsSnapshot, CredentialSource,
     },
 };
 use emp_router::native_http::NativeHttpError;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+pub(crate) use emp_modules::team_hooks::{AccessFacts, AccessOperation, UsageAttachment};
 
 use crate::server::disconnect::UpstreamCancel;
 use std::time::Instant;

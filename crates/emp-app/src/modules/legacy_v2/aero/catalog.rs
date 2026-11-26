@@ -68,6 +68,7 @@ pub(in crate::modules::legacy_v2) fn augment_public(
     _worker: &V2Handle,
     config: &Value,
     public: &mut Value,
+    catalog: Option<&Value>,
 ) {
     public["catalog_models"]
         .as_array_mut()
@@ -82,7 +83,10 @@ pub(in crate::modules::legacy_v2) fn augment_public(
         if route_profile(config, &route).is_none() {
             continue;
         }
-        let Some(roles) = role_models(profile, &public["catalog_models"], "id") else {
+        let (models, key) = catalog.map_or((&public["catalog_models"], "id"), |catalog| {
+            (&catalog["models"], "slug")
+        });
+        let Some(roles) = role_models(profile, models, key) else {
             continue;
         };
         let window = roles

@@ -1,5 +1,6 @@
 pub use emp_domain::RouteSource;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -96,4 +97,57 @@ pub struct PublicError {
     pub status: u16,
     pub code: String,
     pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CatalogSnapshot {
+    pub entries: Vec<CatalogEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CatalogEntry {
+    pub id: String,
+    pub source: CatalogSource,
+    pub owner: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogSource {
+    Native,
+    Account(String),
+    Provider(String),
+    Aggregate,
+    Aero,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogProjection {
+    pub hide: Vec<String>,
+    pub add: Vec<CatalogAddition>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogAddition {
+    pub id: String,
+    pub owner: String,
+    pub model: Map<String, Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CallFinished {
+    pub operation_id: Option<String>,
+    pub outcome: CallOutcome,
+    pub recorded: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CallOutcome {
+    pub state: String,
+    pub route: String,
+    pub provider_id: String,
+    pub upstream_model: String,
+    pub status: Option<u16>,
 }

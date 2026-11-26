@@ -1,14 +1,19 @@
 use super::RequestOutcome;
 use crate::{
     app::ServerState,
-    modules::{host, legacy_policy},
+    modules::{hooks::HookOperation, legacy_policy},
     services::memory_routing,
 };
 use serde_json::json;
+use std::sync::Arc;
 
-pub(super) fn finish_request(state: &ServerState, outcome: RequestOutcome) {
+pub(super) fn finish_request(
+    state: &ServerState,
+    outcome: RequestOutcome,
+    completion: Option<Arc<HookOperation>>,
+) {
     let event = &outcome.event;
-    if event["route"] == "prewarm" {
+    let recorded = if event["route"] == "prewarm" {
         state.backend.diagnostics.journal.event(
             "info",
             "model_prewarm_finished",
@@ -22,17 +27,22 @@ pub(super) fn finish_request(state: &ServerState, outcome: RequestOutcome) {
                 outcome.identity.as_ref(),
             );
         }
+        Some(false)
     } else {
         record_route_feedback(state, &outcome);
-        record_billing(state, &outcome);
+        let recorded = record_billing(state, &outcome);
         state
             .backend
             .activity
             .finish_request(event, outcome.identity.as_ref());
+        recorded.then_some(true)
+    };
+    if let (Some(operation), Some(recorded)) = (completion, recorded) {
+        legacy_policy(state).call_finished(&operation, event, recorded);
     }
 }
 
-fn record_billing(state: &ServerState, outcome: &RequestOutcome) {
+fn record_billing(state: &ServerState, outcome: &RequestOutcome) -> bool {
     let event = &outcome.event;
     let now = crate::util::system_now();
     let started = now - outcome.started.elapsed().as_secs_f64();
@@ -45,17 +55,16 @@ fn record_billing(state: &ServerState, outcome: &RequestOutcome) {
     {
         Ok(()) => {
             legacy_policy(state).completion_recorded(event);
-            if event["team_usage"].is_object()
-                && let Some(team) = state.backend.modules.registry.get(host::TEAM)
-            {
-                host::usage_ready(&team);
-            }
+            true
         }
-        Err(_) => state.backend.diagnostics.journal.event(
-            "error",
-            "call_record_save_failed",
-            &json!({"request_id":event["request_id"]}),
-        ),
+        Err(_) => {
+            state.backend.diagnostics.journal.event(
+                "error",
+                "call_record_save_failed",
+                &json!({"request_id":event["request_id"]}),
+            );
+            false
+        }
     }
 }
 

@@ -2,6 +2,69 @@ use super::*;
 use emp_modules::team_hooks::CredentialSource;
 use serde_json::json;
 
+#[test]
+fn catalog_keeps_only_usable_team_routes_and_leaves_personal_routes_alone() {
+    use emp_modules::team_hooks::CatalogEntry;
+
+    let snapshot = || CatalogSnapshot {
+        entries: vec![
+            CatalogEntry {
+                id: "shared-account/demo".into(),
+                source: CatalogSource::Account("team-shared".into()),
+                owner: Some("team".into()),
+            },
+            CatalogEntry {
+                id: "shared-provider/demo".into(),
+                source: CatalogSource::Provider("team-shared".into()),
+                owner: Some("team".into()),
+            },
+            CatalogEntry {
+                id: "missing-account/demo".into(),
+                source: CatalogSource::Account("team-missing".into()),
+                owner: Some("team".into()),
+            },
+            CatalogEntry {
+                id: "untracked-provider/demo".into(),
+                source: CatalogSource::Provider("team-untracked".into()),
+                owner: None,
+            },
+            CatalogEntry {
+                id: "personal/demo".into(),
+                source: CatalogSource::Account("personal".into()),
+                owner: None,
+            },
+        ],
+    };
+    let mut active = profile("member", true);
+    let only_missing = ["missing-account/demo"];
+    let unavailable = [
+        "shared-account/demo",
+        "shared-provider/demo",
+        "missing-account/demo",
+    ];
+    assert_eq!(project_catalog(&active, snapshot()).hide, only_missing);
+    assert_eq!(
+        project_catalog(&profile("member", false), snapshot()).hide,
+        unavailable
+    );
+    let shared = active.imported.get_mut("team-shared").unwrap();
+    shared.expires_at = None;
+    assert_eq!(project_catalog(&active, snapshot()).hide, unavailable);
+    let shared = active.imported.get_mut("team-shared").unwrap();
+    shared.expires_at = Some(1);
+    assert_eq!(project_catalog(&active, snapshot()).hide, unavailable);
+    let shared = active.imported.get_mut("team-shared").unwrap();
+    shared.expires_at = Some(253402300799);
+    shared.available = false;
+    assert_eq!(project_catalog(&active, snapshot()).hide, unavailable);
+    let shared = active.imported.get_mut("team-shared").unwrap();
+    shared.available = true;
+    shared.workspace = "other".into();
+    assert_eq!(project_catalog(&active, snapshot()).hide, unavailable);
+    active.session = None;
+    assert_eq!(project_catalog(&active, snapshot()).hide, unavailable);
+}
+
 fn profile(role: &str, sync: bool) -> Profile {
     let mut profile: Profile = serde_json::from_value(json!({
         "session":{"base":"https://workspace.example","token":"fixture","identity":{

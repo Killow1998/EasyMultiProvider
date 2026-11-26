@@ -1,6 +1,8 @@
 use crate::app::ServerState;
 use crate::services::accounts::subscription_auth_headers;
+use emp_codex::merged_catalog::CatalogOrigin;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -58,21 +60,44 @@ pub(crate) fn client_catalog(state: &ServerState, config: &Value) -> Value {
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn server_catalog(state: &ServerState, config: &Value) -> Value {
-    let mut catalog = source_catalog(state, config);
+    crate::modules::legacy_policy(state).project_catalog(config, |origins| {
+        unprojected_catalog(state, config, origins)
+    })
+}
+
+fn unprojected_catalog(
+    state: &ServerState,
+    config: &Value,
+    origins: Option<&mut BTreeMap<String, CatalogOrigin>>,
+) -> Value {
+    let mut catalog = source_catalog_with_origins(state, config, origins);
     crate::modules::legacy_policy(state).augment_catalog(config, &mut catalog);
     catalog
 }
 
 pub(crate) fn source_catalog(state: &ServerState, config: &Value) -> Value {
+    source_catalog_with_origins(state, config, None)
+}
+
+fn source_catalog_with_origins(
+    state: &ServerState,
+    config: &Value,
+    origins: Option<&mut BTreeMap<String, CatalogOrigin>>,
+) -> Value {
     let mut visible = crate::modules::legacy_policy(state).visible_sources(config);
-    CatalogSources::load(state, &mut visible).merged(&visible)
+    CatalogSources::load(state, &mut visible).merged(&visible, origins)
 }
 
 pub(crate) fn public_configuration(state: &ServerState, config: &Value) -> Value {
     let mut effective = config.clone();
     let sources = CatalogSources::load(state, &mut effective);
     let mut public = sources.public_configuration(state, &effective);
-    crate::modules::legacy_policy(state).augment_public(config, &mut public);
+    let policy = crate::modules::legacy_policy(state);
+    policy.augment_public(config, &mut public, |origins| {
+        let mut catalog = sources.merged(&policy.visible_sources(&effective), Some(origins));
+        policy.augment_catalog(config, &mut catalog);
+        catalog
+    });
     public
 }
 

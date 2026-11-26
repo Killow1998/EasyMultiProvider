@@ -2,6 +2,9 @@ use super::*;
 use crate::modules::process::ModuleProcess;
 use emp_modules::manifest::HookPhase;
 
+mod catalog;
+mod completion;
+
 const SHARED: &str = "team-1234567890abcdef1234567890abcdef";
 
 struct Case {
@@ -112,6 +115,26 @@ fn install_hooks_at_generation(
     if !projection.is_null() {
         contributions.push(json!({"type":"hook","phase":"project_accounts"}));
     }
+    install_contract(
+        server,
+        root,
+        id,
+        generation,
+        json!(contributions),
+        json!({(HookPhase::ProjectAccounts.method()):projection,(HookPhase::CheckAccess.method()):check}),
+        hook,
+    )
+}
+
+fn install_contract(
+    server: &ServerHandle,
+    root: &Path,
+    id: &str,
+    generation: u64,
+    contributions: Value,
+    behaviors: Value,
+    hook: impl Fn(Value) -> Result<Value, emp_modules::peer::ResponseError> + Send + Sync + 'static,
+) -> ModuleProcess {
     let mut command = crate::tests::module_process_contract::fixture("hooks");
     command.env(
         "EMP_TEST_HOOK_MANIFEST",
@@ -121,10 +144,7 @@ fn install_hooks_at_generation(
         })
         .to_string(),
     );
-    command.env(
-        "EMP_TEST_HOOK_BEHAVIORS",
-        json!({(HookPhase::ProjectAccounts.method()):projection,(HookPhase::CheckAccess.method()):check}).to_string(),
-    );
+    command.env("EMP_TEST_HOOK_BEHAVIORS", behaviors.to_string());
     let mut handlers =
         crate::modules::host::handlers(&server.state.backend.modules.registry, id, generation)
             .unwrap();

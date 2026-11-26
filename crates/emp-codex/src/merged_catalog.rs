@@ -34,6 +34,24 @@ pub fn build_catalog_with_registry(
     duplicates: &BTreeMap<String, String>,
     registry: RegistrySource,
 ) -> Value {
+    build_catalog_with_origins(config, native, account_catalogs, duplicates, registry, None)
+}
+
+pub enum CatalogOrigin {
+    Native,
+    Account(String),
+    Provider(String),
+    Aggregate,
+}
+
+pub fn build_catalog_with_origins(
+    config: &Value,
+    native: &Value,
+    account_catalogs: &BTreeMap<String, Value>,
+    duplicates: &BTreeMap<String, String>,
+    registry: RegistrySource,
+    mut origins: Option<&mut BTreeMap<String, CatalogOrigin>>,
+) -> Value {
     let mut hidden = strings(config.get("native_hidden_models"));
     for account in array(config.get("accounts")) {
         if account["workspace_shared"] != true
@@ -225,6 +243,18 @@ pub fn build_catalog_with_registry(
     let mut family_names = BTreeMap::new();
     for entry in &mut result {
         apply_presentation(config, entry);
+        if let Some(origins) = &mut origins {
+            let index = integer(entry.get("_emp_source_order")) as usize;
+            let origin = match integer(entry.get("_emp_source_rank")) {
+                0 => CatalogOrigin::Native,
+                1 => CatalogOrigin::Account(text(&config["accounts"][index], "id").into()),
+                _ => {
+                    let index = integer(entry.get("_emp_order")) as usize;
+                    CatalogOrigin::Provider(text(&config["models"][index], "provider").into())
+                }
+            };
+            origins.insert(text(entry, "slug").to_owned(), origin);
+        }
         let name = strip_context(text(entry, "display_name"));
         let source_prefix = format!("{} · ", text(entry, "_emp_source_label"));
         family_names
@@ -248,6 +278,16 @@ pub fn build_catalog_with_registry(
         }
     }
     aggregates::append(config, &mut result, &family_names);
+    if let Some(origins) = origins {
+        for entry in result
+            .iter()
+            .filter(|entry| entry["_emp_aggregate"] == true)
+        {
+            origins
+                .entry(text(entry, "slug").to_owned())
+                .or_insert(CatalogOrigin::Aggregate);
+        }
+    }
     json!({"models":result})
 }
 

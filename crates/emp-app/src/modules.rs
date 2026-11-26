@@ -1,5 +1,6 @@
 mod aggregate;
 pub(crate) mod callbacks;
+mod catalog_hook;
 pub(crate) mod decision;
 pub(crate) mod gateway;
 pub(crate) mod gateway_http;
@@ -15,11 +16,12 @@ mod planner;
 pub mod process;
 pub mod registry;
 mod team;
-mod team_hooks;
+mod team_access;
 
 pub(crate) use aggregate::AggregateAvailability;
-pub(crate) use emp_modules::team_hooks::{AccessFacts, AccessOperation, UsageAttachment};
-pub(crate) use team_hooks::{AccessContext, TeamDelegation};
+pub(crate) use team_access::{
+    AccessContext, AccessFacts, AccessOperation, TeamDelegation, UsageAttachment,
+};
 
 pub use callbacks::CallbackHost;
 pub(crate) use gateway::GatewayClientsHandle;

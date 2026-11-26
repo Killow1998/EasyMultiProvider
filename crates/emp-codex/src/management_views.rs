@@ -4,7 +4,7 @@ use crate::merged_catalog::{
 };
 use emp_state::official_registry::RegistrySource;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn aggregate_views(config: &Value, source: &Value) -> Value {
     let mut models = array(source, "models")
@@ -130,6 +130,76 @@ fn catalog_models(config: &Value, native: &Value, catalog: &Value, baseline: &Va
     }).collect()
 }
 
+pub fn project_catalog(
+    config: &Value,
+    views: &mut Value,
+    catalog: &Value,
+    hidden: &BTreeSet<String>,
+    added: &[Value],
+    owner: &str,
+) {
+    let visible_ids: BTreeSet<_> = array(catalog, "models")
+        .iter()
+        .filter(|model| visible(model) && model["supported_in_api"] != false)
+        .map(|model| text(model, "slug"))
+        .collect();
+    let models = views["catalog_models"].as_array_mut().expect("model views");
+    let mut affected = BTreeSet::new();
+    models.retain(|model| {
+        let id = text(model, "id");
+        let keep = visible_ids.contains(id) && !hidden.contains(id);
+        if !keep {
+            affected.insert(family_id(model).to_owned());
+        }
+        keep
+    });
+    let additions = json!({"models":added});
+    models.extend(
+        catalog_models(&Value::Null, &additions, &additions, &additions)
+            .into_iter()
+            .map(|mut model| {
+                model["source_type"] = json!("module");
+                model["source_id"] = json!(owner);
+                affected.insert(family_id(&model).to_owned());
+                model
+            }),
+    );
+    if affected.is_empty() {
+        return;
+    }
+    let changed = models
+        .iter()
+        .filter(|model| affected.contains(family_id(model)))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut rebuilt = catalog_families(config, &changed);
+    let families = views["catalog_families"]
+        .as_array_mut()
+        .expect("family views");
+    families.retain_mut(|family| {
+        let id = text(family, "id");
+        if !affected.contains(id) {
+            return true;
+        }
+        let Some(index) = rebuilt.iter().position(|new| new["id"] == id) else {
+            return false;
+        };
+        let mut replacement = rebuilt.remove(index);
+        for route in replacement["routes"].as_array_mut().expect("routes") {
+            if let Some(sources) = array(family, "routes")
+                .iter()
+                .find(|original| original["id"] == route["id"])
+                .and_then(|original| original.get("sources"))
+            {
+                route["sources"] = sources.clone();
+            }
+        }
+        *family = replacement;
+        true
+    });
+    families.extend(rebuilt);
+}
+
 fn reasoning_levels(model: &Value) -> Vec<&str> {
     array(model, "supported_reasoning_levels")
         .iter()
@@ -168,11 +238,7 @@ pub fn catalog_families(config: &Value, models: &[Value]) -> Vec<Value> {
     let mut groups = Vec::<Value>::new();
     for model in models {
         let aggregate = text(model, "source_type") == "aggregate";
-        let family = if aggregate {
-            text(model, "id")
-        } else {
-            nonempty(model, "family_id").unwrap_or(text(model, "id"))
-        };
+        let family = family_id(model);
         let sources = match text(model, "source_type") {
             "provider" => array(config, "providers"),
             "account" => array(config, "accounts"),
@@ -240,6 +306,14 @@ pub fn catalog_families(config: &Value, models: &[Value]) -> Vec<Value> {
         };
     }
     groups
+}
+fn family_id(model: &Value) -> &str {
+    let id = text(model, "id");
+    if model["source_type"] == "aggregate" {
+        id
+    } else {
+        nonempty(model, "family_id").unwrap_or(id)
+    }
 }
 fn rank(source: &str) -> usize {
     match source {

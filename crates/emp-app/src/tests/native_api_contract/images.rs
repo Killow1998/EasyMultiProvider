@@ -7,6 +7,16 @@ mod installed;
 mod routing;
 use fixture::*;
 
+#[cfg(unix)]
+fn install_aero_fixture(root: &Path) {
+    crate::server::http::tests::install_worker_fixture(
+        root,
+        emp_modules::Module::Aero,
+        "fixture",
+        "while read -r line; do :; done",
+    );
+}
+
 /// Fails if an image 401 refreshes a shared Other account instead of preserving rejection.
 #[test]
 fn shared_image_account_401_never_enters_credential_refresh() {

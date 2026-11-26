@@ -22,6 +22,7 @@ pub(crate) struct RequestGuard<'a> {
     state: &'a ServerState,
     pending: Option<PendingRequest>,
     route_activity: Option<RequestActivity<'a>>,
+    completion: Option<Arc<crate::modules::hooks::HookOperation>>,
 }
 
 enum RequestActivity<'a> {
@@ -241,6 +242,7 @@ impl<'a> RequestGuard<'a> {
             "request_id":record["request_id"], "protocol":record["protocol"], "transport":record["transport"],
             "provider_id":record["provider_id"], "model_id":record["model_id"], "route":operation,
         }));
+        let completion = crate::modules::legacy_policy(state).capture_completion(&event);
         let pending = PendingRequest {
             aggregate_owner: route
                 .model
@@ -261,6 +263,7 @@ impl<'a> RequestGuard<'a> {
             state,
             pending: Some(pending),
             route_activity: None,
+            completion,
         }
     }
 
@@ -460,7 +463,9 @@ impl<'a> RequestGuard<'a> {
 
     pub(crate) fn finish(&mut self) {
         if let Some(pending) = self.pending.take() {
-            tokio::task::block_in_place(|| finish_request(self.state, pending.freeze()));
+            tokio::task::block_in_place(|| {
+                finish_request(self.state, pending.freeze(), self.completion.take())
+            });
         }
     }
 }

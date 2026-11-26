@@ -14,7 +14,7 @@ pub(crate) fn validate_update(
     let sources = CatalogSources::load(state, &mut base);
     validate_subscription_contexts(updated, Some(previous), &sources.native, &sources.accounts)
         .map_err(|error| error.to_string())?;
-    let catalog = sources.merged(&base);
+    let catalog = sources.merged(&base, None);
     let slugs: BTreeSet<_> = catalog["models"]
         .as_array()
         .expect("composed models")

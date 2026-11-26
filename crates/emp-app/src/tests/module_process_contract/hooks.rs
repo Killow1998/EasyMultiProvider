@@ -63,6 +63,11 @@ pub(super) fn child(output: File) {
             if behavior == "host_reply" {
                 return Ok(host_reply);
             }
+            if behavior == "catalog_state" {
+                peer.call(emp_modules::team_host::STATE_READ, Value::Null, budget())
+                    .unwrap();
+                return Ok(host_reply);
+            }
             if behavior == "host_state" {
                 let _: Value = peer
                     .call(emp_modules::team_host::STATE_READ, Value::Null, budget())
@@ -133,9 +138,10 @@ pub(super) fn child(output: File) {
                     notification.params["id"].clone(),
                 ),
                 Message::Notification(notification)
-                    if notification.method == CallFinished.method() =>
+                    if notification.method == CallFinished.method()
+                        || notification.method == emp_modules::team_host::USAGE_READY =>
                 {
-                    (notification.method.clone(), Value::Null)
+                    (notification.method.clone(), notification.params.clone())
                 }
                 _ => return,
             };
