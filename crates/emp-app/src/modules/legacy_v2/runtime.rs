@@ -1,4 +1,7 @@
-use super::{aero::Endpoint, worker::Worker};
+use super::{
+    aero::Endpoint,
+    worker::{ChildHandle, Worker},
+};
 use crate::{
     modules::registry::Runtime,
     services::modules::{Artifact, Modules},
@@ -17,6 +20,7 @@ use std::{
 pub(crate) struct ActiveWorker {
     artifact: Artifact,
     process: Mutex<Option<Worker>>,
+    child: ChildHandle,
     pub(super) aero: Mutex<Option<Endpoint>>,
     stopped: Arc<AtomicBool>,
 }
@@ -52,10 +56,11 @@ impl ActiveWorker {
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        self.process
-            .lock()
-            .ok()
-            .is_some_and(|mut process| process.as_mut().is_some_and(Worker::is_running))
+        self.child.lock().ok().is_some_and(|mut child| {
+            child
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+        })
     }
 
     pub(super) fn panel(&self, revision: Option<&str>) -> Option<String> {
@@ -81,6 +86,7 @@ impl LegacyRuntime {
                 digest: digest.to_owned(),
                 version: worker.module_version.clone(),
             },
+            child: worker.child.clone(),
             process: Mutex::new(Some(worker)),
             aero: Mutex::new(None),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -165,8 +171,11 @@ impl Modules {
     pub(super) fn v2_in(
         &self,
         module: Module,
-        slot: crate::modules::registry::Slot,
+        slot: crate::modules::registry::Selection,
     ) -> Option<V2Handle> {
+        if module == Module::Gateway && self.gateway_clients.load_error().is_some() {
+            return None;
+        }
         match slot.runtime {
             Some(Runtime::V2(worker)) => Some(V2Handle(V2Instance::Worker(worker))),
             None if slot.error.is_none() && self.registry_error.is_none() => {

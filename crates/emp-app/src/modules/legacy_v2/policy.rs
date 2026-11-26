@@ -29,7 +29,7 @@ impl<'state> LegacyPolicy<'state> {
                 name: String::new(),
             })
         } else {
-            backend.gateway_clients.0.identify(token, &worker)
+            backend.modules.gateway_clients.0.identify(token, &worker)
         }
     }
 
@@ -245,11 +245,14 @@ impl SubscriptionScan<'_> {
     }
 
     pub(crate) fn access(&self, provider: &str) -> Result<(), RequestDenied> {
-        self.state
+        let access = self
+            .state
             .backend
             .team
             .0
-            .check_route(provider, self.team.is_some(), None)
+            .check_route(provider, self.team.is_some(), None);
+        self.state.lifecycle.test_hooks.subscription_candidate();
+        access
     }
 }
 
@@ -281,7 +284,12 @@ mod tests {
             tokio::sync::oneshot::Receiver<()>,
             tokio::sync::oneshot::Sender<()>,
         ) {
-            self.0.backend.gateway_clients.0.gate_next_save_for_test()
+            self.0
+                .backend
+                .modules
+                .gateway_clients
+                .0
+                .gate_next_save_for_test()
         }
 
         pub(crate) fn gate_next_gateway_identify_for_test(
@@ -292,6 +300,7 @@ mod tests {
         ) {
             self.0
                 .backend
+                .modules
                 .gateway_clients
                 .0
                 .gate_next_identify_for_test()

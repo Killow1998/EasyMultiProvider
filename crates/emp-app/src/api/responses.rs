@@ -62,7 +62,10 @@ pub(crate) fn execute<'a>(
         if downstream.callback_cancel().is_some() {
             return recursive_callback();
         }
-        return aero.relay(downstream, &body, (request, &incoming), observation, false);
+        return match aero {
+            Ok(route) => route.relay(downstream, &body, (request, &incoming), observation, false),
+            Err(unavailable) => unavailable.reply(&body, (request, &incoming), observation),
+        };
     }
     let PreparedRequest {
         config,

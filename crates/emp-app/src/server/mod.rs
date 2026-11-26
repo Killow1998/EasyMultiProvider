@@ -10,7 +10,7 @@ pub(crate) mod team_discovery;
 mod test_hooks;
 #[cfg(test)]
 pub(crate) use test_hooks::RECOVERY_ACCEPT_FAILURE;
-pub(crate) use test_hooks::ServerHooks;
+pub(crate) use test_hooks::{ModuleHooks, ServerHooks};
 pub(crate) mod transport;
 
 use crate::app::ServerState;

@@ -10,7 +10,7 @@ use std::{
 };
 
 #[derive(Clone, Default, Deserialize, Serialize)]
-pub(super) struct Install {
+pub(crate) struct Install {
     versions: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     module_versions: BTreeMap<String, Option<String>>,
@@ -18,7 +18,7 @@ pub(super) struct Install {
     pub(super) artifact: Option<Artifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) previous: Option<Artifact>,
-    pub(super) enabled: bool,
+    pub(crate) enabled: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -89,7 +89,7 @@ impl Install {
     }
 }
 
-pub(super) type Installs = BTreeMap<Module, Install>;
+pub(crate) type Installs = BTreeMap<Module, Install>;
 
 fn is_artifact_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -100,12 +100,16 @@ pub(super) struct Packages {
 }
 
 impl Packages {
+    pub(super) fn settings_path(&self) -> PathBuf {
+        self.root.join("modules.json")
+    }
+
     pub(super) fn new(root: PathBuf) -> Self {
         Self { root }
     }
 
     pub(super) fn load(&self) -> Result<Option<Installs>, &'static str> {
-        match fs::read(self.root.join("modules.json")) {
+        match fs::read(self.settings_path()) {
             Ok(raw) => serde_json::from_slice(&raw)
                 .map(Some)
                 .map_err(|_| "invalid_module_settings"),
@@ -203,7 +207,7 @@ impl Packages {
 
     pub(super) fn save(&self, installs: &Installs) -> Result<(), &'static str> {
         let raw = serde_json::to_vec(installs).expect("module settings serialize");
-        emp_state::filesystem::atomic_write_private_state(&self.root.join("modules.json"), &raw)
+        emp_state::filesystem::atomic_write_private_state(&self.settings_path(), &raw)
             .map_err(|_| "module_directory_unavailable")
     }
 

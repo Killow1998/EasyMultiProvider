@@ -7,7 +7,10 @@ use crate::http::{
     auth::SESSION_HEADER,
     request::{MODULE_RUNTIME_PREFIX, REQUEST_VERSION, request_head_end},
 };
-use crate::services::modules::{Action, Artifact};
+use crate::{
+    server::ModuleHooks,
+    services::modules::{Artifact, Installs},
+};
 use axum::http::HeaderValue;
 use emp_modules::{
     Module,
@@ -24,7 +27,9 @@ use std::{
 
 pub struct ModuleRegistry {
     slots: Mutex<BTreeMap<Arc<str>, Slot>>,
+    pub(crate) saved: Mutex<Installs>,
     pub(crate) callbacks: OnceLock<CallbackHost>,
+    pub(crate) probes: ModuleHooks,
 }
 
 impl Default for ModuleRegistry {
@@ -36,25 +41,41 @@ impl Default for ModuleRegistry {
                     .map(|module| (Arc::from(module.id()), Slot::default()))
                     .collect(),
             ),
+            saved: Mutex::default(),
             callbacks: OnceLock::new(),
+            probes: ModuleHooks::default(),
         }
     }
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Slot {
-    pub(crate) runtime: Option<Runtime>,
-    pub(crate) error: Option<&'static str>,
-    pub(crate) rolled_back_from: Option<String>,
+#[derive(Default)]
+struct Slot {
+    runtime: Option<Runtime>,
+    error: Option<&'static str>,
+    rolled_back_from: Option<String>,
     draining: Option<Arc<AtomicBool>>,
 }
 
 impl Slot {
-    pub(crate) fn draining(&self) -> bool {
+    fn draining(&self) -> bool {
         self.draining
             .as_ref()
             .is_some_and(|stopped| !stopped.load(Ordering::Acquire))
     }
+}
+
+pub(crate) struct Selection {
+    pub(crate) runtime: Option<Runtime>,
+    pub(crate) error: Option<&'static str>,
+}
+
+pub(crate) struct Status {
+    pub(crate) active: bool,
+    pub(crate) v3: bool,
+    pub(crate) artifact: Option<Artifact>,
+    pub(crate) error: Option<&'static str>,
+    pub(crate) rolled_back_from: Option<String>,
+    pub(crate) draining: bool,
 }
 
 #[derive(Clone)]
@@ -76,17 +97,15 @@ impl Runtime {
     }
 }
 
-pub(crate) enum Transition<'a> {
+pub(crate) enum Transition {
     ConfigureV2 {
         next: Option<Arc<ActiveWorker>>,
-        action: Action,
         rollback: Option<String>,
     },
     Publish(Arc<ActiveModule>),
     Revoke(u64),
-    Stopped(&'a Arc<ActiveWorker>),
-    Stop,
-    Unavailable(&'static str),
+    BeginUninstall(Module),
+    Clear(Option<&'static str>),
 }
 
 pub struct ActiveModule {
@@ -120,38 +139,57 @@ pub(crate) fn shortest_credential_header(auth: RouteAuth, local_proxy_key_len: u
 }
 
 impl ModuleRegistry {
-    pub(crate) fn snapshot(&self, module: Module) -> Slot {
-        self.slots.lock().expect("module registry")[module.id()].clone()
-    }
-
-    pub(crate) fn official_snapshot(&self) -> [Slot; Module::ALL.len()] {
-        let slots = self.slots.lock().expect("module registry");
-        Module::ALL.map(|module| slots[module.id()].clone())
-    }
-
-    pub(crate) fn running(&self, module: Module) -> Slot {
-        self.probe(module, |worker| worker.is_running())
-    }
-
-    pub(crate) fn probe(&self, module: Module, is_running: impl Fn(&ActiveWorker) -> bool) -> Slot {
-        loop {
-            let slot = self.snapshot(module);
-            let Some(worker) = slot.runtime.as_ref().and_then(Runtime::v2) else {
-                return slot;
-            };
-            if is_running(worker) {
-                return slot;
+    pub(crate) fn official_snapshot(&self) -> [Status; Module::ALL.len()] {
+        let mut slots = self.slots.lock().expect("module registry");
+        Module::ALL.map(|module| {
+            let slot = slots.get_mut(module.id()).expect("official module");
+            Self::refresh(slot, module);
+            Status {
+                active: slot.runtime.is_some(),
+                v3: matches!(slot.runtime, Some(Runtime::V3(_))),
+                artifact: slot.runtime.as_ref().and_then(Runtime::artifact).cloned(),
+                error: slot.error,
+                rolled_back_from: slot.rolled_back_from.clone(),
+                draining: slot.draining(),
             }
-            let _ = self.transition(module.id(), Transition::Stopped(worker), || Ok(()));
+        })
+    }
+
+    pub(crate) fn running(&self, module: Module) -> Selection {
+        let mut slots = self.slots.lock().expect("module registry");
+        let slot = slots.get_mut(module.id()).expect("official module");
+        Self::refresh(slot, module);
+        Selection {
+            runtime: slot.runtime.clone(),
+            error: slot.error,
         }
     }
 
-    pub(crate) fn transition<'a>(
+    fn refresh(slot: &mut Slot, module: Module) {
+        if let Some(Runtime::V2(worker)) = &slot.runtime
+            && !worker.is_running()
+        {
+            drop(Self::replace(
+                slot,
+                module.id(),
+                Transition::Clear(Some("module_stopped")),
+            ));
+        }
+    }
+
+    pub(crate) fn transition(
         &self,
         id: &str,
-        change: Transition<'a>,
-        save: impl FnOnce() -> Result<(), &'static str>,
-    ) -> Result<Option<Runtime>, (&'static str, Transition<'a>)> {
+        change: Transition,
+        save: impl FnOnce(&mut Installs) -> Result<(), &'static str>,
+    ) -> Result<Option<Runtime>, (&'static str, Transition)> {
+        let Ok(mut saved) = self.saved.lock() else {
+            return Err(("module_unavailable", change));
+        };
+        if matches!(&change, Transition::Publish(_)) && saved.keys().any(|module| module.id() == id)
+        {
+            return Err(("module_busy", change));
+        }
         let mut slots = self.slots.lock().expect("module registry");
         let slot = match slots.get_mut(id) {
             Some(slot) => slot,
@@ -161,62 +199,74 @@ impl ModuleRegistry {
             None => return Ok(None),
         };
         let worker = slot.runtime.as_ref().and_then(Runtime::v2);
-        let error = match &change {
-            Transition::Publish(_) if worker.is_some() || slot.draining() => Some("module_busy"),
-            Transition::ConfigureV2 { .. } if matches!(slot.runtime, Some(Runtime::V3(_))) => {
-                Some("module_busy")
+        let mut replacing = false;
+        match &change {
+            Transition::BeginUninstall(module) => {
+                let install = saved.get(module);
+                let error = match install {
+                    None => Some("module_not_installed"),
+                    Some(install) if install.enabled || slot.runtime.is_some() => {
+                        Some("module_disable_before_uninstall")
+                    }
+                    Some(_) if slot.draining() => Some("module_busy"),
+                    Some(_) => None,
+                };
+                return error.map_or(Ok(None), |error| Err((error, change)));
             }
-            Transition::ConfigureV2 { next, action, .. }
+            Transition::ConfigureV2 { next, .. } => {
+                if matches!(slot.runtime, Some(Runtime::V3(_))) {
+                    return Err(("module_busy", change));
+                }
+                replacing =
+                    matches!((worker, next), (Some(old), Some(new)) if !Arc::ptr_eq(old, new));
                 if id == Module::Aero.id()
-                    && (((action == &Action::Uninstall || next.is_some()) && slot.draining())
-                        || matches!((worker, next), (Some(old), Some(new))
-                            if !Arc::ptr_eq(old, new) && Arc::strong_count(old) > 1)) =>
-            {
-                Some("module_busy")
-            }
-            Transition::ConfigureV2 { next: Some(_), .. } => slot
-                .error
-                .filter(|error| *error == "invalid_gateway_clients"),
-            Transition::Stopped(expected)
-                if !worker.is_some_and(|worker| Arc::ptr_eq(worker, expected)) =>
-            {
-                return Ok(None);
+                    && next.is_some()
+                    && (slot.draining()
+                        || replacing && worker.is_some_and(|old| Arc::strong_count(old) > 1))
+                {
+                    return Err(("module_busy", change));
+                }
             }
             Transition::Revoke(generation) if !matches!(&slot.runtime, Some(Runtime::V3(active)) if active.generation == *generation) =>
             {
                 return Ok(None);
             }
-            _ => None,
-        };
-        if let Err(error) = error.map_or_else(save, Err) {
+            _ => {}
+        }
+        if let Err(error) = save(&mut saved) {
             return Err((error, change));
         }
-        let (next, error, rollback) = match change {
-            Transition::ConfigureV2 { next, rollback, .. } => (
-                next.map(Runtime::V2),
-                slot.error
-                    .filter(|error| *error == "invalid_gateway_clients"),
-                rollback,
-            ),
-            Transition::Publish(next) => (Some(Runtime::V3(next)), None, None),
-            Transition::Stopped(_) => (None, Some("module_stopped"), None),
-            Transition::Unavailable(error) => (None, Some(error), None),
-            Transition::Stop | Transition::Revoke(_) => (None, None, None),
-        };
-        if next.is_none()
-            && let Some(worker) = worker
-        {
-            slot.draining = Some(worker.stopped());
-        } else if next.is_some() {
-            slot.draining = None;
+        if replacing {
+            let retired = slot.runtime.take();
+            drop(slots);
+            drop(retired);
+            slots = self.slots.lock().expect("module registry");
         }
-        slot.error = error;
-        slot.rolled_back_from = rollback;
-        let retired = std::mem::replace(&mut slot.runtime, next);
+        let slot = slots.get_mut(id).expect("module slot");
+        let retired = Self::replace(slot, id, change);
         if !Module::ALL.iter().any(|module| module.id() == id) && slot.runtime.is_none() {
             slots.remove(id);
         }
         Ok(retired)
+    }
+
+    fn replace(slot: &mut Slot, id: &str, change: Transition) -> Option<Runtime> {
+        let (next, error, rollback) = match change {
+            Transition::ConfigureV2 { next, rollback } => (next.map(Runtime::V2), None, rollback),
+            Transition::Publish(next) => (Some(Runtime::V3(next)), None, None),
+            Transition::Clear(error) => (None, error, None),
+            Transition::Revoke(_) => (None, None, None),
+            Transition::BeginUninstall(_) => unreachable!(),
+        };
+        if id == Module::Aero.id()
+            && next.is_none()
+            && let Some(Runtime::V2(worker)) = &slot.runtime
+        {
+            slot.draining = Some(worker.stopped());
+        }
+        slot.error = error;
+        slot.rolled_back_from = rollback;
+        std::mem::replace(&mut slot.runtime, next)
     }
 
     pub fn publish(
@@ -279,9 +329,16 @@ impl ModuleRegistry {
             }
         }
         let id = module.id.clone();
-        self.transition(&id, Transition::Publish(Arc::new(module)), || Ok(()))
-            .map(|_| ())
-            .map_err(|(error, _candidate)| error.to_owned())
+        self.probes.publish(
+            &id,
+            || self.slots.lock().unwrap().contains_key(&id),
+            || self.slots.try_lock().is_err(),
+            || {
+                self.transition(&id, Transition::Publish(Arc::new(module)), |_| Ok(()))
+                    .map(|_| ())
+                    .map_err(|(error, _candidate)| error.to_owned())
+            },
+        )
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<ActiveModule>> {
@@ -302,13 +359,17 @@ impl ModuleRegistry {
             .expect("module registry")
             .values()
             .filter_map(|slot| match &slot.runtime {
-                Some(Runtime::V3(module)) if !module.hooks.is_empty() => Some(module.clone()),
+                Some(Runtime::V3(module)) if !module.hooks.is_empty() => {
+                    let module = module.clone();
+                    self.probes.after_first_hook();
+                    Some(module)
+                }
                 _ => None,
             })
             .collect()
     }
 
     pub fn revoke(&self, id: &str, generation: u64) {
-        let _ = self.transition(id, Transition::Revoke(generation), || Ok(()));
+        let _ = self.transition(id, Transition::Revoke(generation), |_| Ok(()));
     }
 }

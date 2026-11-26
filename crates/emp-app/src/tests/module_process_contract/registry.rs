@@ -1,4 +1,5 @@
 use super::{budget, fixture};
+use crate::tests::OneShotUpstream;
 use crate::{
     http::request::{MAX_HEADER_BYTES, request_head_end},
     lifecycle::ServerHandle,
@@ -7,7 +8,8 @@ use crate::{
         registry::shortest_credential_header,
     },
     server::http::tests::{
-        assert_status, assert_wire, connect_wire_from, json_body, json_request, request,
+        assert_status, assert_wire, connect_wire_from, exchange_wire, install_worker_fixture,
+        json_body, json_request, request,
     },
 };
 use emp_modules::{
@@ -15,9 +17,11 @@ use emp_modules::{
     peer::{CallError, Handlers},
 };
 use emp_test_support::{fixture_dir, test_timeout};
+use emp_updater::{manager::UpdateManager, release::UpdateEndpoints};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{io::Write, path::Path, sync::Mutex, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
 
 const PREFIX: &str = "/api/module-runtime/fixture-module";
 
@@ -230,6 +234,26 @@ fn v3_slots_close_legacy_urls_policies_and_writers() {
             std::mem::take(&mut *state.lifecycle.test_hooks.module_routes.lock().unwrap()),
             [("gateway".into(), "status".into(), 1, "local".into())]
         );
+        registry.revoke("aero", 1);
+        for path in ["/v1/responses", "/v1/responses/compact"] {
+            for (headers, status, code) in [
+                (vec![session.as_str()], 400, "aero_session_required"),
+                (
+                    vec![session.as_str(), "session_id: fixture"],
+                    404,
+                    "module_disabled",
+                ),
+            ] {
+                let wire = json_request(
+                    port,
+                    path,
+                    &headers,
+                    br#"{"model":"aero/fixture","input":"fixture"}"#,
+                );
+                let response = assert_wire(address, &wire, false, status).await;
+                assert_eq!(json_body(&response)["error"]["code"], code);
+            }
+        }
         let active = registry.get("gateway").unwrap();
         assert!(active.catalog);
         assert!(active.hooks.contains(&HookPhase::CheckAccess));
@@ -650,201 +674,6 @@ fn with_runtime_fixture(dir: tempfile::TempDir, check: impl AsyncFnOnce(&ServerH
     server.shutdown().unwrap();
 }
 
-#[test]
-fn v3_publication_waits_for_v2_aero_to_disable_and_drain() {
-    use crate::server::http::tests::install_worker_fixture;
-    use emp_modules::Module;
-
-    let dir = fixture_dir().unwrap();
-    install_worker_fixture(
-        dir.path(),
-        Module::Aero,
-        "panel",
-        "while read -r line; do :; done",
-    );
-    with_runtime_fixture(dir, async |server, state_dir| {
-        let backend = &server.state.backend;
-        let registry = &backend.modules.registry;
-        let lease = crate::modules::legacy_runtime(Module::Aero.id())
-            .hold_for_test(&backend.modules)
-            .unwrap();
-        let address = server.local_addr();
-        let port = address.port();
-        let key_len = backend.gateway_key.len();
-        let (first, manifest) = start(state_dir, "aero", json!([])).await;
-        assert_eq!(
-            registry
-                .publish(manifest, 1, &first, port, key_len)
-                .unwrap_err(),
-            "module_busy"
-        );
-
-        let session = format!("X-EMP-Session: {}", server.session_token());
-        let disable = json_request(
-            port,
-            "/api/modules",
-            &[&session],
-            br#"{"id":"aero","action":"disable"}"#,
-        );
-        let status = json_body(&assert_wire(address, &disable, false, 200).await);
-        let aero = status["modules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == "aero")
-            .unwrap();
-        assert_eq!(aero["active"], false);
-        assert_eq!(aero["draining"], true);
-        let (second, manifest) = start(state_dir, "aero", json!([])).await;
-        assert_eq!(
-            registry
-                .publish(manifest, 2, &second, port, key_len)
-                .unwrap_err(),
-            "module_busy"
-        );
-        assert!(registry.get("aero").is_none());
-
-        drop(lease);
-        let (last, manifest) = start(state_dir, "aero", json!([])).await;
-        registry.publish(manifest, 3, &last, port, key_len).unwrap();
-        assert_eq!(registry.get("aero").unwrap().generation, 3);
-        for process in [first, second, last] {
-            process.stop().await.unwrap();
-        }
-    });
-}
-
-#[test]
-fn module_status_follows_the_same_instance_when_probe_and_retirement_interleave() {
-    use crate::server::http::tests::install_worker_fixture;
-    use emp_modules::Module;
-
-    let dir = fixture_dir().unwrap();
-    install_worker_fixture(
-        dir.path(),
-        Module::Aero,
-        "panel",
-        "while read -r line; do :; done",
-    );
-    with_runtime_fixture(dir, async |server, state_dir| {
-        let backend = &server.state.backend;
-        let registry = &backend.modules.registry;
-        let port = server.local_addr().port();
-        let read = request(
-            port,
-            "GET",
-            "/api/modules",
-            &[&format!("X-EMP-Session: {}", server.session_token())],
-            b"",
-        );
-        let aero_status = async || {
-            json_body(&assert_wire(server.local_addr(), &read, false, 200).await)["modules"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row["id"] == "aero")
-                .unwrap()
-                .clone()
-        };
-
-        let in_flight = registry.probe(Module::Aero, |_| {
-            let stopped = registry.probe(Module::Aero, |_| false);
-            assert!(stopped.runtime.is_none());
-            assert_eq!(stopped.error, Some("module_stopped"));
-            true
-        });
-        assert!(in_flight.runtime.is_some());
-        assert_eq!(in_flight.error, None);
-        let stopped = aero_status().await;
-        assert_eq!(stopped["active"], false);
-        assert_eq!(stopped["error"], "module_stopped");
-        drop(in_flight);
-
-        let (process, manifest) = start(state_dir, "aero", json!([])).await;
-        registry
-            .publish(manifest, 1, &process, port, backend.gateway_key.len())
-            .unwrap();
-        let running = aero_status().await;
-        assert_eq!(running["active"], true);
-        assert_eq!(running["draining"], false);
-        assert!(running["error"].is_null(), "{running}");
-        process.stop().await.unwrap();
-    });
-}
-
-#[test]
-fn subscription_scan_keeps_team_state_across_candidates() {
-    use crate::server::http::tests::install_worker_fixture;
-    use emp_modules::Module;
-
-    let dir = fixture_dir().unwrap();
-    let revision = install_worker_fixture(
-        dir.path(),
-        Module::Team,
-        "panel",
-        "while read -r line; do :; done",
-    );
-    let state_dir = dir.path().join("state");
-    let modules_path = state_dir.join("modules/modules.json");
-    let mut install: Value =
-        serde_json::from_slice(&std::fs::read(&modules_path).unwrap()).unwrap();
-    install["team"]["enabled"] = json!(false);
-    std::fs::write(modules_path, install.to_string()).unwrap();
-    let accounts = [
-        "team-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "team-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    ];
-    let imports = accounts.map(|id| {
-        (
-            id,
-            json!({"workspace":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","share":"fixture",
-        "version":1,"available":true,"expires_at":4_102_444_800_i64,"account_identity":"fixture"}),
-        )
-    });
-    seed_team_profile(
-        dir.path(),
-        Value::Object(
-            imports
-                .into_iter()
-                .map(|(id, record)| (id.into(), record))
-                .collect(),
-        ),
-    );
-
-    with_runtime_fixture(dir, async |server, _| {
-        let state = &server.state;
-        let policy = crate::modules::legacy_policy(state);
-        let scan = policy.subscription_scan();
-        let select = |account| {
-            let source = scan.source(account, &json!({"workspace_shared":true}));
-            scan.access(&source).is_ok()
-        };
-        assert!(!select(accounts[0]));
-        let port = server.local_addr().port();
-        let session = format!("X-EMP-Session: {}", server.session_token());
-        let enable = json_request(
-            port,
-            "/api/modules",
-            &[&session],
-            br#"{"id":"team","action":"enable"}"#,
-        );
-        let payload = json_body(&assert_wire(server.local_addr(), &enable, false, 200).await);
-        let team = payload["modules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == "team")
-            .unwrap();
-        assert_eq!(team["active_revision"], revision);
-        assert!(!select(accounts[1]));
-        assert!(
-            accounts
-                .iter()
-                .all(|account| policy.subscription_access(account).is_ok())
-        );
-    });
-}
-
 fn seed_team_profile(root: &Path, imported: Value) {
     let state_dir = root.join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -857,81 +686,665 @@ fn seed_team_profile(root: &Path, imported: Value) {
     })).unwrap();
 }
 
-#[test]
-fn hook_snapshots_only_contain_generations_that_coexisted() {
-    use crate::modules::registry::{ActiveModule, Transition};
-    use std::sync::{
-        Arc, Barrier,
-        atomic::{AtomicBool, Ordering},
-    };
+async fn observed<T>(event: oneshot::Receiver<T>) -> T {
+    tokio::time::timeout(budget(), event)
+        .await
+        .unwrap()
+        .unwrap()
+}
 
-    with_registry_server(async |server, state_dir| {
-        let (process, _) = start(state_dir, "fixture-module", json!([])).await;
-        let registry = &server.state.backend.modules.registry;
-        let connection = process.connection();
-        let publish = |id, generation| {
-            let module = ActiveModule {
-                id: Arc::from(id),
+fn pause(
+    probe: &Mutex<Option<Box<dyn FnOnce() + Send>>>,
+) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (arrived, reached) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *probe.lock().unwrap() = Some(Box::new(move || {
+        arrived.send(()).unwrap();
+        let _ = released.blocking_recv();
+    }));
+    (reached, release)
+}
+
+fn row(status: &Value, id: &str) -> Value {
+    status["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|module| module["id"] == id)
+        .unwrap()
+        .clone()
+}
+
+async fn change_module(server: &ServerHandle, id: &str, action: &str, status: u16) -> Value {
+    let address = server.local_addr();
+    let session = format!("X-EMP-Session: {}", server.session_token());
+    let wire = json_request(
+        address.port(),
+        "/api/modules",
+        &[&session],
+        json!({"id":id,"action":action}).to_string().as_bytes(),
+    );
+    json_body(&assert_wire(address, &wire, false, status).await)
+}
+
+fn status_request(server: &ServerHandle) -> Vec<u8> {
+    request(
+        server.local_addr().port(),
+        "GET",
+        "/api/modules",
+        &[&format!("X-EMP-Session: {}", server.session_token())],
+        b"",
+    )
+}
+
+#[test]
+fn v3_publication_requires_no_api2_installation() {
+    use emp_modules::Module;
+
+    let dir = fixture_dir().unwrap();
+    install_worker_fixture(
+        dir.path(),
+        Module::Aero,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    with_runtime_fixture(dir, async |server, root| {
+        let backend = &server.state.backend;
+        let lease = crate::modules::legacy_runtime("aero")
+            .hold_for_test(&backend.modules)
+            .unwrap();
+        let publish = async |generation| {
+            let (process, manifest) = start(root, "aero", json!([])).await;
+            let result = backend.modules.registry.publish(
+                manifest,
                 generation,
-                connection: connection.clone(),
-                data_endpoint: None,
-                hooks: [HookPhase::CheckAccess].into(),
-                catalog: false,
-                panels: Default::default(),
-                routes: Default::default(),
-            };
-            assert!(
-                registry
-                    .transition(id, Transition::Publish(Arc::new(module)), || Ok(()))
-                    .is_ok()
+                &process,
+                server.local_addr().port(),
+                backend.gateway_key.len(),
             );
+            process.stop().await.unwrap();
+            result
         };
-        publish("a", 0);
-        publish("b", 0);
-        let turn = Barrier::new(2);
-        let start = Barrier::new(3);
-        let done = AtomicBool::new(false);
-        std::thread::scope(|threads| {
-            threads.spawn(|| {
-                start.wait();
-                for generation in 1..=256 {
-                    publish("a", generation);
-                    turn.wait();
-                    turn.wait();
-                }
-            });
-            threads.spawn(|| {
-                start.wait();
-                for generation in 1..=256 {
-                    turn.wait();
-                    publish("b", generation);
-                    turn.wait();
-                }
-                done.store(true, Ordering::Release);
-            });
-            start.wait();
-            loop {
-                let modules = registry.hooks();
-                let [a, b] = modules.as_slice() else {
-                    panic!("expected both hook declarations")
-                };
-                assert_eq!((&*a.id, &*b.id), ("a", "b"));
-                assert!(
-                    (b.generation..=b.generation + 1).contains(&a.generation),
-                    "a={}, b={}",
-                    a.generation,
-                    b.generation
-                );
-                if done.load(Ordering::Acquire) {
-                    break;
-                }
-            }
-        });
-        registry.revoke("a", 255);
-        assert_eq!(registry.get("a").unwrap().generation, 256);
-        registry.revoke("a", 256);
-        assert!(registry.get("a").is_none());
-        assert_eq!(registry.hooks().len(), 1);
+        assert_eq!(publish(1).await.unwrap_err(), "module_busy");
+        let disabled = change_module(server, "aero", "disable", 200).await;
+        assert_eq!(row(&disabled, "aero")["draining"], true);
+        assert_eq!(publish(2).await.unwrap_err(), "module_busy");
+        drop(lease);
+        let status =
+            json_body(&assert_wire(server.local_addr(), &status_request(server), false, 200).await);
+        assert_eq!(row(&status, "aero")["draining"], false);
+        assert_eq!(publish(3).await.unwrap_err(), "module_busy");
+        change_module(server, "aero", "uninstall", 200).await;
+        publish(4).await.unwrap();
+    });
+}
+
+#[test]
+fn team_uninstall_keeps_the_api2_reservation_until_cleanup_finishes() {
+    use emp_modules::Module;
+    use std::fs;
+
+    let dir = fixture_dir().unwrap();
+    install_worker_fixture(
+        dir.path(),
+        Module::Team,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    seed_team_profile(dir.path(), json!({}));
+    with_runtime_fixture(dir, async |server, root| {
+        let backend = &server.state.backend;
+        let registry = &backend.modules.registry;
+        let profile = root.join("state/team-profile.json");
+        let original = fs::read(&profile).unwrap();
+        let settings = root.join("state/modules/modules.json");
+        let port = server.local_addr().port();
+        let key_len = backend.gateway_key.len();
+        change_module(server, "team", "disable", 200).await;
+
+        let saved = fs::read(&settings).unwrap();
+        fs::remove_file(&settings).unwrap();
+        fs::create_dir(&settings).unwrap();
+        let failure = change_module(server, "team", "uninstall", 409).await;
+        assert_eq!(failure["error"]["code"], "module_directory_unavailable");
+        assert_eq!(fs::read(&profile).unwrap(), original);
+        fs::remove_dir(&settings).unwrap();
+        fs::write(settings, saved).unwrap();
+
+        let (paused, resume) = pause(&registry.probes.before_uninstall);
+        let (process, manifest) = start(
+            root,
+            "team",
+            json!([{"type":"hook","phase":"check_access"}]),
+        )
+        .await;
+        let uninstall = async {
+            let status = change_module(server, "team", "uninstall", 200).await;
+            assert!(row(&status, "team")["installed_version"].is_null());
+        };
+        let publish = async {
+            observed(paused).await;
+            assert_eq!(fs::read(&profile).unwrap(), original);
+            assert_eq!(
+                registry
+                    .publish(manifest, 1, &process, port, key_len)
+                    .unwrap_err(),
+                "module_busy"
+            );
+            assert!(registry.hooks().is_empty());
+            resume.send(()).unwrap();
+        };
+        tokio::join!(uninstall, publish);
+        assert!(!profile.exists());
+
+        let (winner, manifest) = start(root, "team", json!([])).await;
+        registry
+            .publish(manifest, 2, &winner, port, key_len)
+            .unwrap();
+        fs::write(&profile, &original).unwrap();
+        let failure = change_module(server, "team", "uninstall", 409).await;
+        assert_eq!(failure["error"]["code"], "module_not_installed");
+        assert_eq!(fs::read(&profile).unwrap(), original);
+        assert_eq!(registry.get("team").unwrap().generation, 2);
         process.stop().await.unwrap();
+        winner.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn corrupt_gateway_store_survives_disable_and_enable() {
+    use emp_modules::Module;
+    use std::fs;
+
+    let dir = fixture_dir().unwrap();
+    install_worker_fixture(
+        dir.path(),
+        Module::Gateway,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    let path = dir.path().join("state/gateway-clients.json");
+    let original = b"{broken-client-store";
+    fs::write(&path, original).unwrap();
+    with_runtime_fixture(dir, async |server, root| {
+        let address = server.local_addr();
+        let backend = &server.state.backend;
+        let session = format!("X-EMP-Session: {}", server.session_token());
+        let issue = json_request(
+            address.port(),
+            "/api/gateway/clients",
+            &[&session],
+            br#"{"name":"Device"}"#,
+        );
+        assert_wire(address, &issue, false, 404).await;
+        let disabled = change_module(server, "gateway", "disable", 200).await;
+        assert_eq!(
+            row(&disabled, "gateway")["error"],
+            "invalid_gateway_clients"
+        );
+        let enable = change_module(server, "gateway", "enable", 409).await;
+        assert_eq!(enable["error"]["code"], "invalid_gateway_clients");
+        assert_wire(address, &issue, false, 404).await;
+
+        change_module(server, "gateway", "uninstall", 200).await;
+        let (process, manifest) = start(root, "gateway", json!([])).await;
+        backend
+            .modules
+            .registry
+            .publish(
+                manifest,
+                1,
+                &process,
+                address.port(),
+                backend.gateway_key.len(),
+            )
+            .unwrap();
+        backend.modules.registry.revoke("gateway", 1);
+        assert_wire(address, &issue, false, 404).await;
+        assert_eq!(fs::read(path).unwrap(), original);
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn module_status_uses_the_runtime_and_error_captured_before_clearing_the_slot() {
+    use emp_modules::Module;
+
+    let dir = fixture_dir().unwrap();
+    let revision = install_worker_fixture(
+        dir.path(),
+        Module::Aero,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    with_runtime_fixture(dir, async |server, _| {
+        let modules = &server.state.backend.modules;
+        let address = server.local_addr();
+        let request = status_request(server);
+        let (paused, resume) = pause(&modules.registry.probes.before_aero_status);
+        let read = async { json_body(&assert_wire(address, &request, false, 200).await) };
+        let clear = async {
+            observed(paused).await;
+            modules.mark_unavailable(Module::Aero, "module_stopped");
+            resume.send(()).unwrap();
+        };
+        let (response, ()) = tokio::join!(read, clear);
+        let before = row(&response, "aero");
+        assert_eq!(before["active_revision"], revision);
+        assert_eq!(before["active"], true);
+        assert!(before["error"].is_null(), "{before}");
+        let after = row(
+            &json_body(&assert_wire(address, &request, false, 200).await),
+            "aero",
+        );
+        assert_eq!(after["active"], false);
+        assert_eq!(after["error"], "module_stopped");
+    });
+}
+
+fn test_updater(root: &Path, upstream: &OneShotUpstream) -> UpdateManager {
+    let base = upstream.base_url();
+    UpdateManager::with_endpoints(
+        root.join("EMP"),
+        vec![],
+        crate::VERSION,
+        UpdateEndpoints::for_source(&base, format!("{base}/releases")),
+        || Ok(()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn idle_aero_update_during_status_waits_for_old_process_exit_before_publication() {
+    use crate::services::modules::Action;
+    use emp_modules::Module;
+    use std::{fs, os::unix::fs::OpenOptionsExt};
+
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    let gate = root.join("aero-exit");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let old = install_worker_fixture(
+        root,
+        Module::Aero,
+        "old panel",
+        &format!(
+            "while read -r line; do :; done\nread -r release < '{}'",
+            gate.display()
+        ),
+    );
+    let staging = root.join("candidate");
+    let new = install_worker_fixture(
+        &staging,
+        Module::Aero,
+        "new panel",
+        "while read -r line; do :; done",
+    );
+    let artifact = fs::read(staging.join("state/modules").join(format!("aero-{new}"))).unwrap();
+    let (endpoint, base) = std::sync::mpsc::channel();
+    let digest = new.clone();
+    let mut base = Some(base);
+    let mut count = 0;
+    let upstream = OneShotUpstream::serve(2, move |stream| {
+        let (kind, body) = if count == 0 {
+            let base: String = base.take().unwrap().recv().unwrap();
+            let tag = format!("emp-mod-aero-api2-v{}", Module::Aero.version());
+            let asset = Module::Aero.asset();
+            (
+                "application/json",
+                json!([{"tag_name":tag,"draft":false,"prerelease":true,
+                "assets":[{"name":asset,"size":artifact.len(),"digest":format!("sha256:{digest}"),
+                    "browser_download_url":format!("{base}/releases/download/{tag}/{asset}")}]}])
+                .to_string()
+                .into_bytes(),
+            )
+        } else {
+            ("application/octet-stream", artifact.clone())
+        };
+        count += 1;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+        stream.write_all(&body).unwrap();
+    });
+    endpoint.send(upstream.base_url()).unwrap();
+    let updater = test_updater(root, &upstream);
+    with_runtime_fixture(dir, async |server, _| {
+        let modules = &server.state.backend.modules;
+        let address = server.local_addr();
+        let wire = status_request(server);
+        let (paused, resume) = pause(&modules.registry.probes.before_aero_status);
+        let read = async { json_body(&assert_wire(address, &wire, false, 200).await) };
+        let replace = async {
+            observed(paused).await;
+            let modules = modules.clone();
+            let mut change = tokio::task::spawn_blocking(move || {
+                modules.change(Module::Aero, Action::Update, None, &updater, || Ok(()))
+            });
+            let wait_for_exit = tokio::task::spawn_blocking(move || {
+                let deadline =
+                    emp_test_support::Deadline::after(test_timeout(Duration::from_secs(5)));
+                let mut exit = None;
+                crate::tests::wait_for(&deadline, || {
+                    exit = fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&gate)
+                        .ok();
+                    exit.is_some()
+                });
+                exit.unwrap()
+            });
+            let mut exit = tokio::select! {
+                result = &mut change => panic!("Aero update completed before old process exit: {result:?}"),
+                exit = wait_for_exit => exit.unwrap(),
+            };
+            let panel = request(address.port(), "GET", "/assets/module-aero.js", &[], b"");
+            let response = exchange_wire(address, &panel, false).await;
+            let unpublished = response.starts_with(b"HTTP/1.1 404");
+            exit.write_all(b"exit\n").unwrap();
+            assert_eq!(change.await.unwrap(), Ok(()));
+            assert!(unpublished, "new panel served before the old worker exited");
+            resume.send(()).unwrap();
+        };
+        let (before, ()) = tokio::join!(read, replace);
+        assert_eq!(row(&before, "aero")["active_revision"], old);
+        let after = json_body(&assert_wire(address, &wire, false, 200).await);
+        assert_eq!(row(&after, "aero")["active_revision"], new);
+    });
+}
+
+#[test]
+fn decision_in_flight_does_not_disable_panel_actions() {
+    use emp_modules::Module;
+    use std::fs;
+
+    let dir = fixture_dir().unwrap();
+    let plan = json!({"value":{"Ok":{"provider":"decision-fixture","protocol":"openai",
+        "model":"explicit","headers":[]}}});
+    install_worker_fixture(
+        dir.path(),
+        Module::Decision,
+        "panel",
+        &format!("while read -r line; do printf '%s\\n' '{plan}'; done"),
+    );
+    let (arrived, reached) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let mut upstream_gate = Some((arrived, released));
+    let upstream = OneShotUpstream::serve(1, move |stream| {
+        let (arrived, released) = upstream_gate.take().unwrap();
+        arrived.send(()).unwrap();
+        if released.blocking_recv().is_ok() {
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+        }
+    });
+    fs::write(
+        dir.path().join("config.json"),
+        json!({
+            "auto_enable_on_start":false,"decision_provider":"decision-fixture",
+            "providers":[{"id":"decision-fixture","base_url":upstream.base_url(),
+                "auth_mode":"api_key","api_key":"fixture","protocol":"responses"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let releases = OneShotUpstream::start(json!([]));
+    let updater = test_updater(dir.path(), &releases);
+    with_runtime_fixture(dir, async |server, _| {
+        let address = server.local_addr();
+        let session = format!("X-EMP-Session: {}", server.session_token());
+        let wire = json_request(
+            address.port(),
+            "/v1/decisions",
+            &[&session],
+            br#"{"model":"decision-fixture/test","state":{"task":"fixture"},"questions":{}}"#,
+        );
+        let inference = async { assert_wire(address, &wire, false, 200).await };
+        let operate = async {
+            observed(reached).await;
+            let status = change_module(server, "decision", "disable", 200).await;
+            let decision = row(&status, "decision");
+            assert_eq!(decision["enabled"], false);
+            assert_eq!(decision["active"], false);
+            assert_eq!(decision["draining"], false);
+            assert!(decision["installed_version"].is_string());
+
+            let modules = server.state.backend.modules.clone();
+            let updates = tokio::task::spawn_blocking(move || modules.check_updates(&updater))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(updates.is_empty());
+            change_module(server, "decision", "enable", 200).await;
+            change_module(server, "decision", "disable", 200).await;
+            let status = change_module(server, "decision", "uninstall", 200).await;
+            assert!(row(&status, "decision")["installed_version"].is_null());
+            release.send(()).unwrap();
+        };
+        tokio::join!(inference, operate);
+    });
+}
+
+const SHARED_ACCOUNTS: [&str; 2] = [
+    "team-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "team-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+];
+
+fn seed_disabled_team(root: &Path) {
+    use std::fs;
+
+    install_worker_fixture(
+        root,
+        emp_modules::Module::Team,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    let path = root.join("state/modules/modules.json");
+    let mut installs: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    installs["team"]["enabled"] = json!(false);
+    fs::write(path, installs.to_string()).unwrap();
+    let imports = SHARED_ACCOUNTS.into_iter().map(|id| {
+        (id.into(), json!({"workspace":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","share":"fixture",
+            "version":1,"available":true,"expires_at":4_102_444_800_i64,"account_identity":"fixture"}))
+    });
+    seed_team_profile(root, Value::Object(imports.collect()));
+}
+
+fn seed_scan_accounts(server: &ServerHandle, root: &Path, base: &str, ids: [&str; 2]) {
+    let configuration = &server.state.backend.configuration;
+    let accounts = ids
+        .into_iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let path = root.join(format!("account-{index}.json"));
+            configuration.vault.write_encrypted_json(&path, &json!({"tokens":{
+            "access_token":format!("token-{index}"),"account_id":format!("owner-{index}")
+        }})).unwrap();
+            json!({"id":id,"name":id,"prefix":id,"enabled":true,"auth_file":path,
+            "workspace_shared": id.starts_with("team-"),
+            "quota":{"rate_limits":{"primary":{"usedPercent": if index == 0 {80} else {0}}}}})
+        })
+        .collect::<Vec<_>>();
+    let mut config = configuration.test_config().lock().unwrap();
+    config["accounts"] = json!(accounts);
+    config["codex_base_url"] = json!(base);
+    config["subscription_search"] = json!({"enabled":true});
+    config["image_routing"] = json!({"mode":"auto"});
+}
+
+async fn enable_team_between_candidates(
+    server: &ServerHandle,
+    paused: oneshot::Receiver<()>,
+    resume: oneshot::Sender<()>,
+) {
+    observed(paused).await;
+    let status = change_module(server, "team", "enable", 200).await;
+    assert_eq!(row(&status, "team")["active"], true);
+    resume.send(()).unwrap();
+}
+
+#[test]
+fn subscription_search_does_not_admit_a_later_candidate_after_team_enables() {
+    let dir = fixture_dir().unwrap();
+    seed_disabled_team(dir.path());
+    with_runtime_fixture(dir, async |server, root| {
+        seed_scan_accounts(server, root, "http://127.0.0.1:1", SHARED_ACCOUNTS);
+        let address = server.local_addr();
+        let session = format!("X-EMP-Session: {}", server.session_token());
+        let wire = json_request(
+            address.port(),
+            "/v1/alpha/search",
+            &[&session],
+            br#"{"query":"fixture"}"#,
+        );
+        let (paused, resume) = pause(&server.state.lifecycle.test_hooks.subscription_candidate);
+        let search = async { exchange_wire(address, &wire, false).await };
+        let (response, ()) = tokio::join!(
+            search,
+            enable_team_between_candidates(server, paused, resume)
+        );
+        assert_status(&response, 503);
+        assert_eq!(
+            json_body(&response)["error"]["code"],
+            "subscription_required"
+        );
+        let reply = assert_wire(address, &wire, false, 503).await;
+        assert_eq!(
+            json_body(&reply)["error"]["code"],
+            "workspace_budget_unavailable"
+        );
+    });
+}
+
+#[test]
+fn image_routing_keeps_the_personal_candidate_when_team_enables_mid_scan() {
+    let dir = fixture_dir().unwrap();
+    seed_disabled_team(dir.path());
+    with_runtime_fixture(dir, async |server, root| {
+        let upstream =
+            OneShotUpstream::start(json!({"created":1,"data":[{"b64_json":"ZmFrZQ=="}]}));
+        seed_scan_accounts(
+            server,
+            root,
+            &upstream.base_url(),
+            ["personal", SHARED_ACCOUNTS[1]],
+        );
+        let route = emp_domain::resolved_route_from_parts(
+            "personal/model",
+            serde_json::from_value(json!({"id":"personal","base_url":upstream.base_url(),
+                "protocol":"responses","auth_mode":"forward"}))
+            .unwrap(),
+            serde_json::from_value(json!({"id":"personal/model","upstream_id":"model"})).unwrap(),
+            emp_domain::RouteSource::ExplicitModel,
+        )
+        .unwrap();
+        let body = json!({"client_metadata":{"x-codex-turn-metadata":"{\"turn_id\":\"fixture\"}"}});
+        server
+            .state
+            .backend
+            .transport
+            .image_routes
+            .remember(&route, &body, &Default::default());
+
+        let address = server.local_addr();
+        let session = format!("X-EMP-Session: {}", server.session_token());
+        let wire = json_request(
+            address.port(),
+            "/v1/images/generations",
+            &[&session, "x-codex-image-turn-id: fixture"],
+            br#"{"model":"gpt-image-2","prompt":"fixture"}"#,
+        );
+        let (paused, resume) = pause(&server.state.lifecycle.test_hooks.subscription_candidate);
+        let generate = async { exchange_wire(address, &wire, false).await };
+        let (response, ()) = tokio::join!(
+            generate,
+            enable_team_between_candidates(server, paused, resume)
+        );
+        assert_status(&response, 200);
+        assert_eq!(json_body(&response)["data"][0]["b64_json"], "ZmFrZQ==");
+        let (_, headers, _) = upstream.observed();
+        assert_eq!(headers["authorization"], "Bearer token-0");
+    });
+}
+
+#[test]
+fn hook_snapshot_excludes_generations_that_never_coexisted() {
+    use std::sync::{Arc, mpsc};
+
+    with_registry_server(async |server, root| {
+        let modules = &server.state.backend.modules;
+        let registry = &modules.registry;
+        let make_publisher = || {
+            let (ready, prepared) = oneshot::channel();
+            let (release, released) = mpsc::channel();
+            let (observed, wait) = mpsc::channel();
+            (
+                (Some((ready, released)), Some(observed)),
+                (prepared, release, wait),
+            )
+        };
+        let (first, (first_prepared, first_write, first_attempt)) = make_publisher();
+        let (second, (second_prepared, second_write, second_attempt)) = make_publisher();
+        let publishers = [Mutex::new(first), Mutex::new(second)];
+        let contributions = json!([{"type":"hook","phase":"check_access"}]);
+        let mut changes = Vec::new();
+        for id in ["fixture-a", "fixture-b"] {
+            let (old, manifest) = start(root, id, contributions.clone()).await;
+            registry.publish(manifest, 0, &old, 0, 0).unwrap();
+            changes.push((start(root, id, contributions.clone()).await, old));
+        }
+        *registry.probes.publish_probe.lock().unwrap() = Some(Arc::new(move |id, prepared| {
+            let mut gate = publishers[usize::from(id == "fixture-b")].lock().unwrap();
+            if prepared {
+                let (ready, released) = gate.0.take().unwrap();
+                ready.send(()).unwrap();
+                released.recv_timeout(budget()).unwrap();
+            } else if let Some(observed) = gate.1.take() {
+                observed.send(()).unwrap();
+            }
+        }));
+        *registry.probes.after_first_hook.lock().unwrap() = Some(Box::new(move || {
+            first_write.send(()).unwrap();
+            first_attempt.recv_timeout(budget()).unwrap();
+            second_write.send(()).unwrap();
+            second_attempt.recv_timeout(budget()).unwrap();
+        }));
+        let writes = changes
+            .into_iter()
+            .map(|((process, manifest), old)| {
+                let modules = Arc::clone(modules);
+                tokio::task::spawn_blocking(move || {
+                    modules
+                        .registry
+                        .publish(manifest, 1, &process, 0, 0)
+                        .unwrap();
+                    (process, old)
+                })
+            })
+            .collect::<Vec<_>>();
+        observed(first_prepared).await;
+        observed(second_prepared).await;
+        let reader = Arc::clone(modules);
+        let snapshot = tokio::task::spawn_blocking(move || reader.registry.hooks())
+            .await
+            .unwrap();
+        let generations = snapshot
+            .iter()
+            .map(|module| module.generation)
+            .collect::<Vec<_>>();
+        for writer in writes {
+            let (process, old) = writer.await.unwrap();
+            process.stop().await.unwrap();
+            old.stop().await.unwrap();
+        }
+        assert_eq!(generations, [0, 0]);
+        registry.revoke("fixture-a", 0);
+        assert_eq!(registry.get("fixture-a").unwrap().generation, 1);
+        registry.revoke("fixture-a", 1);
+        assert!(registry.get("fixture-a").is_none());
     });
 }

@@ -83,41 +83,50 @@ impl GatewayClientHooks {
 
 pub(super) struct GatewayClients {
     path: PathBuf,
+    load_error: Option<&'static str>,
     clients: Mutex<Vec<Client>>,
     hooks: GatewayClientHooks,
 }
 
 impl super::GatewayClientsHandle {
-    pub(crate) fn empty(path: PathBuf) -> Self {
-        Self(GatewayClients {
-            path,
-            clients: Mutex::new(Vec::new()),
-            hooks: GatewayClientHooks::default(),
-        })
+    pub(crate) fn load_error(&self) -> Option<&'static str> {
+        self.0.load_error
     }
 
     pub(crate) fn open(
         path: PathBuf,
         vault: &emp_state::VaultStore,
-    ) -> Result<(Self, bool), crate::error::AppError> {
-        let clients: Vec<Client> = match std::fs::read(&path) {
-            Ok(raw) => {
-                let value = if raw.starts_with(emp_state::vault::VAULT_MAGIC) {
-                    vault.read_encrypted_json(&path)?
-                } else {
-                    serde_json::from_slice(&raw)
-                        .map_err(|_| emp_state::FilesystemError::InvalidJson)?
-                };
-                serde_json::from_value(value)
-                    .map_err(|_| emp_state::FilesystemError::InvalidJson)?
+    ) -> Result<(Self, Option<bool>), crate::error::AppError> {
+        fn load(
+            path: &std::path::Path,
+            vault: &emp_state::VaultStore,
+        ) -> Result<Vec<Client>, crate::error::AppError> {
+            let raw = match std::fs::read(path) {
+                Ok(raw) => raw,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(error) => return Err(error.into()),
+            };
+            let value = if raw.starts_with(emp_state::vault::VAULT_MAGIC) {
+                vault.read_encrypted_json(path)?
+            } else {
+                serde_json::from_slice(&raw).map_err(|_| emp_state::FilesystemError::InvalidJson)?
+            };
+            serde_json::from_value(value)
+                .map_err(|_| emp_state::FilesystemError::InvalidJson.into())
+        }
+
+        let (clients, load_error) = match load(&path, vault) {
+            Ok(clients) => (clients, None),
+            Err(crate::error::AppError::Filesystem(emp_state::FilesystemError::InvalidJson)) => {
+                (Vec::new(), Some("invalid_gateway_clients"))
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         };
-        let has_devices = !clients.is_empty();
+        let has_devices = load_error.is_none().then_some(!clients.is_empty());
         Ok((
             Self(GatewayClients {
                 path,
+                load_error,
                 clients: Mutex::new(clients),
                 hooks: GatewayClientHooks::default(),
             }),
@@ -180,6 +189,9 @@ impl GatewayClients {
         vault: &emp_state::VaultStore,
         worker: &V2Handle,
     ) -> io::Result<impl Serialize + use<>> {
+        if let Some(error) = self.load_error {
+            return Err(io::Error::other(error));
+        }
         let mut clients = self
             .clients
             .lock()
@@ -229,6 +241,9 @@ impl GatewayClients {
         vault: &emp_state::VaultStore,
         worker: &V2Handle,
     ) -> io::Result<()> {
+        if let Some(error) = self.load_error {
+            return Err(io::Error::other(error));
+        }
         let mut clients = self
             .clients
             .lock()
@@ -333,8 +348,13 @@ mod tests {
         let vault = open_vault(&config, &state, false).unwrap();
         let (clients, _) = super::super::GatewayClientsHandle::open(path.clone(), &vault).unwrap();
         use crate::services::modules::{Modules, Startup};
-        let modules =
-            Modules::open(state.join("modules"), Startup::Normal, &config, Some(false)).unwrap();
+        let modules = Modules::open(
+            state.join("modules"),
+            Startup::Normal,
+            &config,
+            super::super::GatewayClientsHandle::open(path.clone(), &vault).unwrap(),
+        )
+        .unwrap();
         let saved = serde_json::to_value(
             clients
                 .0

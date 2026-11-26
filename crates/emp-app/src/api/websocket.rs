@@ -383,10 +383,15 @@ async fn responses_turns(
         if let Some(aero) = crate::modules::aero_callback(state).route(&request_body) {
             let generate = request_body.as_object_mut().unwrap().remove("generate");
             if generate == Some(Value::Bool(false)) {
-                let result = if let Some(error) = aero.prewarm_error(websocket.observation) {
-                    websocket.send_json(&error).await
-                } else {
-                    websocket.warmup().await
+                let result = match aero {
+                    Ok(_) => {
+                        websocket.observation.delegated_route("aero");
+                        websocket.warmup().await
+                    }
+                    Err(unavailable) => {
+                        let error = unavailable.websocket_error(None, websocket.observation);
+                        websocket.send_json(&error).await
+                    }
                 };
                 if result.is_err() {
                     return;
@@ -405,14 +410,29 @@ async fn responses_turns(
                 source: Some(&source),
                 ..request
             };
-            let result = aero
-                .serve(
-                    &request_body,
-                    (request, &request_headers),
-                    &mut websocket,
-                    &mut monitor,
-                )
-                .await;
+            let result = match aero {
+                Ok(route) => {
+                    route
+                        .serve(
+                            &request_body,
+                            (request, &request_headers),
+                            &mut websocket,
+                            &mut monitor,
+                        )
+                        .await
+                }
+                Err(unavailable) => {
+                    let error = unavailable.websocket_error(
+                        Some((&request_body, request, &request_headers)),
+                        websocket.observation,
+                    );
+                    if websocket.send_json(&error).await.is_ok() {
+                        TurnResult::Finished
+                    } else {
+                        TurnResult::Closed
+                    }
+                }
+            };
             let result = control
                 .finish(&mut websocket, &mut native_session.pending_request, result)
                 .await;

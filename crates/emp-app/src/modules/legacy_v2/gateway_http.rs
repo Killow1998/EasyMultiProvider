@@ -33,7 +33,9 @@ impl GatewayRead {
     ) -> JsonReply {
         match self {
             Self::Connection => json_reply(&json!({"api_key":state.backend.gateway_key})),
-            Self::Clients => json_reply(&json!({"clients":state.backend.gateway_clients.0.list()})),
+            Self::Clients => {
+                json_reply(&json!({"clients":state.backend.modules.gateway_clients.0.list()}))
+            }
             Self::Usage => read_usage(request, state),
         }
     }
@@ -56,7 +58,7 @@ fn read_usage(request: Request<'_>, state: &ServerState) -> JsonReply {
         .first()
         .map(String::as_str)
         == Some("device");
-    let devices = by_device.then(|| state.backend.gateway_clients.0.devices());
+    let devices = by_device.then(|| state.backend.modules.gateway_clients.0.devices());
     let device_ids = devices.as_ref().map(|devices| {
         devices
             .iter()

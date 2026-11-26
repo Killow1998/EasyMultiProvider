@@ -69,7 +69,6 @@ pub(crate) struct BackendState {
     pub(crate) team: crate::modules::TeamStateHandle,
     pub(crate) aero_callers: crate::modules::Callers,
     pub(crate) gateway_key: String,
-    pub(crate) gateway_clients: crate::modules::GatewayClientsHandle,
     pub(crate) claude_turns: crate::services::claude_cli::tui::TurnPool,
     pub(crate) configuration: ConfigurationState,
     pub(crate) transport: TransportState,
@@ -192,26 +191,14 @@ impl BackendState {
         let management_events =
             Arc::new(crate::services::management_events::ManagementEvents::default());
         let gateway_path = state_root.join("gateway-clients.json");
-        let gateway_clients =
-            crate::modules::GatewayClientsHandle::open(gateway_path.clone(), &vault);
+        let gateway_clients = crate::modules::GatewayClientsHandle::open(gateway_path, &vault)?;
         let modules = crate::services::modules::Modules::open(
             state_root.join("modules"),
             updating,
             &config,
-            gateway_clients
-                .as_ref()
-                .map(|(_, has_devices)| *has_devices)
-                .ok(),
+            gateway_clients,
         )
         .map_err(std::io::Error::other)?;
-        let gateway_clients = match gateway_clients {
-            Ok((clients, _)) => clients,
-            Err(AppError::Filesystem(emp_state::FilesystemError::InvalidJson)) => {
-                modules.mark_unavailable(emp_modules::Module::Gateway, "invalid_gateway_clients");
-                crate::modules::GatewayClientsHandle::empty(gateway_path)
-            }
-            Err(error) => return Err(error),
-        };
         Ok(Self {
             history_summaries: Default::default(),
             modules: Arc::new(modules),
@@ -222,7 +209,6 @@ impl BackendState {
                 &config,
             ),
             gateway_key: emp_state::gateway_key::load_or_create(&state_root.join("gateway-key"))?,
-            gateway_clients,
             claude_turns: Default::default(),
             usage: crate::services::usage::UsageState::new(
                 &state_root,

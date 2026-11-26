@@ -1,4 +1,7 @@
-use super::{Relay, callback::AeroRoute};
+use super::{
+    Relay,
+    callback::{AeroRoute, AeroUnavailable},
+};
 use crate::{
     app::ServerState,
     http::request::Request,
@@ -177,17 +180,14 @@ impl AeroRoute<'_> {
     }
 }
 
-pub(super) async fn open(
-    route: &AeroRoute<'_>,
+type AeroError = (u16, &'static str, &'static str);
+
+fn validate(
     body: &Value,
-    (request, incoming): (Request<'_>, &BTreeMap<String, String>),
+    request: Request<'_>,
+    incoming: &BTreeMap<String, String>,
     observation: &mut RequestObservation,
-    (compact, register): (
-        bool,
-        impl FnOnce(Caller, Option<String>, Option<CallLease>) -> Option<String>,
-    ),
-    monitor: &mut DisconnectMonitor,
-) -> Result<Upstream, RelayError> {
+) -> Result<String, AeroError> {
     observation.delegated_route("aero");
     observation.phase(Phase::ValidateInput);
     let anchor =
@@ -206,28 +206,79 @@ pub(super) async fn open(
                 .map(|(_, value)| value.as_str())
         })
         .or_else(|| body["prompt_cache_key"].as_str())
-        .ok_or(RelayError::Request(
+        .ok_or((
             400,
             "aero_session_required",
             "Aero requires a stable session-id header or prompt_cache_key.",
-        ))?;
+        ))?
+        .to_owned();
     observation.phase(Phase::Execute);
     if request
         .source
         .is_some_and(|source| source.delegation.is_some())
     {
-        return Err(RelayError::Request(
+        return Err((
             403,
             "aero_recursive_route",
             "An Aero role must use an EMP model source.",
         ));
     }
-    let Some((worker, config)) = &route.selected else {
-        let (status, code, message) = RelayError::DISABLED;
-        return Err(RelayError::Request(status, code, message));
-    };
+    Ok(session)
+}
+
+impl AeroUnavailable {
+    fn error(
+        self,
+        body: &Value,
+        (request, incoming): (Request<'_>, &BTreeMap<String, String>),
+        observation: &mut RequestObservation,
+    ) -> AeroError {
+        validate(body, request, incoming, observation)
+            .err()
+            .unwrap_or(RelayError::DISABLED)
+    }
+
+    pub(crate) fn reply(
+        self,
+        body: &Value,
+        request: (Request<'_>, &BTreeMap<String, String>),
+        observation: &mut RequestObservation,
+    ) -> InferenceOutcome {
+        let (status, code, message) = self.error(body, request, observation);
+        InferenceOutcome::Buffered(HttpReply::error(status, message, Some(code)))
+    }
+
+    pub(crate) fn websocket_error(
+        self,
+        turn: Option<(&Value, Request<'_>, &BTreeMap<String, String>)>,
+        observation: &mut RequestObservation,
+    ) -> Value {
+        let (status, code, message) = match turn {
+            Some((body, request, incoming)) => self.error(body, (request, incoming), observation),
+            None => {
+                observation.delegated_route("aero");
+                RelayError::DISABLED
+            }
+        };
+        crate::api::emp_websocket_error(status, code, message)
+    }
+}
+
+pub(super) async fn open(
+    route: &AeroRoute<'_>,
+    body: &Value,
+    (request, incoming): (Request<'_>, &BTreeMap<String, String>),
+    observation: &mut RequestObservation,
+    (compact, register): (
+        bool,
+        impl FnOnce(Caller, Option<String>, Option<CallLease>) -> Option<String>,
+    ),
+    monitor: &mut DisconnectMonitor,
+) -> Result<Upstream, RelayError> {
+    let session = validate(body, request, incoming, observation)
+        .map_err(|(status, code, message)| RelayError::Request(status, code, message))?;
     let state = route.state;
-    let endpoint = tokio::task::block_in_place(|| worker.aero(state, config))
+    let endpoint = tokio::task::block_in_place(|| route.worker.aero(state, &route.config))
         .map_err(|_| RelayError::unavailable())?;
     let caller = request
         .source
@@ -249,7 +300,7 @@ pub(super) async fn open(
             format!("Bearer {}", endpoint.inbound_key),
         ),
         ("Content-Type".into(), "application/json".into()),
-        ("session_id".into(), session.to_owned()),
+        ("session_id".into(), session),
         ("X-Aero-Caller-Key".into(), caller_key),
         ("X-Aero-Caller-Id".into(), caller_id),
     ]);

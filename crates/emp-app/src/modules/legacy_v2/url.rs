@@ -7,7 +7,6 @@ use super::{
 use crate::{
     app::ServerState,
     http::request::Request,
-    modules::registry::Runtime,
     server::http::error::{EntryError, HttpReply, JsonReply},
     services::disconnect::DisconnectMonitor,
 };
@@ -119,6 +118,7 @@ impl LegacyUrl<'_> {
         let backend = &self.0.backend;
         gateway_write_reply(
             backend
+                .modules
                 .gateway_clients
                 .0
                 .issue(name, replace, &backend.configuration.vault, &worker)
@@ -134,6 +134,7 @@ impl LegacyUrl<'_> {
         let backend = &self.0.backend;
         gateway_write_reply(
             backend
+                .modules
                 .gateway_clients
                 .0
                 .remove(id, &backend.configuration.vault, &worker)
@@ -168,11 +169,7 @@ fn gateway_write_reply(result: std::io::Result<JsonReply>) -> JsonReply {
 }
 
 impl super::runtime::LegacyRuntime {
-    pub(crate) fn panel_entry(&self, runtime: &Option<Runtime>) -> Option<impl serde::Serialize> {
-        if matches!(runtime, Some(Runtime::V3(_))) {
-            None
-        } else {
-            Some(ui::entry(self.0))
-        }
+    pub(crate) fn panel_entry(&self, v3: bool) -> Option<impl serde::Serialize> {
+        if v3 { None } else { Some(ui::entry(self.0)) }
     }
 }

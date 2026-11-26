@@ -1,4 +1,4 @@
-use super::{super::runtime::V2Handle, CallbackLease, http::RelayError};
+use super::{super::runtime::V2Handle, CallbackLease};
 use crate::{
     app::ServerState,
     http::{
@@ -6,7 +6,6 @@ use crate::{
         request::{Request, RequestMethod},
     },
     modules::{identity::CallerDelegation, registry::Runtime},
-    services::observation::request::RequestObservation,
 };
 use emp_modules::Module;
 use serde_json::Value;
@@ -45,8 +44,11 @@ fn aero_delegation_key<'a>(
 
 pub(crate) struct AeroRoute<'a> {
     pub(super) state: &'a ServerState,
-    pub(super) selected: Option<(V2Handle, Value)>,
+    pub(super) worker: V2Handle,
+    pub(super) config: Value,
 }
+
+pub(crate) struct AeroUnavailable;
 
 impl<'a> AeroCallback<'a> {
     pub(crate) fn callback_head(&self, peer: IpAddr) -> Option<OwnedSemaphorePermit> {
@@ -82,7 +84,7 @@ impl<'a> AeroCallback<'a> {
         self.0.backend.aero_callers.identify(key)
     }
 
-    pub(crate) fn route(&self, body: &Value) -> Option<AeroRoute<'a>> {
+    pub(crate) fn route(&self, body: &Value) -> Option<Result<AeroRoute<'a>, AeroUnavailable>> {
         let model = body["model"]
             .as_str()
             .filter(|model| model.starts_with("aero/"))?;
@@ -94,22 +96,16 @@ impl<'a> AeroCallback<'a> {
         }
         let config = state.backend.configuration.snapshot().ok()?;
         super::profile(&config, model)?;
-        Some(AeroRoute {
-            state,
-            selected: modules
+        Some(
+            modules
                 .v2_in(Module::Aero, slot)
-                .map(|worker| (worker, config)),
-        })
-    }
-}
-
-impl AeroRoute<'_> {
-    pub(crate) fn prewarm_error(&self, observation: &mut RequestObservation) -> Option<Value> {
-        observation.delegated_route("aero");
-        self.selected.is_none().then(|| {
-            let (status, code, message) = RelayError::DISABLED;
-            crate::api::emp_websocket_error(status, code, message)
-        })
+                .map(|worker| AeroRoute {
+                    state,
+                    worker,
+                    config,
+                })
+                .ok_or(AeroUnavailable),
+        )
     }
 }
 

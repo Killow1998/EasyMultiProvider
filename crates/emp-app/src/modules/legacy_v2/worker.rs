@@ -7,26 +7,27 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command as Process, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, SyncSender},
+    },
     time::Duration,
 };
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+pub(super) type ChildHandle = Arc<Mutex<Option<Child>>>;
+
 pub(super) struct Worker {
     module: Module,
     pub(super) module_version: String,
     pub(super) panel: String,
-    child: Child,
+    pub(super) child: ChildHandle,
     commands: Option<SyncSender<Vec<u8>>>,
     replies: Receiver<Vec<u8>>,
 }
 
 impl Worker {
-    pub(super) fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-    }
-
     pub(super) fn open(path: &Path, module: Module) -> Result<Self, &'static str> {
         let mut process = Process::new(path);
         #[cfg(windows)]
@@ -48,7 +49,7 @@ impl Worker {
             module,
             module_version: String::new(),
             panel: String::new(),
-            child,
+            child: Arc::new(Mutex::new(Some(child))),
             commands: Some(commands),
             replies,
         };
@@ -126,9 +127,15 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.commands.take();
+        let mut child = self
+            .child
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .expect("module child");
         if self.module == Module::Aero {
             let until = std::time::Instant::now() + Duration::from_secs(5);
-            while self.is_running() && std::time::Instant::now() < until {
+            while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until {
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "关闭 Aero 命令通道后按固定间隔等待其自行退出，再执行强制清理"
@@ -136,7 +143,7 @@ impl Drop for Worker {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

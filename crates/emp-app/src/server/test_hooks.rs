@@ -13,9 +13,9 @@ use std::{
 #[cfg(test)]
 pub(crate) use implementation::RECOVERY_ACCEPT_FAILURE;
 pub(super) use implementation::WriteHook;
+pub(crate) use implementation::{ModuleHooks, ServerHooks, ServerHooksHandle};
 #[cfg(test)]
 pub(super) use implementation::{ReportGate, RequestProbe, WriteProbe, WriteTrigger};
-pub(crate) use implementation::{ServerHooks, ServerHooksHandle};
 
 #[cfg(not(test))]
 mod implementation {
@@ -23,6 +23,27 @@ mod implementation {
 
     #[derive(Clone, Copy, Default)]
     pub(crate) struct ServerHooks {}
+
+    #[derive(Default)]
+    pub(crate) struct ModuleHooks {}
+
+    impl ModuleHooks {
+        pub(crate) fn before_aero_status(&self) {}
+
+        pub(crate) fn before_uninstall(&self) {}
+
+        pub(crate) fn after_first_hook(&self) {}
+
+        pub(crate) fn publish<T>(
+            &self,
+            _: &str,
+            _: impl FnOnce() -> bool,
+            _: impl FnOnce() -> bool,
+            publish: impl FnOnce() -> T,
+        ) -> T {
+            publish()
+        }
+    }
 
     pub(crate) type ServerHooksHandle = ServerHooks;
 
@@ -63,6 +84,9 @@ mod implementation {
 
         #[inline]
         pub(crate) fn team_background_pass(&self, _: bool) {}
+
+        #[inline]
+        pub(crate) fn subscription_candidate(&self) {}
 
         #[inline]
         pub(in crate::server) fn stream_handoff(&self, _: bool) {}
@@ -222,10 +246,65 @@ mod implementation {
         oneshot::Sender<Vec<(OperationFinish, Option<usize>)>>,
     );
     type OutputProbe = Box<dyn FnOnce() + Send>;
+    type PublishProbe = Arc<dyn Fn(&str, bool) + Send + Sync>;
+
+    #[derive(Default)]
+    pub(crate) struct ModuleHooks {
+        pub(crate) before_aero_status: Mutex<Option<OutputProbe>>,
+        pub(crate) before_uninstall: Mutex<Option<OutputProbe>>,
+        pub(crate) after_first_hook: Mutex<Option<OutputProbe>>,
+        pub(crate) publish_probe: Mutex<Option<PublishProbe>>,
+    }
+
+    fn take_probe(probe: &Mutex<Option<OutputProbe>>) {
+        let probe = probe.lock().unwrap().take();
+        if let Some(probe) = probe {
+            probe();
+        }
+    }
+
+    impl ModuleHooks {
+        pub(crate) fn before_aero_status(&self) {
+            take_probe(&self.before_aero_status);
+        }
+
+        pub(crate) fn before_uninstall(&self) {
+            take_probe(&self.before_uninstall);
+        }
+
+        pub(crate) fn after_first_hook(&self) {
+            take_probe(&self.after_first_hook);
+        }
+
+        pub(crate) fn publish<T>(
+            &self,
+            id: &str,
+            slot_exists: impl FnOnce() -> bool,
+            contended: impl FnOnce() -> bool,
+            publish: impl FnOnce() -> T,
+        ) -> T {
+            let Some(probe) = self.publish_probe.lock().unwrap().clone() else {
+                return publish();
+            };
+            assert!(slot_exists());
+            probe(id, true);
+            let contended = contended();
+            if contended {
+                probe(id, false);
+            }
+            let result = publish();
+            if !contended {
+                probe(id, false);
+            }
+            result
+        }
+    }
+
     type PriceSpawnFailure = Box<dyn FnOnce(&Journal) -> io::Error + Send>;
 
     #[derive(Default)]
     pub(crate) struct ServerHooks {
+        pub(crate) subscription_candidate: Mutex<Option<OutputProbe>>,
         pub(crate) team_background: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) module_routes: Mutex<Vec<(String, String, u64, String)>>,
         pub(crate) module_operation_finish: Mutex<Option<OperationFinishProbe>>,
@@ -244,6 +323,10 @@ mod implementation {
     }
 
     impl ServerHooks {
+        pub(crate) fn subscription_candidate(&self) {
+            take_probe(&self.subscription_candidate);
+        }
+
         pub(crate) fn team_background_pass(&self, processed: bool) {
             if let Some(probe) = self.team_background.lock().unwrap().take() {
                 let _ = probe.send(processed);
