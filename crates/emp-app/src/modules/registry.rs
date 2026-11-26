@@ -160,6 +160,7 @@ pub(crate) struct Selection {
 pub(crate) struct Status {
     pub(crate) active: bool,
     pub(crate) protocol: Option<Protocol>,
+    pub(crate) has_panel: bool,
     pub(crate) artifact: Option<Artifact>,
     pub(crate) error: Option<&'static str>,
     pub(crate) rolled_back_from: Option<String>,
@@ -383,6 +384,7 @@ impl ModuleRegistry {
             Status {
                 active: slot.runtime.is_some(),
                 protocol: slot.protocol,
+                has_panel: matches!(&slot.runtime, Some(Runtime::V3(active)) if !active.panels.is_empty()),
                 artifact: slot.runtime.as_ref().and_then(Runtime::artifact).cloned(),
                 error: slot.error,
                 rolled_back_from: slot.rolled_back_from.clone(),

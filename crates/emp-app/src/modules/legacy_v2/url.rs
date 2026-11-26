@@ -6,10 +6,12 @@ use super::{
 use crate::{
     app::ServerState,
     http::request::Request,
+    modules::registry::{Protocol, Runtime},
     server::http::error::{EntryError, HttpReply, JsonReply},
 };
-use emp_modules::Module;
+use emp_modules::{Module, manifest::READ_PANEL};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 pub(crate) struct LegacyUrl<'a>(&'a ServerState);
 
@@ -46,13 +48,31 @@ impl LegacyUrl<'_> {
                 .split('&')
                 .find_map(|part| part.strip_prefix("revision="))
         });
-        match self
-            .0
-            .backend
-            .modules
-            .v2(module)
-            .and_then(|handle| handle.worker()?.panel(revision))
-        {
+        let modules = &self.0.backend.modules;
+        let slot = modules.registry.running(module);
+        let source = if slot.protocol == Some(Protocol::V3) {
+            slot.runtime.and_then(|runtime| {
+                if let Some(revision) = revision
+                    && runtime.artifact()?.digest != revision
+                {
+                    return None;
+                }
+                let Runtime::V3(active) = runtime else {
+                    return None;
+                };
+                let panel = active.panels.values().next()?;
+                let reply = active
+                    .connection
+                    .call(READ_PANEL, json!(panel.entry), Duration::from_secs(5))
+                    .ok()?;
+                serde_json::from_value::<String>(reply).ok()
+            })
+        } else {
+            modules
+                .v2_in(module, slot)
+                .and_then(|handle| handle.worker()?.panel(revision))
+        };
+        match source {
             Some(source) => HttpReply::new(200, source.into_bytes())
                 .with_content_type("text/javascript; charset=utf-8")
                 .with_header("Cache-Control", "no-store"),
@@ -125,7 +145,7 @@ fn gateway_write_reply(result: std::io::Result<JsonReply>) -> JsonReply {
 }
 
 impl super::runtime::LegacyRuntime {
-    pub(crate) fn panel_entry(&self, v3: bool) -> impl serde::Serialize {
-        ui::entry(self.0, v3)
+    pub(crate) fn panel_entry(&self, v3: bool, has_panel: bool) -> impl serde::Serialize {
+        ui::entry(self.0, v3, has_panel)
     }
 }

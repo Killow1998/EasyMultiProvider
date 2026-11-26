@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::Deref;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +42,44 @@ impl BuiltModule {
              then set EMP_E2E_MODULE_NEXT_DIR to its target/debug (or release) directory",
         );
         Self::read(Path::new(&directory), id)
+    }
+
+    pub fn decision_api3() -> Self {
+        let binary = Path::new(env!("CARGO_BIN_EXE_EMP")).with_file_name(format!(
+            "empmod-decision-api3{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let bytes = std::fs::read(&binary)
+            .unwrap_or_else(|error| panic!("build {} with module-e2e: {error}", binary.display()));
+        let manifest = include_str!("../../../emp-mod-decision-api3/Cargo.toml");
+        let version = manifest
+            .lines()
+            .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
+            .expect("Decision API3 package version");
+        Self {
+            id: "decision".into(),
+            version: version.into(),
+            digest: format!("{:x}", Sha256::digest(&bytes)),
+            host_api: 3,
+            bytes: Arc::new(bytes),
+        }
+    }
+
+    fn installed_path(&self, directory: &Path) -> PathBuf {
+        directory.join(format!(
+            "{}-{}{}",
+            self.id,
+            self.digest,
+            std::env::consts::EXE_SUFFIX
+        ))
+    }
+
+    pub fn stage(&self, directory: &Path) -> Value {
+        let path = self.installed_path(directory);
+        std::fs::write(&path, self.bytes.as_slice()).expect("stage real module");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("make real module executable");
+        json!({"digest":self.digest,"version":self.version})
     }
 
     fn read(directory: &Path, id: &str) -> Self {
@@ -391,12 +430,7 @@ impl ModuleEmp {
         assert_eq!(row["active_revision"], module.digest, "{row}");
         assert_eq!(row["restart_required"], false, "{row}");
         assert!(row["error"].is_null(), "{row}");
-        let binary = self.root.join(format!(
-            "{}-{}{}",
-            module.id,
-            module.digest,
-            std::env::consts::EXE_SUFFIX
-        ));
+        let binary = module.installed_path(&self.root);
         let snapshot =
             processes(Deadline::after(io_timeout())).expect("enumerate module processes");
         let core = self.binary.to_string_lossy();
@@ -426,6 +460,20 @@ impl ModuleEmp {
                 pid
             })
             .collect()
+    }
+
+    pub fn assert_not_running(&self, module: &BuiltModule) {
+        let binary = module.installed_path(&self.root);
+        let executable = binary.to_string_lossy();
+        let snapshot =
+            processes(Deadline::after(io_timeout())).expect("enumerate module processes");
+        assert!(
+            !snapshot
+                .iter()
+                .any(|(_, args)| args.as_str() == executable.as_ref()),
+            "unexpected module process for {}",
+            binary.display()
+        );
     }
 
     pub fn assert_gone(&self, pid: i32) {

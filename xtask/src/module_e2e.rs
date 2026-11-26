@@ -129,6 +129,8 @@ fn build_modules(root: &Path, target: Option<&Path>) -> Result<PathBuf> {
     }
     if let Some(target) = target {
         command.env("CARGO_TARGET_DIR", target);
+    } else {
+        command.args(["-p", "emp-mod-decision-api3"]);
     }
     eprintln!("module-e2e: {command:?}");
     let output = command

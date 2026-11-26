@@ -1011,6 +1011,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "emp-mod-decision-api3"
+version = "0.1.0"
+dependencies = [
+ "emp-mod-decision",
+ "emp-modules",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "emp-mod-gateway"
 version = "0.10.0-beta"
 dependencies = [

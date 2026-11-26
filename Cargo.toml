@@ -9,6 +9,7 @@ members = [
     "crates/emp-context",
     "crates/emp-mod-aggregate",
     "crates/emp-mod-decision",
+    "crates/emp-mod-decision-api3",
     "crates/emp-mod-gateway",
     "crates/emp-mod-team",
     "crates/emp-modules",

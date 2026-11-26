@@ -1,6 +1,6 @@
-use crate::support::modules::{BuiltModule, Fault, IDS, ModuleRelease};
 #[cfg(target_os = "linux")]
-use crate::support::modules::{ModuleEmp, poll_until};
+use crate::support::modules::poll_until;
+use crate::support::modules::{BuiltModule, Fault, IDS, ModuleEmp, ModuleRelease};
 use crate::support::{
     Emp, NATIVE_TOKEN, Response, Upstream, UpstreamRequest, Workspace, http, write_file,
 };
@@ -10,9 +10,9 @@ use emp_test_support::Deadline;
 use emp_updater::worker::UPDATE_READY_WAIT;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::fs;
 #[cfg(target_os = "linux")]
 use std::{
-    fs,
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -753,6 +753,70 @@ fn m02_decision_routes_to_default_and_overridden_real_services() {
     let emp = release.start_emp(&workspace);
     emp.change("decision", "install");
     let pid = emp.active(&module);
+    assert_decision_panel(&emp, &module.digest);
+    exercise_decision_services(&emp, &routes);
+    emp.change("decision", "disable");
+    emp.assert_gone(pid);
+    assert_unavailable(&emp, "decision", &routes);
+    emp.change("decision", "enable");
+    emp.active(&module);
+    emp.stop();
+    release
+        .finish()
+        .expect("module release server worker panicked");
+}
+
+#[test]
+#[ignore = "needs both real Decision binaries; run cargo xtask module-e2e"]
+fn m02_decision_api3_cold_start_uses_one_worker_and_serves_the_legacy_urls() {
+    let api2 = BuiltModule::current("decision");
+    let api3 = BuiltModule::decision_api3();
+    let routes = Routes::new();
+    let workspace = routes.configured_workspace("priority");
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    let installs = json!({"decision":{"enabled":true,"versions":{},
+        "artifact":api2.stage(&directory),"by_host_api":{"3":{"artifact":api3.stage(&directory)}}}});
+    write_file(&directory.join("modules.json"), &installs.to_string());
+    let mut command = workspace.command();
+    command.args(workspace.serve_arguments());
+    let emp = ModuleEmp::spawn(&workspace, command);
+    let pid = emp.active(&api3);
+    emp.assert_not_running(&api2);
+    assert_decision_panel(&emp, &api3.digest);
+    exercise_decision_services(&emp, &routes);
+    assert_eq!(emp.active(&api3), pid);
+    emp.assert_not_running(&api2);
+    emp.stop();
+}
+
+fn assert_decision_panel(emp: &ModuleEmp, digest: &str) {
+    assert_eq!(
+        emp.status("decision")["ui"]["factory"],
+        "createDecisionSettings"
+    );
+    let path = "/assets/module-decision.js";
+    let source = include_bytes!("../../../emp-mod-decision/web/decision-settings.js");
+    for url in [path.into(), format!("{path}?revision={digest}")] {
+        let response = emp.get(&url);
+        assert_eq!(response.status, 200, "{url}: {}", response.text());
+        assert_eq!(
+            response.header("Content-Type"),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert_eq!(response.header("Cache-Control"), Some("no-store"));
+        assert_eq!(response.body, source);
+    }
+    let stale = emp.get(&format!("{path}?revision=stale"));
+    assert_eq!(stale.status, 404);
+    assert_eq!(stale.header("Content-Type"), Some("text/plain"));
+    assert!(stale.body.is_empty());
+}
+
+fn exercise_decision_services(emp: &Emp, routes: &Routes) {
+    let connection = report(emp, "/api/decisions/connection");
+    let bearer = format!("Bearer {}", connection["api_key"].as_str().unwrap());
+    let mut expected_calls = Vec::new();
     for (provider, explicit, selected, expected_model) in [
         (None, None, "first", "first-decision"),
         (Some("second"), None, "second", "second-decision"),
@@ -764,11 +828,15 @@ fn m02_decision_routes_to_default_and_overridden_real_services() {
         ),
     ] {
         let mut headers = vec![
-            ("Authorization", format!("Bearer {NATIVE_TOKEN}")),
-            ("Content-Type", "application/json".into()),
+            ("Authorization", bearer.as_str()),
+            ("Content-Type", "application/json"),
+            ("TypeSafe-Danger-Zone-Long-Context", "yes"),
+            ("TypeSafe-Danger-Zone-Images", "enabled"),
+            ("X-Unrelated", "private"),
+            ("thread-id", expected_model),
         ];
         if let Some(provider) = provider {
-            headers.push(("X-EMP-Provider", provider.into()));
+            headers.push(("X-EMP-Provider", provider));
         }
         let mut body = json!({"state":"routing fixture","questions":{}});
         if let Some(model) = explicit {
@@ -778,25 +846,100 @@ fn m02_decision_routes_to_default_and_overridden_real_services() {
             emp.port,
             "POST",
             "/v1/decisions",
-            &headers
-                .iter()
-                .map(|(key, value)| (*key, value.as_str()))
-                .collect::<Vec<_>>(),
+            &headers,
             body.to_string().as_bytes(),
         );
         assert_ok(&response, selected);
-        routes.assert_forwarded(selected, "/v1/decisions", expected_model);
+        let forwarded = routes.assert_forwarded(selected, "/v1/decisions", expected_model);
+        assert_eq!(
+            forwarded.headers["typesafe-danger-zone-long-context"],
+            "yes"
+        );
+        assert_eq!(forwarded.headers["typesafe-danger-zone-images"], "enabled");
+        assert!(!forwarded.headers.contains_key("x-unrelated"));
+        assert!(!forwarded.headers.contains_key("x-emp-provider"));
+        expected_calls.push((expected_model, selected, 200));
     }
-    emp.change("decision", "disable");
-    emp.assert_gone(pid);
-    assert_unavailable(&emp, "decision", &routes);
-    emp.change("decision", "enable");
-    emp.active(&module);
-    exercise(&emp, "decision", &routes);
-    emp.stop();
-    release
-        .finish()
-        .expect("module release server worker panicked");
+    let mut config = report(emp, "/api/config");
+    let preference = json!({"protocol":"systemone","model":"saved-decision"});
+    config["decision_provider"] = json!("second");
+    config["providers"][1]["decision_api"] = preference.clone();
+    let saved = emp.post("/api/config", &config);
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    let persisted = report(emp, "/api/config");
+    assert_eq!(persisted["decision_provider"], "second");
+    assert_eq!(persisted["providers"][1]["decision_api"], preference);
+    config["decision_provider"] = json!("first");
+    config["providers"][1]["decision_api"]["protocol"] = json!("invalid");
+    let rejected = emp.post("/api/config", &config);
+    assert_eq!(rejected.status, 400, "{}", rejected.text());
+    let persisted = report(emp, "/api/config");
+    assert_eq!(persisted["decision_provider"], "second");
+    assert_eq!(persisted["providers"][1]["decision_api"], preference);
+
+    let body = br#"{"error":{"message":"second decision busy"}}"#;
+    routes.second.configure_with_headers(
+        429,
+        "application/problem+json",
+        body.as_slice(),
+        &[("Retry-After", "12")],
+    );
+    let reply = http(
+        emp.port,
+        "POST",
+        "/v1/systemone",
+        &[
+            ("Authorization", &bearer),
+            ("Content-Type", "application/json"),
+            ("thread-id", "saved-decision"),
+        ],
+        b"{}",
+    );
+    assert_eq!(reply.status, 429, "{}", reply.text());
+    assert_eq!(
+        reply.header("Content-Type"),
+        Some("application/problem+json")
+    );
+    assert_eq!(reply.header("Retry-After"), Some("12"));
+    assert_eq!(reply.body, body);
+    routes.assert_forwarded("second", "/v1/systemone", "saved-decision");
+    expected_calls.push(("saved-decision", "second", 429));
+
+    routes.second.reply_json(&json!({"data":[
+        {"id":"z-decision","name":"Zulu","architecture":{"output_modalities":["decisions"]}},
+        {"id":"text-only","name":"Text","architecture":{"output_modalities":["text"]}},
+        {"id":"a-decision","name":"Alpha","architecture":{"output_modalities":["text","decisions"]}}
+    ]}));
+    let discovered = emp.post(
+        "/api/decisions/models",
+        &json!({"provider":"second","protocol":"openrouter"}),
+    );
+    assert_eq!(discovered.status, 200, "{}", discovered.text());
+    assert_eq!(
+        discovered.json(),
+        json!({"models":[
+            {"id":"a-decision","name":"Alpha"},{"id":"z-decision","name":"Zulu"}
+        ]})
+    );
+    let forwarded = routes.second.next_request();
+    assert_eq!(forwarded.method, "GET");
+    assert_eq!(forwarded.path, "/v1/models?output_modalities=decisions");
+    assert_eq!(forwarded.headers["authorization"], "Bearer second-api-key");
+    routes.assert_idle();
+
+    let calls = report(emp, "/api/calls?start=0&end=4102444800");
+    let records = calls["records"].as_array().unwrap();
+    assert_eq!(records.len(), expected_calls.len(), "{calls}");
+    for (model, provider, status) in expected_calls {
+        let row = records
+            .iter()
+            .find(|row| row["parent_thread_id"] == model)
+            .expect("Decision call receipt");
+        assert_eq!(row["route"], "decisions", "{row}");
+        assert_eq!(row["model_id"], model, "{row}");
+        assert_eq!(row["provider_id"], provider, "{row}");
+        assert_eq!(row["status"], status, "{row}");
+    }
 }
 
 #[test]
