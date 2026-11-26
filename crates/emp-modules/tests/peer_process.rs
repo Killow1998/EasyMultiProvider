@@ -115,8 +115,14 @@ fn module_fixture() {
         let key = params.as_u64().unwrap();
         let (release, gate) = mpsc::channel();
         waiting.lock().unwrap().insert(key, release);
+        let (early, early_ran) = mpsc::channel();
+        token.on_cancel(move || early.send(()).unwrap());
         peer.notify("host.started", params.clone()).unwrap();
         gate.recv_timeout(budget()).unwrap();
+        let (late, late_ran) = mpsc::channel();
+        token.on_cancel(move || late.send(()).unwrap());
+        let callbacks = early_ran.try_recv().is_ok() && late_ran.try_recv().is_ok();
+        assert_eq!(callbacks, token.is_cancelled(), "on_cancel callbacks");
         peer.notify("host.finished", json!([params, token.is_cancelled()]))
             .unwrap();
         Ok(params)

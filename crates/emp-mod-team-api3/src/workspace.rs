@@ -235,6 +235,9 @@ impl Client {
         } else {
             HttpMethod::Get
         };
+        let cancelled = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = std::sync::Arc::clone(&cancelled);
+        cancel.on_cancel(move || signal.notify_one());
         let (status, bytes) = self.runtime.block_on(async {
             let request = tokio::time::timeout(IO_TIMEOUT, async {
                 let body = body.map(|value| serde_json::to_vec(&value).expect("workspace request"));
@@ -250,7 +253,7 @@ impl Client {
             });
             tokio::select! {
                 biased;
-                () = cancel.cancelled() => Err(failure(503, "workspace_timeout")),
+                () = cancelled.notified() => Err(failure(503, "workspace_timeout")),
                 result = request => result
                     .map_err(|_| failure(503, "workspace_timeout"))?
                     .map_err(|_| failure(503, "workspace_connection_failed")),

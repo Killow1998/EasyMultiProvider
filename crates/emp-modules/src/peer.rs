@@ -117,10 +117,12 @@ impl Handlers {
 #[derive(Clone, Default)]
 pub struct CancellationToken(Arc<CancellationState>);
 
+type CancelCallback = Box<dyn FnOnce() + Send>;
+
 #[derive(Default)]
 struct CancellationState {
     cancelled: AtomicBool,
-    signal: tokio::sync::Notify,
+    callbacks: Mutex<Vec<CancelCallback>>,
 }
 
 impl CancellationToken {
@@ -128,16 +130,27 @@ impl CancellationToken {
         self.0.cancelled.load(Ordering::Acquire)
     }
 
-    pub async fn cancelled(&self) {
-        let signal = self.0.signal.notified();
-        if !self.is_cancelled() {
-            signal.await;
+    /// Runs `callback` once the request is cancelled (immediately if it already is), so an
+    /// async module can bridge cancellation into its own runtime without the SDK picking one.
+    pub fn on_cancel(&self, callback: impl FnOnce() + Send + 'static) {
+        let mut callbacks = self.0.callbacks.lock().unwrap();
+        if self.is_cancelled() {
+            drop(callbacks);
+            callback();
+        } else {
+            callbacks.push(Box::new(callback));
         }
     }
 
     fn cancel(&self) {
-        self.0.cancelled.store(true, Ordering::Release);
-        self.0.signal.notify_waiters();
+        let callbacks = {
+            let mut callbacks = self.0.callbacks.lock().unwrap();
+            self.0.cancelled.store(true, Ordering::Release);
+            std::mem::take(&mut *callbacks)
+        };
+        for callback in callbacks {
+            callback();
+        }
     }
 }
 

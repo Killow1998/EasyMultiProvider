@@ -17,5 +17,5 @@ emp-modules = { path = "../emp-modules" }
 emp-transport = { path = "../emp-transport" }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 url = "2.5.7"
