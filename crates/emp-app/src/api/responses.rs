@@ -151,10 +151,7 @@ pub(crate) fn execute<'a>(
         .into();
     }
     if native {
-        let mut monitor = (downstream.callback_cancel().is_some()
-            || crate::modules::team_hooks::access_active(state))
-        .then(|| downstream.upstream_cancel())
-        .flatten();
+        let mut monitor = downstream.buffered_cancel(state);
         return native::buffered(
             state,
             &route,

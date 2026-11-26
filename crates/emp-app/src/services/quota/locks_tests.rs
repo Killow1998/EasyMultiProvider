@@ -81,7 +81,10 @@ fn replacement_quota_refresh_waits_in_migration_lock_order() {
     .unwrap();
     let state = &server.state;
     assert_eq!(
-        super::replacement_account(state, personal),
+        crate::modules::legacy_policy(state)
+            .refresh_target(personal)
+            .unwrap()
+            .replacement,
         Some(shared.clone())
     );
     let personal_lock = quota_refresh_lock(state, personal).unwrap();

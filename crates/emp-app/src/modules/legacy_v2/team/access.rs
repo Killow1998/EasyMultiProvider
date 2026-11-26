@@ -278,7 +278,7 @@ impl LegacyPolicy<'_> {
         })
     }
 
-    pub(crate) fn project_credentials(&self, config: &mut Value) {
+    pub(in crate::modules::legacy_v2) fn project_legacy_credentials(&self, config: &mut Value) {
         let accounts = config["accounts"]
             .as_array_mut()
             .expect("normalized accounts");
@@ -291,14 +291,7 @@ impl LegacyPolicy<'_> {
             })
             .collect::<Vec<_>>();
         for (index, source) in replacements {
-            let account = &mut accounts[index];
-            account["_emp_catalog_auth_file"] = account["auth_file"].clone();
-            account["auth_file"] = source["auth_file"].clone();
-            account["credential_status"] = source["credential_status"].clone();
-            if !source["quota"].is_null() {
-                account["quota"] = source["quota"].clone();
-            }
-            account["_emp_shared_source"] = source["id"].clone();
+            crate::modules::team::replace_credential(&mut accounts[index], &source);
         }
     }
 
@@ -369,7 +362,7 @@ impl LegacyPolicy<'_> {
         Ok(())
     }
 
-    pub(crate) fn account_permissions(&self, accounts: &mut Value) {
+    pub(in crate::modules::legacy_v2) fn legacy_account_permissions(&self, accounts: &mut Value) {
         let team = &self.0.backend.team.0;
         let Ok(store) = team.profile.store.lock() else {
             return;
@@ -392,7 +385,7 @@ impl LegacyPolicy<'_> {
         }
     }
 
-    pub(crate) fn shared_subscription_reset(&self, id: &str) -> bool {
+    pub(in crate::modules::legacy_v2) fn legacy_subscription_reset(&self, id: &str) -> bool {
         let state = self.0;
         let team = &state.backend.team.0;
         if !team.profile.shared_subscription(id) {

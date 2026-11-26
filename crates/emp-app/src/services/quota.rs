@@ -104,20 +104,25 @@ enum QuotaSnapshot {
 
 impl QuotaSnapshot {
     fn imported(state: &ServerState, account: &str) -> Result<Self, QuotaError> {
-        if crate::modules::team_hooks::active(state) {
-            state
-                .backend
-                .configuration
-                .snapshot()
-                .map(Self::Configuration)
-                .map_err(|()| QuotaError::new("Codex account quota check failed", "quota_error"))
-        } else {
-            account_public_snapshot(state, account)
-                .map(Self::Public)
-                .ok_or_else(|| {
-                    QuotaError::new("account changed during quota refresh", "quota_error")
-                })
-        }
+        crate::modules::legacy_policy(state).quota_snapshot(
+            || {
+                state
+                    .backend
+                    .configuration
+                    .snapshot()
+                    .map(Self::Configuration)
+                    .map_err(|()| {
+                        QuotaError::new("Codex account quota check failed", "quota_error")
+                    })
+            },
+            || {
+                account_public_snapshot(state, account)
+                    .map(Self::Public)
+                    .ok_or_else(|| {
+                        QuotaError::new("account changed during quota refresh", "quota_error")
+                    })
+            },
+        )
     }
 
     fn public(self, state: &ServerState, id: &str) -> Result<Value, QuotaError> {
@@ -258,17 +263,9 @@ fn refresh_imported_account(
     state: &ServerState,
     account_id: &str,
 ) -> Result<QuotaSnapshot, QuotaError> {
-    let shared = crate::modules::legacy_policy(state).shared_subscription(account_id);
-    if shared
-        && !crate::modules::team_hooks::active(state)
-        && let Err(message) = crate::modules::legacy_policy(state).subscription_access(account_id)
-    {
-        let error = message.public_error(state);
-        let message = error.body["error"]["message"]
-            .as_str()
-            .expect("public error message");
-        return Err(QuotaError::new(message, "quota_auth_required"));
-    }
+    crate::modules::legacy_policy(state)
+        .refresh_access(account_id)
+        .map_err(quota_auth_required)?;
     let cancellation = quota_refresh_cancellation(state, account_id)
         .ok_or_else(|| QuotaError::new("Codex account quota check failed", "quota_error"))?;
     let control = QuotaControl {
@@ -346,18 +343,13 @@ fn refresh_imported_account(
         .inspect(|_| record_quota_snapshot(state, account_id, &quota))
 }
 
-fn replacement_account(state: &ServerState, account_id: &str) -> Option<String> {
-    if account_id == "@native" {
-        return None;
-    }
-    let config = state.backend.configuration.read().ok()?;
-    let accounts = config["accounts"].as_array()?;
-    let account = accounts
-        .iter()
-        .find(|account| account["id"] == account_id)?;
-    crate::modules::legacy_policy(state).replacement_subscription(accounts, account)?["id"]
-        .as_str()
-        .map(str::to_owned)
+fn quota_auth_required(error: emp_router::native_http::NativeHttpError) -> QuotaError {
+    QuotaError::new(
+        error.body["error"]["message"]
+            .as_str()
+            .expect("public error message"),
+        "quota_auth_required",
+    )
 }
 
 fn with_refresh_target<T>(
@@ -365,61 +357,22 @@ fn with_refresh_target<T>(
     account_id: &str,
     refresh: impl FnOnce(Option<&str>, Result<(), QuotaError>) -> T,
 ) -> Option<T> {
-    use crate::modules::team_hooks;
+    let team = crate::modules::legacy_policy(state);
     loop {
-        let api3 = team_hooks::active(state);
-        let (replacement, baseline, authorized) = if api3 {
-            let snapshot = state.backend.configuration.snapshot().ok()?;
-            let mut projection = snapshot.clone();
-            team_hooks::project_accounts(state, &mut projection);
-            let account = projection["accounts"]
-                .as_array()?
-                .iter()
-                .find(|entry| entry["id"] == account_id)
-                .unwrap_or(&Value::Null);
-            let facts = team_hooks::account_facts(
-                state,
-                emp_modules::team_hooks::AccessOperation::Refresh,
-                account_id,
-                account,
-                None,
-            );
-            let authorized = team_hooks::check_blocking(state, facts, &Default::default(), None)
-                .map(|_| ())
-                .map_err(|error| {
-                    QuotaError::new(
-                        error.body["error"]["message"]
-                            .as_str()
-                            .expect("public error message"),
-                        "quota_auth_required",
-                    )
-                });
-            (
-                account["_emp_shared_source"].as_str().map(str::to_owned),
-                Some(snapshot),
-                authorized,
-            )
-        } else {
-            (replacement_account(state, account_id), None, Ok(()))
-        };
+        let target = team.refresh_target(account_id)?;
         let locks = quota_refresh_locks(
             state,
-            std::iter::once(account_id).chain(replacement.as_deref()),
+            std::iter::once(account_id).chain(target.replacement.as_deref()),
         )?;
         let _guards = locks
             .iter()
             .map(|lock| lock.lock().ok())
             .collect::<Option<Vec<_>>>()?;
-        let unchanged = match baseline {
-            Some(snapshot) => state
-                .backend
-                .configuration
-                .read()
-                .is_ok_and(|current| *current == snapshot),
-            None => replacement_account(state, account_id) == replacement,
-        };
-        if unchanged {
-            return Some(refresh(replacement.as_deref(), authorized));
+        if target.unchanged(state, account_id) {
+            return Some(refresh(
+                target.replacement.as_deref(),
+                target.authorized.map_err(quota_auth_required),
+            ));
         }
     }
 }

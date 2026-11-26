@@ -1,6 +1,6 @@
 use emp_modules::team_hooks::{
     AccessDecision, AccessFacts, AccessOperation, AccountPermissions, AccountProjection,
-    AccountsSnapshot, PublicError, UsageAttachment,
+    AccountsSnapshot, PublicError, RouteSource, UsageAttachment,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -259,7 +259,8 @@ fn decide(
     if matches!(
         operation,
         Responses | Compact | Websocket | Images | Candidate
-    ) {
+    ) && facts.route_source != RouteSource::ImplicitNative
+    {
         match facts.forwarded_tier.as_deref() {
             Some("ultrafast") if member["ultrafast"] != true => return Err(Denied::Ultrafast),
             Some("priority" | "fast") if member["fast"] != true => return Err(Denied::Fast),

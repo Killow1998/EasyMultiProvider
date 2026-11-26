@@ -22,7 +22,7 @@ pub(super) fn select_models(
     selected: Result<SelectedModels, emp_state::ConfigError>,
     expected_provider: &Value,
 ) -> Result<ModelSelection, ChangeError> {
-    let mut config = state
+    let config = state
         .backend
         .configuration
         .edit()
@@ -42,24 +42,18 @@ pub(super) fn select_models(
     )
     .map_err(ChangeError::invalid)?;
     let catalog_path = generated_catalog_path(state);
-    let projected = if crate::modules::team_hooks::active(state) {
-        let expected = (*config).clone();
-        drop(config);
-        let catalog = server_catalog(state, &merged.config);
-        config = state
-            .backend
-            .configuration
-            .edit()
-            .map_err(|_| ChangeError::Unavailable)?;
-        if *config != expected {
-            return Err(ChangeError::Invalid(
-                "Service changed; update the model list".into(),
-            ));
-        }
-        Some(catalog)
-    } else {
-        None
-    };
+    let (mut config, projected) = crate::modules::legacy_policy(state).prepare_projection(
+        config,
+        || {
+            state
+                .backend
+                .configuration
+                .edit()
+                .map_err(|_| ChangeError::Unavailable)
+        },
+        ChangeError::Invalid("Service changed; update the model list".into()),
+        |_| Ok(server_catalog(state, &merged.config)),
+    )?;
     let catalog = config
         .commit_with(&merged.config, |saved, transaction| {
             let catalog = emp_state::config::client_catalog(

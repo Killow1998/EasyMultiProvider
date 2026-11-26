@@ -145,11 +145,7 @@ fn api3_routes_responses_websocket_and_images_with_projected_credentials() {
     let public: Value = serde_json::from_str(public.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(public["accounts"][0]["credential_source"], "team");
     assert_eq!(public["accounts"][1]["team_reset_allowed"], true);
-    assert!(
-        public
-            .get(crate::modules::team_hooks::PERMISSIONS)
-            .is_none()
-    );
+    assert!(public.get("_emp_team_permissions").is_none());
     let response = case.response("priority");
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     let calls = [
@@ -248,24 +244,15 @@ fn api3_access_hook_fails_closed_on_bad_reply_or_disconnection() {
 fn api3_access_uses_the_parent_deadline_and_cancels_the_hook() {
     let case = Case::new(project(json!({"selected":SHARED})), json!("block"));
     let state = &case.server.state;
-    let facts = crate::modules::team_hooks::account_facts(
-        state,
-        emp_modules::team_hooks::AccessOperation::Search,
-        "codex-native",
-        &Value::Null,
-        None,
-    );
     let deadline = std::time::Instant::now() + test_timeout(Duration::from_secs(1)).duration();
-    let error = state
-        .backend
-        .transport
-        .runtime
-        .block_on(crate::modules::team_hooks::check(
-            state,
-            facts,
-            &Default::default(),
-            Some(deadline),
-        ))
+    let error = crate::modules::legacy_policy(state)
+        .account_access(
+            crate::modules::AccessOperation::Search,
+            "codex-native",
+            &Value::Null,
+            None,
+            crate::modules::AccessContext::new(&Default::default(), Some(deadline), None),
+        )
         .unwrap_err();
     assert_eq!(error.body["error"]["code"], "workspace_budget_unavailable");
     case.next_facts("search");

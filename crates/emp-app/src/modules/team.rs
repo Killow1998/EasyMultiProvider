@@ -407,6 +407,16 @@ fn remove_private_file(
     }
 }
 
+pub(super) fn replace_credential(account: &mut Value, source: &Value) {
+    account["_emp_catalog_auth_file"] = account["auth_file"].clone();
+    account["auth_file"] = source["auth_file"].clone();
+    account["credential_status"] = source["credential_status"].clone();
+    if !source["quota"].is_null() {
+        account["quota"] = source["quota"].clone();
+    }
+    account["_emp_shared_source"] = source["id"].clone();
+}
+
 pub(super) fn stored_auth(vault: &VaultStore, account: &Value) -> Option<Value> {
     let path = std::path::Path::new(account["auth_file"].as_str()?);
     vault.read_encrypted_json(path).ok()

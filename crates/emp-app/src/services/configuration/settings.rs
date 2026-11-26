@@ -35,32 +35,28 @@ pub(crate) fn update(
                 .map_err(ChangeError::invalid)?;
             canonicalize_private_paths(&mut updated, &state.backend.configuration.config_path)
                 .map_err(ChangeError::invalid)?;
-            let before = current.clone();
-            let api3 = crate::modules::team_hooks::active(state);
-            let current_for_validation = if api3 {
-                drop(current);
-                None
-            } else {
-                Some(current)
+            let team = crate::modules::legacy_policy(state);
+            let validate = |before: &Value| {
+                validate_update(state, &updated, before).map_err(ChangeError::invalid)?;
+                team.validate_aero_update(before, &updated)
+                    .map_err(ChangeError::invalid)
             };
-            validate_update(state, &updated, &before).map_err(ChangeError::invalid)?;
-            crate::modules::legacy_policy(state)
-                .validate_aero_update(&before, &updated)
-                .map_err(ChangeError::invalid)?;
-            let mut current = match current_for_validation {
-                Some(current) => current,
-                None => {
-                    let current = state
+            let (mut current, validated) = team.prepare_projection(
+                current,
+                || {
+                    state
                         .backend
                         .configuration
                         .edit()
-                        .map_err(|_| ChangeError::Unavailable)?;
-                    if *current != before {
-                        return Err(ChangeError::Unavailable);
-                    }
-                    current
-                }
-            };
+                        .map_err(|_| ChangeError::Unavailable)
+                },
+                ChangeError::Unavailable,
+                validate,
+            )?;
+            let before = current.clone();
+            if validated.is_none() {
+                validate(&before)?;
+            }
             let preferences = &state.backend.integration.preferences;
             let preferences_changed = (before["background_compaction"]
                 != updated["background_compaction"]

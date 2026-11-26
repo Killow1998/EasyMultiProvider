@@ -66,18 +66,21 @@ impl NativeSession {
                 return NativeTurnResult::Finished;
             }
         };
-        use crate::{modules::team_hooks, server::disconnect::DisconnectRace};
-        let facts = team_hooks::facts(
-            state,
-            route,
-            emp_modules::team_hooks::AccessOperation::Websocket,
-            identity,
-            plan.payload["service_tier"].as_str(),
-        );
-        let attachment = if facts.credential_source.projected || team_hooks::access_active(state) {
+        use crate::{
+            modules::{AccessContext, AccessOperation, legacy_policy},
+            server::disconnect::DisconnectRace,
+        };
+        let team = legacy_policy(state);
+        let attachment = if team.checks_outbound(route) {
             let (control, mut monitor) = super::control::TurnControl::start(state, websocket);
             let checked = monitor
-                .race(team_hooks::check(state, facts, request_headers, None))
+                .race(team.check_outbound(
+                    route,
+                    AccessOperation::Websocket,
+                    identity,
+                    plan.payload["service_tier"].as_str(),
+                    AccessContext::new(request_headers, None, None),
+                ))
                 .await;
             let outcome =
                 if matches!(checked, DisconnectRace::Disconnected) && !monitor.is_interrupted() {

@@ -1,5 +1,5 @@
 use crate::app::ServerState;
-use crate::services::accounts::{account_credentials, native_auth_document, regular_file};
+use crate::services::accounts::{credentials_from, native_auth_document, regular_file};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -15,29 +15,18 @@ impl CatalogSources {
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(super) fn load(state: &ServerState, config: &mut Value) -> Self {
         let native = emp_codex::load_native_catalog(config);
-        let original = crate::modules::team_hooks::active(state).then(|| {
-            let mut original = config.clone();
-            for account in original["accounts"]
-                .as_array_mut()
-                .expect("normalized accounts")
-            {
-                if let Some(path) = account.get("_emp_catalog_auth_file") {
-                    account["auth_file"] = path.clone();
-                }
-            }
-            original
+        let team = crate::modules::legacy_policy(state);
+        let credentials = team.catalog_credentials(config, |config| {
+            credentials_from(config, &state.backend.configuration.vault, |account| {
+                account
+                    .get("_emp_catalog_auth_file")
+                    .unwrap_or(&account["auth_file"])
+            })
         });
-        let credentials = account_credentials(
-            original.as_ref().unwrap_or(config),
-            &state.backend.configuration.vault,
-        );
         let by_id: BTreeMap<_, _> = credentials
             .iter()
             .map(|(id, auth)| (id.as_str(), auth))
             .collect();
-        if !crate::modules::team_hooks::active(state) {
-            crate::modules::legacy_policy(state).project_credentials(config);
-        }
         let mut accounts = BTreeMap::new();
         let configured_accounts = config["accounts"].as_array().expect("normalized accounts");
         for record in configured_accounts {
@@ -96,11 +85,7 @@ impl CatalogSources {
             &self.duplicates,
             regular_file,
         );
-        crate::modules::team_hooks::public_permissions(state, config, &mut public["accounts"]);
-        public
-            .as_object_mut()
-            .expect("public config")
-            .remove(crate::modules::team_hooks::PERMISSIONS);
+        crate::modules::legacy_policy(state).public_configuration_permissions(config, &mut public);
         public["claude_quota"] = state
             .backend
             .claude_quota

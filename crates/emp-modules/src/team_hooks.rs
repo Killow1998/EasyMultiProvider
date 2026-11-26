@@ -1,4 +1,4 @@
-use emp_domain::RouteSource;
+pub use emp_domain::RouteSource;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

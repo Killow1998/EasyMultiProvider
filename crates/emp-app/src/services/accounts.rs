@@ -79,14 +79,15 @@ pub(crate) fn native_account_snapshot(state: &ServerState, config: &Value) -> Va
 }
 
 pub(crate) fn project_public_accounts(state: &ServerState, config: &mut Value) -> Vec<Value> {
-    crate::modules::team_hooks::project_accounts(state, config);
+    let team = crate::modules::legacy_policy(state);
+    team.project_credentials(config);
     let duplicates = duplicate_accounts(
         config,
         &state.backend.configuration.vault,
         &state.backend.codex.auth_path,
     );
     let mut accounts = emp_state::config::public_accounts(config, &duplicates);
-    crate::modules::team_hooks::public_permissions(state, config, &mut accounts);
+    team.account_permissions(config, &mut accounts);
     let Value::Array(accounts) = accounts else {
         unreachable!("public account list");
     };
@@ -231,6 +232,14 @@ pub(crate) fn duplicate_accounts(
 }
 
 pub(super) fn account_credentials(config: &Value, vault: &VaultStore) -> Vec<(String, Value)> {
+    credentials_from(config, vault, |account| &account["auth_file"])
+}
+
+pub(super) fn credentials_from(
+    config: &Value,
+    vault: &VaultStore,
+    auth_file: impl Fn(&Value) -> &Value,
+) -> Vec<(String, Value)> {
     let accounts = config["accounts"].as_array().expect("normalized accounts");
     let (shared, private): (Vec<_>, Vec<_>) = accounts
         .iter()
@@ -240,7 +249,7 @@ pub(super) fn account_credentials(config: &Value, vault: &VaultStore) -> Vec<(St
         .chain(shared)
         .filter_map(|account| {
             let id = account.get("id")?.as_str()?;
-            let path = account.get("auth_file")?.as_str()?;
+            let path = auth_file(account).as_str()?;
             if path.is_empty() {
                 return None;
             }

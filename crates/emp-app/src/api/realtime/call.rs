@@ -5,11 +5,11 @@ use super::{
 use crate::VERSION;
 use crate::app::ServerState;
 use crate::http::request::Request;
-use crate::modules::team_hooks;
+use crate::modules::{AccessContext, AccessFacts, legacy_policy};
 use crate::server::http::error::HttpReply;
 use crate::services::accounts::native_auth_document;
 use emp_codex::account_auth_headers;
-use emp_modules::team_hooks::{AccessFacts, AccessOperation};
+
 use emp_transport::{HttpMethod, HttpTransportErrorKind};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -25,29 +25,12 @@ pub(crate) fn prepare_call(
     incoming: BTreeMap<String, String>,
     call: RealtimeCall,
 ) -> Result<PreparedCall, HttpReply> {
-    let auth = native_auth_document(&state.backend.codex.auth_path)
-        .and_then(|auth| emp_state::validate_auth_json(&auth).ok());
-    let Some((mut headers, auth)) =
-        auth.and_then(|auth| account_auth_headers(&auth).map(|headers| (headers, auth)))
-    else {
+    let Some((mut headers, auth)) = native_credentials(state) else {
         return Err(super::native_subscription_unavailable().into());
     };
-    let facts = if team_hooks::access_active(state) {
-        Some(team_hooks::account_facts(
-            state,
-            AccessOperation::Realtime,
-            "codex-native",
-            &Value::Null,
-            Some(emp_state::accounts::account_auth_identity(&auth)),
-        ))
-    } else {
-        crate::modules::legacy_policy(state)
-            .native_budget()
-            .map_err(|denial| {
-                crate::api::native_response::error_reply(denial.public_error(state))
-            })?;
-        None
-    };
+    let facts = legacy_policy(state)
+        .prepare_realtime(&auth)
+        .map_err(crate::api::native_response::error_reply)?;
     let forwarded = safe_forwarded_headers(&incoming)?;
     headers.extend(forwarded);
     headers.insert("Content-Type".to_owned(), "application/json".to_owned());
@@ -99,8 +82,12 @@ impl PreparedCall {
     pub(crate) async fn send(self, state: &ServerState) -> HttpReply {
         let deadline = tokio::time::Instant::now() + REALTIME_TIMEOUT;
         if let Some((facts, incoming)) = self.access
-            && let Err(error) =
-                team_hooks::check(state, facts, &incoming, Some(deadline.into_std())).await
+            && let Err(error) = legacy_policy(state)
+                .check_access(
+                    facts,
+                    AccessContext::new(&incoming, Some(deadline.into_std()), None),
+                )
+                .await
         {
             return crate::api::native_response::error_reply(error);
         }
@@ -170,9 +157,13 @@ pub(super) fn incoming_headers(request: Request<'_>) -> BTreeMap<String, String>
 }
 
 pub(super) fn native_headers(state: &ServerState) -> Option<BTreeMap<String, String>> {
+    native_credentials(state).map(|(headers, _)| headers)
+}
+
+fn native_credentials(state: &ServerState) -> Option<(BTreeMap<String, String>, Value)> {
     let auth = native_auth_document(&state.backend.codex.auth_path)?;
     let auth = emp_state::validate_auth_json(&auth).ok()?;
-    account_auth_headers(&auth)
+    Some((account_auth_headers(&auth)?, auth))
 }
 
 pub(super) fn safe_forwarded_headers(

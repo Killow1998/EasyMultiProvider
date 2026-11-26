@@ -15,9 +15,34 @@ mod planner;
 pub mod process;
 pub mod registry;
 mod team;
-pub(crate) mod team_hooks;
+mod team_hooks;
 
+use crate::server::disconnect::UpstreamCancel;
 pub(crate) use aggregate::AggregateAvailability;
+pub(crate) use emp_modules::team_hooks::{AccessFacts, AccessOperation, UsageAttachment};
+use std::{collections::BTreeMap, time::Instant};
+
+#[derive(Default)]
+pub(crate) struct AccessContext<'a, 'peer> {
+    incoming: Option<&'a BTreeMap<String, String>>,
+    deadline: Option<Instant>,
+    cancel: Option<&'a mut UpstreamCancel<'peer>>,
+}
+
+impl<'a, 'peer> AccessContext<'a, 'peer> {
+    pub(crate) fn new(
+        incoming: &'a BTreeMap<String, String>,
+        deadline: Option<Instant>,
+        cancel: Option<&'a mut UpstreamCancel<'peer>>,
+    ) -> Self {
+        Self {
+            incoming: Some(incoming),
+            deadline,
+            cancel,
+        }
+    }
+}
+
 pub use callbacks::CallbackHost;
 pub(crate) use gateway::GatewayClientsHandle;
 pub(crate) use legacy_v2::{

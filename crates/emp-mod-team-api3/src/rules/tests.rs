@@ -155,6 +155,33 @@ fn native_grant_budgets_search_and_realtime_without_tier_gate() {
 }
 
 #[test]
+fn implicit_native_keeps_the_budget_but_skips_the_tier_gate() {
+    let profile = profile("member", true);
+    let mut implicit = facts(
+        AccessOperation::Responses,
+        "codex-native",
+        false,
+        Some("native-user"),
+        Some("priority"),
+    );
+    implicit.route_source = RouteSource::ImplicitNative;
+    let usage = decide(&profile, &implicit, |_, _| Ok(())).unwrap().unwrap();
+    assert_eq!(usage.share, "1234567890abcdef1234567890abcdef");
+    assert_eq!(
+        decide(&profile, &implicit, |_, _| Err(Denied::WeeklyBudgetReached)).unwrap_err(),
+        Denied::WeeklyBudgetReached
+    );
+    implicit.route_source = RouteSource::SubscriptionAccount;
+    assert_eq!(
+        decide(&profile, &implicit, |_, _| panic!(
+            "tier was denied before budget"
+        ))
+        .unwrap_err(),
+        Denied::Fast
+    );
+}
+
+#[test]
 fn reset_and_migration_keep_administrator_and_online_authority() {
     let profile_admin = profile("vps_admin", true);
     for operation in [AccessOperation::Reset, AccessOperation::Migration] {

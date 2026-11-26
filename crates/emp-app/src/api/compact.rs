@@ -67,10 +67,7 @@ pub(crate) fn execute(
     };
     observation.phase(Phase::Execute);
     if route.dialect == emp_domain::Dialect::CodexNative {
-        let mut monitor = (downstream.callback_cancel().is_some()
-            || crate::modules::team_hooks::access_active(state))
-        .then(|| downstream.upstream_cancel())
-        .flatten();
+        let mut monitor = downstream.buffered_cancel(state);
         return native::buffered(
             state,
             &route,

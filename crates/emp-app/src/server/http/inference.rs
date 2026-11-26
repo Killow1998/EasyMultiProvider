@@ -168,9 +168,7 @@ impl InferenceRoute {
                 request,
                 body,
                 state,
-                crate::modules::team_hooks::access_active(state)
-                    .then(|| sink.upstream_cancel())
-                    .flatten(),
+                crate::modules::legacy_policy(state).access_cancel(|| sink.upstream_cancel()),
             )
             .into(),
         }

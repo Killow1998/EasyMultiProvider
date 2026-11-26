@@ -2,13 +2,12 @@ use crate::VERSION;
 use crate::api::failure_response::request_router_error_response;
 use crate::app::ServerState;
 use crate::http::request::Request;
-use crate::modules::team_hooks;
+use crate::modules::{AccessContext, legacy_policy};
 use crate::server::disconnect::UpstreamCancel;
 use crate::server::http::error::HttpReply;
 use crate::services::accounts::native_auth_document;
 use crate::util::random_hex;
 use emp_codex::account_auth_headers;
-use emp_modules::team_hooks::AccessOperation;
 use emp_transport::HttpMethod;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -38,22 +37,17 @@ pub(crate) fn execute(
         ("Accept".to_owned(), "application/json".to_owned()),
         ("User-Agent".to_owned(), format!("EMP/{VERSION}")),
     ]);
-    let api3 = team_hooks::active(state);
-    let access = api3 || team_hooks::access_active(state);
-    if api3 {
-        team_hooks::project_accounts(state, &mut config);
-    }
+    let scan = legacy_policy(state).subscription_scan();
+    scan.project_accounts(&mut config);
     let incoming = request.incoming();
     let mut denied = false;
-    let team = crate::modules::legacy_policy(state);
     let credentials = native_auth_document(&state.backend.codex.auth_path)
         .and_then(|auth| emp_state::validate_auth_json(&auth).ok())
         .and_then(|auth| {
             account_auth_headers(&auth)
-                .map(|headers| (headers, "codex-native".into(), Value::Null, auth))
+                .map(|headers| (headers, "codex-native".into(), &Value::Null, auth))
         })
         .or_else(|| {
-            let scan = team.subscription_scan();
             config["accounts"]
                 .as_array()
                 .expect("normalized accounts")
@@ -61,27 +55,14 @@ pub(crate) fn execute(
                 .filter(|account| account["enabled"] != false)
                 .find_map(|account| {
                     let id = account["id"].as_str().expect("normalized account ID");
-                    let source = if api3 {
-                        id.into()
-                    } else {
-                        scan.source(id, account)
-                    };
-                    let eligible = if api3 {
-                        let facts = team_hooks::account_facts(
-                            state,
-                            AccessOperation::Candidate,
+                    let source = scan
+                        .search_candidate(
                             id,
                             account,
-                            None,
-                        );
-                        team_hooks::check_blocking(state, facts, &incoming, cancel.as_mut()).is_ok()
-                    } else {
-                        scan.access(&source).is_ok()
-                    };
-                    if !eligible {
-                        denied = true;
-                        return None;
-                    }
+                            AccessContext::new(&incoming, None, cancel.as_mut()),
+                        )
+                        .inspect_err(|_| denied = true)
+                        .ok()?;
                     let path = account.get("auth_file")?.as_str()?;
                     let auth = state
                         .backend
@@ -89,29 +70,16 @@ pub(crate) fn execute(
                         .vault
                         .read_encrypted_json(Path::new(path))
                         .ok()?;
-                    account_auth_headers(&auth)
-                        .map(|headers| (headers, source.into_owned(), account.clone(), auth))
+                    account_auth_headers(&auth).map(|headers| (headers, source, account, auth))
                 })
         });
     if let Some((credentials, source, account, auth)) = credentials {
-        let identity = || emp_state::accounts::account_auth_identity(&auth);
-        let budget = if access {
-            let facts = team_hooks::account_facts(
-                state,
-                AccessOperation::Search,
-                &source,
-                &account,
-                Some(identity()),
-            );
-            team_hooks::check_blocking(state, facts, &incoming, cancel.as_mut()).map(|_| ())
-        } else {
-            let result = if source == "codex-native" {
-                team.native_budget()
-            } else {
-                team.subscription_budget(&source, || Some(identity()))
-            };
-            result.map_err(|denial| denial.public_error(state))
-        };
+        let budget = scan.search_budget(
+            &source,
+            account,
+            &auth,
+            AccessContext::new(&incoming, None, cancel.as_mut()),
+        );
         if let Err(denial) = budget {
             return super::native_response::error_reply(denial);
         }

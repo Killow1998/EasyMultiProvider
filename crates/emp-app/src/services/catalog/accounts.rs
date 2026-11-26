@@ -35,20 +35,16 @@ pub(crate) fn stop_refresh_worker(state: &ServerState) {
 }
 
 pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
-    let mut current = state.backend.configuration.read().map_err(|_| ())?;
+    let configuration = &state.backend.configuration;
+    let current = configuration.read()?;
     state.catalog.refresh.mark_catalog_publication_pending();
-    let catalog = if crate::modules::team_hooks::active(state) {
-        let snapshot = (*current).clone();
-        drop(current);
-        let catalog = client_catalog(state, &snapshot);
-        current = state.backend.configuration.read().map_err(|_| ())?;
-        if *current != snapshot {
-            return Err(());
-        }
-        catalog
-    } else {
-        client_catalog(state, &current)
-    };
+    let (current, projected) = crate::modules::legacy_policy(state).prepare_projection(
+        current,
+        || configuration.read(),
+        (),
+        |snapshot| Ok(client_catalog(state, snapshot)),
+    )?;
+    let catalog = projected.unwrap_or_else(|| client_catalog(state, &current));
     let path = generated_catalog_path(state);
     let previous = std::fs::read(&path)
         .ok()

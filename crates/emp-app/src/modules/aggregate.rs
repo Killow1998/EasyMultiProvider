@@ -91,25 +91,7 @@ pub(super) fn resolve(
             }) else {
                 continue;
             };
-            let eligible = if super::team_hooks::active(state) {
-                let provider = route.provider.value();
-                let identity = provider.get("account").and_then(|account| {
-                    super::team::stored_identity(&state.backend.configuration.vault, account)
-                });
-                let facts = super::team_hooks::facts(
-                    state,
-                    &route,
-                    emp_modules::team_hooks::AccessOperation::Candidate,
-                    identity,
-                    tier,
-                );
-                super::team_hooks::check_blocking(state, facts, incoming, None).is_ok()
-            } else {
-                legacy_policy(state)
-                    .check_route(&route, tier, false)
-                    .is_ok()
-            };
-            if !eligible {
+            if !legacy_policy(state).route_candidate(&route, tier, incoming) {
                 continue;
             }
             let (owner, quota, kind) = match route.source {

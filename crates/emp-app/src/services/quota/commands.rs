@@ -1,7 +1,5 @@
 //! Explicit quota commands own serialization and reset/read ordering.
-use super::{
-    QuotaSnapshot, consume_quota_reset_for_account, refresh_locked_account, with_refresh_target,
-};
+use super::{consume_quota_reset_for_account, refresh_locked_account, with_refresh_target};
 use crate::app::ServerState;
 use crate::services::observation::operation::{OperationObservation, observe};
 use emp_codex::quota::{QuotaError, validated_reset_credit_id, validated_reset_idempotency_key};
@@ -86,30 +84,31 @@ fn execute_inner(
         QuotaCommand::Refresh => None,
         QuotaCommand::Reset(input) => Some(input?),
     };
-    if reset.is_some() {
-        use crate::modules::team_hooks;
-        let allowed = if team_hooks::active(state) {
-            let facts = team_hooks::account_facts(
-                state,
-                emp_modules::team_hooks::AccessOperation::Reset,
-                account,
-                &Value::Null,
-                None,
-            );
-            team_hooks::check_blocking(state, facts, &Default::default(), None).is_ok()
-        } else {
-            crate::modules::legacy_policy(state).shared_subscription_reset(account)
-        };
-        if !allowed {
-            return Err(CommandError::ResetForbidden);
-        }
+    if reset.is_some() && !crate::modules::legacy_policy(state).shared_subscription_reset(account) {
+        return Err(CommandError::ResetForbidden);
     }
     let (outcome, refreshed) = with_refresh_target(state, account, |replacement, authorized| {
-        let refresh = || {
+        let outcome = if let Some((key, credit)) = reset {
+            Some(consume_reset(
+                state,
+                account,
+                &key,
+                credit.as_deref(),
+                receipt,
+            )?)
+        } else {
+            None
+        };
+        let step = if outcome.is_some() {
+            "refresh_after_reset"
+        } else {
+            "refresh_quota"
+        };
+        let refreshed = receipt.step(step, || {
             authorized?;
             refresh_locked_account(state, account, replacement)
-        };
-        execute_locked(state, account, reset, receipt, refresh)
+        });
+        Ok((outcome, refreshed))
     })
     .ok_or(CommandError::Internal)??;
     let refreshed = refreshed.and_then(|snapshot| snapshot.public(state, account));
@@ -133,46 +132,36 @@ fn execute_inner(
     Ok(serde_json::json!({"account":snapshot}))
 }
 
-type ReadResult = (Option<String>, Result<QuotaSnapshot, QuotaError>);
-
-fn execute_locked(
+fn consume_reset(
     state: &ServerState,
     account: &str,
-    reset: Option<(String, Option<String>)>,
+    key: &str,
+    credit_id: Option<&str>,
     receipt: &mut OperationObservation,
-    refresh: impl FnOnce() -> Result<QuotaSnapshot, QuotaError>,
-) -> Result<ReadResult, CommandError> {
-    if let Some((key, credit_id)) = reset {
-        let consumed = receipt.step("consume_reset", || {
-            consume_quota_reset_for_account(state, account, &key, credit_id.as_deref())
-        });
-        let journal = &state.backend.diagnostics.journal;
-        journal.event(
-            if consumed.is_ok() { "info" } else { "warning" },
-            "quota_reset",
-            &serde_json::json!({
-                "account": journal.pseudonym(account),
-                "success": consumed.is_ok(),
-                "error_class": consumed.as_ref().err().map(|error| error.code()),
-            }),
-        );
-        let outcome = match consumed {
-            Ok(outcome) => outcome,
-            Err(error) => return Err(CommandError::Reset(error)),
-        };
-        receipt.fact(
-            "reset_outcome",
-            match outcome.as_str() {
-                "reset" => "reset",
-                "nothingToReset" => "nothing_to_reset",
-                "noCredit" => "no_credit",
-                "alreadyRedeemed" => "already_redeemed",
-                _ => "unknown",
-            },
-        );
-        let refresh = receipt.step("refresh_after_reset", refresh);
-        return Ok((Some(outcome), refresh));
-    }
-    let refresh = receipt.step("refresh_quota", refresh);
-    Ok((None, refresh))
+) -> Result<String, CommandError> {
+    let consumed = receipt.step("consume_reset", || {
+        consume_quota_reset_for_account(state, account, key, credit_id)
+    });
+    let journal = &state.backend.diagnostics.journal;
+    journal.event(
+        if consumed.is_ok() { "info" } else { "warning" },
+        "quota_reset",
+        &serde_json::json!({
+            "account": journal.pseudonym(account),
+            "success": consumed.is_ok(),
+            "error_class": consumed.as_ref().err().map(|error| error.code()),
+        }),
+    );
+    let outcome = consumed.map_err(CommandError::Reset)?;
+    receipt.fact(
+        "reset_outcome",
+        match outcome.as_str() {
+            "reset" => "reset",
+            "nothingToReset" => "nothing_to_reset",
+            "noCredit" => "no_credit",
+            "alreadyRedeemed" => "already_redeemed",
+            _ => "unknown",
+        },
+    );
+    Ok(outcome)
 }
