@@ -92,8 +92,9 @@ pub(super) fn v2(workspace: &Workspace, id: &str, stopped_first: bool) -> Value 
     let hello = json!({"module":id,"version":env!("CARGO_PKG_VERSION"),"module_version":"2.0.0",
         "protocol":1,"host_api":2});
     let panel = json!({"value":"export const protocol = 2;"});
+    let plan = json!({"value":{"Err":"provider_required"}});
     let script = format!(
-        "#!/bin/sh\n{guard}printf '%s\\n' \"$$\" >> {mark}\nprintf '%s\\n' '{hello}'\nwhile read -r line; do printf '%s\\n' '{panel}'; done\n"
+        "#!/bin/sh\n{guard}printf '%s\\n' \"$$\" >> {mark}\nprintf '%s\\n' '{hello}'\nwhile read -r line; do case \"$line\" in *'\"command\":\"decision\"'*) printf '%s\\n' '{plan}';; *) printf '%s\\n' '{panel}';; esac; done\n"
     );
     store(workspace, id, &script, "2.0.0")
 }
@@ -140,7 +141,7 @@ fn child_process() {
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let mut ready = Socket::connect(control).await.unwrap();
-        let manifest = json!({
+        let mut manifest = json!({
             "id":if mode == "wrong-id" { "wrong-id" } else { &id },
             "module_version":VERSION,"host_api":{"major":3,"min_minor":0},
             "contributions":if mode == "control-only" { json!([]) } else { json!([
@@ -149,6 +150,15 @@ fn child_process() {
                 {"type":"http_route","id":"callback","method":"POST","path":"/callback","auth":"local_proxy"}
             ]) }
         });
+        if mode.starts_with("decision") {
+            manifest["contributions"] = json!([
+                {"type":"public_http_route","id":"decisions","method":"POST",
+                    "path":if mode == "decision-path" { "/v1/decision-probe" } else { "/v1/decisions" },
+                    "auth":if mode == "decision-auth" { "management" } else { "proxy" }},
+                {"type":"public_http_route","id":"systemone","method":"POST","path":"/v1/systemone","auth":"proxy"},
+                {"type":"public_http_route","id":"models","method":"POST","path":"/api/decisions/models","auth":"management"}
+            ]);
+        }
         let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
             "manifest":manifest,"data_port":(mode != "control-only").then(|| listener.local_addr().unwrap().port())
         }}).to_string();
@@ -174,6 +184,8 @@ async fn serve(mut client: Socket, initialize: Arc<Initialize>, control: std::ne
     let mut target = String::new();
     let mut authorization = String::new();
     let mut operation = String::new();
+    let mut length = 0;
+    let mut route = String::new();
     let mut read = tokio::io::BufReader::new(&mut client);
     read.read_line(&mut target).await.unwrap();
     loop {
@@ -189,6 +201,10 @@ async fn serve(mut client: Socket, initialize: Arc<Initialize>, control: std::ne
                 authorization = value.trim().to_owned();
             } else if key.eq_ignore_ascii_case(OPERATION_HEADER) {
                 operation = value.trim().to_owned();
+            } else if key.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
+            } else if key.eq_ignore_ascii_case("x-emp-route-id") {
+                route = value.trim().to_owned();
             }
         }
     }
@@ -197,6 +213,25 @@ async fn serve(mut client: Socket, initialize: Arc<Initialize>, control: std::ne
         format!("Bearer {}", initialize.module_bearer)
     );
     let target = target.split_whitespace().nth(1).unwrap();
+    if matches!(route.as_str(), "decisions" | "systemone" | "models") {
+        let mut body = vec![0; length];
+        read.read_exact(&mut body).await.unwrap();
+        if target.ends_with("?hold") {
+            let mut side = Socket::connect(control).await.unwrap();
+            let message = json!({"target":target,"operation":operation});
+            side.write_all(format!("{message}\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(side.read_u8().await.unwrap(), b'f');
+        }
+        let reply = json!({"route":route,"target":target,"body":serde_json::from_slice::<Value>(&body).unwrap()});
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.to_string().len()
+        );
+        client.write_all(wire.as_bytes()).await.unwrap();
+        return;
+    }
     if target == "/probe" {
         let _ = client
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nAPI3")

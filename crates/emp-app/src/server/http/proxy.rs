@@ -6,7 +6,9 @@ use crate::{
         request::{Request, RequestMethod, RequestSource},
     },
     modules::{
+        accounts::AccountOperation,
         aero_callback,
+        callbacks::CallbackCancel,
         identity::{Caller, CallerDelegation},
         legacy_policy, legacy_url,
     },
@@ -35,6 +37,7 @@ fn proxy_allowed(request: Request<'_>, state: &ServerState, now: f64) -> bool {
 pub(crate) struct AdmittedCallback {
     pub(crate) identity: CallerDelegation,
     pub(crate) work: Option<Arc<RequestPermit>>,
+    pub(crate) accounts: Option<(Arc<AccountOperation>, CallbackCancel)>,
 }
 
 pub(crate) enum ConnectionIntake {
@@ -68,6 +71,7 @@ impl ConnectionIntake {
                 Some(AdmittedCallback {
                     identity,
                     work: Some(lease.work),
+                    accounts: None,
                 }),
             ));
         }
@@ -80,6 +84,7 @@ impl ConnectionIntake {
                 let identity = callback.map(|(identity, _)| AdmittedCallback {
                     identity,
                     work: None,
+                    accounts: None,
                 });
                 Some((permit, identity))
             }
@@ -92,6 +97,16 @@ pub(crate) fn proxy_identity(
     state: &ServerState,
     now: f64,
     peer: Option<std::net::IpAddr>,
+) -> Option<Caller> {
+    proxy_identity_with_decision(request, state, now, peer, false)
+}
+
+pub(super) fn proxy_identity_with_decision(
+    request: Request<'_>,
+    state: &ServerState,
+    now: f64,
+    peer: Option<IpAddr>,
+    public_decision: bool,
 ) -> Option<Caller> {
     if request.header_count("Authorization") > 1 {
         return None;
@@ -110,8 +125,9 @@ pub(crate) fn proxy_identity(
     if gateway.is_some() {
         return gateway;
     }
-    let local_decision =
-        legacy_url(state).allows_local_key(request.raw_path()) && local_key_matches(token, state);
+    let local_decision = (public_decision
+        || legacy_url(state).allows_local_key(request.raw_path()))
+        && local_key_matches(token, state);
     let local_image = request.method == RequestMethod::Post
         && matches!(
             request.raw_path(),
@@ -255,7 +271,7 @@ impl RequestAccess {
         Self::permit(request, state, work)
     }
 
-    fn permit(
+    pub(super) fn permit(
         request: Request<'_>,
         state: &ServerState,
         work: Option<&Arc<RequestPermit>>,

@@ -91,8 +91,8 @@ impl ContextHeader {
 
     pub const fn name(self) -> &'static str {
         match self {
-            Self::LongContext => "TypeSafe-Danger-Zone-Long-Context",
-            Self::Images => "TypeSafe-Danger-Zone-Images",
+            Self::LongContext => crate::host::DECISION_CONTEXT_HEADERS[0],
+            Self::Images => crate::host::DECISION_CONTEXT_HEADERS[1],
         }
     }
 }

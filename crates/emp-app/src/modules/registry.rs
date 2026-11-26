@@ -220,9 +220,47 @@ pub struct Panel {
     pub revision: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct HttpRoute {
     pub(crate) id: HeaderValue,
     pub(crate) auth: RouteAuth,
+    pub(crate) public: bool,
+}
+
+pub(crate) struct PublicRoute {
+    pub(crate) owner: Module,
+    pub(crate) method: &'static str,
+    pub(crate) path: &'static str,
+    pub(crate) auth: RouteAuth,
+    pub(crate) limit: usize,
+}
+
+const DECISIONS: PublicRoute = PublicRoute {
+    owner: Module::Decision,
+    method: "POST",
+    path: "/v1/decisions",
+    auth: RouteAuth::Proxy,
+    limit: emp_transport::MAX_EXPANDED_REQUEST_BYTES,
+};
+
+const ROUTES: &[PublicRoute] = &[
+    DECISIONS,
+    PublicRoute {
+        path: "/v1/systemone",
+        ..DECISIONS
+    },
+    PublicRoute {
+        path: "/api/decisions/models",
+        auth: RouteAuth::Management,
+        limit: crate::server::http::body::MANAGEMENT_BODY_LIMIT,
+        ..DECISIONS
+    },
+];
+
+pub(crate) fn public_route(method: &str, path: &str) -> Option<&'static PublicRoute> {
+    ROUTES
+        .iter()
+        .find(|route| route.method == method && route.path == path)
 }
 
 pub(crate) fn shortest_credential_header(auth: RouteAuth, local_proxy_key_len: usize) -> String {
@@ -256,31 +294,53 @@ impl ActiveModule {
             routes: BTreeMap::new(),
         };
         for contribution in contributions {
+            let public = matches!(contribution, Contribution::PublicHttpRoute { .. });
             match contribution {
                 Contribution::HttpRoute {
                     id,
                     method,
                     path,
                     auth,
+                }
+                | Contribution::PublicHttpRoute {
+                    id,
+                    method,
+                    path,
+                    auth,
                 } => {
+                    let target = if public {
+                        if !public_route(&method, &path).is_some_and(|route| {
+                            route.owner.id() == module.id.as_ref() && route.auth == auth
+                        }) {
+                            return Err(format!(
+                                "public route {id} is not allowed for {}",
+                                module.id
+                            ));
+                        }
+                        path.clone()
+                    } else {
+                        format!("{MODULE_RUNTIME_PREFIX}{}{path}", module.id)
+                    };
                     let credential = shortest_credential_header(auth, local_proxy_key_len);
                     let head = format!(
-                        "{method} {MODULE_RUNTIME_PREFIX}{}{path} {REQUEST_VERSION}\r\nHost:127.0.0.1:{port}\r\n{credential}\r\n\r\n",
-                        module.id,
+                        "{method} {target} {REQUEST_VERSION}\r\nHost:127.0.0.1:{port}\r\n{credential}\r\n\r\n",
                     );
                     if path.chars().any(char::is_whitespace)
                         || !matches!(request_head_end(head.as_bytes(), 0), Ok(Some(_)))
                     {
                         return Err(format!(
                             "route {} cannot be represented in an HTTP request",
-                            String::from_utf8_lossy(id.as_bytes())
+                            id
                         ));
                     }
-                    module
-                        .routes
-                        .entry(path)
-                        .or_default()
-                        .insert(method, HttpRoute { id, auth });
+                    module.routes.entry(path).or_default().insert(
+                        method,
+                        HttpRoute {
+                            id: HeaderValue::from_str(&id).expect("validated route ID"),
+                            auth,
+                            public,
+                        },
+                    );
                 }
                 Contribution::Hook { phase } => {
                     module.hooks.insert(phase);

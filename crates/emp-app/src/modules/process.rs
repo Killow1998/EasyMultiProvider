@@ -55,51 +55,16 @@ impl Generation {
 pub struct ValidatedManifest {
     id: String,
     pub(crate) module_version: String,
-    contributions: Vec<Contribution<HeaderValue>>,
+    contributions: Vec<Contribution>,
 }
 
 impl ValidatedManifest {
     fn validate(manifest: ModuleManifest) -> Result<Self, Vec<ManifestError>> {
         manifest.validate(HOST_API_V3)?;
-        let contributions = manifest
-            .contributions
-            .into_iter()
-            .enumerate()
-            .map(|(index, contribution)| {
-                Ok(match contribution {
-                    Contribution::HttpRoute {
-                        id,
-                        method,
-                        path,
-                        auth,
-                    } => {
-                        let id = HeaderValue::from_str(&id)
-                            .map_err(|_| vec![ManifestError::InvalidRouteId { index, id }])?;
-                        Contribution::HttpRoute {
-                            id,
-                            method,
-                            path,
-                            auth,
-                        }
-                    }
-                    Contribution::Hook { phase } => Contribution::Hook { phase },
-                    Contribution::Catalog => Contribution::Catalog,
-                    Contribution::Panel {
-                        id,
-                        entry,
-                        revision,
-                    } => Contribution::Panel {
-                        id,
-                        entry,
-                        revision,
-                    },
-                })
-            })
-            .collect::<Result<_, Vec<ManifestError>>>()?;
         Ok(Self {
             id: manifest.id,
             module_version: manifest.module_version,
-            contributions,
+            contributions: manifest.contributions,
         })
     }
 
@@ -107,7 +72,7 @@ impl ValidatedManifest {
         &self.id
     }
 
-    pub(super) fn into_parts(self) -> (String, Vec<Contribution<HeaderValue>>) {
+    pub(super) fn into_parts(self) -> (String, Vec<Contribution>) {
         (self.id, self.contributions)
     }
 }

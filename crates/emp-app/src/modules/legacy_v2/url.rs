@@ -34,15 +34,29 @@ impl LegacyUrl<'_> {
     }
 
     pub(crate) fn require_active(&self, module: LegacyRuntime) -> Result<(), EntryError> {
-        self.require(module.0).map(drop)
+        let modules = &self.0.backend.modules;
+        let slot = modules.registry.running(module.0);
+        if module.0 == Module::Decision
+            && slot.protocol == Some(crate::modules::registry::Protocol::V3)
+        {
+            return slot
+                .runtime
+                .is_some()
+                .then_some(())
+                .ok_or(EntryError::MODULE_DISABLED);
+        }
+        modules
+            .v2_in(module.0, slot)
+            .map(drop)
+            .ok_or(EntryError::MODULE_DISABLED)
     }
 
     fn require(&self, module: Module) -> Result<V2Handle, EntryError> {
-        self.0.backend.modules.v2(module).ok_or(EntryError::Json(
-            404,
-            "This EMP module is not active",
-            Some("module_disabled"),
-        ))
+        self.0
+            .backend
+            .modules
+            .v2(module)
+            .ok_or(EntryError::MODULE_DISABLED)
     }
 
     pub(crate) fn allows_local_key(&self, path: &str) -> bool {
@@ -102,12 +116,12 @@ impl LegacyUrl<'_> {
 
     pub(crate) fn gateway_read(&self, request: Request<'_>) -> Result<JsonReply, EntryError> {
         let read = GatewayRead::for_path(request.raw_path()).ok_or(EntryError::NotFound)?;
-        let module = if request.raw_path() == "/api/decisions/connection" {
-            Module::Decision
+        if request.raw_path() == "/api/decisions/connection" {
+            self.require_active(LegacyRuntime(Module::Decision))?;
         } else {
-            Module::Gateway
-        };
-        Ok(read.read(request, self.0, &self.require(module)?))
+            self.require(Module::Gateway)?;
+        }
+        Ok(read.read(request, self.0))
     }
 
     pub(crate) fn issue_gateway_client(&self, name: &str, replace: Option<&str>) -> JsonReply {

@@ -1,3 +1,4 @@
+pub(crate) mod accounts;
 pub(crate) mod callbacks;
 #[allow(
     dead_code,

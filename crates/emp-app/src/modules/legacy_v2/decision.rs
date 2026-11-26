@@ -189,22 +189,7 @@ pub(super) fn execute(
             ));
         }
     };
-    if let Ok(mut reported) = serde_json::from_slice::<Value>(&raw) {
-        if let Some(usage) = reported.get_mut("usage").and_then(Value::as_object_mut) {
-            for (canonical, alternate) in [
-                ("input_tokens", "prompt_tokens"),
-                ("output_tokens", "completion_tokens"),
-            ] {
-                if !usage.contains_key(canonical)
-                    && let Some(value) = usage.get(alternate).cloned()
-                {
-                    usage.insert(canonical.into(), value);
-                }
-            }
-        }
-        outcome.observe_upstream(&reported);
-        outcome.http_status(status);
-    }
+    outcome.observe_decision_reply(status, &raw);
     outcome.finish();
     let mut reply = HttpReply::new(status, raw).with_content_type(content_type);
     if let Some(retry) = retry {

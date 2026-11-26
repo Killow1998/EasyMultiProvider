@@ -76,6 +76,12 @@ pub enum Contribution<RouteId = String> {
         path: String,
         auth: RouteAuth,
     },
+    PublicHttpRoute {
+        id: RouteId,
+        method: String,
+        path: String,
+        auth: RouteAuth,
+    },
     Hook {
         phase: HookPhase,
     },
@@ -310,8 +316,9 @@ impl ModuleManifest {
         let mut hooks = BTreeSet::new();
         let mut has_catalog = false;
         for (index, contribution) in self.contributions.iter().enumerate() {
-            if let Contribution::HttpRoute { id, .. } | Contribution::Panel { id, .. } =
-                contribution
+            if let Contribution::HttpRoute { id, .. }
+            | Contribution::PublicHttpRoute { id, .. }
+            | Contribution::Panel { id, .. } = contribution
                 && !ids.insert(id)
             {
                 errors.push(ManifestError::DuplicateContributionId {
@@ -321,6 +328,9 @@ impl ModuleManifest {
             }
             match contribution {
                 Contribution::HttpRoute {
+                    id, method, path, ..
+                }
+                | Contribution::PublicHttpRoute {
                     id, method, path, ..
                 } => {
                     if !(1..=64).contains(&id.len())

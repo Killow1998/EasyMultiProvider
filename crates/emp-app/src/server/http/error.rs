@@ -200,6 +200,11 @@ impl IntoResponse for HttpReply {
 }
 
 impl EntryError {
+    pub(crate) const MODULE_DISABLED: Self = Self::Json(
+        404,
+        "This EMP module is not active",
+        Some("module_disabled"),
+    );
     pub(crate) fn internal() -> Self {
         Self::Json(500, "internal server error", None)
     }

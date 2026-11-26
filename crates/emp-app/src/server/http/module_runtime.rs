@@ -1,27 +1,36 @@
 use super::{
-    body::{BodyError, MANAGEMENT_BODY_LIMIT, body_size_error, read_frame, request_length},
+    body::{
+        BodyError, JsonBody, MANAGEMENT_BODY_LIMIT, body_size_error, read_frame, request_length,
+    },
     error::{EntryError, JsonReply, insert_security_headers},
     management::ManagementSession,
-    proxy::{RequestAccess, local_caller, request_source, require_local_proxy, require_proxy},
+    proxy::{
+        RequestAccess, local_caller, proxy_identity_with_decision, request_source,
+        require_local_proxy, require_proxy,
+    },
 };
 use crate::{
     app::ServerState,
-    http::request::{module_runtime_target, request_body_timeout},
-    modules::{identity::CallerDelegation, process::DataEndpoint, registry::HttpRoute},
+    http::request::{
+        Request as RawRequest, RequestSource, module_runtime_target, request_body_timeout,
+    },
+    modules::{
+        accounts::AccountScope,
+        identity::CallerDelegation,
+        process::DataEndpoint,
+        registry::{ActiveModule, HttpRoute, Protocol, Runtime, public_route},
+    },
     server::{
         connection::{ConnectionContext, ForwardCancellation, wait_for_read_close},
-        head::RawRequestHead,
         run_blocking,
     },
     util::system_now,
 };
 use axum::{
-    Extension, Router,
     body::Body,
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, Request},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header},
     response::{IntoResponse, Response},
-    routing::any,
 };
 use emp_modules::{
     handshake::{OPERATION_HEADER, ROUTE_ID_HEADER},
@@ -80,44 +89,123 @@ impl From<ForwardCancellation> for EntryError {
     }
 }
 
-pub(in crate::server) fn routes() -> Router<Arc<ServerState>> {
-    Router::new()
-        .route("/api/module-runtime/{module_id}", any(dispatch))
-        .route("/api/module-runtime/{module_id}/", any(dispatch))
-        .route("/api/module-runtime/{module_id}/{*path}", any(dispatch))
+#[derive(Clone)]
+pub(in crate::server) enum ModuleTarget {
+    Scoped {
+        id: String,
+        target: String,
+    },
+    Public {
+        route: HttpRoute,
+        limit: usize,
+        module: Arc<ActiveModule>,
+    },
 }
 
-async fn dispatch(
-    State(state): State<Arc<ServerState>>,
-    Extension(raw): Extension<RawRequestHead>,
-    Extension(connection): Extension<ConnectionContext>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    incoming: Request,
+impl ModuleTarget {
+    pub(in crate::server) async fn resolve(
+        request: RawRequest<'_>,
+        state: &Arc<ServerState>,
+    ) -> Result<Option<Self>, EntryError> {
+        if let Some(target) = module_runtime_target(request.target) {
+            let end = target.find(['/', '?']).unwrap_or(target.len());
+            let (id, target) = target.split_at(end);
+            return Ok(Some(Self::Scoped {
+                id: id.into(),
+                target: target.into(),
+            }));
+        }
+        let Some(route) = public_route(request.method.as_str(), request.raw_path()) else {
+            return Ok(None);
+        };
+        let state = state.clone();
+        run_blocking(move || {
+            let slot = state.backend.modules.registry.running(route.owner);
+            match (slot.protocol, slot.runtime) {
+                (Some(Protocol::V3), Some(Runtime::V3(module))) => {
+                    let declared = module
+                        .routes
+                        .get(route.path)
+                        .and_then(|methods| methods.get(route.method))
+                        .filter(|route| route.public)
+                        .cloned()
+                        .ok_or(EntryError::NotFound)?;
+                    Ok(Some(Self::Public {
+                        route: declared,
+                        module,
+                        limit: route.limit,
+                    }))
+                }
+                (Some(Protocol::V3), _) => Err(EntryError::MODULE_DISABLED),
+                _ => Ok(None),
+            }
+        })
+        .await
+        .map_err(|_| EntryError::internal())?
+    }
+}
+
+pub(super) async fn dispatch(
+    state: Arc<ServerState>,
+    resolved: ModuleTarget,
+    mut incoming: Request,
 ) -> Result<Response, EntryError> {
+    let raw = super::raw_head(incoming.extensions())?.clone();
+    let connection = incoming
+        .extensions()
+        .get::<ConnectionContext>()
+        .expect("connection context")
+        .clone();
+    let ConnectInfo(peer) = *incoming
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .expect("connection peer");
     let request = raw.request();
-    let target = module_runtime_target(request.target).ok_or(EntryError::NotFound)?;
-    let (path, _) = target.split_once('?').unwrap_or((target, ""));
-    let (module_id, path) = path.split_at(path.find('/').ok_or(EntryError::NotFound)?);
-    let module = {
-        let (state, module_id) = (Arc::clone(&state), module_id.to_owned());
-        run_blocking(move || state.backend.modules.registry.get(&module_id))
-            .await
-            .map_err(|_| EntryError::internal())?
-            .ok_or(EntryError::NotFound)?
-    };
-    let methods = module.routes.get(path).ok_or(EntryError::NotFound)?;
-    let Some(route) = methods.get(request.method.as_str()) else {
-        let allow = methods
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Ok(JsonReply::new(405, "")
-            .with_status_text("Method Not Allowed")
-            .with_header("Allow", allow)
-            .into_response());
+    let (module, route, target, public) = match resolved {
+        ModuleTarget::Scoped { id, target } => {
+            if !target.starts_with('/') {
+                return Err(EntryError::NotFound);
+            }
+            let state = state.clone();
+            let module = run_blocking(move || state.backend.modules.registry.get(&id))
+                .await
+                .map_err(|_| EntryError::internal())?
+                .ok_or(EntryError::NotFound)?;
+            let path = target
+                .split_once('?')
+                .map_or(target.as_str(), |(path, _)| path);
+            let methods = module.routes.get(path).ok_or(EntryError::NotFound)?;
+            let Some(route) = methods
+                .get(request.method.as_str())
+                .filter(|route| !route.public)
+            else {
+                let allow = methods
+                    .iter()
+                    .filter(|(_, route)| !route.public)
+                    .map(|(method, _)| method.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if allow.is_empty() {
+                    return Err(EntryError::NotFound);
+                }
+                return Ok(JsonReply::new(405, "")
+                    .with_status_text("Method Not Allowed")
+                    .with_header("Allow", allow)
+                    .into_response());
+            };
+            let route = route.clone();
+            (module, route, target, None)
+        }
+        ModuleTarget::Public {
+            route,
+            module,
+            limit,
+        } => (module, route, request.target.to_owned(), Some(limit)),
     };
 
+    if public.is_some() {
+        connection.retain_request_access(RequestAccess::permit(request, &state, None)?);
+    }
     let caller = match route.auth {
         RouteAuth::Management => {
             ManagementSession::require(request, &state, system_now())?;
@@ -129,7 +217,22 @@ async fn dispatch(
             run_blocking(move || {
                 let mut request = raw.request();
                 let now = system_now();
-                let source = request_source(request, &state, now, Some(peer.ip()), None);
+                let source = if public.is_some() {
+                    RequestSource {
+                        caller: proxy_identity_with_decision(
+                            request,
+                            &state,
+                            now,
+                            Some(peer.ip()),
+                            true,
+                        ),
+                        peer: Some(peer.ip()),
+                        delegation: None,
+                        aero_lease: None,
+                    }
+                } else {
+                    request_source(request, &state, now, Some(peer.ip()), None)
+                };
                 request.source = Some(&source);
                 require_proxy(request, &state, now)?;
                 Ok::<_, EntryError>(source.caller.expect("authorized proxy caller"))
@@ -139,18 +242,51 @@ async fn dispatch(
         }
         RouteAuth::LocalProxy => require_local_proxy(request, &state, peer.ip())?,
     };
-    connection.retain_request_access(RequestAccess::require(request, &state, None)?);
+    if public.is_none() {
+        connection.retain_request_access(RequestAccess::permit(request, &state, None)?);
+    }
     state
         .lifecycle
         .test_hooks
         .module_route(&route.id, &module, &caller);
     let endpoint = module.data_endpoint.clone().ok_or(UNAVAILABLE)?;
-    let target = super::routing_path(&target[module_id.len()..]);
-    let target = target.parse::<Uri>().map_err(|_| EntryError::InvalidHead)?;
-    let length = request_length(request, MANAGEMENT_BODY_LIMIT)?;
-    if length > MANAGEMENT_BODY_LIMIT {
-        return Err(body_size_error(MANAGEMENT_BODY_LIMIT, false).into());
-    }
+    let target = super::routing_path(&target)
+        .parse::<Uri>()
+        .map_err(|_| EntryError::InvalidHead)?;
+    let length = if let Some(limit) = public {
+        let (mut parts, body) = incoming.into_parts();
+        let JsonBody(value) = JsonBody::read_with_limit(
+            Request::from_parts(parts.clone(), body),
+            &state.backend.transport.request_limits,
+            Some(limit),
+        )
+        .await?;
+        let body = run_blocking(move || serde_json::to_vec(&value).expect("JSON request"))
+            .await
+            .map_err(|_| EntryError::internal())?;
+        let length = body.len();
+        parts.headers.remove(header::CONTENT_ENCODING);
+        incoming = Request::from_parts(parts, Body::from(body));
+        length
+    } else {
+        let limit = MANAGEMENT_BODY_LIMIT;
+        let length = request_length(request, limit)?;
+        if length > limit {
+            return Err(body_size_error(limit, false).into());
+        }
+        length
+    };
+    let accounts = public.map(|_| {
+        let mut headers = request.incoming();
+        headers.remove("authorization");
+        headers.insert("x-emp-caller-id".into(), caller.id.clone());
+        headers.insert("x-emp-caller-name".into(), caller.name.clone());
+        headers.insert("x-emp-peer-ip".into(), peer.ip().to_string());
+        AccountScope {
+            auth: route.auth,
+            incoming: headers,
+        }
+    });
     let identity = CallerDelegation {
         caller,
         authorization: request.header("Authorization").map(str::to_owned),
@@ -159,10 +295,10 @@ async fn dispatch(
         incoming,
         target,
         endpoint,
-        route,
+        &route,
         &connection,
         length,
-        identity,
+        (identity, accounts),
     )
     .await;
     if result.is_err()
@@ -185,7 +321,7 @@ async fn forward(
     route: &HttpRoute,
     public: &ConnectionContext,
     length: usize,
-    identity: CallerDelegation,
+    (identity, accounts): (CallerDelegation, Option<AccountScope>),
 ) -> Result<Response, EntryError> {
     let raw = super::raw_head(request.extensions())?.clone();
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port.get()));
@@ -203,7 +339,7 @@ async fn forward(
     parts.extensions.clear();
     strip_headers(&mut parts.headers, |name| {
         CORE_REQUEST_HEADERS.contains(&name)
-            || core_reserved_header(name)
+            || (core_reserved_header(name) && !(route.public && name == "x-emp-provider"))
             || name.starts_with("x-forwarded-")
             || name.starts_with("sec-fetch-")
     });
@@ -219,7 +355,7 @@ async fn forward(
         && let Some(lease) = public.aero_call_lease()
     {
         let operation = callbacks
-            .issue(identity, lease, forwarding.signal.clone(), || {
+            .issue(identity, lease, forwarding.signal.clone(), accounts, || {
                 super::super::take_business().expect("forwarding owns the parent request")
             })
             .map_err(|_| EntryError::internal())?
