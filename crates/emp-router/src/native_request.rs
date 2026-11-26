@@ -80,10 +80,11 @@ pub fn request_headers(
                 ("authorization", "Authorization"),
                 ("chatgpt-account-id", "chatgpt-account-id"),
             ] {
-                if let Some(value) = lower
-                    .get(source)
-                    .filter(|value| !value.is_empty() && !value.starts_with("Bearer emp-local-"))
-                {
+                if let Some(value) = lower.get(source).filter(|value| {
+                    !value.is_empty()
+                        && !emp_transport::bearer_token(value)
+                            .is_some_and(|token| token.starts_with("emp-local-"))
+                }) {
                     headers.insert(target.to_owned(), (*value).clone());
                 }
             }

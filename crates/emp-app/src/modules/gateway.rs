@@ -182,6 +182,15 @@ impl GatewayClientsHandle {
         ))
     }
 
+    /// Core-held ownership: a registered device key never leaves EMP, whatever
+    /// the module answers. A poisoned table counts as holding the key.
+    pub(crate) fn holds(&self, key: &str) -> bool {
+        let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+        self.clients.lock().map_or(true, |clients| {
+            clients.iter().any(|client| client.digest == digest)
+        })
+    }
+
     fn identify(&self, key: &str, planner: &Planner) -> Option<Caller> {
         let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
         let candidates = self

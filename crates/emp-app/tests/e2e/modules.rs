@@ -1153,7 +1153,7 @@ fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
         );
         routes.assert_idle();
 
-        gateway_websocket(&emp, &routes, &replacement, &remaining);
+        gateway_websocket(&emp, &routes, &replacement);
         assert_eq!(
             routed(
                 &emp,
@@ -1165,6 +1165,7 @@ fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
             401
         );
         routes.assert_idle();
+        assert_device_history(&emp, &replacement, &remaining);
         let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
         let mut forward = gateway_socket(&emp, remaining["api_key"].as_str().unwrap(), &deadline);
         forward.send_json_before(
@@ -1266,7 +1267,7 @@ fn gateway_socket(emp: &Emp, key: &str, deadline: &Deadline) -> ClientWebSocket 
     .unwrap()
 }
 
-fn gateway_websocket(emp: &Emp, routes: &Routes, client: &Value, remaining: &Value) {
+fn gateway_websocket(emp: &Emp, routes: &Routes, client: &Value) {
     routes.first.reply_response_script(&[1, 2, 3].map(|turn| {
         json!({"id":format!("resp-device-{turn}"),"object":"response","status":"completed",
             "model":"upstream-model","output":[],"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}})
@@ -1337,8 +1338,14 @@ fn gateway_websocket(emp: &Emp, routes: &Routes, client: &Value, remaining: &Val
         WebSocketPoll::Closed { code: Some(1008) }
     );
     routes.assert_idle();
+    two_turns.close();
+}
+
+/// Per-device call history; checked after every rejection a revoked key can
+/// still reach, so a rejected call that is recorded fails it.
+fn assert_device_history(emp: &Emp, revoked: &Value, remaining: &Value) {
     let history = report(emp, "/api/gateway/usage?start=0&end=4102444800");
-    for (id, count) in [(&client["id"], 5), (&remaining["id"], 1)] {
+    for (id, count) in [(&revoked["id"], 5), (&remaining["id"], 1)] {
         let recorded: u64 = history["rows"]
             .as_array()
             .unwrap()
@@ -1348,7 +1355,6 @@ fn gateway_websocket(emp: &Emp, routes: &Routes, client: &Value, remaining: &Val
             .sum();
         assert_eq!(recorded, count, "{history}");
     }
-    two_turns.close();
 }
 
 #[test]

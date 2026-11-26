@@ -132,13 +132,13 @@ struct Connection {
     closed: mpsc::Sender<io::Result<()>>,
     on_disconnect: Option<Box<dyn FnOnce() + Send>>,
     next_id: u64,
-    pending: HashMap<RequestId, PendingReply>,
+    pending: HashMap<RequestId, Arc<Reply>>,
     incoming: HashMap<RequestId, CancellationToken>,
     draining_replies: bool,
 }
 
 enum Outgoing {
-    Request(RequestId, Frame),
+    Request(Arc<Reply>, Frame),
     Control(Frame),
 }
 
@@ -183,8 +183,8 @@ impl Connection {
     }
 
     fn disconnect(mut self, result: io::Result<()>) {
-        for (_, pending) in self.pending.drain() {
-            pending.reply.complete(Err(CallError::Disconnected));
+        for (_, reply) in self.pending.drain() {
+            reply.disconnected();
         }
         self.cancel_incoming();
         self.signal_closed(result);
@@ -204,21 +204,93 @@ impl Connection {
     }
 }
 
-struct PendingReply {
-    reply: Arc<Reply>,
-    sent: bool,
+/// How far a request frame got. Both disconnect paths settle a reply from
+/// this one state, so the error never depends on which I/O thread noticed first.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Stage {
+    #[default]
+    Queued,
+    Writing,
+    /// The connection ended mid-write; the writer settles the reply.
+    WritingDisconnected,
+    Written,
+    Done,
+}
+
+#[derive(Default)]
+struct ReplyState {
+    stage: Stage,
+    result: Option<CallResult>,
 }
 
 #[derive(Default)]
 struct Reply {
-    result: Mutex<Option<CallResult>>,
+    state: Mutex<ReplyState>,
     ready: Condvar,
 }
 
 impl Reply {
     fn complete(&self, result: CallResult) {
-        *self.result.lock().unwrap() = Some(result);
-        self.ready.notify_one();
+        self.settle(&mut self.state.lock().unwrap(), result);
+    }
+
+    fn settle(&self, state: &mut ReplyState, result: CallResult) {
+        if state.stage != Stage::Done {
+            *state = ReplyState {
+                stage: Stage::Done,
+                result: Some(result),
+            };
+            self.ready.notify_one();
+        }
+    }
+
+    fn begin_write(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.stage == Stage::Queued {
+            state.stage = Stage::Writing;
+        }
+    }
+
+    fn written(&self, complete: bool) {
+        let mut state = self.state.lock().unwrap();
+        match (state.stage, complete) {
+            (Stage::Writing, true) => state.stage = Stage::Written,
+            (Stage::WritingDisconnected, true) => {
+                self.settle(&mut state, Err(CallError::Disconnected))
+            }
+            (Stage::Writing | Stage::WritingDisconnected, false) => {
+                self.settle(&mut state, Err(CallError::RequestNotSent))
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes the result after a timeout, also claiming a reply the writer still
+    /// owns after the connection ended mid-write.
+    fn claim_timed_out(&self) -> CallResult {
+        let mut state = self.state.lock().unwrap();
+        state.stage = Stage::Done;
+        state.result.take().unwrap_or(Err(CallError::TimedOut))
+    }
+
+    /// Settles a request whose frame never started; returns whether it did.
+    fn settle_unsent(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let unsent = state.stage == Stage::Queued;
+        if unsent {
+            self.settle(&mut state, Err(CallError::RequestNotSent));
+        }
+        unsent
+    }
+
+    fn disconnected(&self) {
+        let mut state = self.state.lock().unwrap();
+        match state.stage {
+            Stage::Queued => self.settle(&mut state, Err(CallError::RequestNotSent)),
+            Stage::Writing => state.stage = Stage::WritingDisconnected,
+            Stage::Written => self.settle(&mut state, Err(CallError::Disconnected)),
+            Stage::WritingDisconnected | Stage::Done => {}
+        }
     }
 }
 
@@ -487,36 +559,34 @@ impl PeerHandle {
 
     fn write_loop(&self, writer: &mut impl Write, frames: mpsc::Receiver<Outgoing>) {
         for message in frames {
-            if self.connection.lock().unwrap().is_none() {
-                break;
-            }
-            let (request_id, frame) = match message {
-                Outgoing::Request(id, frame) => (Some(id), frame),
+            let (reply, frame) = match message {
+                Outgoing::Request(reply, frame) => (Some(reply), frame),
                 Outgoing::Control(frame) => (None, frame),
             };
-            if let Err(error) = writer
+            {
+                let state = self.connection.lock().unwrap();
+                if state.is_none() {
+                    break;
+                }
+                if let Some(reply) = &reply {
+                    reply.begin_write();
+                }
+            }
+            let result = writer
                 .write_all(frame.header.as_bytes())
                 .and_then(|()| writer.write_all(&frame.body))
-                .and_then(|()| writer.flush())
-            {
+                .and_then(|()| writer.flush());
+            if let Some(reply) = &reply {
+                reply.written(result.is_ok());
+            }
+            if let Err(error) = result {
                 let mut state = self.connection.lock().unwrap();
                 if let Some(connection) = state.as_mut() {
                     connection.writer.take();
-                    connection.pending.retain(|_, pending| {
-                        if !pending.sent {
-                            pending.reply.complete(Err(CallError::RequestNotSent));
-                        }
-                        pending.sent
-                    });
+                    connection.pending.retain(|_, reply| !reply.settle_unsent());
                     connection.signal_closed(Err(error));
                 }
                 break;
-            }
-            if let Some(id) = request_id
-                && let Some(connection) = self.connection.lock().unwrap().as_mut()
-                && let Some(pending) = connection.pending.get_mut(&id)
-            {
-                pending.sent = true;
             }
         }
     }
@@ -536,10 +606,8 @@ impl PeerHandle {
             match message {
                 Message::Response(response) => {
                     self.side.check_id(&response.id)?;
-                    if let Some(pending) = connection.pending.remove(&response.id) {
-                        pending
-                            .reply
-                            .complete(response.response_result.map_err(CallError::Remote));
+                    if let Some(reply) = connection.pending.remove(&response.id) {
+                        reply.complete(response.response_result.map_err(CallError::Remote));
                     }
                 }
                 Message::Notification(notification) if notification.method == CANCEL_REQUEST => {
@@ -647,17 +715,11 @@ impl PreparedRequest {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(CallError::TimedOut);
         }
-        writer
-            .send(Outgoing::Request(id.clone(), frame))
-            .map_err(|_| CallError::RequestNotSent)?;
         let reply = Arc::new(Reply::default());
-        connection.pending.insert(
-            id.clone(),
-            PendingReply {
-                reply: reply.clone(),
-                sent: false,
-            },
-        );
+        writer
+            .send(Outgoing::Request(reply.clone(), frame))
+            .map_err(|_| CallError::RequestNotSent)?;
+        connection.pending.insert(id.clone(), reply.clone());
         drop(state);
         Ok(PendingRequest {
             reply,
@@ -699,12 +761,12 @@ impl PendingRequest {
 
     fn wait_inner(self, timeout: Duration, registered: impl FnOnce()) -> CallResult {
         let mut registered = Some(registered);
-        let result = self.reply.result.lock().unwrap();
-        let (mut result, _) = self
+        let state = self.reply.state.lock().unwrap();
+        let (mut state, _) = self
             .reply
             .ready
-            .wait_timeout_while(result, timeout, |result| {
-                if result.is_some() {
+            .wait_timeout_while(state, timeout, |state| {
+                if state.result.is_some() {
                     return false;
                 }
                 if let Some(registered) = registered.take() {
@@ -713,12 +775,12 @@ impl PendingRequest {
                 true
             })
             .unwrap();
-        if let Some(result) = result.take() {
+        if let Some(result) = state.result.take() {
             return result;
         }
-        drop(result);
+        drop(state);
         self.canceller.finish(CallError::TimedOut);
-        self.reply.result.lock().unwrap().take().unwrap()
+        self.reply.claim_timed_out()
     }
 }
 
@@ -742,13 +804,13 @@ impl RequestCanceller {
     fn finish(&self, error: CallError) {
         {
             let mut state = self.peer.connection.lock().unwrap();
-            let Some(pending) = state
+            let Some(reply) = state
                 .as_mut()
                 .and_then(|connection| connection.pending.remove(&self.id))
             else {
                 return;
             };
-            pending.reply.complete(Err(error));
+            reply.complete(Err(error));
         }
         let _ = self.peer.notify(CANCEL_REQUEST, json!({"id": self.id}));
     }

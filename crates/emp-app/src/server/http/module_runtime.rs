@@ -10,7 +10,7 @@ use super::{
 use crate::{
     app::ServerState,
     http::request::{module_runtime_target, request_body_timeout},
-    modules::{gateway, identity::CallerDelegation, process::DataEndpoint, registry::HttpRoute},
+    modules::{identity::CallerDelegation, process::DataEndpoint, registry::HttpRoute},
     server::{
         connection::{ConnectionContext, ForwardCancellation, wait_for_read_close},
         head::RawRequestHead,
@@ -30,7 +30,7 @@ use emp_modules::{
     handshake::{OPERATION_HEADER, ROUTE_ID_HEADER},
     manifest::RouteAuth,
 };
-use emp_transport::TimeoutPolicy;
+use emp_transport::{TimeoutPolicy, bearer_token};
 use futures_util::{StreamExt as _, stream};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -154,23 +154,13 @@ async fn dispatch(
     if length > MANAGEMENT_BODY_LIMIT {
         return Err(body_size_error(MANAGEMENT_BODY_LIMIT, false).into());
     }
-    let authorization = request.header("Authorization");
-    let bearer = authorization.and_then(|value| value.strip_prefix("Bearer "));
-    let authorization = if local_key_matches(bearer, &state) || !caller.forwards_authorization() {
-        None
-    } else if route.auth == RouteAuth::Management
-        && let Some(bearer) = bearer
-    {
-        let state = Arc::clone(&state);
-        let bearer = bearer.to_owned();
-        let gateway_caller = run_blocking(move || gateway::identity(&state, &bearer))
-            .await
-            .map_err(|_| EntryError::internal())?;
-        authorization
-            .filter(|_| gateway_caller.is_none_or(|caller| caller.forwards_authorization()))
-    } else {
-        authorization
-    };
+    let authorization = request.header("Authorization").filter(|value| {
+        caller.forwards_authorization()
+            && !bearer_token(value).is_some_and(|token| {
+                local_key_matches(Some(token), &state)
+                    || state.backend.modules.gateway_clients.holds(token)
+            })
+    });
     let identity = CallerDelegation {
         caller,
         authorization: authorization.map(str::to_owned),

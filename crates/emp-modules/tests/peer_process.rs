@@ -411,6 +411,76 @@ fn child_exit_disconnects_every_waiter() {
     ));
 }
 
+/// Discards frames and holds the second one until the test decides whether
+/// its write completes.
+struct HoldSecondFrame {
+    flushed: usize,
+    gate: Option<(mpsc::Sender<()>, mpsc::Receiver<bool>)>,
+}
+
+impl Write for HoldSecondFrame {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.flushed == 1
+            && let Some((entered, release)) = self.gate.take()
+            && !{
+                entered.send(()).unwrap();
+                release.recv_timeout(budget()).unwrap()
+            }
+        {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushed += 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_closed_read_pipe_settles_each_request_by_how_far_it_was_written() {
+    for write_completes in [true, false] {
+        let (reader, output) = io::pipe().unwrap();
+        let (entered, writing) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let peer = Peer::connect(
+            Side::Host,
+            BufReader::new(reader),
+            HoldSecondFrame {
+                flushed: 0,
+                gate: Some((entered, gate)),
+            },
+            Handlers::default(),
+        )
+        .unwrap();
+        let host = peer.handle();
+        let written = host.start_request("module.echo", json!(1)).unwrap();
+        let in_write = host.start_request("module.echo", json!(2)).unwrap();
+        writing.recv_timeout(budget()).unwrap();
+        let queued = host.start_request("module.echo", json!(3)).unwrap();
+        drop(output);
+        let result = queued.wait(budget());
+        assert!(
+            matches!(result, Err(CallError::RequestNotSent)),
+            "{result:?}"
+        );
+        let result = written.wait(budget());
+        assert!(matches!(result, Err(CallError::Disconnected)), "{result:?}");
+        release.send(write_completes).unwrap();
+        let result = in_write.wait(budget());
+        if write_completes {
+            assert!(matches!(result, Err(CallError::Disconnected)), "{result:?}");
+        } else {
+            assert!(
+                matches!(result, Err(CallError::RequestNotSent)),
+                "{result:?}"
+            );
+        }
+        peer.join().unwrap();
+    }
+}
+
 #[test]
 fn invalid_frames_disconnect_and_report_the_protocol_error() {
     for mode in ["wrong-prefix", "oversized", "duplicate-key"] {

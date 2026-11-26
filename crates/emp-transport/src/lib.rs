@@ -26,7 +26,7 @@ pub use http_client::{
 };
 pub use http_policy::{
     ConnectionPoolPolicy, HttpClientPolicy, HttpClientPolicyError, HttpMethod, ProxyEnvironment,
-    ProxyOrigin, ProxyPolicy, ProxySnapshot, ProxySource, RequestPlan, TimeoutPolicy,
+    ProxyOrigin, ProxyPolicy, ProxySnapshot, ProxySource, RequestPlan, TimeoutPolicy, bearer_token,
 };
 pub use system_memory::system_memory_status;
 #[doc(hidden)]
@@ -303,6 +303,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive_and_any_blank_run_separates_the_token() {
+        for value in [
+            "Bearer key",
+            "bearer key",
+            "BEARER \t  key ",
+            " bEaReR\tkey",
+        ] {
+            assert_eq!(bearer_token(value), Some("key"), "{value:?}");
+        }
+        for value in ["Bearerkey", "Basic key", "Bearer", "Bearer   ", ""] {
+            assert_eq!(bearer_token(value), None, "{value:?}");
+        }
+    }
 
     #[test]
     fn oversized_frame_cannot_grow_buffers_while_waiting_for_its_blank_line() {

@@ -890,18 +890,24 @@ fn callbacks_forward_only_the_parents_forwardable_authorization() {
             let (process, listener) = start(server, root, 1).await;
             let state = &server.state;
             let local_key = format!("Authorization: Bearer {}", state.backend.gateway_key);
-            let ordinary = "Authorization: Bearer ordinary-parent";
-            for (target, auth, caller, expected) in [
-                ("/callback", device, device_id, None),
-                ("/management-callback", device, "local", None),
-                ("/management-callback", &local_key, "local", None),
+            let respaced = |header: &str| {
+                header.replacen("Authorization: Bearer ", "Authorization: bEaReR  \t", 1)
+            };
+            let cases = [
+                ("/callback", device.to_owned(), device_id, None),
+                ("/management-callback", device.to_owned(), "local", None),
+                ("/management-callback", respaced(device), "local", None),
+                ("/management-callback", local_key.clone(), "local", None),
+                ("/management-callback", respaced(&local_key), "local", None),
                 (
                     "/management-callback",
-                    ordinary,
+                    "Authorization: Bearer ordinary-parent".to_owned(),
                     "local",
                     Some("Bearer ordinary-parent"),
                 ),
-            ] {
+            ];
+            for (target, auth, caller, expected) in &cases {
+                let (target, auth, caller, expected) = (*target, auth.as_str(), *caller, *expected);
                 let (mut client, mut side, credentials) =
                     parent(server, &listener, target, auth).await;
                 let wire = json_request(
