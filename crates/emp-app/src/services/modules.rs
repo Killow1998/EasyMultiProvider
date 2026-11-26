@@ -15,7 +15,11 @@ use std::{path::PathBuf, sync::Mutex};
 
 const MODULE_UPDATE_ROLLED_BACK: &str = "module_update_rolled_back";
 
-pub(crate) type SaveUninstall<'a> = &'a dyn Fn() -> Result<(), &'static str>;
+/// Saves the install table inside the caller's file transaction: the table is remembered first,
+/// so any save error (including one reported after the file was already replaced) rolls it back
+/// together with the caller's other files.
+pub(crate) type SaveUninstall<'a> =
+    &'a dyn Fn(&mut emp_state::FileTransaction) -> Result<(), &'static str>;
 
 pub(crate) struct Modules {
     pub(crate) registry: ModuleRegistry,
@@ -307,7 +311,10 @@ impl Modules {
                 }
                 updated.remove(&module);
                 if module == Module::Team {
-                    finish_uninstall(&|| {
+                    finish_uninstall(&|files| {
+                        files
+                            .remember(&self.packages.settings_path())
+                            .map_err(|_| "module_directory_unavailable")?;
                         self.registry
                             .probes
                             .save_install(|| self.packages.save(&updated))

@@ -217,10 +217,11 @@ impl TeamState {
             for path in &paths {
                 remove_private_file(files, path)?;
             }
+            files.remember(&self.device_path())?;
             self.persist_device(&store.device)?;
             remove_private_file(files, &self.path)?;
             if let Some(save) = finish_uninstall {
-                save().map_err(|error| Failure(409, error.into()))?;
+                save(files).map_err(|error| Failure(409, error.into()))?;
             }
             Ok::<_, Failure>(())
         })?;

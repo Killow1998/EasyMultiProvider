@@ -30,7 +30,10 @@ mod implementation {
     impl ModuleHooks {
         pub(crate) fn before_aero_status(&self) {}
 
-        pub(crate) fn save_install<T>(&self, save: impl FnOnce() -> T) -> T {
+        pub(crate) fn save_install(
+            &self,
+            save: impl FnOnce() -> Result<(), &'static str>,
+        ) -> Result<(), &'static str> {
             save()
         }
 
@@ -195,7 +198,7 @@ mod implementation {
 #[cfg(test)]
 mod implementation {
     use super::*;
-    use std::{pin::Pin, sync::TryLockError, task::ready};
+    use std::{pin::Pin, sync::TryLockError, sync::atomic::Ordering, task::ready};
     use tokio::sync::oneshot;
 
     pub(in crate::server) struct RequestProbe {
@@ -265,6 +268,7 @@ mod implementation {
         pub(crate) before_aero_status: Mutex<Option<OutputProbe>>,
         pub(crate) before_install_save: Mutex<Option<OutputProbe>>,
         pub(crate) after_install_save: Mutex<Option<OutputProbe>>,
+        pub(crate) fail_after_install_save: AtomicBool,
         pub(crate) aero_slot_contended: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) changes_contended: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) after_first_hook: Mutex<Option<OutputProbe>>,
@@ -283,11 +287,21 @@ mod implementation {
             take_probe(&self.before_aero_status);
         }
 
-        pub(crate) fn save_install<T>(&self, save: impl FnOnce() -> T) -> T {
+        /// `fail_after_install_save` models a save that replaced the file and then reported an
+        /// error (the parent-directory sync after the rename failed).
+        pub(crate) fn save_install(
+            &self,
+            save: impl FnOnce() -> Result<(), &'static str>,
+        ) -> Result<(), &'static str> {
             take_probe(&self.before_install_save);
             let result = save();
             take_probe(&self.after_install_save);
-            result
+            match result {
+                Ok(()) if self.fail_after_install_save.swap(false, Ordering::SeqCst) => {
+                    Err("module_directory_unavailable")
+                }
+                result => result,
+            }
         }
 
         pub(crate) fn after_first_hook(&self) {

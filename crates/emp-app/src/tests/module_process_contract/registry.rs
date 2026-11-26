@@ -796,6 +796,8 @@ fn team_uninstall_rolls_back_when_saving_the_install_table_fails() {
         let probes = &server.state.backend.modules.registry.probes;
         let profile = root.join("state/team-profile.json");
         let original = fs::read(&profile).unwrap();
+        let device = root.join("state/team-device-id");
+        assert!(!device.exists(), "the device ID lives only in the profile");
         let settings = root.join("state/modules/modules.json");
         let config = root.join("config.json");
         let previous_config = fs::read(&config).ok();
@@ -815,6 +817,8 @@ fn team_uninstall_rolls_back_when_saving_the_install_table_fails() {
             observed(paused).await;
             let cleaned = !profile.exists();
             let retained = fs::read(&settings).unwrap() == saved;
+            fs::remove_file(&settings).unwrap();
+            fs::rename(&parked, &settings).unwrap();
             resume.send(()).unwrap();
             (cleaned, retained)
         };
@@ -825,10 +829,51 @@ fn team_uninstall_rolls_back_when_saving_the_install_table_fails() {
             "Team files must be removed while the installation is still on disk"
         );
         assert_eq!(fs::read(&profile).unwrap(), original);
-        assert_eq!(fs::read(&parked).unwrap(), saved);
+        assert!(
+            !device.exists(),
+            "the device ID written during cleanup is rolled back"
+        );
+        assert_eq!(fs::read(&settings).unwrap(), saved);
         assert_eq!(fs::read(config).ok(), previous_config);
-        fs::remove_file(&settings).unwrap();
-        fs::rename(&parked, &settings).unwrap();
+        change_module(server, "team", "uninstall", 200).await;
+        assert!(!profile.exists());
+    });
+}
+
+#[test]
+fn team_uninstall_restores_the_install_table_when_saving_fails_after_replacing_it() {
+    use emp_modules::Module;
+    use std::{fs, sync::atomic::Ordering};
+
+    let dir = fixture_dir().unwrap();
+    install_worker_fixture(
+        dir.path(),
+        Module::Team,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    seed_team_profile(dir.path(), json!({}));
+    with_runtime_fixture(dir, async |server, root| {
+        let probes = &server.state.backend.modules.registry.probes;
+        let profile = root.join("state/team-profile.json");
+        let original = fs::read(&profile).unwrap();
+        let device = root.join("state/team-device-id");
+        let settings = root.join("state/modules/modules.json");
+        let config = root.join("config.json");
+        let previous_config = fs::read(&config).ok();
+        change_module(server, "team", "disable", 200).await;
+        let saved = fs::read(&settings).unwrap();
+        probes.fail_after_install_save.store(true, Ordering::SeqCst);
+        let failure = change_module(server, "team", "uninstall", 409).await;
+        assert_eq!(failure["error"]["code"], "module_directory_unavailable");
+        assert_eq!(
+            fs::read(&settings).unwrap(),
+            saved,
+            "an install table replaced before the error is restored"
+        );
+        assert_eq!(fs::read(&profile).unwrap(), original);
+        assert!(!device.exists());
+        assert_eq!(fs::read(config).ok(), previous_config);
         change_module(server, "team", "uninstall", 200).await;
         assert!(!profile.exists());
     });

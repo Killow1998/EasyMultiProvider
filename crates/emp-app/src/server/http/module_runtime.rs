@@ -98,12 +98,13 @@ async fn dispatch(
     let target = module_runtime_target(request.target).ok_or(EntryError::NotFound)?;
     let (path, _) = target.split_once('?').unwrap_or((target, ""));
     let (module_id, path) = path.split_at(path.find('/').ok_or(EntryError::NotFound)?);
-    let module = state
-        .backend
-        .modules
-        .registry
-        .get(module_id)
-        .ok_or(EntryError::NotFound)?;
+    let module = {
+        let (state, module_id) = (Arc::clone(&state), module_id.to_owned());
+        run_blocking(move || state.backend.modules.registry.get(&module_id))
+            .await
+            .map_err(|_| EntryError::internal())?
+            .ok_or(EntryError::NotFound)?
+    };
     let methods = module.routes.get(path).ok_or(EntryError::NotFound)?;
     let Some(route) = methods.get(request.method.as_str()) else {
         let allow = methods

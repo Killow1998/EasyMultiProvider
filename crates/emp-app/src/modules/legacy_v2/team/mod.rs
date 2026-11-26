@@ -241,10 +241,11 @@ impl TeamState {
         if device.is_empty() {
             return Ok(());
         }
-        emp_state::atomic_write_private_state(
-            &self.path.with_file_name("team-device-id"),
-            device.as_bytes(),
-        )
+        emp_state::atomic_write_private_state(&self.device_path(), device.as_bytes())
+    }
+
+    fn device_path(&self) -> PathBuf {
+        self.path.with_file_name("team-device-id")
     }
 
     fn save_store(&self, state: &ServerState, store: Store) -> Result<()> {

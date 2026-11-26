@@ -333,6 +333,8 @@ impl ModuleRegistry {
         Ok(())
     }
 
+    /// Blocks while the same ID is mid-handoff (a swap holds its slot until the old process
+    /// exits); async callers go through `run_blocking`.
     pub fn get(&self, id: &str) -> Option<Arc<ActiveModule>> {
         let slot = self.slots.lock().expect("module registry").get(id)?.clone();
         match &slot.lock().expect("module runtime").runtime {
@@ -345,6 +347,7 @@ impl ModuleRegistry {
         dead_code,
         reason = "hook snapshots are used by the unwired dispatcher"
     )]
+    /// Blocks like [`Self::get`] while any slot is mid-handoff.
     pub(crate) fn hooks(&self) -> Vec<Arc<ActiveModule>> {
         self.slots
             .lock()
