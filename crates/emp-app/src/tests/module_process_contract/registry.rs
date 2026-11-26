@@ -1793,17 +1793,24 @@ fn hook_snapshot_excludes_modules_published_during_the_read() {
         let publishers = [Mutex::new(first), Mutex::new(second)];
         let contributions = json!([{"type":"hook","phase":"check_access"}]);
         let mut changes = Vec::new();
-        for id in ["fixture-a", "fixture-b"] {
-            let (old, manifest) = start(root, id, contributions.clone()).await;
+        for (old_id, new_id) in [("fixture-a", "fixture-c"), ("fixture-b", "fixture-d")] {
+            let (old, manifest) = start(root, old_id, contributions.clone()).await;
             registry.publish_for_test(manifest, 0, &old, 0, 0).unwrap();
-            changes.push((id, old));
+            changes.push((
+                old_id,
+                start(root, new_id, contributions.clone()).await,
+                old,
+            ));
         }
         *registry.probes.publish_probe.lock().unwrap() = Some(Arc::new(move |id, prepared| {
-            let mut gate = publishers[usize::from(id == "fixture-b")].lock().unwrap();
+            let mut gate = publishers[usize::from(matches!(id, "fixture-b" | "fixture-d"))]
+                .lock()
+                .unwrap();
             if prepared {
-                let (ready, released) = gate.0.take().unwrap();
-                ready.send(()).unwrap();
-                released.recv_timeout(budget()).unwrap();
+                if let Some((ready, released)) = gate.0.take() {
+                    ready.send(()).unwrap();
+                    released.recv_timeout(budget()).unwrap();
+                }
             } else if let Some(observed) = gate.1.take() {
                 observed.send(()).unwrap();
             }
@@ -1816,11 +1823,15 @@ fn hook_snapshot_excludes_modules_published_during_the_read() {
         }));
         let writes = changes
             .into_iter()
-            .map(|(id, old)| {
+            .map(|(id, (process, manifest), old)| {
                 let modules = Arc::clone(modules);
                 tokio::task::spawn_blocking(move || {
                     modules.registry.revoke(id, 0);
-                    old
+                    modules
+                        .registry
+                        .publish_for_test(manifest, 1, &process, 0, 0)
+                        .unwrap();
+                    (process, old)
                 })
             })
             .collect::<Vec<_>>();
@@ -1834,11 +1845,20 @@ fn hook_snapshot_excludes_modules_published_during_the_read() {
             .iter()
             .map(|module| module.generation)
             .collect::<Vec<_>>();
+        let members = snapshot
+            .iter()
+            .map(|module| module.id.to_string())
+            .collect::<Vec<_>>();
         for writer in writes {
-            writer.await.unwrap().stop().await.unwrap();
+            let (process, old) = writer.await.unwrap();
+            process.stop().await.unwrap();
+            old.stop().await.unwrap();
         }
         assert_eq!(generations, [0, 0]);
+        assert_eq!(members, ["fixture-a", "fixture-b"]);
         assert!(registry.get("fixture-a").is_none());
         assert!(registry.get("fixture-b").is_none());
+        assert_eq!(registry.get("fixture-c").unwrap().generation, 1);
+        assert_eq!(registry.get("fixture-d").unwrap().generation, 1);
     });
 }

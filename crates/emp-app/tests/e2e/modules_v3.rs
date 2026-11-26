@@ -338,13 +338,9 @@ fn m01_api2_versions_drive_status_and_release_offers_only_for_ids_without_v3_rec
             ["decision", "aggregate", "team", "gateway", "aero"].map(installed)
         ),
         (
-            vec![
-                ("decision", "2.0.0"),
-                ("aggregate", "0.1.0"),
-                ("team", "1.0.0")
-            ],
+            vec![("aggregate", "0.1.0"), ("team", "1.0.0")],
             [
-                json!("2.0.0"),
+                Value::Null,
                 json!("0.1.0"),
                 json!("1.0.0"),
                 gateway["version"].clone(),
