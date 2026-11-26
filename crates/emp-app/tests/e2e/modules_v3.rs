@@ -331,7 +331,7 @@ fn m01_api2_versions_drive_status_and_release_offers_only_for_ids_without_v3_rec
             )
         })
         .collect();
-    let installed = |id| status(&emp, id)["installed_version"].clone();
+    let installed = |id| status(&emp, id).get("installed_version").cloned();
     assert_eq!(
         (
             offers,
@@ -340,11 +340,11 @@ fn m01_api2_versions_drive_status_and_release_offers_only_for_ids_without_v3_rec
         (
             vec![("aggregate", "0.1.0"), ("team", "1.0.0")],
             [
-                Value::Null,
-                json!("0.1.0"),
-                json!("1.0.0"),
-                gateway["version"].clone(),
-                aero["version"].clone()
+                Some(Value::Null),
+                Some(json!("0.1.0")),
+                Some(json!("1.0.0")),
+                Some(gateway["version"].clone()),
+                Some(aero["version"].clone())
             ]
         )
     );

@@ -1788,24 +1788,25 @@ fn hook_snapshot_excludes_modules_published_during_the_read() {
                 (prepared, release, wait),
             )
         };
-        let (first, (first_prepared, first_write, first_attempt)) = make_publisher();
-        let (second, (second_prepared, second_write, second_attempt)) = make_publisher();
-        let publishers = [Mutex::new(first), Mutex::new(second)];
+        let ids = ["fixture-a", "fixture-b", "fixture-c", "fixture-d"];
+        let (gates, waits): (Vec<_>, Vec<_>) = ids.iter().map(|_| make_publisher()).unzip();
+        let publishers = gates.into_iter().map(Mutex::new).collect::<Vec<_>>();
+        let (prepared, releases): (Vec<_>, Vec<_>) = waits
+            .into_iter()
+            .map(|(prepared, release, wait)| (prepared, (release, wait)))
+            .unzip();
         let contributions = json!([{"type":"hook","phase":"check_access"}]);
-        let mut changes = Vec::new();
+        let mut olds = Vec::new();
+        let mut news = Vec::new();
         for (old_id, new_id) in [("fixture-a", "fixture-c"), ("fixture-b", "fixture-d")] {
             let (old, manifest) = start(root, old_id, contributions.clone()).await;
             registry.publish_for_test(manifest, 0, &old, 0, 0).unwrap();
-            changes.push((
-                old_id,
-                start(root, new_id, contributions.clone()).await,
-                old,
-            ));
+            olds.push((old_id, old));
+            news.push(start(root, new_id, contributions.clone()).await);
         }
         *registry.probes.publish_probe.lock().unwrap() = Some(Arc::new(move |id, prepared| {
-            let mut gate = publishers[usize::from(matches!(id, "fixture-b" | "fixture-d"))]
-                .lock()
-                .unwrap();
+            let index = ids.iter().position(|known| *known == id).unwrap();
+            let mut gate = publishers[index].lock().unwrap();
             if prepared {
                 if let Some((ready, released)) = gate.0.take() {
                     ready.send(()).unwrap();
@@ -1816,27 +1817,34 @@ fn hook_snapshot_excludes_modules_published_during_the_read() {
             }
         }));
         *registry.probes.after_first_hook.lock().unwrap() = Some(Box::new(move || {
-            first_write.send(()).unwrap();
-            first_attempt.recv_timeout(budget()).unwrap();
-            second_write.send(()).unwrap();
-            second_attempt.recv_timeout(budget()).unwrap();
+            for (release, attempt) in releases {
+                release.send(()).unwrap();
+                attempt.recv_timeout(budget()).unwrap();
+            }
         }));
-        let writes = changes
+        let revokes = olds
+            .iter()
+            .map(|(id, _)| {
+                let (modules, id) = (Arc::clone(modules), *id);
+                tokio::task::spawn_blocking(move || modules.registry.revoke(id, 0))
+            })
+            .collect::<Vec<_>>();
+        let publishes = news
             .into_iter()
-            .map(|(id, (process, manifest), old)| {
+            .map(|(process, manifest)| {
                 let modules = Arc::clone(modules);
                 tokio::task::spawn_blocking(move || {
-                    modules.registry.revoke(id, 0);
                     modules
                         .registry
                         .publish_for_test(manifest, 1, &process, 0, 0)
                         .unwrap();
-                    (process, old)
+                    process
                 })
             })
             .collect::<Vec<_>>();
-        observed(first_prepared).await;
-        observed(second_prepared).await;
+        for prepared in prepared {
+            observed(prepared).await;
+        }
         let reader = Arc::clone(modules);
         let snapshot = tokio::task::spawn_blocking(move || reader.registry.hooks())
             .await
@@ -1849,9 +1857,13 @@ fn hook_snapshot_excludes_modules_published_during_the_read() {
             .iter()
             .map(|module| module.id.to_string())
             .collect::<Vec<_>>();
-        for writer in writes {
-            let (process, old) = writer.await.unwrap();
-            process.stop().await.unwrap();
+        for revoke in revokes {
+            revoke.await.unwrap();
+        }
+        for publish in publishes {
+            publish.await.unwrap().stop().await.unwrap();
+        }
+        for (_, old) in olds {
             old.stop().await.unwrap();
         }
         assert_eq!(generations, [0, 0]);
