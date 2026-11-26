@@ -7,13 +7,13 @@ use crate::support::{
 };
 use emp_modules::handshake::OPERATION_HEADER;
 use emp_test_support::{Deadline, OwnedChild, write_executable};
-use fixture::{CALLBACK_BODY, CONTROL, Observation, deadline, sideband, v2, v3};
+use fixture::{CALLBACK_BODY, CONTROL, DEVICE_TOKEN, Observation, deadline, sideband, v2, v3};
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 const MODS: &str = "/api/modules";
@@ -99,8 +99,9 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
     let upstream = Upstream::start();
     let workspace = Workspace::with_routes(&upstream);
     workspace.write_config(json!({
-        "providers":[{"id":"responses","base_url":upstream.base_url(),"protocol":"responses","auth_mode":"api_key","api_key":PROVIDER_KEY}],
         "models":[{"id":"responses/model","provider":"responses","upstream_id":"upstream-model","enabled":true}],
+        "decision_provider":"responses",
+        "providers":[{"id":"responses","base_url":upstream.base_url(),"protocol":"responses","auth_mode":"api_key","api_key":PROVIDER_KEY,"decision_api":{"protocol":"openai","model":"m01-decision-model"}}],
         "aero_profiles":[{"id":"aero/legacy","name":"Legacy","planner":{"model":"responses/model"},"executor":{"model":"responses/model"}}]
     }));
     let old = v2(&workspace, "aero", false);
@@ -124,8 +125,19 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
     let aero = status(&emp, "aero");
     assert_eq!(aero["active_revision"], current["digest"]);
     assert_eq!(aero["active_version"], "3.1.0");
+    assert_eq!(aero["ui"]["icon"], "module-aero");
+    assert_eq!(aero["ui"]["copy_key"], "modules.aero");
+    assert!(aero["ui"]["toolbar"].is_null());
+    assert!(aero["ui"]["factory"].is_null());
+    assert_eq!(aero["ui"]["model_editor"], false);
     assert_eq!(emp.get(&format!("{RUNTIME}/aero/probe")).text(), "API3");
-    assert_eq!(emp.get("/api/decisions/connection").status, 200);
+    upstream.reply_json(&json!({"decision":"m01 worker plan"}));
+    let decision_reply = emp.codex("POST", "/v1/decisions", Some(&json!({"input":"choose"})));
+    assert_eq!(decision_reply.status, 200, "{}", decision_reply.text());
+    assert_eq!(decision_reply.json()["decision"], "m01 worker plan");
+    let request = upstream.next_forwarded();
+    assert_eq!(request.path, "/v1/systemone");
+    assert_eq!(request.body.unwrap()["model"], "m01-decision-model");
     assert_eq!(
         status(&emp, "decision")["active_revision"],
         decision["digest"]
@@ -213,6 +225,20 @@ fn m01_api3_rejected_candidate_leaves_a_working_pinned_api2() {
             assert_eq!(emp.get(&format!("{V3}/probe")).status, 404);
         };
         assert_gateway();
+        let inference = |token| {
+            http(
+                emp.port,
+                "POST",
+                "/v1/responses",
+                &[
+                    ("Authorization", token),
+                    ("Content-Type", "application/json"),
+                ],
+                b"{}",
+            )
+        };
+        assert_eq!(inference("Bearer unknown-device").status, 401);
+        assert_eq!(inference(&format!("Bearer {DEVICE_TOKEN}")).status, 400);
         change(&emp, "gateway", "disable", 200);
 
         let old = api3["digest"].as_str().unwrap();
@@ -277,6 +303,63 @@ fn m01_api3_previous_is_tried_before_api2_and_exit_revokes_it() {
 }
 
 #[test]
+fn m01_api3_management_uses_previous_only_install_without_v2_updates() {
+    let workspace = Workspace::new();
+    let previous = v3(&workspace, "gateway", "valid");
+    let decision = v2(&workspace, "decision", false);
+    save(
+        &workspace,
+        &json!({"gateway":{"enabled":false,"versions":{},
+        "artifact":{"version":"2.0.0","digest":"0".repeat(64)},
+        "by_host_api":{"3":{"previous":previous}}},
+        "decision":{"enabled":false,"versions":{},"previous":decision}}),
+    );
+    let side = sideband();
+    let release = Upstream::start();
+    let base = release.base_url();
+    let tag = "emp-mod-gateway-api2-v9.9.0";
+    let asset = format!(
+        "EMP-mod-gateway-{}-{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    release.reply_json(&json!([{"tag_name":tag,"draft":false,"prerelease":false,
+        "assets":[{"name":asset,"size":1,"digest":format!("sha256:{}", "0".repeat(64)),
+            "browser_download_url":format!("{base}/releases/download/{tag}/{asset}")}]}]));
+    let emp = start(&workspace, &side, None, Some(&release));
+    let updates = || {
+        let response = emp.post(MODS, &json!({"action":"check_updates"}));
+        (response.status, response.json())
+    };
+    let before = updates();
+    let update = emp.post(MODS, &json!({"action":"update","id":"gateway"}));
+    change(&emp, "gateway", "enable", 200);
+    let mut active = Observation::next(&side, &deadline());
+    change(&emp, "gateway", "disable", 200);
+    assert_eq!(active.read(&deadline()), None);
+    let after = updates();
+    let installed = |id| status(&emp, id)["installed_version"].clone();
+    assert_eq!(
+        (
+            before,
+            update.json()["error"]["code"].clone(),
+            after,
+            installed("gateway"),
+            installed("decision")
+        ),
+        (
+            (200, json!({"updates":[]})),
+            json!("module_busy"),
+            (200, json!({"updates":[]})),
+            previous["version"].clone(),
+            decision["version"].clone()
+        )
+    );
+    emp.stop();
+    release.assert_idle();
+}
+
+#[test]
 fn m01_api3_required_candidate_failure_does_not_write_ready_receipt() {
     let workspace = Workspace::new();
     workspace.write_config(json!({}));
@@ -286,6 +369,21 @@ fn m01_api3_required_candidate_failure_does_not_write_ready_receipt() {
         &workspace,
         &json!({"gateway":install(Some(&api2),Some(&api3))}),
     );
+    let side = sideband();
+    let (command, ready) = update_command(&workspace, &side);
+    let output = OwnedChild::output(command, deadline()).unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("Open in browser:"),
+        "{output:?}"
+    );
+    assert!(!ready.exists());
+    assert!(!workspace.root.join("v2-gateway.starts").exists());
+    let mut failed = Observation::next(&side, &deadline());
+    assert_eq!(failed.read(&deadline()), None);
+}
+
+fn update_command(workspace: &Workspace, side: &TcpListener) -> (Command, std::path::PathBuf) {
     let binary = workspace.root.join("EMP");
     fs::copy(env!("CARGO_BIN_EXE_EMP"), &binary).unwrap();
     let version = env!("CARGO_PKG_VERSION");
@@ -300,20 +398,44 @@ fn m01_api3_required_candidate_failure_does_not_write_ready_receipt() {
         .to_string(),
     );
     let ready = job.join("ready.json");
-    let side = sideband();
     let mut command = workspace.command_for(&binary);
-    configure_side(&mut command, &side);
+    configure_side(&mut command, side);
     command.args(args).env("EMP_UPDATE_READY", &ready);
-    let output = OwnedChild::output(command, deadline()).unwrap();
-    assert!(!output.status.success(), "{output:?}");
-    assert!(
-        !String::from_utf8_lossy(&output.stdout).contains("Open in browser:"),
-        "{output:?}"
+    (command, ready)
+}
+
+#[test]
+fn m01_api3_required_generation_exit_prevents_ready_receipt() {
+    let workspace = Workspace::new();
+    workspace.write_config(json!({}));
+    let decision = v3(&workspace, "decision", "control-only");
+    let gateway = v3(&workspace, "gateway", "gated-start");
+    save(
+        &workspace,
+        &json!({"decision":install(None,Some(&decision)),
+        "gateway":install(None,Some(&gateway))}),
     );
-    assert!(!ready.exists());
-    assert!(!workspace.root.join("v2-gateway.starts").exists());
-    let mut failed = Observation::next(&side, &deadline());
-    assert_eq!(failed.read(&deadline()), None);
+    let side = sideband();
+    let (mut command, ready) = update_command(&workspace, &side);
+    let wait = deadline();
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut core = OwnedChild::spawn(command).unwrap();
+    let mut required = Observation::next(&side, &wait);
+    let mut later = Observation::next(&side, &wait);
+    let pid =
+        rustix::process::Pid::from_raw(required.value["pid"].as_i64().unwrap().try_into().unwrap())
+            .unwrap();
+    required.send(b'x', &wait);
+    eventually(
+        &wait,
+        "required process reaped before later handshake",
+        || (rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)).then_some(()),
+    );
+    later.send(b'g', &wait);
+    let first = core.stdout_line(wait).unwrap();
+    assert!(!ready.exists(), "{first:?}");
+    let output = core.wait_until(wait).unwrap();
+    assert!(!output.status.success(), "{output:?}");
 }
 
 fn request(emp: &Emp, key: &str, suffix: &str, wait: &Deadline) -> TcpStream {
@@ -467,7 +589,6 @@ fn m01_api3_disconnect_releases_slots_and_enable_replaces_credentials() {
         (before_headers, mut before, before_gate),
         (during_sse, mut during, during_gate),
     ] = pending;
-    let old_operation = during.value["operation"].clone();
     let before_closed = before_gate.observe_close(wait);
     let during_closed = during_gate.observe_close(wait);
     let mut sse = SseClient::read_head(during_sse, &wait);
@@ -505,7 +626,18 @@ fn m01_api3_disconnect_releases_slots_and_enable_replaces_credentials() {
     }
     finish(held, &wait);
 
+    let held_parent = request(&emp, &key, "/callback", &wait);
+    let held_operation = Observation::next(&side, &wait);
+    let old_operation = held_operation.value["operation"].clone();
+    let (first_frame, tail) = callback_frames();
+    upstream.configure(200, "text/event-stream", first_frame + &tail.unwrap());
+    assert_eq!(
+        private_request(&old, &old["core_bearer"], &old_operation).status,
+        200
+    );
+    assert_callback_arrived(&upstream);
     change(&emp, "gateway", "disable", 200);
+    drop(held_parent);
     assert_eq!(first.read(&deadline()), None);
     assert_eq!(emp.get(&format!("{V3}/probe")).status, 404);
     assert_eq!(

@@ -775,7 +775,138 @@ fn v3_publication_requires_no_api2_installation() {
         assert_eq!(row(&status, "aero")["draining"], false);
         assert_eq!(publish(3).await.unwrap_err(), "module_busy");
         change_module(server, "aero", "uninstall", 200).await;
-        publish(4).await.unwrap();
+        assert_eq!(publish(4).await.unwrap_err(), "module_busy");
+    });
+}
+
+fn seed_installed_api3(root: &Path) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let directory = root.join("state/modules");
+    std::fs::create_dir_all(&directory).unwrap();
+    let manifest = json!({"id":"gateway","module_version":"3.1.0",
+        "host_api":{"major":3,"min_minor":0},"contributions":[]});
+    let binary = std::env::current_exe().unwrap();
+    let binary = binary.to_str().unwrap().replace('\'', "'\\''");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'/api3.pid\nEMP_TEST_API3_HANDSHAKE=registry EMP_TEST_API3_REGISTRY_MANIFEST='{manifest}' exec '{binary}' --exact tests::module_process_contract::module_fixture --nocapture 3>&1 1>&2\n",
+        directory.display(),
+    );
+    let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
+    emp_test_support::write_executable(&directory.join(format!("gateway-{digest}")), &script);
+    let settings = directory.join("modules.json");
+    std::fs::write(
+        &settings,
+        json!({"gateway":{"enabled":false,"versions":{},
+        "artifact":{"digest":"0".repeat(64),"version":"2.0.0"},
+        "previous":{"digest":"1".repeat(64),"version":"1.9.0"},
+        "by_host_api":{"3":{"artifact":{"digest":digest,"version":"3.1.0"}}}}})
+        .to_string(),
+    )
+    .unwrap();
+    settings
+}
+
+#[test]
+fn api3_enable_save_failure_does_not_fall_back_or_fix_protocol() {
+    use std::fs;
+    let dir = fixture_dir().unwrap();
+    let settings = seed_installed_api3(dir.path());
+    with_runtime_fixture(dir, async |server, _| {
+        let registry = &server.state.backend.modules.registry;
+        let parked = settings.with_extension("parked");
+        fs::rename(&settings, &parked).unwrap();
+        fs::create_dir(&settings).unwrap();
+        let failed = change_module(server, "gateway", "enable", 409).await;
+        assert_eq!(failed["error"]["code"], "module_directory_unavailable");
+        assert!(
+            registry
+                .running(emp_modules::Module::Gateway)
+                .protocol
+                .is_none()
+        );
+        let pid = fs::read_to_string(settings.with_file_name("api3.pid")).unwrap();
+        let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+        assert_eq!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH)
+        );
+        fs::remove_dir(&settings).unwrap();
+        fs::rename(&parked, &settings).unwrap();
+        change_module(server, "gateway", "enable", 200).await;
+    });
+}
+
+#[test]
+fn api3_install_save_leaves_other_module_lookups_open() {
+    let dir = fixture_dir().unwrap();
+    seed_installed_api3(dir.path());
+    with_runtime_fixture(dir, async |server, root| {
+        let registry = &server.state.backend.modules.registry;
+        let (process, manifest) = start(root, "other", json!([])).await;
+        registry
+            .publish(manifest, 1, &process, server.local_addr().port(), 32)
+            .unwrap();
+        let (before_save, release) = pause(&registry.probes.before_install_save);
+        let inspect = async {
+            observed(before_save).await;
+            let registry = registry.clone();
+            let lookup = tokio::task::spawn_blocking(move || registry.get("other").is_some());
+            let result = tokio::time::timeout(budget(), lookup).await;
+            release.send(()).unwrap();
+            assert!(
+                result
+                    .expect("other module waited for installation save")
+                    .unwrap()
+            );
+        };
+        tokio::join!(change_module(server, "gateway", "enable", 200), inspect);
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn api3_delayed_exit_notice_does_not_revoke_new_generation() {
+    let dir = fixture_dir().unwrap();
+    seed_installed_api3(dir.path());
+    with_runtime_fixture(dir, async |server, _| {
+        let registry = &server.state.backend.modules.registry;
+        change_module(server, "gateway", "enable", 200).await;
+        let old = registry.get("gateway").unwrap();
+        let (reached, release) = pause(&registry.probes.before_module_revoke);
+        let (done, revoked) = oneshot::channel();
+        *registry.probes.after_module_revoke.lock().unwrap() = Some(Box::new(move || {
+            done.send(()).unwrap();
+        }));
+        change_module(server, "gateway", "disable", 200).await;
+        observed(reached).await;
+        change_module(server, "gateway", "enable", 200).await;
+        let new = registry.get("gateway").unwrap();
+        assert_ne!(new.generation, old.generation);
+        release.send(()).unwrap();
+        observed(revoked).await;
+        assert_eq!(
+            registry.get("gateway").map(|active| active.generation),
+            Some(new.generation)
+        );
+    });
+}
+
+#[test]
+fn api3_core_update_keeps_unselected_api2_artifact_references() {
+    use std::fs;
+    let dir = fixture_dir().unwrap();
+    let settings = seed_installed_api3(dir.path());
+    with_runtime_fixture(dir, async |server, root| {
+        change_module(server, "gateway", "enable", 200).await;
+        let original = fs::read(&settings).unwrap();
+        let modules = server.state.backend.modules.clone();
+        let releases = OneShotUpstream::start_repeated_wire(403, "text/plain", None, 1, vec![]);
+        let updater = test_updater(root, &releases);
+        tokio::task::spawn_blocking(move || modules.prepare_update(&updater, crate::VERSION))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(&settings).unwrap(), original);
     });
 }
 
@@ -891,16 +1022,18 @@ fn team_uninstall_keeps_the_api2_reservation_until_cleanup_finishes() {
         "panel",
         "while read -r line; do :; done",
     );
+    let settings = dir.path().join("state/modules/modules.json");
+    let mut installs: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    installs["team"]["enabled"] = json!(false);
+    fs::write(&settings, installs.to_string()).unwrap();
     seed_team_profile(dir.path(), json!({}));
     with_runtime_fixture(dir, async |server, root| {
         let backend = &server.state.backend;
         let registry = &backend.modules.registry;
         let profile = root.join("state/team-profile.json");
         let original = fs::read(&profile).unwrap();
-        let settings = root.join("state/modules/modules.json");
         let port = server.local_addr().port();
         let key_len = backend.gateway_key.len();
-        change_module(server, "team", "disable", 200).await;
 
         let (paused, resume) = pause(&registry.probes.after_install_save);
         let (process, manifest) = start(
@@ -1045,18 +1178,14 @@ fn corrupt_gateway_store_survives_disable_and_enable() {
 
         change_module(server, "gateway", "uninstall", 200).await;
         let (process, manifest) = start(root, "gateway", json!([])).await;
-        backend
-            .modules
-            .registry
-            .publish(
-                manifest,
-                1,
-                &process,
-                address.port(),
-                backend.gateway_key.len(),
-            )
-            .unwrap();
-        backend.modules.registry.revoke("gateway", 1);
+        let rejected = backend.modules.registry.publish(
+            manifest,
+            1,
+            &process,
+            address.port(),
+            backend.gateway_key.len(),
+        );
+        assert_eq!(rejected.unwrap_err(), "module_busy");
         assert_wire(address, &issue, false, 404).await;
         assert_eq!(fs::read(path).unwrap(), original);
         process.stop().await.unwrap();

@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -90,6 +90,20 @@ impl Install {
         ]
     }
 
+    pub(crate) fn has_v3(&self) -> bool {
+        self.v3().and_then(Artifacts::first).is_some()
+    }
+
+    pub(super) fn v2_candidate_version(&self) -> Option<&str> {
+        self.selected_digest()
+            .map(|_| self.selected_version().unwrap_or(crate::VERSION))
+            .or_else(|| {
+                self.previous
+                    .as_ref()
+                    .map(|artifact| artifact.version.as_str())
+            })
+    }
+
     pub(super) fn v3(&self) -> Option<&Artifacts> {
         self.by_host_api.get("3")
     }
@@ -106,6 +120,12 @@ impl Install {
                     .flatten()
                     .any(|artifact| artifact.digest == digest)
             })
+    }
+}
+
+impl Artifacts {
+    pub(super) fn first(&self) -> Option<&Artifact> {
+        self.artifact.as_ref().or(self.previous.as_ref())
     }
 }
 
@@ -128,8 +148,12 @@ impl Packages {
         Self { root }
     }
 
-    pub(super) fn v3_state_dir(&self, id: &str) -> PathBuf {
-        self.root.join("api3").join(id)
+    pub(super) fn v3_state_dir(&self, id: &str) -> Result<PathBuf, &'static str> {
+        emp_state::filesystem::create_private_subdirectories(
+            &self.root,
+            &Path::new("api3").join(id),
+        )
+        .map_err(|_| "module_directory_unavailable")
     }
 
     pub(super) fn load(&self) -> Result<Option<Installs>, &'static str> {

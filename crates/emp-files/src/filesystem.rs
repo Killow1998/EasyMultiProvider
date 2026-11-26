@@ -144,6 +144,22 @@ pub fn create_private_directory(path: &Path) -> Result<(), FilesystemError> {
     set_private_directory(&candidate).map_err(|_| FilesystemError::ManagedFileUnavailable)
 }
 
+pub fn create_private_subdirectories(
+    root: &Path,
+    relative: &Path,
+) -> Result<PathBuf, FilesystemError> {
+    let mut directory = root.to_owned();
+    create_private_directory(&directory)?;
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(FilesystemError::ManagedFileNotRegular);
+        };
+        directory.push(name);
+        create_private_directory(&directory)?;
+    }
+    Ok(directory)
+}
+
 /// Create a file exclusively with mode 0600 or a protected current-user DACL, then write `data`.
 /// Existing paths are never replaced or followed; partial writes are removed.
 pub fn write_new_private_file(path: &Path, data: &[u8]) -> Result<(), FilesystemError> {
@@ -519,6 +535,31 @@ where
         Err(error) => {
             transaction.rollback().map_err(E::from)?;
             Err(error)
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn private_subdirectories_reject_links_at_ancestor_and_leaf() {
+        for linked in ["api3", "api3/gateway"] {
+            let fixture = emp_test_support::fixture_dir().unwrap();
+            let root = fixture.path().join("modules");
+            let outside = fixture.path().join("outside");
+            let link = root.join(linked);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            fs::create_dir(&outside).unwrap();
+            symlink(&outside, &link).unwrap();
+            assert_eq!(
+                create_private_subdirectories(&root, Path::new("api3/gateway")),
+                Err(FilesystemError::ManagedFileNotRegular),
+                "{linked}",
+            );
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         }
     }
 }

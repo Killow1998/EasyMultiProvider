@@ -24,6 +24,11 @@ pub(crate) struct V3Host {
     generation: AtomicU64,
 }
 
+pub(super) enum StartError {
+    Candidate(&'static str),
+    Host(&'static str),
+}
+
 impl V3Host {
     pub(crate) fn new(
         runtime: Handle,
@@ -52,7 +57,7 @@ impl V3Host {
         record: &Artifacts,
         require_current: bool,
         updated: Option<&Installs>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), StartError> {
         let mut first_error = None;
         for (index, artifact) in [&record.artifact, &record.previous]
             .into_iter()
@@ -60,76 +65,73 @@ impl V3Host {
             .enumerate()
         {
             let Some(artifact) = artifact else { continue };
-            let active = match self.runtime.block_on(async {
-                let path = packages.verified_path(id, &artifact.digest)?;
-                let state_dir = packages.v3_state_dir(id);
-                emp_state::filesystem::create_private_directory(&state_dir)
-                    .map_err(|_| "module_directory_unavailable")?;
-                let (process, manifest) = ModuleProcess::start(
-                    Command::new(path),
-                    &state_dir,
-                    Handlers::default(),
-                    Duration::from_secs(5),
-                    registry.callbacks.get(),
-                )
-                .await
-                .map_err(|_| "incompatible_module")?;
-                if manifest.id() != id {
-                    let _ = process.stop().await;
-                    return Err("incompatible_module");
-                }
-                let artifact = Artifact {
-                    digest: artifact.digest.clone(),
-                    version: manifest.module_version.clone(),
+            let attempt = || {
+                let path = packages
+                    .verified_path(id, &artifact.digest)
+                    .map_err(StartError::Candidate)?;
+                let state_dir = packages.v3_state_dir(id).map_err(StartError::Host)?;
+                let (process, manifest) = self
+                    .runtime
+                    .block_on(ModuleProcess::start(
+                        Command::new(path),
+                        &state_dir,
+                        Handlers::default(),
+                        Duration::from_secs(5),
+                        registry.callbacks.get(),
+                    ))
+                    .map_err(|_| StartError::Candidate("incompatible_module"))?;
+                let version = manifest.module_version.clone();
+                let candidate = (manifest.id() == id).then(|| {
+                    ActiveModule::from_manifest(
+                        manifest,
+                        self.generation.fetch_add(1, Ordering::Relaxed),
+                        &process,
+                        self.public_port,
+                        self.key_len,
+                    )
+                });
+                let mut process = Some(process);
+                let result = match candidate {
+                    Some(Ok(active)) => registry
+                        .configure_v3(
+                            active,
+                            record
+                                .artifact
+                                .as_ref()
+                                .filter(|_| index != 0)
+                                .map(|artifact| artifact.digest.clone()),
+                            |saved, active| {
+                                if let Some(updated) = updated {
+                                    registry.probes.save_install(|| packages.save(updated))?;
+                                    *saved = updated.clone();
+                                }
+                                active.attach(
+                                    Artifact {
+                                        digest: artifact.digest.clone(),
+                                        version,
+                                    },
+                                    process.take().unwrap(),
+                                );
+                                Ok(())
+                            },
+                        )
+                        .map_err(StartError::Host)
+                        .and_then(|active| active.ok_or(StartError::Candidate("module_stopped"))),
+                    _ => Err(StartError::Candidate("incompatible_module")),
                 };
-                let generation = self.generation.fetch_add(1, Ordering::Relaxed);
-                match ActiveModule::from_manifest(
-                    manifest,
-                    generation,
-                    &process,
-                    self.public_port,
-                    self.key_len,
-                ) {
-                    Ok(mut active) => {
-                        active.attach(artifact, process);
-                        Ok(Arc::new(active))
-                    }
-                    Err(_) => {
-                        let _ = process.stop().await;
-                        Err("incompatible_module")
-                    }
+                if let Some(process) = process {
+                    let _ = self.runtime.block_on(process.stop());
                 }
-            }) {
+                result
+            };
+            let active = match attempt() {
                 Ok(active) => active,
-                Err(error) => {
+                Err(StartError::Candidate(error)) => {
                     first_error.get_or_insert(error);
                     continue;
                 }
+                Err(error) => return Err(error),
             };
-            let rolled_back = record
-                .artifact
-                .as_ref()
-                .filter(|_| index != 0)
-                .map(|artifact| artifact.digest.clone());
-            let published = {
-                let mut saved = registry.saved.lock().expect("module settings");
-                registry.configure_v3(&active, rolled_back, || {
-                    if let Some(updated) = updated {
-                        packages.save(updated)?;
-                        *saved = updated.clone();
-                    }
-                    Ok(())
-                })
-            };
-            if let Err(error) = published {
-                let process = active.take_process().expect("installed API3 process");
-                let _ = self.runtime.block_on(process.stop());
-                if error != "module_stopped" {
-                    return Err(error);
-                }
-                first_error.get_or_insert(error);
-                continue;
-            }
             let registry = Arc::downgrade(registry);
             let mut disconnected = active.disconnected.clone();
             let generation = active.generation;
@@ -137,11 +139,16 @@ impl V3Host {
             self.runtime.spawn(async move {
                 let _ = disconnected.wait_for(|closed| *closed).await;
                 if let Some(registry) = registry.upgrade() {
-                    registry.revoke(&id, generation);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        registry.probes.revoke(|| registry.revoke(&id, generation));
+                    })
+                    .await;
                 }
             });
             return Ok(());
         }
-        Err(first_error.unwrap_or("incompatible_module"))
+        Err(StartError::Candidate(
+            first_error.unwrap_or("incompatible_module"),
+        ))
     }
 }

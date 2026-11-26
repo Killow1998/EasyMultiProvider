@@ -39,6 +39,10 @@ mod implementation {
 
         pub(crate) fn after_first_hook(&self) {}
 
+        pub(crate) fn revoke(&self, revoke: impl FnOnce()) {
+            revoke();
+        }
+
         pub(crate) fn publish<T, R>(
             &self,
             lock: &Mutex<T>,
@@ -272,6 +276,8 @@ mod implementation {
         pub(crate) aero_slot_contended: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) changes_contended: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) after_first_hook: Mutex<Option<OutputProbe>>,
+        pub(crate) before_module_revoke: Mutex<Option<OutputProbe>>,
+        pub(crate) after_module_revoke: Mutex<Option<OutputProbe>>,
         pub(crate) publish_probe: Mutex<Option<PublishProbe>>,
     }
 
@@ -306,6 +312,12 @@ mod implementation {
 
         pub(crate) fn after_first_hook(&self) {
             take_probe(&self.after_first_hook);
+        }
+
+        pub(crate) fn revoke(&self, revoke: impl FnOnce()) {
+            take_probe(&self.before_module_revoke);
+            revoke();
+            take_probe(&self.after_module_revoke);
         }
 
         pub(crate) fn publish<T, R>(

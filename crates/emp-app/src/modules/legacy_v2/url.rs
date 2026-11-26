@@ -183,7 +183,7 @@ fn gateway_write_reply(result: std::io::Result<JsonReply>) -> JsonReply {
 }
 
 impl super::runtime::LegacyRuntime {
-    pub(crate) fn panel_entry(&self, v3: bool) -> Option<impl serde::Serialize> {
-        if v3 { None } else { Some(ui::entry(self.0)) }
+    pub(crate) fn panel_entry(&self, v3: bool) -> impl serde::Serialize {
+        ui::entry(self.0, v3)
     }
 }

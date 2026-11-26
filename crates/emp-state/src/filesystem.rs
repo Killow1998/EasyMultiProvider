@@ -1,7 +1,8 @@
 pub use emp_files::filesystem::{
     FileTransaction, FilesystemError, MAX_ENCRYPTED_FILE_BYTES, MAX_TRANSACTION_FILE_BYTES,
-    atomic_write_config, atomic_write_private_state, create_private_directory, read_file_limited,
-    read_to_limit, with_file_transaction, write_catalog_json, write_new_private_file,
+    atomic_write_config, atomic_write_private_state, create_private_directory,
+    create_private_subdirectories, read_file_limited, read_to_limit, with_file_transaction,
+    write_catalog_json, write_new_private_file,
 };
 pub use emp_storage::{MASTER_KEY_ENV, MASTER_KEY_FILE_ENV, VaultStore};
 

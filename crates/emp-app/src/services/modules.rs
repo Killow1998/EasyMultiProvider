@@ -18,6 +18,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
+use v3::StartError;
 
 const MODULE_UPDATE_ROLLED_BACK: &str = "module_update_rolled_back";
 
@@ -92,6 +93,16 @@ impl Modules {
         }
     }
 
+    fn protocol(&self, pinned: Option<Protocol>, install: Option<&Install>) -> Protocol {
+        pinned.unwrap_or_else(|| {
+            if self.v3.is_some() && install.is_some_and(Install::has_v3) {
+                Protocol::V3
+            } else {
+                Protocol::V2
+            }
+        })
+    }
+
     pub(crate) fn status(&self) -> Vec<Value> {
         let (saved, running) = {
             let saved = self.registry.saved.lock().expect("module settings");
@@ -104,19 +115,21 @@ impl Modules {
                 let current = saved.get(&module);
                 let enabled = current.is_some_and(|install| install.enabled);
                 let artifact = runtime.artifact.as_ref();
-                let api3 = current
-                    .and_then(Install::v3)
-                    .and_then(|record| record.artifact.as_ref());
-                let installed_version = artifact
-                    .map(|artifact| artifact.version.as_str())
-                    .or_else(|| {
-                        (!runtime.v3)
-                            .then(|| current.and_then(Install::version))
-                            .flatten()
-                    })
-                    .or_else(|| api3.map(|artifact| artifact.version.as_str()));
-                let pending = if runtime.v3 {
-                    api3.map(|artifact| artifact.digest.as_str())
+                let v3 = self.protocol(runtime.protocol, current) == Protocol::V3;
+                let api3 = current.and_then(Install::v3);
+                let installed_version =
+                    artifact
+                        .map(|artifact| artifact.version.as_str())
+                        .or_else(|| {
+                            if v3 {
+                                api3?.first().map(|artifact| artifact.version.as_str())
+                            } else {
+                                current?.v2_candidate_version()
+                            }
+                        });
+                let pending = if v3 {
+                    api3.and_then(|record| record.artifact.as_ref())
+                        .map(|artifact| artifact.digest.as_str())
                 } else {
                     current.and_then(Install::selected_digest)
                 }
@@ -130,7 +143,7 @@ impl Modules {
                 let error = self
                     .registry_error()
                     .or_else(|| {
-                        (module == Module::Gateway && !runtime.v3)
+                        (module == Module::Gateway && !v3)
                             .then(|| self.gateway_clients.load_error())
                             .flatten()
                     })
@@ -138,7 +151,7 @@ impl Modules {
                     .or(rolled_back.then_some(MODULE_UPDATE_ROLLED_BACK));
                 json!({
                     "id":module,
-                    "ui":legacy_runtime(module.id()).panel_entry(runtime.v3),
+                    "ui":legacy_runtime(module.id()).panel_entry(v3),
                     "version":module.version(),
                     "installed_version":installed_version,
                     "active_version": artifact.map(|artifact| &artifact.version),
@@ -157,26 +170,28 @@ impl Modules {
         if let Some(error) = self.registry_error() {
             return Err(error.into());
         }
-        let installed: Vec<_> = self
+        let saved = self
             .registry
             .saved
             .lock()
-            .map_err(|_| "module_unavailable")?
+            .map_err(|_| "module_unavailable")?;
+        let installed: Vec<_> = saved
             .iter()
-            .map(|(&module, install)| (module, install.version().map(str::to_owned)))
-            .collect();
-        let installed: Vec<_> = installed
-            .into_iter()
-            .filter_map(|(module, saved_version)| {
-                let version = self
-                    .registry
-                    .running(module)
+            .filter_map(|(&module, install)| {
+                let running = self.registry.running(module);
+                if self.protocol(running.protocol, Some(install)) == Protocol::V3 {
+                    return None;
+                }
+                let version = running
                     .runtime
-                    .and_then(|runtime| runtime.artifact().map(|artifact| artifact.version.clone()))
-                    .or(saved_version)?;
-                Some((module, version))
+                    .as_ref()
+                    .and_then(Runtime::artifact)
+                    .map(|artifact| artifact.version.as_str())
+                    .or_else(|| install.version())?;
+                Some((module, version.to_owned()))
             })
             .collect();
+        drop(saved);
         let targets: Vec<_> = installed
             .iter()
             .map(|(module, _)| {
@@ -236,8 +251,8 @@ impl Modules {
         let selection = self.registry.running(module);
         let protocol = selection.protocol;
         let current = selection.runtime;
-        if (protocol == Some(Protocol::V3) || matches!(current, Some(Runtime::V3(_))))
-            && matches!(action, Action::Install | Action::Update)
+        if matches!(action, Action::Install | Action::Update)
+            && self.protocol(protocol, updated.get(&module)) == Protocol::V3
         {
             return Err("module_busy".into());
         }
@@ -307,7 +322,8 @@ impl Modules {
                 Some(&updated),
             ) {
                 Ok(()) => return Ok(()),
-                Err(error)
+                Err(StartError::Host(error)) => return Err(error.into()),
+                Err(StartError::Candidate(error))
                     if protocol == Some(Protocol::V3)
                         || install.start_candidates() == [None, None] =>
                 {
@@ -389,10 +405,13 @@ impl Modules {
             .lock()
             .map_err(|_| UpdateError("module_update_failed"))?
             .clone();
-        if !updated.values().any(|install| install.enabled) {
-            return Ok(());
-        }
+        let mut has_v2 = false;
         for (&module, install) in updated.iter_mut().filter(|(_, install)| install.enabled) {
+            let running = self.registry.running(module);
+            if self.protocol(running.protocol, Some(install)) != Protocol::V2 {
+                continue;
+            }
+            has_v2 = true;
             if install.artifact.as_ref().is_some_and(|artifact| {
                 self.packages
                     .verified_path(module.id(), &artifact.digest)
@@ -405,12 +424,13 @@ impl Modules {
                 .download(module, version, updater, None, None)
                 .map_err(|_| UpdateError("module_update_failed"))?
                 .ok_or(UpdateError("module_update_failed"))?;
-            install.previous = self
-                .registry
-                .running(module)
+            install.previous = running
                 .runtime
                 .and_then(|runtime| runtime.v2().map(|worker| worker.artifact().clone()));
             install.artifact = Some(artifact);
+        }
+        if !has_v2 {
+            return Ok(());
         }
         self.packages
             .save(&updated)
@@ -435,6 +455,10 @@ impl PendingModules {
         let Self { packages, installs } = self;
         let update = startup != Startup::Normal;
         let bundled_transition = startup == Startup::BundledUpdate;
+        let gateway_error = gateway_clients
+            .as_ref()
+            .ok()
+            .and_then(|(clients, _)| clients.load_error());
         let mut registry = ModuleRegistry::default();
         let mut changed =
             installs.as_ref().is_ok_and(|saved| saved.is_none()) || bundled_transition;
@@ -474,13 +498,25 @@ impl PendingModules {
                     require_v3 || require_selected,
                     None,
                 ) {
-                    Ok(()) => continue,
-                    Err(error) if require_v3 => return Err(std::io::Error::other(error).into()),
-                    Err(error) if !require_selected && selected.is_none() && previous.is_none() => {
-                        registry.clear(module, Some(error));
+                    Ok(()) => {
+                        if require_v3 || require_selected {
+                            registry.require_at_startup(module);
+                        }
                         continue;
                     }
-                    Err(_) => {}
+                    Err(error) => {
+                        let (host, error) = match error {
+                            StartError::Candidate(error) => (false, error),
+                            StartError::Host(error) => (true, error),
+                        };
+                        if require_v3 || (require_selected && host) {
+                            return Err(std::io::Error::other(error).into());
+                        }
+                        if host || (!require_selected && selected.is_none() && previous.is_none()) {
+                            registry.clear(module, Some(error));
+                            continue;
+                        }
+                    }
                 }
             }
             let candidates = [selected, previous.filter(|_| !require_selected)];
@@ -511,6 +547,9 @@ impl PendingModules {
                 .lock()
                 .expect("module runtime")
                 .configure_v2(module, Some(worker), rolled_back_from);
+            if require_selected && (module != Module::Gateway || gateway_error.is_none()) {
+                registry.require_at_startup(module);
+            }
         }
         if changed && let Err(error) = packages.save(&saved) {
             if update {
@@ -528,7 +567,7 @@ impl PendingModules {
             v3,
             changes: Mutex::new(()),
         };
-        if let Some(error) = modules.gateway_clients.load_error()
+        if let Some(error) = gateway_error
             && modules.registry.running(Module::Gateway).protocol != Some(Protocol::V3)
         {
             modules.mark_unavailable(Module::Gateway, error);

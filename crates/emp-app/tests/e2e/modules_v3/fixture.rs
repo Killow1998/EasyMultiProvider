@@ -22,6 +22,7 @@ const MODE: &str = "EMP_M01_MODE";
 const ID: &str = "EMP_M01_MODULE_ID";
 const VERSION: &str = "3.1.0";
 const MODULE_TEST: &str = "e2e::modules_v3::fixture::child_process";
+pub(super) const DEVICE_TOKEN: &str = "emp-client-m01";
 pub(super) const CALLBACK_BODY: &[u8] =
     br#"{"model":"responses/model","input":"M01 callback","stream":true}"#;
 
@@ -92,9 +93,25 @@ pub(super) fn v2(workspace: &Workspace, id: &str, stopped_first: bool) -> Value 
     let hello = json!({"module":id,"version":env!("CARGO_PKG_VERSION"),"module_version":"2.0.0",
         "protocol":1,"host_api":2});
     let panel = json!({"value":"export const protocol = 2;"});
-    let plan = json!({"value":{"Err":"provider_required"}});
+    let decision = json!({"value":{"Ok":{"provider":"responses","protocol":"systemone",
+        "model":{"default":"m01-decision-model"},"headers":[]}}});
+    let unchosen = json!({"value":{"Err":"provider_required"}});
+    let caller = json!({"value":{"id":"retained","name":"Retained device"}});
+    let digest = format!("{:x}", Sha256::digest(DEVICE_TOKEN));
     let script = format!(
-        "#!/bin/sh\n{guard}printf '%s\\n' \"$$\" >> {mark}\nprintf '%s\\n' '{hello}'\nwhile read -r line; do case \"$line\" in *'\"command\":\"decision\"'*) printf '%s\\n' '{plan}';; *) printf '%s\\n' '{panel}';; esac; done\n"
+        r#"#!/bin/sh
+{guard}printf '%s\n' "$$" >> {mark}
+printf '%s\n' '{hello}'
+while IFS= read -r line; do
+    case "$line" in
+        *'"command":"read_panel"'*) printf '%s\n' '{panel}' ;;
+        *'"command":"decision"'*'"default_service":null,"override_service":null'*) printf '%s\n' '{unchosen}' ;;
+        *'"command":"decision"'*'"operation":"plan"'*) printf '%s\n' '{decision}' ;;
+        *'"command":"gateway"'*'"operation":"identify"'*'"digest":"{digest}"'*'"id":"retained"'*) printf '%s\n' '{caller}' ;;
+        *) printf '%s\n' '{{"value":null,"error":"invalid_module_command"}}' ;;
+    esac
+done
+"#
     );
     store(workspace, id, &script, "2.0.0")
 }
@@ -164,6 +181,9 @@ fn child_process() {
         }}).to_string();
         let started = json!({"pid":std::process::id(),"initialize":initialize});
         ready.write_all(format!("{started}\n").as_bytes()).await.unwrap();
+        if mode == "gated-start" {
+            assert_eq!(ready.read_u8().await.unwrap(), b'g');
+        }
         write!(output, "Content-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
         output.flush().unwrap();
         let mut tasks = JoinSet::new();

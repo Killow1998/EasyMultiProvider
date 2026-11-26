@@ -18,7 +18,7 @@ struct Toolbar {
     icon: &'static str,
 }
 
-pub(super) fn entry(module: Module) -> Entry {
+pub(super) fn entry(module: Module, v3: bool) -> Entry {
     let (copy_key, icon, toolbar, factory) = match module {
         Module::Decision => (
             "modules.decision_api",
@@ -69,8 +69,8 @@ pub(super) fn entry(module: Module) -> Entry {
     Entry {
         copy_key,
         icon,
-        toolbar,
-        factory,
-        model_editor: module == Module::Aero,
+        toolbar: toolbar.filter(|_| !v3),
+        factory: factory.filter(|_| !v3),
+        model_editor: module == Module::Aero && !v3,
     }
 }
