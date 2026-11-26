@@ -356,11 +356,19 @@ fn m01_api2_versions_drive_status_and_release_offers_only_for_ids_without_v3_rec
 }
 
 fn request(emp: &Emp, key: &str, suffix: &str, wait: &Deadline) -> TcpStream {
-    let socket = wait.connect(([127, 0, 0, 1], emp.port).into()).unwrap();
+    try_request(emp, key, suffix, wait).unwrap()
+}
+
+fn try_request(emp: &Emp, key: &str, suffix: &str, wait: &Deadline) -> io::Result<TcpStream> {
+    let socket = wait.connect(([127, 0, 0, 1], emp.port).into())?;
     let method = if suffix == "/stream" { "GET" } else { "POST" };
     let mut io = wait.io(&socket);
-    write!(io, "{method} {V3}{suffix} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: {key}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", emp.port).unwrap();
-    socket
+    write!(
+        io,
+        "{method} {V3}{suffix} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: {key}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        emp.port
+    )?;
+    Ok(socket)
 }
 
 fn public_key(workspace: &Workspace) -> String {
@@ -526,12 +534,22 @@ fn m01_api3_disconnect_releases_slots_and_enable_replaces_credentials() {
             &wait,
             "cancelled parent released its public connection slot",
             || {
-                let attempt = request(&emp, &key, "/stream", &wait);
-                match wait.io(&attempt).peek(&mut [0]) {
-                    Ok(0) => None,
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => None,
+                let attempt = try_request(&emp, &key, "/stream", &wait);
+                match attempt.and_then(|attempt| {
+                    let read = wait.io(&attempt).peek(&mut [0])?;
+                    Ok((read, attempt))
+                }) {
+                    Ok((0, _)) => None,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                        ) =>
+                    {
+                        None
+                    }
                     Err(error) => panic!("public slot probe: {error}"),
-                    Ok(_) => Some(attempt),
+                    Ok((_, attempt)) => Some(attempt),
                 }
             },
         );
