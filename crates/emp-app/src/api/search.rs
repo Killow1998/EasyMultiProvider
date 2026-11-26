@@ -35,6 +35,7 @@ pub(crate) fn execute(request: Request<'_>, body: Value, state: &ServerState) ->
     let credentials = native_subscription_headers(&state.backend.codex.auth_path)
         .map(|headers| (headers, None))
         .or_else(|| {
+            let scan = team.subscription_scan();
             config["accounts"]
                 .as_array()
                 .expect("normalized accounts")
@@ -42,8 +43,8 @@ pub(crate) fn execute(request: Request<'_>, body: Value, state: &ServerState) ->
                 .filter(|account| account["enabled"] != false)
                 .find_map(|account| {
                     let id = account["id"].as_str().expect("normalized account ID");
-                    let source = team.subscription_source(id, account);
-                    if team.subscription_access(&source).is_err() {
+                    let source = scan.source(id, account);
+                    if scan.access(&source).is_err() {
                         denied = true;
                         return None;
                     }

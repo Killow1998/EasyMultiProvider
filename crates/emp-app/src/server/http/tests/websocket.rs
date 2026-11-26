@@ -470,7 +470,11 @@ fn slow_device_revalidation_leaves_other_websockets_responsive() {
                     "slow device",
                     None,
                     &state.backend.configuration.vault,
-                    &state.backend.modules,
+                    &state
+                        .backend
+                        .modules
+                        .v2(emp_modules::Module::Gateway)
+                        .unwrap(),
                 )
                 .unwrap(),
         )

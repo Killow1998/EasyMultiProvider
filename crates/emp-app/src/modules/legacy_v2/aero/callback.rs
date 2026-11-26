@@ -1,11 +1,11 @@
-use super::CallbackLease;
+use super::{super::runtime::V2Handle, CallbackLease, http::RelayError};
 use crate::{
     app::ServerState,
     http::{
         auth::same_origin,
         request::{Request, RequestMethod},
     },
-    modules::identity::CallerDelegation,
+    modules::{identity::CallerDelegation, registry::Runtime},
     services::observation::request::RequestObservation,
 };
 use emp_modules::Module;
@@ -43,7 +43,12 @@ fn aero_delegation_key<'a>(
     request.header("Authorization")?.strip_prefix("Bearer ")
 }
 
-impl AeroCallback<'_> {
+pub(crate) struct AeroRoute<'a> {
+    pub(super) state: &'a ServerState,
+    pub(super) selected: Option<(V2Handle, Value)>,
+}
+
+impl<'a> AeroCallback<'a> {
     pub(crate) fn callback_head(&self, peer: IpAddr) -> Option<OwnedSemaphorePermit> {
         let callers = &self.0.backend.aero_callers;
         if peer.is_loopback() && callers.classifies_callbacks() {
@@ -77,17 +82,33 @@ impl AeroCallback<'_> {
         self.0.backend.aero_callers.identify(key)
     }
 
-    pub(crate) fn selected_config(&self, body: &Value) -> Option<Value> {
+    pub(crate) fn route(&self, body: &Value) -> Option<AeroRoute<'a>> {
         let model = body["model"]
             .as_str()
             .filter(|model| model.starts_with("aero/"))?;
-        let config = self.0.backend.configuration.snapshot().ok()?;
+        let state = self.0;
+        let modules = &state.backend.modules;
+        let slot = modules.registry.running(Module::Aero);
+        if matches!(slot.runtime, Some(Runtime::V3(_))) {
+            return None;
+        }
+        let config = state.backend.configuration.snapshot().ok()?;
         super::profile(&config, model)?;
-        Some(config)
+        Some(AeroRoute {
+            state,
+            selected: modules
+                .v2_in(Module::Aero, slot)
+                .map(|worker| (worker, config)),
+        })
     }
+}
 
-    pub(crate) fn prewarm_enabled(&self, observation: &mut RequestObservation) -> bool {
+impl AeroRoute<'_> {
+    pub(crate) fn prewarm_error(&self, observation: &mut RequestObservation) -> Option<Value> {
         observation.delegated_route("aero");
-        self.0.backend.modules.legacy_active(Module::Aero)
+        self.selected.is_none().then(|| {
+            let (status, code, message) = RelayError::DISABLED;
+            crate::api::emp_websocket_error(status, code, message)
+        })
     }
 }

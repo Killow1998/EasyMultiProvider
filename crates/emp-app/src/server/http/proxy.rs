@@ -248,7 +248,10 @@ impl RequestAccess {
         state: &ServerState,
         work: Option<&Arc<RequestPermit>>,
     ) -> Result<Self, EntryError> {
-        legacy_url(state).require(request.raw_path())?;
+        let legacy = legacy_url(state);
+        if let Some(module) = legacy.required_module(request.raw_path()) {
+            legacy.require(module)?;
+        }
         Self::permit(request, state, work)
     }
 
@@ -295,14 +298,17 @@ impl FromRequestParts<Arc<ServerState>> for RequestAccess {
             .extensions
             .get::<AdmittedCallback>()
             .and_then(|call| call.work.as_ref());
-        if !legacy_url(state).has_worker_gate(request.raw_path()) {
+        let Some(module) = legacy_url(state).required_module(request.raw_path()) else {
             return Self::permit(request, state, work);
-        }
+        };
         let raw = raw.clone();
         let state = state.clone();
-        run_blocking(move || Self::require(raw.request(), &state, None))
-            .await
-            .map_err(|_| EntryError::internal())?
+        run_blocking(move || {
+            legacy_url(&state).require(module)?;
+            Self::permit(raw.request(), &state, None)
+        })
+        .await
+        .map_err(|_| EntryError::internal())?
     }
 }
 

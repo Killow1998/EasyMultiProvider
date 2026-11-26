@@ -22,11 +22,11 @@ pub(super) fn resolve(
         .as_array()?
         .iter()
         .find(|group| group["id"] == requested)?;
-    if !state.backend.modules.legacy_active(Module::Aggregate) {
+    let Some(worker) = state.backend.modules.v2(Module::Aggregate) else {
         return Some(Err(RouteResolutionError::ProviderUnavailable(format!(
             "{requested}: Aggregate Routing is disabled"
         ))));
-    }
+    };
     Some((|| {
         let unavailable = || RouteResolutionError::ProviderUnavailable(requested.into());
         let header = |name: &str| {
@@ -155,15 +155,10 @@ pub(super) fn resolve(
             });
             routes.push((route, owner));
         }
-        let plan: BindingPlan = state
-            .backend
-            .modules
-            .call_typed(
-                Module::Aggregate,
-                Command::Aggregate {
-                    request: Request { policy, candidates },
-                },
-            )
+        let plan: BindingPlan = worker
+            .call_typed(Command::Aggregate {
+                request: Request { policy, candidates },
+            })
             .map_err(|error| {
                 if error == "mixed_subscription_plans" {
                     RouteResolutionError::ProviderUnavailable(format!(

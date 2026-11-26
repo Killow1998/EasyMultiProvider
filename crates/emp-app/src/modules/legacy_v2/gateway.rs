@@ -1,11 +1,12 @@
 //! Named API callers with retrievable vault-encrypted credentials.
+use super::runtime::V2Handle;
 use emp_modules::gateway::{CreatePlan, RemovePlan, ReplacePlan, Request};
-use emp_modules::{Command, GatewayIdentity, Module};
+use emp_modules::{Command, GatewayIdentity};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{io, path::PathBuf, sync::Mutex};
 
-use crate::{modules::identity::Caller, services::modules::Modules};
+use crate::modules::identity::Caller;
 
 #[derive(Serialize)]
 struct ListedClient {
@@ -124,7 +125,7 @@ impl GatewayClients {
         !self.clients.lock().expect("gateway clients").is_empty()
     }
 
-    pub(crate) fn identify(&self, key: &str, modules: &Modules) -> Option<Caller> {
+    pub(crate) fn identify(&self, key: &str, worker: &V2Handle) -> Option<Caller> {
         self.hooks.before_identify();
         let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
         let clients = self.clients.lock().ok()?;
@@ -136,7 +137,10 @@ impl GatewayClients {
                 digest: client.digest.clone(),
             })
             .collect();
-        call(modules, Request::Identify { digest, candidates })
+        worker
+            .call_typed(Command::Gateway {
+                request: Request::Identify { digest, candidates },
+            })
             .ok()
             .flatten()
     }
@@ -172,8 +176,8 @@ impl GatewayClients {
         name: &str,
         replace: Option<&str>,
         vault: &emp_state::VaultStore,
-        modules: &Modules,
-    ) -> io::Result<impl Serialize> {
+        worker: &V2Handle,
+    ) -> io::Result<impl Serialize + use<>> {
         let mut clients = self
             .clients
             .lock()
@@ -181,7 +185,7 @@ impl GatewayClients {
         let mut updated = clients.clone();
         let index = if let Some(id) = replace {
             let plan: ReplacePlan = call(
-                modules,
+                worker,
                 Request::Replace {
                     id: id.into(),
                     device_ids: device_ids(&clients),
@@ -189,7 +193,7 @@ impl GatewayClients {
             )?;
             plan.index
         } else {
-            let plan: CreatePlan = call(modules, Request::Create { name: name.into() })?;
+            let plan: CreatePlan = call(worker, Request::Create { name: name.into() })?;
             updated.push(Client {
                 id: crate::util::random_hex(16).map_err(io::Error::other)?,
                 name: plan.name,
@@ -221,14 +225,14 @@ impl GatewayClients {
         &self,
         id: &str,
         vault: &emp_state::VaultStore,
-        modules: &Modules,
+        worker: &V2Handle,
     ) -> io::Result<()> {
         let mut clients = self
             .clients
             .lock()
             .map_err(|_| io::Error::other("gateway clients"))?;
         let plan: RemovePlan = call(
-            modules,
+            worker,
             Request::Remove {
                 id: id.into(),
                 device_ids: device_ids(&clients),
@@ -292,9 +296,9 @@ fn device_ids(clients: &[Client]) -> Vec<String> {
     clients.iter().map(|client| client.id.clone()).collect()
 }
 
-fn call<T: DeserializeOwned>(modules: &Modules, request: Request) -> io::Result<T> {
-    modules
-        .call_typed(Module::Gateway, Command::Gateway { request })
+fn call<T: DeserializeOwned>(worker: &V2Handle, request: Request) -> io::Result<T> {
+    worker
+        .call_typed(Command::Gateway { request })
         .map_err(|error| {
             let message = match error.as_str() {
                 "invalid_device_name" => "Caller name must contain 1–64 characters",

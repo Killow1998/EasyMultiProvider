@@ -11,7 +11,7 @@ use std::time::Instant;
 mod execution;
 mod performance;
 mod recording;
-use recording::{CompletionServices, finish_request};
+use recording::finish_request;
 
 #[cfg(all(test, feature = "hotpath"))]
 pub(crate) fn profile_request_bytes(body: &Value) -> usize {
@@ -19,7 +19,7 @@ pub(crate) fn profile_request_bytes(body: &Value) -> usize {
 }
 
 pub(crate) struct RequestGuard<'a> {
-    services: CompletionServices<'a>,
+    state: &'a ServerState,
     pending: Option<PendingRequest>,
     route_activity: Option<RequestActivity<'a>>,
 }
@@ -86,7 +86,7 @@ impl<'a> RequestGuard<'a> {
         if route.provider_id == "codex-native" {
             let scope = native_account
                 .and_then(|identity| {
-                    crate::modules::legacy_policy(self.services.state).native_usage_scope(identity)
+                    crate::modules::legacy_policy(self.state).native_usage_scope(identity)
                 })
                 .unwrap_or(Value::Null);
             self.pending_mut().event["team_usage"] = scope;
@@ -114,16 +114,6 @@ impl<'a> RequestGuard<'a> {
         owner: Option<&str>,
         operation: &str,
     ) -> Self {
-        let backend = &state.backend;
-        let services = CompletionServices {
-            activity: &backend.activity,
-            auto_review: &backend.auto_review,
-            diagnostics: &backend.diagnostics,
-            events: &backend.management_events,
-            memory: &backend.memory_status,
-            state,
-            usage: &backend.usage,
-        };
         let memory_kind = request_facts::memory_kind(body, incoming);
         let operation = if operation == "responses" && body["generate"] == false {
             "prewarm"
@@ -137,7 +127,8 @@ impl<'a> RequestGuard<'a> {
             operation
         };
         if operation == "responses" {
-            backend
+            state
+                .backend
                 .transport
                 .image_routes
                 .remember(route, body, incoming);
@@ -224,8 +215,12 @@ impl<'a> RequestGuard<'a> {
             .get("name")
             .cloned()
             .unwrap_or(Value::Null);
-        let record = schema::route_record(&event, &services.diagnostics.journal);
-        if let Some(prior) = services.diagnostics.continuation_recovery_from(&record) {
+        let record = schema::route_record(&event, &state.backend.diagnostics.journal);
+        if let Some(prior) = state
+            .backend
+            .diagnostics
+            .continuation_recovery_from(&record)
+        {
             event["continuation_recovery_from"] = json!(prior);
         }
         let started_event = if operation == "prewarm" {
@@ -233,7 +228,7 @@ impl<'a> RequestGuard<'a> {
         } else {
             "model_operation_started"
         };
-        services.diagnostics.journal.event("info", started_event, &json!({
+        state.backend.diagnostics.journal.event("info", started_event, &json!({
             "request_id":record["request_id"], "protocol":record["protocol"], "transport":record["transport"],
             "provider_id":record["provider_id"], "model_id":record["model_id"], "route":operation,
         }));
@@ -254,7 +249,7 @@ impl<'a> RequestGuard<'a> {
             prewarm_cancellation: None,
         };
         Self {
-            services,
+            state,
             pending: Some(pending),
             route_activity: None,
         }
@@ -263,7 +258,7 @@ impl<'a> RequestGuard<'a> {
     pub(crate) fn track_route(&mut self) {
         let identity = self.pending_mut().identity.clone();
         self.route_activity = Some(RequestActivity::Route(
-            self.services.activity.begin(identity),
+            self.state.backend.activity.begin(identity),
         ));
         self.publish_active();
     }
@@ -271,7 +266,7 @@ impl<'a> RequestGuard<'a> {
     pub(super) fn track_history_route(&mut self, batch: &mut Option<Arc<ActivityGuard<'a>>>) {
         let guard = batch.get_or_insert_with(|| {
             let identity = self.pending_mut().identity.clone();
-            Arc::new(self.services.activity.begin(identity))
+            Arc::new(self.state.backend.activity.begin(identity))
         });
         self.route_activity = Some(RequestActivity::History(Arc::clone(guard)));
         self.publish_active();
@@ -371,7 +366,7 @@ impl<'a> RequestGuard<'a> {
     }
 
     pub(crate) fn router_error(&mut self, error: &emp_router::RouterError) {
-        let journal = &self.services.diagnostics.journal;
+        let journal = &self.state.backend.diagnostics.journal;
         let pending = self.pending_mut();
         pending.event["error_origin"] = json!(crate::services::error_origin::router(error));
         pending.status(error.status(), error.error_class().as_str());
@@ -383,7 +378,7 @@ impl<'a> RequestGuard<'a> {
     }
 
     pub(crate) fn native_error(&mut self, error: &emp_router::native_http::NativeHttpError) {
-        let journal = &self.services.diagnostics.journal;
+        let journal = &self.state.backend.diagnostics.journal;
         let pending = self.pending_mut();
         pending.event["error_origin"] = error.body["error"]["origin"].clone();
         pending.status(
@@ -427,7 +422,8 @@ impl<'a> RequestGuard<'a> {
             pending.prewarm_cancellation = Some(cancellation);
         }
         let event = cancellation.event(&pending.event["request_id"]);
-        self.services
+        self.state
+            .backend
             .diagnostics
             .journal
             .event("info", "model_request_cancelled", &event);
@@ -455,7 +451,7 @@ impl<'a> RequestGuard<'a> {
 
     pub(crate) fn finish(&mut self) {
         if let Some(pending) = self.pending.take() {
-            tokio::task::block_in_place(|| finish_request(&self.services, pending.freeze()));
+            tokio::task::block_in_place(|| finish_request(self.state, pending.freeze()));
         }
     }
 }

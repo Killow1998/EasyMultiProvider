@@ -551,7 +551,7 @@ fn update_module_and_gateway_reads_keep_json_and_auth() {
             "Parity device",
             None,
             &backend.configuration.vault,
-            &backend.modules,
+            &backend.modules.v2(emp_modules::Module::Gateway).unwrap(),
         )
         .unwrap();
     let device = serde_json::to_value(device).unwrap();
@@ -702,7 +702,7 @@ fn install_panel_fixture(
 }
 
 #[cfg(unix)]
-fn install_worker_fixture(
+pub(crate) fn install_worker_fixture(
     directory: &std::path::Path,
     module: emp_modules::Module,
     panel: &str,

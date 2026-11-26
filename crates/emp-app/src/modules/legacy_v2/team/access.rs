@@ -1,4 +1,5 @@
 use super::super::policy::LegacyPolicy;
+use super::super::runtime::V2Handle;
 use super::{
     Imported, Result, Session, Store, TeamState, can_migrate, subscriptions, transport::request,
 };
@@ -114,11 +115,12 @@ impl TeamState {
         state: &ServerState,
         provider: &'a str,
         account: &Value,
+        team: Option<&V2Handle>,
     ) -> Cow<'a, str> {
         if let Some(source) = account["_emp_shared_source"].as_str() {
             return Cow::Owned(source.to_owned());
         }
-        self.matching_subscription(state, provider, account)
+        team.and_then(|team| self.matching_subscription(state, provider, account, team))
             .map_or(Cow::Borrowed(provider), |(id, _, _)| Cow::Owned(id))
     }
 
@@ -127,10 +129,9 @@ impl TeamState {
         state: &ServerState,
         provider: &str,
         account: &Value,
+        _team: &V2Handle,
     ) -> Option<(String, Option<i64>, Value)> {
-        if account["workspace_shared"] == true
-            || (account.is_null() && provider != "codex-native")
-            || !state.backend.modules.legacy_active(Module::Team)
+        if account["workspace_shared"] == true || (account.is_null() && provider != "codex-native")
         {
             return None;
         }
@@ -163,13 +164,14 @@ impl TeamState {
         if route.provider.value().get("implicit_native") == Some(&Value::Bool(true)) {
             return Ok(());
         }
-        let active = state.backend.modules.legacy_active(Module::Team);
+        let team = state.backend.modules.v2(Module::Team);
+        let active = team.is_some();
         let account = route
             .provider
             .value()
             .get("account")
             .unwrap_or(&Value::Null);
-        let source = self.subscription_source(state, &route.provider_id, account);
+        let source = self.subscription_source(state, &route.provider_id, account, team.as_ref());
         self.check_route(&source, active, tier)?;
         if active
             && tier.is_some()
@@ -262,8 +264,12 @@ impl LegacyPolicy<'_> {
             return None;
         }
         let id = account["id"].as_str()?;
-        let (source, shared_expiry, private_auth) =
-            team.matching_subscription(state, id, account)?;
+        let (source, shared_expiry, private_auth) = team.matching_subscription(
+            state,
+            id,
+            account,
+            &state.backend.modules.v2(Module::Team)?,
+        )?;
         if team.check_route(&source, true, None).is_err() {
             return None;
         }
@@ -316,12 +322,12 @@ impl LegacyPolicy<'_> {
     pub(crate) fn usage_scope(&self, route: &emp_domain::ResolvedRoute) -> Option<Value> {
         let state = self.0;
         let team = &state.backend.team;
-        if route.provider_id == "codex-native" || !state.backend.modules.legacy_active(Module::Team)
-        {
+        if route.provider_id == "codex-native" {
             return None;
         }
+        let worker = state.backend.modules.v2(Module::Team)?;
         let account = route.provider.value().get("account")?;
-        let provider = team.subscription_source(state, &route.provider_id, account);
+        let provider = team.subscription_source(state, &route.provider_id, account, Some(&worker));
         if !team.shared_subscription(&provider) {
             let identity =
                 subscriptions::stored_identity(&state.backend.configuration.vault, account)?;

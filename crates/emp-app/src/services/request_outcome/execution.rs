@@ -23,7 +23,7 @@ impl RequestGuard<'_> {
         }
     }
     pub(crate) fn dispatch(&mut self) {
-        let journal = &self.services.diagnostics.journal;
+        let journal = &self.state.backend.diagnostics.journal;
         let pending = self.pending_mut();
         pending.event["attempts"] = json!(
             pending.event["attempts"]
@@ -108,7 +108,7 @@ impl RequestGuard<'_> {
             Some(delay),
             error.retry_after_seconds(),
         );
-        let journal = &self.services.diagnostics.journal;
+        let journal = &self.state.backend.diagnostics.journal;
         crate::services::observation::retry_scheduled(
             journal,
             &self.pending_mut().event["request_id"],
@@ -130,7 +130,7 @@ impl RequestGuard<'_> {
         if decision.retry {
             self.retry_fact(reason, decision.status, None, None);
         }
-        let journal = &self.services.diagnostics.journal;
+        let journal = &self.state.backend.diagnostics.journal;
         journal.event(
             "info",
             "native_retry_decision",

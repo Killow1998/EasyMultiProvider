@@ -11,10 +11,20 @@ use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
 
 pub(super) fn policy<T: DeserializeOwned>(state: &ServerState, request: Request) -> Result<T> {
-    state
+    let worker = state
         .backend
         .modules
-        .call_typed(Module::Team, Command::Team { request })
+        .v2(Module::Team)
+        .ok_or_else(|| Failure(400, "module_disabled".into()))?;
+    policy_v2(&worker, request)
+}
+
+pub(super) fn policy_v2<T: DeserializeOwned>(
+    worker: &super::super::runtime::V2Handle,
+    request: Request,
+) -> Result<T> {
+    worker
+        .call_typed(Command::Team { request })
         .map_err(|error| {
             let status = match error.as_str() {
                 "workspace_login_required" => 401,

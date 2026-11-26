@@ -1,5 +1,6 @@
 use super::{
     aero, aggregate,
+    runtime::V2Handle,
     team::{Failure, RequestDenied, TeamState},
 };
 use crate::{
@@ -18,19 +19,17 @@ pub(crate) fn legacy_policy(state: &ServerState) -> LegacyPolicy<'_> {
     LegacyPolicy(state)
 }
 
-impl LegacyPolicy<'_> {
+impl<'state> LegacyPolicy<'state> {
     pub(crate) fn gateway_identity(&self, token: &str) -> Option<Caller> {
         let backend = &self.0.backend;
-        if !backend.modules.legacy_active(Module::Gateway) {
-            return None;
-        }
+        let worker = backend.modules.v2(Module::Gateway)?;
         if constant_time_eq(token.as_bytes(), backend.gateway_key.as_bytes()) {
             Some(Caller {
                 id: "shared".into(),
                 name: String::new(),
             })
         } else {
-            backend.gateway_clients.identify(token, &backend.modules)
+            backend.gateway_clients.identify(token, &worker)
         }
     }
 
@@ -58,8 +57,8 @@ impl LegacyPolicy<'_> {
     }
 
     pub(crate) fn augment_catalog(&self, config: &Value, catalog: &mut Value) {
-        if self.0.backend.modules.legacy_active(Module::Aero) {
-            aero::augment_catalog(config, catalog);
+        if let Some(worker) = self.0.backend.modules.v2(Module::Aero) {
+            aero::augment_catalog(&worker, config, catalog);
         }
     }
 
@@ -95,12 +94,12 @@ impl LegacyPolicy<'_> {
     }
 
     pub(crate) fn augment_public(&self, config: &Value, public: &mut Value) {
-        if self.0.backend.modules.legacy_active(Module::Aero) {
+        if let Some(worker) = self.0.backend.modules.v2(Module::Aero) {
             public["aero_profiles"] = config
                 .get("aero_profiles")
                 .cloned()
                 .unwrap_or(serde_json::json!([]));
-            aero::augment_public(config, public);
+            aero::augment_public(&worker, config, public);
         }
     }
 
@@ -112,10 +111,13 @@ impl LegacyPolicy<'_> {
         if current["aero_profiles"] == updated["aero_profiles"] {
             return Ok(());
         }
-        if !self.0.backend.modules.legacy_active(Module::Aero) {
-            return Err("module_disabled".into());
-        }
-        aero::validate_update(current, updated, || {
+        let worker = self
+            .0
+            .backend
+            .modules
+            .v2(Module::Aero)
+            .ok_or("module_disabled")?;
+        aero::validate_update(&worker, current, updated, || {
             crate::services::catalog::source_catalog(self.0, updated)
         })
     }
@@ -124,22 +126,23 @@ impl LegacyPolicy<'_> {
         self.0.backend.modules.legacy_active(Module::Team)
     }
 
+    pub(crate) fn subscription_scan(&self) -> SubscriptionScan<'state> {
+        SubscriptionScan {
+            state: self.0,
+            team: self.0.backend.modules.v2(Module::Team),
+        }
+    }
+
     pub(crate) fn subscription_source<'a>(
         &self,
         provider: &'a str,
         account: &Value,
     ) -> std::borrow::Cow<'a, str> {
-        self.0
-            .backend
-            .team
-            .subscription_source(self.0, provider, account)
+        self.subscription_scan().source(provider, account)
     }
 
     pub(crate) fn subscription_access(&self, provider: &str) -> Result<(), RequestDenied> {
-        self.0
-            .backend
-            .team
-            .check_route(provider, self.team_active(), None)
+        self.subscription_scan().access(provider)
     }
 
     pub(crate) fn shared_subscription(&self, provider: &str) -> bool {
@@ -215,5 +218,32 @@ impl LegacyPolicy<'_> {
                 event["error_class"].as_str().unwrap_or_default(),
             );
         }
+    }
+}
+
+pub(crate) struct SubscriptionScan<'a> {
+    state: &'a ServerState,
+    team: Option<V2Handle>,
+}
+
+impl SubscriptionScan<'_> {
+    pub(crate) fn source<'a>(
+        &self,
+        provider: &'a str,
+        account: &Value,
+    ) -> std::borrow::Cow<'a, str> {
+        self.state.backend.team.subscription_source(
+            self.state,
+            provider,
+            account,
+            self.team.as_ref(),
+        )
+    }
+
+    pub(crate) fn access(&self, provider: &str) -> Result<(), RequestDenied> {
+        self.state
+            .backend
+            .team
+            .check_route(provider, self.team.is_some(), None)
     }
 }

@@ -1,4 +1,4 @@
-use super::{profile as route_profile, route_name};
+use super::{super::runtime::V2Handle, profile as route_profile, route_name};
 use serde_json::{Value, json};
 
 fn role_models<'a>(profile: &Value, models: &'a Value, key: &str) -> Option<[&'a Value; 2]> {
@@ -13,7 +13,11 @@ fn role_models<'a>(profile: &Value, models: &'a Value, key: &str) -> Option<[&'a
     ])
 }
 
-pub(in crate::modules::legacy_v2) fn augment_catalog(config: &Value, catalog: &mut Value) {
+pub(in crate::modules::legacy_v2) fn augment_catalog(
+    _worker: &V2Handle,
+    config: &Value,
+    catalog: &mut Value,
+) {
     for profile in config["aero_profiles"].as_array().into_iter().flatten() {
         let route = route_name(profile);
         if route_profile(config, &route).is_none() {
@@ -60,7 +64,11 @@ pub(in crate::modules::legacy_v2) fn augment_catalog(config: &Value, catalog: &m
     }
 }
 
-pub(in crate::modules::legacy_v2) fn augment_public(config: &Value, public: &mut Value) {
+pub(in crate::modules::legacy_v2) fn augment_public(
+    _worker: &V2Handle,
+    config: &Value,
+    public: &mut Value,
+) {
     public["catalog_models"]
         .as_array_mut()
         .expect("model views")
@@ -102,6 +110,7 @@ pub(in crate::modules::legacy_v2) fn augment_public(config: &Value, public: &mut
 }
 
 pub(in crate::modules::legacy_v2) fn validate_update(
+    _worker: &V2Handle,
     previous: &Value,
     updated: &Value,
     read_catalog: impl FnOnce() -> Value,

@@ -374,53 +374,71 @@ impl TeamState {
             let Ok(_background) = team.background.lock() else {
                 break;
             };
-            if !super::policy::legacy_policy(state).team_active() {
+            let worked = if let Some(worker) = state.backend.modules.v2(Module::Team) {
+                team.process_background(state, &mut next_budget_check, &worker);
+                true
+            } else {
                 next_budget_check = std::time::Instant::now();
-                continue;
-            }
-            let _ = team.flush(state);
-            if std::time::Instant::now() >= next_budget_check {
-                next_budget_check = std::time::Instant::now() + Duration::from_secs(60);
-                if let Ok(_operation) = team.operations.try_lock()
-                    && let Ok(store) = team.snapshot()
-                    && store.session.is_some()
-                {
-                    let _ = team.refresh_status(state, store);
-                }
-                if let Ok(store) = team.snapshot()
-                    && let Some(session) = store.session
-                    && let Ok(reply) = request(
-                        state,
-                        &session.base,
-                        Some(&session.token),
-                        Operation::BudgetStatus,
-                        None,
-                    )
-                    && let Ok(budget) = serde_json::from_value(reply)
-                {
-                    team.observe_budget(state, &session, budget);
-                    let _ = request(
-                        state,
-                        &session.base,
-                        Some(&session.token),
-                        Operation::Heartbeat,
-                        None,
-                    );
-                }
-            }
+                false
+            };
+            state.lifecycle.test_hooks.team_background_pass(worked);
         }
         team.discovery.stop();
     }
 
-    fn flush(&self, state: &ServerState) -> Result<()> {
+    fn process_background(
+        &self,
+        state: &ServerState,
+        next_budget_check: &mut std::time::Instant,
+        worker: &super::runtime::V2Handle,
+    ) {
+        let _ = self.flush(state, worker);
+        if std::time::Instant::now() >= *next_budget_check {
+            *next_budget_check = std::time::Instant::now() + Duration::from_secs(60);
+            if let Ok(_operation) = self.operations.try_lock()
+                && let Ok(store) = self.snapshot()
+                && store.session.is_some()
+            {
+                let _ = self.refresh_status(state, store);
+            }
+            if let Ok(store) = self.snapshot()
+                && let Some(session) = store.session
+                && let Ok(reply) = request(
+                    state,
+                    &session.base,
+                    Some(&session.token),
+                    Operation::BudgetStatus,
+                    None,
+                )
+                && let Ok(budget) = serde_json::from_value(reply)
+            {
+                self.observe_budget(state, &session, budget);
+                let _ = request(
+                    state,
+                    &session.base,
+                    Some(&session.token),
+                    Operation::Heartbeat,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn flush(&self, state: &ServerState, worker: &super::runtime::V2Handle) -> Result<()> {
         let store = self.snapshot()?;
         if let Some(session) = store.session {
-            self.flush_batch(state, &session, &session.scope(&store.device))?;
+            self.flush_batch(state, &session, &session.scope(&store.device), worker)?;
         }
         Ok(())
     }
 
-    fn flush_batch(&self, state: &ServerState, session: &Session, scope: &str) -> Result<bool> {
+    fn flush_batch(
+        &self,
+        state: &ServerState,
+        session: &Session,
+        scope: &str,
+        worker: &super::runtime::V2Handle,
+    ) -> Result<bool> {
         let ledger = &state.backend.usage.ledger;
         let events = ledger
             .team_events(scope)
@@ -433,8 +451,8 @@ impl TeamState {
             .map(|(_, event)| serde_json::from_value(event.clone()))
             .collect::<std::result::Result<_, _>>()
             .map_err(|_| Failure::unavailable())?;
-        let plan: ReportPlan = policy(
-            state,
+        let plan: ReportPlan = transport::policy_v2(
+            worker,
             Request::Report {
                 base: session.base.clone(),
                 events: report_events,

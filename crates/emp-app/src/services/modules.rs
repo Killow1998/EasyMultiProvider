@@ -2,7 +2,7 @@ mod packages;
 
 use crate::modules::{
     legacy_runtime,
-    registry::{ModuleRegistry, Runtime, Slot},
+    registry::{ModuleRegistry, Runtime, Transition},
 };
 use emp_modules::Module;
 use emp_updater::{manager::UpdateManager, release::module_version as module_version_rank};
@@ -93,15 +93,18 @@ impl Modules {
                 install.previous = None;
                 changed = true;
             }
-            *modules
+            modules
                 .registry
-                .official_slot(module)
-                .lock()
-                .expect("module runtime") = Slot {
-                runtime: Some(Runtime::V2(worker)),
-                rolled_back_from,
-                ..Slot::default()
-            };
+                .transition(
+                    module.id(),
+                    Transition::ConfigureV2 {
+                        next: Some(worker),
+                        action: Action::Enable,
+                        rollback: rolled_back_from,
+                    },
+                    || Ok(()),
+                )
+                .map_err(|(error, _candidate)| error)?;
         }
         if changed && let Err(error) = modules.packages.save(&saved) {
             if update {
@@ -115,33 +118,33 @@ impl Modules {
 
     pub(crate) fn stop(&self) {
         for module in Module::ALL {
-            let slot = self.registry.official_slot(module);
-            legacy_runtime(module).stop(&slot);
+            let _ = self
+                .registry
+                .transition(module.id(), Transition::Stop, || Ok(()));
         }
     }
 
     pub(crate) fn mark_unavailable(&self, module: Module, error: &'static str) {
-        let slot = self.registry.official_slot(module);
-        let retired = std::mem::replace(
-            &mut *slot.lock().expect("module runtime"),
-            Slot {
-                error: Some(error),
-                ..Slot::default()
-            },
-        );
-        drop(retired);
+        let _ = self
+            .registry
+            .transition(module.id(), Transition::Unavailable(error), || Ok(()));
     }
 
     pub(crate) fn status(&self) -> Vec<Value> {
-        let saved = self.saved.lock().expect("module settings");
+        for module in Module::ALL {
+            self.registry.running(module);
+        }
+        let (saved, running) = {
+            let saved = self.saved.lock().expect("module settings");
+            (saved.clone(), self.registry.official_snapshot())
+        };
         Module::ALL
             .into_iter()
-            .map(|module| {
+            .zip(running)
+            .map(|(module, runtime)| {
                 let current = saved.get(&module);
                 let enabled = current.is_some_and(|install| install.enabled);
-                let running = self.registry.running(module.id());
-                let slot = self.registry.official_slot(module);
-                let runtime = slot.lock().expect("module runtime");
+                let running = &runtime.runtime;
                 let artifact = running.as_ref().and_then(Runtime::artifact);
                 let installed_version = current.and_then(|install| {
                     artifact
@@ -160,7 +163,7 @@ impl Modules {
                     .or(rolled_back.then_some(MODULE_UPDATE_ROLLED_BACK));
                 json!({
                     "id":module,
-                    "ui":legacy_runtime(module).panel_entry(&running),
+                    "ui":legacy_runtime(module).panel_entry(running),
                     "version":module.version(),
                     "installed_version":installed_version,
                     "active_version": artifact.map(|artifact| &artifact.version),
@@ -191,7 +194,8 @@ impl Modules {
             .filter_map(|(module, saved_version)| {
                 let version = self
                     .registry
-                    .running(module.id())
+                    .running(module)
+                    .runtime
                     .and_then(|runtime| runtime.artifact().map(|artifact| artifact.version.clone()))
                     .or(saved_version)?;
                 Some((module, version))
@@ -239,7 +243,7 @@ impl Modules {
         }
         let _change = self.changes.lock().map_err(|_| "module_unavailable")?;
         let mut updated = self.saved.lock().map_err(|_| "module_unavailable")?.clone();
-        let mut current = self.registry.running(module.id());
+        let current = self.registry.running(module).runtime;
         match action {
             Action::Install | Action::Update => {
                 if action == Action::Update && !updated.contains_key(&module) {
@@ -278,16 +282,10 @@ impl Modules {
                 updated.remove(&module);
             }
         }
-        let slot = self.registry.official_slot(module);
-        let blocked = slot
-            .lock()
-            .map_err(|_| "module_unavailable")?
-            .error
-            .filter(|error| *error == "invalid_gateway_clients");
         let (next, rolled_back_from) =
             if let Some(install) = updated.get(&module).filter(|install| install.enabled) {
-                if let Some(error) = blocked {
-                    return Err(error.into());
+                if self.registry.snapshot(module).error == Some("invalid_gateway_clients") {
+                    return Err("invalid_gateway_clients".into());
                 }
                 let [selected, previous] = install.start_candidates();
                 let candidates = [selected, previous.filter(|_| action == Action::Enable)];
@@ -296,29 +294,49 @@ impl Modules {
                     current.as_ref().and_then(Runtime::v2),
                     |digest| self.packages.verified_path(module, digest),
                 )?;
-                (Some(Runtime::V2(worker)), rolled_back_from)
+                (Some(worker), rolled_back_from)
             } else {
                 (None, None)
             };
-        let retired = {
-            let mut saved = self.saved.lock().map_err(|_| "module_unavailable")?;
-            let mut slot = slot.lock().map_err(|_| "module_unavailable")?;
-            let retired =
-                legacy_runtime(module).replace(&mut slot, &mut current, next, action, || {
-                    self.packages.save(&updated)
-                })?;
-            slot.error = blocked;
-            slot.rolled_back_from = rolled_back_from;
-            *saved = updated;
-            retired
-        };
-        drop(retired);
         drop(current);
+        let result = self.commit_install(
+            module,
+            updated,
+            Transition::ConfigureV2 {
+                next,
+                action,
+                rollback: rolled_back_from,
+            },
+        );
+        match result {
+            Ok(retired) => drop(retired),
+            Err((error, candidate)) => {
+                drop(_change);
+                drop(candidate);
+                return Err(error.into());
+            }
+        }
         if matches!(action, Action::Install | Action::Update | Action::Uninstall) {
             let saved = self.saved.lock().map_err(|_| "module_unavailable")?;
             self.packages.remove_unused(module, saved.get(&module))?;
         }
         Ok(())
+    }
+
+    fn commit_install<'a>(
+        &self,
+        module: Module,
+        updated: Installs,
+        change: Transition<'a>,
+    ) -> Result<Option<Runtime>, (&'static str, Transition<'a>)> {
+        let Ok(mut saved) = self.saved.lock() else {
+            return Err(("module_unavailable", change));
+        };
+        self.registry.transition(module.id(), change, || {
+            self.packages.save(&updated)?;
+            *saved = updated;
+            Ok(())
+        })
     }
 
     pub(crate) fn prepare_update(
@@ -357,7 +375,8 @@ impl Modules {
                 .ok_or(UpdateError("module_update_failed"))?;
             install.previous = self
                 .registry
-                .running(module.id())
+                .running(module)
+                .runtime
                 .and_then(|runtime| runtime.artifact().cloned());
             install.artifact = Some(artifact);
         }
@@ -394,7 +413,7 @@ mod tests {
         .unwrap();
         Packages::new(root.to_owned()).save(&saved).unwrap();
         let modules = Modules::open(root.to_owned(), Startup::Normal, &json!({}), None).unwrap();
-        assert!(modules.registry.running("team").is_some());
+        assert!(modules.registry.running(Module::Team).runtime.is_some());
         assert!(modules.registry.get("team").is_none());
         assert!(modules.registry.hooks().is_empty());
     }
@@ -457,5 +476,138 @@ mod tests {
         assert_eq!(pending["active_revision"], previous, "{pending}");
         assert_eq!(pending["restart_required"], true, "{pending}");
         assert!(pending["error"].is_null(), "{pending}");
+    }
+    #[test]
+    fn busy_aero_update_releases_status_reads_before_candidate_exit() {
+        use crate::{
+            lifecycle::ServerHandle,
+            modules::registry::Transition,
+            server::http::tests::{
+                assert_wire, install_worker_fixture, json_body, json_request, request,
+            },
+            tests::{OneShotUpstream, wait_for},
+        };
+        use emp_test_support::{Deadline, test_timeout};
+        use std::{io::Write, os::unix::fs::OpenOptionsExt, time::Duration};
+
+        let fixture = emp_test_support::fixture_dir().unwrap();
+        let root = fixture.path();
+        let (arrived, accepted) = tokio::sync::oneshot::channel();
+        let mut arrived = Some(arrived);
+        let (finish_request, resume_request) = tokio::sync::oneshot::channel();
+        let mut resume_request = Some(resume_request);
+        let upstream = OneShotUpstream::serve(1, move |stream| {
+            let _ = arrived.take().unwrap().send(());
+            if resume_request.take().unwrap().blocking_recv().is_ok() {
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+            }
+        });
+        let finish_request = finish_request;
+        let started = json!({"value":{"endpoint":upstream.base_url()}});
+        let old = install_worker_fixture(
+            root,
+            Module::Aero,
+            "old panel",
+            &format!("while read -r line; do printf '%s\\n' '{started}'; done"),
+        );
+        let server = ServerHandle::start_for_test(
+            [127, 0, 0, 1].into(),
+            &root.join("config.json"),
+            root.join("auth.json"),
+        )
+        .unwrap();
+        let state = &server.state;
+        state.backend.configuration.test_config().lock().unwrap()["aero_profiles"] = json!([{
+            "name":"fixture", "route_names":[], "planner":{"model":"demo/model"}, "executor":{"model":"demo/model"}
+        }]);
+        let address = server.local_addr();
+        let session = format!("X-EMP-Session: {}", server.session_token());
+        let inference = json_request(
+            address.port(),
+            "/v1/responses",
+            &[&session, "session_id: fixture"],
+            br#"{"model":"aero/fixture","input":"fixture"}"#,
+        );
+        let status = request(address.port(), "GET", "/api/modules", &[&session], b"");
+
+        let gate = root.join("exit");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&gate)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let staged = root.join("candidate");
+        let next = install_worker_fixture(
+            &staged,
+            Module::Aero,
+            "candidate panel",
+            &format!(
+                "while read -r line; do :; done\nread -r release < '{}'",
+                gate.display()
+            ),
+        );
+        let (candidate, _) = legacy_runtime(Module::Aero)
+            .start_installed([Some(&next), None], None, |digest| {
+                Ok(staged.join("state/modules").join(format!("aero-{digest}")))
+            })
+            .unwrap();
+        let modules = state.backend.modules.clone();
+        let mut updated = modules.saved.lock().unwrap().clone();
+        updated.get_mut(&Module::Aero).unwrap().artifact = Some(candidate.artifact().clone());
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let in_flight =
+                    tokio::spawn(async move { assert_wire(address, &inference, false, 200).await });
+                tokio::time::timeout(test_timeout(Duration::from_secs(5)).duration(), accepted)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let rejected = tokio::task::spawn_blocking(move || {
+                    let change = Transition::ConfigureV2 {
+                        next: Some(candidate),
+                        action: Action::Update,
+                        rollback: None,
+                    };
+                    match modules.commit_install(Module::Aero, updated, change) {
+                        Err((error, _candidate)) => error,
+                        Ok(_) => panic!("busy Aero update unexpectedly committed"),
+                    }
+                });
+
+                let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+                let mut exit = None;
+                wait_for(&deadline, || {
+                    exit = std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&gate)
+                        .ok();
+                    exit.is_some()
+                });
+                let exit = exit.as_mut().unwrap();
+                let response = json_body(&assert_wire(address, &status, false, 200).await);
+                let aero = response["modules"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["id"] == "aero")
+                    .unwrap();
+                assert_eq!(aero["active_revision"], old);
+                assert!(
+                    !rejected.is_finished(),
+                    "status waited for the rejected Aero worker"
+                );
+                exit.write_all(b"exit\n").unwrap();
+                assert_eq!(rejected.await.unwrap(), "module_busy");
+                finish_request.send(()).unwrap();
+                in_flight.await.unwrap();
+            });
+        server.shutdown().unwrap();
     }
 }

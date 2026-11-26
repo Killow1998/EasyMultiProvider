@@ -1,4 +1,4 @@
-use super::{Relay, callback::AeroCallback};
+use super::{Relay, callback::AeroRoute};
 use crate::{
     app::ServerState,
     http::request::Request,
@@ -22,6 +22,12 @@ pub(super) enum RelayError {
 }
 
 impl RelayError {
+    pub(super) const DISABLED: (u16, &'static str, &'static str) = (
+        404,
+        "module_disabled",
+        "Enable the Aero module to use this model.",
+    );
+
     fn unavailable() -> Self {
         Self::Request(
             503,
@@ -48,17 +54,16 @@ pub(super) async fn await_module<F: std::future::Future>(
     }
 }
 
-impl AeroCallback<'_> {
+impl AeroRoute<'_> {
     pub(crate) fn relay(
         &self,
         downstream: &mut BodyOutput,
-        config: &Value,
         body: &Value,
         (request, incoming): (Request<'_>, &BTreeMap<String, String>),
         observation: &mut RequestObservation,
         compact: bool,
     ) -> InferenceOutcome {
-        let state = self.0;
+        let state = self.state;
         let monitor = downstream
             .disconnect()
             .map_err(|_| RelayError::unavailable());
@@ -68,8 +73,7 @@ impl AeroCallback<'_> {
                 .transport
                 .runtime
                 .block_on(open(
-                    state,
-                    config,
+                    self,
                     body,
                     (request, incoming),
                     observation,
@@ -174,8 +178,7 @@ impl AeroCallback<'_> {
 }
 
 pub(super) async fn open(
-    state: &ServerState,
-    config: &Value,
+    route: &AeroRoute<'_>,
     body: &Value,
     (request, incoming): (Request<'_>, &BTreeMap<String, String>),
     observation: &mut RequestObservation,
@@ -219,17 +222,13 @@ pub(super) async fn open(
             "An Aero role must use an EMP model source.",
         ));
     }
-    let endpoint = match tokio::task::block_in_place(|| state.backend.modules.aero(state, config)) {
-        Ok(endpoint) => endpoint,
-        Err(error) if error == "module_disabled" => {
-            return Err(RelayError::Request(
-                404,
-                "module_disabled",
-                "Enable the Aero module to use this model.",
-            ));
-        }
-        Err(_) => return Err(RelayError::unavailable()),
+    let Some((worker, config)) = &route.selected else {
+        let (status, code, message) = RelayError::DISABLED;
+        return Err(RelayError::Request(status, code, message));
     };
+    let state = route.state;
+    let endpoint = tokio::task::block_in_place(|| worker.aero(state, config))
+        .map_err(|_| RelayError::unavailable())?;
     let caller = request
         .source
         .and_then(|source| source.caller.clone())

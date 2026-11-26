@@ -48,8 +48,17 @@ fn saved_device_keys_use_credential_recovery_without_rotating_the_master_key() {
     use crate::services::modules::{Modules, Startup};
     let modules =
         Modules::open(state.join("modules"), Startup::Normal, &config, Some(false)).unwrap();
-    let saved =
-        serde_json::to_value(clients.issue("Test PC", None, &vault, &modules).unwrap()).unwrap();
+    let saved = serde_json::to_value(
+        clients
+            .issue(
+                "Test PC",
+                None,
+                &vault,
+                &modules.v2(emp_modules::Module::Gateway).unwrap(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
     fs::remove_file(state.join("master.key")).unwrap();
     assert!(matches!(
         open_vault(&config, &state, false),

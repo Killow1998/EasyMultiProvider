@@ -1,12 +1,14 @@
-use super::super::policy::LegacyPolicy;
+use super::super::{policy::LegacyPolicy, runtime::V2Handle};
 use super::{Failure, RequestDenied, transport::request};
 use emp_domain::{ResolvedRoute, RouteSource};
-use emp_modules::team::{BudgetStatuses, Operation};
+use emp_modules::{
+    Module,
+    team::{BudgetStatuses, Operation},
+};
 
 impl LegacyPolicy<'_> {
     pub(crate) fn model_budget(&self, route: &ResolvedRoute) -> Result<(), RequestDenied> {
         let state = self.0;
-        let team = &state.backend.team;
         if !self.team_active() {
             return Ok(());
         }
@@ -14,7 +16,7 @@ impl LegacyPolicy<'_> {
             RouteSource::ImplicitNative => self.native_budget(),
             RouteSource::SubscriptionAccount => {
                 let account = &route.provider.value()["account"];
-                let source = team.subscription_source(state, &route.provider_id, account);
+                let source = self.subscription_source(&route.provider_id, account);
                 self.subscription_budget(&source, || {
                     super::subscriptions::stored_identity(
                         &state.backend.configuration.vault,
@@ -43,7 +45,8 @@ impl LegacyPolicy<'_> {
     ) -> Result<(), RequestDenied> {
         let state = self.0;
         let team = &state.backend.team;
-        let active = self.team_active();
+        let worker = state.backend.modules.v2(Module::Team);
+        let active = worker.is_some();
         if self.shared_subscription(provider) {
             team.check_route(provider, active, None)?;
         } else {
@@ -59,10 +62,10 @@ impl LegacyPolicy<'_> {
                 return Ok(());
             }
         }
-        self.check_budget()
+        self.check_budget(&worker.ok_or(RequestDenied::BudgetUnavailable)?)
     }
 
-    fn check_budget(&self) -> Result<(), RequestDenied> {
+    fn check_budget(&self, worker: &V2Handle) -> Result<(), RequestDenied> {
         let state = self.0;
         let team = &state.backend.team;
         let unavailable = |Failure(status, _)| match status {
@@ -80,7 +83,7 @@ impl LegacyPolicy<'_> {
             })
             .ok_or(RequestDenied::BudgetUnavailable)?;
         while team
-            .flush_batch(state, &session, &scope)
+            .flush_batch(state, &session, &scope, worker)
             .map_err(unavailable)?
         {}
         let reply = request(

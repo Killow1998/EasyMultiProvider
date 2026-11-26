@@ -1,29 +1,11 @@
 use super::RequestOutcome;
-use crate::services::{
-    activity::ActivityService,
-    auto_review::ReviewState,
-    management_events::ManagementEvents,
-    memory_routing::{self, MemoryStatus},
-    observation::diagnostics::Diagnostics,
-    usage::UsageState,
-};
-use crate::{app::ServerState, modules::legacy_policy};
+use crate::{app::ServerState, modules::legacy_policy, services::memory_routing};
 use serde_json::json;
 
-pub(super) struct CompletionServices<'a> {
-    pub(super) activity: &'a ActivityService,
-    pub(super) auto_review: &'a ReviewState,
-    pub(super) diagnostics: &'a Diagnostics,
-    pub(super) events: &'a ManagementEvents,
-    pub(super) memory: &'a MemoryStatus,
-    pub(super) state: &'a ServerState,
-    pub(super) usage: &'a UsageState,
-}
-
-pub(super) fn finish_request(services: &CompletionServices<'_>, outcome: RequestOutcome) {
+pub(super) fn finish_request(state: &ServerState, outcome: RequestOutcome) {
     let event = &outcome.event;
     if event["route"] == "prewarm" {
-        services.diagnostics.journal.event(
+        state.backend.diagnostics.journal.event(
             "info",
             "model_prewarm_finished",
             &json!({"request_id":event["request_id"],"model_id":event["model_id"],
@@ -31,35 +13,36 @@ pub(super) fn finish_request(services: &CompletionServices<'_>, outcome: Request
                     "error_class":event["error_class"],"generate":false}),
         );
         if let Some(cancellation) = outcome.prewarm_cancellation {
-            services.activity.finish_request(
+            state.backend.activity.finish_request(
                 &cancellation.event(&event["request_id"]),
                 outcome.identity.as_ref(),
             );
         }
     } else {
-        record_route_feedback(services, &outcome);
-        record_billing(services, &outcome);
-        services
+        record_route_feedback(state, &outcome);
+        record_billing(state, &outcome);
+        state
+            .backend
             .activity
             .finish_request(event, outcome.identity.as_ref());
-        notify_projected_call_finished();
     }
 }
 
-fn record_billing(services: &CompletionServices<'_>, outcome: &RequestOutcome) {
+fn record_billing(state: &ServerState, outcome: &RequestOutcome) {
     let event = &outcome.event;
     let now = crate::util::system_now();
     let started = now - outcome.started.elapsed().as_secs_f64();
     let finished = started + event["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
-    services.diagnostics.record(event);
-    match services
+    state.backend.diagnostics.record(event);
+    match state
+        .backend
         .usage
         .record_completion(event, now, started, finished)
     {
         Ok(()) => {
-            legacy_policy(services.state).completion_recorded(event);
+            legacy_policy(state).completion_recorded(event);
         }
-        Err(_) => services.diagnostics.journal.event(
+        Err(_) => state.backend.diagnostics.journal.event(
             "error",
             "call_record_save_failed",
             &json!({"request_id":event["request_id"]}),
@@ -67,14 +50,14 @@ fn record_billing(services: &CompletionServices<'_>, outcome: &RequestOutcome) {
     }
 }
 
-fn record_route_feedback(services: &CompletionServices<'_>, outcome: &RequestOutcome) {
+fn record_route_feedback(state: &ServerState, outcome: &RequestOutcome) {
     let event = &outcome.event;
     let success = event["success"] == true;
     let reason = event["failure_reason"].as_str().unwrap_or_default();
     let class = event["error_class"].as_str().unwrap_or_default();
-    legacy_policy(services.state).source_finished(outcome.aggregate_owner.as_deref(), event);
+    legacy_policy(state).source_finished(outcome.aggregate_owner.as_deref(), event);
     if matches!(emp_state::usage::call_state(event), "completed" | "failed") {
-        services.auto_review.record_result(
+        state.backend.auto_review.record_result(
             event["client_model"].as_str().unwrap_or_default(),
             event["provider_id"].as_str().unwrap_or_default(),
             success,
@@ -82,7 +65,9 @@ fn record_route_feedback(services: &CompletionServices<'_>, outcome: &RequestOut
             class,
         );
     }
-    memory_routing::observe(services.memory, services.events, event);
+    memory_routing::observe(
+        &state.backend.memory_status,
+        &state.backend.management_events,
+        event,
+    );
 }
-
-fn notify_projected_call_finished() {}

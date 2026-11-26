@@ -1,7 +1,7 @@
 use super::{aero::Endpoint, worker::Worker};
 use crate::{
-    modules::registry::{Runtime, Slot},
-    services::modules::{Action, Artifact, Modules},
+    modules::registry::Runtime,
+    services::modules::{Artifact, Modules},
 };
 use emp_modules::{Command, Module, legacy_v2::HOST_API};
 use serde::de::DeserializeOwned;
@@ -45,6 +45,10 @@ impl ActiveWorker {
 
     pub(crate) fn artifact(&self) -> &Artifact {
         &self.artifact
+    }
+
+    pub(crate) fn stopped(&self) -> Arc<AtomicBool> {
+        self.stopped.clone()
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -110,49 +114,6 @@ impl LegacyRuntime {
     pub(crate) fn probe_version(&self, path: &Path) -> Result<String, &'static str> {
         Ok(Worker::open(path, self.0)?.module_version.clone())
     }
-
-    pub(crate) fn stop(&self, slot: &Mutex<Slot>) {
-        let retired = slot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .runtime
-            .take();
-        drop(retired);
-    }
-
-    pub(crate) fn replace(
-        &self,
-        slot: &mut Slot,
-        current: &mut Option<Runtime>,
-        next: Option<Runtime>,
-        action: Action,
-        save: impl FnOnce() -> Result<(), &'static str>,
-    ) -> Result<Option<Runtime>, String> {
-        let worker = current.as_ref().and_then(Runtime::v2);
-        let replacing = match (worker, next.as_ref()) {
-            (Some(worker), Some(next)) => next.v2().is_none_or(|next| !Arc::ptr_eq(worker, next)),
-            _ => false,
-        };
-        if self.0 == Module::Aero
-            && ((replacing && worker.is_some_and(|worker| Arc::strong_count(worker) > 2))
-                || ((next.is_some() || action == Action::Uninstall) && slot.draining()))
-        {
-            return Err("module_busy".into());
-        }
-        save()?;
-        if self.0 == Module::Aero {
-            if next.is_none()
-                && let Some(worker) = worker
-            {
-                slot.draining = Some(worker.stopped.clone());
-            }
-            if replacing {
-                slot.runtime.take();
-                current.take();
-            }
-        }
-        Ok(std::mem::replace(&mut slot.runtime, next))
-    }
 }
 
 type TestModuleHandler = fn(Command) -> Result<Value, &'static str>;
@@ -172,43 +133,51 @@ fn test_module_handler(_: Module) -> Option<TestModuleHandler> {
     None
 }
 
+pub(crate) struct V2Handle(V2Instance);
+
+enum V2Instance {
+    Worker(Arc<ActiveWorker>),
+    Fixture(TestModuleHandler),
+}
+
+impl V2Handle {
+    pub(super) fn worker(&self) -> Option<&Arc<ActiveWorker>> {
+        match &self.0 {
+            V2Instance::Worker(worker) => Some(worker),
+            V2Instance::Fixture(_) => None,
+        }
+    }
+
+    pub(super) fn call_typed<T: DeserializeOwned>(&self, command: Command) -> Result<T, String> {
+        let reply = match &self.0 {
+            V2Instance::Worker(worker) => worker.call(&command),
+            V2Instance::Fixture(run) => run(command).map_err(str::to_owned),
+        }?;
+        serde_json::from_value(reply).map_err(|_| "invalid_module_reply".into())
+    }
+}
+
 impl Modules {
-    pub(super) fn worker(&self, module: Module) -> Option<Arc<ActiveWorker>> {
-        match self.registry.running(module.id())? {
-            Runtime::V2(worker) => Some(worker),
-            Runtime::V3(_) => None,
+    pub(crate) fn v2(&self, module: Module) -> Option<V2Handle> {
+        self.v2_in(module, self.registry.running(module))
+    }
+
+    pub(super) fn v2_in(
+        &self,
+        module: Module,
+        slot: crate::modules::registry::Slot,
+    ) -> Option<V2Handle> {
+        match slot.runtime {
+            Some(Runtime::V2(worker)) => Some(V2Handle(V2Instance::Worker(worker))),
+            None if slot.error.is_none() && self.registry_error.is_none() => {
+                Some(V2Handle(V2Instance::Fixture(test_module_handler(module)?)))
+            }
+            _ => None,
         }
     }
 
     pub(super) fn legacy_active(&self, module: Module) -> bool {
-        self.worker(module).is_some()
-            || (test_module_handler(module).is_some() && self.test_legacy_enabled(module))
-    }
-
-    fn test_legacy_enabled(&self, module: Module) -> bool {
-        let slot = self.registry.official_slot(module);
-        let slot = slot.lock().expect("module runtime");
-        slot.runtime.is_none() && slot.error.is_none() && self.registry_error.is_none()
-    }
-
-    pub(super) fn call(&self, module: Module, command: Command) -> Result<Value, String> {
-        if let Some(run) = test_module_handler(module)
-            && self.test_legacy_enabled(module)
-        {
-            return run(command).map_err(str::to_owned);
-        }
-        let worker = self.worker(module).ok_or("module_disabled")?;
-        worker.call(&command)
-    }
-
-    pub(super) fn call_typed<T: DeserializeOwned>(
-        &self,
-        module: Module,
-        command: Command,
-    ) -> Result<T, String> {
-        self.call(module, command).and_then(|reply| {
-            serde_json::from_value(reply).map_err(|_| "invalid_module_reply".into())
-        })
+        self.v2(module).is_some()
     }
 }
 

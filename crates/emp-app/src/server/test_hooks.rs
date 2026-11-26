@@ -62,6 +62,9 @@ mod implementation {
         pub(in crate::server) fn callback_intake_stopped(&self) {}
 
         #[inline]
+        pub(crate) fn team_background_pass(&self, _: bool) {}
+
+        #[inline]
         pub(in crate::server) fn stream_handoff(&self, _: bool) {}
 
         #[inline]
@@ -223,6 +226,7 @@ mod implementation {
 
     #[derive(Default)]
     pub(crate) struct ServerHooks {
+        pub(crate) team_background: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) module_routes: Mutex<Vec<(String, String, u64, String)>>,
         pub(crate) module_operation_finish: Mutex<Option<OperationFinishProbe>>,
         pub(crate) module_operation_events: Mutex<Option<OperationObservations>>,
@@ -240,6 +244,12 @@ mod implementation {
     }
 
     impl ServerHooks {
+        pub(crate) fn team_background_pass(&self, processed: bool) {
+            if let Some(probe) = self.team_background.lock().unwrap().take() {
+                let _ = probe.send(processed);
+            }
+        }
+
         pub(in crate::server) fn shared(self: &Arc<Self>) -> ServerHooksHandle {
             Arc::clone(self)
         }

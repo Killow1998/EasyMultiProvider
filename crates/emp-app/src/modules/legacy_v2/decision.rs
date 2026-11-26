@@ -1,12 +1,13 @@
+use super::runtime::V2Handle;
 use crate::app::ServerState;
 use crate::http::request::Request;
 use crate::server::http::error::HttpReply;
 use crate::services::catalog::DiscoveryError;
+use emp_modules::Command;
 use emp_modules::decision::{
     self, ContextHeader, DiscoveryPlan, ModelChoice, ModelInput, PlanError, PlanReply, Protocol,
     Service, ServiceAccess,
 };
-use emp_modules::{Command, Module};
 use emp_router::discovery::discover_decision_models_with_plan;
 use emp_transport::HttpMethod;
 use serde_json::{Value, json};
@@ -29,6 +30,7 @@ pub(super) fn execute(
     request: Request<'_>,
     mut body: Value,
     state: &ServerState,
+    worker: &V2Handle,
 ) -> Option<HttpReply> {
     let provider_override = request.header("X-EMP-Provider");
     let model_input = match body.get("model") {
@@ -53,17 +55,14 @@ pub(super) fn execute(
             .as_ref()
             .or(default.as_ref())
             .and_then(|(_, provider)| *provider);
-        let plan = match state.backend.modules.call_typed::<PlanReply>(
-            Module::Decision,
-            Command::Decision {
-                request: decision::Request::Plan {
-                    default_service: default.map(|(service, _)| service),
-                    override_service: override_service.map(|(service, _)| service),
-                    model: model_input,
-                    context,
-                },
+        let plan = match worker.call_typed::<PlanReply>(Command::Decision {
+            request: decision::Request::Plan {
+                default_service: default.map(|(service, _)| service),
+                override_service: override_service.map(|(service, _)| service),
+                model: model_input,
+                context,
             },
-        ) {
+        }) {
             Ok(Ok(plan)) => plan,
             Ok(Err(error)) => return Some(plan_error_response(error)),
             Err(error) => return Some(endpoint_error_response(503, &error)),
@@ -316,6 +315,7 @@ impl DecisionDiscovery {
 pub(super) fn discover(
     state: &ServerState,
     operation: DecisionDiscovery,
+    worker: &V2Handle,
 ) -> Result<Value, DiscoveryError> {
     let id = operation.provider_id.as_str();
     if state.backend.team.shared_subscription(id) {
@@ -358,18 +358,13 @@ pub(super) fn discover(
         }
         (base, key)
     };
-    let plan = state
-        .backend
-        .modules
-        .call_typed::<DiscoveryPlan>(
-            Module::Decision,
-            Command::Decision {
-                request: decision::Request::Discover {
-                    base: base.clone(),
-                    protocol,
-                },
+    let plan = worker
+        .call_typed::<DiscoveryPlan>(Command::Decision {
+            request: decision::Request::Discover {
+                base: base.clone(),
+                protocol,
             },
-        )
+        })
         .map_err(|_| DiscoveryError::Unavailable)?;
     let transport = &state.backend.transport;
     let models = transport

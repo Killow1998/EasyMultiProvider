@@ -1,6 +1,7 @@
 use super::{
     decision,
     gateway_http::{GatewayRead, json_reply},
+    runtime::V2Handle,
     team_http, ui,
 };
 use crate::{
@@ -19,34 +20,25 @@ pub(crate) fn legacy_url(state: &ServerState) -> LegacyUrl<'_> {
     LegacyUrl(state)
 }
 
-fn required_module(path: &str) -> Option<Module> {
-    match path {
-        "/v1/decisions"
-        | "/v1/systemone"
-        | "/api/decisions/models"
-        | "/api/decisions/connection" => Some(Module::Decision),
-        "/api/gateway" | "/api/gateway/clients" | "/api/gateway/usage" => Some(Module::Gateway),
-        _ if path.starts_with("/api/team/") => Some(Module::Team),
-        _ => None,
-    }
-}
-
 impl LegacyUrl<'_> {
-    pub(crate) fn has_worker_gate(&self, path: &str) -> bool {
-        required_module(path).is_some()
+    pub(crate) fn required_module(&self, path: &str) -> Option<Module> {
+        match path {
+            "/v1/decisions"
+            | "/v1/systemone"
+            | "/api/decisions/models"
+            | "/api/decisions/connection" => Some(Module::Decision),
+            "/api/gateway" | "/api/gateway/clients" | "/api/gateway/usage" => Some(Module::Gateway),
+            _ if path.starts_with("/api/team/") => Some(Module::Team),
+            _ => None,
+        }
     }
 
-    pub(crate) fn require(&self, path: &str) -> Result<(), EntryError> {
-        if let Some(module) = required_module(path)
-            && !self.0.backend.modules.legacy_active(module)
-        {
-            return Err(EntryError::Json(
-                404,
-                "This EMP module is not active",
-                Some("module_disabled"),
-            ));
-        }
-        Ok(())
+    pub(crate) fn require(&self, module: Module) -> Result<V2Handle, EntryError> {
+        self.0.backend.modules.v2(module).ok_or(EntryError::Json(
+            404,
+            "This EMP module is not active",
+            Some("module_disabled"),
+        ))
     }
 
     pub(crate) fn allows_local_key(&self, path: &str) -> bool {
@@ -64,8 +56,8 @@ impl LegacyUrl<'_> {
             .0
             .backend
             .modules
-            .worker(module)
-            .and_then(|worker| worker.panel(revision))
+            .v2(module)
+            .and_then(|handle| handle.worker()?.panel(revision))
         {
             Some(source) => HttpReply::new(200, source.into_bytes())
                 .with_content_type("text/javascript; charset=utf-8")
@@ -75,6 +67,7 @@ impl LegacyUrl<'_> {
     }
 
     pub(crate) fn validate_decision(&self, request: Request<'_>) -> Result<(), HttpReply> {
+        self.require(Module::Decision).map_err(EntryError::reply)?;
         decision::validate_headers(request)
     }
 
@@ -84,57 +77,75 @@ impl LegacyUrl<'_> {
         request: Request<'_>,
         body: Value,
     ) -> Option<HttpReply> {
-        decision::execute(disconnect, request, body, self.0)
+        match self.require(Module::Decision) {
+            Ok(worker) => decision::execute(disconnect, request, body, self.0, &worker),
+            Err(error) => Some(error.reply()),
+        }
     }
 
     pub(crate) fn decision_models(&self, body: &Value) -> JsonReply {
+        let worker = match self.require(Module::Decision) {
+            Ok(worker) => worker,
+            Err(error) => return error.reply(),
+        };
         crate::api::catalog::discovery_reply(
             decision::DecisionDiscovery::parse(body)
-                .and_then(|operation| decision::discover(self.0, operation)),
+                .and_then(|operation| decision::discover(self.0, operation, &worker)),
             crate::api::router_error_reply,
         )
     }
 
     pub(crate) fn gateway_read(&self, request: Request<'_>) -> Result<JsonReply, EntryError> {
         let read = GatewayRead::for_path(request.raw_path()).ok_or(EntryError::NotFound)?;
-        Ok(read.read(request, self.0))
+        let module = if request.raw_path() == "/api/decisions/connection" {
+            Module::Decision
+        } else {
+            Module::Gateway
+        };
+        Ok(read.read(request, self.0, &self.require(module)?))
     }
 
     pub(crate) fn issue_gateway_client(&self, name: &str, replace: Option<&str>) -> JsonReply {
+        let worker = match self.require(Module::Gateway) {
+            Ok(worker) => worker,
+            Err(error) => return error.reply(),
+        };
         let backend = &self.0.backend;
         gateway_write_reply(
             backend
                 .gateway_clients
-                .issue(
-                    name,
-                    replace,
-                    &backend.configuration.vault,
-                    &backend.modules,
-                )
+                .issue(name, replace, &backend.configuration.vault, &worker)
                 .map(|client| json_reply(&client)),
         )
     }
 
     pub(crate) fn remove_gateway_client(&self, id: &str) -> JsonReply {
+        let worker = match self.require(Module::Gateway) {
+            Ok(worker) => worker,
+            Err(error) => return error.reply(),
+        };
         let backend = &self.0.backend;
         gateway_write_reply(
             backend
                 .gateway_clients
-                .remove(id, &backend.configuration.vault, &backend.modules)
+                .remove(id, &backend.configuration.vault, &worker)
                 .map(|()| json_reply(&json!({"ok":true}))),
         )
     }
 
     pub(crate) fn team_read(&self, notices: bool) -> JsonReply {
-        if notices {
-            team_http::notices(self.0)
-        } else {
-            team_http::read(self.0)
+        match self.require(Module::Team) {
+            Ok(worker) if notices => team_http::notices(self.0, &worker),
+            Ok(worker) => team_http::read(self.0, &worker),
+            Err(error) => error.reply(),
         }
     }
 
     pub(crate) fn team_write(&self, path: &str, body: Value) -> JsonReply {
-        team_http::command(self.0, path, body)
+        match self.require(Module::Team) {
+            Ok(worker) => team_http::command(self.0, path, body, &worker),
+            Err(error) => error.reply(),
+        }
     }
 }
 

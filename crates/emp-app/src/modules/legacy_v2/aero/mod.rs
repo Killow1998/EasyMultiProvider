@@ -1,4 +1,4 @@
-use super::runtime::ActiveWorker;
+use super::runtime::{ActiveWorker, V2Handle};
 
 mod callback;
 pub(crate) use callback::aero_callback;
@@ -14,11 +14,10 @@ use crate::{
     server::ServerHooks,
     services::{
         connection_admission::{BusinessToken, ConnectionSlot},
-        modules::Modules,
         updates::RequestPermit,
     },
 };
-use emp_modules::{Command, Module};
+use emp_modules::Command;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -185,9 +184,9 @@ struct Relay {
     _worker: Arc<ActiveWorker>,
 }
 
-impl Modules {
+impl V2Handle {
     fn aero(&self, state: &ServerState, config: &Value) -> Result<Relay, String> {
-        let worker = self.worker(Module::Aero).ok_or("module_disabled")?;
+        let worker = self.worker().expect("Aero worker").clone();
         let mut endpoint = worker.aero.lock().map_err(|_| "module_unavailable")?;
         let mut profiles = BTreeMap::new();
         for profile in config["aero_profiles"].as_array().into_iter().flatten() {

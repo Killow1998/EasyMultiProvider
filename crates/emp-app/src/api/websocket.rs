@@ -380,20 +380,13 @@ async fn responses_turns(
         let etag = response_catalog_etag(state).unwrap_or_default();
         if websocket.send_json(&serde_json::json!({"type":"codex.response.metadata","headers":{"x-models-etag":etag}})).await.is_err(){return;}
         websocket.observation.phase(Phase::ResolveRoute);
-        let aero = crate::modules::aero_callback(state);
-        if let Some(config) = aero.selected_config(&request_body) {
+        if let Some(aero) = crate::modules::aero_callback(state).route(&request_body) {
             let generate = request_body.as_object_mut().unwrap().remove("generate");
             if generate == Some(Value::Bool(false)) {
-                let result = if aero.prewarm_enabled(websocket.observation) {
-                    websocket.warmup().await
+                let result = if let Some(error) = aero.prewarm_error(websocket.observation) {
+                    websocket.send_json(&error).await
                 } else {
-                    websocket
-                        .send_json(&emp_websocket_error(
-                            404,
-                            "module_disabled",
-                            "Enable the Aero module to use this model.",
-                        ))
-                        .await
+                    websocket.warmup().await
                 };
                 if result.is_err() {
                     return;
@@ -414,7 +407,6 @@ async fn responses_turns(
             };
             let result = aero
                 .serve(
-                    &config,
                     &request_body,
                     (request, &request_headers),
                     &mut websocket,

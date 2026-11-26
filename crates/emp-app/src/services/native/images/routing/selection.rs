@@ -36,14 +36,10 @@ pub(super) fn automatic(
         .and_then(|auth| emp_codex::account_auth_headers(&auth))
         .map(|_| ("@native", native_quota.as_ref(), &Value::Null));
     let mut first_highest_headroom: Option<(&str, Option<f64>)> = None;
+    let scan = crate::modules::legacy_policy(state).subscription_scan();
     for (id, quota, account) in native.into_iter().chain(imported) {
-        let source = crate::modules::legacy_policy(state).subscription_source(id, account);
-        if limited.contains_key(id)
-            || !image_supported(quota)
-            || crate::modules::legacy_policy(state)
-                .subscription_access(&source)
-                .is_err()
-        {
+        let source = scan.source(id, account);
+        if limited.contains_key(id) || !image_supported(quota) || scan.access(&source).is_err() {
             continue;
         }
         let remaining = image_headroom(quota);

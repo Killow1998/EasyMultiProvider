@@ -38,22 +38,19 @@ fn device_keys_remain_readable_across_restart_and_legacy_replacement_keeps_ident
     server.shutdown().unwrap();
     let server =
         ServerHandle::start_with_config(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &config).unwrap();
+    let identify = |server: &ServerHandle, key: &str| {
+        let backend = &server.state.backend;
+        backend
+            .gateway_clients
+            .identify(key, &backend.modules.v2(emp_modules::Module::Gateway)?)
+    };
     let listed = value(&request(
         &server,
         "/api/gateway/clients",
         &[&session_header(&server)],
     ));
     assert_eq!(listed["clients"][0]["api_key"], key);
-    assert_eq!(
-        server
-            .state
-            .backend
-            .gateway_clients
-            .identify(key, &server.state.backend.modules)
-            .unwrap()
-            .id,
-        id
-    );
+    assert_eq!(identify(&server, key).unwrap().id, id);
     server.shutdown().unwrap();
     std::fs::write(&path,serde_json::to_vec(&json!([{"id":id,"name":"Test PC","digest":format!("{:x}",Sha256::digest(key.as_bytes())),"created_at":1.0}])).unwrap()).unwrap();
     let server =
@@ -66,16 +63,7 @@ fn device_keys_remain_readable_across_restart_and_legacy_replacement_keeps_ident
         ))["clients"][0]["api_key"]
             .is_null()
     );
-    assert_eq!(
-        server
-            .state
-            .backend
-            .gateway_clients
-            .identify(key, &server.state.backend.modules)
-            .unwrap()
-            .id,
-        id
-    );
+    assert_eq!(identify(&server, key).unwrap().id, id);
     let replaced = value(&post(
         &server,
         "/api/gateway/clients",
@@ -86,24 +74,8 @@ fn device_keys_remain_readable_across_restart_and_legacy_replacement_keeps_ident
     assert_eq!(replaced["name"], "Test PC");
     let replacement = replaced["api_key"].as_str().unwrap();
     assert_ne!(key, replacement);
-    assert!(
-        server
-            .state
-            .backend
-            .gateway_clients
-            .identify(key, &server.state.backend.modules)
-            .is_none()
-    );
-    assert_eq!(
-        server
-            .state
-            .backend
-            .gateway_clients
-            .identify(replacement, &server.state.backend.modules)
-            .unwrap()
-            .id,
-        id
-    );
+    assert!(identify(&server, key).is_none());
+    assert_eq!(identify(&server, replacement).unwrap().id, id);
     server.shutdown().unwrap();
     let server =
         ServerHandle::start_with_config(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &config).unwrap();
@@ -136,14 +108,7 @@ fn device_keys_remain_readable_across_restart_and_legacy_replacement_keeps_ident
         websocket.poll_receive_text_with_timeout(timeout).unwrap(),
         emp_test_support::websocket::WebSocketPoll::Closed { code: Some(1008) }
     );
-    assert!(
-        server
-            .state
-            .backend
-            .gateway_clients
-            .identify(replacement, &server.state.backend.modules)
-            .is_none()
-    );
+    assert!(identify(&server, replacement).is_none());
     assert_eq!(
         value(&request(&server, "/api/gateway/clients", &[&management]))["clients"],
         json!([])

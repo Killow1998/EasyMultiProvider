@@ -27,19 +27,11 @@ pub(crate) fn execute(
     );
     observation.phase(Phase::ResolveRoute);
     let incoming = observation.headers(request.incoming());
-    let aero = crate::modules::aero_callback(state);
-    if let Some(config) = aero.selected_config(&body) {
+    if let Some(aero) = crate::modules::aero_callback(state).route(&body) {
         if downstream.callback_cancel().is_some() {
             return crate::api::responses::recursive_callback();
         }
-        return aero.relay(
-            downstream,
-            &config,
-            &body,
-            (request, &incoming),
-            observation,
-            true,
-        );
+        return aero.relay(downstream, &body, (request, &incoming), observation, true);
     }
     let PreparedRequest {
         config,

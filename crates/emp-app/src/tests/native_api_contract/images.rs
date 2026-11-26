@@ -86,7 +86,8 @@ fn image_credit_uses_the_project_key_and_stops_dispatch_at_the_local_limit() {
             .backend
             .modules
             .registry
-            .running("gateway")
+            .running(emp_modules::Module::Gateway)
+            .runtime
             .is_none()
     );
     let timestamp = crate::util::system_now();

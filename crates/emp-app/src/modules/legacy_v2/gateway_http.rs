@@ -1,3 +1,4 @@
+use super::runtime::V2Handle;
 use crate::{
     app::ServerState,
     http::request::{Request, query_values},
@@ -24,7 +25,12 @@ impl GatewayRead {
         }
     }
 
-    pub(super) fn read(self, request: Request<'_>, state: &ServerState) -> JsonReply {
+    pub(super) fn read(
+        self,
+        request: Request<'_>,
+        state: &ServerState,
+        _worker: &V2Handle,
+    ) -> JsonReply {
         match self {
             Self::Connection => json_reply(&json!({"api_key":state.backend.gateway_key})),
             Self::Clients => json_reply(&json!({"clients":state.backend.gateway_clients.list()})),

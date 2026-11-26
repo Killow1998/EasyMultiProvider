@@ -1,6 +1,6 @@
 use super::{
     CallParent,
-    callback::AeroCallback,
+    callback::AeroRoute,
     http::{RelayError, await_module, open},
 };
 use crate::api::{
@@ -14,20 +14,18 @@ use emp_transport::SseJsonParser;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-impl AeroCallback<'_> {
+impl AeroRoute<'_> {
     pub(crate) async fn serve(
         &self,
-        config: &Value,
         body: &Value,
         request: (Request<'_>, &BTreeMap<String, String>),
         websocket: &mut ObservedWebSocket<'_>,
         monitor: &mut DisconnectMonitor,
     ) -> TurnResult {
-        let state = self.0;
+        let state = self.state;
         let mut call = None;
         let mut upstream = match open(
-            state,
-            config,
+            self,
             body,
             request,
             websocket.observation,
