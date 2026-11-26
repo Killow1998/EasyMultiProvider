@@ -62,6 +62,7 @@ pub(super) fn project<'a>(
         );
     }
     let mut slugs = BTreeMap::new();
+    let mut entry_slugs = Vec::new();
     let snapshot = CatalogSnapshot {
         entries: valid.iter().filter_map(|model| {
             let slug = model["slug"].as_str()?;
@@ -82,6 +83,7 @@ pub(super) fn project<'a>(
                 }
             };
             slugs.insert(id, slug);
+            entry_slugs.push(slug);
             let owner = matches!(&source, CatalogSource::Account(id) | CatalogSource::Provider(id) if shared(id))
                 .then(|| TEAM.into());
             Some(CatalogEntry { id: id.into(), source, owner })
@@ -165,21 +167,23 @@ pub(super) fn project<'a>(
     );
     if team_projects(operation) && !team_projected {
         let unavailable = unavailable();
-        hidden.extend(snapshot.entries.iter().filter_map(|entry| {
-            let id = match &entry.source {
-                CatalogSource::Account(id) | CatalogSource::Provider(id)
-                    if entry.owner.as_deref() == Some(TEAM) =>
-                {
-                    id
-                }
-                _ => return None,
-            };
-            let denied = permissions.get(id).map_or_else(
-                || unavailable.contains(&id.as_str()),
-                |permission| permission["available"] != true,
-            );
-            denied.then(|| slugs[entry.id.as_str()].to_owned())
-        }));
+        hidden.extend(
+            snapshot
+                .entries
+                .iter()
+                .zip(&entry_slugs)
+                .filter_map(|(entry, slug)| {
+                    let (CatalogSource::Account(id) | CatalogSource::Provider(id)) = &entry.source
+                    else {
+                        return None;
+                    };
+                    let denied = unavailable.contains(&id.as_str())
+                        || permissions
+                            .get(id)
+                            .is_some_and(|permission| permission["available"] != true);
+                    denied.then(|| (*slug).to_owned())
+                }),
+        );
     }
     (hidden, added)
 }

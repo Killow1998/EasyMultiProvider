@@ -184,7 +184,7 @@ impl HookOperation {
             if let Some(input) = input.take() {
                 params = json!({"operation_id":self.id, "caller_id":caller, "input":input()});
             }
-            let local = if collect { Instant::now() } else { start } + phase.local_budget();
+            let local = start + phase.local_budget();
             let deadline = std::iter::once(local)
                 .chain(self.deadline)
                 .chain(deadline)

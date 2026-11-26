@@ -72,6 +72,7 @@ fn publish_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
 }
 
 pub(super) struct CatalogPublication<'a> {
+    state: &'a ServerState,
     refresh: &'a CatalogRefreshState,
     ticket: CatalogTicket,
 }
@@ -80,6 +81,7 @@ impl<'a> CatalogPublication<'a> {
     pub(super) fn begin(state: &'a ServerState) -> Option<Self> {
         let refresh = &state.catalog.refresh;
         Some(Self {
+            state,
             refresh,
             ticket: refresh.begin_catalog_publication()?,
         })
@@ -102,7 +104,7 @@ impl<'a> CatalogPublication<'a> {
                 ));
             }
             edit.commit_with(selection, |saved, transaction| {
-                let catalog = emp_codex::merged_catalog::client_catalog(saved, catalog);
+                let catalog = super::client_view(self.state, saved, catalog);
                 transaction.remember(path)?;
                 write(&catalog)?;
                 Ok::<_, emp_state::ConfigError>((model_count(&catalog), true))

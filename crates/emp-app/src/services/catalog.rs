@@ -45,7 +45,13 @@ pub(crate) fn response_catalog_etag(state: &ServerState) -> Option<String> {
 }
 
 pub(crate) fn client_catalog(state: &ServerState, config: &Value) -> Value {
-    let catalog = emp_codex::merged_catalog::client_catalog(config, server_catalog(state, config));
+    client_view(state, config, server_catalog(state, config))
+}
+
+/// The only conversion from a server catalog to what Codex clients read: client aliases,
+/// then the selected client version's compatibility rules.
+pub(crate) fn client_view(state: &ServerState, config: &Value, server: Value) -> Value {
+    let catalog = emp_codex::merged_catalog::client_catalog(config, server);
     emp_codex::merged_catalog::for_client_version(
         catalog,
         state

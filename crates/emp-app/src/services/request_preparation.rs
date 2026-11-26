@@ -90,6 +90,7 @@ pub(crate) fn prepare_with_config(
             Value::String(state.backend.codex.auth_path.to_string_lossy().into_owned()),
         );
     }
+    let team_owns_budget = context.team_owns_budget(state);
     let automatic = modules
         .select_source(&config, request, context)
         .or_else(|| match operation {
@@ -108,6 +109,7 @@ pub(crate) fn prepare_with_config(
             &route,
             request.get("service_tier").and_then(Value::as_str),
             !matches!(operation, RequestOperation::Images),
+            team_owns_budget,
         )
         .map_err(RequestPreparationError::TeamAccess)?;
     prepare_external_request(&config, &mut route, request)?;

@@ -42,8 +42,9 @@ impl<'state> LegacyPolicy<'state> {
         route: &ResolvedRoute,
         tier: Option<&str>,
         budget: bool,
+        team_owns_budget: bool,
     ) -> Result<(), RequestDenied> {
-        if route.dialect == Dialect::CodexNative && team_hooks::active(self.0) {
+        if route.dialect == Dialect::CodexNative && team_owns_budget {
             return Ok(());
         }
         self.check_legacy_route(route, tier)?;
@@ -68,7 +69,7 @@ impl<'state> LegacyPolicy<'state> {
         context: AccessContext<'_, '_>,
     ) -> bool {
         let state = self.0;
-        if !team_hooks::active(state) && self.check_legacy_route(route, tier).is_err() {
+        if !context.team_owns_budget(state) && self.check_legacy_route(route, tier).is_err() {
             return false;
         }
         let identity = route.provider.value().get("account").and_then(|account| {

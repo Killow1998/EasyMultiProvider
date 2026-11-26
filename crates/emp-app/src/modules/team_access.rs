@@ -63,6 +63,19 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
         self
     }
 
+    /// Whether Team API3 owns this call's budget, judged from the call's hook snapshot
+    /// (the live registry only when no snapshot was taken), so route admission and the
+    /// outbound check never see different Team generations.
+    pub(crate) fn team_owns_budget(&self, state: &ServerState) -> bool {
+        match self.hooks {
+            Some(hooks) => hooks
+                .as_ref()
+                .and_then(|hooks| hooks.module(TEAM))
+                .is_some_and(|module| module.hooks.contains(&HookPhase::ProjectAccounts)),
+            None => active(state),
+        }
+    }
+
     pub(crate) fn reborrow(&mut self) -> AccessContext<'_, 'peer> {
         AccessContext {
             incoming: self.incoming,
