@@ -1,7 +1,6 @@
 use super::runtime::V2Handle;
 use emp_modules::{
-    Command,
-    decision::{PlanReply, Request},
+    decision::PlanReply,
     decision_plan::{DiscoveryPlan, DiscoveryRequest, Plan, PlanRequest},
 };
 
@@ -10,15 +9,7 @@ impl V2Handle {
         &self,
         input: PlanRequest,
     ) -> Result<Result<Plan, emp_modules::decision_plan::PlanError>, String> {
-        self.call_typed::<PlanReply>(Command::Decision {
-            request: Request::Plan {
-                default_service: input.default_service,
-                override_service: input.override_service,
-                model: input.model,
-                context: input.context,
-            },
-        })
-        .map(|reply| {
+        self.call_typed::<PlanReply>(input.into()).map(|reply| {
             reply.map(|request| Plan {
                 endpoint: request.protocol.endpoint_path().into(),
                 request,
@@ -30,11 +21,6 @@ impl V2Handle {
         &self,
         input: DiscoveryRequest,
     ) -> Result<DiscoveryPlan, String> {
-        self.call_typed(Command::Decision {
-            request: Request::Discover {
-                base: input.base,
-                protocol: input.protocol,
-            },
-        })
+        self.call_typed(input.into())
     }
 }

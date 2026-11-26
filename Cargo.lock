@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "emp-mod-gateway"
-version = "0.10.0-beta"
+version = "0.10.1-beta"
 dependencies = [
  "emp-modules",
  "serde_json",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "emp-mod-gateway-api3"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "emp-mod-gateway",
  "emp-modules",

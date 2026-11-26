@@ -872,6 +872,97 @@ fn callbacks_validate_both_credentials_and_their_route_scope() {
 }
 
 #[test]
+fn callbacks_forward_only_the_parents_forwardable_authorization() {
+    let body = br#"{"model":"forward/model","input":"fixture","stream":false}"#;
+    run_with(
+        2,
+        |_, config| {
+            let base = config["codex_base_url"].clone();
+            config["providers"].as_array_mut().unwrap().push(json!({
+                "id":"forward","base_url":base,"protocol":"responses","auth_mode":"forward"
+            }));
+            config["models"].as_array_mut().unwrap().push(json!({
+                "id":"forward/model","provider":"forward","upstream_id":"forwarded","enabled":true
+            }));
+            None
+        },
+        async |server, root, upstream, device, device_id| {
+            let (process, listener) = start(server, root, 1).await;
+            let state = &server.state;
+            let local_key = format!("Authorization: Bearer {}", state.backend.gateway_key);
+            let ordinary = "Authorization: Bearer ordinary-parent";
+            for (target, auth, caller, expected) in [
+                ("/callback", device, device_id, None),
+                ("/management-callback", device, "local", None),
+                ("/management-callback", &local_key, "local", None),
+                (
+                    "/management-callback",
+                    ordinary,
+                    "local",
+                    Some("Bearer ordinary-parent"),
+                ),
+            ] {
+                let (mut client, mut side, credentials) =
+                    parent(server, &listener, target, auth).await;
+                let wire = json_request(
+                    credentials.address.port(),
+                    RESPONSES,
+                    &credentials.headers(),
+                    body,
+                );
+                let request =
+                    crate::http::request::parse_request(str::from_utf8(&wire).unwrap()).unwrap();
+                let (_cutoff, cutoff) = tokio::sync::watch::channel(());
+                let identity = state
+                    .backend
+                    .modules
+                    .registry
+                    .callbacks
+                    .get()
+                    .unwrap()
+                    .admit(request, cutoff, &state.lifecycle.test_hooks)
+                    .unwrap()
+                    .identity;
+
+                let mut callback = credentials.send(RESPONSES, body).await;
+                let mut reply = Vec::new();
+                if let Some(authorization) = expected {
+                    let (mut socket, head) = tokio::select! {
+                        arrived = upstream_request(upstream, RESPONSES) => arrived,
+                        result = callback.read_to_end(&mut reply) => panic!(
+                            "expected forwarded request, got {result:?}: {}", String::from_utf8_lossy(&reply)
+                        ),
+                    };
+                    assert_eq!(fields(&head, "authorization"), [authorization.as_bytes()]);
+                    respond_compact(&mut socket, br#"{"id":"resp-forwarded","object":"response","status":"completed","output":[]}"#).await;
+                    callback.read_to_end(&mut reply).await.unwrap();
+                    assert_status(&reply, 200);
+                } else {
+                    tokio::select! {
+                        result = callback.read_to_end(&mut reply) => { result.unwrap(); },
+                        _ = upstream.accept() => panic!("parent credential reached upstream"),
+                    }
+                    assert_status(&reply, 401);
+                    assert!(
+                        json_body(&reply)["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("forward provider requires an incoming Authorization header")
+                    );
+                    assert!(upstream.accept().now_or_never().is_none());
+                }
+                assert_eq!(identity.caller.id, caller);
+                assert_eq!(identity.authorization.as_deref(), expected);
+                side.write_u8(b'f').await.unwrap();
+                assert_status(&read_head(&mut client).await.unwrap(), 200);
+                settled(server).await;
+            }
+            process.stop().await.unwrap();
+        },
+    );
+}
+
+#[test]
 fn generation_exit_revokes_only_its_own_callbacks_and_inflight_work() {
     run(2, async |server, root, upstream, auth, _| {
         let (old, old_listener) = start(server, root, 1).await;

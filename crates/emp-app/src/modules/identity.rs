@@ -10,6 +10,12 @@ pub(crate) struct Caller {
     pub(crate) used_device_key: bool,
 }
 
+impl Caller {
+    pub(crate) fn forwards_authorization(&self) -> bool {
+        !self.used_device_key
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct CallerDelegation {
     pub(crate) caller: Caller,

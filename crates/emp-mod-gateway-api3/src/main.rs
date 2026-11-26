@@ -40,7 +40,7 @@ fn main() -> io::Result<()> {
         })
     });
     register(&mut handlers, PLAN, |input: Request| {
-        let reply: Reply<Value> = emp_mod_gateway::handle(input.into()).map_err(str::to_owned);
+        let reply: Reply<Value> = emp_mod_gateway::plan(input).map_err(str::to_owned);
         Ok(reply)
     });
     register(&mut handlers, READ_PANEL, |PanelRead { entry }| {

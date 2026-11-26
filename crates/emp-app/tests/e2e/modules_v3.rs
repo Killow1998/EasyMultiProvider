@@ -2,16 +2,22 @@ mod aggregate_plan;
 mod decision_plan;
 mod fixture;
 
+use crate::support::http::send_request;
 use crate::support::{
     Emp, PROVIDER_KEY, Response, SseClient, Upstream, Workspace, http, modules::eventually,
     write_file,
 };
 use emp_modules::handshake::OPERATION_HEADER;
-use emp_test_support::{Deadline, write_executable};
+use emp_test_support::{
+    Deadline,
+    websocket::{ClientWebSocket, WebSocketPoll},
+    write_executable,
+};
 use fixture::{CALLBACK_BODY, CONTROL, DEVICE_TOKEN, Observation, deadline, sideband, v2, v3};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
@@ -118,6 +124,91 @@ fn gateway_v3_requires_a_declared_and_valid_plan() {
         assert_eq!(reply.json()["error"]["code"], "module_disabled");
         emp.stop();
     }
+}
+
+#[test]
+fn gateway_rechecks_http_identification_after_revocation() {
+    gateway_delayed_identification("gateway-gated-http", "DELETE");
+}
+
+#[test]
+fn gateway_rechecks_websocket_identification_after_rotation() {
+    gateway_delayed_identification("gateway-gated-ws", "POST");
+}
+
+fn gateway_delayed_identification(mode: &str, method: &str) {
+    let upstream = Upstream::start();
+    upstream.reply_json(&json!({"id":"resp-stale-device","object":"response",
+        "status":"completed","model":"upstream-model","output":[]}));
+    let workspace = Workspace::with_routes(&upstream);
+    write_file(
+        &workspace.root.join("state/gateway-clients.json"),
+        &json!([{"id":"device","name":"Desktop","created_at":1.0,
+            "digest":format!("{:x}", Sha256::digest(DEVICE_TOKEN.as_bytes()))}])
+        .to_string(),
+    );
+    let artifact = v3(&workspace, "gateway", mode);
+    save(
+        &workspace,
+        &json!({"gateway":install(None,Some(&artifact))}),
+    );
+    let side = sideband();
+    let emp = start(&workspace, &side, None, None);
+    let wait = deadline();
+    let mut control = Observation::next(&side, &wait);
+    let auth = format!("Bearer {DEVICE_TOKEN}");
+    let mut socket = (method == "POST").then(|| {
+        ClientWebSocket::connect(
+            &format!("ws://127.0.0.1:{}/v1/responses", emp.port),
+            &BTreeMap::from([("Authorization".into(), auth.clone())]),
+            wait.remaining(),
+        )
+        .unwrap()
+    });
+    let body = json!({"model":"responses/model","input":"stale device"});
+    let stream = if let Some(socket) = socket.as_mut() {
+        let mut body = body;
+        body["type"] = json!("response.create");
+        socket.send_json_before(&body, &wait).unwrap();
+        None
+    } else {
+        Some(
+            send_request(
+                emp.port,
+                "POST",
+                "/v1/responses",
+                &[
+                    ("Authorization", &auth),
+                    ("Content-Type", "application/json"),
+                ],
+                body.to_string().as_bytes(),
+                &wait,
+            )
+            .unwrap(),
+        )
+    };
+    assert_eq!(control.read(&wait), Some(b'?'));
+    let updated = emp.api(
+        method,
+        "/api/gateway/clients",
+        Some(&json!({"id":"device"})),
+    );
+    assert_eq!(updated.status, 200, "{}", updated.text());
+    control.send(b'!', &wait);
+    if let Some(stream) = stream {
+        let reply = Response::read_before(stream, &wait).unwrap();
+        assert_eq!(reply.status, 401, "{}", reply.text());
+    } else {
+        assert_eq!(
+            socket
+                .unwrap()
+                .poll_receive_text_with_timeout(wait.remaining())
+                .unwrap(),
+            WebSocketPoll::Closed { code: Some(1008) }
+        );
+    }
+    upstream.assert_idle();
+    emp.stop();
 }
 
 #[test]

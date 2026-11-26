@@ -392,6 +392,7 @@ fn child_exit_disconnects_every_waiter() {
     let host = peer.handle();
     let first = host.start_request("module.gated", json!(1)).unwrap();
     let second = host.start_request("module.gated", json!(2)).unwrap();
+    let prepared = host.prepare_request("module.echo", Value::Null).unwrap();
     starting.recv_timeout(budget()).unwrap();
     starting.recv_timeout(budget()).unwrap();
     host.notify("module.exit", Value::Null).unwrap();
@@ -402,7 +403,11 @@ fn child_exit_disconnects_every_waiter() {
     ));
     assert!(matches!(
         host.start_request("module.echo", Value::Null),
-        Err(CallError::Disconnected)
+        Err(CallError::RequestNotSent)
+    ));
+    assert!(matches!(
+        prepared.enqueue(None),
+        Err(CallError::RequestNotSent)
     ));
 }
 
@@ -598,18 +603,21 @@ fn check_broken_write_pipe() {
     let disconnect_deadline = Deadline::after(test_timeout(Duration::from_secs(1)));
     release.send(()).unwrap();
     let result = queued_result.wait_for(disconnect_deadline).unwrap();
-    assert!(matches!(result, Err(CallError::Disconnected)), "{result:?}");
+    assert!(
+        matches!(result, Err(CallError::RequestNotSent)),
+        "{result:?}"
+    );
     assert_eq!(
         write_failure.wait().unwrap().unwrap_err().kind(),
         io::ErrorKind::BrokenPipe
     );
     assert!(matches!(
         failing.wait(budget()),
-        Err(CallError::Disconnected)
+        Err(CallError::RequestNotSent)
     ));
     assert!(matches!(
         host.start_request("module.echo", json!(4)),
-        Err(CallError::Disconnected)
+        Err(CallError::RequestNotSent)
     ));
     let cancelled_on_drop = token.is_cancelled();
     finish.send(()).unwrap();

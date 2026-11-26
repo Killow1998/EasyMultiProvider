@@ -12,13 +12,9 @@ use emp_test_support::{
 use emp_updater::worker::UPDATE_READY_WAIT;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, time::Duration};
+use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
 #[cfg(target_os = "linux")]
-use std::{
-    path::{Path, PathBuf},
-    thread,
-    time::Instant,
-};
+use std::{path::Path, thread, time::Instant};
 
 const OLD_DEVICE_KEY: &str = "old-device-key";
 
@@ -1010,7 +1006,7 @@ fn start_gateway(
     workspace: &Workspace,
     api2: &mut BuiltModule,
     api3: Option<&mut BuiltModule>,
-) -> (ModuleEmp, PathBuf) {
+) -> (ModuleEmp, PathBuf, Option<PathBuf>) {
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
     let (decision, _) = BuiltModule::current("decision").stage_with_start_log(&directory);
@@ -1019,14 +1015,19 @@ fn start_gateway(
         "decision":{"enabled":true,"versions":{},"artifact":decision},
         "gateway":{"enabled":true,"versions":{},"artifact":legacy}
     });
-    if let Some(api3) = api3 {
-        let (current, _) = api3.stage_with_start_log(&directory);
+    let api3_starts = api3.map(|api3| {
+        let (current, starts) = api3.stage_with_start_log(&directory);
         installs["gateway"]["by_host_api"] = json!({"3":{"artifact":current}});
-    }
+        starts
+    });
     write_file(&directory.join("modules.json"), &installs.to_string());
     let mut command = workspace.command();
     command.args(workspace.serve_arguments());
-    (ModuleEmp::spawn(workspace, command), api2_starts)
+    (
+        ModuleEmp::spawn(workspace, command),
+        api2_starts,
+        api3_starts,
+    )
 }
 
 #[test]
@@ -1048,7 +1049,7 @@ fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
                 "digest":format!("{:x}", Sha256::digest(SHARED_GATEWAY_KEY.as_bytes()))}])
             .to_string(),
         );
-        let (emp, api2_starts) = start_gateway(&workspace, &mut api2, api3.as_mut());
+        let (emp, api2_starts, api3_starts) = start_gateway(&workspace, &mut api2, api3.as_mut());
         let module = api3.as_ref().unwrap_or(&api2);
         let pid = emp.active(module);
         if v3 {
@@ -1069,15 +1070,40 @@ fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
             "createGatewaySettings"
         );
         let device = gateway_client(&emp, &json!({"name":"  Desktop  "}));
+        let remaining = gateway_client(&emp, &json!({"name":"Laptop"}));
         assert_eq!(device["name"], "Desktop");
+        assert_eq!(remaining["name"], "Laptop");
         let device_key = device["api_key"].as_str().unwrap();
         for (key, id, name) in [
             (SHARED_GATEWAY_KEY, "shared", ""),
             (device_key, device["id"].as_str().unwrap(), "Desktop"),
+            (
+                remaining["api_key"].as_str().unwrap(),
+                remaining["id"].as_str().unwrap(),
+                "Laptop",
+            ),
         ] {
             assert_ok(&routed(&emp, key, "first/model", "gateway-http"), "first");
             let forwarded = routes.assert_forwarded("first", "/v1/responses", "upstream-model");
             assert_gateway_caller(&emp, &forwarded, id, name);
+        }
+        let usage = report(
+            &emp,
+            "/api/gateway/usage?group=device&start=0&end=4102444800",
+        );
+        let rows = usage["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{usage}");
+        for client in [&device, &remaining] {
+            let row = rows
+                .iter()
+                .find(|row| row["caller_id"] == client["id"])
+                .unwrap();
+            assert_eq!(row["caller_name"], client["name"]);
+            assert_eq!(row["calls"], 1, "{row}");
+            assert_eq!(row["completed"], 1, "{row}");
+            assert_eq!(row["input_tokens"], 7, "{row}");
+            assert_eq!(row["output_tokens"], 3, "{row}");
+            assert_eq!(row["models"][0]["model"], "upstream-model", "{row}");
         }
         let denied = routed(&emp, device_key, "second/model", "gateway-forward");
         assert_eq!(denied.status, 401, "{}", denied.text());
@@ -1127,7 +1153,7 @@ fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
         );
         routes.assert_idle();
 
-        gateway_websocket(&emp, &routes, &replacement);
+        gateway_websocket(&emp, &routes, &replacement, &remaining);
         assert_eq!(
             routed(
                 &emp,
@@ -1139,7 +1165,28 @@ fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
             401
         );
         routes.assert_idle();
-        let remaining = gateway_client(&emp, &json!({"name":"Laptop"}));
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+        let mut forward = gateway_socket(&emp, remaining["api_key"].as_str().unwrap(), &deadline);
+        forward.send_json_before(
+            &json!({"type":"response.create","model":"second/model","input":"Gateway WS forward"}),
+            &deadline,
+        ).unwrap();
+        let frame = forward
+            .poll_receive_text_with_timeout(deadline.remaining())
+            .unwrap();
+        let WebSocketPoll::Text(text) = frame else {
+            panic!("unexpected Gateway WS forward frame: {frame:?}");
+        };
+        let event: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(event["type"], "error", "{event}");
+        assert_eq!(event["status"], denied.status, "{event}");
+        assert_eq!(
+            event["error"]["message"],
+            denied.json()["error"]["message"],
+            "{event}"
+        );
+        routes.assert_idle();
+        forward.close();
         emp.change("gateway", "disable");
         emp.assert_gone(pid);
         assert_unavailable(&emp, "gateway", &routes);
@@ -1166,8 +1213,9 @@ fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
         assert_ok(&local, "first");
         routes.assert_forwarded("first", "/v1/decisions", "first-decision");
         emp.stop();
-        if v3 {
+        if let Some(api3_starts) = api3_starts {
             assert_eq!(fs::read_to_string(api2_starts).unwrap(), "");
+            assert_eq!(fs::read_to_string(api3_starts).unwrap(), format!("{pid}\n"));
         }
     }
 }
@@ -1202,27 +1250,30 @@ fn assert_gateway_caller(emp: &Emp, forwarded: &UpstreamRequest, id: &str, name:
     });
     assert_eq!(matching.len(), 1, "{matching:?}");
     assert_eq!(matching[0]["caller_id"], id, "{matching:?}");
+    assert_eq!(matching[0]["provider_id"], "first", "{matching:?}");
     assert_eq!(
         matching[0]["caller_name"].as_str().unwrap_or_default(),
         name
     );
 }
 
-fn gateway_websocket(emp: &Emp, routes: &Routes, client: &Value) {
+fn gateway_socket(emp: &Emp, key: &str, deadline: &Deadline) -> ClientWebSocket {
+    ClientWebSocket::connect(
+        &format!("ws://127.0.0.1:{}/v1/responses", emp.port),
+        &BTreeMap::from([("Authorization".into(), format!("Bearer {key}"))]),
+        deadline.remaining(),
+    )
+    .unwrap()
+}
+
+fn gateway_websocket(emp: &Emp, routes: &Routes, client: &Value, remaining: &Value) {
     routes.first.reply_response_script(&[1, 2, 3].map(|turn| {
         json!({"id":format!("resp-device-{turn}"),"object":"response","status":"completed",
             "model":"upstream-model","output":[],"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}})
     }));
     let budget = test_timeout(Duration::from_secs(5));
     let key = client["api_key"].as_str().unwrap();
-    let connect = || {
-        ClientWebSocket::connect(
-            &format!("ws://127.0.0.1:{}/v1/responses", emp.port),
-            &BTreeMap::from([("Authorization".into(), format!("Bearer {key}"))]),
-            budget.duration(),
-        )
-        .unwrap()
-    };
+    let connect = || gateway_socket(emp, key, &Deadline::after(budget));
     let mut two_turns = connect();
     let mut revoked = connect();
     let body = json!({"type":"response.create","model":"first/model","input":"Gateway WS"});
@@ -1287,14 +1338,16 @@ fn gateway_websocket(emp: &Emp, routes: &Routes, client: &Value) {
     );
     routes.assert_idle();
     let history = report(emp, "/api/gateway/usage?start=0&end=4102444800");
-    let recorded: u64 = history["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["caller_id"] == client["id"])
-        .map(|row| row["calls"].as_u64().unwrap())
-        .sum();
-    assert_eq!(recorded, device["calls"].as_u64().unwrap(), "{history}");
+    for (id, count) in [(&client["id"], 5), (&remaining["id"], 1)] {
+        let recorded: u64 = history["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["caller_id"] == *id)
+            .map(|row| row["calls"].as_u64().unwrap())
+            .sum();
+        assert_eq!(recorded, count, "{history}");
+    }
     two_turns.close();
 }
 
@@ -1313,7 +1366,7 @@ fn m02_gateway_api2_and_api3_preserve_a_bad_device_file() {
             &workspace.root.join("state/gateway-key"),
             SHARED_GATEWAY_KEY,
         );
-        let (emp, _) = start_gateway(&workspace, &mut api2, api3.as_mut());
+        let (emp, _, _) = start_gateway(&workspace, &mut api2, api3.as_mut());
         let rejected = || {
             assert_eq!(emp.status("gateway")["error"], "invalid_gateway_clients");
             assert_unavailable(&emp, "gateway", &routes);

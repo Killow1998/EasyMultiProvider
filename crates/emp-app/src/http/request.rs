@@ -78,7 +78,7 @@ impl<'a> Request<'a> {
                 }
             }
             if let Some(caller) = &source.caller {
-                if caller.used_device_key {
+                if !caller.forwards_authorization() {
                     headers.remove("authorization");
                 }
                 headers.insert("x-emp-caller-id".into(), caller.id.clone());

@@ -134,7 +134,7 @@ fn local_proxy_origin(request: Request<'_>, peer: Option<IpAddr>) -> bool {
     peer.is_some_and(|peer| peer.is_loopback()) && request.header("Origin").is_none()
 }
 
-fn local_key_matches(token: Option<&str>, state: &ServerState) -> bool {
+pub(super) fn local_key_matches(token: Option<&str>, state: &ServerState) -> bool {
     token.is_some_and(|value| {
         constant_time_eq(value.as_bytes(), state.backend.gateway_key.as_bytes())
     })

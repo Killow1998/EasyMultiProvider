@@ -196,13 +196,24 @@ impl GatewayClientsHandle {
             })
             .collect();
         self.hooks.before_identify();
-        let caller: gateway_plan::Caller =
-            call::<Option<_>>(planner, Request::Identify { digest, candidates }).ok()??;
-        Some(Caller {
-            id: caller.id,
-            name: caller.name,
-            used_device_key: true,
-        })
+        let caller: gateway_plan::Caller = call::<Option<_>>(
+            planner,
+            Request::Identify {
+                digest: digest.clone(),
+                candidates,
+            },
+        )
+        .ok()??;
+        self.clients
+            .lock()
+            .ok()?
+            .iter()
+            .any(|client| client.id == caller.id && client.digest == digest)
+            .then_some(Caller {
+                id: caller.id,
+                name: caller.name,
+                used_device_key: true,
+            })
     }
 
     pub(super) fn list(&self) -> Vec<impl Serialize> {

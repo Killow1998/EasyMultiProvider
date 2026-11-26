@@ -69,7 +69,7 @@ impl From<CallError> for Failure {
     fn from(error: CallError) -> Self {
         match error {
             CallError::TimedOut => Self::Timeout,
-            CallError::Disconnected => Self::Exited,
+            CallError::RequestNotSent | CallError::Disconnected => Self::Exited,
             CallError::Remote(_) => Self::InvalidReply,
             CallError::InvalidFrame => Self::InvalidFrame,
             CallError::Cancelled => Self::Cancelled,

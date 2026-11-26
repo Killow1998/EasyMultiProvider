@@ -26,6 +26,7 @@ pub(crate) use legacy_v2::{
 fn call_error_code(error: emp_modules::peer::CallError) -> &'static str {
     use emp_modules::peer::CallError;
     match error {
+        CallError::RequestNotSent => "module_stopped",
         CallError::TimedOut | CallError::Disconnected => "module_unresponsive",
         CallError::Cancelled | CallError::InvalidFrame | CallError::Remote(_) => {
             "invalid_module_reply"

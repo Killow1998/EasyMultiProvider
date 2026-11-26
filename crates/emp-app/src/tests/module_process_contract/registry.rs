@@ -46,6 +46,45 @@ pub(super) fn with_registry_server(check: impl AsyncFnOnce(&ServerHandle, &Path)
 }
 
 #[test]
+fn decision_exit_before_enqueue_returns_module_stopped() {
+    with_registry_server(async |server, root| {
+        let (process, manifest) = start(root, "decision", json!([{"type":"decision_plan"}])).await;
+        let state = &server.state;
+        let address = server.local_addr();
+        state
+            .backend
+            .modules
+            .registry
+            .publish_for_test(
+                manifest,
+                1,
+                &process,
+                address.port(),
+                state.backend.gateway_key.len(),
+            )
+            .unwrap();
+        assert!(matches!(
+            process
+                .connection()
+                .call("module.exit", Value::Null, budget()),
+            Err(CallError::Disconnected)
+        ));
+        assert!(process.stop().await.unwrap().success());
+        let wire = json_request(
+            address.port(),
+            "/v1/decisions",
+            &[&format!(
+                "Authorization: Bearer {}",
+                state.backend.gateway_key
+            )],
+            b"{}",
+        );
+        let reply = assert_wire(address, &wire, false, 503).await;
+        assert_eq!(json_body(&reply)["error"]["code"], "module_stopped");
+    });
+}
+
+#[test]
 fn module_routes_match_literal_paths_and_authorize_before_handoff() {
     with_registry_server(check_routes);
 }

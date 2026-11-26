@@ -50,6 +50,7 @@ const MANIFEST: &str = r#"{
         {"type":"http_route","id":"upload","method":"POST","path":"/upload","auth":"management"},
         {"type":"http_route","id":"sse","method":"GET","path":"/sse","auth":"management"},
         {"type":"http_route","id":"callback","method":"POST","path":"/callback","auth":"proxy"},
+        {"type":"http_route","id":"management-callback","method":"POST","path":"/management-callback","auth":"management"},
         {"type":"http_route","id":"probe","method":"GET","path":"/probe","auth":"management"},
         {"type":"http_route","id":"drop","method":"GET","path":"/drop","auth":"management"},
         {"type":"http_route","id":"redirect","method":"GET","path":"/redirect","auth":"management"},
@@ -189,7 +190,7 @@ async fn serve(
         .unwrap();
     side.write_all(&head).await.unwrap();
     match path {
-        b"/callback" => {
+        b"/callback" | b"/management-callback" => {
             callbacks::child(socket, side, target, &head, &params).await;
             return;
         }

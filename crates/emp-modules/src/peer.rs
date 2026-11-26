@@ -72,6 +72,7 @@ impl Side {
 
 #[derive(Debug)]
 pub enum CallError {
+    RequestNotSent,
     Disconnected,
     Cancelled,
     TimedOut,
@@ -82,7 +83,7 @@ pub enum CallError {
 impl fmt::Display for CallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Disconnected => f.write_str("连接已断开"),
+            Self::RequestNotSent | Self::Disconnected => f.write_str("连接已断开"),
             Self::Cancelled => f.write_str("请求已取消"),
             Self::TimedOut => f.write_str("请求超时"),
             Self::InvalidFrame => f.write_str("无法编码有效的 JSON-RPC 帧"),
@@ -371,16 +372,21 @@ impl PeerHandle {
         params: Value,
     ) -> Result<PreparedRequest, CallError> {
         let method = method.into();
-        let (frame, id) = self.prepare_outgoing(move |connection| {
-            let id = RequestId::from(format!("{}{}", self.side.prefix(), connection.next_id));
-            connection.next_id += 1;
-            let request = Request {
-                id: id.clone(),
-                method,
-                params,
-            };
-            (request.into(), id)
-        })?;
+        let (frame, id) = self
+            .prepare_outgoing(move |connection| {
+                let id = RequestId::from(format!("{}{}", self.side.prefix(), connection.next_id));
+                connection.next_id += 1;
+                let request = Request {
+                    id: id.clone(),
+                    method,
+                    params,
+                };
+                (request.into(), id)
+            })
+            .map_err(|error| match error {
+                CallError::Disconnected => CallError::RequestNotSent,
+                error => error,
+            })?;
         Ok(PreparedRequest {
             peer: self.clone(),
             id,
@@ -498,7 +504,7 @@ impl PeerHandle {
                     connection.writer.take();
                     connection.pending.retain(|_, pending| {
                         if !pending.sent {
-                            pending.reply.complete(Err(CallError::Disconnected));
+                            pending.reply.complete(Err(CallError::RequestNotSent));
                         }
                         pending.sent
                     });
@@ -633,14 +639,17 @@ impl PreparedRequest {
     pub fn enqueue(self, deadline: Option<Instant>) -> Result<PendingRequest, CallError> {
         let Self { peer, id, frame } = self;
         let mut state = peer.connection.lock().unwrap();
-        let connection = state.as_mut().ok_or(CallError::Disconnected)?;
-        let writer = connection.writer()?;
+        let connection = state.as_mut().ok_or(CallError::RequestNotSent)?;
+        let writer = connection
+            .writer
+            .as_ref()
+            .ok_or(CallError::RequestNotSent)?;
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(CallError::TimedOut);
         }
         writer
             .send(Outgoing::Request(id.clone(), frame))
-            .map_err(|_| CallError::Disconnected)?;
+            .map_err(|_| CallError::RequestNotSent)?;
         let reply = Arc::new(Reply::default());
         connection.pending.insert(
             id.clone(),

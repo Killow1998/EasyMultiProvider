@@ -2,12 +2,15 @@ use super::{
     body::{BodyError, MANAGEMENT_BODY_LIMIT, body_size_error, read_frame, request_length},
     error::{EntryError, JsonReply, insert_security_headers},
     management::ManagementSession,
-    proxy::{RequestAccess, local_caller, request_source, require_local_proxy, require_proxy},
+    proxy::{
+        RequestAccess, local_caller, local_key_matches, request_source, require_local_proxy,
+        require_proxy,
+    },
 };
 use crate::{
     app::ServerState,
     http::request::{module_runtime_target, request_body_timeout},
-    modules::{identity::CallerDelegation, process::DataEndpoint, registry::HttpRoute},
+    modules::{gateway, identity::CallerDelegation, process::DataEndpoint, registry::HttpRoute},
     server::{
         connection::{ConnectionContext, ForwardCancellation, wait_for_read_close},
         head::RawRequestHead,
@@ -151,9 +154,26 @@ async fn dispatch(
     if length > MANAGEMENT_BODY_LIMIT {
         return Err(body_size_error(MANAGEMENT_BODY_LIMIT, false).into());
     }
+    let authorization = request.header("Authorization");
+    let bearer = authorization.and_then(|value| value.strip_prefix("Bearer "));
+    let authorization = if local_key_matches(bearer, &state) || !caller.forwards_authorization() {
+        None
+    } else if route.auth == RouteAuth::Management
+        && let Some(bearer) = bearer
+    {
+        let state = Arc::clone(&state);
+        let bearer = bearer.to_owned();
+        let gateway_caller = run_blocking(move || gateway::identity(&state, &bearer))
+            .await
+            .map_err(|_| EntryError::internal())?;
+        authorization
+            .filter(|_| gateway_caller.is_none_or(|caller| caller.forwards_authorization()))
+    } else {
+        authorization
+    };
     let identity = CallerDelegation {
         caller,
-        authorization: request.header("Authorization").map(str::to_owned),
+        authorization: authorization.map(str::to_owned),
     };
     let result = forward(
         incoming,

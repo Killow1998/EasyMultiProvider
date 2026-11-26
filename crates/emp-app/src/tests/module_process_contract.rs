@@ -119,6 +119,31 @@ fn module_fixture() {
         let initialize = read_request(&mut input, "module.initialize");
         let manifest = std::env::var("EMP_TEST_API3_REGISTRY_MANIFEST").unwrap();
         write_initialize(&mut output, &initialize, &manifest);
+        if serde_json::from_str::<Value>(&manifest).unwrap()["id"] == "decision" {
+            use emp_modules::decision_plan::{DISCOVERY_PLAN, PLAN, Plan, PlanRequest};
+            let probe = read_control_request(&mut input, PLAN);
+            let request: PlanRequest = serde_json::from_value(probe["params"].clone()).unwrap();
+            let plan = emp_mod_decision::plan_request(
+                request.default_service,
+                request.model,
+                &request.context,
+            )
+            .map(|request| Plan {
+                request,
+                endpoint: "decisions".into(),
+            });
+            write_response(
+                &mut output,
+                &probe["id"],
+                &serde_json::to_string(&plan).unwrap(),
+            );
+            let discovery = read_request(&mut input, DISCOVERY_PLAN);
+            write_response(
+                &mut output,
+                &discovery,
+                r#"{"check_key":false,"filter_decisions":false}"#,
+            );
+        }
         read_request(&mut input, "module.exit");
         return;
     }
@@ -537,7 +562,7 @@ async fn stop_waits_for_each_io_thread_after_interrupting_detached_pipes() {
         timeout(budget(), held.released).await.unwrap().unwrap();
         assert!(matches!(
             pending.wait(budget()),
-            Err(CallError::Disconnected)
+            Err(CallError::RequestNotSent)
         ));
         assert_eq!(
             descendant.try_read(&mut [0]).unwrap_err().kind(),
@@ -615,7 +640,7 @@ async fn a_final_response_is_drained_after_exit_even_with_a_detached_descendant(
     timeout(budget(), writer_exit).await.unwrap().unwrap();
     assert!(matches!(
         pending.wait(budget()),
-        Err(CallError::Disconnected)
+        Err(CallError::RequestNotSent)
     ));
     assert!(
         timeout(budget(), process.stop())

@@ -200,7 +200,7 @@ fn child_process() {
         let mut ready = Socket::connect(control).await.unwrap();
         let aggregate = mode.starts_with("aggregate-");
         let decision = mode.starts_with("decision-");
-        let gateway = mode == "gateway-wrong-plan";
+        let gateway = mode.starts_with("gateway-");
         let mut manifest = json!({
             "id":if mode == "wrong-id" { "wrong-id" } else { &id },
             "module_version":VERSION,"host_api":{"major":3,"min_minor":0},
@@ -225,7 +225,7 @@ fn child_process() {
         ready.write_all(format!("{started}\n").as_bytes()).await.unwrap();
         write!(output, "Content-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
         output.flush().unwrap();
-        if aggregate || decision {
+        if aggregate || decision || matches!(mode.as_str(), "gateway-gated-http" | "gateway-gated-ws") {
             serve_plans(&mut input, &mut output, &mode, &mut ready).await;
             return;
         }
@@ -276,12 +276,50 @@ async fn serve_plans(
     mode: &str,
     sideband: &mut Socket,
 ) {
+    let mut identify_count = 0;
+    let mut held_identify = None;
     while let Some(request) = read_control(input) {
         if request["id"].is_null() {
             continue;
         }
         let params = &request["params"];
+        let mut hold = false;
         let result = match request["method"].as_str().unwrap() {
+            gateway_plan::PLAN => {
+                use gateway_plan::Request::{Identify, Remove, Replace};
+                Some(match serde_json::from_value(params.clone()).unwrap() {
+                    Identify { digest, candidates } => {
+                        if digest != "gateway-probe" {
+                            identify_count += 1;
+                            hold = identify_count == if mode == "gateway-gated-ws" { 2 } else { 1 };
+                        }
+                        let caller = candidates
+                            .into_iter()
+                            .find(|candidate| candidate.digest == digest)
+                            .map(|candidate| gateway_plan::Caller {
+                                id: candidate.id,
+                                name: candidate.name,
+                            });
+                        json!({"Ok":caller})
+                    }
+                    Remove { id, device_ids } => {
+                        let keep: Vec<_> = device_ids
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, candidate)| (candidate != &id).then_some(index))
+                            .collect();
+                        json!({"Ok":{"keep":keep}})
+                    }
+                    Replace { id, device_ids } => {
+                        let index = device_ids
+                            .iter()
+                            .position(|candidate| candidate == &id)
+                            .unwrap();
+                        json!({"Ok":{"index":index}})
+                    }
+                    _ => panic!("unexpected Gateway request: {params}"),
+                })
+            }
             aggregate_plan::PLAN => {
                 let candidates = params["candidates"].as_array().unwrap();
                 let ids: Vec<_> = candidates
@@ -397,6 +435,11 @@ async fn serve_plans(
             }}),
         }
         .to_string();
+        if hold {
+            held_identify = Some(response);
+            sideband.write_u8(b'?').await.unwrap();
+            continue;
+        }
         write!(
             output,
             "Content-Length: {}\r\n\r\n{response}",
@@ -404,6 +447,16 @@ async fn serve_plans(
         )
         .unwrap();
         output.flush().unwrap();
+        if let Some(response) = held_identify.take() {
+            assert_eq!(sideband.read_u8().await.unwrap(), b'!');
+            write!(
+                output,
+                "Content-Length: {}\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+            output.flush().unwrap();
+        }
     }
 }
 
