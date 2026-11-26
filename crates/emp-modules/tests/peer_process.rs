@@ -116,7 +116,11 @@ fn module_fixture() {
         let (release, gate) = mpsc::channel();
         waiting.lock().unwrap().insert(key, release);
         let (early, early_ran) = mpsc::channel();
-        token.on_cancel(move || early.send(()).unwrap());
+        let callback = peer.clone();
+        token.on_cancel(move || {
+            early.send(()).unwrap();
+            let _ = callback.notify("host.cancelled", json!(key));
+        });
         peer.notify("host.started", params.clone()).unwrap();
         gate.recv_timeout(budget()).unwrap();
         let (late, late_ran) = mpsc::channel();
@@ -251,6 +255,11 @@ fn cancellation_releases_the_waiter_before_the_handler_and_reaches_its_token() {
     let mut handlers = Handlers::default();
     let (started, starting) = mpsc::channel();
     let (finished, finishing) = mpsc::channel();
+    let (cancelled, cancellation) = mpsc::channel();
+    handlers.register("host.cancelled", move |params, _, _| {
+        cancelled.send(params).unwrap();
+        Ok(Value::Null)
+    });
     handlers.register("host.started", move |params, _, _| {
         started.send(params).unwrap();
         Ok(Value::Null)
@@ -264,6 +273,7 @@ fn cancellation_releases_the_waiter_before_the_handler_and_reaches_its_token() {
     let request = host.start_request("module.gated", json!(1)).unwrap();
     assert_eq!(starting.recv_timeout(budget()).unwrap(), json!(1));
     cancel_while_waiting(request);
+    assert_eq!(cancellation.recv_timeout(budget()).unwrap(), json!(1));
     host.call("module.release", json!(1), budget()).unwrap();
     assert_eq!(finishing.recv_timeout(budget()).unwrap(), json!([1, true]));
     assert_eq!(

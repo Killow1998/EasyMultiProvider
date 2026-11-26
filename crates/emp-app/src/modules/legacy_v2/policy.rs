@@ -11,7 +11,6 @@ use emp_modules::{Module, team_hooks::AccessDecision};
 use emp_router::native_http::NativeHttpError;
 use emp_updater::manager::UpdateManager;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
 
 pub(crate) struct LegacyPolicy<'a>(pub(super) &'a ServerState);
 
@@ -24,9 +23,9 @@ impl<'state> LegacyPolicy<'state> {
         &self,
         config: &Value,
         request: &Map<String, Value>,
-        incoming: &BTreeMap<String, String>,
+        context: AccessContext<'_, '_>,
     ) -> Option<Result<ResolvedRoute, RouteResolutionError>> {
-        super::super::aggregate::resolve(self.0, config, request, incoming)
+        super::super::aggregate::resolve(self.0, config, request, context)
     }
 
     pub(crate) fn check_route(
@@ -57,11 +56,11 @@ impl<'state> LegacyPolicy<'state> {
         &self,
         route: &ResolvedRoute,
         tier: Option<&str>,
-        incoming: &BTreeMap<String, String>,
+        context: AccessContext<'_, '_>,
     ) -> bool {
         let state = self.0;
-        if !team_hooks::active(state) {
-            return self.check_legacy_route(route, tier).is_ok();
+        if !team_hooks::active(state) && self.check_legacy_route(route, tier).is_err() {
+            return false;
         }
         let identity = route.provider.value().get("account").and_then(|account| {
             crate::modules::team::stored_identity(&state.backend.configuration.vault, account)
@@ -75,17 +74,9 @@ impl<'state> LegacyPolicy<'state> {
                 AccessOperation::Candidate,
                 identity,
                 tier,
-                AccessContext::new(incoming, None, None),
+                context,
             ))
             .is_ok()
-    }
-
-    pub(crate) fn access_cancel<T>(&self, watch: impl FnOnce() -> Option<T>) -> Option<T> {
-        team_hooks::access_active(self.0).then(watch).flatten()
-    }
-
-    pub(crate) fn checks_outbound(&self, route: &ResolvedRoute) -> bool {
-        team_hooks::projected(route) || team_hooks::access_active(self.0)
     }
 
     pub(crate) async fn check_outbound(
@@ -95,7 +86,7 @@ impl<'state> LegacyPolicy<'state> {
         identity: Option<String>,
         tier: Option<&str>,
         context: AccessContext<'_, '_>,
-    ) -> Result<Option<UsageAttachment>, NativeHttpError> {
+    ) -> Result<Option<Option<UsageAttachment>>, NativeHttpError> {
         self.check_access(
             team_hooks::route_facts(self.0, route, operation, identity, tier),
             context,
@@ -107,7 +98,7 @@ impl<'state> LegacyPolicy<'state> {
         &self,
         facts: AccessFacts,
         mut context: AccessContext<'_, '_>,
-    ) -> Result<Option<UsageAttachment>, NativeHttpError> {
+    ) -> Result<Option<Option<UsageAttachment>>, NativeHttpError> {
         let cancel = context.cancel.take();
         let DisconnectRace::Ready(decision) =
             UpstreamCancel::race(cancel, team_hooks::access_decision(self.0, facts, &context))
@@ -116,7 +107,7 @@ impl<'state> LegacyPolicy<'state> {
             return Err(NativeHttpError::router(499, "client disconnected"));
         };
         match decision? {
-            Some(AccessDecision::Allow { usage_attachment }) => Ok(usage_attachment),
+            Some(AccessDecision::Allow { usage_attachment }) => Ok(Some(usage_attachment)),
             Some(AccessDecision::Deny { error }) => {
                 let mut reply = NativeHttpError::router(error.status, error.message);
                 reply.body["error"]["code"] = error.code.into();
@@ -175,10 +166,10 @@ impl<'state> LegacyPolicy<'state> {
         config: &mut Value,
         read: impl FnOnce(&Value) -> T,
     ) -> T {
-        if team_hooks::active(self.0) {
-            if config.get(team_hooks::PERMISSIONS).is_none() {
-                team_hooks::project_accounts(self.0, config);
-            }
+        if config.get(team_hooks::PERMISSIONS).is_some() {
+            read(config)
+        } else if team_hooks::active(self.0) {
+            team_hooks::project_accounts(self.0, config);
             read(config)
         } else {
             let credentials = read(config);
@@ -218,22 +209,18 @@ impl<'state> LegacyPolicy<'state> {
         Ok(())
     }
 
-    pub(crate) fn prepare_realtime(
-        &self,
-        auth: &Value,
-    ) -> Result<Option<AccessFacts>, NativeHttpError> {
-        if team_hooks::access_active(self.0) {
-            return Ok(Some(team_hooks::account_facts(
-                self.0,
-                AccessOperation::Realtime,
-                "codex-native",
-                &Value::Null,
-                Some(emp_state::accounts::account_auth_identity(auth)),
-            )));
+    pub(crate) fn prepare_realtime(&self, auth: &Value) -> Result<AccessFacts, NativeHttpError> {
+        if !team_hooks::active(self.0) {
+            self.native_budget()
+                .map_err(|denial| denial.public_error(self.0))?;
         }
-        self.native_budget()
-            .map_err(|denial| denial.public_error(self.0))?;
-        Ok(None)
+        Ok(team_hooks::account_facts(
+            self.0,
+            AccessOperation::Realtime,
+            "codex-native",
+            &Value::Null,
+            Some(emp_state::accounts::account_auth_identity(auth)),
+        ))
     }
 
     pub(crate) fn shared_subscription_reset(&self, id: &str) -> bool {
@@ -260,28 +247,71 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     pub(crate) fn refresh_target(&self, id: &str) -> Option<RefreshTarget> {
-        if !team_hooks::active(self.0) {
+        let config = self.0.backend.configuration.snapshot().ok()?;
+        let Some(projection) = self.account_projection(&config) else {
             return Some(RefreshTarget {
                 replacement: self.replacement_account(id),
-                snapshot: None,
+                projection: None,
                 authorized: Ok(()),
             });
-        }
-        let snapshot = self.0.backend.configuration.snapshot().ok()?;
-        let mut projection = snapshot.clone();
-        self.project_credentials(&mut projection);
-        let account = find_account(&projection, id).unwrap_or(&Value::Null);
-        Some(RefreshTarget {
-            replacement: account["_emp_shared_source"].as_str().map(str::to_owned),
-            snapshot: Some(snapshot),
-            authorized: self.account_access(
+        };
+        let config = &projection.effective;
+        let account = find_account(config, id).unwrap_or(&Value::Null);
+        let replacement = account["_emp_shared_source"].as_str().map(str::to_owned);
+        let authorized = if self.projected_share_denied(config, account) {
+            Err(RequestDenied::ShareUnavailable.public_error(self.0))
+        } else {
+            self.account_access(
                 AccessOperation::Refresh,
                 id,
                 account,
                 None,
                 AccessContext::default(),
-            ),
+            )
+        };
+        Some(RefreshTarget {
+            replacement,
+            projection: Some(projection),
+            authorized,
         })
+    }
+
+    fn projected_share_denied(&self, config: &Value, account: &Value) -> bool {
+        let id = account["id"].as_str().unwrap_or_default();
+        account["workspace_shared"] == true
+            && config
+                .get(team_hooks::PERMISSIONS)
+                .is_some_and(|permissions| permissions[id]["available"] != true)
+    }
+
+    pub(crate) fn account_projection(&self, config: &Value) -> Option<ProjectedAccounts> {
+        let version = self.projection_version()?;
+        let mut effective = config.clone();
+        team_hooks::project_accounts(self.0, &mut effective);
+        Some(ProjectedAccounts {
+            config: config.clone(),
+            effective,
+            version,
+        })
+    }
+
+    pub(crate) fn catalog_account<'a>(
+        &self,
+        config: &'a Value,
+        account: &'a Value,
+    ) -> Option<&'a Value> {
+        if config.get(team_hooks::PERMISSIONS).is_some() {
+            return (!self.projected_share_denied(config, account)).then_some(account);
+        }
+        Some(
+            self.replacement_subscription(config["accounts"].as_array()?, account)
+                .unwrap_or(account),
+        )
+    }
+
+    fn projection_version(&self) -> Option<(u64, Option<String>)> {
+        let module = team_hooks::active_module(self.0)?;
+        Some((module.generation, self.0.backend.team.profile().revision()))
     }
 
     fn replacement_account(&self, id: &str) -> Option<String> {
@@ -391,7 +421,6 @@ impl<'state> LegacyPolicy<'state> {
             state: self.0,
             team: self.0.backend.modules.v2(Module::Team),
             projected,
-            search_hooks: projected || team_hooks::access_active(self.0),
         }
     }
 
@@ -517,21 +546,41 @@ impl<'state> LegacyPolicy<'state> {
     }
 }
 
+pub(crate) struct ProjectedAccounts {
+    config: Value,
+    pub(crate) effective: Value,
+    version: (u64, Option<String>),
+}
+
+impl ProjectedAccounts {
+    pub(crate) fn current(&self, state: &ServerState) -> bool {
+        state
+            .backend
+            .configuration
+            .read()
+            .is_ok_and(|config| self.unchanged(state, &config))
+    }
+
+    pub(crate) fn unchanged(&self, state: &ServerState, config: &Value) -> bool {
+        self.config == *config
+            && Some(&self.version) == legacy_policy(state).projection_version().as_ref()
+    }
+}
+
 pub(crate) struct RefreshTarget {
     pub(crate) replacement: Option<String>,
-    snapshot: Option<Value>,
+    projection: Option<ProjectedAccounts>,
     pub(crate) authorized: Result<(), NativeHttpError>,
 }
 
 impl RefreshTarget {
     pub(crate) fn unchanged(&self, state: &ServerState, id: &str) -> bool {
-        match &self.snapshot {
-            Some(snapshot) => state
-                .backend
-                .configuration
-                .read()
-                .is_ok_and(|current| *current == *snapshot),
-            None => legacy_policy(state).replacement_account(id) == self.replacement,
+        match &self.projection {
+            Some(projection) => projection.current(state),
+            None => {
+                !team_hooks::active(state)
+                    && legacy_policy(state).replacement_account(id) == self.replacement
+            }
         }
     }
 }
@@ -547,7 +596,6 @@ pub(crate) struct SubscriptionScan<'a> {
     state: &'a ServerState,
     team: Option<V2Handle>,
     projected: bool,
-    search_hooks: bool,
 }
 
 impl SubscriptionScan<'_> {
@@ -581,25 +629,19 @@ impl SubscriptionScan<'_> {
         &self,
         config: Value,
         input: Value,
-        incoming: &BTreeMap<String, String>,
+        context: AccessContext<'_, '_>,
     ) -> Result<
         crate::services::request_preparation::PreparedRequest,
         crate::services::request_preparation::RequestPreparationError,
     > {
-        use crate::services::request_preparation::{
-            RequestOperation::Images, prepare_request, prepare_with_config,
-        };
-        if self.projected {
-            prepare_with_config(self.state, config, input, Images, incoming)
-        } else {
-            prepare_request(self.state, input, Images, &Default::default())
-        }
+        use crate::services::request_preparation::{RequestOperation::Images, prepare_with_config};
+        prepare_with_config(self.state, config, input, Images, context)
     }
 
-    pub(crate) fn project_accounts(&self, config: &mut Value) {
-        if self.projected && config.get(team_hooks::PERMISSIONS).is_none() {
-            team_hooks::project_accounts(self.state, config);
-        }
+    pub(crate) fn project_accounts(&self, config: &mut Value) -> bool {
+        self.projected
+            && config.get(team_hooks::PERMISSIONS).is_none()
+            && team_hooks::project_accounts(self.state, config)
     }
 
     pub(crate) fn search_budget(
@@ -611,15 +653,15 @@ impl SubscriptionScan<'_> {
     ) -> Result<(), NativeHttpError> {
         let team = legacy_policy(self.state);
         let identity = || Some(emp_state::accounts::account_auth_identity(auth));
-        if self.search_hooks {
-            return team.account_access(AccessOperation::Search, id, account, identity(), context);
+        if !self.projected {
+            let result = if id == "codex-native" {
+                team.native_budget()
+            } else {
+                team.subscription_budget(id, identity)
+            };
+            result.map_err(|denial| denial.public_error(self.state))?;
         }
-        let result = if id == "codex-native" {
-            team.native_budget()
-        } else {
-            team.subscription_budget(id, identity)
-        };
-        result.map_err(|denial| denial.public_error(self.state))
+        team.account_access(AccessOperation::Search, id, account, identity(), context)
     }
 
     pub(crate) fn search_candidate<'a>(

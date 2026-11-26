@@ -28,7 +28,7 @@ pub(crate) fn apply(state: &ServerState) -> Result<IntegrationResult, EnableErro
         let config = state
             .backend
             .configuration
-            .read()
+            .snapshot()
             .map_err(|_| EnableError::Unavailable(503))?;
         server_catalog(state, &config)
     };

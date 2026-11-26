@@ -192,14 +192,10 @@ impl<'a> BodyOutput<'a> {
         }
     }
 
-    pub(crate) fn buffered_cancel(
-        &self,
-        state: &crate::app::ServerState,
-    ) -> Option<UpstreamCancel<'static>> {
-        if self.callback_cancel().is_some() {
-            self.upstream_cancel()
-        } else {
-            crate::modules::legacy_policy(state).access_cancel(|| self.upstream_cancel())
+    pub(crate) fn buffered_cancel(&mut self) -> Option<UpstreamCancel<'_>> {
+        match &self.peer {
+            InferencePeer::Public(_) => self.response.as_mut().map(UpstreamCancel::Response),
+            InferencePeer::Callback(cancel) => Some(UpstreamCancel::Callback(cancel.clone())),
         }
     }
 

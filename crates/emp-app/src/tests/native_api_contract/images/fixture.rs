@@ -9,6 +9,10 @@ pub(super) struct ImageUpstream {
 
 impl ImageUpstream {
     pub(super) fn start(status: u16) -> Self {
+        Self::with_websocket(status, true)
+    }
+
+    pub(super) fn with_websocket(status: u16, websocket: bool) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -38,6 +42,10 @@ impl ImageUpstream {
                     .header("upgrade")
                     .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
                 {
+                    if !websocket {
+                        socket.write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        continue;
+                    }
                     let headers = head
                         .headers
                         .lines()
@@ -137,6 +145,14 @@ impl Drop for ImageUpstream {
 }
 
 pub(super) fn image_server(base_url: &str) -> (TempDir, ServerHandle) {
+    image_server_with(base_url, "missing-test-codex", |_, _| {})
+}
+
+pub(super) fn image_server_with(
+    base_url: &str,
+    binary: &str,
+    configure: impl FnOnce(&Path, &mut Value),
+) -> (TempDir, ServerHandle) {
     let directory = emp_test_support::fixture_dir().unwrap();
     let root = crate::tests::credential_root(&directory);
     let config_path = root.join("config.json");
@@ -158,6 +174,7 @@ pub(super) fn image_server(base_url: &str) -> (TempDir, ServerHandle) {
         "providers":[],"models":[],"accounts":[
         {"id":"selected","name":"Selected","prefix":"selected","enabled":true},
         {"id":"other","name":"Other","prefix":"other","enabled":true}]});
+    configure(&root, &mut config);
     for index in 0..config["accounts"].as_array().unwrap().len() {
         let id = config["accounts"][index]["id"].as_str().unwrap();
         let path = emp_state::account_auth_path(&config, id, &config_path).unwrap();
@@ -169,7 +186,7 @@ pub(super) fn image_server(base_url: &str) -> (TempDir, ServerHandle) {
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         0,
         &config_path,
-        "missing-test-codex",
+        binary,
         home.join("auth.json"),
     )
     .unwrap();
@@ -207,16 +224,7 @@ pub(super) fn select_turn_with_tier(
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         return;
     }
-    let mut socket = TcpStream::connect(server.local_addr()).unwrap();
-    write!(socket,"GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{}\r\n\r\n",server.local_addr().port(),session_header(server)).unwrap();
-    let mut socket = Deadline::after(test_timeout(Duration::from_secs(5))).io(socket);
-    let mut handshake = Vec::new();
-    while !handshake.ends_with(b"\r\n\r\n") {
-        let mut byte = [0];
-        socket.read_exact(&mut byte).unwrap();
-        handshake.push(byte[0]);
-    }
-    assert!(handshake.starts_with(b"HTTP/1.1 101"));
+    let mut socket = image_socket(server);
     body["type"] = json!("response.create");
     send_masked_websocket_text(&mut socket, &body);
     loop {
@@ -226,4 +234,18 @@ pub(super) fn select_turn_with_tier(
             break;
         }
     }
+}
+
+pub(super) fn image_socket(server: &ServerHandle) -> emp_test_support::DeadlineIo<TcpStream> {
+    let mut socket = Deadline::after(test_timeout(Duration::from_secs(5)))
+        .io(TcpStream::connect(server.local_addr()).unwrap());
+    write!(socket,"GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{}\r\n\r\n",server.local_addr().port(),session_header(server)).unwrap();
+    let mut handshake = Vec::new();
+    while !handshake.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        socket.read_exact(&mut byte).unwrap();
+        handshake.push(byte[0]);
+    }
+    assert!(handshake.starts_with(b"HTTP/1.1 101"));
+    socket
 }

@@ -7,7 +7,6 @@ use emp_domain::{
     Dialect, OpaqueJson, Protocol, ResolvedRoute, RouteResolutionError, resolve_route,
 };
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SummaryPolicy {
@@ -43,14 +42,14 @@ pub(crate) fn prepare_request(
     state: &ServerState,
     body: Value,
     operation: RequestOperation,
-    incoming: &BTreeMap<String, String>,
+    context: crate::modules::AccessContext<'_, '_>,
 ) -> Result<PreparedRequest, RequestPreparationError> {
     let config = state
         .backend
         .configuration
         .snapshot()
         .map_err(|_| RequestPreparationError::ConfigurationUnavailable)?;
-    prepare_with_config(state, config, body, operation, incoming)
+    prepare_with_config(state, config, body, operation, context)
 }
 
 /// A policy that already selected an account must retain that configuration snapshot.
@@ -59,7 +58,7 @@ pub(crate) fn prepare_with_config(
     mut config: Value,
     mut body: Value,
     operation: RequestOperation,
-    incoming: &BTreeMap<String, String>,
+    context: crate::modules::AccessContext<'_, '_>,
 ) -> Result<PreparedRequest, RequestPreparationError> {
     let request = body
         .as_object_mut()
@@ -92,7 +91,7 @@ pub(crate) fn prepare_with_config(
         );
     }
     let automatic = modules
-        .select_source(&config, request, incoming)
+        .select_source(&config, request, context)
         .or_else(|| match operation {
             RequestOperation::Responses => resolve_auto_review_route(state, &mut config, model),
             RequestOperation::Compact | RequestOperation::Images => None,

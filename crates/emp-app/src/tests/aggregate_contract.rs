@@ -65,7 +65,7 @@ fn subscription_balance_keeps_affinity_and_follows_actual_account_after_native_l
             &server.state,
             json!({"model":group,"input":"public fixture"}),
             RequestOperation::Responses,
-            &incoming,
+            crate::modules::AccessContext::new(&incoming, None),
         )
         .unwrap()
         .route

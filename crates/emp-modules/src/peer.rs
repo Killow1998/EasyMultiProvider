@@ -440,10 +440,15 @@ impl Drop for Peer {
     fn drop(&mut self) {
         let mut state = self.handle.connection.lock().unwrap();
         if let Some(connection) = state.take_if(|connection| connection.writer.is_some()) {
+            drop(state);
             connection.disconnect(Ok(()));
         } else if let Some(connection) = state.as_mut() {
             connection.draining_replies = true;
-            connection.cancel_incoming();
+            let tokens = connection.incoming.values().cloned().collect::<Vec<_>>();
+            drop(state);
+            for token in tokens {
+                token.cancel();
+            }
         }
     }
 }
@@ -570,8 +575,8 @@ impl PeerHandle {
     }
 
     fn disconnect(&self, result: io::Result<()>) {
-        let mut state = self.connection.lock().unwrap();
-        if let Some(connection) = state.take() {
+        let connection = self.connection.lock().unwrap().take();
+        if let Some(connection) = connection {
             connection.disconnect(result);
         }
     }
@@ -637,8 +642,9 @@ impl PeerHandle {
                     let params: CancelParams = serde_json::from_value(notification.params)?;
                     self.side.opposite().check_id(&params.id)?;
                     if !connection.draining_replies
-                        && let Some(token) = connection.incoming.get(&params.id)
+                        && let Some(token) = connection.incoming.get(&params.id).cloned()
                     {
+                        drop(state);
                         token.cancel();
                     }
                 }

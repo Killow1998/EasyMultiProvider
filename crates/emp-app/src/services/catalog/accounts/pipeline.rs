@@ -1,5 +1,5 @@
-use crate::app::ServerState;
 use crate::services::accounts::{duplicate_accounts, native_subscription_headers};
+use crate::{app::ServerState, modules::ProjectedAccounts};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -114,8 +114,9 @@ pub(super) enum FetchAndPersistOutcome {
 pub(super) fn fetch_and_persist(
     state: &ServerState,
     source: &RefreshSource,
+    projection: Option<&ProjectedAccounts>,
 ) -> FetchAndPersistOutcome {
-    let outcome = fetch_and_persist_inner(state, source);
+    let outcome = fetch_and_persist_inner(state, source, projection);
     let (result, status) = match &outcome {
         FetchAndPersistOutcome::Persisted(_) => ("persisted", None),
         FetchAndPersistOutcome::UpstreamError(error) => ("upstream_error", Some(error.status())),
@@ -139,7 +140,14 @@ pub(super) fn fetch_and_persist(
     outcome
 }
 
-fn fetch_and_persist_inner(state: &ServerState, source: &RefreshSource) -> FetchAndPersistOutcome {
+fn fetch_and_persist_inner(
+    state: &ServerState,
+    source: &RefreshSource,
+    projection: Option<&ProjectedAccounts>,
+) -> FetchAndPersistOutcome {
+    if projection.is_some_and(|projection| !projection.current(state)) {
+        return FetchAndPersistOutcome::PersistenceError(PersistError::SourceChanged);
+    }
     let request = emp_router::subscription_catalog::fetch(
         &state.backend.transport.client,
         &source.base,
@@ -163,7 +171,7 @@ fn fetch_and_persist_inner(state: &ServerState, source: &RefreshSource) -> Fetch
     if state.lifecycle.shutdown.load(Ordering::Acquire) {
         return FetchAndPersistOutcome::Stopped;
     }
-    match persist_fetched_catalog(state, source, catalog) {
+    match persist_fetched_catalog(state, source, projection, catalog) {
         Ok(persisted) => FetchAndPersistOutcome::Persisted(persisted),
         Err(error) => FetchAndPersistOutcome::PersistenceError(error),
     }
@@ -172,6 +180,7 @@ fn fetch_and_persist_inner(state: &ServerState, source: &RefreshSource) -> Fetch
 pub(super) fn persist_fetched_catalog(
     state: &ServerState,
     source: &RefreshSource,
+    projection: Option<&ProjectedAccounts>,
     mut catalog: Value,
 ) -> Result<Value, PersistError> {
     let current_version = state
@@ -188,6 +197,9 @@ pub(super) fn persist_fetched_catalog(
         .configuration
         .read()
         .map_err(|_| PersistError::Internal)?;
+    if projection.is_some_and(|projection| !projection.unchanged(state, &current)) {
+        return Err(PersistError::SourceChanged);
+    }
     if current.get("codex_base_url").and_then(Value::as_str) != Some(&source.base) {
         return Err(PersistError::SourceChanged);
     }
@@ -201,7 +213,8 @@ pub(super) fn persist_fetched_catalog(
         }
         emp_codex::preserved_native_catalog_path(current_map)
     } else {
-        let account = current["accounts"]
+        let config = projection.map_or(&*current, |projection| &projection.effective);
+        let account = config["accounts"]
             .as_array()
             .expect("normalized accounts")
             .iter()
@@ -210,8 +223,8 @@ pub(super) fn persist_fetched_catalog(
         if source.worker_eligible && account["enabled"] == false {
             return Err(PersistError::SourceChanged);
         }
-        let current_path = managed_account_catalog_path(state, &current, account);
-        let current_headers = catalog_headers(state, &current, account);
+        let current_path = managed_account_catalog_path(state, config, account);
+        let current_headers = catalog_headers(state, config, account);
         let current_owner = current_headers
             .as_ref()
             .map(emp_codex::native_catalog_owner);
@@ -312,10 +325,7 @@ pub(in crate::services::catalog) fn catalog_headers(
     config: &Value,
     account: &Value,
 ) -> Option<BTreeMap<String, String>> {
-    let accounts = config["accounts"].as_array()?;
-    let source = crate::modules::legacy_policy(state)
-        .replacement_subscription(accounts, account)
-        .unwrap_or(account);
+    let source = crate::modules::legacy_policy(state).catalog_account(config, account)?;
     crate::services::accounts::subscription_auth_headers(
         source.as_object()?,
         &state.backend.configuration.vault,
@@ -328,7 +338,10 @@ pub(super) fn managed_account_catalog_path(
     account: &Value,
 ) -> Option<PathBuf> {
     let id = account.get("id")?.as_str()?;
-    let configured_auth = account.get("auth_file")?.as_str()?;
+    let configured_auth = account
+        .get("_emp_catalog_auth_file")
+        .unwrap_or(&account["auth_file"])
+        .as_str()?;
     if configured_auth.is_empty() {
         return None;
     }
@@ -341,18 +354,28 @@ pub(super) fn managed_account_catalog_path(
     Some(expected.parent()?.join("models_cache.json"))
 }
 
-pub(super) fn publish_pending_catalog(state: &ServerState) -> Result<(), ()> {
+pub(super) fn publish_pending_catalog(
+    state: &ServerState,
+    projection: Option<&ProjectedAccounts>,
+) -> Result<(), ()> {
     let path = super::generated_catalog_path(state);
     if !state.catalog.refresh.catalog_publication_pending() && path.is_file() {
         return Ok(());
     }
-    retry_catalog_publication(state)
+    publish_and_report(state, projection)
 }
 
 /// Publish the catalog again (refresh_catalog compares it with the file on disk) and journal
 /// the outcome.
 pub(crate) fn retry_catalog_publication(state: &ServerState) -> Result<(), ()> {
-    let result = super::refresh_catalog(state).map(|_| ());
+    publish_and_report(state, None)
+}
+
+fn publish_and_report(
+    state: &ServerState,
+    projection: Option<&ProjectedAccounts>,
+) -> Result<(), ()> {
+    let result = super::publish_catalog(state, projection).map(|_| ());
     state.backend.diagnostics.journal.event(
         if result.is_ok() { "info" } else { "warning" },
         "catalog_publication",

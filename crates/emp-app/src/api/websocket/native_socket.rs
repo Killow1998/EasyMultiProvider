@@ -68,45 +68,40 @@ impl NativeSession {
         };
         use crate::{
             modules::{AccessContext, AccessOperation, legacy_policy},
-            server::disconnect::DisconnectRace,
+            server::disconnect::UpstreamCancel,
         };
-        let team = legacy_policy(state);
-        let attachment = if team.checks_outbound(route) {
-            let (control, mut monitor) = super::control::TurnControl::start(state, websocket);
-            let checked = monitor
-                .race(team.check_outbound(
-                    route,
-                    AccessOperation::Websocket,
-                    identity,
-                    plan.payload["service_tier"].as_str(),
-                    AccessContext::new(request_headers, None, None),
-                ))
-                .await;
-            let outcome =
-                if matches!(checked, DisconnectRace::Disconnected) && !monitor.is_interrupted() {
-                    super::TurnResult::Closed
-                } else {
-                    super::TurnResult::Finished
-                };
-            if matches!(
-                control
-                    .finish(websocket, &mut self.pending_request, outcome)
-                    .await,
-                super::TurnResult::Closed
-            ) {
-                return NativeTurnResult::Closed;
+        let (control, mut monitor) =
+            super::control::TurnControl::start(state, websocket, self.pending_request.take());
+        let checked = legacy_policy(state)
+            .check_outbound(
+                route,
+                AccessOperation::Websocket,
+                identity,
+                plan.payload["service_tier"].as_str(),
+                AccessContext::new(
+                    request_headers,
+                    Some(&mut UpstreamCancel::WebSocketPeer(&mut monitor)),
+                ),
+            )
+            .await;
+        if matches!(
+            control
+                .finish_access(websocket, &mut self.pending_request, &monitor)
+                .await,
+            super::TurnResult::Closed
+        ) {
+            return NativeTurnResult::Closed;
+        }
+        if monitor.is_interrupted() {
+            return NativeTurnResult::Finished;
+        }
+        let attachment = match checked {
+            Ok(attachment) => attachment,
+            Err(error) => {
+                websocket.reject(state, route, request_body, request_headers,
+                    &serde_json::json!({"type":"error","status":error.status,"error":error.body["error"]})).await;
+                return NativeTurnResult::Finished;
             }
-            match checked {
-                DisconnectRace::Ready(Ok(attachment)) => attachment,
-                DisconnectRace::Ready(Err(error)) => {
-                    websocket.reject(state, route, request_body, request_headers,
-                        &serde_json::json!({"type":"error","status":error.status,"error":error.body["error"]})).await;
-                    return NativeTurnResult::Finished;
-                }
-                DisconnectRace::Disconnected => return NativeTurnResult::Finished,
-            }
-        } else {
-            None
         };
         let previous = request_body
             .get("previous_response_id")

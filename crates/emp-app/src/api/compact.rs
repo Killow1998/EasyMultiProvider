@@ -44,7 +44,7 @@ pub(crate) fn execute(
         state,
         body,
         RequestOperation::Compact,
-        &incoming,
+        crate::modules::AccessContext::new(&incoming, downstream.buffered_cancel().as_mut()),
         observation,
     ) {
         Ok(prepared) => prepared,
@@ -67,7 +67,7 @@ pub(crate) fn execute(
     };
     observation.phase(Phase::Execute);
     if route.dialect == emp_domain::Dialect::CodexNative {
-        let mut monitor = downstream.buffered_cancel(state);
+        let mut monitor = downstream.buffered_cancel();
         return native::buffered(
             state,
             &route,

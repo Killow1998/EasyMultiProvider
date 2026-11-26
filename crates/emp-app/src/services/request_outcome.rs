@@ -76,7 +76,10 @@ impl DeliveryCancellation {
 }
 
 impl<'a> RequestGuard<'a> {
-    pub(crate) fn access_usage(&mut self, attachment: Option<crate::modules::UsageAttachment>) {
+    pub(crate) fn access_usage(
+        &mut self,
+        attachment: Option<Option<crate::modules::UsageAttachment>>,
+    ) {
         if let Some(attachment) = attachment {
             self.pending_mut().event["team_usage"] = json!(attachment);
         }

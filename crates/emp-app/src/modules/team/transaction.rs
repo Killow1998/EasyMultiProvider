@@ -74,6 +74,10 @@ fn revision(value: impl Serialize) -> String {
 }
 
 impl Profile {
+    pub(in crate::modules) fn revision(&self) -> Option<String> {
+        self.store.lock().ok()?.as_ref().map(Store::revision)
+    }
+
     pub(in crate::modules) fn versioned(
         &self,
         state: &ServerState,

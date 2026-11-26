@@ -120,6 +120,12 @@ mod implementation {
         pub(crate) fn subscription_candidate(&self) {}
 
         #[inline]
+        pub(crate) fn quota_target_checked(&self) {}
+
+        #[inline]
+        pub(crate) fn websocket_turn_queued(&self) {}
+
+        #[inline]
         pub(in crate::server) fn stream_handoff(&self, _: bool) {}
 
         #[inline]
@@ -424,6 +430,8 @@ mod implementation {
     #[derive(Default)]
     pub(crate) struct ServerHooks {
         pub(crate) subscription_candidate: Mutex<Option<OutputProbe>>,
+        pub(crate) quota_target_checked: Mutex<Option<OutputProbe>>,
+        pub(crate) websocket_turn_queued: Mutex<Option<OutputProbe>>,
         pub(crate) team_background: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) module_routes: Mutex<Vec<(String, String, u64, String)>>,
         pub(crate) module_operation_finish: Mutex<Option<OperationFinishProbe>>,
@@ -444,6 +452,14 @@ mod implementation {
     impl ServerHooks {
         pub(crate) fn subscription_candidate(&self) {
             take_probe(&self.subscription_candidate);
+        }
+
+        pub(crate) fn quota_target_checked(&self) {
+            take_probe(&self.quota_target_checked);
+        }
+
+        pub(crate) fn websocket_turn_queued(&self) {
+            take_probe(&self.websocket_turn_queued);
         }
 
         pub(crate) fn team_background_pass(&self, processed: bool) {

@@ -65,7 +65,7 @@ impl NativeTooLargeFallbackUpstream {
     }
 }
 
-fn accept_fixture_connection(listener: &TcpListener) -> Option<TcpStream> {
+pub(super) fn accept_fixture_connection(listener: &TcpListener) -> Option<TcpStream> {
     let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
     loop {
         match listener.accept() {

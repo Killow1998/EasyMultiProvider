@@ -43,8 +43,10 @@ pub(super) fn resolve(
     state: &ServerState,
     config: &Value,
     body: &serde_json::Map<String, Value>,
-    incoming: &BTreeMap<String, String>,
+    mut context: super::AccessContext<'_, '_>,
 ) -> Option<Result<ResolvedRoute, RouteResolutionError>> {
+    let empty = BTreeMap::new();
+    let incoming = context.incoming.unwrap_or(&empty);
     let requested = body["model"].as_str()?;
     let group = config["model_groups"]
         .as_array()?
@@ -91,7 +93,7 @@ pub(super) fn resolve(
             }) else {
                 continue;
             };
-            if !legacy_policy(state).route_candidate(&route, tier, incoming) {
+            if !legacy_policy(state).route_candidate(&route, tier, context.reborrow()) {
                 continue;
             }
             let (owner, quota, kind) = match route.source {

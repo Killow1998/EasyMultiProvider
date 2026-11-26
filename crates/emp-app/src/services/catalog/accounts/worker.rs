@@ -1,8 +1,8 @@
 use super::pipeline::{
     FetchAndPersistOutcome, PersistError, RefreshSource, fetch_and_persist, publish_pending_catalog,
 };
-use crate::app::ServerState;
 use crate::services::accounts::duplicate_accounts;
+use crate::{app::ServerState, modules::ProjectedAccounts};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
@@ -26,7 +26,7 @@ fn refresh_due_sources(state: &ServerState, force: bool) {
     let Some(_poll) = state.catalog.refresh.poll_gate() else {
         return;
     };
-    let sources = refresh_sources(state);
+    let (sources, projection) = refresh_sources(state);
     let present = sources
         .iter()
         .map(|source| source.id.clone())
@@ -45,7 +45,7 @@ fn refresh_due_sources(state: &ServerState, force: bool) {
         ) {
             continue;
         }
-        match fetch_and_persist(state, &source) {
+        match fetch_and_persist(state, &source, projection.as_ref()) {
             FetchAndPersistOutcome::Persisted(_) => {
                 state
                     .catalog
@@ -78,10 +78,10 @@ fn refresh_due_sources(state: &ServerState, force: bool) {
     if !generated_catalog.is_file() {
         state.catalog.refresh.mark_catalog_publication_pending();
     }
-    let _ = publish_pending_catalog(state);
+    let _ = publish_pending_catalog(state, projection.as_ref());
 }
 
-fn refresh_sources(state: &ServerState) -> Vec<RefreshSource> {
+fn refresh_sources(state: &ServerState) -> (Vec<RefreshSource>, Option<ProjectedAccounts>) {
     let (config, generations) = match state.backend.configuration.read() {
         Ok(config) => {
             let config = config.clone();
@@ -95,14 +95,14 @@ fn refresh_sources(state: &ServerState) -> Vec<RefreshSource> {
                 .collect::<BTreeMap<_, _>>();
             (config, generations)
         }
-        Err(_) => return Vec::new(),
+        Err(_) => return (Vec::new(), None),
     };
     let Some(base) = config
         .get("codex_base_url")
         .and_then(Value::as_str)
         .filter(|base| !base.is_empty())
     else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let Some(client_version) = state
         .backend
@@ -110,7 +110,7 @@ fn refresh_sources(state: &ServerState) -> Vec<RefreshSource> {
         .inventory
         .observe_selected_version()
     else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let mut sources = Vec::new();
     if let Some(source) = RefreshSource::native(state, &config, base, client_version.clone()) {
@@ -122,6 +122,10 @@ fn refresh_sources(state: &ServerState) -> Vec<RefreshSource> {
         &state.backend.configuration.vault,
         &state.backend.codex.auth_path,
     );
+    let projection = crate::modules::legacy_policy(state).account_projection(&config);
+    let config = projection
+        .as_ref()
+        .map_or(&config, |projection| &projection.effective);
     let accounts = config["accounts"].as_array().map_or(&[][..], Vec::as_slice);
     let mut counts = BTreeMap::new();
     for account in accounts {
@@ -142,7 +146,7 @@ fn refresh_sources(state: &ServerState) -> Vec<RefreshSource> {
         let generation = generations.get(id).copied().unwrap_or_default();
         if let Some(source) = RefreshSource::account(
             state,
-            &config,
+            config,
             account,
             base,
             client_version.clone(),
@@ -152,5 +156,5 @@ fn refresh_sources(state: &ServerState) -> Vec<RefreshSource> {
             sources.push(source);
         }
     }
-    sources
+    (sources, projection)
 }

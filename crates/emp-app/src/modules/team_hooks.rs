@@ -1,4 +1,3 @@
-use super::AccessContext;
 use super::{hooks::HookOperation, host::TEAM, planner, team};
 use crate::app::ServerState;
 use emp_domain::{ResolvedRoute, RouteSource};
@@ -14,29 +13,59 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::server::disconnect::UpstreamCancel;
+use std::time::Instant;
+
+#[derive(Default)]
+pub(crate) struct AccessContext<'a, 'peer> {
+    pub(crate) incoming: Option<&'a BTreeMap<String, String>>,
+    pub(super) deadline: Option<Instant>,
+    pub(super) cancel: Option<&'a mut UpstreamCancel<'peer>>,
+}
+
+impl<'a, 'peer> AccessContext<'a, 'peer> {
+    pub(crate) fn new(
+        incoming: &'a BTreeMap<String, String>,
+        cancel: Option<&'a mut UpstreamCancel<'peer>>,
+    ) -> Self {
+        Self {
+            incoming: Some(incoming),
+            deadline: None,
+            cancel,
+        }
+    }
+
+    pub(crate) fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    pub(crate) fn reborrow(&mut self) -> AccessContext<'_, 'peer> {
+        AccessContext {
+            incoming: self.incoming,
+            deadline: self.deadline,
+            cancel: self.cancel.as_deref_mut(),
+        }
+    }
+}
+
 pub(super) const PERMISSIONS: &str = "_emp_team_permissions";
 const PROJECTED: &str = "_emp_team_projected";
 
 pub(super) fn active(state: &ServerState) -> bool {
+    active_module(state).is_some()
+}
+
+pub(super) fn active_module(state: &ServerState) -> Option<Arc<super::registry::ActiveModule>> {
     state
         .backend
         .modules
         .registry
         .get(TEAM)
-        .is_some_and(|module| module.hooks.contains(&HookPhase::ProjectAccounts))
+        .filter(|module| module.hooks.contains(&HookPhase::ProjectAccounts))
 }
 
-pub(super) fn access_active(state: &ServerState) -> bool {
-    state
-        .backend
-        .modules
-        .registry
-        .hooks()
-        .iter()
-        .any(|module| module.hooks.contains(&HookPhase::CheckAccess))
-}
-
-pub(super) fn project_accounts(state: &ServerState, config: &mut Value) {
+pub(super) fn project_accounts(state: &ServerState, config: &mut Value) -> bool {
     let accounts = config["accounts"]
         .as_array_mut()
         .expect("normalized accounts");
@@ -114,6 +143,7 @@ pub(super) fn project_accounts(state: &ServerState, config: &mut Value) {
                 .flatten()
         })
         .unwrap_or_default();
+    let mut denied = false;
     for account in accounts {
         let id = account["id"].as_str().expect("normalized id");
         if account["workspace_shared"] == true {
@@ -121,6 +151,7 @@ pub(super) fn project_accounts(state: &ServerState, config: &mut Value) {
                 .get(id)
                 .is_none_or(|permission| !permission.available)
             {
+                denied |= account["enabled"] != false;
                 account["enabled"] = false.into();
             }
         } else if let Some(source) = sources.get(id)
@@ -133,6 +164,7 @@ pub(super) fn project_accounts(state: &ServerState, config: &mut Value) {
         account[PROJECTED] = true.into();
     }
     config[PERMISSIONS] = json!(permissions);
+    denied
 }
 
 pub(super) fn public_permissions(config: &Value, accounts: &mut Value) {
@@ -160,14 +192,6 @@ fn capture(state: &ServerState, context: &AccessContext<'_, '_>) -> Option<Arc<H
             .map(String::as_str),
         context.deadline,
     )
-}
-
-pub(super) fn projected(route: &ResolvedRoute) -> bool {
-    route
-        .provider
-        .value()
-        .get("account")
-        .is_some_and(|account| account[PROJECTED] == true)
 }
 
 pub(super) fn route_facts(
@@ -250,12 +274,27 @@ pub(super) async fn access_decision(
     mut facts: AccessFacts,
     context: &AccessContext<'_, '_>,
 ) -> Result<Option<AccessDecision>, NativeHttpError> {
-    let shared = facts.credential_source.shared;
     let unavailable = || super::TeamRequestDenied::BudgetUnavailable.public_error(state);
-    let team_required = facts.credential_source.projected || (shared && active(state));
-    let Some(hooks) =
-        capture(state, context).filter(|hooks| hooks.has_phase(HookPhase::CheckAccess))
-    else {
+    let captured = capture(state, context);
+    let team = captured
+        .as_ref()
+        .and_then(|hooks| hooks.module(TEAM))
+        .is_some_and(|module| module.hooks.contains(&HookPhase::ProjectAccounts));
+    let team_required = facts.credential_source.projected
+        || matches!(
+            facts.operation,
+            AccessOperation::Migration | AccessOperation::Reset
+        )
+        || (team
+            && (facts.credential_source.shared
+                || facts
+                    .credential_source
+                    .identity
+                    .as_deref()
+                    .is_some_and(|id| {
+                        super::legacy_policy(state).native_usage_scope(id).is_some()
+                    })));
+    let Some(hooks) = captured.filter(|hooks| hooks.has_phase(HookPhase::CheckAccess)) else {
         if team_required {
             return Err(super::TeamRequestDenied::ShareUnavailable.public_error(state));
         }
@@ -283,22 +322,24 @@ pub(super) async fn access_decision(
         .ok()
         .and_then(|profile| profile.scope());
     let decision = tokio::task::spawn_blocking(move || {
-        hooks.dispatch(
+        let mut allowed = None;
+        let denied = hooks.dispatch(
             HookPhase::CheckAccess,
             || json!(facts),
             |module, value: Value| {
                 let decision: AccessDecision = planner::decode(value).map_err(|_| ())?;
                 match &decision {
                     AccessDecision::Allow { usage_attachment } => {
-                        if team_required && module.id.as_ref() != TEAM {
-                            return Ok(None);
-                        }
                         if usage_attachment.as_ref().is_some_and(|usage| {
                             module.id.as_ref() != TEAM
                                 || Some(usage.scope.as_str()) != expected_scope.as_deref()
                         }) {
                             return Err(());
                         }
+                        if team && module.id.as_ref() == TEAM {
+                            allowed = Some(decision);
+                        }
+                        return Ok(None);
                     }
                     AccessDecision::Deny { error } if !(400..600).contains(&error.status) => {
                         return Err(());
@@ -307,7 +348,8 @@ pub(super) async fn access_decision(
                 }
                 Ok(Some(decision))
             },
-        )
+        )?;
+        Ok(denied.or(allowed))
     })
     .await
     .map_err(|_| unavailable())?

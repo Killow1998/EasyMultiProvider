@@ -23,11 +23,12 @@ pub(crate) fn execute(
     incoming: &BTreeMap<String, String>,
     mut monitor: Option<&mut crate::services::disconnect::DisconnectMonitor>,
 ) -> Result<NativeCompleteResponse, NativeHttpError> {
-    let route = state
-        .backend
-        .transport
-        .image_routes
-        .resolve(state, body, incoming)?;
+    let mut cancel = monitor.as_deref_mut().map(UpstreamCancel::WebSocketPeer);
+    let route = state.backend.transport.image_routes.resolve(
+        state,
+        body,
+        AccessContext::new(incoming, cancel.as_mut()),
+    )?;
     let team = legacy_policy(state);
     team.image_budget(&route)?;
     let base = route
@@ -104,7 +105,7 @@ pub(crate) fn execute(
                         AccessOperation::Images,
                         auth.identity.clone(),
                         routed_body["service_tier"].as_str(),
-                        AccessContext::new(&incoming, None, cancel.as_mut()),
+                        AccessContext::new(&incoming, cancel.as_mut()),
                     ),
                 )?);
                 usage.dispatch();

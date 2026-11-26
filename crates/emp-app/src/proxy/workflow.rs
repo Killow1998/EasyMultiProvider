@@ -23,15 +23,15 @@ pub(crate) fn resolve(
     state: &ServerState,
     body: Value,
     operation: RequestOperation,
-    incoming: &BTreeMap<String, String>,
+    context: crate::modules::AccessContext<'_, '_>,
     observation: &mut RequestObservation,
 ) -> Result<PreparedRequest, PrepareFailure<'static>> {
     let prepared = match operation {
         RequestOperation::Responses => {
-            crate::services::memory_routing::prepare(state, body, incoming)
+            crate::services::memory_routing::prepare(state, body, context)
         }
         RequestOperation::Compact | RequestOperation::Images => {
-            prepare_request(state, body, operation, incoming)
+            prepare_request(state, body, operation, context)
         }
     }
     .map_err(PrepareFailure::Request)?;

@@ -17,7 +17,7 @@ pub(crate) struct PreparedCall {
     endpoint: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
-    access: Option<(AccessFacts, BTreeMap<String, String>)>,
+    access: (AccessFacts, BTreeMap<String, String>),
 }
 
 pub(crate) fn prepare_call(
@@ -74,20 +74,20 @@ pub(crate) fn prepare_call(
         endpoint,
         headers,
         body: request_body,
-        access: facts.map(|facts| (facts, incoming)),
+        access: (facts, incoming),
     })
 }
 
 impl PreparedCall {
     pub(crate) async fn send(self, state: &ServerState) -> HttpReply {
         let deadline = tokio::time::Instant::now() + REALTIME_TIMEOUT;
-        if let Some((facts, incoming)) = self.access
-            && let Err(error) = legacy_policy(state)
-                .check_access(
-                    facts,
-                    AccessContext::new(&incoming, Some(deadline.into_std()), None),
-                )
-                .await
+        let (facts, incoming) = self.access;
+        if let Err(error) = legacy_policy(state)
+            .check_access(
+                facts,
+                AccessContext::new(&incoming, None).with_deadline(Some(deadline.into_std())),
+            )
+            .await
         {
             return crate::api::native_response::error_reply(error);
         }

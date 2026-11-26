@@ -218,7 +218,7 @@ async fn authorized_http<T>(
                     operation,
                     identity,
                     tier.as_deref(),
-                    AccessContext::new(incoming, deadline, None),
+                    AccessContext::new(incoming, None).with_deadline(deadline),
                 )
                 .await?;
             let mut attempt = attempt.lock().unwrap();
@@ -233,7 +233,7 @@ async fn authorized_http<T>(
         .with_before_request(&before_request);
     let resolve = |refresh| {
         let read = || resolve_headers(state, route, incoming, streaming, refresh, cancel.as_ref());
-        let headers = if streaming {
+        let headers = if streaming || refresh {
             tokio::task::block_in_place(read)
         } else {
             read()

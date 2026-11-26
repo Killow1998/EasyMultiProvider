@@ -53,12 +53,22 @@ pub(super) fn child(output: File) {
         let behavior = behaviors[method].clone();
         let gated = gated.clone();
         handlers.register(method, move |params, token, peer| {
-            peer.call(
-                HOST_HOOK,
-                json!({"method":method,"params":params}),
-                budget(),
-            )
-            .unwrap();
+            let host_reply = peer
+                .call(
+                    HOST_HOOK,
+                    json!({"method":method,"params":params}),
+                    budget(),
+                )
+                .unwrap();
+            if behavior == "host_reply" {
+                return Ok(host_reply);
+            }
+            if behavior == "host_state" {
+                let _: Value = peer
+                    .call(emp_modules::team_host::STATE_READ, Value::Null, budget())
+                    .unwrap();
+                return Ok(json!({"status":"claimed","value":{"credentials":{},"permissions":{}}}));
+            }
             if behavior == "disconnect" {
                 std::process::exit(0);
             }
@@ -92,6 +102,12 @@ pub(super) fn child(output: File) {
     }
     handlers.register("module.initialize", move |_, _, _| {
         Ok(json!({"manifest": manifest}))
+    });
+    handlers.register("module.host_call", |mut call, _, peer| {
+        let params = call["params"].take();
+        Ok(peer
+            .call(call["method"].as_str().unwrap(), params, budget())
+            .unwrap())
     });
     handlers.register("module.release", move |_, _, _| {
         release.send(()).unwrap();

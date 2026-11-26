@@ -43,11 +43,15 @@ struct RefreshUpstream {
 impl RefreshUpstream {
     fn start(expected_requests: usize) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind refresh upstream");
+        listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().expect("refresh upstream address");
         let (sender, observed) = mpsc::sync_channel(expected_requests);
         let worker = thread::spawn(move || {
             for attempt in 0..expected_requests {
-                let (mut stream, _) = listener.accept().expect("accept refresh upstream");
+                let Some(mut stream) = super::oversized::accept_fixture_connection(&listener)
+                else {
+                    return;
+                };
                 let raw = read_request_head(&mut stream).expect("refresh request head");
                 let request = parse_request(&raw.head).expect("refresh HTTP request");
                 let headers = request
@@ -410,7 +414,7 @@ fn gateway_requests_use_native_api_keys_and_subscription_credentials_separately(
             &server.state,
             body.clone(),
             crate::services::request_preparation::RequestOperation::Responses,
-            &Default::default(),
+            crate::modules::AccessContext::default(),
         )
         .unwrap()
         .route;
@@ -501,11 +505,9 @@ fn shared_account_401_never_enters_credential_refresh() {
 }
 
 #[cfg(unix)]
-#[test]
-fn native_account_401_refreshes_once_and_failed_refresh_keeps_original_rejection() {
+pub(super) fn rotating_codex_fixture() -> (TempDir, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
 
-    let successful = RefreshUpstream::start(2);
     let target = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("target");
@@ -530,6 +532,60 @@ for line in sys.stdin:
         print(json.dumps({'id':request['id'],'result':{'rateLimits':{'limitId':'codex','primary':{'usedPercent':7}}}}),flush=True)
 "#).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    (script_root, script)
+}
+
+#[cfg(unix)]
+#[test]
+fn api3_buffered_401_rechecks_access_and_retries_with_refreshed_credentials() {
+    use super::images::team_hooks::install_hooks;
+
+    let (_script_root, script) = rotating_codex_fixture();
+    let upstream = RefreshUpstream::start(2);
+    let (root, server, _) = account_server(&upstream.base_url(), script.to_str().unwrap());
+    let (sent, operations) = mpsc::channel();
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        json!({"status":"claimed","value":{"permissions":{},"credentials":{}}}),
+        json!({"status":"claimed","value":{"decision":"allow","usage_attachment":null}}),
+        move |params| {
+            if params["params"]["input"]["operation"].is_string() {
+                sent.send(params["params"]["input"]["operation"].clone())
+                    .unwrap();
+            }
+            Ok(Value::Null)
+        },
+    );
+    let response = post(
+        &server,
+        "/v1/responses",
+        br#"{"model":"demo/upstream","input":"hello","stream":false}"#,
+        &[&session_header(&server)],
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(
+        upstream.next().headers["authorization"],
+        "Bearer original-secret"
+    );
+    assert_eq!(
+        upstream.next().headers["authorization"],
+        "Bearer rotated-secret"
+    );
+    assert_eq!(
+        operations.try_iter().collect::<Vec<_>>(),
+        [json!("responses"), json!("refresh"), json!("responses")]
+    );
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+#[cfg(unix)]
+#[test]
+fn native_account_401_refreshes_once_and_failed_refresh_keeps_original_rejection() {
+    let successful = RefreshUpstream::start(2);
+    let (_script_root, script) = rotating_codex_fixture();
     let (directory, server, auth_path) =
         account_server(&successful.base_url(), script.to_str().unwrap());
     let cookie = session_header(&server);

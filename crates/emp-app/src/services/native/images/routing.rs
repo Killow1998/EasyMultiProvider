@@ -77,8 +77,9 @@ impl ImageRoutes {
         &self,
         state: &ServerState,
         body: &Value,
-        incoming: &BTreeMap<String, String>,
+        context: crate::modules::AccessContext<'_, '_>,
     ) -> Result<ResolvedRoute, NativeHttpError> {
+        let incoming = context.incoming.expect("image request headers");
         let model = body["model"]
             .as_str()
             .filter(|model| !model.trim().is_empty())
@@ -194,7 +195,7 @@ impl ImageRoutes {
                 provider,
             } => {
                 let prepared = scan
-                    .image_follow(config, json!({"model":selected}), incoming)
+                    .image_follow(config, json!({"model":selected}), context)
                     .map_err(|_| {
                         NativeHttpError::router(
                             409,

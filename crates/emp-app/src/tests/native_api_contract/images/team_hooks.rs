@@ -1,6 +1,6 @@
 use super::*;
 use crate::modules::process::ModuleProcess;
-use emp_modules::{manifest::HookPhase, peer::Handlers};
+use emp_modules::manifest::HookPhase;
 
 const SHARED: &str = "team-1234567890abcdef1234567890abcdef";
 
@@ -28,47 +28,22 @@ impl Case {
             config["accounts"][1]["workspace_shared"] = json!(true);
             config["image_routing"] = json!({"mode":"account","account_id":"selected"});
         }
-        let project = HookPhase::ProjectAccounts.method();
-        let access = HookPhase::CheckAccess.method();
-        let mut command = crate::tests::module_process_contract::fixture("hooks");
-        command.env("EMP_TEST_HOOK_MANIFEST", json!({
-            "id":"team","module_version":"0.1.0","host_api":{"major":3,"min_minor":0},
-            "contributions":[{"type":"hook","phase":"project_accounts"},{"type":"hook","phase":"check_access"}]
-        }).to_string());
-        command.env(
-            "EMP_TEST_HOOK_BEHAVIORS",
-            json!({(project):projection,(access):check}).to_string(),
-        );
         let (sent, facts) = mpsc::channel();
-        let mut handlers = Handlers::default();
-        handlers.register("host.hook", move |params, _, _| {
-            if params["method"] == access {
-                sent.send(params["params"]["input"].clone()).unwrap();
-            } else if params["method"] == "cancelled" {
-                sent.send(params["params"].clone()).unwrap();
-            }
-            Ok(Value::Null)
-        });
-        let (process, manifest) = server
-            .state
-            .backend
-            .transport
-            .runtime
-            .block_on(ModuleProcess::start(
-                command,
-                root.path(),
-                handlers,
-                test_timeout(Duration::from_secs(5)).duration(),
-                None,
-            ))
-            .unwrap();
-        server
-            .state
-            .backend
-            .modules
-            .registry
-            .publish_for_test(manifest, 1, &process, 0, 0)
-            .unwrap();
+        let process = install_hooks(
+            &server,
+            root.path(),
+            "team",
+            projection,
+            check,
+            move |params| {
+                if params["method"] == HookPhase::CheckAccess.method() {
+                    sent.send(params["params"]["input"].clone()).unwrap();
+                } else if params["method"] == "cancelled" {
+                    sent.send(params["params"].clone()).unwrap();
+                }
+                Ok(Value::Null)
+            },
+        );
         Self {
             _root: root,
             server,
@@ -111,6 +86,75 @@ impl Case {
         self.server.shutdown().unwrap();
         drop(self.process);
     }
+}
+
+pub(in crate::tests) fn install_hooks(
+    server: &ServerHandle,
+    root: &Path,
+    id: &str,
+    projection: Value,
+    check: Value,
+    hook: impl Fn(Value) -> Result<Value, emp_modules::peer::ResponseError> + Send + Sync + 'static,
+) -> ModuleProcess {
+    install_hooks_at_generation(server, root, id, 1, projection, check, hook)
+}
+
+fn install_hooks_at_generation(
+    server: &ServerHandle,
+    root: &Path,
+    id: &str,
+    generation: u64,
+    projection: Value,
+    check: Value,
+    hook: impl Fn(Value) -> Result<Value, emp_modules::peer::ResponseError> + Send + Sync + 'static,
+) -> ModuleProcess {
+    let mut contributions = vec![json!({"type":"hook","phase":"check_access"})];
+    if !projection.is_null() {
+        contributions.push(json!({"type":"hook","phase":"project_accounts"}));
+    }
+    let mut command = crate::tests::module_process_contract::fixture("hooks");
+    command.env(
+        "EMP_TEST_HOOK_MANIFEST",
+        json!({
+            "id":id,"module_version":"0.1.0","host_api":{"major":3,"min_minor":0},
+            "contributions":contributions
+        })
+        .to_string(),
+    );
+    command.env(
+        "EMP_TEST_HOOK_BEHAVIORS",
+        json!({(HookPhase::ProjectAccounts.method()):projection,(HookPhase::CheckAccess.method()):check}).to_string(),
+    );
+    let mut handlers =
+        crate::modules::host::handlers(&server.state.backend.modules.registry, id, generation)
+            .unwrap();
+    let hook = std::sync::Arc::new(hook);
+    let received = hook.clone();
+    handlers.register("host.hook", move |params, _, _| hook(params));
+    handlers.register("host.received_frame", move |params, _, _| {
+        received(json!({"frame":params}))
+    });
+    let (process, manifest) = server
+        .state
+        .backend
+        .transport
+        .runtime
+        .block_on(ModuleProcess::start(
+            command,
+            root,
+            handlers,
+            test_timeout(Duration::from_secs(5)).duration(),
+            None,
+        ))
+        .unwrap();
+    server
+        .state
+        .backend
+        .modules
+        .registry
+        .publish_for_test(manifest, generation, &process, 0, 0)
+        .unwrap();
+    process
 }
 
 fn claim(value: Value) -> Value {
@@ -201,6 +245,19 @@ fn api3_invalid_projection_rejects_the_whole_delta() {
         case.upstream.next().headers["authorization"],
         "Bearer selected-fixture"
     );
+    let public = request(
+        &case.server,
+        "/api/config",
+        &[&session_header(&case.server)],
+    );
+    let public: Value = serde_json::from_str(public.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(public["accounts"][1]["team_reset_allowed"], false);
+    let refresh = case.post(&format!("/api/accounts/{SHARED}/quota"), json!({}), &[]);
+    assert!(refresh.contains("quota_auth_required"), "{refresh}");
+    assert!(
+        case.facts.try_recv().is_err(),
+        "the rolled-back share reached CheckAccess"
+    );
     case.close();
 }
 
@@ -251,7 +308,7 @@ fn api3_access_uses_the_parent_deadline_and_cancels_the_hook() {
             "codex-native",
             &Value::Null,
             None,
-            crate::modules::AccessContext::new(&Default::default(), Some(deadline), None),
+            crate::modules::AccessContext::default().with_deadline(Some(deadline)),
         )
         .unwrap_err();
     assert_eq!(error.body["error"]["code"], "workspace_budget_unavailable");
@@ -270,4 +327,514 @@ fn api3_access_uses_the_parent_deadline_and_cancels_the_hook() {
         .unwrap();
     assert_eq!(cancelled, true);
     case.close();
+}
+
+#[test]
+fn api3_migration_requires_team_even_when_another_module_allows() {
+    for team in [
+        claim(
+            json!({"decision":"deny","error":{"status":403,"code":"workspace_migration_permission_required","message":"Service migration requires a team administrator"}}),
+        ),
+        json!({"status":"declined"}),
+    ] {
+        let case = Case::new(project(json!({})), team);
+        let guard = install_hooks(
+            &case.server,
+            case._root.path(),
+            "aaa",
+            Value::Null,
+            allow(),
+            |_| Ok(Value::Null),
+        );
+        let confirm = case.post("/api/migration/export/confirm", json!({}), &[]);
+        assert!(confirm.starts_with("HTTP/1.1 403"), "{confirm}");
+        case.next_facts("migration");
+        case.close();
+        drop(guard);
+    }
+}
+
+#[test]
+fn api3_search_rejects_revoked_projection_without_forwarding_the_caller_token() {
+    let case = Case::new(
+        project(json!({"selected":SHARED,"unknown":SHARED})),
+        allow(),
+    );
+    let state = &case.server.state;
+    std::fs::remove_file(&state.backend.codex.auth_path).unwrap();
+    {
+        let mut config = state.backend.configuration.test_config().lock().unwrap();
+        config["accounts"][0]["enabled"] = false.into();
+        config["subscription_search"]["enabled"] = true.into();
+    }
+    let reply = case.post(
+        "/v1/alpha/search",
+        json!({"query":"fixture"}),
+        &["Authorization: Bearer caller-fixture"],
+    );
+    assert!(
+        reply.starts_with("HTTP/1.1 503") && reply.contains("subscription_required"),
+        "{reply}"
+    );
+    assert!(case.upstream.observed.try_recv().is_err());
+    case.close();
+}
+
+#[test]
+fn api3_buffered_responses_accepts_an_http_write_half_close() {
+    let case = Case::new(project(json!({"selected":SHARED})), allow());
+    let socket = TcpStream::connect(case.server.local_addr()).unwrap();
+    let mut io = Deadline::after(test_timeout(Duration::from_secs(5))).io(&socket);
+    let body = br#"{"model":"selected/gpt-6.1-sol","input":[],"stream":false}"#;
+    write!(io, "POST /v1/responses HTTP/1.1\r\nHost: {}\r\n{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", case.server.local_addr(), session_header(&case.server), body.len()).unwrap();
+    io.write_all(body).unwrap();
+    socket.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut response = String::new();
+    io.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(
+        case.upstream.next().headers["authorization"],
+        "Bearer other-fixture"
+    );
+    case.close();
+}
+
+#[test]
+fn api3_enable_integration_can_read_team_state_during_projection() {
+    let upstream = ImageUpstream::start(200);
+    let (root, server) = image_server(&upstream.base_url());
+    let state = std::sync::Arc::downgrade(&server.state);
+    let (sent, observed) = mpsc::channel();
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        json!("host_state"),
+        allow(),
+        move |params| {
+            if params["method"] == HookPhase::ProjectAccounts.method() {
+                let state = state.upgrade().unwrap();
+                sent.send(state.backend.configuration.test_config().try_lock().is_ok())
+                    .unwrap();
+            }
+            Ok(Value::Null)
+        },
+    );
+    let response = post(
+        &server,
+        "/api/integration/enable",
+        br#"{"confirm_reload":true}"#,
+        &[&session_header(&server)],
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        observed.try_recv().unwrap(),
+        "integration held configuration during the Team callback"
+    );
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+#[test]
+fn api3_websocket_aggregate_cancellation_reaches_a_blocked_candidate() {
+    let upstream = ImageUpstream::start(200);
+    let (root, server) = image_server_with(
+        &upstream.base_url(),
+        "missing-test-codex",
+        |_, config| {
+            config["model_groups"] = json!([{"id":"auto/fixture","name":"Fixture","policy":"priority",
+            "sources":["selected/gpt-6.1-sol","other/gpt-6.1-sol"]}]);
+        },
+    );
+    let (sent, observed) = mpsc::channel();
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        project(json!({})),
+        json!("block"),
+        move |params| {
+            if params["params"]["input"]["operation"] == "candidate" {
+                sent.send("candidate").unwrap();
+            }
+            if params["frame"][0] == "$/cancelRequest" {
+                sent.send("cancel").unwrap();
+            }
+            Ok(Value::Null)
+        },
+    );
+    let mut client = image_socket(&server);
+    send_masked_websocket_text(
+        &mut client,
+        &json!({"type":"response.create","model":"auto/fixture",
+        "input":[],"client_metadata":{"x-codex-turn-metadata":"{\"thread_id\":\"fixture-thread\"}"}}),
+    );
+    let budget = test_timeout(Duration::from_secs(5)).duration();
+    assert_eq!(observed.recv_timeout(budget).unwrap(), "candidate");
+    drop(client);
+    let cancelled = observed.recv_timeout(budget);
+    team.connection()
+        .call("module.release", Value::Null, budget)
+        .unwrap();
+    assert_eq!(cancelled.unwrap(), "cancel");
+    assert!(upstream.observed.try_recv().is_err());
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+#[test]
+fn api3_websocket_http_fallback_preserves_queued_turns_in_order() {
+    let upstream = ImageUpstream::with_websocket(200, false);
+    let (root, server) = image_server(&upstream.base_url());
+    let (sent, arrived) = mpsc::channel();
+    let (release, waiting) = mpsc::channel();
+    let waiting = std::sync::Mutex::new(Some(waiting));
+    let budget = test_timeout(Duration::from_secs(5)).duration();
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        project(json!({})),
+        json!("host_reply"),
+        move |params| {
+            if params["params"]["input"]["operation"] == "websocket"
+                && let Some(waiting) = waiting.lock().unwrap().take()
+            {
+                sent.send(()).unwrap();
+                waiting.recv_timeout(budget).unwrap();
+            }
+            Ok(allow())
+        },
+    );
+    let (queued, is_queued) = tokio::sync::oneshot::channel();
+    *server
+        .state
+        .lifecycle
+        .test_hooks
+        .websocket_turn_queued
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        let _ = queued.send(());
+    }));
+    let mut client = image_socket(&server);
+    send_masked_websocket_text(
+        &mut client,
+        &json!({"type":"response.create","model":"selected/gpt-6.1-sol","input":"first"}),
+    );
+    arrived.recv_timeout(budget).unwrap();
+    for input in ["second", "third"] {
+        send_masked_websocket_text(
+            &mut client,
+            &json!({"type":"response.create","model":"selected/gpt-6.1-sol","input":input}),
+        );
+    }
+    server.state.backend.transport.runtime.block_on(async {
+        tokio::time::timeout(budget, is_queued)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+    release.send(()).unwrap();
+    for expected in ["first", "second", "third"] {
+        loop {
+            let event = receive_websocket_json(&mut client);
+            assert_ne!(event["type"], "error", "{event}");
+            if event["type"] == "response.completed" {
+                break;
+            }
+        }
+        let call = upstream.next();
+        assert!(
+            call.body["input"].to_string().contains(expected),
+            "{}",
+            call.body
+        );
+    }
+    drop(client);
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+const WORKSPACE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const MEMBER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const DEVICE: &str = "dddddddddddddddddddddddddddddddd";
+const SHARE: &str = "1234567890abcdef1234567890abcdef";
+
+fn seed_profile(root: &Path, grants: Value, imports: Value) {
+    let directory = root.join("state");
+    std::fs::create_dir_all(&directory).unwrap();
+    let vault = emp_state::VaultStore::from_sources(None, &directory.join("master.key")).unwrap();
+    let profile = json!({"device":DEVICE,"session":{"base":"http://127.0.0.1:1","token":"fixture",
+        "identity":{"workspace":{"id":WORKSPACE},"member":{"id":MEMBER,"sync":true,"role":"member"},
+        "native_usage":grants}},"imported":imports});
+    vault
+        .write_encrypted_json(&directory.join("team-profile.json"), &profile)
+        .unwrap();
+    std::fs::write(directory.join("team-device-id"), DEVICE).unwrap();
+}
+
+#[test]
+fn api3_quota_refresh_reauthorizes_when_the_module_generation_changes_at_the_lock() {
+    queued_quota_reauthorization(false);
+}
+
+#[test]
+fn api3_quota_refresh_reauthorizes_after_a_profile_only_revocation() {
+    queued_quota_reauthorization(true);
+}
+
+fn queued_quota_reauthorization(profile_change: bool) {
+    use emp_modules::team_host::{CREDENTIALS_APPLY, STATE_READ};
+
+    let (_script, codex) = super::super::http::rotating_codex_fixture();
+    let (root, server) = image_server_with(
+        "http://127.0.0.1:1",
+        codex.to_str().unwrap(),
+        |root, config| {
+            config["accounts"][1]["id"] = json!(SHARED);
+            config["accounts"][1]["workspace_shared"] = true.into();
+            seed_profile(
+                root,
+                json!([]),
+                json!({(SHARED):{"workspace":WORKSPACE,"share":SHARE,"version":1,
+            "available":true,"expires_at":4_102_444_800_i64}}),
+            );
+        },
+    );
+    let revoked = std::sync::Arc::new(AtomicBool::new(false));
+    let observed_revocation = revoked.clone();
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        project(json!({})),
+        json!("host_reply"),
+        move |_| {
+            Ok(if observed_revocation.load(Ordering::Acquire) {
+                deny()
+            } else {
+                allow()
+            })
+        },
+    );
+    let registry = &server.state.backend.modules.registry;
+    let lock = crate::services::accounts::quota_refresh_lock(&server.state, SHARED).unwrap();
+    let guard = lock.lock().unwrap();
+    let budget = test_timeout(Duration::from_secs(5)).duration();
+    let (checked, waiting) = tokio::sync::oneshot::channel();
+    *server
+        .state
+        .lifecycle
+        .test_hooks
+        .quota_target_checked
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        let _ = checked.send(());
+    }));
+    let response = std::thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            post(
+                &server,
+                &format!("/api/accounts/{SHARED}/quota"),
+                b"{}",
+                &[&session_header(&server)],
+            )
+        });
+        server.state.backend.transport.runtime.block_on(async {
+            tokio::time::timeout(budget, waiting)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        let replacement = if profile_change {
+            let before = server.state.backend.configuration.snapshot().unwrap();
+            let peer = team.connection();
+            let view = peer
+                .call(
+                    "module.host_call",
+                    json!({"method":STATE_READ,"params":null}),
+                    budget,
+                )
+                .unwrap();
+            let revoked_profile = peer.call("module.host_call", json!({"method":CREDENTIALS_APPLY,"params":{
+                "expected_config":view["config_revision"],"expected_profile":view["revision"],
+                "profile_update":{"session":view["profile"]["session"]},"changes":[{"change":"revoke","share_ref":SHARE}]
+            }}), budget).unwrap();
+            assert_ne!(revoked_profile["profile_revision"], view["revision"]);
+            assert_eq!(
+                before,
+                server.state.backend.configuration.snapshot().unwrap()
+            );
+            revoked.store(true, Ordering::Release);
+            None
+        } else {
+            registry.revoke("team", 1);
+            Some(install_hooks_at_generation(
+                &server,
+                root.path(),
+                "team",
+                2,
+                project(json!({})),
+                deny(),
+                |_| Ok(Value::Null),
+            ))
+        };
+        drop(guard);
+        let response = client.join().unwrap();
+        drop(replacement);
+        response
+    });
+    assert!(response.contains("quota_auth_required"), "{response}");
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+#[test]
+fn api3_catalog_refresh_persists_and_publishes_against_the_projected_owner() {
+    let upstream = OneShotUpstream::start(
+        json!({"models":[{"slug":"fixture-refreshed","display_name":"Fixture"}]}),
+    );
+    let executable_dir = emp_test_support::fixture_dir().unwrap();
+    let executable = executable_dir.path().join("fake-codex");
+    emp_test_support::write_executable(
+        &executable,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'codex-cli 0.150.0'; else exit 99; fi
+"#,
+    );
+    let (root, server) = image_server_with(
+        &upstream.base_url(),
+        executable.to_str().unwrap(),
+        |_, config| {
+            config["accounts"][1]["id"] = json!(SHARED);
+            config["accounts"][1]["workspace_shared"] = true.into();
+        },
+    );
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        project(json!({"selected":SHARED})),
+        allow(),
+        |_| Ok(Value::Null),
+    );
+    let session = session_header(&server);
+    let reply = post(
+        &server,
+        "/api/accounts/selected/models/refresh",
+        b"{}",
+        &[&session],
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let (_, headers, _) = upstream.observed();
+    assert_eq!(headers["authorization"], format!("Bearer {SHARED}-fixture"));
+    let options = request(&server, "/api/accounts/selected/models", &[&session]);
+    assert!(options.contains("fixture-refreshed"), "{options}");
+    let catalog = std::fs::read_to_string(crate::services::catalog::generated_catalog_path(
+        &server.state,
+    ))
+    .unwrap();
+    assert!(catalog.contains("Selected/fixture-refreshed"), "{catalog}");
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+#[test]
+fn api3_retry_with_no_attachment_clears_the_previous_attempts_team_usage() {
+    let mut attempts = 0;
+    let upstream = OneShotUpstream::serve(2, move |stream| {
+        let first = attempts == 0;
+        attempts += 1;
+        let (status, body) = if first {
+            (
+                400,
+                br#"{"error":{"message":"unknown field reasoning_effort"}}"#.as_slice(),
+            )
+        } else {
+            (200, br#"{"id":"fixture","object":"response","status":"completed","model":"upstream","output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}"#.as_slice())
+        };
+        write!(stream, "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", status_text(status), body.len()).unwrap();
+        stream.write_all(body).unwrap();
+    });
+    let (root, server) =
+        image_server_with(&upstream.base_url(), "missing-test-codex", |root, _| {
+            seed_profile(root, json!([]), json!({}));
+        });
+    let scope = format!("{WORKSPACE}:{MEMBER}:{DEVICE}");
+    let for_module = scope.clone();
+    let hits = std::sync::atomic::AtomicUsize::new(0);
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        project(json!({})),
+        json!("host_reply"),
+        move |params| {
+            if params["params"]["input"]["operation"] == "responses"
+                && hits.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                return Ok(claim(
+                    json!({"decision":"allow","usage_attachment":{"scope":for_module,"share":SHARE}}),
+                ));
+            }
+            Ok(allow())
+        },
+    );
+    let reply = post(
+        &server,
+        "/v1/responses",
+        br#"{"model":"selected/gpt-6.1-sol","input":[],"reasoning_effort":"low","stream":false}"#,
+        &[&session_header(&server)],
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(upstream.observed().2.get("reasoning_effort").is_some());
+    assert!(upstream.observed().2.get("reasoning_effort").is_none());
+    let ledger = &server.state.backend.usage.ledger;
+    assert!(ledger.team_events(&scope).unwrap().is_empty());
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+#[test]
+fn api3_native_and_personal_subscription_grants_require_team_to_claim_access() {
+    let upstream = ImageUpstream::start(200);
+    let (root, server) = image_server_with(
+        &upstream.base_url(),
+        "missing-test-codex",
+        |root, _| {
+            let grants = ["native", "selected"].map(|account| {
+            let auth = json!({"tokens":{"access_token":format!("{account}-fixture"),"account_id":format!("{account}-owner")}});
+            json!({"share":SHARE,"account_identity":emp_state::accounts::account_auth_identity(&auth)})
+        });
+            seed_profile(root, json!(grants), json!({}));
+        },
+    );
+    let outsider = install_hooks(&server, root.path(), "aaa", Value::Null, allow(), |_| {
+        Ok(Value::Null)
+    });
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        project(json!({})),
+        json!({"status":"declined"}),
+        |_| Ok(Value::Null),
+    );
+    for model in ["gpt-6.1-sol", "selected/gpt-6.1-sol"] {
+        let body = json!({"model":model,"input":[],"stream":false});
+        let response = post(
+            &server,
+            "/v1/responses",
+            body.to_string().as_bytes(),
+            &[&session_header(&server)],
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 403")
+                && response.contains("workspace_permission_required"),
+            "{response}"
+        );
+    }
+    assert!(upstream.observed.try_recv().is_err());
+    server.shutdown().unwrap();
+    drop((outsider, team));
 }

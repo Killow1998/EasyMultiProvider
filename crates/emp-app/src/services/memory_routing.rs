@@ -33,15 +33,17 @@ impl MemoryStatus {
 pub(crate) fn prepare(
     state: &ServerState,
     mut body: Value,
-    incoming: &BTreeMap<String, String>,
+    context: crate::modules::AccessContext<'_, '_>,
 ) -> Result<PreparedRequest, RequestPreparationError> {
     let config = state
         .backend
         .configuration
         .snapshot()
         .map_err(|_| RequestPreparationError::ConfigurationUnavailable)?;
+    let empty = BTreeMap::new();
+    let incoming = context.incoming.unwrap_or(&empty);
     let Some(kind) = memory_kind(&body, incoming) else {
-        return prepare_with_config(state, config, body, RequestOperation::Responses, incoming);
+        return prepare_with_config(state, config, body, RequestOperation::Responses, context);
     };
     let (field, effort_field) = if kind == "memory_extraction" {
         ("memory_extraction_model", "memory_extraction_effort")
@@ -72,13 +74,7 @@ pub(crate) fn prepare(
     }
     let selected = config[field].as_str().unwrap_or_default().to_owned();
     if selected.is_empty() {
-        return prepare_with_config(
-            state,
-            config,
-            body,
-            RequestOperation::Responses,
-            &BTreeMap::new(),
-        );
+        return prepare_with_config(state, config, body, RequestOperation::Responses, context);
     }
     let fail = |reason: &'static str| {
         if state
@@ -159,14 +155,8 @@ pub(crate) fn prepare(
         format!("{prefix}/{selected}")
     };
     body["model"] = json!(route_model);
-    let prepared = prepare_with_config(
-        state,
-        config,
-        body,
-        RequestOperation::Responses,
-        &BTreeMap::new(),
-    )
-    .map_err(|error| match error {
+    let prepared = prepare_with_config(state, config, body, RequestOperation::Responses, context)
+        .map_err(|error| match error {
         RequestPreparationError::TeamAccess(_) => error,
         _ => fail("model_unavailable"),
     })?;

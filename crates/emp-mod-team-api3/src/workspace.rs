@@ -110,8 +110,8 @@ impl Client {
         scope: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<(), Denied> {
-        let _reports = self.reports.lock().expect("serialize Team reports");
         let scope = scope.ok_or(Denied::BudgetUnavailable)?;
+        let reports = self.reports.lock().expect("serialize Team reports");
         while !cancel.is_cancelled() {
             let PendingBatch { events } = host(
                 peer,
@@ -149,6 +149,7 @@ impl Client {
             )
             .map_err(|_| Denied::BudgetUnavailable)?;
         }
+        drop(reports);
         self.send::<Budgets>(session, "budget-status", None, cancel)
             .map_err(budget_failure)?
             .enforce()

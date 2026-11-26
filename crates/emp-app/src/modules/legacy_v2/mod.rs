@@ -14,7 +14,7 @@ pub(super) use runtime::V2Handle;
 
 pub(crate) use {
     aero::{Call, CallParent, Callers, aero_callback},
-    policy::legacy_policy,
+    policy::{ProjectedAccounts, legacy_policy},
     runtime::{ActiveWorker, legacy_runtime},
     team::RequestDenied as TeamRequestDenied,
     url::legacy_url,

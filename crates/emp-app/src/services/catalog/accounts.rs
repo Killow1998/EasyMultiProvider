@@ -1,6 +1,6 @@
 //! Refresh one subscription's entitlements, checking ownership before persistence.
 use super::{client_catalog, generated_catalog_path};
-use crate::app::ServerState;
+use crate::{app::ServerState, modules::ProjectedAccounts};
 use emp_state::filesystem::write_catalog_json;
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Instant};
@@ -35,16 +35,24 @@ pub(crate) fn stop_refresh_worker(state: &ServerState) {
 }
 
 pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
+    publish_catalog(state, None)
+}
+
+fn publish_catalog(
+    state: &ServerState,
+    projection: Option<&ProjectedAccounts>,
+) -> Result<(PathBuf, usize), ()> {
     let configuration = &state.backend.configuration;
-    let current = configuration.read()?;
+    let snapshot = configuration.snapshot()?;
     state.catalog.refresh.mark_catalog_publication_pending();
-    let (current, projected) = crate::modules::legacy_policy(state).prepare_projection(
-        current,
-        || configuration.read(),
-        (),
-        |snapshot| Ok(client_catalog(state, snapshot)),
-    )?;
-    let catalog = projected.unwrap_or_else(|| client_catalog(state, &current));
+    let config = projection.map_or(&snapshot, |projection| &projection.effective);
+    let catalog = client_catalog(state, config);
+    let current = configuration.read()?;
+    if projection.map_or(*current != snapshot, |projection| {
+        !projection.unchanged(state, &current)
+    }) {
+        return Err(());
+    }
     let path = generated_catalog_path(state);
     let previous = std::fs::read(&path)
         .ok()
@@ -97,6 +105,10 @@ pub(crate) fn refresh_subscription(
                 };
                 (current.clone(), generation)
             };
+            let projection = crate::modules::legacy_policy(state).account_projection(&config);
+            let config = projection
+                .as_ref()
+                .map_or(&config, |projection| &projection.effective);
             receipt.number("source_generation", generation);
             let base = config["codex_base_url"]
                 .as_str()
@@ -113,7 +125,7 @@ pub(crate) fn refresh_subscription(
                     "Codex engine version is unavailable; model refresh was not started",
                 ))?;
             let source = (if id == "@native" {
-                RefreshSource::native(state, &config, base, client_version)
+                RefreshSource::native(state, config, base, client_version)
             } else {
                 let account = config["accounts"]
                     .as_array()
@@ -123,7 +135,7 @@ pub(crate) fn refresh_subscription(
                     ))?;
                 RefreshSource::account(
                     state,
-                    &config,
+                    config,
                     account,
                     base,
                     client_version,
@@ -135,7 +147,7 @@ pub(crate) fn refresh_subscription(
                 "Subscription credentials are unavailable",
             ))?;
             let persisted = receipt.step("fetch_and_persist", || {
-                match fetch_and_persist(state, &source) {
+                match fetch_and_persist(state, &source, projection.as_ref()) {
                     FetchAndPersistOutcome::Persisted(persisted) => Ok(persisted),
                     FetchAndPersistOutcome::UpstreamError(error) => {
                         Err(CatalogRefreshError::Upstream(error))
@@ -160,7 +172,9 @@ pub(crate) fn refresh_subscription(
                 Instant::now(),
             );
             receipt
-                .step("publish_catalog", || publish_pending_catalog(state))
+                .step("publish_catalog", || {
+                    publish_pending_catalog(state, projection.as_ref())
+                })
                 .map_err(|_| CatalogRefreshError::Internal)?;
             receipt.check("catalog_published", Some(true));
             Ok(

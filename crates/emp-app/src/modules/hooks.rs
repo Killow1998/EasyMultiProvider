@@ -101,6 +101,13 @@ impl HookOperation {
             .any(|module| module.hooks.contains(&phase))
     }
 
+    pub(super) fn module(&self, id: &str) -> Option<&ActiveModule> {
+        self.modules
+            .iter()
+            .find(|module| module.id.as_ref() == id)
+            .map(Arc::as_ref)
+    }
+
     pub(crate) fn bind_caller(&self, caller: &str) {
         self.caller.get_or_init(|| caller.to_owned());
     }

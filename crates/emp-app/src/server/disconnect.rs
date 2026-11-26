@@ -121,6 +121,10 @@ impl DisconnectMonitor {
             reason: None,
         }
     }
+    pub(crate) fn is_disconnected(&self) -> bool {
+        self.reason.is_some()
+    }
+
     pub(crate) fn is_draining(&self) -> bool {
         matches!(self.reason, Some(DisconnectReason::Draining))
     }
@@ -167,11 +171,14 @@ impl DisconnectMonitor {
     }
 
     pub(crate) async fn race<F: Future>(&mut self, future: F) -> DisconnectRace<F::Output> {
+        if self.reason.is_some() {
+            return DisconnectRace::Disconnected;
+        }
         self.start_worker_for_io();
         tokio::select! {
             biased;
             reason = &mut self.disconnected => {
-                self.reason = reason.ok();
+                self.reason = Some(reason.unwrap_or(DisconnectReason::Client));
                 DisconnectRace::Disconnected
             }
             result = future => DisconnectRace::Ready(result),
@@ -211,6 +218,7 @@ pub(crate) enum UpstreamCancel<'a> {
     HttpPeer(DisconnectMonitor),
     WebSocketPeer(&'a mut DisconnectMonitor),
     Callback(CallbackCancel),
+    Response(&'a mut tokio::sync::oneshot::Sender<axum::response::Response>),
 }
 
 impl UpstreamCancel<'_> {
@@ -229,6 +237,11 @@ impl UpstreamCancel<'_> {
         match cancel {
             Some(Self::HttpPeer(monitor)) => monitor.race(future).await,
             Some(Self::WebSocketPeer(monitor)) => monitor.race(future).await,
+            Some(Self::Response(closed)) => tokio::select! {
+                biased;
+                () = closed.closed() => DisconnectRace::Disconnected,
+                result = future => DisconnectRace::Ready(result),
+            },
             Some(Self::Callback(cancel)) => tokio::select! {
                 biased;
                 () = cancel.cancelled() => DisconnectRace::Disconnected,
@@ -246,7 +259,7 @@ impl UpstreamCancel<'_> {
         match self {
             Self::HttpPeer(monitor) => Some(monitor),
             Self::WebSocketPeer(monitor) => Some(monitor),
-            Self::Callback(_) => None,
+            Self::Callback(_) | Self::Response(_) => None,
         }
     }
 

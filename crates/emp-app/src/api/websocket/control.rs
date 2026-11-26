@@ -72,6 +72,7 @@ impl TurnControl {
     pub(super) fn start(
         state: &Arc<ServerState>,
         websocket: &mut ObservedWebSocket<'_>,
+        mut pending: Option<String>,
     ) -> (Self, DisconnectMonitor) {
         let control = Arc::new(Control {
             previous_id: websocket.last_response_id.clone(),
@@ -93,7 +94,6 @@ impl TurnControl {
         let mut worker = JoinSet::new();
         worker.spawn(async move {
             let mut sender = Some(sender);
-            let mut pending = None;
             loop {
                 let event = tokio::select! {
                     biased;
@@ -119,6 +119,7 @@ impl TurnControl {
                     .is_none_or(|value| value["type"] != "response.interrupt")
                 {
                     pending = Some(text);
+                    state.lifecycle.test_hooks.websocket_turn_queued();
                     continue;
                 }
                 let value = value.unwrap();
@@ -166,6 +167,20 @@ impl TurnControl {
         });
         websocket.control = Some(control);
         (Self { stop, worker }, monitor)
+    }
+
+    pub(super) async fn finish_access(
+        self,
+        websocket: &mut ObservedWebSocket<'_>,
+        pending_request: &mut Option<String>,
+        monitor: &DisconnectMonitor,
+    ) -> TurnResult {
+        let result = if monitor.is_disconnected() && !monitor.is_interrupted() {
+            TurnResult::Closed
+        } else {
+            TurnResult::Finished
+        };
+        self.finish(websocket, pending_request, result).await
     }
 
     pub(super) async fn finish(

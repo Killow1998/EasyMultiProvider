@@ -1677,14 +1677,13 @@ const SHARED_ACCOUNTS: [&str; 2] = [
 ];
 
 fn seed_disabled_team(root: &Path) {
+    seed_disabled_team_with(root, "while read -r line; do :; done");
+}
+
+fn seed_disabled_team_with(root: &Path, handler: &str) {
     use std::fs;
 
-    install_worker_fixture(
-        root,
-        emp_modules::Module::Team,
-        "panel",
-        "while read -r line; do :; done",
-    );
+    install_worker_fixture(root, emp_modules::Module::Team, "panel", handler);
     let path = root.join("state/modules/modules.json");
     let mut installs: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     installs["team"]["enabled"] = json!(false);
@@ -1914,4 +1913,94 @@ fn hook_snapshot_excludes_modules_published_during_the_read() {
         assert_eq!(registry.get("fixture-c").unwrap().generation, 1);
         assert_eq!(registry.get("fixture-d").unwrap().generation, 1);
     });
+}
+
+#[test]
+fn unrelated_check_access_does_not_bypass_legacy_search_team_budget() {
+    assert_legacy_team_budget(
+        "/v1/alpha/search",
+        "application/json",
+        br#"{"query":"fixture"}"#,
+    );
+}
+
+#[test]
+fn unrelated_check_access_does_not_bypass_legacy_realtime_team_budget() {
+    assert_legacy_team_budget(
+        "/v1/live",
+        "multipart/form-data; boundary=VoiceFixtureBoundary",
+        &crate::tests::realtime_contract::multipart_offer(),
+    );
+}
+
+fn assert_legacy_team_budget(path: &str, content_type: &str, body: &[u8]) {
+    use crate::tests::native_api_contract::images::team_hooks::install_hooks;
+
+    let workspace = OneShotUpstream::start(json!({"day":1,"used":10,"limit":10}));
+    let dir = fixture_dir().unwrap();
+    let workspace_base = workspace.base_url();
+    let workspace_base = workspace_base.trim_end_matches("/v1");
+    let endpoint = json!({"value":{"url":format!("{workspace_base}/workspace/v1/budget-status"),
+        "method":"get","announcement_origin":null},"error":null});
+    seed_disabled_team_with(
+        dir.path(),
+        &format!("while read -r line; do printf '%s\\n' '{endpoint}'; done"),
+    );
+    let auth = json!({"tokens":{"access_token":"native-fixture","account_id":"native-owner"}});
+    let state_dir = dir.path().join("state");
+    let vault = emp_state::VaultStore::from_sources(None, &state_dir.join("master.key")).unwrap();
+    let profile_path = state_dir.join("team-profile.json");
+    let mut profile = vault.read_encrypted_json(&profile_path).unwrap();
+    profile["session"]["base"] = json!(workspace_base);
+    profile["session"]["identity"]["native_usage"] = json!([{"share":"cccccccccccccccccccccccccccccccc",
+        "account_identity":emp_state::accounts::account_auth_identity(&auth)}]);
+    vault.write_encrypted_json(&profile_path, &profile).unwrap();
+    std::fs::write(dir.path().join("auth.json"), auth.to_string()).unwrap();
+    let server = ServerHandle::start_for_test(
+        [127, 0, 0, 1].into(),
+        &dir.path().join("config.json"),
+        dir.path().join("auth.json"),
+    )
+    .unwrap();
+    {
+        let mut config = server
+            .state
+            .backend
+            .configuration
+            .test_config()
+            .lock()
+            .unwrap();
+        config["subscription_search"]["enabled"] = true.into();
+        config["codex_base_url"] = json!("http://127.0.0.1:1");
+    }
+    crate::modules::legacy_policy(&server.state).isolate_team_for_test();
+    server
+        .state
+        .backend
+        .transport
+        .runtime
+        .block_on(change_module(&server, "team", "enable", 200));
+    let observer = install_hooks(
+        &server,
+        dir.path(),
+        "aaa",
+        Value::Null,
+        json!({"status":"declined"}),
+        |_| Ok(Value::Null),
+    );
+    let header = format!("Content-Type: {content_type}");
+    let reply = crate::tests::post(
+        &server,
+        path,
+        body,
+        &[&crate::tests::session_header(&server), &header],
+    );
+    assert_status(reply.as_bytes(), 403);
+    assert_eq!(
+        json_body(reply.as_bytes())["error"]["code"],
+        "workspace_budget_reached"
+    );
+    assert_eq!(workspace.observed().0, "/workspace/v1/budget-status");
+    server.shutdown().unwrap();
+    drop(observer);
 }

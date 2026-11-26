@@ -75,7 +75,7 @@ pub(crate) fn execute<'a>(
         state,
         body,
         RequestOperation::Responses,
-        &incoming,
+        crate::modules::AccessContext::new(&incoming, downstream.buffered_cancel().as_mut()),
         observation,
     ) {
         Ok(prepared) => prepared,
@@ -151,7 +151,7 @@ pub(crate) fn execute<'a>(
         .into();
     }
     if native {
-        let mut monitor = downstream.buffered_cancel(state);
+        let mut monitor = downstream.buffered_cancel();
         return native::buffered(
             state,
             &route,

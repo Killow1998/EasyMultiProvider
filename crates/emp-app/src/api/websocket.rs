@@ -400,7 +400,7 @@ async fn responses_turns(
             }
             request_body["stream"] = Value::Bool(true);
             let request_headers = websocket.observation.headers(incoming.clone());
-            let (control, mut monitor) = control::TurnControl::start(state, &mut websocket);
+            let (control, mut monitor) = control::TurnControl::start(state, &mut websocket, None);
             let mut source = request.source.expect("authorized WebSocket caller").clone();
             source.aero_lease = Some(crate::modules::identity::CallLease {
                 connection: permit.clone(),
@@ -441,19 +441,39 @@ async fn responses_turns(
             }
             continue;
         }
-        let PreparedRequest {
-            config,
-            route,
-            body: request_body,
-        } = match block_in_place(|| {
+        let (control, mut preparation) = control::TurnControl::start(state, &mut websocket, None);
+        let route_headers = websocket.observation.headers(incoming.clone());
+        let resolved = block_in_place(|| {
+            let mut cancel =
+                crate::server::disconnect::UpstreamCancel::WebSocketPeer(&mut preparation);
             workflow::resolve(
                 state,
                 request_body,
                 RequestOperation::Responses,
-                &incoming,
+                crate::modules::AccessContext::new(&route_headers, Some(&mut cancel)),
                 websocket.observation,
             )
-        }) {
+        });
+        if matches!(
+            control
+                .finish_access(
+                    &mut websocket,
+                    &mut native_session.pending_request,
+                    &preparation
+                )
+                .await,
+            TurnResult::Closed
+        ) {
+            return;
+        }
+        if preparation.is_interrupted() {
+            continue;
+        }
+        let PreparedRequest {
+            config,
+            route,
+            body: request_body,
+        } = match resolved {
             Ok(prepared) => prepared,
             Err(error) => {
                 if let Some(event) = prepare_websocket_error(state, error, websocket.observation) {
@@ -494,7 +514,7 @@ async fn responses_turns(
                 continue;
             }
         };
-        let request_headers = websocket.observation.headers(incoming.clone());
+        let request_headers = route_headers;
         let context =
             ContextPreparation::begin(state, &route, &request_headers, websocket.observation);
         let request_scope = match emp_context::request_history_anchor(
@@ -577,7 +597,11 @@ async fn responses_turns(
         }
         body.remove("generate");
         body.insert("stream".to_owned(), Value::Bool(true));
-        let (control, mut monitor) = control::TurnControl::start(state, &mut websocket);
+        let (control, mut monitor) = control::TurnControl::start(
+            state,
+            &mut websocket,
+            native_session.pending_request.take(),
+        );
         let result = if crate::services::claude_cli::selected(&turn.route) {
             claude::serve(
                 state,

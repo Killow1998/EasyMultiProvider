@@ -81,6 +81,10 @@ pub(crate) fn subscription_options(
     config: &Value,
     id: &str,
 ) -> Result<Vec<Value>, &'static str> {
+    let projection = crate::modules::legacy_policy(state).account_projection(config);
+    let config = projection
+        .as_ref()
+        .map_or(config, |projection| &projection.effective);
     let catalog = if id == "@native" {
         Some(emp_codex::load_native_catalog(config))
     } else {
@@ -88,7 +92,9 @@ pub(crate) fn subscription_options(
             .as_array()
             .and_then(|accounts| accounts.iter().find(|account| account["id"] == id))
             .ok_or("Subscription account is unavailable")?;
-        let auth_path = account["auth_file"]
+        let auth_path = account
+            .get("_emp_catalog_auth_file")
+            .unwrap_or(&account["auth_file"])
             .as_str()
             .filter(|path| !path.is_empty())
             .ok_or("Subscription account is unavailable")?;

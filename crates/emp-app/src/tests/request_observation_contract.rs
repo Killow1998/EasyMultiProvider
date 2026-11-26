@@ -35,7 +35,7 @@ fn settlement_outcome<'a>(
         &server.state,
         json!({"model":"demo/model","input":"hello"}),
         RequestOperation::Responses,
-        &headers,
+        crate::modules::AccessContext::new(&headers, None),
     )
     .unwrap();
     RequestGuard::new(
@@ -682,7 +682,7 @@ fn downstream_write_failure_does_not_rewrite_or_repeat_upstream_accounting() {
         &server.state,
         json!({"model":"demo/model","input":"hello"}),
         RequestOperation::Responses,
-        &Default::default(),
+        crate::modules::AccessContext::default(),
     )
     .ok()
     .unwrap();

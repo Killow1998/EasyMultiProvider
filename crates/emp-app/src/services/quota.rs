@@ -360,6 +360,7 @@ fn with_refresh_target<T>(
     let team = crate::modules::legacy_policy(state);
     loop {
         let target = team.refresh_target(account_id)?;
+        state.lifecycle.test_hooks.quota_target_checked();
         let locks = quota_refresh_locks(
             state,
             std::iter::once(account_id).chain(target.replacement.as_deref()),

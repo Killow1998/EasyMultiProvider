@@ -17,37 +17,15 @@ pub mod registry;
 mod team;
 mod team_hooks;
 
-use crate::server::disconnect::UpstreamCancel;
 pub(crate) use aggregate::AggregateAvailability;
 pub(crate) use emp_modules::team_hooks::{AccessFacts, AccessOperation, UsageAttachment};
-use std::{collections::BTreeMap, time::Instant};
-
-#[derive(Default)]
-pub(crate) struct AccessContext<'a, 'peer> {
-    incoming: Option<&'a BTreeMap<String, String>>,
-    deadline: Option<Instant>,
-    cancel: Option<&'a mut UpstreamCancel<'peer>>,
-}
-
-impl<'a, 'peer> AccessContext<'a, 'peer> {
-    pub(crate) fn new(
-        incoming: &'a BTreeMap<String, String>,
-        deadline: Option<Instant>,
-        cancel: Option<&'a mut UpstreamCancel<'peer>>,
-    ) -> Self {
-        Self {
-            incoming: Some(incoming),
-            deadline,
-            cancel,
-        }
-    }
-}
+pub(crate) use team_hooks::AccessContext;
 
 pub use callbacks::CallbackHost;
 pub(crate) use gateway::GatewayClientsHandle;
 pub(crate) use legacy_v2::{
-    ActiveWorker, Call, CallParent, Callers, TeamRequestDenied, TeamStateHandle, aero_callback,
-    legacy_policy, legacy_runtime, legacy_url,
+    ActiveWorker, Call, CallParent, Callers, ProjectedAccounts, TeamRequestDenied, TeamStateHandle,
+    aero_callback, legacy_policy, legacy_runtime, legacy_url,
 };
 
 fn call_error_code(error: emp_modules::peer::CallError) -> &'static str {

@@ -572,4 +572,4 @@ async fn image_cancellation_probe_and_observer_share_the_scaled_deadline() {
 }
 
 #[cfg(unix)]
-mod team_hooks;
+pub(in crate::tests) mod team_hooks;

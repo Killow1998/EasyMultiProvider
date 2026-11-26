@@ -164,13 +164,7 @@ impl InferenceRoute {
             Self::Images(operation) => {
                 images::execute(disconnect, request, body, state, operation).into()
             }
-            Self::Search => search::execute(
-                request,
-                body,
-                state,
-                crate::modules::legacy_policy(state).access_cancel(|| sink.upstream_cancel()),
-            )
-            .into(),
+            Self::Search => search::execute(request, body, state, sink.buffered_cancel()).into(),
         }
     }
 }
