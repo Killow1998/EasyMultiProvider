@@ -1,7 +1,7 @@
 use emp_modules::{
     gateway_plan::{PLAN, Reply, Request},
     handshake::{INITIALIZE, Initialize, Initialized},
-    manifest::{ApiRequirement, Contribution, ModuleManifest, READ_PANEL},
+    manifest::{ApiRequirement, Contribution, ModuleManifest, PanelRead, READ_PANEL},
     peer::{ErrorCode, Handlers, Peer, ResponseError, Side},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -43,7 +43,7 @@ fn main() -> io::Result<()> {
         let reply: Reply<Value> = emp_mod_gateway::handle(input.into()).map_err(str::to_owned);
         Ok(reply)
     });
-    register(&mut handlers, READ_PANEL, |entry: String| {
+    register(&mut handlers, READ_PANEL, |PanelRead { entry }| {
         if entry == PANEL_ENTRY {
             Ok(PANEL_SOURCE)
         } else {
