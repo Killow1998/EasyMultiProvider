@@ -1,4 +1,4 @@
-use super::{Failure, Profile, Result, Session, Store, subscriptions, valid_identifier};
+use super::{Failure, Imported, Profile, Result, Session, Store, subscriptions, valid_identifier};
 use crate::{
     app::ServerState,
     services::configuration::{CommittedChange, after_commit},
@@ -195,6 +195,7 @@ impl Profile {
                     if version <= 0 || !payload.valid() {
                         return Err(Failure(502, "invalid_workspace_share".into()));
                     }
+                    subscriptions::check_share(previous, workspace, &share_ref, None)?;
                     let previous = previous.filter(|record| record.expires_at.is_some());
                     subscriptions::check_share(previous, workspace, &share_ref, Some(version))?;
                     if updated["accounts"]
@@ -243,7 +244,13 @@ impl Profile {
             }
         }
         imported.retain(|id, record| record.expires_at.is_some() || !legacy.contains_key(id));
-        if next.session.is_none() && imported.values().any(|record| record.available) {
+        let retained_elsewhere =
+            |record: &Imported| record.expires_at.is_none() && record.workspace != workspace;
+        if next.session.is_none()
+            && imported
+                .values()
+                .any(|record| record.available && !retained_elsewhere(record))
+        {
             return Err(Failure(409, "workspace_profile_shares_mismatch".into()));
         }
         subscriptions::mark_expired_private(&settings.vault, &mut updated, workspace, imported);
@@ -277,7 +284,7 @@ impl Profile {
             catalog_published: if changed {
                 after_commit(state, CommittedChange::Team).is_ok()
             } else {
-                crate::services::catalog::refresh_catalog(state).is_ok()
+                crate::services::catalog::retry_catalog_publication(state).is_ok()
             },
         })
     }

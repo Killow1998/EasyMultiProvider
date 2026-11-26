@@ -346,7 +346,12 @@ pub(super) fn publish_pending_catalog(state: &ServerState) -> Result<(), ()> {
     if !state.catalog.refresh.catalog_publication_pending() && path.is_file() {
         return Ok(());
     }
-    state.catalog.refresh.mark_catalog_publication_pending();
+    retry_catalog_publication(state)
+}
+
+/// Publish the catalog again (refresh_catalog compares it with the file on disk) and journal
+/// the outcome.
+pub(crate) fn retry_catalog_publication(state: &ServerState) -> Result<(), ()> {
     let result = super::refresh_catalog(state).map(|_| ());
     state.backend.diagnostics.journal.event(
         if result.is_ok() { "info" } else { "warning" },

@@ -325,6 +325,18 @@ fn shared_apply_rolls_back_config_credentials_and_profile() {
             assert_eq!(read(&peer).await, view);
             assert!(!auth_path(root, OTHER).exists());
         }
+        let blocked = auth_path(root, OTHER).with_file_name("config.toml");
+        fs::create_dir_all(&blocked).unwrap();
+        error(
+            &call(&peer, CREDENTIALS_APPLY, request.clone()).await,
+            "workspace_local_storage_unavailable",
+        );
+        assert_eq!(
+            paths.each_ref().map(|path| fs::read(path).unwrap()),
+            original
+        );
+        assert_eq!(read(&peer).await, view);
+        fs::remove_dir(&blocked).unwrap();
         let reply = call(&peer, CREDENTIALS_APPLY, request).await;
         let committed = read(&peer).await;
         assert_ne!(committed["revision"], view["revision"]);
@@ -396,17 +408,19 @@ fn native_duplicate_cannot_claim_an_existing_credential_file() {
     });
 }
 
-#[test]
-fn legacy_share_can_be_revoked_with_another_change() {
+const LEGACY: &str = "team-cccccccccccccccccccccccccccccccc";
+/// A legacy record of another workspace (MEMBER doubles as its workspace ID).
+const FOREIGN: &str = "team-dddddddddddddddddddddddddddddddd";
+
+/// One legacy record (no `expires_at`) per workspace, each with a provider and a model.
+fn legacy_fixture(check: impl AsyncFnOnce(&ServerHandle, &Path)) {
     let dir = fixture_dir().unwrap();
     install(dir.path());
-    let id = format!("team-{SHARE}");
-    let elsewhere = format!("team-{DEVICE}");
     super::seed_team_profile(
         dir.path(),
         json!({
-            (&id):{"workspace":WORKSPACE,"share":SHARE,"version":1,"available":true},
-            (&elsewhere):{"workspace":MEMBER,"share":DEVICE,"version":1,"available":true}
+            LEGACY:{"workspace":WORKSPACE,"share":SHARE,"version":1,"available":true},
+            FOREIGN:{"workspace":MEMBER,"share":DEVICE,"version":1,"available":true}
         }),
     );
     let provider = |id: &str| {
@@ -417,14 +431,31 @@ fn legacy_share_can_be_revoked_with_another_change() {
     fs::write(
         dir.path().join("config.json"),
         json!({"account_store_path":dir.path().join("accounts"),
-            "providers":[provider(&id),provider(&elsewhere)],"models":[model(&id),model(&elsewhere)]})
+            "providers":[provider(LEGACY),provider(FOREIGN)],"models":[model(LEGACY),model(FOREIGN)]})
         .to_string(),
     )
     .unwrap();
-    with_runtime_fixture(dir, async |server, root| {
+    with_runtime_fixture(dir, check);
+}
+
+fn config_ids(root: &Path, key: &str) -> Vec<String> {
+    let config: Value =
+        serde_json::from_slice(&fs::read(root.join("config.json")).unwrap()).unwrap();
+    config[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn legacy_share_can_be_revoked_with_another_change() {
+    let (id, elsewhere) = (LEGACY, FOREIGN);
+    legacy_fixture(async |server, root| {
         let peer = &active(server).connection;
         let first = read(peer).await;
-        assert_eq!(first["profile"]["imported"][&id]["expires_at"], Value::Null);
+        assert_eq!(first["profile"]["imported"][id]["expires_at"], Value::Null);
         assert!(call(peer, CREDENTIALS_APPLY, apply(&first)).await["value"].is_object());
         assert_eq!(read(peer).await, first);
         let mut update = apply(&first);
@@ -433,28 +464,59 @@ fn legacy_share_can_be_revoked_with_another_change() {
         let reply = call(peer, CREDENTIALS_APPLY, update).await;
         let after = read(peer).await;
         assert_eq!(reply["value"]["profile_revision"], after["revision"]);
-        assert!(after["profile"]["imported"].get(&id).is_none());
+        assert!(after["profile"]["imported"].get(id).is_none());
         assert_eq!(
-            after["profile"]["imported"][&elsewhere],
-            first["profile"]["imported"][&elsewhere]
+            after["profile"]["imported"][elsewhere],
+            first["profile"]["imported"][elsewhere]
         );
         assert_eq!(
             after["profile"]["imported"][format!("team-{OTHER}")]["version"],
             1
         );
         assert!(auth_path(root, OTHER).is_file());
-        let config: Value =
-            serde_json::from_slice(&fs::read(root.join("config.json")).unwrap()).unwrap();
-        let ids = |key: &str| {
-            config[key]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|entry| entry["id"].as_str().unwrap().to_owned())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(ids("providers"), [elsewhere.as_str()]);
-        assert_eq!(ids("models"), [format!("{elsewhere}/model")]);
+        assert_eq!(config_ids(root, "providers"), [elsewhere]);
+        assert_eq!(config_ids(root, "models"), [format!("{elsewhere}/model")]);
+    });
+}
+
+#[test]
+fn revoking_the_last_share_signs_out_despite_another_workspaces_legacy_record() {
+    legacy_fixture(async |server, _| {
+        let peer = &active(server).connection;
+        let first = read(peer).await;
+        let mut update = apply(&first);
+        update["profile_update"]["session"] = Value::Null;
+        update["changes"] = json!([{"change":"revoke","share_ref":SHARE}]);
+        let reply = call(peer, CREDENTIALS_APPLY, update).await;
+        let after = read(peer).await;
+        assert_eq!(
+            reply["value"]["profile_revision"], after["revision"],
+            "{reply}"
+        );
+        assert_eq!(after["profile"]["session"], Value::Null);
+        assert!(after["profile"]["imported"].get(LEGACY).is_none());
+        assert_eq!(
+            after["profile"]["imported"][FOREIGN],
+            first["profile"]["imported"][FOREIGN]
+        );
+    });
+}
+
+#[test]
+fn upsert_cannot_claim_another_workspaces_legacy_record() {
+    legacy_fixture(async |server, root| {
+        let native = payload("native").subscription.unwrap().auth_document();
+        fs::write(root.join("auth.json"), native.to_string()).unwrap();
+        let peer = &active(server).connection;
+        let first = read(peer).await;
+        let mut update = apply(&first);
+        upsert(&mut update, DEVICE, "native", 2);
+        error(
+            &call(peer, CREDENTIALS_APPLY, update).await,
+            "workspace_share_collision",
+        );
+        assert_eq!(read(peer).await, first);
+        assert_eq!(config_ids(root, "providers"), [LEGACY, FOREIGN]);
     });
 }
 
