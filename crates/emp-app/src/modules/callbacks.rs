@@ -4,7 +4,6 @@ use crate::{
     server::connection::{ForwardCancellation, ForwardSignal},
     services::{connection_admission::BusinessToken, updates::RequestPermit},
 };
-use futures_util::FutureExt as _;
 use std::{
     collections::BTreeMap,
     io,
@@ -61,16 +60,21 @@ pub(crate) struct CallbackCancel {
 
 impl CallbackCancel {
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancelled().now_or_never().is_some()
+        self.parent.cause().is_some()
+            || *self.generation.borrow()
+            || self.generation.has_changed().is_err()
+            || self.cutoff.has_changed().unwrap_or(true)
     }
 
     pub(crate) async fn cancelled(&self) {
         let mut generation = self.generation.clone();
         let mut cutoff = self.cutoff.clone();
-        tokio::select! {
-            _ = self.parent.cancelled() => {},
-            _ = generation.wait_for(|closed| *closed) => {},
-            _ = cutoff.changed() => {},
+        while !self.is_cancelled() {
+            tokio::select! {
+                _ = self.parent.cancelled() => {},
+                _ = generation.changed() => {},
+                _ = cutoff.changed() => {},
+            }
         }
     }
 }
@@ -218,5 +222,86 @@ impl OperationRef {
 impl Drop for OperationRef {
     fn drop(&mut self) {
         self.finish(false, |_| {});
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CallbackCancel, ForwardCancellation, ForwardSignal, watch};
+    use std::{future::poll_fn, pin::pin, task::Poll};
+    use tokio::task::{consume_budget, coop::has_budget_remaining};
+
+    fn callback_cancel() -> (CallbackCancel, watch::Sender<bool>, watch::Sender<()>) {
+        let (generation_tx, generation) = watch::channel(false);
+        let (cutoff_tx, cutoff) = watch::channel(());
+        (
+            CallbackCancel {
+                parent: ForwardSignal::open(),
+                generation,
+                cutoff,
+            },
+            generation_tx,
+            cutoff_tx,
+        )
+    }
+
+    #[test]
+    fn callback_stays_active_without_a_cancellation_signal() {
+        let (cancellation, _generation_tx, _cutoff_tx) = callback_cancel();
+        assert!(!cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn callback_detects_parent_cancellation() {
+        let (cancellation, _generation_tx, _cutoff_tx) = callback_cancel();
+        cancellation.parent.cancel(ForwardCancellation::Peer);
+        assert!(cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn callback_detects_generation_disconnection() {
+        let (cancellation, generation_tx, _cutoff_tx) = callback_cancel();
+        generation_tx.send(true).unwrap();
+        assert!(cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn callback_detects_closed_generation_channel() {
+        let (cancellation, generation_tx, _cutoff_tx) = callback_cancel();
+        drop(generation_tx);
+        assert!(cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn callback_detects_cutoff_change() {
+        let (cancellation, _generation_tx, cutoff_tx) = callback_cancel();
+        cutoff_tx.send(()).unwrap();
+        assert!(cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn callback_detects_closed_cutoff_channel() {
+        let (cancellation, _generation_tx, cutoff_tx) = callback_cancel();
+        drop(cutoff_tx);
+        assert!(cancellation.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn callback_detects_parent_cancellation_without_cooperative_budget() {
+        let (cancellation, _generation_tx, _cutoff_tx) = callback_cancel();
+        cancellation.parent.cancel(ForwardCancellation::Peer);
+        assert!(cancellation.is_cancelled());
+
+        while has_budget_remaining() {
+            consume_budget().await;
+        }
+
+        assert!(
+            cancellation.is_cancelled(),
+            "a cancelled parent must be detected with no cooperative budget"
+        );
+        let mut cancelled = pin!(cancellation.cancelled());
+        let result = poll_fn(|cx| Poll::Ready(cancelled.as_mut().poll(cx))).await;
+        assert!(result.is_ready());
     }
 }

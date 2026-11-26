@@ -130,6 +130,10 @@ impl ForwardState {
 }
 
 impl ForwardSignal {
+    pub(crate) fn open() -> Self {
+        Self(watch::Sender::new(ForwardState::Open))
+    }
+
     pub(crate) fn cancel(&self, reason: ForwardCancellation) {
         self.finish(ForwardState::Cancelled(reason));
     }
@@ -569,7 +573,7 @@ async fn drive_connection(
         request_access: OnceLock::new(),
         request_id,
         module_forwarding: module_runtime.then(|| ModuleForwarding {
-            signal: ForwardSignal(watch::Sender::new(ForwardState::Open)),
+            signal: ForwardSignal::open(),
             driver: OnceLock::new(),
             read_probe: Mutex::new(read_probe),
             operation: Mutex::default(),

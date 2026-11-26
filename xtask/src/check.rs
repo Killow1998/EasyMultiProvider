@@ -7,6 +7,7 @@ mod imports;
 mod legacy_v2_imports;
 mod module_paths;
 mod modules;
+mod no_now_or_never;
 mod production_sockets;
 mod prose;
 mod test_deadlines;
@@ -45,6 +46,7 @@ const RULES: &[&str] = &[
     "module-version",
     "msvc-only",
     "no-mod-in-macro",
+    "no-now-or-never",
     "no-python-on-main",
     "no-source-include",
     "production-sockets",
@@ -143,6 +145,7 @@ fn check_files(
         if let Ok(source) = source {
             single_http_driver(path, source, errors);
             legacy_v2_imports::check(path, source, errors)?;
+            no_now_or_never::check(path, source, scopes, errors)?;
             production_sockets::check(path, source, scopes, errors)?;
             test_drop::check(path, source, scopes, errors)?;
             test_http_chunked::check(path, source, scopes, errors)?;
