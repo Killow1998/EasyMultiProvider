@@ -4,6 +4,7 @@ use crate::{
     server::connection::{ForwardCancellation, ForwardSignal},
     services::{connection_admission::BusinessToken, updates::RequestPermit},
 };
+use futures_util::FutureExt as _;
 use std::{
     collections::BTreeMap,
     io,
@@ -59,6 +60,10 @@ pub(crate) struct CallbackCancel {
 }
 
 impl CallbackCancel {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled().now_or_never().is_some()
+    }
+
     pub(crate) async fn cancelled(&self) {
         let mut generation = self.generation.clone();
         let mut cutoff = self.cutoff.clone();
@@ -176,8 +181,15 @@ impl GenerationCallbacks {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OperationFinish {
+    Revoking,
+    Revoked,
+    Released,
+}
+
 impl OperationRef {
-    pub(crate) fn finish(&mut self, delivered: bool, before_revoke: impl FnOnce()) {
+    pub(crate) fn finish(&mut self, delivered: bool, mut observe: impl FnMut(OperationFinish)) {
         let Some(business) = self.business.take() else {
             return;
         };
@@ -189,13 +201,15 @@ impl OperationRef {
         if !delivered {
             self.parent.cancel(ForwardCancellation::Peer);
         }
-        let removed = business.finish_with(|| {
-            before_revoke();
-            generations
-                .get_mut(&self.generation.bearer)?
-                .operations
-                .remove(&self.key)
-        });
+        observe(OperationFinish::Revoking);
+        let removed = generations
+            .get_mut(&self.generation.bearer)
+            .and_then(|generation| generation.operations.remove(&self.key));
+        if removed.is_some() {
+            observe(OperationFinish::Revoked);
+        }
+        drop(business);
+        observe(OperationFinish::Released);
         drop(generations);
         drop(removed);
     }
@@ -203,6 +217,6 @@ impl OperationRef {
 
 impl Drop for OperationRef {
     fn drop(&mut self) {
-        self.finish(false, || {});
+        self.finish(false, |_| {});
     }
 }

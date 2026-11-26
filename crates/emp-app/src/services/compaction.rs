@@ -1,10 +1,11 @@
 use crate::app::ServerState;
+use crate::modules::callbacks::CallbackCancel;
+use crate::services::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::util::random_hex;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE;
 use emp_domain::ResolvedRoute;
 use emp_router::CompleteResponse;
-use emp_router::ExternalRouter;
 use emp_router::ProjectionIds;
 use emp_router::RouterError;
 use emp_router::failure_policy::protocol_fallback_allowed;
@@ -36,7 +37,7 @@ pub(crate) fn execute_summary_request(
     body: &Value,
     incoming: &BTreeMap<String, String>,
     ids: &ProjectionIds,
-    monitor: Option<&mut crate::services::disconnect::UpstreamCancel<'_>>,
+    monitor: Option<&mut UpstreamCancel<'_>>,
     usage: &mut crate::services::request_outcome::RequestGuard<'_>,
 ) -> Result<(CompleteResponse, ResolvedRoute), SummaryExecutionError> {
     if crate::services::claude_cli::selected(route) {
@@ -45,7 +46,7 @@ pub(crate) fn execute_summary_request(
             route,
             body,
             incoming,
-            monitor,
+            monitor.and_then(UpstreamCancel::peer),
             usage,
             |_, _, _| Ok(()),
         ) {
@@ -60,27 +61,22 @@ pub(crate) fn execute_summary_request(
         };
     }
 
-    let router = ExternalRouter::new(
-        &state.backend.transport.client,
-        state.backend.configuration.official_models,
-    )
-    .with_gemini_signatures(state.backend.transport.gemini_signatures.clone());
+    let cancel = monitor
+        .as_deref()
+        .and_then(UpstreamCancel::callback)
+        .cloned();
+    let cancelled = || cancel.as_ref().is_some_and(CallbackCancel::is_cancelled);
+    let router = super::external::router(state, &cancelled);
     usage.candidate(route);
     usage.dispatch();
-    match crate::services::disconnect::UpstreamCancel::raced(
+    match UpstreamCancel::raced(
         &state.backend.transport.runtime,
         monitor,
         router.execute_complete(route, body, incoming, ids),
     ) {
-        crate::services::disconnect::DisconnectRace::Ready(Ok(response)) => {
-            Ok((response, route.clone()))
-        }
-        crate::services::disconnect::DisconnectRace::Ready(Err(error)) => {
-            Err(SummaryExecutionError::Router(error))
-        }
-        crate::services::disconnect::DisconnectRace::Disconnected => {
-            Err(SummaryExecutionError::Disconnected)
-        }
+        DisconnectRace::Ready(Ok(response)) => Ok((response, route.clone())),
+        DisconnectRace::Ready(Err(error)) => Err(SummaryExecutionError::Router(error)),
+        DisconnectRace::Disconnected => Err(SummaryExecutionError::Disconnected),
     }
 }
 
@@ -199,7 +195,7 @@ pub(crate) fn external_compaction_response(
     body: &Value,
     incoming: &BTreeMap<String, String>,
     ids: &ProjectionIds,
-    mut monitor: Option<&mut crate::services::disconnect::UpstreamCancel<'_>>,
+    mut monitor: Option<&mut UpstreamCancel<'_>>,
     usage: &mut crate::services::request_outcome::RequestGuard<'_>,
 ) -> Result<(Value, ResolvedRoute), CompactionError> {
     let summary_body = compaction_summary_body(body);

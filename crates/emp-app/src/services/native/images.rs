@@ -92,7 +92,7 @@ pub(crate) fn execute(
                 native_account: None,
             }
         } else {
-            resolve_headers(state, &route, &incoming, false, false)?
+            resolve_headers(state, &route, &incoming, false, false, None)?
         };
         for attempt in 0..2 {
             usage.native_credentials(&route, &auth.headers, auth.native_account.as_deref());
@@ -174,7 +174,7 @@ pub(crate) fn execute(
                     .and_then(Value::as_str)
                     == Some("account")
             {
-                let refreshed = resolve_headers(state, &route, &incoming, false, true);
+                let refreshed = resolve_headers(state, &route, &incoming, false, true, None);
                 usage.native_retry(emp_router::native_http::NativeRetryDecision {
                     reason: emp_router::native_http::NativeRetryReason::AccountRefresh,
                     status,

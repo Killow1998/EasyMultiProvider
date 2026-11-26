@@ -13,10 +13,10 @@ use crate::server::http::{
 };
 use crate::services::compaction::external_compaction_response;
 use crate::services::compaction::has_trailing_compaction_trigger;
-use crate::services::native;
 use crate::services::observation::request::{Phase, RequestObservation};
 use crate::services::providers::save_learned_protocol;
 use crate::services::request_preparation::{PreparedRequest, RequestOperation};
+use crate::services::{disconnect::UpstreamCancel, native};
 use crate::util::projection_ids;
 use emp_domain::{ResolvedRoute, json_truthy};
 use emp_router::ProjectionIds;
@@ -29,6 +29,15 @@ pub(super) fn recursive_callback() -> InferenceOutcome {
         403,
         "An Aero role must use an EMP model source.",
         Some("aero_recursive_route"),
+    )
+    .into()
+}
+
+pub(super) fn unsupported_callback_backend() -> InferenceOutcome {
+    HttpReply::error(
+        403,
+        "Private callbacks do not support the Claude CLI backend.",
+        Some("callback_backend_unsupported"),
     )
     .into()
 }
@@ -79,14 +88,16 @@ pub(crate) fn execute<'a>(
             return prepare_http_error(state, error, observation, PreparationOutput::Responses);
         }
     };
+    let claude_cli = crate::services::claude_cli::selected(&route);
+    if claude_cli && downstream.callback_cancel().is_some() {
+        return unsupported_callback_backend();
+    }
     state
         .backend
         .claude_turns
         .selected(&route, &body, &incoming);
     observation.phase(Phase::ValidateInput);
-    if crate::services::claude_cli::selected(&route)
-        && let Err(error) = crate::services::claude_cli::preflight_input(&body)
-    {
+    if claude_cli && let Err(error) = crate::services::claude_cli::preflight_input(&body) {
         return crate::api::claude_response::http_response_for_route(&error, &route).into();
     }
     let ids = match projection_ids() {
@@ -120,7 +131,7 @@ pub(crate) fn execute<'a>(
         let downstream = ObservedSse::new(downstream, observation, &incoming);
         return execute_compaction(downstream, state, &route, &body, &incoming, &ids).into();
     }
-    if crate::services::claude_cli::selected(&route) {
+    if claude_cli {
         let downstream = ObservedSse::new(downstream, observation, &incoming);
         return execute_claude(
             downstream,
@@ -200,7 +211,7 @@ fn execute_compaction<'a>(
             route,
             &summary_body,
             incoming,
-            monitor.as_mut(),
+            monitor.as_mut().and_then(UpstreamCancel::peer),
             &mut usage,
             |_, _, _| Ok(()),
         ) {
@@ -311,7 +322,7 @@ fn execute_claude<'a>(
         route,
         body,
         incoming,
-        monitor.as_mut(),
+        monitor.as_mut().and_then(UpstreamCancel::peer),
         &mut downstream,
         |downstream, id, text| {
             if stream_requested {

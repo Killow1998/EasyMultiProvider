@@ -4,11 +4,13 @@ use super::{
 };
 use crate::{
     lifecycle::ServerHandle,
+    modules::callbacks::OperationFinish,
     server::http::tests::{assert_status, assert_wire, json_body, json_request, request},
     services::connection_admission::{ConnectionAdmissionConfig, SlotLimits},
 };
 use emp_modules::handshake::{Initialize, OPERATION_HEADER};
-use serde_json::json;
+use futures_util::FutureExt as _;
+use serde_json::{Value, json};
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
@@ -109,6 +111,11 @@ pub(super) async fn child(
     let gate = side.read_u8().await.unwrap();
     match gate {
         b'f' => {}
+        b'd' => {
+            assert_closed(&mut parent).await;
+            side.write_u8(b'x').await.unwrap();
+            return;
+        }
         b'h' | b'l' => {
             let mut callback = credentials.send(COMPACT, COMPACT_BODY).await;
             if gate == b'h' {
@@ -165,37 +172,59 @@ pub(super) async fn child(
 }
 
 fn run(slots: usize, check: impl AsyncFnOnce(&ServerHandle, &Path, &TcpListener, &str, &str)) {
+    run_with(slots, |_, _| None, check);
+}
+
+fn run_with(
+    slots: usize,
+    configure: impl FnOnce(&tempfile::TempDir, &mut Value) -> Option<std::path::PathBuf>,
+    check: impl AsyncFnOnce(&ServerHandle, &Path, &TcpListener, &str, &str),
+) {
     let root = emp_test_support::fixture_dir().unwrap();
     let upstream = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     upstream.set_nonblocking(true).unwrap();
     let base = format!("http://{}/v1", upstream.local_addr().unwrap());
     let config = root.path().join("config.json");
-    std::fs::write(&config, json!({
+    let mut contents = json!({
         "codex_base_url":base,
         "providers":[
             {"id":"native","base_url":base,"protocol":"responses","auth_mode":"forward"},
-            {"id":"demo","base_url":base,"protocol":"chat_completions","auth_mode":"api_key","api_key":"fixture"}
+            {"id":"demo","base_url":base,"protocol":"chat_completions","auth_mode":"api_key","api_key":"fixture"},
+            {"id":"local-claude","base_url":"","protocol":"anthropic_messages","auth_mode":"claude_login","execution_backend":"claude_cli"}
         ],
         "models":[
             {"id":"demo/model","provider":"demo","upstream_id":"upstream-model","enabled":true},
-            {"id":"native/alias","provider":"native","upstream_id":"upstream","enabled":true}
+            {"id":"native/alias","provider":"native","upstream_id":"upstream","enabled":true},
+            {"id":"local-claude/sonnet","provider":"local-claude","upstream_id":"sonnet","enabled":true}
         ],
         "aero_profiles":[{"id":"aero/fixture","name":"fixture","planner":{"model":"demo/model"},"executor":{"model":"demo/model"}}]
-    }).to_string()).unwrap();
+    });
+    let codex = configure(&root, &mut contents);
+    std::fs::write(&config, contents.to_string()).unwrap();
     let limits = SlotLimits {
         initial: slots,
         maximum: slots,
         growth: 1,
     };
-    let server = ServerHandle::start_with_connection_admission_for_test(
-        Ipv4Addr::LOCALHOST.into(),
-        0,
-        &config,
-        ConnectionAdmissionConfig {
-            requests: limits,
-            websockets: limits,
-        },
-    )
+    let server = if let Some(codex) = codex {
+        ServerHandle::start_with_test_options(
+            Ipv4Addr::LOCALHOST.into(),
+            &config,
+            root.path().join("codex/auth.json"),
+            codex.to_str().unwrap(),
+            None,
+        )
+    } else {
+        ServerHandle::start_with_connection_admission_for_test(
+            Ipv4Addr::LOCALHOST.into(),
+            0,
+            &config,
+            ConnectionAdmissionConfig {
+                requests: limits,
+                websockets: limits,
+            },
+        )
+    }
     .unwrap();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -488,7 +517,7 @@ fn disconnect_cancels_the_inference_without_waiting_for_the_module() {
 }
 
 #[test]
-fn callback_admission_and_parent_completion_share_the_slot_handoff() {
+fn admitted_callback_can_finish_after_the_parent_completes() {
     run(1, async |server, root, upstream, auth, _| {
         let (process, listener) = start(server, root, 1).await;
         let (client, mut side, credentials) = parent(server, &listener, "/callback", auth).await;
@@ -505,10 +534,6 @@ fn callback_admission_and_parent_completion_share_the_slot_handoff() {
         assert!(
             contended.await.unwrap(),
             "callback must reach the locked operation table"
-        );
-        assert!(
-            control.admission.request_handoff_locked(),
-            "parent admission must remain locked during revocation"
         );
         resume.send(()).unwrap();
         revoked.await.unwrap();
@@ -527,6 +552,233 @@ fn callback_admission_and_parent_completion_share_the_slot_handoff() {
         settled(server).await;
         process.stop().await.unwrap();
     });
+}
+
+#[test]
+fn the_last_parent_revokes_its_reference_before_business_reaches_zero() {
+    run(1, async |server, root, _, auth, _| {
+        let (process, listener) = start(server, root, 1).await;
+        let (mut client, mut side, credentials) =
+            parent(server, &listener, "/callback", auth).await;
+        let admission = &server.state.lifecycle.admission;
+        let (observe, events) = oneshot::channel();
+        *server
+            .state
+            .lifecycle
+            .test_hooks
+            .module_operation_events
+            .lock()
+            .unwrap() = Some((admission.clone(), observe));
+        side.write_u8(b'f').await.unwrap();
+        assert_status(&read_head(&mut client).await.unwrap(), 200);
+        assert_eq!(
+            events.await.unwrap(),
+            [
+                (OperationFinish::Revoking, Some(1)),
+                (OperationFinish::Revoked, Some(1)),
+                (OperationFinish::Released, Some(0)),
+            ],
+        );
+        admission.wait_for_business_idle().await;
+        credentials.reject(&credentials.headers(), 403).await;
+        drop(client);
+        settled(server).await;
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn private_callbacks_reject_claude_cli_before_backend_validation() {
+    run(1, async |server, root, _, auth, _| {
+        let (process, listener) = start(server, root, 1).await;
+        let (mut client, mut side, credentials) =
+            parent(server, &listener, "/callback", auth).await;
+        let body = br#"{"model":"local-claude/sonnet","input":[{"type":"message","role":"user","content":[{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]}]}"#;
+        for path in [RESPONSES, COMPACT] {
+            let reply = assert_wire(
+                credentials.address,
+                &json_request(
+                    credentials.address.port(),
+                    path,
+                    &credentials.headers(),
+                    body,
+                ),
+                false,
+                403,
+            )
+            .await;
+            assert_eq!(
+                json_body(&reply)["error"]["code"],
+                "callback_backend_unsupported"
+            );
+        }
+        side.write_u8(b'f').await.unwrap();
+        assert_status(&read_head(&mut client).await.unwrap(), 200);
+        drop(client);
+        settled(server).await;
+        let address = server.local_addr();
+        let session = format!("X-EMP-Session: {}", server.session_token());
+        for path in [RESPONSES, COMPACT] {
+            let reply = assert_wire(
+                address,
+                &json_request(address.port(), path, &[auth, &session], body),
+                false,
+                400,
+            )
+            .await;
+            assert_eq!(
+                json_body(&reply)["error"]["code"],
+                "unsupported_input_modality"
+            );
+            settled(server).await;
+        }
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn cancelled_native_callback_finishes_refresh_without_retrying() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let refresh = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    refresh.set_nonblocking(true).unwrap();
+    let refresh_port = refresh.local_addr().unwrap().port();
+    run_with(
+        1,
+        |directory, config| {
+            let root = crate::tests::credential_root(directory);
+            config["accounts"] = json!([{
+                "id":"subscription","name":"Subscription","prefix":"subscription",
+                "enabled":true,"hidden_models":[],"credential_source":"emp_login"
+            }]);
+            let auth_file =
+                emp_state::account_auth_path(config, "subscription", &root.join("config.json"))
+                    .unwrap();
+            config["accounts"][0]["auth_file"] = json!(auth_file);
+            std::fs::create_dir_all(auth_file.parent().unwrap()).unwrap();
+            let vault =
+                emp_state::VaultStore::from_sources(None, &root.join("state/master.key")).unwrap();
+            vault
+                .write_encrypted_json(
+                    &auth_file,
+                    &json!({
+                        "tokens":{"access_token":"original-secret","account_id":"selected-owner"}
+                    }),
+                )
+                .unwrap();
+            let codex = root.join("fake-codex");
+            std::fs::write(
+                &codex,
+                r#"#!/usr/bin/env python3
+import json, os, pathlib, socket, sys
+path = pathlib.Path(os.environ['CODEX_HOME']) / 'auth.json'
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request['method']
+    if method == 'initialize':
+        result = {}
+    elif method == 'initialized':
+        continue
+    elif method == 'account/read':
+        with socket.create_connection(('127.0.0.1', REFRESH_PORT)) as gate:
+            assert gate.recv(1) == b'r'
+        auth = json.loads(path.read_text())
+        auth['tokens']['access_token'] = 'rotated-secret'
+        path.write_text(json.dumps(auth))
+        result = {'account': {'email':'user@example.com','planType':'pro'}}
+    elif method == 'account/rateLimits/read':
+        result = {'rateLimits': {'limitId':'codex','primary':{'usedPercent':7}}}
+    else:
+        raise AssertionError(method)
+    print(json.dumps({'id': request['id'], 'result': result}), flush=True)
+"#
+                .replace("REFRESH_PORT", &refresh_port.to_string()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Some(codex)
+        },
+        async move |server, root, upstream, auth, _| {
+            let refresh = TcpListener::from_std(refresh).unwrap();
+            let (process, listener) = start(server, root, 1).await;
+            let (client, mut side, credentials) =
+                parent(server, &listener, "/callback", auth).await;
+            let mut callback = credentials
+                .send(
+                    RESPONSES,
+                    br#"{"model":"subscription/upstream","input":"fixture","stream":false}"#,
+                )
+                .await;
+            let mut unexpected = Vec::new();
+            let (mut socket, headers) = tokio::select! {
+                request = upstream_request(upstream, RESPONSES) => request,
+                reply = callback.read_to_end(&mut unexpected) => {
+                    panic!("callback ended before the first model request: {reply:?} {}", String::from_utf8_lossy(&unexpected));
+                }
+            };
+            assert_eq!(
+                fields(&headers, "authorization"),
+                [b"Bearer original-secret"]
+            );
+            socket
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            drop(socket);
+            let (mut gate, _) = tokio::select! {
+                result = refresh.accept() => result.unwrap(),
+                reply = callback.read_to_end(&mut unexpected) => {
+                    panic!("callback ended before the account refresh: {reply:?} {}", String::from_utf8_lossy(&unexpected));
+                }
+            };
+            side.write_u8(b'd').await.unwrap();
+            drop(client);
+            assert_eq!(side.read_u8().await.unwrap(), b'x');
+            credentials.reject(&credentials.headers(), 403).await;
+            gate.write_u8(b'r').await.unwrap();
+
+            assert_closed(&mut callback).await;
+            settled(server).await;
+            assert!(
+                upstream.accept().now_or_never().is_none(),
+                "unexpected second upstream connection"
+            );
+            let session = format!("X-EMP-Session: {}", server.session_token());
+            let address = server.local_addr();
+            let reply = assert_wire(
+                address,
+                &request(
+                    address.port(),
+                    "GET",
+                    "/api/calls?model=subscription%2Fupstream",
+                    &[&session],
+                    b"",
+                ),
+                false,
+                200,
+            )
+            .await;
+            let report = json_body(&reply);
+            let [call] = report["records"].as_array().unwrap().as_slice() else {
+                panic!("expected one native call: {report}");
+            };
+            assert_eq!(call["error_class"], "client_disconnect", "{call}");
+            assert_eq!(call["attempts"], 1, "{call}");
+            let config = server.state.backend.configuration.read().unwrap();
+            let auth_file = Path::new(config["accounts"][0]["auth_file"].as_str().unwrap());
+            let saved = server
+                .state
+                .backend
+                .configuration
+                .vault
+                .read_encrypted_json(auth_file)
+                .unwrap();
+            assert_eq!(saved["tokens"]["access_token"], "rotated-secret");
+            process.stop().await.unwrap();
+        },
+    );
 }
 
 #[test]

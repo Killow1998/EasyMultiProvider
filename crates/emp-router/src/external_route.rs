@@ -9,6 +9,7 @@ impl<'a> ExternalRouter<'a> {
     ) -> Self {
         Self {
             client,
+            cancelled: None,
             load_official_models,
             gemini_signatures: None,
         }
@@ -22,6 +23,25 @@ impl<'a> ExternalRouter<'a> {
         self
     }
 
+    pub fn with_cancellation(mut self, cancelled: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        self.cancelled = Some(cancelled);
+        self
+    }
+
+    fn check_cancelled(&self) -> Result<(), RouterError> {
+        if self.cancelled.is_some_and(|cancelled| cancelled()) {
+            return Err(RouterError::new(
+                RouterErrorKind::Transport,
+                499,
+                FailureClass::ClientDisconnect,
+                None,
+                None,
+                "client disconnected",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn execute_complete(
         &self,
         route: &ResolvedRoute,
@@ -33,7 +53,7 @@ impl<'a> ExternalRouter<'a> {
         let mut tools = external_tools(route);
         let prepared = tools.prepare_or_borrow(body).map_err(tool_request_error)?;
         let body = prepared.as_ref();
-        let (endpoint, headers) = target(route, incoming, false).await?;
+        let (endpoint, headers) = self.target(route, incoming, false).await?;
         let mut payload = project_prepared_external_payload(route, body)?;
         let gemini = vertex::GeminiContext::for_route(route, self.gemini_signatures.as_ref())?;
         if let Some(context) = &gemini {
@@ -47,13 +67,7 @@ impl<'a> ExternalRouter<'a> {
                 self.load_official_models,
             )?;
         }
-        let encoded = request_encoding::encode_projected_request(&payload);
-        drop(payload);
-        let response = self
-            .client
-            .open(HttpMethod::Post, &endpoint, headers, Some(encoded), false)
-            .await
-            .map_err(transport_error)?;
+        let response = self.send(&endpoint, headers, payload, false).await?;
         let status = response.status();
         let content_type = response
             .header("content-type")
@@ -288,7 +302,7 @@ impl<'a> ExternalRouter<'a> {
         let mut tools = external_tools(route);
         let prepared = tools.prepare_or_borrow(body).map_err(tool_request_error)?;
         let body = prepared.as_ref();
-        let (endpoint, mut headers) = target(route, incoming, true).await?;
+        let (endpoint, mut headers) = self.target(route, incoming, true).await?;
         headers.insert("Accept".to_owned(), "text/event-stream".to_owned());
         let mut payload = project_prepared_external_payload(route, body)?;
         let gemini = vertex::GeminiContext::for_route(route, self.gemini_signatures.as_ref())?;
@@ -353,13 +367,7 @@ impl<'a> ExternalRouter<'a> {
                 saw_terminal: false,
             },
         };
-        let encoded = request_encoding::encode_projected_request(&payload);
-        drop(payload);
-        let response = self
-            .client
-            .open(HttpMethod::Post, &endpoint, headers, Some(encoded), true)
-            .await
-            .map_err(transport_error)?;
+        let response = self.send(&endpoint, headers, payload, true).await?;
         let status = response.status();
         let retry_after_seconds = retry_after::parse(response.header("retry-after"));
         if !(200..300).contains(&status) {
@@ -426,23 +434,41 @@ impl<'a> ExternalRouter<'a> {
         }
         Ok(stream)
     }
-}
 
-async fn target(
-    route: &ResolvedRoute,
-    incoming: &BTreeMap<String, String>,
-    stream: bool,
-) -> Result<(String, BTreeMap<String, String>), RouterError> {
-    let provider = route.provider.value();
-    if provider.contains_key("vertex") {
-        Ok((
-            vertex::endpoint(route, stream)?,
-            vertex::headers(provider, incoming).await?,
-        ))
-    } else {
-        Ok((
-            endpoint(provider, route.protocol)?,
-            upstream_headers(provider, route.protocol, incoming)?,
-        ))
+    async fn send(
+        &self,
+        endpoint: &str,
+        headers: BTreeMap<String, String>,
+        payload: Value,
+        stream: bool,
+    ) -> Result<emp_transport::HttpResponse, RouterError> {
+        let encoded = request_encoding::encode_projected_request(&payload);
+        drop(payload);
+        self.check_cancelled()?;
+        self.client
+            .open(HttpMethod::Post, endpoint, headers, Some(encoded), stream)
+            .await
+            .map_err(transport_error)
+    }
+
+    async fn target(
+        &self,
+        route: &ResolvedRoute,
+        incoming: &BTreeMap<String, String>,
+        stream: bool,
+    ) -> Result<(String, BTreeMap<String, String>), RouterError> {
+        let provider = route.provider.value();
+        if provider.contains_key("vertex") {
+            self.check_cancelled()?;
+            Ok((
+                vertex::endpoint(route, stream)?,
+                vertex::headers(provider, incoming).await?,
+            ))
+        } else {
+            Ok((
+                endpoint(provider, route.protocol)?,
+                upstream_headers(provider, route.protocol, incoming)?,
+            ))
+        }
     }
 }

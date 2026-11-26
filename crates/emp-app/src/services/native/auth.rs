@@ -1,5 +1,6 @@
 //! Native credential selection; imported-account rotation stays in the quota owner.
 use crate::app::ServerState;
+use crate::modules::callbacks::CallbackCancel;
 use crate::services::accounts::account_allows_refresh;
 use crate::services::accounts::native_auth_document;
 use crate::services::quota::refresh_account_serialized;
@@ -54,13 +55,22 @@ pub(super) struct ResolvedHeaders {
     pub native_account: Option<String>,
 }
 
+pub(super) fn check_cancelled(cancel: Option<&CallbackCancel>) -> Result<(), NativeHttpError> {
+    if cancel.is_some_and(CallbackCancel::is_cancelled) {
+        return Err(NativeHttpError::router(499, "client disconnected"));
+    }
+    Ok(())
+}
+
 pub(super) fn resolve_headers(
     state: &ServerState,
     route: &ResolvedRoute,
     incoming: &BTreeMap<String, String>,
     stream: bool,
     refresh: bool,
+    cancel: Option<&CallbackCancel>,
 ) -> Result<ResolvedHeaders, NativeHttpError> {
+    check_cancelled(cancel)?;
     let provider = route.provider.value();
     let selected;
     let mut native_account = None;
@@ -87,6 +97,7 @@ pub(super) fn resolve_headers(
             }
             refresh_account_serialized(state, id)
                 .map_err(|error| NativeHttpError::router(503, error.to_string()))?;
+            check_cancelled(cancel)?;
         }
         selected = Some(account_headers(state, account)?);
         NativeAuth::Account(selected.as_ref().expect("account headers"))

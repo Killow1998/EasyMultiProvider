@@ -4,14 +4,19 @@ mod session;
 mod terminal;
 mod transcript;
 
-use super::{Cancellation, ClaudeCliCompletion, ClaudeCliError, cancellation_reason, projection};
-use crate::{app::ServerState, services::disconnect::UpstreamCancel};
+use super::{
+    Cancellation, ClaudeCliCompletion, ClaudeCliError, process::CancellationReason, projection,
+};
+use crate::{
+    app::ServerState,
+    services::disconnect::{DisconnectMonitor, DisconnectRace},
+};
 use emp_domain::{Protocol, ResolvedRoute};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, atomic::Ordering, mpsc},
     thread::JoinHandle,
     time::Duration,
 };
@@ -61,7 +66,7 @@ pub(super) fn execute<'request, Output: AsMut<super::RequestGuard<'request>>>(
     body: &Value,
     incoming: &BTreeMap<String, String>,
     executable: &emp_codex::installed_cli::InstalledClaudeCli,
-    mut monitor: Option<&mut UpstreamCancel<'_>>,
+    mut monitor: Option<&mut DisconnectMonitor>,
     output: &mut Output,
     mut text: impl FnMut(&mut Output, &str, &str) -> std::io::Result<()>,
 ) -> Result<ClaudeCliCompletion, ClaudeCliError> {
@@ -197,17 +202,35 @@ pub(super) fn execute<'request, Output: AsMut<super::RequestGuard<'request>>>(
     }
     let mut cancelled = None;
     let (transcript, completed) = loop {
-        if cancelled.is_none()
-            && let Some(reason) = cancellation_reason(state, &mut monitor)
-        {
-            turn.cancelled.cancel();
-            cancelled = Some(match reason {
-                super::process::CancellationReason::ServerShutdown => ClaudeCliError::ShuttingDown,
-                super::process::CancellationReason::Steering => {
-                    ClaudeCliError::Failure("claude_cli_interrupted")
-                }
-                _ => ClaudeCliError::Disconnected,
-            });
+        if cancelled.is_none() {
+            let reason = if state.lifecycle.shutdown.load(Ordering::Acquire) {
+                Some(CancellationReason::ServerShutdown)
+            } else {
+                monitor.as_deref_mut().and_then(|monitor| {
+                    let race = state.backend.transport.runtime.block_on(async {
+                        monitor
+                            .race(tokio::time::sleep(Duration::from_millis(25)))
+                            .await
+                    });
+                    matches!(race, DisconnectRace::Disconnected).then(|| {
+                        if monitor.is_interrupted() {
+                            CancellationReason::Steering
+                        } else {
+                            CancellationReason::DownstreamDisconnected
+                        }
+                    })
+                })
+            };
+            if let Some(reason) = reason {
+                turn.cancelled.cancel();
+                cancelled = Some(match reason {
+                    CancellationReason::ServerShutdown => ClaudeCliError::ShuttingDown,
+                    CancellationReason::Steering => {
+                        ClaudeCliError::Failure("claude_cli_interrupted")
+                    }
+                    CancellationReason::DownstreamDisconnected => ClaudeCliError::Disconnected,
+                });
+            }
         }
         match turn.receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(Reply::Dispatched) => output.as_mut().dispatch(),

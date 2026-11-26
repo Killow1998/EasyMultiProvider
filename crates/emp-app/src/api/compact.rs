@@ -57,6 +57,9 @@ pub(crate) fn execute(
             return prepare_http_error(state, error, observation, PreparationOutput::Compact);
         }
     };
+    if downstream.callback_cancel().is_some() && crate::services::claude_cli::selected(&route) {
+        return crate::api::responses::unsupported_callback_backend();
+    }
     let body = match ContextPreparation::begin(state, &route, &incoming, observation).prepare(
         body,
         observation,

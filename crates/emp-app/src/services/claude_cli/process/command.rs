@@ -17,14 +17,6 @@ const LOCAL_NETWORK_ENV: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
 ];
 
-fn copy_local_network_environment(command: &mut Command) {
-    for name in LOCAL_NETWORK_ENV {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-}
-
 pub(in crate::services::claude_cli) fn host_cli_home() -> Option<PathBuf> {
     let home = if cfg!(windows) {
         std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
@@ -35,6 +27,7 @@ pub(in crate::services::claude_cli) fn host_cli_home() -> Option<PathBuf> {
     (home.is_absolute() && home.is_dir()).then_some(home)
 }
 
+#[derive(Clone, Copy)]
 pub(in crate::services::claude_cli) struct LocalCommandConfig<'a> {
     pub(in crate::services::claude_cli) executable: &'a Path,
     pub(in crate::services::claude_cli) child_path: &'a OsStr,
@@ -45,14 +38,16 @@ pub(in crate::services::claude_cli) struct LocalCommandConfig<'a> {
     pub(in crate::services::claude_cli) working_directory: &'a Path,
 }
 
-fn isolated_command(
-    executable: &Path,
-    child_path: &OsStr,
-    config_home: &Path,
-    cache_home: &Path,
-    temp: &Path,
-    working_directory: &Path,
-) -> Command {
+fn local_command(config: LocalCommandConfig<'_>) -> Command {
+    let LocalCommandConfig {
+        executable,
+        child_path,
+        home,
+        config_home,
+        cache_home,
+        temp,
+        working_directory,
+    } = config;
     let mut command = Command::new(executable);
     command
         .env_clear()
@@ -76,40 +71,20 @@ fn isolated_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
-    {
-        if let Some(system_root) = std::env::var_os("SystemRoot") {
-            command.env("SystemRoot", system_root);
-        }
-        if let Some(windir) = std::env::var_os("WINDIR") {
-            command.env("WINDIR", windir);
+    for name in ["SystemRoot", "WINDIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
         }
     }
-    command
-}
-
-fn local_command(config: LocalCommandConfig<'_>) -> Command {
-    let LocalCommandConfig {
-        executable,
-        child_path,
-        home,
-        config_home,
-        cache_home,
-        temp,
-        working_directory,
-    } = config;
-    let mut command = isolated_command(
-        executable,
-        child_path,
-        config_home,
-        cache_home,
-        temp,
-        working_directory,
-    );
     command
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1");
-    copy_local_network_environment(&mut command);
+    for name in LOCAL_NETWORK_ENV {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     command.args([
         "--setting-sources",
         "project",

@@ -1,6 +1,6 @@
 use super::{ObservedWebSocket, Turn, TurnResult, control::TurnControl};
 use crate::app::ServerState;
-use crate::services::disconnect::{DisconnectMonitor, UpstreamCancel};
+use crate::services::disconnect::DisconnectMonitor;
 use crate::services::providers::save_learned_protocol;
 use emp_state::{config::LearnedProtocol, observed_at_now};
 use serde_json::Value;
@@ -66,7 +66,7 @@ pub(super) async fn serve(
             &route,
             &body,
             &headers,
-            Some(&mut UpstreamCancel::WebSocketPeer(&mut monitor)),
+            Some(&mut monitor),
             &mut usage,
             |_, id, text| live.push(id, text, send),
         );

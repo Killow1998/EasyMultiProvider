@@ -185,7 +185,7 @@ fn compact_endpoint(provider: &Map<String, Value>) -> Result<String, NativeHttpE
 pub struct NativeRouter<'a> {
     client: &'a HttpClient,
     retry_observer: Option<&'a (dyn Fn(NativeRetryDecision) + Sync)>,
-    attempt_observer: Option<&'a (dyn Fn() + Sync)>,
+    before_request: Option<&'a (dyn Fn() -> Result<(), NativeHttpError> + Sync)>,
 }
 
 #[derive(Clone, Copy)]
@@ -207,7 +207,7 @@ impl<'a> NativeRouter<'a> {
         Self {
             client,
             retry_observer: None,
-            attempt_observer: None,
+            before_request: None,
         }
     }
 
@@ -221,8 +221,11 @@ impl<'a> NativeRouter<'a> {
     }
 
     /// Called after projection and authentication, immediately before HTTP dispatch.
-    pub fn with_attempt_observer(mut self, observer: &'a (dyn Fn() + Sync)) -> Self {
-        self.attempt_observer = Some(observer);
+    pub fn with_before_request(
+        mut self,
+        check: &'a (dyn Fn() -> Result<(), NativeHttpError> + Sync),
+    ) -> Self {
+        self.before_request = Some(check);
         self
     }
 
@@ -312,30 +315,7 @@ impl<'a> NativeRouter<'a> {
         .await
     }
 
-    pub async fn execute_compact<F>(
-        &self,
-        route: &ResolvedRoute,
-        body: &Map<String, Value>,
-        plaintext_collaboration: bool,
-        resolve_headers: F,
-    ) -> Result<NativeCompleteResponse, NativeHttpError>
-    where
-        F: FnMut(bool) -> Result<BTreeMap<String, String>, NativeHttpError>,
-    {
-        self.execute_buffered(
-            route,
-            body,
-            plaintext_collaboration,
-            true,
-            true,
-            resolve_headers,
-        )
-        .await
-    }
-
-    /// Header resolution occurs after projection. `refresh=true` means the
-    /// first account attempt returned 401; failures retain that original 401.
-    async fn execute_buffered<F>(
+    pub async fn execute_buffered<F>(
         &self,
         route: &ResolvedRoute,
         body: &Map<String, Value>,
@@ -380,24 +360,9 @@ impl<'a> NativeRouter<'a> {
             if headers.is_none() {
                 headers = Some(resolve_headers(false)?);
             }
-            let mut request_headers = headers.as_ref().expect("resolved headers").clone();
-            if compress {
-                request_headers.insert("Content-Encoding".to_owned(), "zstd".to_owned());
-            }
-            if let Some(observer) = self.attempt_observer {
-                observer();
-            }
-            let opened = timeout_at(
-                deadline,
-                self.client.open(
-                    HttpMethod::Post,
-                    &url,
-                    request_headers,
-                    Some(data.clone()),
-                    false,
-                ),
-            )
-            .await;
+            let request_headers = headers.as_ref().expect("resolved headers").clone();
+            let send = self.send(&url, request_headers, data.clone(), compress, false)?;
+            let opened = timeout_at(deadline, send).await;
             let response = match opened {
                 Ok(Ok(response)) => response,
                 result => {
@@ -545,6 +510,28 @@ impl<'a> NativeRouter<'a> {
         Err(NativeHttpError::router(502, "upstream request failed"))
     }
 
+    fn send<'request>(
+        &'request self,
+        url: &'request str,
+        mut headers: BTreeMap<String, String>,
+        data: Vec<u8>,
+        compress: bool,
+        stream: bool,
+    ) -> Result<
+        impl Future<Output = Result<HttpResponse, emp_transport::HttpTransportError>> + 'request,
+        NativeHttpError,
+    > {
+        if compress {
+            headers.insert("Content-Encoding".to_owned(), "zstd".to_owned());
+        }
+        if let Some(check) = self.before_request {
+            check()?;
+        }
+        Ok(self
+            .client
+            .open(HttpMethod::Post, url, headers, Some(data), stream))
+    }
+
     pub async fn open_stream<F>(
         &self,
         route: &ResolvedRoute,
@@ -573,22 +560,9 @@ impl<'a> NativeRouter<'a> {
         let data = encoded(&payload, compress)?;
         let url = endpoint(route.provider.value(), Protocol::Responses)
             .map_err(|error| NativeHttpError::router(error.status(), error.to_string()))?;
-        let mut request_headers = resolve_headers(false)?;
-        if compress {
-            request_headers.insert("Content-Encoding".to_owned(), "zstd".to_owned());
-        }
-        if let Some(observer) = self.attempt_observer {
-            observer();
-        }
+        let request_headers = resolve_headers(false)?;
         let response = self
-            .client
-            .open(
-                HttpMethod::Post,
-                &url,
-                request_headers,
-                Some(data.clone()),
-                true,
-            )
+            .send(&url, request_headers, data, compress, true)?
             .await
             .map_err(|error| send_error(error.kind()))?;
         let status = response.status();

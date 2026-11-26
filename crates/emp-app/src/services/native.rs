@@ -42,13 +42,21 @@ pub(crate) async fn open_stream(
     monitor: Option<&mut UpstreamCancel<'_>>,
     usage: &mut RequestGuard<'_>,
 ) -> Result<Option<NativeStream>, NativeHttpError> {
+    let cancel = monitor
+        .as_deref()
+        .and_then(UpstreamCancel::callback)
+        .cloned();
     let result = {
         let receipt = Mutex::new(&mut *usage);
-        let on_attempt = || receipt.lock().unwrap().dispatch();
+        let before_request = || {
+            auth::check_cancelled(cancel.as_ref())?;
+            receipt.lock().unwrap().dispatch();
+            Ok(())
+        };
         let on_retry = |decision| receipt.lock().unwrap().native_retry(decision);
         let router = NativeRouter::new(&state.backend.transport.client)
             .with_retry_observer(&on_retry)
-            .with_attempt_observer(&on_attempt);
+            .with_before_request(&before_request);
         let open = router.open_stream(
             route,
             body.as_object().unwrap(),
@@ -56,7 +64,7 @@ pub(crate) async fn open_stream(
             ids,
             |refresh| {
                 let headers = tokio::task::block_in_place(|| {
-                    resolve_headers(state, route, incoming, true, refresh)
+                    resolve_headers(state, route, incoming, true, refresh, cancel.as_ref())
                 })?;
                 receipt.lock().unwrap().native_credentials(
                     route,
@@ -108,13 +116,17 @@ pub(crate) fn buffered(
     let mut usage = RequestGuard::new(state, route, body, incoming, None, operation);
     let result = {
         let receipt = Mutex::new(&mut usage);
-        let on_attempt = || receipt.lock().unwrap().dispatch();
+        let before_request = || {
+            auth::check_cancelled(cancel)?;
+            receipt.lock().unwrap().dispatch();
+            Ok(())
+        };
         let on_retry = |decision| receipt.lock().unwrap().native_retry(decision);
         let router = NativeRouter::new(&state.backend.transport.client)
             .with_retry_observer(&on_retry)
-            .with_attempt_observer(&on_attempt);
-        let mut headers = |refresh| {
-            let headers = resolve_headers(state, route, incoming, false, refresh)?;
+            .with_before_request(&before_request);
+        let headers = |refresh| {
+            let headers = resolve_headers(state, route, incoming, false, refresh, cancel)?;
             receipt.lock().unwrap().native_credentials(
                 route,
                 &headers.headers,
@@ -122,28 +134,14 @@ pub(crate) fn buffered(
             );
             Ok(headers.headers)
         };
-        let execute = async {
-            if compact {
-                router
-                    .execute_compact(
-                        route,
-                        body.as_object().unwrap(),
-                        plaintext_collaboration(config),
-                        &mut headers,
-                    )
-                    .await
-            } else {
-                router
-                    .execute_complete(
-                        route,
-                        body.as_object().unwrap(),
-                        plaintext_collaboration(config),
-                        true,
-                        &mut headers,
-                    )
-                    .await
-            }
-        };
+        let execute = router.execute_buffered(
+            route,
+            body.as_object().unwrap(),
+            plaintext_collaboration(config),
+            true,
+            compact,
+            headers,
+        );
         let mut cancel = cancel.cloned().map(UpstreamCancel::Callback);
         UpstreamCancel::raced(&state.backend.transport.runtime, cancel.as_mut(), execute)
     };
@@ -192,7 +190,7 @@ pub(crate) fn websocket_plan(
     body: &Value,
     incoming: &BTreeMap<String, String>,
 ) -> Result<(NativeWebSocketPlan, Option<String>), NativeHttpError> {
-    let headers = resolve_headers(state, route, incoming, true, false)?;
+    let headers = resolve_headers(state, route, incoming, true, false, None)?;
     NativeRouter::new(&state.backend.transport.client)
         .prepare_websocket(
             route,

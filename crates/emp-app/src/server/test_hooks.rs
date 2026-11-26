@@ -1,4 +1,5 @@
 use super::{ConnectionAdmission, ServerMode, transport::ConnectionIo};
+use crate::modules::callbacks::OperationFinish;
 use crate::modules::{identity::Caller, registry::ActiveModule};
 use crate::services::observation::http::HttpObservation;
 use axum::body::Bytes;
@@ -52,9 +53,9 @@ mod implementation {
         #[inline]
         pub(in crate::server) fn finish_module_operation(
             &self,
-            finish: impl FnOnce(&mut dyn FnMut()),
+            finish: impl FnOnce(&mut dyn FnMut(OperationFinish)),
         ) {
-            finish(&mut || {});
+            finish(&mut |_| {});
         }
 
         #[inline]
@@ -213,6 +214,10 @@ mod implementation {
         oneshot::Receiver<()>,
         oneshot::Sender<()>,
     );
+    type OperationObservations = (
+        Arc<ConnectionAdmission>,
+        oneshot::Sender<Vec<(OperationFinish, Option<usize>)>>,
+    );
     type OutputProbe = Box<dyn FnOnce() + Send>;
     type PriceSpawnFailure = Box<dyn FnOnce(&Journal) -> io::Error + Send>;
 
@@ -220,6 +225,7 @@ mod implementation {
     pub(crate) struct ServerHooks {
         pub(crate) module_routes: Mutex<Vec<(String, String, u64, String)>>,
         pub(crate) module_operation_finish: Mutex<Option<OperationFinishProbe>>,
+        pub(crate) module_operation_events: Mutex<Option<OperationObservations>>,
         pub(crate) callback_listener_stopped: Mutex<Option<oneshot::Sender<()>>>,
         pub(in crate::server) report_gate: Mutex<Option<ReportGate>>,
         pub(crate) upgrade_handoff: Mutex<Option<UpgradeHandoffGate>>,
@@ -341,21 +347,31 @@ mod implementation {
 
         pub(in crate::server) fn finish_module_operation(
             &self,
-            finish: impl FnOnce(&mut dyn FnMut()),
+            finish: impl FnOnce(&mut dyn FnMut(OperationFinish)),
         ) {
-            let gate = self.module_operation_finish.lock().unwrap().take();
-            if let Some((entered, release, finished)) = gate {
-                let mut gate = Some((entered, release));
-                finish(&mut || {
-                    let (entered, release) = gate.take().unwrap();
+            let mut gate = self.module_operation_finish.lock().unwrap().take();
+            let events = self.module_operation_events.lock().unwrap().take();
+            let mut observed = Vec::new();
+            let mut completed = None;
+            finish(&mut |phase| {
+                if let Some((admission, _)) = &events {
+                    observed.push((phase, admission.request_business_count()));
+                }
+                if phase == OperationFinish::Revoking
+                    && let Some((entered, release, finished)) = gate.take()
+                {
                     let _ = entered.send(());
                     tokio::task::block_in_place(|| {
                         let _ = release.blocking_recv();
                     });
-                });
+                    completed = Some(finished);
+                }
+            });
+            if let Some((_, events)) = events {
+                let _ = events.send(observed);
+            }
+            if let Some(finished) = completed {
                 let _ = finished.send(());
-            } else {
-                finish(&mut || {});
             }
         }
 

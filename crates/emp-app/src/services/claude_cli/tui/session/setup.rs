@@ -104,17 +104,18 @@ impl Context {
         if local {
             let home = super::super::super::process::host_cli_home()
                 .ok_or(ClaudeCliError::Failure("claude_cli_local_home_unavailable"))?;
-            let mut monitor = None;
             let owner = super::super::super::verify_local_subscription(
                 state,
-                executable,
-                &home,
-                &config,
-                &root.path().join("cache"),
-                root.path(),
-                &project,
+                super::super::super::process::LocalCommandConfig {
+                    executable: &executable.executable,
+                    child_path: &executable.child_path,
+                    home: &home,
+                    config_home: &config,
+                    cache_home: &root.path().join("cache"),
+                    temp: root.path(),
+                    working_directory: &project,
+                },
                 &cancelled,
-                &mut monitor,
             )?;
             if let Some(owner) = owner {
                 state.backend.claude_quota.identify(owner);

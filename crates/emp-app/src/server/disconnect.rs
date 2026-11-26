@@ -232,14 +232,29 @@ impl UpstreamCancel<'_> {
             Some(Self::Callback(cancel)) => tokio::select! {
                 biased;
                 () = cancel.cancelled() => DisconnectRace::Disconnected,
-                result = future => DisconnectRace::Ready(result),
+                result = future => if cancel.is_cancelled() {
+                    DisconnectRace::Disconnected
+                } else {
+                    DisconnectRace::Ready(result)
+                },
             },
             None => DisconnectRace::Ready(future.await),
         }
     }
 
-    pub(crate) fn is_interrupted(&self) -> bool {
-        matches!(self, Self::WebSocketPeer(monitor) if monitor.is_interrupted())
+    pub(crate) fn peer(&mut self) -> Option<&mut DisconnectMonitor> {
+        match self {
+            Self::HttpPeer(monitor) => Some(monitor),
+            Self::WebSocketPeer(monitor) => Some(monitor),
+            Self::Callback(_) => None,
+        }
+    }
+
+    pub(crate) fn callback(&self) -> Option<&CallbackCancel> {
+        match self {
+            Self::Callback(cancel) => Some(cancel),
+            _ => None,
+        }
     }
 }
 

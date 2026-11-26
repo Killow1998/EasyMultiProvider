@@ -419,13 +419,13 @@ impl Drop for ConnectionSlot {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     impl ConnectionAdmission {
-        pub(crate) fn request_handoff_locked(&self) -> bool {
-            matches!(
-                self.requests.state.try_lock(),
-                Err(std::sync::TryLockError::WouldBlock)
-            )
+        pub(crate) fn request_business_count(&self) -> Option<usize> {
+            self.requests
+                .state
+                .try_lock()
+                .ok()
+                .map(|state| state.working)
         }
     }
 

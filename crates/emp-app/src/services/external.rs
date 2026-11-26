@@ -28,11 +28,8 @@ pub(crate) fn complete(
     cancel: Option<&CallbackCancel>,
 ) -> Result<CompleteResponse, ExternalRequestError> {
     let started = Instant::now();
-    let router = ExternalRouter::new(
-        &state.backend.transport.client,
-        state.backend.configuration.official_models,
-    )
-    .with_gemini_signatures(state.backend.transport.gemini_signatures.clone());
+    let cancelled = || cancel.is_some_and(CallbackCancel::is_cancelled);
+    let router = router(state, &cancelled);
     let router = &router;
     let mut outcome =
         RequestGuard::new(state, route, body, incoming, None, "responses").started_at(started);
@@ -67,17 +64,30 @@ pub(crate) async fn open_stream(
     monitor: Option<&mut UpstreamCancel<'_>>,
     outcome: &mut RequestGuard<'_>,
 ) -> Result<(ExternalStream, ResolvedRoute), ExternalRequestError> {
-    let router = ExternalRouter::new(
-        &state.backend.transport.client,
-        state.backend.configuration.official_models,
-    )
-    .with_gemini_signatures(state.backend.transport.gemini_signatures.clone());
+    let cancel = monitor
+        .as_deref()
+        .and_then(UpstreamCancel::callback)
+        .cloned();
+    let cancelled = || cancel.as_ref().is_some_and(CallbackCancel::is_cancelled);
+    let router = router(state, &cancelled);
     let router = &router;
     Execution { state, route, body }
         .run(monitor, outcome, |candidate| async move {
             router.open_stream(&candidate, body, incoming, ids).await
         })
         .await
+}
+
+pub(super) fn router<'state>(
+    state: &'state ServerState,
+    cancelled: &'state (dyn Fn() -> bool + Sync),
+) -> ExternalRouter<'state> {
+    ExternalRouter::new(
+        &state.backend.transport.client,
+        state.backend.configuration.official_models,
+    )
+    .with_gemini_signatures(state.backend.transport.gemini_signatures.clone())
+    .with_cancellation(cancelled)
 }
 
 struct Execution<'a> {
@@ -102,16 +112,12 @@ impl Execution<'_> {
             outcome.candidate(&candidate);
             for attempt in 0..3 {
                 outcome.dispatch();
-                let result =
-                    match UpstreamCancel::race(monitor.as_deref_mut(), request(candidate.clone()))
-                        .await
-                    {
-                        DisconnectRace::Ready(result) => result,
-                        DisconnectRace::Disconnected => {
-                            outcome.disconnected_before_delivery();
-                            return Err(ExternalRequestError::Disconnected);
-                        }
-                    };
+                let DisconnectRace::Ready(result) =
+                    UpstreamCancel::race(monitor.as_deref_mut(), request(candidate.clone())).await
+                else {
+                    outcome.disconnected_before_delivery();
+                    return Err(ExternalRequestError::Disconnected);
+                };
                 let error = match result {
                     Ok(result) => return Ok((result, candidate)),
                     Err(error) => error,
