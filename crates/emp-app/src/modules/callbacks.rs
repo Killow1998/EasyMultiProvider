@@ -38,6 +38,12 @@ struct Operation {
     lease: CallLease,
     parent: ForwardSignal,
     team_publish: Option<PublishSelection>,
+    history: Option<Arc<HistoryRequest>>,
+}
+
+pub(crate) struct HistoryRequest {
+    pub(crate) body: serde_json::Value,
+    pub(crate) headers: BTreeMap<String, String>,
 }
 
 pub(crate) struct OperationRef {
@@ -52,6 +58,7 @@ pub(crate) struct AdmittedOperation {
     pub(crate) identity: CallerDelegation,
     pub(crate) work: Arc<RequestPermit>,
     pub(crate) cancellation: CallbackCancel,
+    pub(crate) history: Option<Arc<HistoryRequest>>,
 }
 
 #[derive(Clone)]
@@ -138,7 +145,13 @@ impl CallbackHost {
             .and_then(|key| generation.operations.get(key))
             .filter(|operation| operation.parent.cause().is_none())
             .ok_or(403_u16)?;
+        let history = if request.raw_path() == emp_modules::manifest::backend::MATERIALIZE {
+            Some(operation.history.clone().ok_or(403_u16)?)
+        } else {
+            None
+        };
         Ok(AdmittedOperation {
+            history,
             business: operation.lease.connection.admit_callback(),
             identity: operation.identity.clone(),
             work: operation.lease.work.clone(),
@@ -158,6 +171,7 @@ impl GenerationCallbacks {
         lease: CallLease,
         parent: ForwardSignal,
         team_publish: Option<(&ServerState, Option<String>)>,
+        history: Option<Arc<HistoryRequest>>,
         business: impl FnOnce() -> BusinessToken,
     ) -> io::Result<Option<OperationRef>> {
         let team_publish = team_publish
@@ -176,6 +190,7 @@ impl GenerationCallbacks {
                 lease,
                 parent: parent.clone(),
                 team_publish,
+                history,
             },
         );
         Ok(Some(OperationRef {

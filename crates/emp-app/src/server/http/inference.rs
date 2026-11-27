@@ -12,7 +12,7 @@ use crate::{
         auth::same_origin,
         request::{Request, RequestMethod},
     },
-    modules::decision,
+    modules::{backend, decision},
     server::{connection::ConnectionContext, run_blocking},
     services::observation::request::{Phase, RequestObservation},
     util::system_now,
@@ -140,10 +140,33 @@ impl InferenceRoute {
         self,
         sink: &mut BodyOutput<'a>,
         request: Request<'_>,
-        body: Value,
+        mut body: Value,
         state: &'a ServerState,
-        observation: Option<&mut RequestObservation>,
+        mut observation: Option<&mut RequestObservation>,
     ) -> InferenceOutcome {
+        if matches!(self, Self::Responses | Self::Compact) {
+            if let Some(body) = body.as_object_mut() {
+                body.remove("_aero_visible_input");
+            }
+            let observation = observation.as_deref_mut().expect("model observation");
+            observation.body(
+                body.get("reasoning"),
+                body.get("input"),
+                body.get("client_metadata"),
+                body.get("stream"),
+            );
+            observation.phase(Phase::ResolveRoute);
+            let operation = if matches!(self, Self::Compact) {
+                backend::Operation::Compact
+            } else {
+                backend::Operation::Responses
+            };
+            if let Some(result) =
+                backend::relay_http(state, sink, request, &body, observation, operation)
+            {
+                return result;
+            }
+        }
         let disconnect = || sink.disconnect().ok();
         match self {
             Self::Responses => responses::execute(
@@ -179,6 +202,33 @@ pub(in crate::server) fn callback_routes() -> Router<Arc<ServerState>> {
             matches!(route, InferenceRoute::Responses | InferenceRoute::Compact)
         }),
     )
+    .route(
+        emp_modules::manifest::backend::MATERIALIZE,
+        post(materialize),
+    )
+}
+
+async fn materialize(
+    State(state): State<Arc<ServerState>>,
+    Extension(call): Extension<AdmittedCallback>,
+) -> Response {
+    run_blocking(move || {
+        let _work = call.work;
+        let history = call.history.expect("admitted history capability");
+        let reader = emp_codex::history::CodexHomeHistoryReader::new(&state.backend.codex.home);
+        match emp_context::prepare(&history.body, &history.headers, false, &reader) {
+            Ok(mut body) => {
+                let history = emp_modules::manifest::backend::MaterializedHistory {
+                    input: body["input"].take(),
+                };
+                HttpReply::new(200, serde_json::to_vec(&history).expect("history JSON"))
+            }
+            Err(error) => crate::api::history_conflict(&error),
+        }
+        .into_http_response()
+    })
+    .await
+    .unwrap_or_else(|_| EntryError::internal().reply().into_http_response())
 }
 
 fn inference_routes(

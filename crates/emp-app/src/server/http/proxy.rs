@@ -35,6 +35,7 @@ fn proxy_allowed(request: Request<'_>, state: &ServerState, now: f64) -> bool {
 pub(crate) struct AdmittedCallback {
     pub(crate) identity: CallerDelegation,
     pub(crate) work: Option<Arc<RequestPermit>>,
+    pub(in crate::server) history: Option<Arc<crate::modules::callbacks::HistoryRequest>>,
 }
 
 pub(crate) enum ConnectionIntake {
@@ -68,6 +69,7 @@ impl ConnectionIntake {
                 Some(AdmittedCallback {
                     identity,
                     work: Some(lease.work),
+                    history: None,
                 }),
             ));
         }
@@ -80,6 +82,7 @@ impl ConnectionIntake {
                 let identity = callback.map(|(identity, _)| AdmittedCallback {
                     identity,
                     work: None,
+                    history: None,
                 });
                 Some((permit, identity))
             }

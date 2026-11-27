@@ -39,10 +39,18 @@ pub(crate) fn generated_catalog_path(state: &ServerState) -> PathBuf {
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn response_catalog_etag(state: &ServerState) -> Option<String> {
-    let config = state.backend.configuration.read().ok()?.clone();
-    let shared_catalog =
-        emp_codex::merged_catalog::client_catalog(&config, server_catalog(state, &config));
-    emp_state::catalog_etag(&shared_catalog).ok()
+    response_catalog_etag_and_routes(state).0
+}
+
+pub(crate) fn response_catalog_etag_and_routes(
+    state: &ServerState,
+) -> (Option<String>, crate::modules::catalog_hook::CatalogDelta) {
+    let Ok(config) = state.backend.configuration.snapshot() else {
+        return (None, Default::default());
+    };
+    let (catalog, routes) = server_catalog_with_routes(state, &config);
+    let shared_catalog = emp_codex::merged_catalog::client_catalog(&config, catalog);
+    (emp_state::catalog_etag(&shared_catalog).ok(), routes)
 }
 
 pub(crate) fn client_catalog(state: &ServerState, config: &Value) -> Value {

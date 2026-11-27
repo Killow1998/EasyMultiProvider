@@ -103,7 +103,8 @@ impl AeroRoute<'_> {
             observation,
             &mut monitor,
             &mut upstream.response,
-        )
+        );
+        InferenceOutcome::NoBufferedReply
     }
 }
 

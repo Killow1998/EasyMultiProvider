@@ -107,10 +107,11 @@ impl HookOperation {
     }
 
     pub(super) fn module(&self, id: &str) -> Option<&ActiveModule> {
-        self.modules
-            .iter()
-            .find(|module| module.id.as_ref() == id)
-            .map(Arc::as_ref)
+        self.generation(id).map(Arc::as_ref)
+    }
+
+    pub(super) fn generation(&self, id: &str) -> Option<&Arc<ActiveModule>> {
+        self.modules.iter().find(|module| module.id.as_ref() == id)
     }
 
     pub(crate) fn bind_caller(&self, caller: &str) {

@@ -91,12 +91,14 @@ pub(crate) struct DisconnectMonitor {
     worker: Option<(JoinHandle<()>, Arc<Poller>)>,
     interrupted: Option<Arc<AtomicBool>>,
     reason: Option<DisconnectReason>,
+    generation: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 pub(crate) enum DisconnectReason {
     Client,
     Draining,
     Interrupted,
+    Generation,
 }
 
 pub(crate) enum DisconnectRace<T> {
@@ -119,6 +121,7 @@ impl DisconnectMonitor {
             worker: None,
             interrupted,
             reason: None,
+            generation: None,
         }
     }
     pub(crate) fn is_disconnected(&self) -> bool {
@@ -146,6 +149,7 @@ impl DisconnectMonitor {
             worker: None,
             interrupted: None,
             reason: None,
+            generation: None,
         })
     }
 
@@ -170,6 +174,18 @@ impl DisconnectMonitor {
         Arc::clone(&self.cancelled)
     }
 
+    pub(crate) fn bind_generation(&mut self, generation: tokio::sync::watch::Receiver<bool>) {
+        self.generation = Some(generation);
+    }
+
+    pub(crate) fn generation_disconnected(&self) -> bool {
+        matches!(self.reason, Some(DisconnectReason::Generation))
+    }
+
+    pub(crate) fn watches_generation(&self) -> bool {
+        self.generation.is_some()
+    }
+
     pub(crate) async fn race<F: Future>(&mut self, future: F) -> DisconnectRace<F::Output> {
         if self.reason.is_some() {
             return DisconnectRace::Disconnected;
@@ -179,6 +195,16 @@ impl DisconnectMonitor {
             biased;
             reason = &mut self.disconnected => {
                 self.reason = Some(reason.unwrap_or(DisconnectReason::Client));
+                DisconnectRace::Disconnected
+            }
+            _ = async {
+                if let Some(generation) = &mut self.generation {
+                    let _ = generation.wait_for(|closed| *closed).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                self.reason = Some(DisconnectReason::Generation);
                 DisconnectRace::Disconnected
             }
             result = future => DisconnectRace::Ready(result),

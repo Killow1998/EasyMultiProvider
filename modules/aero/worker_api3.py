@@ -3,7 +3,7 @@ import socket
 import threading
 from pathlib import Path
 
-from gateway import Store
+from gateway import create_server
 from peer import Peer, RpcError
 from profiles import project, settings_normalize
 from worker import VERSION, panel
@@ -14,7 +14,7 @@ class Runtime:
         self.lock = threading.Lock()
         self.state_dir = None
         self.endpoint = None
-        self.store = None
+        self.server = None
         self.closed = False
 
     def initialize(self, params, cancelled, _peer):
@@ -24,6 +24,11 @@ class Runtime:
             if params["host_api"]["major"] != 3:
                 raise RpcError(-32602, "unsupported host API")
             self.state_dir = Path(params["state_dir"])
+            self.token = params["module_bearer"]
+            self.callback = (
+                f'http://127.0.0.1:{params["callback_port"]}/v1',
+                params["core_bearer"],
+            )
             with socket.socket() as endpoint:
                 endpoint.bind(("127.0.0.1", 0))
                 endpoint.listen()
@@ -35,6 +40,12 @@ class Runtime:
                     "module_version": VERSION,
                     "host_api": {"major": 3, "min_minor": 0},
                     "contributions": [
+                        {
+                            "type": "inference_backend",
+                            "id": "aero",
+                            "responses": "/v1/responses",
+                            "compact": "/v1/responses/compact",
+                        },
                         {"type": "catalog"},
                         {"type": "hook", "phase": "project_catalog"},
                         {"type": "settings_section", "section": "aero_profiles"},
@@ -46,16 +57,23 @@ class Runtime:
 
     def activate(self, _params, cancelled, _peer):
         with self.lock:
-            if self.closed or cancelled.is_set() or self.endpoint is None or self.store is not None:
+            if self.closed or cancelled.is_set() or self.endpoint is None or self.server is not None:
                 raise RpcError(-32602, "Aero cannot activate")
-            self.store = Store(self.state_dir)
+            self.server, self.store = create_server(
+                None, self.state_dir, token=self.token, endpoint=self.endpoint, callback=self.callback
+            )
+            self.endpoint = None
+            self.thread = threading.Thread(target=self.server.serve_forever)
+            self.thread.start()
 
     def close(self):
         with self.lock:
             self.closed = True
             if self.endpoint is not None:
                 self.endpoint.close()
-            if self.store is not None:
+            if self.server is not None:
+                self.server.drain()
+                self.thread.join()
                 self.store.close()
 
 

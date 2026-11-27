@@ -297,6 +297,11 @@ fn probe_aero_api3(executable: &Path) -> Result {
         data_port,
     } = serde_json::from_value(reply).map_err(|cause| error(&cause))?;
     let expected = [
+        Contribution::InferenceBackend {
+            id: Module::Aero.id().into(),
+            responses: "/v1/responses".into(),
+            compact: "/v1/responses/compact".into(),
+        },
         Contribution::Catalog,
         Contribution::Hook {
             phase: HookPhase::ProjectCatalog,

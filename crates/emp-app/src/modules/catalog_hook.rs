@@ -34,16 +34,29 @@ pub(crate) struct CatalogDelta {
     hidden: BTreeSet<String>,
     added: Vec<CatalogAddition>,
     routes: BTreeMap<String, usize>,
+    backends: BTreeMap<Arc<str>, (Arc<super::registry::ActiveModule>, Option<Value>)>,
 }
 
 impl CatalogDelta {
     pub(crate) fn resolve<'a>(&'a self, name: &'a str) -> Option<&'a str> {
-        match self.routes.get(name).map(|index| &self.added[*index]) {
+        match self.route(name) {
             Some(entry) if entry.backend_route_id.is_some() => {
                 entry.model.as_ref().map(|_| entry.id.as_str())
             }
             _ => Some(name),
         }
+    }
+
+    pub(super) fn route(&self, name: &str) -> Option<&CatalogAddition> {
+        self.routes.get(name).map(|index| &self.added[*index])
+    }
+
+    pub(super) fn backend(
+        &self,
+        owner: &str,
+    ) -> Option<(&super::registry::ActiveModule, Option<&Value>)> {
+        let (module, settings) = self.backends.get(owner)?;
+        Some((module, settings.as_ref()))
     }
 
     pub(super) fn apply(&self, catalog: &mut Value) {
@@ -272,6 +285,12 @@ pub(super) fn project(
             delta.hidden.extend(hide.into_iter().map(str::to_owned));
             delta.routes.extend(names);
             delta.added.extend(additions);
+            if !module.backends.is_empty() {
+                delta.backends.insert(module.id.clone(), (
+                    operation.generation(owner).expect("projecting module").clone(),
+                    module.settings.map(|section| section.value(config)),
+                ));
+            }
             Ok(())
         },
     );

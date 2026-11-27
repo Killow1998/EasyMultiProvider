@@ -2,6 +2,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, fmt};
 
+#[path = "backend.rs"]
+pub mod backend;
 #[path = "catalog.rs"]
 pub mod catalog;
 #[path = "settings.rs"]
@@ -110,6 +112,11 @@ pub enum Contribution<RouteId = String> {
         path: String,
         auth: RouteAuth,
     },
+    InferenceBackend {
+        id: String,
+        responses: String,
+        compact: String,
+    },
     AggregatePlan {},
     DecisionPlan {},
     GatewayPlan {},
@@ -126,6 +133,13 @@ pub enum Contribution<RouteId = String> {
         entry: String,
         revision: String,
     },
+}
+
+fn valid_route_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn deserialize_catalog<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
@@ -370,8 +384,9 @@ impl ModuleManifest {
         let mut has_catalog = false;
         let mut has_settings = false;
         for (index, contribution) in self.contributions.iter().enumerate() {
-            if let Contribution::HttpRoute { id, .. } | Contribution::Panel { id, .. } =
-                contribution
+            if let Contribution::HttpRoute { id, .. }
+            | Contribution::Panel { id, .. }
+            | Contribution::InferenceBackend { id, .. } = contribution
                 && !ids.insert(id)
             {
                 errors.push(ManifestError::DuplicateContributionId {
@@ -383,11 +398,7 @@ impl ModuleManifest {
                 Contribution::HttpRoute {
                     id, method, path, ..
                 } => {
-                    if !(1..=64).contains(&id.len())
-                        || !id.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-                        })
-                    {
+                    if !valid_route_id(id) {
                         errors.push(ManifestError::InvalidRouteId {
                             index,
                             id: id.clone(),
@@ -418,6 +429,32 @@ impl ModuleManifest {
                             method: method.clone(),
                             path: path.clone(),
                         });
+                    }
+                }
+                Contribution::InferenceBackend {
+                    id,
+                    responses,
+                    compact,
+                } => {
+                    if !valid_route_id(id) {
+                        errors.push(ManifestError::InvalidRouteId {
+                            index,
+                            id: id.clone(),
+                        });
+                    }
+                    for path in [responses, compact] {
+                        if !path.starts_with('/')
+                            || path.contains("//")
+                            || !path.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_')
+                            })
+                        {
+                            errors.push(ManifestError::InvalidRoutePath {
+                                index,
+                                id: id.clone(),
+                                path: path.clone(),
+                            });
+                        }
                     }
                 }
                 Contribution::AggregatePlan {}

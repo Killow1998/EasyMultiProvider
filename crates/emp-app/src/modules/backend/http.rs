@@ -1,6 +1,6 @@
 use crate::{
     app::ServerState,
-    server::http::{inference::InferenceOutcome, stream::BodyOutput},
+    server::http::stream::BodyOutput,
     services::{
         disconnect::{DisconnectMonitor, DisconnectRace},
         observation::request::RequestObservation,
@@ -16,9 +16,10 @@ pub(super) async fn await_module<F: std::future::Future>(
     monitor: &mut DisconnectMonitor,
     future: F,
 ) -> DisconnectRace<F::Output> {
+    let legacy = !monitor.watches_generation();
     tokio::select! {
             biased;
-            _ = state.wait_for_shutdown() => DisconnectRace::Disconnected,
+            _ = state.wait_for_shutdown(), if legacy => DisconnectRace::Disconnected,
             result = monitor.race(future) => result,
     }
 }
@@ -28,7 +29,7 @@ pub(in crate::modules) async fn open_json(
     monitor: &mut DisconnectMonitor,
     url: &str,
     headers: &BTreeMap<String, String>,
-    body: &Value,
+    body: &impl serde::Serialize,
 ) -> DisconnectRace<Result<HttpResponse, HttpTransportError>> {
     let future = state.backend.transport.client.open(
         HttpMethod::Post,
@@ -46,7 +47,7 @@ pub(in crate::modules) fn relay_response(
     observation: &mut RequestObservation,
     monitor: &mut DisconnectMonitor,
     response: &mut HttpResponse,
-) -> InferenceOutcome {
+) -> bool {
     let status = response.status();
     let content_type = response
         .header("content-type")
@@ -59,7 +60,7 @@ pub(in crate::modules) fn relay_response(
         )
         .is_err()
     {
-        return InferenceOutcome::NoBufferedReply;
+        return false;
     }
     let mut parser = sse.then(SseJsonParser::new);
     loop {
@@ -93,27 +94,27 @@ pub(in crate::modules) fn relay_response(
                     }
                 }
                 if downstream.flush_frame().is_err() {
-                    break;
+                    return false;
                 }
                 let diagnostics = observation.frame_chunk(events);
                 if downstream
                     .write_frame(Bytes::from(chunk), Some(diagnostics))
                     .is_err()
                 {
-                    break;
+                    return false;
                 }
             }
             DisconnectRace::Ready(Ok(None)) => {
-                if downstream.finish_producing().is_ok() && !sse {
+                let delivered = downstream.finish_producing().is_ok();
+                if delivered && !sse {
                     observation.http_response(&json!(status), Ok(()));
                 }
-                break;
+                return delivered;
             }
             _ => {
                 let _ = downstream.finish_producing();
-                break;
+                return false;
             }
         }
     }
-    InferenceOutcome::NoBufferedReply
 }

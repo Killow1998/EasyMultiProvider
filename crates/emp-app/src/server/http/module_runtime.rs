@@ -242,9 +242,14 @@ async fn forward(
         && let Some(lease) = public.aero_call_lease()
     {
         let operation = callbacks
-            .issue(identity, lease, forwarding.signal.clone(), None, || {
-                super::super::take_business().expect("forwarding owns the parent request")
-            })
+            .issue(
+                identity,
+                lease,
+                forwarding.signal.clone(),
+                None,
+                None,
+                || super::super::take_business().expect("forwarding owns the parent request"),
+            )
             .map_err(|_| EntryError::internal())?
             .ok_or(UNAVAILABLE)?;
         let mut header = HeaderValue::from_str(&operation.key).expect("hex operation reference");

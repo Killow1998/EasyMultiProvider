@@ -25,5 +25,5 @@ mod claude_stream;
 mod failure_response;
 pub(crate) use failure_response::{emp_websocket_error, router_error_reply};
 mod history_response;
-pub(crate) use history_response::{history_http_error, history_stream_error};
+pub(crate) use history_response::{history_conflict, history_http_error, history_stream_error};
 mod native_response;

@@ -18,16 +18,16 @@ use std::{
     sync::{Mutex, mpsc},
 };
 
-fn package() -> PathBuf {
+pub(super) fn package() -> PathBuf {
     std::env::var_os("EMP_E2E_AERO_API3_PACKAGE")
         .expect("API3 Aero package from module-e2e")
         .into()
 }
 
-fn start_aero(workspace: &Workspace, v3: bool, aggregate: bool) -> ModuleEmp {
+fn aero_install(workspace: &Workspace, v3: bool) -> Value {
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
-    let install = if v3 {
+    if v3 {
         let artifact =
             BuiltModule::from_api3_binary(&package(), "aero", super::version()).stage(&directory);
         json!({"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}})
@@ -35,13 +35,29 @@ fn start_aero(workspace: &Workspace, v3: bool, aggregate: bool) -> ModuleEmp {
         let package = PathBuf::from(std::env::var_os("EMP_E2E_AERO_PACKAGE").unwrap());
         let artifact = BuiltModule::from_binary(&package, "aero").stage(&directory);
         json!({"enabled":true,"versions":{},"artifact":artifact})
-    };
-    let mut modules = json!({"aero":install});
+    }
+}
+
+pub(super) fn start_aero(workspace: &Workspace, v3: bool, aggregate: bool) -> ModuleEmp {
+    let directory = workspace.root.join("state/modules");
+    let mut modules = json!({"aero":aero_install(workspace, v3)});
     if aggregate {
         let artifact = BuiltModule::current("aggregate").stage(&directory);
         modules["aggregate"] = json!({"enabled":true,"versions":{},"artifact":artifact});
     }
-    fs::write(directory.join("modules.json"), modules.to_string()).unwrap();
+    start_with_modules(workspace, &modules)
+}
+
+fn save_modules(workspace: &Workspace, modules: &Value) {
+    fs::write(
+        workspace.root.join("state/modules/modules.json"),
+        modules.to_string(),
+    )
+    .unwrap();
+}
+
+fn start_with_modules(workspace: &Workspace, modules: &Value) -> ModuleEmp {
+    save_modules(workspace, modules);
     let mut command = workspace.command();
     command.args(workspace.serve_arguments());
     ModuleEmp::spawn(workspace, command)
@@ -723,4 +739,487 @@ fn api3_peer_correlates_concurrent_requests_and_cancels_the_running_handler() {
     let output = child.wait_until(deadline).unwrap();
     assert!(output.status.success(), "{output:?}");
     peer.wait().unwrap();
+}
+
+fn inference_fixture(upstream: &Upstream) -> Workspace {
+    let workspace = Workspace::with_routes(upstream);
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
+    let mut pair = pair("aero/inference", "Inference", "responses/model");
+    pair["route_names"] = json!(["aero/Retained"]);
+    config["aero_profiles"] = json!([pair]);
+    workspace.write_config(config);
+    workspace
+}
+
+fn post_inference(
+    emp: &ModuleEmp,
+    path: &str,
+    session: &str,
+    body: &Value,
+) -> crate::support::Response {
+    crate::support::http(
+        emp.port,
+        "POST",
+        path,
+        &[
+            (
+                "Authorization",
+                &format!("Bearer {}", crate::support::NATIVE_TOKEN),
+            ),
+            ("Content-Type", "application/json"),
+            ("session-id", session),
+        ],
+        body.to_string().as_bytes(),
+    )
+}
+
+fn ws_event(socket: &mut crate::support::WebSocket, kind: &str, deadline: &Deadline) -> Value {
+    loop {
+        let event = socket
+            .next_json(deadline)
+            .unwrap()
+            .expect("Aero WebSocket event");
+        if event["type"] == kind {
+            return event;
+        }
+        assert!(
+            !matches!(
+                event["type"].as_str(),
+                Some("error" | "response.failed" | "response.completed" | "response.incomplete")
+            ),
+            "{event}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs packaged API2 and API3 Aero"]
+fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
+    let upstream = Upstream::start();
+    let workspace = inference_fixture(&upstream);
+    let model = "aero/Inference";
+    let tools = json!([{"type":"function","name":"exec_command","parameters":{"type":"object"}}]);
+    let input = json!({"model":model,"input":"first turn in API2","tools":tools});
+    let mut first_completion = super::response(
+        "resp_api2_first",
+        super::message("msg_first", "Legacy state marker"),
+        2,
+        3,
+    );
+    first_completion["output"].as_array_mut().unwrap().push(json!({
+        "type":"function_call","id":"fc_api2_read","name":"aero_read_file","call_id":"call_api2_read",
+        "arguments":r#"{"path":"example.txt","offset":1,"limit":1}"#,"status":"completed",
+    }));
+    upstream.reply_response_script(&[first_completion]);
+    let api2 = start_aero(&workspace, false, false);
+    let first = post_inference(&api2, "/v1/responses", "fixture-ws-thread", &input);
+    assert_eq!(first.status, 200, "{}", first.text());
+    assert_eq!(first.json()["model"], model);
+    assert_eq!(first.json()["output"][1]["name"], "exec_command");
+    assert_eq!(first.json()["output"][1]["call_id"], "call_api2_read");
+    assert_eq!(
+        first.json()["output"][0]["content"][0]["text"],
+        "Legacy state marker"
+    );
+    assert_eq!(
+        upstream.next_forwarded().body.unwrap()["model"],
+        "upstream-model"
+    );
+    api2.stop();
+
+    let api3 = start_aero(&workspace, true, false);
+    let deadline = Deadline::after(io_timeout());
+    let mut socket = crate::support::WebSocket::connect(api3.port);
+    socket.send_json(
+        &json!({"type":"response.create", "model":model, "generate":false}),
+        &deadline,
+    );
+    let warmup = ws_event(&mut socket, "response.completed", &deadline);
+    assert_eq!(warmup["response"]["output"], json!([]));
+    upstream.assert_idle();
+
+    upstream.reply_response_script(&[super::response(
+        "resp_api3_continued",
+        super::message("msg_continued", "API3 continued"),
+        5,
+        7,
+    )]);
+    let continuation = json!({"type":"response.create","model":model,"tools":tools,
+        "input":[{"type":"function_call_output","call_id":"call_api2_read","output":"Tool result from API3"},
+            {"role":"user","content":"second turn in API3"}],
+        "previous_response_id":first.json()["id"]});
+    let mut wrong_name = continuation.clone();
+    wrong_name["model"] = json!("aero/Retained");
+    socket.send_json(&wrong_name, &deadline);
+    let error = ws_event(&mut socket, "error", &deadline);
+    assert_eq!(error["status"], 400, "{error}");
+    assert_eq!(
+        error["error"]["code"], "previous_response_not_found",
+        "{error}"
+    );
+    socket.send_json(&continuation, &deadline);
+    let created = ws_event(&mut socket, "response.created", &deadline);
+    let delta = ws_event(&mut socket, "response.output_text.delta", &deadline);
+    assert_eq!(delta["delta"], "API3 continued");
+    let completed = ws_event(&mut socket, "response.completed", &deadline);
+    assert_eq!(completed["response"]["id"], created["response"]["id"]);
+    assert_eq!(completed["response"]["model"], model);
+    assert_eq!(completed["response"]["usage"]["total_tokens"], 12);
+    let forwarded = upstream.next_forwarded().body.unwrap()["input"].clone();
+    assert!(
+        forwarded
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "function_call_output"
+                && item["call_id"] == "call_api2_read"
+                && item["output"] == "Tool result from API3"),
+        "{forwarded}"
+    );
+    let forwarded = forwarded.to_string();
+    for marker in [
+        "first turn in API2",
+        "Legacy state marker",
+        "second turn in API3",
+    ] {
+        assert!(forwarded.contains(marker), "{forwarded}");
+    }
+    socket.close(&deadline);
+
+    upstream.reply_json(&super::response(
+        "resp_api3_compact",
+        super::message("msg_compact", "Compact checkpoint marker"),
+        4,
+        1,
+    ));
+    let compact = post_inference(
+        &api3,
+        "/v1/responses/compact",
+        "",
+        &json!({
+            "model":"aero/Retained","prompt_cache_key":"compact","input":[{"role":"user","content":"compact this conversation"}],
+        }),
+    );
+    assert_eq!(compact.status, 200, "{}", compact.text());
+    assert_eq!(compact.json()["model"], "aero/Retained");
+    assert_eq!(compact.json()["output"][0]["type"], "compaction");
+    assert!(
+        upstream.next_forwarded().body.unwrap()["input"]
+            .to_string()
+            .contains("compact this conversation")
+    );
+    upstream.assert_idle();
+    api3.stop();
+}
+
+#[test]
+#[ignore = "needs packaged API3 Aero"]
+fn packaged_api3_materializes_original_history_and_reports_structured_failures() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE};
+
+    let upstream = Upstream::start();
+    let workspace = inference_fixture(&upstream);
+    let emp = start_aero(&workspace, true, false);
+    let checkpoint = URL_SAFE.encode("Owned checkpoint marker");
+    let input = json!({
+        "model":"aero/Inference",
+        "input":[{"type":"compaction", "encrypted_content":format!("emp1:{checkpoint}")},
+            {"role":"user","content":"current turn"}],
+        "_aero_visible_input":[{"role":"user","content":"injected history marker"}],
+    });
+    upstream.reply_response_script(&[super::response(
+        "resp_aero_history",
+        super::message("msg_history", "History restored"),
+        2,
+        3,
+    )]);
+    let reply = post_inference(&emp, "/v1/responses", "history-success", &input);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(
+        reply.json()["output"][0]["content"][0]["text"],
+        "History restored"
+    );
+    let forwarded = upstream.next_forwarded().body.unwrap();
+    let history = forwarded["input"].to_string();
+    assert!(history.contains("Owned checkpoint marker"), "{history}");
+    assert!(history.contains("current turn"), "{history}");
+    assert!(!history.contains("injected history marker"), "{history}");
+
+    let mut invalid = input;
+    invalid["input"][0]["encrypted_content"] = json!("emp1:!");
+    let expected = "portable_checkpoint_encoding_invalid";
+    let reply = post_inference(&emp, "/v1/responses", "history-failure", &invalid);
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    let error = reply.json();
+    assert_eq!(error["error"]["code"], "history_reconstruction_failed");
+    assert_eq!(error["error"]["reason"], expected);
+    assert_eq!(error["error"]["origin"], "emp");
+    let public = post_inference(&emp, "/context/materialize", "history-failure", &invalid);
+    assert_eq!(public.status, 404, "{}", public.text());
+    let deadline = Deadline::after(io_timeout());
+    let mut socket = crate::support::WebSocket::connect(emp.port);
+    invalid["type"] = json!("response.create");
+    socket.send_json(&invalid, &deadline);
+    let failure = ws_event(&mut socket, "response.failed", &deadline);
+    assert_eq!(failure["response"]["error"]["code"], "invalid_prompt");
+    assert_eq!(failure["response"]["error"]["reason"], expected);
+    assert_eq!(failure["response"]["status"], "failed");
+    upstream.assert_idle();
+    socket.close(&deadline);
+    emp.stop();
+}
+
+#[test]
+#[ignore = "needs packaged API3 Aero"]
+fn packaged_api3_cancels_unfinished_roles_and_does_not_commit_the_turn() {
+    use crate::support::{NATIVE_TOKEN, SseClient, http::send_request};
+    use std::net::Shutdown;
+
+    let upstream = Upstream::start();
+    let workspace = inference_fixture(&upstream);
+    let emp = start_aero(&workspace, true, false);
+    let model = "aero/Inference";
+    let deadline = Deadline::after(io_timeout());
+    for stream in [false, true] {
+        let gate = upstream.gate_stream(": gated\n\n".into(), None);
+        let input = json!({"model":model,"input":"Cancel this unfinished role", "stream":stream});
+        let parent = send_request(
+            emp.port,
+            "POST",
+            "/v1/responses",
+            &[
+                ("Authorization", &format!("Bearer {NATIVE_TOKEN}")),
+                ("Content-Type", "application/json"),
+                ("session-id", if stream { "mid-sse" } else { "before-head" }),
+            ],
+            input.to_string().as_bytes(),
+            &deadline,
+        )
+        .unwrap();
+        upstream.next_forwarded();
+        let closed = gate.observe_close(deadline);
+        if stream {
+            let mut sse = SseClient::read_head(parent, &deadline);
+            assert_eq!(
+                sse.next_event(&deadline).unwrap().unwrap()["type"],
+                "response.created"
+            );
+            sse.stop_at_chunk_boundary().unwrap();
+            drop(sse);
+        } else {
+            parent.shutdown(Shutdown::Both).unwrap();
+        }
+        closed.wait().unwrap();
+    }
+
+    let gate = upstream.gate_stream(": gated\n\n".into(), None);
+    let mut socket = crate::support::WebSocket::connect(emp.port);
+    let request =
+        json!({"type":"response.create","model":model,"input":"A WebSocket turn to cancel"});
+    socket.send_json(&request, &deadline);
+    let id = ws_event(&mut socket, "response.created", &deadline)["response"]["id"].clone();
+    upstream.next_forwarded();
+    let closed = gate.observe_close(deadline);
+    socket.send_json(
+        &json!({"type":"response.interrupt","response_id":id,"mode":"discard_partial_items"}),
+        &deadline,
+    );
+    let cancelled = ws_event(&mut socket, "response.incomplete", &deadline);
+    assert_eq!(cancelled["response"]["id"], id);
+    assert_eq!(
+        cancelled["response"]["incomplete_details"]["reason"],
+        "interrupted"
+    );
+    closed.wait().unwrap();
+    let mut resumed = request;
+    resumed["previous_response_id"] = id;
+    socket.send_json(&resumed, &deadline);
+    let error = ws_event(&mut socket, "error", &deadline);
+    assert_eq!(
+        error["error"]["code"], "previous_response_not_found",
+        "{error}"
+    );
+    upstream.assert_idle();
+    socket.close(&deadline);
+    emp.stop();
+}
+
+#[test]
+#[ignore = "needs packaged API3 Aero and Gateway"]
+fn packaged_api3_isolates_callers_and_records_the_delegated_identity() {
+    use crate::support::{PROVIDER_KEY, http, modules::eventually};
+
+    let upstream = Upstream::start();
+    let workspace = inference_fixture(&upstream);
+    let aero = aero_install(&workspace, true);
+    let artifact = BuiltModule::gateway_api3().stage(&workspace.root.join("state/modules"));
+    let emp = start_with_modules(
+        &workspace,
+        &json!({
+            "aero": aero, "gateway":{"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}},
+        }),
+    );
+    let client = |name| {
+        let reply = emp.post("/api/gateway/clients", &json!({"name":name}));
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json()
+    };
+    let alice = client("Aero Alice");
+    let bob = client("Aero Bob");
+    let call = |device: &Value, body: &Value| {
+        http(
+            emp.port,
+            "POST",
+            "/v1/responses",
+            &[
+                (
+                    "Authorization",
+                    &format!("Bearer {}", device["api_key"].as_str().unwrap()),
+                ),
+                ("Content-Type", "application/json"),
+                ("session-id", "same-name"),
+                ("x-emp-caller-id", "forged-caller"),
+                ("x-emp-operation", "forged-operation"),
+            ],
+            body.to_string().as_bytes(),
+        )
+    };
+    let model = "aero/Inference";
+    let mut receipts = Vec::new();
+    let upstream_receipt = || {
+        let call = upstream.next_forwarded();
+        assert_eq!(
+            call.headers["authorization"],
+            format!("Bearer {PROVIDER_KEY}")
+        );
+        call.headers["x-emp-request-id"].clone()
+    };
+    upstream.reply_response_script(&[super::response(
+        "resp_alice",
+        super::message("msg_alice", "Alice-private answer"),
+        2,
+        3,
+    )]);
+    let first = call(
+        &alice,
+        &json!({"model":model,"input":"Alice-private prompt"}),
+    );
+    assert_eq!(first.status, 200, "{}", first.text());
+    receipts.push((upstream_receipt(), &alice["id"]));
+    let cross = call(
+        &bob,
+        &json!({"model":model,"input":"Bob tries Alice continuation",
+        "previous_response_id":first.json()["id"]}),
+    );
+    assert_eq!(cross.status, 400, "{}", cross.text());
+    assert_eq!(cross.json()["error"]["code"], "previous_response_not_found");
+    upstream.assert_idle();
+
+    upstream.reply_response_script(&[super::response(
+        "resp_bob",
+        super::message("msg_bob", "Bob-private answer"),
+        5,
+        7,
+    )]);
+    let second = call(&bob, &json!({"model":model,"input":"Bob-private prompt"}));
+    assert_eq!(second.status, 200, "{}", second.text());
+    assert_eq!(
+        second.json()["output"][0]["content"][0]["text"],
+        "Bob-private answer"
+    );
+    receipts.push((upstream_receipt(), &bob["id"]));
+
+    let deadline = Deadline::after(io_timeout());
+    let report = eventually(&deadline, "two Aero role receipts", || {
+        let reply = emp.get_before("/api/calls?start=0&end=4102444800", &deadline);
+        let value = reply.json();
+        let records = value["records"].as_array().unwrap();
+        (records.len() >= 2 && records.iter().all(|row| row["state"] == "completed"))
+            .then_some(value)
+    });
+    let records = report["records"].as_array().unwrap();
+    assert_eq!(records.len(), 2, "{report}");
+    for (id, caller) in receipts {
+        let record = records.iter().find(|row| row["request_id"] == id).unwrap();
+        assert_eq!(&record["caller_id"], caller, "{record}");
+        assert_eq!(record["provider_id"], "responses", "{record}");
+        assert_eq!(record["client_kind"], "aero", "{record}");
+    }
+    upstream.assert_idle();
+    emp.stop();
+}
+
+#[test]
+#[ignore = "needs packaged API3 Aero and Team"]
+fn packaged_api3_rechecks_team_permissions_before_role_traffic() {
+    use crate::support::team::{Protocol, Team, denied, team};
+
+    let mut fixture = Team::start(Protocol::Api3);
+    let shared = fixture.share();
+    fixture.devices.pop().unwrap().stop();
+    let workspace = &fixture.workspaces[1];
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
+    config["aero_profiles"] = json!([{
+        "id":"aero/team", "name":"Team fixture", "planner":{"model":shared},
+        "executor":{"model":"personal/model"},
+    }]);
+    workspace.write_config(config);
+    let directory = workspace.root.join("state/modules");
+    let mut modules: Value =
+        serde_json::from_slice(&fs::read(directory.join("modules.json")).unwrap()).unwrap();
+    modules["aero"] = aero_install(workspace, true);
+    save_modules(workspace, &modules);
+    fixture.devices.push(fixture.release.start_emp(workspace));
+    let emp = &fixture.devices[1];
+
+    fixture
+        .subscription
+        .reply_response_script(&[super::response(
+            "resp_team_allowed",
+            super::message("msg_team_allowed", "Team allowed"),
+            2,
+            3,
+        )]);
+    let input = json!({"model":"aero/Team fixture","input":"Use the shared model"});
+    let allowed = post_inference(emp, "/v1/responses", "team-allowed", &input);
+    assert_eq!(allowed.status, 200, "{}", allowed.text());
+    assert_eq!(
+        allowed.json()["output"][0]["content"][0]["text"],
+        "Team allowed"
+    );
+    let forwarded = fixture.subscription.next_forwarded();
+    assert_eq!(
+        forwarded.body.unwrap()["model"],
+        crate::support::team::SHARED_MODEL
+    );
+    assert_eq!(
+        forwarded.headers["authorization"],
+        format!("Bearer {}", fixture.token)
+    );
+    fixture.usage(&fixture.member, 1);
+
+    team(
+        &fixture.devices[0],
+        "member_access",
+        json!({
+            "id":fixture.member,"role":"member","publish":false,"sync":false,"enabled":false,
+        }),
+        200,
+    );
+    let denied_reply = post_inference(emp, "/v1/responses", "team-revoked", &input);
+    denied(denied_reply, 403, "workspace_permission_required");
+    fixture.subscription.assert_idle();
+    fixture.personal.assert_idle();
+    fixture.stop();
+}
+
+#[test]
+#[ignore = "needs packaged API3 Aero"]
+fn packaged_api3_rejects_recursive_callbacks_and_unbound_capabilities() {
+    let upstream = Upstream::start();
+    let workspace = inference_fixture(&upstream);
+    crate::e2e::modules_v3::aero_callback_boundaries(&workspace, &aero_install(&workspace, true));
+    upstream.assert_idle();
 }

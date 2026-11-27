@@ -64,7 +64,8 @@ pub fn run(args: &[String]) -> Result {
         let api3 = crate::package::build_aero(&temporary.path().join("aero/3"), true)?;
         let mut test = e2e();
         test.env("EMP_E2E_AERO_PACKAGE", &api2)
-            .env("EMP_E2E_AERO_API3_PACKAGE", api3);
+            .env("EMP_E2E_AERO_API3_PACKAGE", api3)
+            .env("EMP_E2E_TEAM_PACKAGES", &team_packages);
         execute(test.args([
             "--",
             "--ignored",

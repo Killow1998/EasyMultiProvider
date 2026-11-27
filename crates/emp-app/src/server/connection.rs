@@ -280,7 +280,10 @@ pub(super) async fn drive_http(
             let Some(request) = request else {
                 return reject_head(io, observation, head.err().expect("invalid head")).await;
             };
-            if !request.is_model_http() {
+            if !(request.is_model_http()
+                || request.method == RequestMethod::Post
+                    && request.raw_path() == emp_modules::manifest::backend::MATERIALIZE)
+            {
                 return reject_head(io, observation, EntryError::NotFound).await;
             }
             let callbacks = state
@@ -295,6 +298,7 @@ pub(super) async fn drive_http(
                 identity,
                 work,
                 cancellation,
+                history,
             } = match callbacks.admit(request, cutoff, &state.lifecycle.test_hooks) {
                 Ok(admitted) => admitted,
                 Err(status) => {
@@ -311,6 +315,7 @@ pub(super) async fn drive_http(
                 Some(AdmittedCallback {
                     identity,
                     work: Some(work),
+                    history,
                 }),
                 Some(cancellation),
             )

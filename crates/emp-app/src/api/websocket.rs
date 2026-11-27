@@ -3,9 +3,10 @@ use crate::api::failure_response::websocket_router_error;
 use crate::api::history_response::history_stream_error;
 use crate::app::ServerState;
 use crate::http::request::Request;
+use crate::modules::backend;
 use crate::proxy::workflow::{self, ContextPreparation, PrepareFailure};
 use crate::server::http::error::HttpReply;
-use crate::services::catalog::response_catalog_etag;
+use crate::services::catalog::response_catalog_etag_and_routes;
 use crate::services::history::DestinationPrepareError;
 use crate::services::observation::request::{Phase, RequestObservation};
 use crate::services::request_preparation::{
@@ -378,20 +379,32 @@ async fn responses_turns(
                 .await;
             continue;
         }
-        let etag = response_catalog_etag(state).unwrap_or_default();
+        request_body
+            .as_object_mut()
+            .expect("WebSocket object")
+            .remove("_aero_visible_input");
+        let (etag, routes) = block_in_place(|| response_catalog_etag_and_routes(state));
+        let etag = etag.unwrap_or_default();
         if websocket.send_json(&serde_json::json!({"type":"codex.response.metadata","headers":{"x-models-etag":etag}})).await.is_err(){return;}
         websocket.observation.phase(Phase::ResolveRoute);
-        if let Some(aero) = crate::modules::aero_callback(state).route(&request_body) {
+        let backend = request_body["model"].as_str().and_then(|model| {
+            backend::lookup_backend(&routes, model, backend::Operation::Responses)
+        });
+        let aero = backend
+            .is_none()
+            .then(|| block_in_place(|| crate::modules::aero_callback(state).route(&request_body)))
+            .flatten();
+        if backend.is_some() || aero.is_some() {
             let generate = request_body.as_object_mut().unwrap().remove("generate");
             if generate == Some(Value::Bool(false)) {
                 let result = match aero {
-                    Ok(_) => {
-                        websocket.observation.delegated_route("aero");
-                        websocket.warmup().await
-                    }
-                    Err(unavailable) => {
+                    Some(Err(unavailable)) => {
                         let error = unavailable.websocket_error(None, websocket.observation);
                         websocket.send_json(&error).await
+                    }
+                    _ => {
+                        websocket.observation.delegated_route("aero");
+                        websocket.warmup().await
                     }
                 };
                 if result.is_err() {
@@ -415,8 +428,19 @@ async fn responses_turns(
                 source: Some(&source),
                 ..request
             };
-            let result = match aero {
-                Ok(route) => {
+            let result = match (backend, aero) {
+                (Some(target), _) => {
+                    target
+                        .serve(
+                            state,
+                            &request_body,
+                            (request, &request_headers),
+                            &mut websocket,
+                            &mut monitor,
+                        )
+                        .await
+                }
+                (None, Some(Ok(route))) => {
                     route
                         .serve(
                             &request_body,
@@ -426,7 +450,7 @@ async fn responses_turns(
                         )
                         .await
                 }
-                Err(unavailable) => {
+                (None, Some(Err(unavailable))) => {
                     let error = unavailable.websocket_error(
                         Some((&request_body, request, &request_headers)),
                         websocket.observation,
@@ -437,6 +461,7 @@ async fn responses_turns(
                         TurnResult::Closed
                     }
                 }
+                (None, None) => unreachable!("module turn was routed"),
             };
             let result = control
                 .finish(&mut websocket, &mut native_session.pending_request, result)

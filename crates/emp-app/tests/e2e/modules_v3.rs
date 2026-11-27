@@ -721,3 +721,156 @@ fn m01_api3_disconnect_releases_slots_and_enable_replaces_credentials() {
     assert_eq!(Response::read_before(socket, &wait).unwrap().status, 200);
     emp.stop();
 }
+
+pub(super) fn aero_callback_boundaries(workspace: &Workspace, aero: &Value) {
+    let gateway = v3(workspace, "gateway", "history-backend");
+    save(
+        workspace,
+        &json!({"gateway":install(None, Some(&gateway)), "aero":aero}),
+    );
+    let side = sideband();
+    let emp = start(workspace, &side, None, None);
+    let wait = deadline();
+    let active = Observation::next(&side, &wait);
+    let generation = &active.value["initialize"];
+    let key = public_key(workspace);
+    let parent = request(&emp, &key, "/callback", &wait);
+    let first = Observation::next(&side, &wait);
+    let operation = &first.value["operation"];
+    let bearer = &generation["core_bearer"];
+
+    let callback_port = generation["callback_port"]
+        .as_u64()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let send = |port, path: &str, model: &str, bearer: &Value, operation: &Value| {
+        http(
+            port,
+            "POST",
+            path,
+            &[
+                (
+                    "Authorization",
+                    &format!("Bearer {}", bearer.as_str().unwrap()),
+                ),
+                (OPERATION_HEADER, operation.as_str().unwrap()),
+                ("Content-Type", "application/json"),
+            ],
+            json!({"model":model,"input":"verify private route","prompt_cache_key":"boundary"})
+                .to_string()
+                .as_bytes(),
+        )
+    };
+    for model in ["aero/Inference", "aero/Retained"] {
+        let rejected = send(callback_port, "/v1/responses", model, bearer, operation);
+        assert_eq!(rejected.status, 403, "{}", rejected.text());
+        assert_eq!(rejected.json()["error"]["code"], "aero_recursive_route");
+    }
+    let status = |port, path: &str, bearer: &Value, operation: &Value| {
+        send(port, path, "aero/Inference", bearer, operation).status
+    };
+    assert_eq!(
+        status(callback_port, "/context/materialize", bearer, operation),
+        403
+    );
+    assert_eq!(
+        status(callback_port, "/v1/responses", bearer, &json!("forged")),
+        403
+    );
+    assert_eq!(status(emp.port, "/v1/responses", bearer, operation), 401);
+
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE};
+    let history_parents = ["parent alpha checkpoint", "parent beta checkpoint"].map(|marker| {
+        let checkpoint = URL_SAFE.encode(marker);
+        let body = json!({"model":"fixture-history/model","input":[
+            {"type":"compaction","encrypted_content":format!("emp1:{checkpoint}")},
+        ]});
+        let stream = send_request(
+            emp.port,
+            "POST",
+            "/v1/responses",
+            &[
+                (
+                    "Authorization",
+                    &format!("Bearer {}", crate::support::NATIVE_TOKEN),
+                ),
+                ("Content-Type", "application/json"),
+            ],
+            body.to_string().as_bytes(),
+            &wait,
+        )
+        .unwrap();
+        let observed = Observation::next(&side, &wait);
+        assert_eq!(observed.value["target"], "/inference");
+        (stream, observed, body)
+    });
+    for (index, (_, observed, _)) in history_parents.iter().enumerate() {
+        let other = 1 - index;
+        let replaced = http(
+            callback_port,
+            "POST",
+            "/context/materialize",
+            &[
+                (
+                    "Authorization",
+                    &format!("Bearer {}", bearer.as_str().unwrap()),
+                ),
+                (
+                    OPERATION_HEADER,
+                    observed.value["operation"].as_str().unwrap(),
+                ),
+                ("Content-Type", "application/json"),
+                ("thread-id", "not-the-parent-thread"),
+            ],
+            history_parents[other].2.to_string().as_bytes(),
+        );
+        assert_eq!(replaced.status, 200, "{}", replaced.text());
+        let input = replaced.json()["input"].to_string();
+        let markers = ["parent alpha checkpoint", "parent beta checkpoint"];
+        assert!(input.contains(markers[index]), "{input}");
+        assert!(!input.contains(markers[other]), "{input}");
+    }
+    for (stream, mut observed, _) in history_parents {
+        observed.send(b'f', &wait);
+        assert_eq!(Response::read_before(stream, &wait).unwrap().status, 200);
+    }
+
+    parent.shutdown(std::net::Shutdown::Both).unwrap();
+    change(&emp, "gateway", "disable", 200);
+    change(&emp, "gateway", "enable", 200);
+    let next_active = Observation::next(&side, &wait);
+    let next = &next_active.value["initialize"];
+    let next_parent = request(&emp, &key, "/callback", &wait);
+    let second = Observation::next(&side, &wait);
+    assert_ne!(second.value["operation"], *operation);
+    assert_eq!(
+        status(
+            callback_port,
+            "/v1/responses",
+            &next["core_bearer"],
+            operation
+        ),
+        403
+    );
+    assert_eq!(
+        status(
+            callback_port,
+            "/v1/responses",
+            bearer,
+            &second.value["operation"]
+        ),
+        401
+    );
+    assert_eq!(
+        status(
+            callback_port,
+            "/v1/responses",
+            &next["core_bearer"],
+            &second.value["operation"]
+        ),
+        403
+    );
+    drop(next_parent);
+    emp.stop();
+}

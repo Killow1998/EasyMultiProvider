@@ -111,6 +111,10 @@ pub(crate) fn history_http_error(
     observation: &mut RequestObservation,
 ) -> HttpReply {
     observation.history_failed(error);
+    history_conflict(error)
+}
+
+pub(crate) fn history_conflict(error: &HistoryError) -> HttpReply {
     let mut detail = history_error_detail(error);
     detail["code"] = "history_reconstruction_failed".into();
     detail.as_object_mut().unwrap().remove("type");

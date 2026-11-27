@@ -231,6 +231,7 @@ pub struct ActiveModule {
     pub(super) has_plan: bool,
     pub panels: BTreeMap<String, Panel>,
     pub(crate) routes: BTreeMap<String, BTreeMap<String, HttpRoute>>,
+    pub(super) backends: BTreeMap<String, (String, String)>,
     pub(crate) team_client: Arc<super::team_client::TeamClient>,
 }
 
@@ -305,6 +306,7 @@ impl ActiveModule {
             has_plan,
             panels: BTreeMap::new(),
             routes: BTreeMap::new(),
+            backends: BTreeMap::new(),
             team_client: Default::default(),
         };
         for contribution in contributions {
@@ -333,6 +335,21 @@ impl ActiveModule {
                         .entry(path)
                         .or_default()
                         .insert(method, HttpRoute { id, auth });
+                }
+                Contribution::InferenceBackend {
+                    id,
+                    responses,
+                    compact,
+                } => {
+                    if module
+                        .data_endpoint
+                        .as_ref()
+                        .and_then(|endpoint| endpoint.callbacks.as_ref())
+                        .is_none()
+                    {
+                        return Err("inference backend needs a private data endpoint".into());
+                    }
+                    module.backends.insert(id, (responses, compact));
                 }
                 Contribution::Hook { phase } => {
                     module.hooks.insert(phase);
@@ -482,6 +499,19 @@ impl ModuleRegistry {
     pub fn get(&self, id: &str) -> Option<Arc<ActiveModule>> {
         let slot = self.slots.lock().expect("module registry").get(id)?.clone();
         slot.lock().expect("module runtime").dispatching().cloned()
+    }
+
+    pub(super) fn has_inference_backends(&self) -> bool {
+        self.slots
+            .lock()
+            .expect("module registry")
+            .values()
+            .any(|slot| {
+                slot.lock()
+                    .expect("module runtime")
+                    .dispatching()
+                    .is_some_and(|module| !module.backends.is_empty())
+            })
     }
 
     pub(crate) fn hooks(&self) -> (Vec<Arc<ActiveModule>>, Selection) {

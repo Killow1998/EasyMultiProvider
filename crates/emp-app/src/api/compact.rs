@@ -19,13 +19,6 @@ pub(crate) fn execute(
     state: &ServerState,
     observation: &mut RequestObservation,
 ) -> InferenceOutcome {
-    observation.body(
-        body.get("reasoning"),
-        body.get("input"),
-        body.get("client_metadata"),
-        body.get("stream"),
-    );
-    observation.phase(Phase::ResolveRoute);
     let incoming = observation.headers(request.incoming());
     if let Some(aero) = crate::modules::aero_callback(state).route(&body) {
         if downstream.callback_cancel().is_some() {

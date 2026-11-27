@@ -42,10 +42,28 @@ fn version() -> &'static str {
 #[test]
 #[ignore = "needs packaged Aero; run cargo xtask module-e2e with EMP_AERO_PYTHON"]
 fn m04_packaged_aero_hands_off_streams_attributes_usage_and_stops() {
-    let package = PathBuf::from(std::env::var_os("EMP_E2E_AERO_PACKAGE").expect(
-        "设置 EMP_AERO_PYTHON 指向装有 PyInstaller 的 Python，然后运行 cargo xtask module-e2e",
-    ));
-    let module = BuiltModule::from_binary(&package, "aero");
+    packaged_handoff(false);
+}
+
+#[test]
+#[ignore = "needs packaged API3 Aero; run cargo xtask module-e2e --aero-only"]
+fn m04_packaged_api3_routes_roles_and_records_actual_outbound_usage() {
+    packaged_handoff(true);
+}
+
+fn packaged_handoff(api3: bool) {
+    let package = if api3 {
+        api3::package()
+    } else {
+        PathBuf::from(std::env::var_os("EMP_E2E_AERO_PACKAGE").expect(
+            "设置 EMP_AERO_PYTHON 指向装有 PyInstaller 的 Python，然后运行 cargo xtask module-e2e",
+        ))
+    };
+    let module = if api3 {
+        BuiltModule::from_api3_binary(&package, "aero", version())
+    } else {
+        BuiltModule::from_binary(&package, "aero")
+    };
     assert_eq!(module.version, version(), "stale Aero package");
     let checksum = std::fs::read_to_string(package.with_file_name(format!(
         "{}.sha256",
@@ -101,22 +119,32 @@ fn m04_packaged_aero_hands_off_streams_attributes_usage_and_stops() {
             .push(json!({"id":format!("{id}/model"),
             "provider":id, "upstream_id":model, "enabled":true}));
     }
-    workspace.write_config(config);
-    let release = ModuleRelease::start(std::slice::from_ref(&module));
-    let emp = release.start_emp(&workspace);
-    assert_eq!(emp.status("aero")["active"], false);
-    emp.change("aero", "install");
-    let pids = emp.active_processes(&module);
-    assert!(
-        release.downloads() > 0,
-        "install must download the actual package"
-    );
-    let mut config = report(&emp, "/api/config");
-    config["aero_profiles"] = json!([{"id":"aero/m04", "name":"M04 Pair",
+    let pair = json!([{"id":"aero/m04", "name":"M04 Pair",
         "planner":{"model":"planner-api/model", "effort":"low"},
         "executor":{"model":"executor-api/model", "effort":"high"}}]);
-    let saved = emp.post("/api/config", &config);
-    assert_eq!(saved.status, 200, "{}", saved.text());
+    let (emp, pids, release) = if api3 {
+        config["aero_profiles"] = pair;
+        workspace.write_config(config);
+        let emp = api3::start_aero(&workspace, true, false);
+        let pids = emp.active_processes(&module);
+        (emp, pids, None)
+    } else {
+        workspace.write_config(config);
+        let release = ModuleRelease::start(std::slice::from_ref(&module));
+        let emp = release.start_emp(&workspace);
+        assert_eq!(emp.status("aero")["active"], false);
+        emp.change("aero", "install");
+        let pids = emp.active_processes(&module);
+        assert!(
+            release.downloads() > 0,
+            "install must download the actual package"
+        );
+        let mut config = report(&emp, "/api/config");
+        config["aero_profiles"] = pair;
+        let saved = emp.post("/api/config", &config);
+        assert_eq!(saved.status, 200, "{}", saved.text());
+        (emp, pids, Some(release))
+    };
     assert!(
         catalog(&emp)
             .iter()
@@ -135,7 +163,7 @@ fn m04_packaged_aero_hands_off_streams_attributes_usage_and_stops() {
             ("session-id", session),
         ],
         json!({"model":"aero/M04 Pair", "input":prompt,
-            "stream":true})
+            "stream":true,"reasoning":{"effort":"medium"}})
         .to_string()
         .as_bytes(),
     );
@@ -329,14 +357,28 @@ fn m04_packaged_aero_hands_off_streams_attributes_usage_and_stops() {
             .is_some_and(|slug| slug.starts_with("aero/"))
     }));
     emp.stop();
-    release
-        .finish()
-        .expect("module release server worker panicked");
+    if let Some(release) = release {
+        release
+            .finish()
+            .expect("module release server worker panicked");
+    }
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn m01_aero_callback_completes_with_public_slots_full_and_during_drain() {
+    callback_completes_with_public_slots_full_and_during_drain(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs packaged API3 Aero"]
+fn m01_packaged_api3_callback_completes_with_public_slots_full_and_during_drain() {
+    callback_completes_with_public_slots_full_and_during_drain(true);
+}
+
+#[cfg(target_os = "linux")]
+fn callback_completes_with_public_slots_full_and_during_drain(api3: bool) {
     use crate::support::{Response, SseClient};
     use emp_test_support::write_executable;
     use std::{
@@ -346,21 +388,6 @@ fn m01_aero_callback_completes_with_public_slots_full_and_during_drain() {
     };
 
     let workspace = Workspace::new();
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../modules/aero/worker.py")
-        .canonicalize()
-        .unwrap();
-    let launcher = workspace.root.join("aero-worker");
-    let pid_file = workspace.root.join("aero-pid");
-    let source = source.to_str().unwrap().replace('\'', "'\\''");
-    write_executable(
-        &launcher,
-        &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nexec python3 -B '{source}'\n",
-            pid_file.display()
-        ),
-    );
-    let module = BuiltModule::from_binary(&launcher, "aero");
     let upstream = Upstream::start();
     let public_upstream = Upstream::start();
     let public_completed = response(
@@ -403,17 +430,41 @@ fn m01_aero_callback_completes_with_public_slots_full_and_during_drain() {
         ],
         "aero_profiles": [{"id":"aero/saturation","name":"Saturation","planner":{"model":"fixture/model"},"executor":{"model":"fixture/model"}}]
     }));
-    let release = ModuleRelease::start(std::slice::from_ref(&module));
-    let emp = release.start_emp(&workspace);
-    emp.change("aero", "install");
+    let (emp, workers, release) = if api3 {
+        let emp = api3::start_aero(&workspace, true, false);
+        let module = BuiltModule::from_api3_binary(&api3::package(), "aero", version());
+        let workers = emp.active_processes(&module);
+        (emp, workers, None)
+    } else {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../modules/aero/worker.py")
+            .canonicalize()
+            .unwrap();
+        let launcher = workspace.root.join("aero-worker");
+        let pid_file = workspace.root.join("aero-pid");
+        let source = source.to_str().unwrap().replace('\'', "'\\''");
+        write_executable(
+            &launcher,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nexec python3 -B '{source}'\n",
+                pid_file.display()
+            ),
+        );
+        let module = BuiltModule::from_binary(&launcher, "aero");
+        let release = ModuleRelease::start(std::slice::from_ref(&module));
+        let emp = release.start_emp(&workspace);
+        emp.change("aero", "install");
+        assert_eq!(emp.status("aero")["active"], true);
+        let pid: u32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+        assert!(String::from_utf8_lossy(&command).contains("modules/aero/worker.py"));
+        (emp, vec![i32::try_from(pid).unwrap()], Some(release))
+    };
     assert_eq!(emp.status("aero")["active"], true);
-    let pid: u32 = std::fs::read_to_string(pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
-    assert!(String::from_utf8_lossy(&command).contains("modules/aero/worker.py"));
     let port = emp.port;
     let address = ("127.0.0.1", port);
     let public_body = json!({"model":"public/model","input":"Hold a public slot","stream":true});
@@ -574,14 +625,18 @@ fn m01_aero_callback_completes_with_public_slots_full_and_during_drain() {
         assert_eq!(upstream.next_forwarded().path, "/v1/responses");
     }
     assert_eq!(quit.join().unwrap().json(), json!({"status":"stopping"}));
-    eventually(
-        &Deadline::after(test_timeout(Duration::from_secs(5))),
-        "Aero process survived shutdown",
-        || (!std::path::Path::new(&format!("/proc/{pid}")).exists()).then_some(()),
-    );
+    for pid in workers {
+        eventually(
+            &Deadline::after(test_timeout(Duration::from_secs(5))),
+            "Aero process survived shutdown",
+            || (!std::path::Path::new(&format!("/proc/{pid}")).exists()).then_some(()),
+        );
+    }
 
     emp.stop();
-    release
-        .finish()
-        .expect("module release server worker panicked");
+    if let Some(release) = release {
+        release
+            .finish()
+            .expect("module release server worker panicked");
+    }
 }

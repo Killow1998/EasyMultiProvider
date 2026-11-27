@@ -73,13 +73,23 @@ class Cancellation:
             self._shutdown_locked()
 
 
+class CoreError(AeroError):
+    def __init__(self, status, payload):
+        error = payload["error"]
+        super().__init__(error["message"], status, error["code"])
+        self.payload = payload
+
+
 class EmpBackend:
-    def __init__(self, base_url, token, session, on_event=None, headers=None):
+    def __init__(
+        self, base_url, token, session, on_event=None, headers=None, operation=None
+    ):
         self.url = urlsplit(base_url)
         self.token = token
         self.session = session
         self.on_event = on_event
         self.headers = headers or {}
+        self.operation = operation
 
     def __call__(self, body, cancelled):
         return self.request(body, cancelled, "/responses")
@@ -106,24 +116,44 @@ class EmpBackend:
             connection.sock.settimeout(None)
             if cancelled():
                 raise AeroError("request cancelled", 499)
+            headers = {
+                **self.headers,
+                "Authorization": "Bearer " + self.token,
+                "User-Agent": "aero/0.1",
+                "X-EMP-Client": "aero",
+            }
+            if self.operation:
+                headers["x-emp-operation"] = self.operation
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+                headers["session-id"] = self.session + ":" + digest(body["model"])[:12]
             connection.request(
                 "POST",
-                self.url.path.rstrip("/") + path,
-                body=json.dumps(body, ensure_ascii=False).encode(),
-                headers={
-                    **self.headers,
-                    "Authorization": "Bearer " + self.token,
-                    "Content-Type": "application/json",
-                    "User-Agent": "aero/0.1",
-                    "X-EMP-Client": "aero",
-                    "session-id": self.session + ":" + digest(body["model"])[:12],
-                },
+                self.url.path.rstrip("/") + path if body is not None else path,
+                body=json.dumps(body, ensure_ascii=False).encode() if body is not None else None,
+                headers=headers,
             )
             response = connection.getresponse()
             if cancelled():
                 raise AeroError("request cancelled", 499)
             if response.status != 200:
                 detail = response.read(4096).decode(errors="replace")
+                if self.operation:
+                    try:
+                        payload = json.loads(detail)
+                        code = payload["error"]["code"]
+                    except (ValueError, KeyError, TypeError):
+                        pass
+                    else:
+                        if isinstance(code, str) and (
+                            code.startswith("workspace_")
+                            or code in (
+                                "aero_recursive_route",
+                                "callback_backend_unsupported",
+                                "history_reconstruction_failed",
+                            )
+                        ):
+                            raise CoreError(response.status, payload)
                 raise AeroError(f"EMP returned HTTP {response.status}: {detail}", 502)
             if "text/event-stream" not in response.getheader("Content-Type", ""):
                 final = json.load(response)
@@ -218,7 +248,7 @@ class GatewayServer(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = True
 
-    def __init__(self, address, handler):
+    def __init__(self, address, handler, endpoint=None):
         self.stop_event = threading.Event()
         self.lifecycle = threading.Condition()
         self.active_requests = 0
@@ -226,7 +256,12 @@ class GatewayServer(ThreadingHTTPServer):
         self.sockets = set()
         self.cancellations = set()
         self.threads = set()
-        super().__init__(address, handler)
+        super().__init__(address, handler, bind_and_activate=endpoint is None)
+        if endpoint is not None:
+            self.socket.close()
+            self.socket = endpoint
+            self.server_address = endpoint.getsockname()
+            self.server_name, self.server_port = self.server_address
 
     def register_cancellation(self, cancellation):
         with self.lifecycle:
@@ -344,6 +379,7 @@ def handler_for(
     token=None,
     config_path=None,
     upstream_key=None,
+    callback=None,
 ):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -359,12 +395,14 @@ def handler_for(
                 self.headers.get("Authorization", ""), "Bearer " + token
             )
 
-        def send_json(self, status, body):
+        def send_json(self, status, body, headers=()):
             payload = json.dumps(body, ensure_ascii=False).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Connection", "close")
+            for name, value in headers:
+                self.send_header(name, value)
             self.close_connection = True
             self.end_headers()
             self.wfile.write(payload)
@@ -452,7 +490,9 @@ def handler_for(
                 connection.close()
 
         def do_GET(self):
-            if self.path == "/healthz":
+            if callback is not None:
+                self.send_json(404, {"error": {"message": "not found"}})
+            elif self.path == "/healthz":
                 self.send_json(
                     200,
                     {
@@ -498,10 +538,11 @@ def handler_for(
                         "local Codex caller authentication is required", 401
                     )
                 size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 64 * 1024 * 1024:
+                body_limit = 64 * 1024 * 1024
+                if size <= 0 or (callback is None and size > body_limit):
                     raise AeroError("request body must be 1..67108864 bytes")
                 payload = self.rfile.read(size)
-                if self.path in (
+                if callback is None and self.path in (
                     "/v1/images/generations",
                     "/v1/images/edits",
                     "/v1/live",
@@ -511,33 +552,73 @@ def handler_for(
                 if self.path not in ("/v1/responses", "/v1/responses/compact"):
                     raise AeroError("Unknown inference endpoint", 404)
                 body = json.loads(payload)
-                session = (
-                    self.headers.get("session-id")
-                    or self.headers.get("session_id")
-                    or body.get("prompt_cache_key")
-                )
-                if not isinstance(session, str) or not session:
-                    raise AeroError("session_id header or prompt_cache_key is required")
-                caller = (
-                    self.headers.get("X-Aero-Caller-Id", "local")
-                    if upstream_key
-                    else "local"
-                )
+                request_id = None
+                if callback is None:
+                    session = (
+                        self.headers.get("session-id")
+                        or self.headers.get("session_id")
+                        or body.get("prompt_cache_key")
+                    )
+                    if not isinstance(session, str) or not session:
+                        raise AeroError("session_id header or prompt_cache_key is required")
+                    caller = (
+                        self.headers.get("X-Aero-Caller-Id", "local")
+                        if upstream_key
+                        else "local"
+                    )
+                    request_headers = self.headers
+                    request_config = (
+                        json.loads(config_path.read_bytes())
+                        if config_path
+                        else self.server.configuration
+                    )
+                else:
+                    context, body = body, body["body"]
+                    if size > body_limit and len(
+                        json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+                    ) > body_limit:
+                        raise AeroError("request body must be 1..67108864 bytes")
+                    request_headers = context["headers"]
+                    session = context["thread_id"]
+                    if session is None:
+                        session = next(
+                            (
+                                request_headers[name]
+                                for name in ("session-id", "session_id", "x-session-id")
+                                if name in request_headers
+                            ),
+                            body.get("prompt_cache_key"),
+                        )
+                    if not isinstance(session, str):
+                        raise AeroError(
+                            "Aero requires a stable session-id header or prompt_cache_key.",
+                            code="aero_session_required",
+                        )
+                    session = session or body.get("prompt_cache_key")
+                    if not isinstance(session, str) or not session:
+                        raise AeroError("session_id header or prompt_cache_key is required")
+                    caller = context["caller_id"]
+                    request_id = context["request_id"]
+                    profile = next(
+                        profile
+                        for profile in context["settings"]
+                        if profile["id"] == context["route_id"]
+                    )
+                    request_config = {
+                        "upstream": callback[0],
+                        "models": {body["model"]: profile},
+                    }
                 scope = [session, body.get("model")]
                 if caller != "local":
                     scope.insert(0, caller)
                 key = digest(scope)
 
                 def observe(event):
-                    logger.info(
-                        json.dumps({"session": key[:12], **event}, ensure_ascii=False)
-                    )
+                    fields = {"session": key[:12], **event}
+                    if request_id:
+                        fields["request_id"] = request_id
+                    logger.info(json.dumps(fields, ensure_ascii=False))
 
-                request_config = (
-                    json.loads(config_path.read_bytes())
-                    if config_path
-                    else self.server.configuration
-                )
                 items = body.get("input", [])
                 compact = self.path.endswith("/compact") or (
                     isinstance(items, list)
@@ -552,12 +633,14 @@ def handler_for(
                     if backend_factory
                     else EmpBackend(
                         request_config["upstream"],
-                        self.headers.get("X-Aero-Caller-Key", upstream_key or token),
+                        callback[1]
+                        if callback
+                        else self.headers.get("X-Aero-Caller-Key", upstream_key or token),
                         session,
                         events.upstream if events and not compact else None,
                         {
                             key: value
-                            for key, value in self.headers.items()
+                            for key, value in request_headers.items()
                             if key.lower()
                             in (
                                 "x-codex-turn-metadata",
@@ -567,6 +650,7 @@ def handler_for(
                                 "version",
                             )
                         },
+                        self.headers["x-emp-operation"] if callback else None,
                     )
                 )
                 engine = Engine(request_config, backend, lambda state: None)
@@ -581,25 +665,34 @@ def handler_for(
                         raise AeroError("request cancelled", 499)
                     previous = store.get(key)
                     body = expand_continuation(body, previous)
-                    if engine.needs_history(body, previous):
-                        self.send_response(409)
-                        self.send_header("X-Aero-History", "required")
-                        self.send_header("Content-Length", "0")
-                        self.send_header("Connection", "close")
-                        self.close_connection = True
-                        self.end_headers()
-                        return
-                    if events:
-                        streaming = True
-                        self.send_response(200)
-                        self.send_header("Content-Type", "text/event-stream")
-                        self.send_header("Cache-Control", "no-cache")
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        self.close_connection = True
-                        if not self.stream_write(b": aero connected\n\n", cancellation):
-                            return
                     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        if engine.needs_history(body, previous):
+                            if callback is None:
+                                self.send_response(409)
+                                self.send_header("X-Aero-History", "required")
+                                self.send_header("Content-Length", "0")
+                                self.send_header("Connection", "close")
+                                self.close_connection = True
+                                self.end_headers()
+                                return
+                            history = pool.submit(
+                                backend.request, None, cancellation, "/context/materialize"
+                            )
+                            while not concurrent.futures.wait((history,), timeout=0.05).done:
+                                if cancellation() or self.client_gone():
+                                    cancellation.cancel()
+                                    return
+                            body["_aero_visible_input"] = history.result()["input"]
+                        if events:
+                            streaming = True
+                            self.send_response(200)
+                            self.send_header("Content-Type", "text/event-stream")
+                            self.send_header("Cache-Control", "no-cache")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            self.close_connection = True
+                            if not self.stream_write(b": aero connected\n\n", cancellation):
+                                return
                         future = (
                             pool.submit(
                                 engine.compact, body, previous, cancellation, observe
@@ -687,6 +780,8 @@ def handler_for(
             payload = {
                 "error": {"type": "aero_error", "code": code, "message": str(error)}
             }
+            if isinstance(error, CoreError):
+                payload = error.payload
             if self.server.stop_event.is_set():
                 return
             try:
@@ -696,7 +791,11 @@ def handler_for(
                         "response": {
                             "id": "resp_aero_failed",
                             "status": "failed",
-                            "error": {"code": code, "message": str(error)},
+                            "error": (
+                                error.payload["error"]
+                                if isinstance(error, CoreError)
+                                else {"code": code, "message": str(error)}
+                            ),
                         },
                     }
                     self.wfile.write(
@@ -708,7 +807,12 @@ def handler_for(
                     )
                     self.wfile.flush()
                 else:
-                    self.send_json(status, payload)
+                    headers = (
+                        (("X-Aero-History", "failed"),)
+                        if code == "history_reconstruction_failed"
+                        else ()
+                    )
+                    self.send_json(status, payload, headers)
             except OSError:
                 self.close_connection = True
 
@@ -723,6 +827,8 @@ def create_server(
     token=None,
     config_path=None,
     upstream_key=None,
+    endpoint=None,
+    callback=None,
 ):
     store = Store(directory)
     logger = logging.getLogger("aero." + str(directory))
@@ -740,8 +846,9 @@ def create_server(
     server = GatewayServer(
         ("127.0.0.1", port),
         handler_for(
-            config, store, logger, backend_factory, token, config_path, upstream_key
+            config, store, logger, backend_factory, token, config_path, upstream_key, callback
         ),
+        endpoint=endpoint,
     )
     server.configuration = config
     return server, store

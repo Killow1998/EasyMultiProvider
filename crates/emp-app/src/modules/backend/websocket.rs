@@ -27,9 +27,19 @@ pub(in crate::modules) async fn relay_response(
         let error = match result {
             DisconnectRace::Ready(Ok(bytes)) => serde_json::from_slice::<Value>(&bytes).ok(),
             DisconnectRace::Ready(Err(_)) => None,
+            DisconnectRace::Disconnected if monitor.generation_disconnected() => None,
             DisconnectRace::Disconnected => return TurnResult::Closed,
         };
         let error = error.as_ref().and_then(|value| value.get("error"));
+        if let Some(error) = error.filter(|error| error["code"] == "history_reconstruction_failed")
+            && let Some(reason) = error["reason"].as_str()
+        {
+            let event = crate::api::history_stream_error(
+                &emp_context::HistoryError::new(reason),
+                websocket.observation,
+            );
+            return send(websocket, &event).await;
+        }
         let code = error
             .and_then(|value| value["code"].as_str())
             .unwrap_or(rejected.0);
@@ -42,6 +52,7 @@ pub(in crate::modules) async fn relay_response(
     let mut response_id = None;
     loop {
         let events = match await_module(state, monitor, response.next_chunk()).await {
+            DisconnectRace::Disconnected if monitor.generation_disconnected() => break,
             DisconnectRace::Disconnected => {
                 return if websocket.interrupted() {
                     TurnResult::Finished

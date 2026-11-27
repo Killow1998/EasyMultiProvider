@@ -208,16 +208,18 @@ impl<'a> BodyOutput<'a> {
         }
     }
 
+    pub(crate) fn take_business(&mut self) -> BusinessToken {
+        let Some(ResponseWork::Request(business)) = self.work.take() else {
+            unreachable!("an inference request delegates once");
+        };
+        business
+    }
+
     pub(crate) fn delegate(
         &mut self,
         delegate: impl FnOnce(&mut dyn FnMut() -> CallParent) -> Option<Call>,
     ) -> Option<String> {
-        let call = delegate(&mut || {
-            let Some(ResponseWork::Request(business)) = self.work.take() else {
-                unreachable!("an inference request delegates once");
-            };
-            CallParent::Request(business)
-        })?;
+        let call = delegate(&mut || CallParent::Request(self.take_business()))?;
         let key = call.key.clone();
         self.work = Some(ResponseWork::Delegated(call));
         Some(key)

@@ -25,7 +25,7 @@ use emp_state::{config::LearnedProtocol, observed_at_now};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub(super) fn recursive_callback() -> InferenceOutcome {
+pub(crate) fn recursive_callback() -> InferenceOutcome {
     HttpReply::error(
         403,
         "An Aero role must use an EMP model source.",
@@ -50,15 +50,8 @@ pub(crate) fn execute<'a>(
     state: &'a ServerState,
     observation: &mut RequestObservation,
 ) -> InferenceOutcome {
-    observation.body(
-        body.get("reasoning"),
-        body.get("input"),
-        body.get("client_metadata"),
-        body.get("stream"),
-    );
     let incoming = request.incoming();
     let incoming = observation.headers(incoming);
-    observation.phase(Phase::ResolveRoute);
     if let Some(aero) = crate::modules::aero_callback(state).route(&body) {
         if downstream.callback_cancel().is_some() {
             return recursive_callback();

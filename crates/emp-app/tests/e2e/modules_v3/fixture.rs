@@ -233,6 +233,7 @@ fn child_process() {
         let aggregate = mode.starts_with("aggregate-");
         let decision = mode.starts_with("decision-");
         let gateway = mode.starts_with("gateway-");
+        let history_backend = mode == "history-backend";
         let mut manifest = json!({
             "id":if mode == "wrong-id" { "wrong-id" } else { &id },
             "module_version":VERSION,"host_api":{"major":3,"min_minor":0},
@@ -245,6 +246,13 @@ fn child_process() {
                 {"type":"http_route","id":"callback","method":"POST","path":"/callback","auth":"local_proxy"}
             ]) }
         });
+        if history_backend {
+            manifest["contributions"].as_array_mut().unwrap().extend([
+                json!({"type":"catalog"}),
+                json!({"type":"hook","phase":"project_catalog"}),
+                json!({"type":"inference_backend","id":"history","responses":"/inference","compact":"/inference"}),
+            ]);
+        }
         if matches!(mode.as_str(), "decision-panel" | "decision-empty-panel") {
             manifest["contributions"].as_array_mut().unwrap().push(json!({
                 "type":"panel","id":"decision","entry":"decision-settings.js","revision":VERSION
@@ -278,8 +286,23 @@ fn child_process() {
         }
         let mut tasks = JoinSet::new();
         let initialize = Arc::new(initialize);
-        let mut eof = (id == "aero").then(|| {
-            tokio::task::spawn_blocking(move || assert!(read_control(&mut input).is_none()))
+        let mut eof = (id == "aero" || history_backend).then(|| {
+            tokio::task::spawn_blocking(move || {
+                if !history_backend {
+                    assert!(read_control(&mut input).is_none());
+                    return;
+                }
+                while let Some(request) = read_control(&mut input) {
+                    assert_eq!(request["method"], HookPhase::ProjectCatalog.method());
+                    write_control(&mut output, &request["id"], json!({"status":"claimed","value":{
+                        "hide":[],
+                        "add":[{
+                            "id":"fixture-history/model","owner":id,"model":{"display_name":"Fixture history"},
+                            "family_id":"fixture-history","source_ids":["responses/model"],"backend_route_id":"history/snapshot"
+                        }],
+                    }}));
+                }
+            })
         });
         loop {
             tokio::select! {
@@ -533,6 +556,7 @@ async fn serve(mut client: Socket, initialize: Arc<Initialize>, control: std::ne
     let mut target = String::new();
     let mut authorization = String::new();
     let mut operation = String::new();
+    let mut length = 0;
     let mut read = tokio::io::BufReader::new(&mut client);
     read.read_line(&mut target).await.unwrap();
     loop {
@@ -548,6 +572,8 @@ async fn serve(mut client: Socket, initialize: Arc<Initialize>, control: std::ne
                 authorization = value.trim().to_owned();
             } else if key.eq_ignore_ascii_case(OPERATION_HEADER) {
                 operation = value.trim().to_owned();
+            } else if key.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
             }
         }
     }
@@ -556,6 +582,10 @@ async fn serve(mut client: Socket, initialize: Arc<Initialize>, control: std::ne
         format!("Bearer {}", initialize.module_bearer)
     );
     let target = target.split_whitespace().nth(1).unwrap();
+    if target == "/inference" {
+        let mut body = vec![0; length];
+        read.read_exact(&mut body).await.unwrap();
+    }
     if target == "/probe" {
         let _ = client
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nAPI3")
@@ -576,6 +606,9 @@ async fn serve(mut client: Socket, initialize: Arc<Initialize>, control: std::ne
                 output.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nf\r\ndata: \"first\"\n\n\r\n").await?;
                 assert_eq!(side.read_u8().await?, b'f');
                 output.write_all(b"e\r\ndata: \"tail\"\n\n\r\n0\r\n\r\n").await?;
+            } else if target == "/inference" {
+                assert_eq!(side.read_u8().await?, b'f');
+                output.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await?;
             } else {
                 assert_eq!(side.read_u8().await?, b'c');
                 let port = initialize.callback_port.unwrap().get();

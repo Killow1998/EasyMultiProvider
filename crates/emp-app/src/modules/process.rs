@@ -82,6 +82,15 @@ impl ValidatedManifest {
                             auth,
                         }
                     }
+                    Contribution::InferenceBackend {
+                        id,
+                        responses,
+                        compact,
+                    } => Contribution::InferenceBackend {
+                        id,
+                        responses,
+                        compact,
+                    },
                     Contribution::Hook { phase } => Contribution::Hook { phase },
                     Contribution::AggregatePlan {} => Contribution::AggregatePlan {},
                     Contribution::DecisionPlan {} => Contribution::DecisionPlan {},
