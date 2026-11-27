@@ -1,7 +1,7 @@
 mod aggregate;
 mod backend;
 pub(crate) mod callbacks;
-mod catalog_hook;
+pub(crate) mod catalog_hook;
 pub(crate) mod decision;
 pub(crate) mod gateway;
 pub(crate) mod gateway_http;
@@ -13,7 +13,7 @@ pub(crate) mod hooks;
 pub(crate) mod host;
 pub(crate) mod identity;
 mod legacy_v2;
-mod planner;
+pub(crate) mod planner;
 pub mod process;
 pub mod registry;
 mod team;

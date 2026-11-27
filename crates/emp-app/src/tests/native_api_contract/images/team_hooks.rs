@@ -4,6 +4,7 @@ use emp_modules::manifest::HookPhase;
 
 mod catalog;
 mod completion;
+mod settings;
 
 const SHARED: &str = "team-1234567890abcdef1234567890abcdef";
 

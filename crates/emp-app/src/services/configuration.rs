@@ -59,6 +59,7 @@ pub(crate) fn fixture_native_catalog_path(config: &Path) -> PathBuf {
 
 pub(crate) enum ChangeError {
     Invalid(String),
+    Conflict(String),
     Unavailable,
 }
 

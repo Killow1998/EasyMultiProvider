@@ -74,6 +74,13 @@ fn selected_client_view(state: &ServerState, config: &Value, server: Value) -> V
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn server_catalog(state: &ServerState, config: &Value) -> Value {
+    server_catalog_with_routes(state, config).0
+}
+
+pub(crate) fn server_catalog_with_routes(
+    state: &ServerState,
+    config: &Value,
+) -> (Value, crate::modules::catalog_hook::CatalogDelta) {
     let policy = crate::modules::legacy_policy(state);
     policy.project_catalog(config, |mut effective, origins| {
         let mut catalog = CatalogSources::load(state, &mut effective).merged(&effective, origins);

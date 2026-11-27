@@ -63,7 +63,7 @@ fn packaged_api3_cold_start_and_disable() {
             .iter()
             .any(|model| model["slug"] == "responses/model")
     );
-    assert!(!models.iter().any(|model| model["slug"] == "aero/Cold"));
+    assert!(models.iter().any(|model| model["slug"] == "aero/Cold"));
 
     emp.change("aero", "disable");
     assert_eq!(emp.status("aero")["active"], false);
@@ -72,6 +72,156 @@ fn packaged_api3_cold_start_and_disable() {
         emp.assert_gone(pid);
     }
     emp.stop();
+}
+
+#[test]
+#[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
+fn packaged_settings_and_catalog_agree_with_api2() {
+    let upstream = Upstream::start();
+    let api2 = BuiltModule::from_binary(
+        &PathBuf::from(std::env::var_os("EMP_E2E_AERO_PACKAGE").unwrap()),
+        "aero",
+    );
+    let api3 = BuiltModule::from_api3_binary(&package(), "aero", super::version());
+    let start = |module: &BuiltModule, v3| {
+        let workspace = Workspace::with_routes(&upstream);
+        let mut config: Value =
+            serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
+        config["models"][0]["context_window"] = json!(64000);
+        config["models"][0]["input_modalities"] = json!(["text"]);
+        config["models"][2]["input_modalities"] = json!(["text", "image"]);
+        config["models"].as_array_mut().unwrap().push(json!({
+            "id":"aero/early","provider":"test","upstream_id":"upstream-model",
+            "context_window":256000,"enabled":true,
+        }));
+        config["aero_profiles"] = json!([{"id":"aero/pair","name":"配对 %",
+            "route_names":["aero/早先"],
+            "planner":{"model":"responses/model","effort":"low"},"executor":{"model":"test/model"}}]);
+        workspace.write_config(config);
+        let directory = workspace.root.join("state/modules");
+        fs::create_dir_all(&directory).unwrap();
+        let artifact = module.stage(&directory);
+        let install = if v3 {
+            json!({"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}})
+        } else {
+            json!({"enabled":true,"versions":{},"artifact":artifact})
+        };
+        fs::write(
+            directory.join("modules.json"),
+            json!({"aero":install}).to_string(),
+        )
+        .unwrap();
+        let mut command = workspace.command();
+        command.args(workspace.serve_arguments());
+        let emp = ModuleEmp::spawn(&workspace, command);
+        (workspace, emp)
+    };
+    let (old_home, old) = start(&api2, false);
+    let (new_home, new) = start(&api3, true);
+
+    let catalog_views = |workspace: &Path, emp: &ModuleEmp| {
+        let rich = emp.get("/v1/models?client_version=0.169.0");
+        assert_eq!(rich.status, 200, "{}", rich.text());
+        let plain = super::report(emp, "/v1/models");
+        let public = super::report(emp, "/api/config");
+        let published = emp.post("/api/catalog/refresh", &json!({}));
+        assert_eq!(published.status, 200, "{}", published.text());
+        let catalog_path = emp_state::generated_catalog_path(Some(workspace));
+        (
+            rich.json(),
+            rich.header("etag").unwrap().to_owned(),
+            plain,
+            public["catalog_models"].clone(),
+            public["catalog_families"].clone(),
+            serde_json::from_slice::<Value>(&fs::read(catalog_path).unwrap()).unwrap(),
+        )
+    };
+    assert_eq!(
+        catalog_views(&old_home.codex_home, &old),
+        catalog_views(&new_home.codex_home, &new)
+    );
+    let current = "aero/配对 %";
+    let encoded = emp_state::config::client_model_id(current);
+    for name in [current, encoded.as_ref(), "aero/早先"] {
+        let path = emp_state::config::client_model_id(name).replace(' ', "%20");
+        let model = new.get(&format!("/v1/models/{path}"));
+        assert_eq!(model.status, 200, "{name}: {}", model.text());
+        assert_eq!(model.json()["id"], name);
+    }
+
+    let panel_revision = new.status("aero")["active_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let panel = new.get(&format!("/assets/module-aero.js?revision={panel_revision}"));
+    assert_eq!(panel.status, 200, "{}", panel.text());
+    assert!(
+        panel
+            .header("content-type")
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+
+    let path = "/api/config";
+    let mut public = super::report(&new, path);
+    let mut legacy = super::report(&old, path);
+    let mut renamed = public["aero_profiles"].clone();
+    renamed[0]["name"] = json!("  更名  ");
+    renamed[0]["route_names"] = json!(["aero/supplied"]);
+    legacy["aero_profiles"] = renamed.clone();
+    let legacy_saved = old.post(path, &legacy);
+    assert_eq!(legacy_saved.status, 200, "{}", legacy_saved.text());
+    public["aero_profiles"] = renamed;
+    let saved = new.post(path, &public);
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    let second = saved.json();
+    assert_eq!(second["aero_profiles"][0]["name"], "更名");
+    assert_eq!(
+        second["aero_profiles"][0]["route_names"],
+        json!(["aero/早先", current])
+    );
+    let on_disk = |home: &Workspace| {
+        let config = fs::read_to_string(&home.config_path).unwrap();
+        let (_, section) = config.split_once("\n  \"aero_profiles\": ").unwrap();
+        section.split("\n  \"").next().unwrap().to_owned()
+    };
+    assert_eq!(on_disk(&old_home), on_disk(&new_home));
+    assert_eq!(
+        catalog_views(&old_home.codex_home, &old),
+        catalog_views(&new_home.codex_home, &new)
+    );
+    let old_name = new.get(&format!("/v1/models/{}", encoded.replace(' ', "%20")));
+    assert_eq!(old_name.status, 200, "{}", old_name.text());
+
+    let before = fs::read(&new_home.config_path).unwrap();
+    public = second;
+    let profiles = public["aero_profiles"].clone();
+    public["aero_profiles"][0]["executor"]["model"] = json!("aero/early");
+    let rejected = new.post(path, &public);
+    assert_eq!(rejected.status, 400, "{}", rejected.text());
+    assert_eq!(rejected.json()["error"]["message"], "aero.choose_models");
+    public["aero_profiles"][0]["executor"]["model"] = json!("missing/role");
+    let unavailable = new.post(path, &public);
+    assert_eq!(unavailable.status, 400, "{}", unavailable.text());
+    assert_eq!(unavailable.json()["error"]["message"], "aero.choose_models");
+    public["aero_profiles"] = json!([profiles[0], profiles[0]]);
+    let duplicate = new.post("/api/config", &public);
+    assert_eq!(duplicate.status, 400, "{}", duplicate.text());
+    assert_eq!(duplicate.json()["error"]["message"], "aero.duplicate_name");
+    assert_eq!(fs::read(&new_home.config_path).unwrap(), before);
+
+    public["aero_profiles"] = profiles;
+    public["aero_profiles"][0]["name"] = json!("兼容入口");
+    public["catalog_show_context"] = json!(false);
+    let full = new.post("/api/config", &public);
+    assert_eq!(full.status, 200, "{}", full.text());
+    assert_eq!(full.json()["catalog_show_context"], false);
+    assert_eq!(
+        super::report(&new, path)["aero_profiles"][0]["name"],
+        "兼容入口"
+    );
+    old.stop();
+    new.stop();
 }
 
 #[test]
@@ -159,7 +309,11 @@ fn initialize(peer: &Peer, state_dir: &Path, deadline: &Deadline) -> SocketAddr 
     let initialized: Initialized = serde_json::from_value(result).unwrap();
     assert_eq!(initialized.manifest.id, "aero");
     assert_eq!(initialized.manifest.module_version, super::version());
-    assert!(initialized.manifest.contributions.is_empty());
+    assert!(initialized.manifest.contributions.contains(
+        &emp_modules::manifest::Contribution::SettingsSection {
+            section: emp_modules::manifest::SettingsSection::AeroProfiles
+        }
+    ));
     ([127, 0, 0, 1], initialized.data_port.unwrap().get()).into()
 }
 

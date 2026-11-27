@@ -100,6 +100,12 @@ impl HookOperation {
             .any(|module| module.hooks.contains(&phase))
     }
 
+    pub(super) fn projects_ordinary_catalog(&self) -> bool {
+        self.modules.iter().any(|module| {
+            module.settings.is_none() && module.hooks.contains(&HookPhase::ProjectCatalog)
+        })
+    }
+
     pub(super) fn module(&self, id: &str) -> Option<&ActiveModule> {
         self.modules
             .iter()
@@ -145,13 +151,25 @@ impl HookOperation {
         deadline: Option<Instant>,
         caller: Option<&str>,
     ) -> Result<Option<R>, ()> {
-        self.dispatch_hooks(phase, input, claim, (deadline, caller), false)
+        let mut prepare = Some(input);
+        let value = std::cell::OnceCell::new();
+        self.dispatch_hooks(
+            phase,
+            |_| {
+                value
+                    .get_or_init(|| prepare.take().expect("hook input")())
+                    .clone()
+            },
+            claim,
+            (deadline, caller),
+            false,
+        )
     }
 
     pub(super) fn collect<T: DeserializeOwned>(
         &self,
         phase: HookPhase,
-        input: impl FnOnce() -> Value,
+        input: impl FnMut(&ActiveModule) -> Value,
         mut accept: impl FnMut(&ActiveModule, T) -> Result<(), ()>,
     ) {
         let _ = self.dispatch_hooks::<T, ()>(
@@ -166,23 +184,23 @@ impl HookOperation {
     fn dispatch_hooks<T: DeserializeOwned, R>(
         &self,
         phase: HookPhase,
-        input: impl FnOnce() -> Value,
+        mut input: impl FnMut(&ActiveModule) -> Value,
         mut claim: impl FnMut(&ActiveModule, T) -> Result<Option<R>, ()>,
         (deadline, caller): (Option<Instant>, Option<&str>),
         collect: bool,
     ) -> Result<Option<R>, ()> {
         let deadline = self.deadline.into_iter().chain(deadline).min();
         let start = Instant::now();
-        let mut input = Some(input);
-        let mut params = Value::Null;
-        for module in self
+        let mut modules: Vec<_> = self
             .modules
             .iter()
             .filter(|module| module.hooks.contains(&phase))
-        {
-            if let Some(input) = input.take() {
-                params = json!({"operation_id":self.id, "caller_id":caller, "input":input()});
-            }
+            .collect();
+        if collect {
+            modules.sort_by_key(|module| module.settings.is_none());
+        }
+        for module in modules {
+            let params = json!({"operation_id":self.id, "caller_id":caller, "input":input(module)});
             let local = start + phase.local_budget();
             let deadline = std::iter::once(local)
                 .chain(self.deadline)
@@ -191,7 +209,7 @@ impl HookOperation {
             let result = if phase == HookPhase::CallFinished {
                 module
                     .connection
-                    .notify(phase.method(), params.clone())
+                    .notify(phase.method(), params)
                     .map(|()| None)
                     .map_err(Failure::from)
             } else {
@@ -207,9 +225,7 @@ impl HookOperation {
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         return Err(Failure::Timeout);
                     }
-                    let prepared = module
-                        .connection
-                        .prepare_request(phase.method(), params.clone())?;
+                    let prepared = module.connection.prepare_request(phase.method(), params)?;
                     let mut cancellation = self.cancellation.lock().expect("hook cancellation");
                     if cancellation.cancelled {
                         return Err(Failure::Cancelled);

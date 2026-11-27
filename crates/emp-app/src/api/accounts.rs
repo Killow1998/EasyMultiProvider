@@ -113,6 +113,7 @@ impl AccountWrite {
                 return match settings::update(id, state, &Value::Object(body)) {
                     Ok(()) => super::catalog::read_configuration(state),
                     Err(ChangeError::Invalid(message)) => JsonReply::error(400, &message, None),
+                    Err(ChangeError::Conflict(message)) => JsonReply::error(409, &message, None),
                     Err(ChangeError::Unavailable) => EntryError::internal().reply(),
                 };
             }

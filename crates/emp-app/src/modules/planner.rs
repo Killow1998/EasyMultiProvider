@@ -56,7 +56,7 @@ impl Planner {
 
 const PLAN_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) fn call<T: DeserializeOwned>(
+pub(crate) fn call<T: DeserializeOwned>(
     peer: &PeerHandle,
     method: &str,
     input: impl Serialize,

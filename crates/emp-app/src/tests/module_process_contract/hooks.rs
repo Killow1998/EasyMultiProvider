@@ -128,6 +128,20 @@ pub(super) fn child(output: File) {
             Ok(json!({"Ok":{"candidate_ids":[id],"rotate":false}}))
         });
     }
+    let normalize = emp_modules::manifest::settings::NORMALIZE;
+    if behaviors[normalize] == "host_reply" {
+        handlers.register(normalize, move |params, _, peer| {
+            peer.call(
+                HOST_HOOK,
+                json!({"method":normalize,"params":params}),
+                budget(),
+            )
+            .map_err(|error| match error {
+                CallError::Remote(error) => error,
+                _ => panic!("{error}"),
+            })
+        });
+    }
     handlers.register("module.initialize", move |_, _, _| {
         Ok(json!({"manifest": manifest}))
     });

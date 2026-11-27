@@ -4,7 +4,7 @@ use crate::{
 use emp_modules::Module;
 use emp_modules::{
     handshake::{INITIALIZE, Initialize, Initialized},
-    manifest::{ApiRequirement, HOST_API_V3},
+    manifest::{ApiRequirement, Contribution, HOST_API_V3, HookPhase, SettingsSection},
     peer::{Handlers, Peer, Side},
 };
 use emp_updater::worker::{MACOS_BUNDLE_BINARY, MACOS_LEGACY_BINARY};
@@ -296,6 +296,20 @@ fn probe_aero_api3(executable: &Path) -> Result {
         manifest,
         data_port,
     } = serde_json::from_value(reply).map_err(|cause| error(&cause))?;
+    let expected = [
+        Contribution::Catalog,
+        Contribution::Hook {
+            phase: HookPhase::ProjectCatalog,
+        },
+        Contribution::SettingsSection {
+            section: SettingsSection::AeroProfiles,
+        },
+        Contribution::Panel {
+            id: "settings".into(),
+            entry: "aero-settings.js".into(),
+            revision: Module::Aero.version().into(),
+        },
+    ];
     if manifest.id != Module::Aero.id()
         || manifest.module_version != Module::Aero.version()
         || manifest.host_api
@@ -303,7 +317,11 @@ fn probe_aero_api3(executable: &Path) -> Result {
                 major: 3,
                 min_minor: 0,
             })
-        || !manifest.contributions.is_empty()
+        || manifest.contributions.len() != expected.len()
+        || !expected
+            .iter()
+            .all(|entry| manifest.contributions.contains(entry))
+        || manifest.validate(HOST_API_V3).is_err()
     {
         return Err(error(&"invalid Aero API3 package manifest"));
     }

@@ -1,4 +1,5 @@
 use super::{super::runtime::V2Handle, profile as route_profile, route_name};
+use emp_modules::manifest::catalog::ManagedRoute;
 use serde_json::{Value, json};
 
 fn role_models<'a>(profile: &Value, models: &'a Value, key: &str) -> Option<[&'a Value; 2]> {
@@ -95,26 +96,21 @@ pub(in crate::modules::legacy_v2) fn augment_public(
             .min()
             .unwrap_or(128000);
         let name = format!("aero · {}", profile["name"].as_str().expect("profile name"));
-        public["catalog_models"]
-            .as_array_mut()
-            .expect("model views")
-            .push(json!({
-                "id":route,"family_id":profile["id"],"source_id":profile["id"],"source_type":"aero",
-                "display_name":name,"default_display_name":name,
-                "context_window":window,"reasoning_levels":[],"family_verified":true,
-            "ultra_reasoning_levels":[],"ultra_default_effort":null,
-            }));
-        public["catalog_families"].as_array_mut().expect("family views").push(json!({
-            "id":profile["id"],"display_name":name,"default_display_name":name,
-            "context_window":window,"routes":[{"id":route,"source_id":profile["id"],"source_type":"aero",
-                "sources":[profile["planner"]["model"], profile["executor"]["model"]]}],
-            "presentation":{"catalog_alias":"","show_context":true,"reasoning_summary":"auto"},
-        }));
+        crate::modules::catalog_hook::append_managed_route(
+            public,
+            "aero",
+            profile["id"].as_str().expect("profile ID"),
+            &route,
+            &ManagedRoute {
+                display_name: name,
+                context_window: window,
+            },
+            json!([profile["planner"]["model"], profile["executor"]["model"]]),
+        );
     }
 }
 
 pub(in crate::modules::legacy_v2) fn validate_update(
-    _worker: &V2Handle,
     previous: &Value,
     updated: &Value,
     read_catalog: impl FnOnce() -> Value,

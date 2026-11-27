@@ -227,6 +227,7 @@ pub struct ActiveModule {
     installed: Option<InstalledV3>,
     pub hooks: BTreeSet<HookPhase>,
     pub catalog: bool,
+    pub(crate) settings: Option<emp_modules::manifest::SettingsSection>,
     pub(super) has_plan: bool,
     pub panels: BTreeMap<String, Panel>,
     pub(crate) routes: BTreeMap<String, BTreeMap<String, HttpRoute>>,
@@ -300,6 +301,7 @@ impl ActiveModule {
             installed: None,
             hooks: BTreeSet::new(),
             catalog: false,
+            settings: None,
             has_plan,
             panels: BTreeMap::new(),
             routes: BTreeMap::new(),
@@ -339,6 +341,9 @@ impl ActiveModule {
                 | Contribution::DecisionPlan {}
                 | Contribution::GatewayPlan {} => {}
                 Contribution::Catalog => module.catalog = true,
+                Contribution::SettingsSection { section } => {
+                    module.settings = Some(section);
+                }
                 Contribution::Panel {
                     id,
                     entry,
@@ -422,6 +427,19 @@ impl ModuleRegistry {
                 Ok(result)
             })
         }
+    }
+
+    pub(crate) fn with_aero_generation<T>(
+        &self,
+        generation: u64,
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let slot = self.official(Module::Aero).lock().ok()?;
+        let active = slot
+            .dispatching()
+            .filter(|active| active.generation == generation)?;
+        let disconnected = active.disconnected.borrow();
+        (!*disconnected).then(commit)
     }
 
     pub(crate) fn official(&self, module: Module) -> &Mutex<Slot> {

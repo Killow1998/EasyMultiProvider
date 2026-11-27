@@ -1,6 +1,11 @@
 use super::{ChangeError, CommittedChange, ConfigurationEdit, after_commit};
-use crate::app::ServerState;
 use crate::services::catalog::validate_update;
+use crate::{app::ServerState, modules::planner};
+use emp_modules::{
+    handshake::AERO_ID,
+    manifest::settings::{NORMALIZE, NormalizeSettings, NormalizedSettings},
+    peer::CallError,
+};
 use emp_state::{canonicalize_private_paths, config::merge_web_update_with_registry};
 use serde_json::Value;
 
@@ -14,92 +19,93 @@ pub(crate) fn update(
         request_id,
         "configuration_update",
         |receipt| {
-            let _operation = state
-                .backend
-                .integration
-                .manager
-                .operation_lock()
-                .map_err(|_| ChangeError::Unavailable)?;
-            let current = state
-                .backend
-                .configuration
-                .edit()
-                .map_err(|_| ChangeError::Unavailable)?;
-            let mut updated = merge_web_update_with_registry(
-                &current,
-                incoming,
-                state.backend.configuration.official_models,
-            )
-            .map_err(ChangeError::invalid)?;
-            emp_state::config::validate_service_names(&current, &updated)
-                .map_err(ChangeError::invalid)?;
-            canonicalize_private_paths(&mut updated, &state.backend.configuration.config_path)
-                .map_err(ChangeError::invalid)?;
-            let team = crate::modules::legacy_policy(state);
-            let validate = |before: &Value| {
-                validate_update(state, &updated, before).map_err(ChangeError::invalid)?;
-                team.validate_aero_update(before, &updated)
-                    .map_err(ChangeError::invalid)
-            };
-            let (mut current, validated) = team.prepare_projection(
-                current,
-                || {
-                    state
-                        .backend
-                        .configuration
-                        .edit()
-                        .map_err(|_| ChangeError::Unavailable)
-                },
-                ChangeError::Unavailable,
-                validate,
-            )?;
-            let before = current.clone();
-            if validated.is_none() {
-                validate(&before)?;
-            }
-            let preferences = &state.backend.integration.preferences;
-            let preferences_changed = (before["background_compaction"]
-                != updated["background_compaction"]
-                || before["memory_model"] != updated["memory_model"]
-                || before["memory_extraction_model"] != updated["memory_extraction_model"])
-                && state
+            let configuration = &state.backend.configuration;
+            let registry = &state.backend.modules.registry;
+            let lock_operation = || {
+                state
                     .backend
                     .integration
-                    .owned
-                    .load(std::sync::atomic::Ordering::Acquire);
-            if preferences_changed {
-                let applied = preferences.apply(
-                    updated["background_compaction"].as_bool(),
-                    updated["memory_extraction_model"]
-                        .as_str()
-                        .unwrap_or_default(),
-                    updated["memory_model"].as_str().unwrap_or_default(),
-                );
-                if let Err(error) = applied {
-                    let _ = preferences.rollback(
-                        before["background_compaction"].as_bool(),
-                        before["memory_extraction_model"]
-                            .as_str()
-                            .unwrap_or_default(),
-                        before["memory_model"].as_str().unwrap_or_default(),
-                    );
-                    return Err(ChangeError::invalid(error));
+                    .manager
+                    .operation_lock()
+                    .map_err(|_| ChangeError::Unavailable)
+            };
+            let edit = || configuration.edit().map_err(|_| ChangeError::Unavailable);
+            let mut operation = Some(lock_operation()?);
+            let current = edit()?;
+            let active = registry.get(AERO_ID);
+            let mut ordinary = incoming.clone();
+            let normalize = active.as_ref().and_then(|module| {
+                let key = module.settings?.key();
+                let proposed = ordinary.as_object_mut()?.remove(key)?;
+                (proposed != current[key]).then_some((module, key, proposed))
+            });
+            let mut updated =
+                merge_web_update_with_registry(&current, &ordinary, configuration.official_models)
+                    .map_err(ChangeError::invalid)?;
+            emp_state::config::validate_service_names(&current, &updated)
+                .map_err(ChangeError::invalid)?;
+            canonicalize_private_paths(&mut updated, &configuration.config_path)
+                .map_err(ChangeError::invalid)?;
+
+            let policy = crate::modules::legacy_policy(state);
+            let before = current.clone();
+            let generation = normalize.as_ref().map(|(module, _, _)| module.generation);
+            let version = generation
+                .map(|_| state.catalog.version().ok_or(ChangeError::Unavailable))
+                .transpose()?;
+            let validate = || {
+                if let Some((module, key, proposed)) = normalize {
+                    let params = NormalizeSettings {
+                        before: before[key].clone(),
+                        proposed,
+                    };
+                    let NormalizedSettings { value } =
+                        planner::call(&module.connection, NORMALIZE, params).map_err(|error| {
+                            match error {
+                                CallError::Remote(error) if error.code == 400 => {
+                                    ChangeError::Invalid(error.message)
+                                }
+                                _ => ChangeError::Unavailable,
+                            }
+                        })?;
+                    updated[key] = value;
                 }
-            }
-            if receipt
-                .step("commit_configuration", || current.commit(&updated))
-                .is_err()
-            {
-                if preferences_changed {
-                    let _ = preferences.rollback(
-                        before["background_compaction"].as_bool(),
-                        before["memory_extraction_model"]
-                            .as_str()
-                            .unwrap_or_default(),
-                        before["memory_model"].as_str().unwrap_or_default(),
-                    );
+                validate_update(state, &updated, &before).map_err(ChangeError::invalid)?;
+                policy
+                    .validate_aero_update(&before, &updated, generation.is_some())
+                    .map_err(ChangeError::invalid)
+            };
+            let (mut current, validated) =
+                if generation.is_some() || policy.projects_configuration() {
+                    drop(current);
+                    if generation.is_some() {
+                        drop(operation.take());
+                    }
+                    let validated = validate();
+                    if operation.is_none() {
+                        operation = Some(lock_operation()?);
+                    }
+                    (edit()?, validated)
+                } else {
+                    (current, validate())
+                };
+            let changed = *current != before;
+            let commit = || {
+                validated?;
+                commit(state, &mut current, &before, &updated, receipt)
+            };
+            if let Some(generation) = generation {
+                if changed || version != state.catalog.version() {
+                    return Err(ChangeError::Conflict("aero.settings_changed".into()));
                 }
-                return Err(ChangeError::Unavailable);
+                registry
+                    .with_aero_generation(generation, commit)
+                    .ok_or_else(|| ChangeError::Conflict("module_generation_inactive".into()))??;
+            } else {
+                if changed {
+                    return Err(ChangeError::Unavailable);
+                }
+                commit()?;
             }
             receipt.check("configuration_committed", Some(true));
             let ConfigurationEdit { current, .. } = current;
@@ -112,9 +118,63 @@ pub(crate) fn update(
                 },
             )
             .map_err(|_| ChangeError::Unavailable)?;
+            drop(operation);
             Ok(())
         },
     )
+}
+
+fn commit(
+    state: &ServerState,
+    current: &mut ConfigurationEdit<'_>,
+    before: &Value,
+    updated: &Value,
+    receipt: &mut crate::services::observation::operation::OperationObservation,
+) -> Result<(), ChangeError> {
+    let preferences = &state.backend.integration.preferences;
+    let preferences_changed = (before["background_compaction"] != updated["background_compaction"]
+        || before["memory_model"] != updated["memory_model"]
+        || before["memory_extraction_model"] != updated["memory_extraction_model"])
+        && state
+            .backend
+            .integration
+            .owned
+            .load(std::sync::atomic::Ordering::Acquire);
+    if preferences_changed {
+        let applied = preferences.apply(
+            updated["background_compaction"].as_bool(),
+            updated["memory_extraction_model"]
+                .as_str()
+                .unwrap_or_default(),
+            updated["memory_model"].as_str().unwrap_or_default(),
+        );
+        if let Err(error) = applied {
+            let _ = preferences.rollback(
+                before["background_compaction"].as_bool(),
+                before["memory_extraction_model"]
+                    .as_str()
+                    .unwrap_or_default(),
+                before["memory_model"].as_str().unwrap_or_default(),
+            );
+            return Err(ChangeError::invalid(error));
+        }
+    }
+    if receipt
+        .step("commit_configuration", || current.commit(updated))
+        .is_err()
+    {
+        if preferences_changed {
+            let _ = preferences.rollback(
+                before["background_compaction"].as_bool(),
+                before["memory_extraction_model"]
+                    .as_str()
+                    .unwrap_or_default(),
+                before["memory_model"].as_str().unwrap_or_default(),
+            );
+        }
+        return Err(ChangeError::Unavailable);
+    }
+    Ok(())
 }
 
 pub(crate) fn context_preference(

@@ -652,3 +652,74 @@ fn unsupported_catalog_addition_is_absent_from_all_views_and_etag() {
     server.shutdown().unwrap();
     drop(team);
 }
+
+#[test]
+fn hidden_executable_catalog_entries_keep_every_reserved_name() {
+    let (root, server) = image_server_with(
+        "http://127.0.0.1:1",
+        "missing-test-codex",
+        |root, config| {
+            configure(config);
+            config["aero_profiles"] = json!([{"id":FAMILY,"name":"新名",
+                "route_names":["aero/旧名"],"planner":{"model":SHARED_MODEL},
+                "executor":{"model":MODEL}}]);
+            seed_profile(
+                root,
+                json!([]),
+                json!({(SHARED):{
+                    "workspace":WORKSPACE,"share":SHARE,"version":1,
+                    "available":false,"expires_at":253402300799i64,
+                }}),
+            );
+        },
+    );
+    let names = ["aero/新名", "aero/旧名", "aero/%E6%97%A7%E5%90%8D"];
+    let aero = install_contract(
+        &server,
+        root.path(),
+        "aero",
+        1,
+        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"},
+            {"type":"settings_section","section":"aero_profiles"}]),
+        json!({(HookPhase::ProjectCatalog.method()):"host_reply"}),
+        move |request| {
+            if request["method"] != HookPhase::ProjectCatalog.method() {
+                return Ok(Value::Null);
+            }
+            let input = &request["params"]["input"];
+            assert_eq!(input["own_settings"][0]["id"], FAMILY);
+            assert!(input.get("accounts").is_none());
+            Ok(claim(json!({"hide":[],"add":[{
+                "id":names[0],"owner":"aero","model":{"display_name":"Pair","context_window":64000},
+                "family_id":FAMILY,"aliases":[names[1],names[2]],"source_ids":[SHARED_MODEL,MODEL],
+                "backend_route_id":FAMILY,
+            }]})))
+        },
+    );
+    let claim_name = Arc::new(std::sync::Mutex::new(None::<&str>));
+    let requested = claim_name.clone();
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), move |request| {
+        let input = &request["params"]["input"];
+        assert!(input.get("own_settings").is_none());
+        let add = requested.lock().unwrap().map_or_else(Vec::new, |name| {
+            vec![addition(CONTRIBUTED, "team"), addition(name, "team")]
+        });
+        Ok(claim(json!({"hide":[SHARED_MODEL],"add":add})))
+    });
+    let visible = plain_catalog(&server);
+    assert!(!contains(&visible["data"], "id", "aero/%E6%96%B0%E5%90%8D"));
+    assert!(!contains(&visible["data"], "id", SHARED_MODEL));
+    for name in names {
+        *claim_name.lock().unwrap() = Some(name);
+        let collision = plain_catalog(&server);
+        assert!(
+            !contains(&collision["data"], "id", CONTRIBUTED),
+            "{name}: {collision}"
+        );
+    }
+    *claim_name.lock().unwrap() = Some("team/free");
+    assert!(contains(&plain_catalog(&server)["data"], "id", CONTRIBUTED));
+    server.shutdown().unwrap();
+    drop(team);
+    drop(aero);
+}

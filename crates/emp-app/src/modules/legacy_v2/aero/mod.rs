@@ -167,15 +167,18 @@ pub(in crate::modules) fn profile<'a>(config: &'a Value, model: &str) -> Option<
                 .iter()
                 .any(|route| matches(route.as_str().expect("normalized aero alias")))
     })?;
+    route_available(config, model).then_some(profile)
+}
+
+pub(in crate::modules) fn route_available(config: &Value, model: &str) -> bool {
     let existing = emp_state::config::resolve_client_model(config, model);
     let existing = existing.as_deref().unwrap_or(model);
-    (matches!(
+    matches!(
         emp_domain::resolve_route_without_catalog(config, existing),
         Err(emp_domain::RouteResolutionError::UnknownModel(_))
     ) && !config["model_groups"]
         .as_array()
-        .is_some_and(|groups| groups.iter().any(|group| group["id"] == existing)))
-    .then_some(profile)
+        .is_some_and(|groups| groups.iter().any(|group| group["id"] == existing))
 }
 
 struct Relay {

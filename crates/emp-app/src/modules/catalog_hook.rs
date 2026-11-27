@@ -1,9 +1,12 @@
-use super::{hooks::HookOperation, host::TEAM, planner};
+use super::{hooks::HookOperation, host::TEAM, legacy_v2::aero, planner};
 use crate::app::ServerState;
 use emp_codex::{management_views::api_visible, merged_catalog::CatalogOrigin};
-use emp_modules::{
-    manifest::HookPhase::ProjectCatalog,
-    team_hooks::{CatalogEntry, CatalogProjection, CatalogSnapshot, CatalogSource},
+use emp_modules::manifest::{
+    HookPhase::ProjectCatalog,
+    catalog::{
+        CatalogAddition, CatalogEntry, CatalogInput, CatalogProjection, CatalogSnapshot,
+        CatalogSource, ManagedRoute,
+    },
 };
 use emp_state::config::{client_catalog, resolve_client_model};
 use serde_json::{Value, json};
@@ -26,15 +29,112 @@ pub(super) fn team_projects(operation: &HookOperation) -> bool {
         .is_some_and(|module| module.catalog && module.hooks.contains(&ProjectCatalog))
 }
 
-pub(super) fn project<'a>(
+#[derive(Default)]
+pub(crate) struct CatalogDelta {
+    hidden: BTreeSet<String>,
+    added: Vec<CatalogAddition>,
+    routes: BTreeMap<String, usize>,
+}
+
+impl CatalogDelta {
+    pub(crate) fn resolve(&self, name: &str) -> Option<&str> {
+        let entry = &self.added[*self.routes.get(name)?];
+        entry.backend_route_id.as_ref().map(|_| entry.id.as_str())
+    }
+
+    pub(super) fn apply(&self, catalog: &mut Value) {
+        let models = catalog["models"].as_array_mut().expect("catalog models");
+        models.retain(|model| {
+            model["slug"]
+                .as_str()
+                .is_none_or(|slug| !self.hidden.contains(slug))
+        });
+        models.extend(
+            self.added
+                .iter()
+                .filter_map(|entry| entry.model.clone().map(Value::Object)),
+        );
+    }
+
+    pub(super) fn apply_management(
+        &self,
+        config: &Value,
+        public: &mut Value,
+        catalog: &mut Value,
+        projected: bool,
+    ) {
+        for entry in &self.added {
+            if let (Some(family), Some(_), Some(view)) =
+                (&entry.family_id, &entry.model, &entry.management)
+            {
+                append_managed_route(
+                    public,
+                    &entry.owner,
+                    family,
+                    &entry.id,
+                    view,
+                    json!(entry.source_ids),
+                );
+            }
+        }
+        if projected {
+            self.apply(catalog);
+            let ordinary = self
+                .added
+                .iter()
+                .filter(|entry| entry.backend_route_id.is_none())
+                .filter_map(|entry| {
+                    Some((entry.owner.clone(), Value::Object(entry.model.clone()?)))
+                })
+                .collect::<Vec<_>>();
+            emp_codex::management_views::project_catalog(
+                config,
+                public,
+                catalog,
+                &self.hidden,
+                &ordinary,
+            );
+        }
+    }
+}
+
+pub(super) fn append_managed_route(
+    public: &mut Value,
+    owner: &str,
+    family: &str,
+    id: &str,
+    view: &ManagedRoute,
+    sources: Value,
+) {
+    let ManagedRoute {
+        display_name,
+        context_window,
+    } = view;
+    public["catalog_models"]
+        .as_array_mut()
+        .expect("model views")
+        .push(json!({
+            "id":id,"family_id":family,"source_id":family,"source_type":owner,
+            "display_name":display_name,"default_display_name":display_name,
+            "context_window":context_window,"reasoning_levels":[],"family_verified":true,
+            "ultra_reasoning_levels":[],"ultra_default_effort":null,
+        }));
+    public["catalog_families"].as_array_mut().expect("family views").push(json!({
+        "id":family,"display_name":display_name,"default_display_name":display_name,
+        "context_window":context_window,"routes":[{"id":id,"source_id":family,"source_type":owner,"sources":sources}],
+        "presentation":{"catalog_alias":"","show_context":true,"reasoning_summary":"auto"},
+    }));
+}
+
+pub(super) fn project(
     state: &ServerState,
     operation: &HookOperation,
-    config: &'a Value,
+    config: &Value,
     permissions: &Value,
     catalog: &Value,
     origins: &BTreeMap<String, CatalogOrigin>,
-    unavailable: impl FnOnce() -> Vec<&'a str>,
-) -> (BTreeSet<String>, Vec<(String, Value)>) {
+    management: Option<&Value>,
+) -> CatalogDelta {
     let models = catalog["models"].as_array().expect("catalog models");
     let profile = state.backend.team.profile();
     let stored = profile.snapshot().ok();
@@ -72,12 +172,8 @@ pub(super) fn project<'a>(
                 Some(CatalogOrigin::Aggregate) => (slug, CatalogSource::Aggregate),
                 None => {
                     let name = slug.strip_prefix("aero/").expect("Aero route");
-                    let profile = config["aero_profiles"]
-                        .as_array()
-                        .expect("Aero profiles")
-                        .iter()
-                        .find(|profile| profile["name"] == name)
-                        .expect("Aero route profile");
+                    let profile = config["aero_profiles"].as_array().expect("Aero profiles")
+                        .iter().find(|profile| profile["name"] == name).expect("Aero route profile");
                     (profile["id"].as_str().expect("Aero profile id"), CatalogSource::Aero)
                 }
             };
@@ -93,14 +189,30 @@ pub(super) fn project<'a>(
         .zip(client["models"].as_array().expect("client models"))
         .filter_map(|(model, client)| Some((model["slug"].as_str()?, client["slug"].as_str()?)))
         .collect();
-    let mut hidden = BTreeSet::new();
-    let mut added = Vec::new();
-    let mut contributed_ids = BTreeSet::new();
-    let mut contributed_aliases = BTreeSet::new();
+    let mut delta = CatalogDelta::default();
     let mut team_projected = false;
+    let mut aero_projected = false;
     operation.collect(
         ProjectCatalog,
-        || json!(snapshot),
+        |module| {
+            json!(CatalogInput {
+                snapshot: snapshot.clone(),
+                sources: if module.settings.is_some() {
+                    valid.iter().map(|model| {
+                        let mut source = (*model).clone();
+                        if let Some(views) = management {
+                            source["management_context_window"] = views.as_array().expect("model views")
+                                .iter().find(|view| view["id"] == model["slug"])
+                                .map_or(Value::Null, |view| view["context_window"].clone());
+                        }
+                        source
+                    }).collect()
+                } else {
+                    Vec::new()
+                },
+                own_settings: module.settings.as_ref().map(|settings| config[settings.key()].clone()),
+            })
+        },
         |module, reply: Value| {
             let CatalogProjection { hide, add } = planner::decode(reply).map_err(|_| ())?;
             let owner = module.id.as_ref();
@@ -113,57 +225,43 @@ pub(super) fn project<'a>(
                 return Err(());
             }
             let hide: BTreeSet<_> = hide.iter().map(|id| ids[id.as_str()].0).collect();
-            let mut delta_ids = BTreeSet::new();
+            let mut names = BTreeMap::new();
             let mut additions = Vec::new();
-            for entry in add {
-                if entry.owner != owner
-                    || entry.id.trim().is_empty()
-                    || ids.contains_key(entry.id.as_str())
-                    || contributed_ids.contains(&entry.id)
-                    || !delta_ids.insert(entry.id.clone())
-                {
-                    return Err(());
-                }
-                let mut model = entry.model;
-                model.insert("slug".into(), json!(entry.id));
-                additions.push(Value::Object(model));
-            }
-            let client = client_catalog(config, json!({"models":additions}));
-            let mut delta_aliases = BTreeSet::new();
-            for (model, client) in additions
-                .iter()
-                .zip(client["models"].as_array().expect("client models"))
-            {
-                let alias = client["slug"].as_str().expect("validated client slug");
-                let slug = model["slug"].as_str().expect("validated catalog slug");
-                if resolve_client_model(config, alias).is_some_and(|id| slug != id)
-                    || super::legacy_v2::aero::profile(config, alias).is_some()
-                    || (slug != alias && super::legacy_v2::aero::profile(config, slug).is_some())
-                    || contributed_aliases.contains(alias)
-                    || base_aliases.iter().any(|(slug, name)| {
-                        *name == alias && !hide.contains(slug) && !hidden.contains(*slug)
+            let occupied = |name: &str| {
+                !aero::route_available(config, name)
+                    || base_aliases.iter().any(|(slug, alias)| *slug == name || *alias == name)
+            };
+            let conflicts = |name: &str| {
+                delta.routes.contains_key(name)
+                    || base_aliases.iter().any(|(slug, alias)| {
+                        *alias == name && !hide.contains(slug) && !delta.hidden.contains(*slug)
                     })
-                    || !delta_aliases.insert(alias.to_owned())
-                {
-                    return Err(());
+            };
+            for entry in add {
+                if let Some((entry, reserved)) = validate_addition(
+                    entry, owner, config, aero_projected,
+                    |name| ids.contains_key(name), occupied, conflicts,
+                )? {
+                    let index = delta.added.len() + additions.len();
+                    for name in reserved {
+                        if names.insert(name, index).is_some() {
+                            return Err(());
+                        }
+                    }
+                    additions.push(entry);
                 }
             }
             team_projected |= owner == TEAM;
-            hidden.extend(hide.into_iter().map(str::to_owned));
-            contributed_ids.extend(delta_ids);
-            contributed_aliases.extend(delta_aliases);
-            added.extend(
-                additions
-                    .into_iter()
-                    .filter(api_visible)
-                    .map(|model| (owner.to_owned(), model)),
-            );
+            aero_projected |= module.settings.is_some();
+            delta.hidden.extend(hide.into_iter().map(str::to_owned));
+            delta.routes.extend(names);
+            delta.added.extend(additions);
             Ok(())
         },
     );
     if team_projects(operation) && !team_projected {
-        let unavailable = unavailable();
-        hidden.extend(
+        let unavailable = profile.unavailable_providers(true, config);
+        delta.hidden.extend(
             snapshot
                 .entries
                 .iter()
@@ -186,5 +284,62 @@ pub(super) fn project<'a>(
                 }),
         );
     }
-    (hidden, added)
+    for entry in &mut delta.added {
+        if entry
+            .source_ids
+            .iter()
+            .any(|id| delta.hidden.contains(id) || !ids.contains_key(id.as_str()))
+            || entry
+                .model
+                .as_ref()
+                .is_some_and(|model| !api_visible(&Value::Object(model.clone())))
+        {
+            entry.model = None;
+        }
+    }
+    delta
+}
+
+fn reserved_names(entry: &CatalogAddition, config: &Value) -> BTreeSet<String> {
+    let client = client_catalog(config, json!({"models":[{"slug":entry.id}]}));
+    let alias = client["models"][0]["slug"].as_str().expect("client slug");
+    std::iter::once(entry.id.clone())
+        .chain(std::iter::once(alias.to_owned()))
+        .chain(entry.aliases.iter().cloned())
+        .collect()
+}
+
+fn validate_addition(
+    mut entry: CatalogAddition,
+    owner: &str,
+    config: &Value,
+    aero_projected: bool,
+    source_exists: impl Fn(&str) -> bool,
+    occupied: impl Fn(&str) -> bool,
+    conflicts: impl Fn(&str) -> bool,
+) -> Result<Option<(CatalogAddition, BTreeSet<String>)>, ()> {
+    if entry.owner != owner {
+        return Err(());
+    }
+    let executable = entry.backend_route_id.is_some();
+    if executable && occupied(&entry.id) {
+        return Ok(None);
+    }
+    let mut names = reserved_names(&entry, config);
+    if executable {
+        names.retain(|name| !occupied(name));
+    }
+    if source_exists(&entry.id)
+        || names.iter().any(|name| {
+            resolve_client_model(config, name).is_some_and(|id| entry.id != id)
+                || (!executable && !aero_projected && aero::profile(config, name).is_some())
+                || conflicts(name)
+        })
+    {
+        return Err(());
+    }
+    if let Some(model) = &mut entry.model {
+        model.insert("slug".into(), json!(entry.id));
+    }
+    Ok(Some((entry, names)))
 }

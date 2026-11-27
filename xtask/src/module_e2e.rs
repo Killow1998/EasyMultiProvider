@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const MODULES: [&str; 4] = ["decision", "gateway", "aggregate", "team"];
-const USAGE: &str = "usage: cargo xtask module-e2e [--skip-aero]";
+const USAGE: &str = "usage: cargo xtask module-e2e [--skip-aero | --aero-only]";
 
 pub fn run(args: &[String]) -> Result {
-    let skip_aero = match args {
-        [] => false,
-        [flag] if flag == "--skip-aero" => true,
+    let (skip_aero, aero_only) = match args {
+        [] => (false, false),
+        [flag] if flag == "--skip-aero" => (true, false),
+        [flag] if flag == "--aero-only" => (false, true),
         _ => return Err(USAGE.into()),
     };
     if !cfg!(unix) {
@@ -78,6 +79,9 @@ pub fn run(args: &[String]) -> Result {
                 .arg("--binary")
                 .arg(api2),
         )?;
+    }
+    if aero_only {
+        return Ok(());
     }
     execute(
         Command::new("git")

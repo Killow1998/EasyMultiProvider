@@ -2,6 +2,25 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, fmt};
 
+#[path = "catalog.rs"]
+pub mod catalog;
+#[path = "settings.rs"]
+pub mod settings;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsSection {
+    AeroProfiles,
+}
+
+impl SettingsSection {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::AeroProfiles => "aero_profiles",
+        }
+    }
+}
+
 pub const HOST_API_V3: HostApi = HostApi { major: 3, minor: 0 };
 pub const READ_PANEL: &str = "module.panel.read";
 
@@ -90,6 +109,9 @@ pub enum Contribution<RouteId = String> {
     },
     #[serde(deserialize_with = "deserialize_catalog")]
     Catalog,
+    SettingsSection {
+        section: SettingsSection,
+    },
     Panel {
         id: String,
         entry: String,
@@ -160,6 +182,9 @@ pub enum ManifestError {
         required: ApiRequirement,
         host: HostApi,
     },
+    InvalidSettingsSection {
+        index: usize,
+    },
     DuplicateContributionId {
         index: usize,
         id: String,
@@ -214,6 +239,9 @@ impl fmt::Display for ManifestError {
                 "模组要求宿主 API 主版本为 {} 且次版本至少为 {}，当前为 {}.{}",
                 required.major, required.min_minor, host.major, host.minor
             ),
+            Self::InvalidSettingsSection { index } => {
+                write!(f, "贡献[{index}] 的设置段无效或重复")
+            }
             Self::DuplicateContributionId { index, id } => {
                 write!(f, "贡献[{index}] 的 ID {id:?} 已声明")
             }
@@ -331,6 +359,7 @@ impl ModuleManifest {
         let mut routes = BTreeSet::new();
         let mut hooks = BTreeSet::new();
         let mut has_catalog = false;
+        let mut has_settings = false;
         for (index, contribution) in self.contributions.iter().enumerate() {
             if let Contribution::HttpRoute { id, .. } | Contribution::Panel { id, .. } =
                 contribution
@@ -398,6 +427,12 @@ impl ModuleManifest {
                         errors.push(ManifestError::DuplicateCatalog { index });
                     }
                     has_catalog = true;
+                }
+                Contribution::SettingsSection { .. } => {
+                    if self.id != crate::handshake::AERO_ID || has_settings {
+                        errors.push(ManifestError::InvalidSettingsSection { index });
+                    }
+                    has_settings = true;
                 }
                 Contribution::Panel {
                     id,

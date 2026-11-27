@@ -17,6 +17,7 @@ impl From<ChangeError> for DiscoveryError {
     fn from(error: ChangeError) -> Self {
         match error {
             ChangeError::Invalid(message) => Self::Invalid(message),
+            ChangeError::Conflict(_) => Self::CatalogConflict,
             ChangeError::Unavailable => Self::Unavailable,
         }
     }

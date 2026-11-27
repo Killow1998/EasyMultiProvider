@@ -192,6 +192,7 @@ impl CatalogWrite {
                         JsonReply::ok_json(&json!({"catalog_show_context":show_context}))
                     }
                     Err(ChangeError::Invalid(message)) => JsonReply::error(400, &message, None),
+                    Err(ChangeError::Conflict(message)) => JsonReply::error(409, &message, None),
                     Err(ChangeError::Unavailable) => EntryError::internal().reply(),
                 }
             }

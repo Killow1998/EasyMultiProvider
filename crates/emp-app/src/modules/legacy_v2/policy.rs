@@ -234,27 +234,8 @@ impl<'state> LegacyPolicy<'state> {
         }
     }
 
-    pub(crate) fn prepare_projection<G, T, E>(
-        &self,
-        current: G,
-        reacquire: impl FnOnce() -> Result<G, E>,
-        changed: E,
-        prepare: impl FnOnce(&Value) -> Result<T, E>,
-    ) -> Result<(G, Option<T>), E>
-    where
-        G: std::ops::Deref<Target = Value>,
-    {
-        if !team_hooks::active(self.0) && catalog_hook::capture(self.0).is_none() {
-            return Ok((current, None));
-        }
-        let snapshot = (*current).clone();
-        drop(current);
-        let projected = prepare(&snapshot)?;
-        let current = reacquire()?;
-        if *current != snapshot {
-            return Err(changed);
-        }
-        Ok((current, Some(projected)))
+    pub(crate) fn projects_configuration(&self) -> bool {
+        team_hooks::active(self.0) || catalog_hook::capture(self.0).is_some()
     }
 
     pub(crate) fn image_budget(
@@ -432,7 +413,7 @@ impl<'state> LegacyPolicy<'state> {
         &self,
         config: &Value,
         build: impl FnOnce(Value, Option<&mut BTreeMap<String, CatalogOrigin>>) -> (Value, Value),
-    ) -> Value {
+    ) -> (Value, catalog_hook::CatalogDelta) {
         let operation = catalog_hook::capture(self.0);
         let mut origins = BTreeMap::new();
         let sources = self.visible_sources(
@@ -442,31 +423,21 @@ impl<'state> LegacyPolicy<'state> {
                 .is_some_and(catalog_hook::team_projects),
         );
         let (mut catalog, effective) = build(sources, operation.as_ref().map(|_| &mut origins));
-        if let Some(operation) = operation {
-            let (hidden, added) = catalog_hook::project(
-                self.0,
-                &operation,
-                config,
-                &effective[team_hooks::PERMISSIONS],
-                &catalog,
-                &origins,
-                || {
-                    self.0
-                        .backend
-                        .team
-                        .profile()
-                        .unavailable_providers(true, config)
-                },
-            );
-            let models = catalog["models"].as_array_mut().expect("catalog models");
-            models.retain(|model| {
-                model["slug"]
-                    .as_str()
-                    .is_none_or(|slug| !hidden.contains(slug))
+        let delta = operation
+            .as_ref()
+            .map_or_else(Default::default, |operation| {
+                catalog_hook::project(
+                    self.0,
+                    operation,
+                    config,
+                    &effective[team_hooks::PERMISSIONS],
+                    &catalog,
+                    &origins,
+                    None,
+                )
             });
-            models.extend(added.into_iter().map(|(_, model)| model));
-        }
-        catalog
+        delta.apply(&mut catalog);
+        (catalog, delta)
     }
 
     pub(crate) fn visible_sources(&self, config: &Value, team_projects: bool) -> Value {
@@ -530,23 +501,25 @@ impl<'state> LegacyPolicy<'state> {
                 .unwrap_or(serde_json::json!([]));
             aero::augment_public(&worker, config, public, catalog.as_ref());
         }
-        if let Some((operation, catalog)) = operation.zip(catalog) {
-            let (hidden, added) = catalog_hook::project(
+        if let Some(section) = operation
+            .as_deref()
+            .and_then(|operation| operation.module(Module::Aero.id()))
+            .and_then(|module| module.settings)
+        {
+            public[section.key()] = config[section.key()].clone();
+        }
+        if let Some((operation, mut catalog)) = operation.zip(catalog) {
+            let projected = operation.projects_ordinary_catalog();
+            let delta = catalog_hook::project(
                 self.0,
                 &operation,
                 config,
                 &effective[team_hooks::PERMISSIONS],
                 &catalog,
                 &origins,
-                || {
-                    self.0
-                        .backend
-                        .team
-                        .profile()
-                        .unavailable_providers(true, config)
-                },
+                (!projected).then_some(&public["catalog_models"]),
             );
-            emp_codex::management_views::project_catalog(config, public, &catalog, &hidden, &added);
+            delta.apply_management(config, public, &mut catalog, projected);
         }
     }
 
@@ -554,17 +527,15 @@ impl<'state> LegacyPolicy<'state> {
         &self,
         current: &Value,
         updated: &Value,
+        normalized_by_module: bool,
     ) -> Result<(), String> {
         if current["aero_profiles"] == updated["aero_profiles"] {
             return Ok(());
         }
-        let worker = self
-            .0
-            .backend
-            .modules
-            .v2(Module::Aero)
-            .ok_or("module_disabled")?;
-        aero::validate_update(&worker, current, updated, || {
+        if !normalized_by_module && self.0.backend.modules.v2(Module::Aero).is_none() {
+            return Err("module_disabled".into());
+        }
+        aero::validate_update(current, updated, || {
             crate::services::catalog::source_catalog(
                 self.0,
                 updated,

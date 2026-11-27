@@ -5,7 +5,8 @@ from pathlib import Path
 
 from gateway import Store
 from peer import Peer, RpcError
-from worker import VERSION
+from profiles import project, settings_normalize
+from worker import VERSION, panel
 
 
 class Runtime:
@@ -33,7 +34,12 @@ class Runtime:
                     "id": "aero",
                     "module_version": VERSION,
                     "host_api": {"major": 3, "min_minor": 0},
-                    "contributions": [],
+                    "contributions": [
+                        {"type": "catalog"},
+                        {"type": "hook", "phase": "project_catalog"},
+                        {"type": "settings_section", "section": "aero_profiles"},
+                        {"type": "panel", "id": "settings", "entry": "aero-settings.js", "revision": VERSION},
+                    ],
                 },
                 "data_port": port,
             }
@@ -53,9 +59,21 @@ class Runtime:
                 self.store.close()
 
 
+def read_panel(params, _cancelled, _peer):
+    if params["entry"] != "aero-settings.js":
+        raise RpcError(404, "Aero panel unavailable")
+    return panel()
+
+
 def main():
     runtime = Runtime()
-    peer = Peer({"module.initialize": runtime.initialize, "aero.activate": runtime.activate})
+    peer = Peer({
+        "module.initialize": runtime.initialize,
+        "aero.activate": runtime.activate,
+        "module.catalog.project": project,
+        "module.panel.read": read_panel,
+        "module.settings.normalize": settings_normalize,
+    })
     try:
         peer.run(io.BufferedReader(io.FileIO(0, "rb", closefd=False)), io.FileIO(1, "wb", closefd=False))
     finally:

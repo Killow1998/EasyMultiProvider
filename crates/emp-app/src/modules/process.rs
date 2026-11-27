@@ -87,6 +87,9 @@ impl ValidatedManifest {
                     Contribution::DecisionPlan {} => Contribution::DecisionPlan {},
                     Contribution::GatewayPlan {} => Contribution::GatewayPlan {},
                     Contribution::Catalog => Contribution::Catalog,
+                    Contribution::SettingsSection { section } => {
+                        Contribution::SettingsSection { section }
+                    }
                     Contribution::Panel {
                         id,
                         entry,

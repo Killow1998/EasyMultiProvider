@@ -80,6 +80,13 @@ impl CatalogRefreshState {
         }
     }
 
+    pub(super) fn version(&self) -> Option<u64> {
+        self.queue
+            .lock()
+            .ok()
+            .map(|queue| queue.publication_requested)
+    }
+
     pub(super) fn account_generation(&self, id: &str) -> u64 {
         self.queue
             .lock()

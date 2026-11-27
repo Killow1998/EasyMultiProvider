@@ -4,7 +4,7 @@ use crate::http::request::percent_decode;
 use crate::http::request::query_values;
 use crate::http::response::json_error_body;
 use crate::server::http::error::{EntryError, JsonReply};
-use crate::services::catalog::{self, DiscoveryError, server_catalog};
+use crate::services::catalog::{self, DiscoveryError, server_catalog_with_routes};
 use emp_codex::preserve_native_catalog;
 use serde_json::Value;
 use serde_json::json;
@@ -63,15 +63,18 @@ pub(crate) fn models_request(
     if rich && preserve_native_catalog(&config).is_err() {
         return Err(EntryError::internal());
     }
-    let catalog = server_catalog(state, &config);
+    let (catalog, routes) = server_catalog_with_routes(state, &config);
     if let Some(raw_id) = request.raw_path().strip_prefix("/v1/models/") {
         let id = percent_decode(raw_id, false);
-        let canonical =
-            emp_state::config::resolve_client_model(&config, &id).unwrap_or_else(|| id.clone());
+        let ordinary = emp_state::config::resolve_client_model(&config, &id);
+        let canonical = ordinary
+            .as_deref()
+            .or_else(|| routes.resolve(&id))
+            .unwrap_or(&id);
         if catalog["models"].as_array().is_some_and(|models| {
             models
                 .iter()
-                .any(|model| model.get("slug").and_then(Value::as_str) == Some(canonical.as_str()))
+                .any(|model| model.get("slug").and_then(Value::as_str) == Some(canonical))
         }) {
             return Ok(JsonReply::ok_json(
                 &json!({"id":id,"object":"model","created":0}),

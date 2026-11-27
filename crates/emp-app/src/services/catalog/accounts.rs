@@ -26,6 +26,12 @@ pub(crate) struct CatalogState {
     refresh: CatalogRefreshState,
 }
 
+impl CatalogState {
+    pub(crate) fn version(&self) -> Option<u64> {
+        self.refresh.version()
+    }
+}
+
 pub(crate) fn request_refresh(state: &ServerState, force: bool) {
     state.catalog.refresh.request(force);
 }

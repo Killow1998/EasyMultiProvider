@@ -11,6 +11,7 @@ registerUiCopy({
   'aero.effort':['推理强度','Reasoning effort'],
   'aero.default_effort':['模型默认','Model default'],
   'aero.empty':['添加一组模型，开始规划、执行与复核。','Add a model pair for planning, execution and review.'],
+  'aero.settings_changed':['配对设置或模型目录已有变化，请重新打开配对后再试。','Pairings or the model catalog changed. Reopen the pairing and try again.'],
   'aero.saved':['模型配对已保存','Model pairing saved'],
   'aero.invalid_name':['配对名称不能为空，且不能包含斜杠。','Enter a pairing name without slashes.'],
   'aero.duplicate_name':['该配对名称已被使用，请换一个名称。','This pairing name is already in use. Choose another name.'],
