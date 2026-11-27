@@ -26,9 +26,7 @@ fn main() -> io::Result<()> {
                 id: "aggregate".into(),
                 module_version: VERSION.into(),
                 host_api: API,
-                contributions: vec![
-                    Contribution::AggregatePlan {},
-                ],
+                contributions: vec![Contribution::AggregatePlan {}],
             },
             data_port: None,
         })

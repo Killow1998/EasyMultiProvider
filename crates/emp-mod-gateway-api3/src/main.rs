@@ -27,9 +27,7 @@ fn main() -> io::Result<()> {
                 id: "gateway".into(),
                 module_version: VERSION.into(),
                 host_api: API,
-                contributions: vec![
-                    Contribution::GatewayPlan {},
-                ],
+                contributions: vec![Contribution::GatewayPlan {}],
             },
             data_port: None,
         })

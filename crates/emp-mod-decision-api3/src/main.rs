@@ -26,9 +26,7 @@ fn main() -> io::Result<()> {
                 id: "decision".into(),
                 module_version: VERSION.into(),
                 host_api: API,
-                contributions: vec![
-                    Contribution::DecisionPlan {},
-                ],
+                contributions: vec![Contribution::DecisionPlan {}],
             },
             data_port: None,
         })
