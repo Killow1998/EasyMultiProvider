@@ -525,8 +525,14 @@ impl Team {
                 "/assets/module-team.js?revision={}",
                 fixture.current.digest
             ));
-            assert_eq!(panel.status, 200, "{}", panel.text());
-            assert!(!panel.body.is_empty());
+            if protocol == Protocol::Api2 {
+                assert_eq!(panel.status, 200, "{}", panel.text());
+                assert!(!panel.body.is_empty());
+            } else {
+                assert_eq!(panel.status, 404, "{}", panel.text());
+                let status = emp.status("team");
+                assert!(status["ui"]["panel"].is_null(), "{status}");
+            }
             fixture.devices.push(emp);
         }
         fixture.login(0, "deployment", "vps_admin");
