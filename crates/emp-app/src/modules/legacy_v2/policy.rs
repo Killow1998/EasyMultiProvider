@@ -588,7 +588,7 @@ impl<'state> LegacyPolicy<'state> {
             delta.apply_management(config, public, &mut catalog, projected);
         }
         if !projected {
-            sources.keep_listed_providers(effective, public);
+            sources.keep_listed_sources(effective, public);
         }
     }
 
