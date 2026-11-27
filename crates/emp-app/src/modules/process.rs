@@ -2,7 +2,7 @@ use super::callbacks::{CallbackHost, GenerationCallbacks};
 use crate::{process_tree::ProcessTree, util::random_hex};
 use axum::http::HeaderValue;
 use emp_modules::{
-    handshake::{INITIALIZE, Initialize, Initialized},
+    handshake::{AERO_ID, INITIALIZE, Initialize, Initialized},
     manifest::{Contribution, HOST_API_V3, ManifestError, ModuleManifest},
     peer::{CallError, Handlers, Peer, PeerHandle, Side},
 };
@@ -337,6 +337,16 @@ impl ModuleProcess {
     pub async fn stop(mut self) -> io::Result<ExitStatus> {
         self.generation.invalidate();
         (&mut self.exit).await.map_err(io::Error::other)?
+    }
+
+    pub(crate) async fn retire(mut self, id: &str) -> io::Result<ExitStatus> {
+        if id == AERO_ID {
+            self.connection.close_output();
+            if let Ok(result) = tokio::time::timeout(Duration::from_secs(5), &mut self.exit).await {
+                return result.map_err(io::Error::other)?;
+            }
+        }
+        self.stop().await
     }
 }
 

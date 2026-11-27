@@ -41,7 +41,7 @@ impl Module {
             Self::Gateway => "0.10.1-beta",
             Self::Aggregate => "0.10.1-beta",
             Self::Team => "0.10.2-beta",
-            Self::Aero => "0.10.0-beta",
+            Self::Aero => "0.10.1-beta",
         }
     }
 

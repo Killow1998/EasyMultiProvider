@@ -245,10 +245,7 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
     let mut first = Observation::next(&side, &wait);
     let initialize = &first.value["initialize"];
     assert_ne!(initialize["callback_port"], emp.port);
-    assert_eq!(
-        initialize["state_dir"],
-        json!(workspace.root.join("state/modules/api3/aero"))
-    );
+    assert_eq!(initialize["state_dir"], json!(workspace.root.join("aero")));
     let aero = status(&emp, "aero");
     assert_eq!(aero["active_revision"], current["digest"]);
     assert_eq!(aero["active_version"], "3.1.0");

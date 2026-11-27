@@ -116,7 +116,7 @@ impl Modules {
                 .as_ref()
                 .expect("API3 host")
                 .runtime
-                .block_on(process.stop());
+                .block_on(process.retire(&active.id));
         }
     }
 

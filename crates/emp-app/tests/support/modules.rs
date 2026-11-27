@@ -106,12 +106,16 @@ impl BuiltModule {
     }
 
     fn api3_package(binary: &Path, id: &str, manifest: &str) -> Self {
-        let bytes = std::fs::read(binary)
-            .unwrap_or_else(|error| panic!("build {} with module-e2e: {error}", binary.display()));
         let version = manifest
             .lines()
             .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
             .expect("API3 package version");
+        Self::from_api3_binary(binary, id, version)
+    }
+
+    pub fn from_api3_binary(binary: &Path, id: &str, version: &str) -> Self {
+        let bytes = std::fs::read(binary)
+            .unwrap_or_else(|error| panic!("build {} with module-e2e: {error}", binary.display()));
         Self {
             id: id.into(),
             version: version.into(),
@@ -508,13 +512,7 @@ impl ModuleEmp {
         let binary = module.installed_path(&self.root);
         let snapshot =
             processes(Deadline::after(io_timeout())).expect("enumerate module processes");
-        let core = self.binary.to_string_lossy();
-        assert!(
-            snapshot
-                .iter()
-                .any(|(pid, args)| *pid == self.pid() && args.starts_with(core.as_ref())),
-            "original Core process exited"
-        );
+        self.assert_core_in(&snapshot);
         let executable = binary.to_string_lossy();
         let workers: Vec<_> = snapshot
             .into_iter()
@@ -542,12 +540,23 @@ impl ModuleEmp {
         let executable = binary.to_string_lossy();
         let snapshot =
             processes(Deadline::after(io_timeout())).expect("enumerate module processes");
+        self.assert_core_in(&snapshot);
         assert!(
             !snapshot
                 .iter()
                 .any(|(_, args)| args.as_str() == executable.as_ref()),
             "unexpected module process for {}",
             binary.display()
+        );
+    }
+
+    fn assert_core_in(&self, snapshot: &[(i32, String)]) {
+        let core = self.binary.to_string_lossy();
+        assert!(
+            snapshot
+                .iter()
+                .any(|(pid, args)| *pid == self.pid() && args.starts_with(core.as_ref())),
+            "original Core process exited"
         );
     }
 

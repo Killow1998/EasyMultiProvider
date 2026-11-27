@@ -562,6 +562,12 @@ impl PeerHandle {
         self.disconnect(Ok(()));
     }
 
+    pub fn close_output(&self) {
+        if let Some(connection) = self.connection.lock().unwrap().as_mut() {
+            connection.writer.take();
+        }
+    }
+
     pub fn on_disconnect(&self, notify: impl FnOnce() + Send + 'static) {
         let mut state = self.connection.lock().unwrap();
         if let Some(connection) = state

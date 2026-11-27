@@ -1,3 +1,5 @@
+mod api3;
+
 use crate::support::modules::{BuiltModule, ModuleRelease, eventually};
 use crate::support::{Emp, NATIVE_TOKEN, Upstream, Workspace, http};
 use emp_test_support::{Deadline, test_timeout};
@@ -30,6 +32,13 @@ fn catalog(emp: &Emp) -> Vec<Value> {
         .clone()
 }
 
+fn version() -> &'static str {
+    include_str!("../../../../modules/aero/worker.py")
+        .lines()
+        .find_map(|line| line.strip_prefix("VERSION = \"")?.strip_suffix('"'))
+        .expect("Aero package source version")
+}
+
 #[test]
 #[ignore = "needs packaged Aero; run cargo xtask module-e2e with EMP_AERO_PYTHON"]
 fn m04_packaged_aero_hands_off_streams_attributes_usage_and_stops() {
@@ -37,11 +46,7 @@ fn m04_packaged_aero_hands_off_streams_attributes_usage_and_stops() {
         "设置 EMP_AERO_PYTHON 指向装有 PyInstaller 的 Python，然后运行 cargo xtask module-e2e",
     ));
     let module = BuiltModule::from_binary(&package, "aero");
-    let expected_version = include_str!("../../../../modules/aero/worker.py")
-        .lines()
-        .find_map(|line| line.strip_prefix("VERSION = \"")?.strip_suffix('"'))
-        .expect("Aero package source version");
-    assert_eq!(module.version, expected_version, "stale Aero package");
+    assert_eq!(module.version, version(), "stale Aero package");
     let checksum = std::fs::read_to_string(package.with_file_name(format!(
         "{}.sha256",
         package.file_name().expect("package filename").to_string_lossy()

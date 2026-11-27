@@ -5,6 +5,7 @@ use crate::modules::{
     registry::{ActiveModule, ModuleRegistry},
     team_client,
 };
+use emp_modules::handshake::{AERO_ACTIVATE, AERO_ID};
 use std::{
     io,
     num::NonZeroU16,
@@ -107,29 +108,43 @@ impl V3Host {
         }
         let mut process = Some(process);
         let result = match candidate {
-            Some(Ok(active)) => registry
-                .configure_v3(active, |saved, active| {
-                    if let Some(updated) = updated {
-                        let mut files = emp_state::FileTransaction::new();
-                        save_install(packages, registry, updated, &mut files)?;
-                        files.commit();
-                        *saved.expect("official module installation") = updated.clone();
-                    }
-                    active.attach(
-                        Artifact {
-                            digest: artifact.digest.clone(),
-                            version,
-                        },
-                        process.take().unwrap(),
-                    );
-                    Ok(())
-                })
-                .map_err(|error| StartError::Host(io::Error::other(error)))
-                .and_then(|active| active.ok_or(StartError::Candidate("module_stopped"))),
+            Some(Ok(active)) if id != AERO_ID || active.data_endpoint.is_some() => (|| {
+                if id == AERO_ID {
+                    emp_state::filesystem::create_private_directory(&state_dir)
+                        .map_err(|error| StartError::Host(io::Error::other(error)))?;
+                    active
+                        .connection
+                        .call(
+                            AERO_ACTIVATE,
+                            serde_json::Value::Null,
+                            Duration::from_secs(5),
+                        )
+                        .map_err(|_| StartError::Candidate("incompatible_module"))?;
+                }
+                registry
+                    .configure_v3(active, |saved, active| {
+                        if let Some(updated) = updated {
+                            let mut files = emp_state::FileTransaction::new();
+                            save_install(packages, registry, updated, &mut files)?;
+                            files.commit();
+                            *saved.expect("official module installation") = updated.clone();
+                        }
+                        active.attach(
+                            Artifact {
+                                digest: artifact.digest.clone(),
+                                version,
+                            },
+                            process.take().unwrap(),
+                        );
+                        Ok(())
+                    })
+                    .map_err(|error| StartError::Host(io::Error::other(error)))
+                    .and_then(|active| active.ok_or(StartError::Candidate("module_stopped")))
+            })(),
             _ => Err(StartError::Candidate("incompatible_module")),
         };
         if let Some(process) = process {
-            let _ = self.runtime.block_on(process.stop());
+            let _ = self.runtime.block_on(process.retire(id));
         }
         let active = result?;
         if id == host::TEAM && registry.host_state.get().is_some() {

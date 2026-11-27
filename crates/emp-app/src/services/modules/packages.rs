@@ -133,6 +133,14 @@ impl Packages {
     }
 
     pub(super) fn v3_state_dir(&self, id: &str) -> Result<PathBuf, &'static str> {
+        if id == Module::Aero.id() {
+            let config = self
+                .root
+                .ancestors()
+                .nth(2)
+                .ok_or("module_directory_unavailable")?;
+            return Ok(config.join("aero"));
+        }
         emp_state::filesystem::create_private_subdirectories(
             &self.root,
             &Path::new("api3").join(id),

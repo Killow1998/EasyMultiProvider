@@ -3,7 +3,7 @@ use emp_modules::{
     aggregate_plan,
     decision_plan::{DISCOVERY_PLAN, PLAN},
     gateway_plan,
-    handshake::{INITIALIZE, Initialize, OPERATION_HEADER},
+    handshake::{AERO_ACTIVATE, INITIALIZE, Initialize, OPERATION_HEADER},
     manifest::{HookPhase, READ_PANEL},
 };
 use emp_test_support::{Deadline, DeadlineIo, test_timeout, write_executable};
@@ -257,6 +257,11 @@ fn child_process() {
         ready.write_all(format!("{started}\n").as_bytes()).await.unwrap();
         write!(output, "Content-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
         output.flush().unwrap();
+        if id == "aero" {
+            let activation = read_control(&mut input).unwrap();
+            assert_eq!(activation["method"], AERO_ACTIVATE);
+            write_control(&mut output, &activation["id"], Value::Null);
+        }
         if aggregate || decision || matches!(mode.as_str(), "gateway-gated-http" | "gateway-gated-ws") {
             serve_plans(&mut input, &mut output, &mode, &mut ready).await;
             return;
@@ -273,11 +278,20 @@ fn child_process() {
         }
         let mut tasks = JoinSet::new();
         let initialize = Arc::new(initialize);
+        let mut eof = (id == "aero").then(|| {
+            tokio::task::spawn_blocking(move || assert!(read_control(&mut input).is_none()))
+        });
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
                     tasks.spawn(serve(accepted.unwrap().0, initialize.clone(), control));
                 }
+                _ = async {
+                    match &mut eof {
+                        Some(wait) => wait.await.unwrap(),
+                        None => std::future::pending().await,
+                    }
+                } => return,
                 _ = ready.read_u8() => return,
                 Some(result) = tasks.join_next() => result.unwrap(),
             }

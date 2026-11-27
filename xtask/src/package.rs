@@ -2,13 +2,18 @@ use crate::{
     PRODUCT_NAME, Result, VERSION, copy, make_executable, project_root, run_command, windows,
 };
 use emp_modules::Module;
+use emp_modules::{
+    handshake::{INITIALIZE, Initialize, Initialized},
+    manifest::{ApiRequirement, HOST_API_V3},
+    peer::{Handlers, Peer, Side},
+};
 use emp_updater::worker::{MACOS_BUNDLE_BINARY, MACOS_LEGACY_BINARY};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -205,24 +210,24 @@ fn build(root: &Path, skip_service_smoke: bool) -> Result<Vec<PathBuf>> {
 
 pub fn run_module(args: &[String]) -> Result {
     let usage = || {
-        "usage: cargo xtask package-module <decision|gateway|aggregate|team|aero> [--output DIR]"
+        "usage: cargo xtask package-module <decision|gateway|aggregate|team|aero> [--host-api 3] [--output DIR]"
             .to_owned()
     };
-    let (id, output) = match args {
-        [id] => (id, project_root().join("artifacts")),
-        [id, flag, path] if flag == "--output" => (id, PathBuf::from(path)),
+    let (id, api3, output) = match args {
+        [id] => (id, false, project_root().join("artifacts")),
+        [id, flag, path] if flag == "--output" => (id, false, PathBuf::from(path)),
+        [id, flag, api] if id == "aero" && flag == "--host-api" && api == "3" => {
+            (id, true, project_root().join("artifacts/3"))
+        }
+        [id, flag, api, out, path]
+            if id == "aero" && flag == "--host-api" && api == "3" && out == "--output" =>
+        {
+            (id, true, PathBuf::from(path))
+        }
         _ => return Err(usage()),
     };
     if id == "aero" {
-        let python = std::env::var_os("EMP_AERO_PYTHON")
-            .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
-        let mut build = Command::new(python);
-        build
-            .arg("-B")
-            .arg(project_root().join("modules/aero/build.py"))
-            .arg("--output")
-            .arg(output);
-        return run_command(&mut build);
+        return build_aero(&output, api3).map(drop);
     }
     let module = emp_modules::Module::STANDARD
         .into_iter()
@@ -232,6 +237,87 @@ pub fn run_module(args: &[String]) -> Result {
     let asset = build_modules(&project_root(), &output, &[module], None)?.remove(0);
     let checksum = write_checksum(&asset)?;
     println!("{}\n{}", asset.display(), checksum.display());
+    Ok(())
+}
+
+pub(crate) fn build_aero(output: &Path, api3: bool) -> Result<PathBuf> {
+    let python = std::env::var_os("EMP_AERO_PYTHON")
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    let mut build = Command::new(python);
+    build
+        .arg("-B")
+        .arg(project_root().join("modules/aero/build.py"))
+        .arg("--output")
+        .arg(output);
+    if api3 {
+        build.args(["--host-api", "3"]);
+    }
+    run_command(&mut build)?;
+    let asset = output.join(Module::Aero.asset());
+    if api3 {
+        probe_aero_api3(&asset)?;
+    }
+    Ok(asset)
+}
+
+fn probe_aero_api3(executable: &Path) -> Result {
+    let error = |error: &dyn std::fmt::Display| format!("{}: {error}", executable.display());
+    let state = crate::temporary_directory("emp-aero-package-")?;
+    let mut child = KillOnDrop(
+        Command::new(crate::physical(executable)?)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|cause| error(&cause))?,
+    );
+    let peer = Peer::connect(
+        Side::Host,
+        BufReader::new(child.0.stdout.take().unwrap()),
+        child.0.stdin.take().unwrap(),
+        Handlers::default(),
+    )
+    .map_err(|cause| error(&cause))?;
+    let bearer = ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
+        .map_err(|_| "could not generate Aero package probe bearer")?;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let params = serde_json::to_value(Initialize {
+        host_api: HOST_API_V3,
+        state_dir: state.path().to_owned(),
+        callback_port: None,
+        module_bearer: URL_SAFE_NO_PAD.encode(bearer.expose()),
+        core_bearer: String::new(),
+    })
+    .map_err(|cause| error(&cause))?;
+    let handle = peer.handle();
+    let reply = handle
+        .call(INITIALIZE, params, Duration::from_secs(5))
+        .map_err(|cause| error(&cause))?;
+    let Initialized {
+        manifest,
+        data_port,
+    } = serde_json::from_value(reply).map_err(|cause| error(&cause))?;
+    if manifest.id != Module::Aero.id()
+        || manifest.module_version != Module::Aero.version()
+        || manifest.host_api
+            != (ApiRequirement {
+                major: 3,
+                min_minor: 0,
+            })
+        || !manifest.contributions.is_empty()
+    {
+        return Err(error(&"invalid Aero API3 package manifest"));
+    }
+    let port = data_port.ok_or_else(|| error(&"missing Aero API3 data port"))?;
+    TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port.get())),
+        Duration::from_secs(5),
+    )
+    .map_err(|cause| error(&cause))?;
+    handle.close_output();
+    if !child.0.wait().map_err(|cause| error(&cause))?.success() {
+        return Err(error(&"Aero API3 package did not exit cleanly"));
+    }
+    peer.wait().map_err(|cause| error(&cause))?;
     Ok(())
 }
 

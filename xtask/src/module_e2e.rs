@@ -52,6 +52,33 @@ pub fn run(args: &[String]) -> Result {
             std::env::consts::EXE_SUFFIX
         ))
     })?;
+    let e2e = || {
+        let mut test = cargo(&root);
+        test.args(["test", "--locked", "-p", "emp-app", "--test", "e2e"])
+            .env("EMP_TRANSITION_MANIFEST", &transition);
+        test
+    };
+    if !skip_aero {
+        let api2 = crate::package::build_aero(&temporary.path().join("aero/2"), false)?;
+        let api3 = crate::package::build_aero(&temporary.path().join("aero/3"), true)?;
+        let mut test = e2e();
+        test.env("EMP_E2E_AERO_PACKAGE", &api2)
+            .env("EMP_E2E_AERO_API3_PACKAGE", api3);
+        execute(test.args([
+            "--",
+            "--ignored",
+            "--test-threads=1",
+            "--nocapture",
+            "e2e::aero::",
+        ]))?;
+        execute(
+            Command::new(std::env::var_os("EMP_AERO_PYTHON").unwrap())
+                .arg("-B")
+                .arg(root.join("modules/aero/verify_worker.py"))
+                .arg("--binary")
+                .arg(api2),
+        )?;
+    }
     execute(
         Command::new("git")
             .current_dir(&root)
@@ -71,40 +98,19 @@ pub fn run(args: &[String]) -> Result {
     );
     let next = next?;
     removed?;
-    let mut test = cargo(&root);
-    test.args(["test", "--locked", "-p", "emp-app", "--test", "e2e"])
-        .env("EMP_TRANSITION_MANIFEST", &transition)
-        .env("EMP_E2E_MODULE_NEXT_DIR", &next)
-        .env("EMP_E2E_TEAM_PACKAGES", &team_packages)
-        .env_remove("EMP_E2E_AERO_PACKAGE");
-    if !skip_aero {
-        let output = temporary.path().join("aero");
-        execute(
-            cargo(&root)
-                .args(["xtask", "package-module", "aero", "--output"])
-                .arg(&output),
-        )?;
-        test.env(
-            "EMP_E2E_AERO_PACKAGE",
-            output.join(format!(
-                "EMP-mod-aero-{}-{}",
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            )),
-        );
-    }
-    test.args([
-        "--",
-        "--ignored",
-        "--test-threads=1",
-        "--nocapture",
-        "e2e::modules::",
-        "e2e::team::",
-    ]);
-    if !skip_aero {
-        test.arg("e2e::aero::");
-    }
-    execute(&mut test)
+    execute(
+        e2e()
+            .env("EMP_E2E_MODULE_NEXT_DIR", &next)
+            .env("EMP_E2E_TEAM_PACKAGES", &team_packages)
+            .args([
+                "--",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+                "e2e::modules::",
+                "e2e::team::",
+            ]),
+    )
 }
 
 fn cargo(root: &Path) -> Command {
