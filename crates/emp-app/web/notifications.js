@@ -68,12 +68,14 @@ function createNotifications({$, tr, getLanguage}) {
   const top = () => stickies.at(-1) || null;
   const showingSticky = () => stickies.some(item => item.id === currentId);
   const STACK_LIMIT = 3;
-  const actionButtons = actions => (actions || []).map(action => {
+  const actionButtons = item => (item.actions || []).map(action => {
     const button = document.createElement('button');
     button.type = 'button'; button.textContent = action.label;
     button.className = action.primary ? 'notification-action primary' : 'notification-action';
     for (const [name,value] of Object.entries(action.attributes || {})) button.setAttribute(name, value);
-    button.onclick = () => action.run?.();
+    button.onclick = () => {
+      if (item.persist ? stickies.includes(item) : currentId === item.id) action.run?.();
+    };
     return button;
   });
   const stacked = () => stickies.length > 1 || stickies.some(item => item.group);
@@ -92,7 +94,7 @@ function createNotifications({$, tr, getLanguage}) {
     list.replaceChildren(...shown.map(item => {
       const row = document.createElement('li'), text = document.createElement('p'), actions = document.createElement('span');
       row.dataset.id = item.id; text.textContent = item.message; actions.className = 'notification-row-actions';
-      actions.append(...actionButtons(item.actions));
+      actions.append(...actionButtons(item));
       row.append(text, actions);
       if (!before.has(item.id) && !fresh && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
         row.animate([{opacity:0,transform:'translateY(-6px)'},{opacity:1,transform:'none'}],{duration:220,easing:'ease-out'});
@@ -142,7 +144,7 @@ function createNotifications({$, tr, getLanguage}) {
     $('status').setAttribute('role', item.quiet ? 'none' : item.error ? 'alert' : 'status');
     $('status').setAttribute('aria-live', item.quiet ? 'off' : item.error ? 'assertive' : 'polite');
     $('notification_close').hidden = Boolean(item.persist);
-    $('notification_actions').append(...actionButtons(item.actions));
+    $('notification_actions').append(...actionButtons(item));
     island.hidden = false; island.showPopover(); $('status').textContent = item.message;
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
       entrance = island.animate([{opacity:0,transform:'translate(-50%, -8px) scale(.97)'},{opacity:1,transform:'translate(-50%, 0) scale(1)'}],{duration:250,easing:'ease-out'});

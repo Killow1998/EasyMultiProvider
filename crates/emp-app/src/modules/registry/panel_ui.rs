@@ -45,6 +45,12 @@ pub(super) fn entry(module: Module, panel: Option<Value>) -> Value {
     });
     let factory = if legacy { panel_factory(module) } else { None };
     let model_editor = descriptor["catalog_edit"] == true;
+    let uninstall_impact = if module == Module::Team {
+        "signs_out_and_removes_synced_credentials"
+    } else {
+        "keeps_data"
+    };
     json!({"copy_key":copy_key,"icon":icon,"toolbar":toolbar,"factory":factory,
+        "uninstall_impact":uninstall_impact,"refresh_config":matches!(module, Module::Aggregate | Module::Team | Module::Aero),
         "panel":panel,"model_editor":model_editor})
 }

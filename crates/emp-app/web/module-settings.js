@@ -1,4 +1,4 @@
-function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLanguage, onChange, openPanel, onTeamRemoved}) {
+function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLanguage, onChange, onCommitted, openPanel}) {
   let rows = null, migrationAllowed = false;
   let offers = new Map(), updateCheck, checkedAt = 0;
   let statusRequest = 0, appliedStatus = 0;
@@ -75,7 +75,7 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
     });
   }
 
-  async function refresh(id) {
+  async function refresh() {
     const request = ++statusRequest;
     const data = await api('/api/modules');
     if (request < appliedStatus) return;
@@ -84,8 +84,12 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
     rows = data.modules;
     migrationAllowed = data.migration_allowed !== false;
     updateControls();
-    onChange(id);
+    onChange(rows);
     renderUpdateHints();
+  }
+
+  function committed(row, action) {
+    return Promise.all([refresh(), onCommitted(row.ui, action)]);
   }
 
   async function openUpdates(id) {
@@ -115,7 +119,7 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
         const owner = $('module_release_notes');
         try {
           await api('/api/modules', {method:'POST', body:JSON.stringify({id,action:'update',revision:offer.revision})});
-          await refresh(id);
+          await committed(rowFor(id), 'update');
         } catch (error) {
           if (error.payload?.error?.code !== 'module_update_changed') throw error;
           offers.delete(id);
@@ -202,7 +206,7 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
         await api('/api/modules', {method:'POST',body:JSON.stringify({
           id:button.dataset.moduleId,action:button.dataset.moduleAction
         })});
-        await refresh(button.dataset.moduleId);
+        await committed(rowFor(button.dataset.moduleId), button.dataset.moduleAction);
         if (form.isConnected) open();
       } catch (error) {
         if (form.isConnected) $('modal_status').textContent = error.payload?.error?.code || error.message;
@@ -214,12 +218,14 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
     form.querySelectorAll('[data-module-action]').forEach(button => button.onclick = () => {
       if (button.dataset.moduleAction === 'check_updates') return openUpdates(button.dataset.moduleId);
       if (button.dataset.moduleAction !== 'uninstall') return change(button);
-      openModal(tr('modules.uninstall') + ' · ' + moduleText(button.dataset.moduleId),
-        `<p>${tr(button.dataset.moduleId === 'team' ? 'modules.uninstall_team_removes_credentials' : 'modules.uninstall_keeps_data')}</p>`, tr('modules.uninstall'), async () => {
+      const row = rowFor(button.dataset.moduleId);
+      const copy = row.ui.uninstall_impact === 'signs_out_and_removes_synced_credentials'
+        ? 'modules.uninstall_team_removes_credentials' : 'modules.uninstall_keeps_data';
+      openModal(tr('modules.uninstall') + ' · ' + moduleText(row.id),
+        `<p>${tr(copy)}</p>`, tr('modules.uninstall'), async () => {
           const owner = $('modal_body').firstElementChild;
           await api('/api/modules', {method:'POST',body:JSON.stringify({id:button.dataset.moduleId,action:'uninstall'})});
-          await refresh();
-          if (button.dataset.moduleId === 'team') await onTeamRemoved();
+          await committed(row, 'uninstall');
           if (owner.isConnected) open();
         }, null, {back:open});
     });

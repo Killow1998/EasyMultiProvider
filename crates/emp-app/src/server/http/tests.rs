@@ -1101,6 +1101,37 @@ fn module_panel_checks_origin_and_revision() {
 
 #[cfg(unix)]
 #[test]
+fn team_uninstall_impact_is_available_after_disabling_the_worker() {
+    let directory = emp_test_support::fixture_dir().unwrap();
+    install_panel_fixture(directory.path(), emp_modules::Module::Team, "fixture panel");
+    Fixture::with_directory(directory).run_wire(async |fixture, address| {
+        let port = fixture.port();
+        let session = fixture.session();
+        let request_status = request(port, "GET", "/api/modules", &[&session], b"");
+        let disable = json_request(
+            port,
+            "/api/modules",
+            &[&session],
+            br#"{"id":"team","action":"disable"}"#,
+        );
+        assert_wire(address, &disable, false, 200).await;
+        let response = assert_wire(address, &request_status, false, 200).await;
+        let status = json_body(&response);
+        let modules = status["modules"].as_array().unwrap();
+        let team = modules.iter().find(|row| row["id"] == "team").unwrap();
+        assert_eq!(team["active"], false);
+        assert!(team["ui"]["panel"].is_null());
+        assert_eq!(
+            team["ui"]["uninstall_impact"],
+            "signs_out_and_removes_synced_credentials"
+        );
+        let gateway = modules.iter().find(|row| row["id"] == "gateway").unwrap();
+        assert_eq!(gateway["ui"]["uninstall_impact"], "keeps_data");
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn team_reads_preserve_identity_and_auth() {
     use emp_modules::Module;
 

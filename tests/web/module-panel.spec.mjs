@@ -274,6 +274,26 @@ test.describe('Decision panel navigation and ESM status entries', () => {
     await expect(draft(page)).toHaveAttribute('data-added-service', added.id);
   });
 
+  for (const [choice, nameInput] of [['Local subscription', '#modal_local_claude_name'], ['CPA', '#modal_cpa_name']]) {
+    test(`creating a Claude ${choice} service returns its ID and the ESM draft`, async ({page, emp}) => {
+      await emp.login(page);
+      await openPanel(page);
+      await draft(page).fill('unsaved Claude navigation draft');
+      await page.evaluate(() => window.panelFixture.navigate());
+      await dialog(page).getByRole('button', {name:new RegExp('^' + choice)}).click();
+      await dialog(page).locator(nameInput).fill('New Claude service');
+      if (choice === 'CPA') {
+        await dialog(page).locator('#modal_cpa_base').fill('http://127.0.0.1:9');
+        await dialog(page).locator('#modal_cpa_key').fill('fixture-cpa-key');
+      }
+      await dialog(page).getByRole('button', {name:'Save service', exact:true}).click();
+      await expect(draft(page)).toHaveValue('unsaved Claude navigation draft');
+      const added = (await emp.storedConfig()).providers.find(row => row.name === 'New Claude service');
+      expect(added.execution_backend).toBe('claude_cli');
+      await expect(draft(page)).toHaveAttribute('data-added-service', added.id);
+    });
+  }
+
   test('Escape leaves the service chooser when its Decision owner was revoked', async ({page, emp}) => {
     await emp.login(page);
     await openPanel(page);
@@ -317,6 +337,23 @@ test('panel submit waits for its write, including after a view update, and displ
   }}), {times:1});
   await submit.click();
   await expect(dialog(page).locator('#modal_status')).toHaveText('Fixture rejected the write');
+  await expect(submit).toBeEnabled();
+});
+
+test('panel submit keeps waiting for an in-flight write after another operation fails', async ({page, emp, responseGates}) => {
+  await page.addInitScript(() => { window.panelFixtureMode = 'multi-submit'; });
+  await emp.login(page);
+  await openPanel(page);
+  await draft(page).fill('multiple-operation-model');
+  const gate = await responseGates('/api/modules/settings', 'POST');
+  const submit = dialog(page).locator('#modal_submit');
+  await submit.click();
+  expect((await gate.arrived).response.status()).toBe(200);
+  await expect(submit).toBeDisabled();
+  await expect(dialog(page).locator('#modal_status')).toBeEmpty();
+  gate.release();
+  await gate.finished;
+  await expect(dialog(page).locator('#modal_status')).toHaveText('First operation failed');
   await expect(submit).toBeEnabled();
 });
 

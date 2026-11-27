@@ -14,7 +14,7 @@ export function mount(root, context) {
   const draft = root.querySelector('input');
   const mode = window.panelFixtureMode;
   const view = title => root.dispatchEvent(new CustomEvent('emp-panel-view', {
-    detail:{title, submitLabel:mode === 'submit' ? 'Submit panel' : undefined}
+    detail:{title, submitLabel:mode?.includes('submit') ? 'Submit panel' : undefined}
   }));
   view('Fixture panel ' + revision);
   window.addEventListener('panel-fixture-ping', () => record('ping'), {signal:context.signal});
@@ -33,6 +33,7 @@ export function mount(root, context) {
   }).catch(report);
   root.addEventListener('emp-panel-submit', event => {
     const operation = write();
+    if (mode === 'multi-submit') event.detail.waitUntil(Promise.reject(new Error('First operation failed')));
     if (event.detail) event.detail.waitUntil(operation);
     else void operation.catch(report);
   });

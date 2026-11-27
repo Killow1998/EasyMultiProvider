@@ -75,7 +75,7 @@ function openClaudeCpaForm(existing = {}, serviceContext = null, navigation = {}
       auth_mode:editing && !switchingFromLocal ? existing.auth_mode : 'api_key',
       execution_backend:'claude_cli',
       api_key:apiKey
-    });
+    }, navigation.done);
   }, serviceContext, navigation);
   void refreshClaudeCliAvailability();
 }
@@ -99,7 +99,7 @@ function openLocalClaudeSubscriptionForm(existing = {}, serviceContext = null, n
       base_url:'',
       api_key:'',
       api_key_file:''
-    });
+    }, navigation.done);
   }, serviceContext, navigation);
   void refreshClaudeCliAvailability();
 }

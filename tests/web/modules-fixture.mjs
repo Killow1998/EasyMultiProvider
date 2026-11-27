@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
@@ -139,6 +139,26 @@ export const test = base.extend({
       if (failures.length) throw new AggregateError(failures, 'Module fixture cleanup failed');
     }
   },
+  teamDevice: async ({binary, moduleRelease, moduleEmpFactory}, use) => {
+    await use(async (protocol, options) => {
+      const legacy = moduleRelease.modules.get('team');
+      if (protocol === 2) return {emp:await moduleEmpFactory(options), module:legacy};
+      const path = join(dirname(binary.path), 'empmod-team-api3');
+      const bytes = await readFile(path);
+      const manifest = await readFile(new URL('../../crates/emp-mod-team-api3/Cargo.toml', import.meta.url), 'utf8');
+      const version = manifest.match(/^version = "([^"]+)"/m)[1];
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      const module = {...legacy, version, digest, hostAPI:3};
+      const emp = await moduleEmpFactory({...options, async prepareModules(directory) {
+        await mkdir(directory, {recursive:true, mode:0o700});
+        await writeFile(join(directory, 'team-' + digest), bytes, {mode:0o700});
+        await writeFile(join(directory, 'modules.json'), JSON.stringify({
+          team:{enabled:true, versions:{}, by_host_api:{3:{artifact:{digest, version}}}}
+        }), {mode:0o600});
+      }});
+      return {emp, module};
+    });
+  },
   decisionUpstreams: async ({ upstream }, use) => {
     const second = await fakeUpstream();
     try {
@@ -209,7 +229,7 @@ export const test = base.extend({
       const manager = await request('login', { name: 'manager', password, device: 'b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1' });
       const invite = await request('join-code', {}, manager.token);
       await testInfo.attach('team-server', { body: JSON.stringify({ pid: child.pid, port, relayPort }), contentType: 'application/json' });
-      await use({ url, password, code: invite.code, catalog });
+      await use({ url, password, code: invite.code, catalog, request });
     } finally {
       try {
         if (relay?.listening) await closeServer(relay);

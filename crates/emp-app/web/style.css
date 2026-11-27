@@ -551,3 +551,5 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{-webkit-appear
 html{accent-color:var(--accent)}
 
 emp-module-panel { display: contents; }
+
+.modal:has(emp-module-panel[data-wide]){width:min(1060px,100%)}

@@ -531,7 +531,29 @@ impl Team {
             } else {
                 assert_eq!(panel.status, 404, "{}", panel.text());
                 let status = emp.status("team");
-                assert!(status["ui"]["panel"].is_null(), "{status}");
+                let panel = &status["ui"]["panel"];
+                assert_eq!(panel["format"], "esm");
+                assert_eq!(panel["digest"], fixture.current.digest);
+                assert_eq!(panel["settings"], true);
+                assert_eq!(panel["background"], true);
+                let revision = panel["revision"].as_str().expect("panel revision");
+                assert!(!revision.is_empty());
+                let url = panel["url"].as_str().expect("same-origin panel URL");
+                assert_eq!(
+                    url,
+                    format!(
+                        "/assets/module-team.js?digest={}&panel=settings&revision={revision}",
+                        fixture.current.digest
+                    )
+                );
+                let asset = emp.get(url);
+                assert_eq!(asset.status, 200, "{}", asset.text());
+                assert_eq!(
+                    asset.header("content-type"),
+                    Some("text/javascript; charset=utf-8")
+                );
+                assert!(asset.text().contains("export function mount("));
+                assert!(asset.text().contains("export function startBackground("));
             }
             fixture.devices.push(emp);
         }

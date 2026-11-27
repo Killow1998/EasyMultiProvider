@@ -32,6 +32,8 @@ pub struct PanelUses {
     pub settings: bool,
     pub toolbar: Option<ToolbarSlot>,
     pub catalog_edit: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +60,10 @@ pub enum PanelRequest {
     NotificationShow,
     #[serde(rename = "notification.withdraw")]
     NotificationWithdraw,
+    #[serde(rename = "notification.remember")]
+    NotificationRemember,
+    #[serde(rename = "presentation.update")]
+    PresentationUpdate,
 }
 
 impl Panel {
@@ -81,6 +87,12 @@ impl PanelRequest {
         if let Some((method, path)) = self.route() {
             descriptor["method"] = json!(method);
             descriptor["path"] = json!(path);
+            if matches!(
+                path.as_str(),
+                "/api/team/sync" | "/api/team/logout" | "/api/team/handover"
+            ) {
+                descriptor["refresh_accounts"] = json!(true);
+            }
         }
         descriptor
     }
@@ -97,6 +109,7 @@ impl PanelRequest {
                     | "gateway.usage"
                     | "decision.connection" => "GET",
                     "team.overview"
+                    | "team.refresh_status"
                     | "team.usage"
                     | "team.backup"
                     | "team.list_members"
@@ -142,6 +155,7 @@ impl PanelRequest {
             _ => return None,
         };
         let path = match operation {
+            "team.refresh_status" => "/api/team/status".into(),
             "gateway.connection" => "/api/gateway".into(),
             "gateway.create_client" | "gateway.rotate_client" | "gateway.revoke_client" => {
                 "/api/gateway/clients".into()

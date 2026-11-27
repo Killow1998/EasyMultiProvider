@@ -299,6 +299,24 @@ fn active(server: &ServerHandle) -> Arc<crate::modules::registry::ActiveModule> 
     server.state.backend.modules.registry.get("team").unwrap()
 }
 
+#[test]
+fn team_handshake_declares_a_settings_panel_with_background_and_post_reads() {
+    use emp_modules::manifest::panel::PanelRequest;
+
+    fixture(false, false, async |server, _, _, _| {
+        let active = active(server);
+        let panel = &active.panels["settings"];
+        assert!(panel.uses.settings && panel.uses.background);
+        for operation in ["team.list_members", "team.usage"] {
+            let request = PanelRequest::ManagementRead {
+                operation: operation.into(),
+            };
+            assert!(panel.requests.contains(&request), "{operation}");
+            assert_eq!(request.descriptor()["method"], "POST");
+        }
+    });
+}
+
 fn running_digest(server: &ServerHandle) -> String {
     server
         .state

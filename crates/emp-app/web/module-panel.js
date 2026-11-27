@@ -6,9 +6,7 @@ class EmpModulePanel extends HTMLElement {
   async open(row, props, host) {
     this.#props = props;
     if (row.ui.panel.format === 'api2') return host.legacy.open(this, row, props, host.back);
-    const panel = row.ui.panel;
     const reads = this.#reads = new AbortController();
-    const notices = new Set();
     const current = () => this.isConnected && !reads.signal.aborted && host.current(row);
     const ensureCurrent = () => {
       if (!current()) throw new DOMException('Panel closed', 'AbortError');
@@ -19,75 +17,32 @@ class EmpModulePanel extends HTMLElement {
       button, input, select, textarea { font: inherit; }
       :is(button, input, select, textarea):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }`;
     this.attachShadow({mode:"open"}).append(style, root);
-    const context = Object.freeze({
-      signal: reads.signal,
-      request: async (kind, payload = {}) => {
-        ensureCurrent();
-        const request = panel.requests.find(request => request.kind === kind
-          && (!request.operation || request.operation === payload.operation));
-        if (!request) throw new TypeError('Unsupported panel request');
-        switch (kind) {
-          case 'management.read':
-          case 'management.write': {
-            const {method, path} = request;
-            const data = request.operation === 'gateway.create_client' ? {name:payload.data?.name}
-              : request.operation === 'gateway.rotate_client' ? {id:payload.data?.id} : payload.data;
-            const options = method === 'GET' ? {} : {method, body:JSON.stringify(data ?? {})};
-            const query = method === 'GET' && data ? '?' + new URLSearchParams(data) : '';
-            if (kind === 'management.read') options.signal = reads.signal;
-            const value = await host.api(path + query, options);
-            if (kind === 'management.write') await host.managementWritten(request.operation);
-            ensureCurrent();
-            return value;
-          }
-          case 'settings.read': {
-            const state = await host.api('/api/config', {signal:reads.signal});
-            ensureCurrent();
-            return projectPanelSettings(row.id, state);
-          }
-          case 'settings.write': {
-            const {id, value} = payload;
-            const receipt = await host.api('/api/modules/settings', {method:'POST', body:JSON.stringify({
-              module:row.id, panel:panel.id, generation:panel.generation, id, value
-            })});
-            await host.settingsSaved();
-            ensureCurrent();
-            return receipt;
-          }
-          case 'navigation.open':
-            return host.navigate(payload.destination, structuredClone(payload.data), current);
-          case 'notification.show': {
-            const id = host.showNotice(payload.message, payload.error, {
-              persist:payload.persist, actions:payload.actions?.map(({id, label, primary}) => ({
-                label, primary, run:() => {
-                  if (current()) root.dispatchEvent(new CustomEvent('emp-panel-action', {detail:id}));
-                }
-              }))
-            });
-            notices.add(id);
-            return id;
-          }
-          case 'notification.withdraw':
-            if (notices.delete(payload.id)) host.withdrawNotice(payload.id);
-        }
-      }
+    const {context, dispose} = modulePanelContext(row, reads, current, host, id => {
+      root.dispatchEvent(new CustomEvent('emp-panel-action', {detail:id}));
     });
-    this.#lifecycle = {dispose:() => {
-      for (const id of notices) host.withdrawNotice(id);
-    }};
+    this.#lifecycle = {dispose};
+    root.addEventListener('emp-panel-status', event => {
+      if (current()) host.status(event.detail);
+    }, {signal:reads.signal});
+    root.addEventListener('emp-panel-request-submit', () => {
+      if (current()) host.submit();
+    }, {signal:reads.signal});
     root.addEventListener('emp-panel-view', event => {
       if (current()) host.view(event.detail, type => {
         if (type === 'emp-panel-submit') {
           ensureCurrent();
           const operations = [];
           root.dispatchEvent(new CustomEvent(type, {detail:{waitUntil:operation => operations.push(operation)}}));
-          return Promise.all(operations);
+          return Promise.allSettled(operations).then(outcomes => {
+            const failure = outcomes.find(outcome => outcome.status === 'rejected');
+            if (failure) throw failure.reason;
+          });
         }
         return current() && root.dispatchEvent(new Event(type, {cancelable:true}));
       });
     }, {signal:reads.signal});
     try {
-      const {mount} = await import(`${panel.url}&generation=${panel.generation}`);
+      const {mount} = await importModulePanel(row);
       if (!current()) return;
       const instance = mount(root, context);
       if (!current()) { instance.dispose(); return; }
@@ -111,7 +66,7 @@ class EmpModulePanel extends HTMLElement {
     const lifecycle = this.#lifecycle;
     this.#lifecycle = null;
     this.#reads?.abort();
-    try { lifecycle?.dispose(); }
+    try { lifecycle?.dispose(); this.legacyDispose?.(); }
     catch (error) { console.error(error); }
     finally { this.shadowRoot?.replaceChildren(); }
   }
@@ -122,6 +77,127 @@ class EmpModulePanel extends HTMLElement {
 function modulePanelKey(row) {
   const panel = row?.ui?.panel;
   return panel && JSON.stringify([row.id, panel.id, panel.digest, panel.revision, panel.generation]);
+}
+
+function importModulePanel({ui:{panel}}) {
+  return import(`${panel.url}&generation=${panel.generation}`);
+}
+
+function modulePanelContext(row, reads, current, host, onAction) {
+  const panel = row.ui.panel, notices = new Set();
+  let presented = false;
+  const ensureCurrent = () => {
+    if (!current()) throw new DOMException('Panel closed', 'AbortError');
+  };
+  const context = Object.freeze({
+    signal:reads.signal,
+    request:async (kind, payload = {}) => {
+      ensureCurrent();
+      const request = panel.requests.find(request => request.kind === kind
+        && (!request.operation || request.operation === payload.operation));
+      if (!request) throw new TypeError('Unsupported panel request');
+      switch (kind) {
+        case 'management.read':
+        case 'management.write': {
+          const {method, path} = request;
+          const data = request.operation === 'gateway.create_client' ? {name:payload.data?.name}
+            : request.operation === 'gateway.rotate_client' ? {id:payload.data?.id} : payload.data;
+          const options = method === 'GET' ? {} : {method, body:JSON.stringify(data ?? {})};
+          const query = method === 'GET' && data ? '?' + new URLSearchParams(data) : '';
+          if (kind === 'management.read') options.signal = payload.signal
+            ? AbortSignal.any([reads.signal, payload.signal]) : reads.signal;
+          const value = await host.api(path + query, options);
+          if (kind === 'management.write') await host.managementWritten(row, request, value);
+          options.signal?.throwIfAborted();
+          ensureCurrent();
+          return value;
+        }
+        case 'settings.read': {
+          const state = await host.api('/api/config', {signal:reads.signal});
+          ensureCurrent();
+          return projectPanelSettings(row.id, state);
+        }
+        case 'settings.write': {
+          const {id, value} = payload;
+          const receipt = await host.api('/api/modules/settings', {method:'POST', body:JSON.stringify({
+            module:row.id, panel:panel.id, generation:panel.generation, id, value
+          })});
+          await host.settingsSaved();
+          ensureCurrent();
+          return receipt;
+        }
+        case 'navigation.open':
+          return host.navigate(payload.destination, structuredClone(payload.data), current);
+        case 'notification.show': {
+          const id = host.showNotice(payload.message, payload.error, {
+            persist:payload.persist, group:payload.group,
+            actions:payload.actions?.map(({id, label, primary, attributes}) => ({
+              label, primary,
+              attributes:Object.fromEntries(Object.entries(attributes ?? {}).filter(([key]) => /^data-[a-z0-9-]+$/.test(key))),
+              run:() => { if (current()) onAction(id); }
+            }))
+          });
+          notices.add(id);
+          return id;
+        }
+        case 'notification.withdraw':
+          if (notices.delete(payload.id)) host.withdrawNotice(payload.id);
+          break;
+        case 'notification.remember':
+          host.rememberNotices(payload.entries);
+          break;
+        case 'presentation.update':
+          presented = true;
+          host.present(payload);
+      }
+    }
+  });
+  return {context, dispose() {
+    reads.abort();
+    for (const id of notices) host.withdrawNotice(id);
+    if (presented) host.present({});
+  }};
+}
+
+function createModuleBackgrounds(host, legacy) {
+  const active = new Map();
+  function sync(rows) {
+    const desired = new Map(rows.filter(row => row.ui.panel?.background || legacy.hasBackground(row))
+      .map(row => [row.id, row]));
+    for (const [id, owner] of active) {
+      if (owner.key === modulePanelKey(desired.get(id))) continue;
+      active.delete(id);
+      owner.dispose();
+    }
+    for (const [id, row] of desired) {
+      if (active.has(id)) continue;
+      const reads = new AbortController(), owner = {key:modulePanelKey(row)};
+      const current = () => active.get(id) === owner;
+      const {context, dispose} = modulePanelContext(row, reads, current, host, action => owner.instance.action(action));
+      owner.dispose = () => {
+        dispose();
+        if (row.ui.panel.format === 'api2') legacy.stopBackground(row);
+        else owner.instance?.dispose();
+      };
+      active.set(id, owner);
+      const start = row.ui.panel.format === 'api2' ? legacy.startBackground(row)
+        : importModulePanel(row).then(entry => current() && entry.startBackground(context, host.props()));
+      owner.ready = start.then(instance => {
+        if (current()) owner.instance = instance;
+        else instance?.dispose?.();
+      }).catch(() => { if (current()) { active.delete(id); owner.dispose(); } });
+    }
+  }
+  return {
+    sync,
+    refresh:() => { for (const {instance} of active.values()) instance?.refresh(host.props()); },
+    written(row, operation, value) {
+      const owner = active.get(row.id);
+      if (owner?.key === modulePanelKey(row)) {
+        return owner.ready.then(() => owner.instance?.written?.(operation, value));
+      }
+    }
+  };
 }
 
 function projectPanelSettings(module, config) {

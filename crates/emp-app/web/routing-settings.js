@@ -31,10 +31,10 @@ function createRoutingSettings({api, getState, cloneState, persistState, openMod
   const creditModels = ['gpt-image-2.6-flare', 'gpt-image-2.6-sunburst'];
   const creditEndpoint = 'https://api.openai.com/v1';
   const isCreditService = provider => provider?.enabled !== false && provider?.auth_mode === 'api_key' && provider.base_url === creditEndpoint;
-  function connectCredit(back) {
+  function connectCredit(back, done) {
     const current = getState().image_routing?.credit;
     const provider = getState().providers.find(item => item.id === current?.provider && isCreditService(item) && /^openai-image-credit(?:-\d+)?$/.test(item.id));
-    const reopen = () => connectCredit(back);
+    const reopen = () => connectCredit(back, done);
     openModal(tr('models.credit_service'), `<div class="settings-list" id="credit_connect_form">
       <div class="form-links"><a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener">${tr('models.credit_create_key')}</a>
       <button type="button" class="secondary" id="credit_copy_prompt">${tr('models.credit_copy_prompt')}</button></div>
@@ -65,7 +65,7 @@ function createRoutingSettings({api, getState, cloneState, persistState, openMod
         cycle_started_at:start,expires_at:expiry,budget_cents:Math.round($('credit_connect_budget').valueAsNumber*100),
         percent:$('credit_connect_percent').valueAsNumber,renew_monthly:$('credit_connect_monthly').checked}};
       await persistState(tr('models.settings_saved'), candidate);
-      if (form.isConnected) open({back});
+      if (form.isConnected) done ? done(id) : open({back});
     }, null, {back,reopen});
     $('credit_copy_prompt').onclick = async event => {
       const button = event.currentTarget;

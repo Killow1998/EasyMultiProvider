@@ -1,3 +1,4 @@
+import { access } from 'node:fs/promises';
 import { test, expect, expectModule } from './modules-fixture.mjs';
 import { dialog, serviceCard } from './ui.mjs';
 
@@ -153,7 +154,11 @@ for (const action of ['disable', 'uninstall']) {
   test(`U06 另一标签页${label}后旧 Decision 控件不产生请求`, async ({ page, context, moduleEmpFactory, moduleRelease, decisionUpstreams }) => {
     const requests = [], errors = [];
     const { refresh } = await retireDecisionInOtherTab({ page, context, moduleEmpFactory, moduleRelease, decisionUpstreams }, action, async control => {
-      await control.evaluate(button => { window.retiredDecisionRefresh = () => button.click(); });
+      await control.evaluate(button => {
+        window.retiredDecisionRefresh = () => button.click();
+        const callback = button.onclick;
+        window.retiredDecisionCallback = () => callback.call(button, new MouseEvent('click'));
+      });
       page.on('request', request => {
         if (new URL(request.url()).pathname.startsWith('/api/decisions/')) requests.push(request.url());
       });
@@ -161,6 +166,7 @@ for (const action of ['disable', 'uninstall']) {
     });
     await expect(refresh).toHaveCount(0);
     await page.evaluate(() => window.retiredDecisionRefresh());
+    await page.evaluate(() => window.retiredDecisionCallback());
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
     expect(requests).toEqual([]);
     expect(errors).toEqual([]);
@@ -177,21 +183,22 @@ async function signInTeam(page, server, username) {
   await expect(dialog(page).getByRole('button', { name: 'Manage', exact: true })).toBeVisible();
 }
 
-test('U06 Team 加入、管理员审核入口与成员同步获批共享订阅', async ({ page, context, moduleEmpFactory, moduleRelease, teamServer }) => {
+for (const protocol of [2, 3]) {
+test(`U06 API${protocol} Team 加入、管理员审核入口与成员同步获批共享订阅`, async ({page, context, teamDevice, teamServer, responseGates}) => {
   const claims = { exp: Math.floor(Date.now() / 1000) + 86400, 'https://api.openai.com/auth': {
     chatgpt_account_id: 'u06-subscription', chatgpt_plan_type: 'pro',
   } };
   const token = 'e30.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.fixture';
-  const admin = await moduleEmpFactory({ catalog: teamServer.catalog, config: { codex_base_url: teamServer.url + '/v1' },
+  const {emp:admin, module} = await teamDevice(protocol, { catalog: teamServer.catalog, config: { codex_base_url: teamServer.url + '/v1' },
     nativeAuth: { tokens: { account_id: 'u06-subscription', access_token: token, id_token: token } } });
-  const member = await moduleEmpFactory({ catalog: teamServer.catalog, config: { codex_base_url: teamServer.url + '/v1' } });
-  const module = moduleRelease.modules.get('team');
+  const personalCatalog = teamServer.catalog.map(model => ({...model, slug:'u06-personal-model', display_name:'U06 personal model'}));
+  const {emp:member} = await teamDevice(protocol, {catalog:personalCatalog, config:{codex_base_url:teamServer.url + '/v1'}});
   const memberPage = await context.newPage();
   try {
     for (const [emp, browserPage] of [[admin, page], [member, memberPage]]) {
       await emp.login(browserPage);
       await openModules(browserPage);
-      await changeModule(browserPage, 'team', 'Team Workspace', 'install');
+      if (protocol === 2) await changeModule(browserPage, 'team', 'Team Workspace', 'install');
       await expectModule(emp, module, { installed: true, enabled: true });
       await moduleActions(browserPage, 'Team Workspace').getByRole('button', { name: 'Configure Team Workspace', exact: true }).click();
       await expect(dialog(browserPage).getByRole('heading', { name: 'Join Workspace', exact: true })).toBeVisible();
@@ -239,6 +246,7 @@ test('U06 Team 加入、管理员审核入口与成员同步获批共享订阅',
     expect((await approved).status()).toBe(200);
     await expect(dialog(page).getByRole('button', { name: 'Stop sharing', exact: true })).toBeVisible();
     const synced = memberPage.waitForResponse(response => new URL(response.url()).pathname === '/api/team/sync');
+    const syncedCatalog = memberPage.waitForResponse(response => new URL(response.url()).pathname === '/api/catalog/refresh');
     await dialog(memberPage).getByRole('button', { name: 'Sync', exact: true }).click();
     expect((await synced).status()).toBe(200);
     const accountID = 'team-' + publication.id;
@@ -246,16 +254,71 @@ test('U06 Team 加入、管理员审核入口与成员同步获批共享订阅',
     const account = (await member.config()).accounts.find(row => row.id === accountID);
     expect(account.credential_set).toBe(true);
     await expect(serviceCard(memberPage, account.name)).toBeVisible();
+    expect((await syncedCatalog).status()).toBe(200);
+    const shownCatalog = () => memberPage.evaluate(() => state.catalog_models);
+    await expect.poll(shownCatalog).toEqual((await member.config()).catalog_models);
+    const usage = await responseGates('/api/team/usage', 'POST', memberPage);
+    await dialog(memberPage).locator('[data-team-usage-toggle]').click();
+    expect((await usage.arrived).response.status()).toBe(200);
+    await memberPage.keyboard.press('Escape');
+    await expect(dialog(memberPage)).toHaveAccessibleName('Modules');
+    await teamGear(memberPage).click();
+    await expect(dialog(memberPage).locator('[data-team-breakdown]')).toBeHidden();
+    usage.release();
+    const closed = await Promise.race([usage.cancelled, usage.finished.then(() => null)]);
+    expect(closed?.errorText).toMatch(/ABORTED|CANCELLED/i);
     await memberPage.reload();
     await expect(serviceCard(memberPage, account.name)).toBeVisible();
     expect((await member.storedConfig()).accounts.map(row => row.id)).toContain(accountID);
     await expectModule(admin, module, { installed: true, enabled: true });
     await expectModule(member, module, { installed: true, enabled: true });
+    await openModules(memberPage);
+    await teamGear(memberPage).click();
+    await dialog(memberPage).getByRole('button', {name:'Sign out', exact:true}).click();
+    const signedOut = memberPage.waitForResponse(response => new URL(response.url()).pathname === '/api/team/logout');
+    const signedOutCatalog = memberPage.waitForResponse(response => new URL(response.url()).pathname === '/api/catalog/refresh');
+    await dialog(memberPage).getByRole('button', {name:'Sign out', exact:true}).click();
+    expect((await signedOut).status()).toBe(200);
+    await expect(serviceCard(memberPage, account.name)).toHaveCount(0);
+    expect((await signedOutCatalog).status()).toBe(200);
+    await expect.poll(shownCatalog).toEqual((await member.config()).catalog_models);
+    expect((await member.json('/api/team/status')).joined).toBe(false);
+
+    await expect(dialog(memberPage).getByLabel('Username', {exact:true})).toBeVisible();
+    await dialog(memberPage).getByLabel('Username', {exact:true}).fill('researcher');
+    await dialog(memberPage).getByLabel('Password', {exact:true}).fill(teamServer.password);
+    await dialog(memberPage).getByRole('button', {name:'Sign in', exact:true}).click();
+    await expect(dialog(memberPage).getByRole('button', {name:'Sync', exact:true})).toBeVisible();
+
+    const syncGate = await responseGates('/api/team/sync', 'POST', memberPage);
+    await dialog(memberPage).getByRole('button', {name:'Sync', exact:true}).click();
+    expect((await syncGate.arrived).response.status()).toBe(200);
+    const saved = (await member.storedConfig()).accounts.find(row => row.id === accountID);
+    await access(saved.auth_file);
+    await releaseSyncAfterDisable(member, memberPage, context, syncGate);
+    await moduleActions(memberPage, 'Team Workspace').getByRole('button', {name:'Remove', exact:true}).click();
+    await expect(dialog(memberPage).getByText('Uninstalling signs out of the workspace and removes its synced credentials from this device.')).toBeVisible();
+    await dialog(memberPage).getByRole('button', {name:'Remove', exact:true}).click();
+    await expect(dialog(memberPage)).toHaveAccessibleName('Modules');
+    await expectModule(member, module, {installed:false});
+    await expect(serviceCard(memberPage, account.name)).toHaveCount(0);
+    expect((await member.storedConfig()).accounts).toEqual([]);
+    await expect(access(saved.auth_file)).rejects.toMatchObject({code:'ENOENT'});
+    await dialog(page).getByRole('tab', {name:'Manage members', exact:true}).click();
+    await dialog(page).getByRole('button', {name:'Transfer administrator role', exact:true}).click();
+    await dialog(page).locator('#team_successor').selectOption({label:'U06 member'});
+    const transferred = page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/handover');
+    await dialog(page).getByRole('button', {name:'Transfer administrator role', exact:true}).click();
+    expect((await transferred).status()).toBe(200);
+    await expect(dialog(page).getByRole('heading', {name:'Join Workspace', exact:true})).toBeVisible();
+    await expect(page.getByRole('heading', {name:'EMP', exact:true})).toBeVisible();
+    expect((await admin.json('/api/team/status')).joined).toBe(false);
   } finally {
     await Promise.all([admin.stop(), member.stop()]);
     await memberPage.close();
   }
 });
+}
 
 for (const [id, name, control] of [
   ['gateway', 'Device Gateway', 'Device connections'],
@@ -392,4 +455,203 @@ test('U06 a retired Team approval read cannot issue a notice or schedule another
   } finally {
     await controller.close();
   }
+});
+
+function signalModulesChanged(page) {
+  return page.evaluate(() => {
+    const channel = new BroadcastChannel('emp-management-events');
+    channel.postMessage(['modules-updated', '{}']);
+    channel.close();
+  });
+}
+
+const teamGear = page => moduleActions(page, 'Team Workspace')
+  .getByRole('button', {name:'Configure Team Workspace', exact:true});
+async function releaseSyncAfterDisable(emp, page, context, gate) {
+  const controller = await context.newPage();
+  try {
+    await controller.goto(emp.baseURL);
+    await openModules(controller);
+    await changeModule(controller, 'team', 'Team Workspace', 'disable');
+    await expect(teamGear(page)).toBeDisabled();
+    const receipts = [];
+    const capture = response => {
+      const path = new URL(response.url()).pathname;
+      if (['/api/config', '/api/catalog/refresh', '/api/integration'].includes(path)) receipts.push(path);
+    };
+    page.on('response', capture);
+    try {
+      gate.release();
+      await gate.finished;
+      await expect.poll(() => receipts).toEqual(expect.arrayContaining(['/api/config','/api/catalog/refresh','/api/integration']));
+      await expect(dialog(page)).toHaveAccessibleName('Modules');
+      await expect(dialog(page).getByRole('button', {name:'Sync', exact:true})).toHaveCount(0);
+    } finally {
+      page.off('response', capture);
+    }
+  } finally {
+    await controller.close();
+  }
+}
+
+test('U06 API2 Team finishes a committed sync after another tab disables the module', async ({page, context, teamDevice, teamServer, responseGates}) => {
+  const {emp} = await teamDevice(2, {catalog:teamServer.catalog});
+  await emp.login(page);
+  await openModules(page);
+  await changeModule(page, 'team', 'Team Workspace', 'install');
+  await teamGear(page).click();
+  await signInTeam(page, teamServer, 'manager');
+  const gate = await responseGates('/api/team/sync', 'POST');
+  await dialog(page).getByRole('button', {name:'Sync', exact:true}).click();
+  expect((await gate.arrived).response.status()).toBe(200);
+  await releaseSyncAfterDisable(emp, page, context, gate);
+});
+
+const approvalButtons = page => page.locator('[data-island-member-approve]');
+
+function teamRequests(page, operation) {
+  const requests = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/team/' + operation) requests.push(request);
+  });
+  return requests;
+}
+
+for (const protocol of [2, 3]) {
+  test(`U06 API${protocol} Team hands off approvals and cancels foreground reads`, async ({page, teamDevice, teamServer, responseGates}) => {
+    const {emp} = await teamDevice(protocol, {catalog:teamServer.catalog});
+    await page.clock.install();
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await emp.login(page);
+    await page.clock.pauseAt(new Date(Date.now() + 1000));
+    await openModules(page);
+    if (protocol === 2) await changeModule(page, 'team', 'Team Workspace', 'install');
+    await teamGear(page).click();
+    await teamServer.request('join', {name:'first-waiting', nickname:'First pending member',
+      code:teamServer.code, password:teamServer.password});
+
+    const overview = teamRequests(page, 'overview');
+    const polls = teamRequests(page, 'list_members');
+    const overviewGate = await responseGates('/api/team/overview', 'POST');
+    await signInTeam(page, teamServer, 'manager');
+    expect((await overviewGate.arrived).response.status()).toBe(200);
+    const activePoll = await responseGates('/api/team/list_members', 'POST');
+    await page.clock.runFor(1500);
+    expect((await activePoll.arrived).response.status()).toBe(200);
+    expect(polls).toHaveLength(1);
+    await page.keyboard.press('Escape');
+    await expect(dialog(page)).toHaveAccessibleName('Modules');
+    for (const gate of [overviewGate, activePoll]) {
+      gate.release();
+      const failure = await Promise.race([gate.cancelled, gate.finished.then(() => null)]);
+      expect(failure?.errorText).toMatch(/ABORTED|CANCELLED/i);
+    }
+
+    await page.clock.runFor(1500);
+    await expect(approvalButtons(page)).toHaveCount(1);
+    await page.evaluate(() => {
+      window.repeatedApproval = 0;
+      const observer = new MutationObserver(changes => {
+        for (const change of changes) for (const node of change.addedNodes) {
+          if (node instanceof Element && node.querySelector('[data-island-member-approve]')) window.repeatedApproval++;
+        }
+      });
+      observer.observe(document.getElementById('notification_stack'), {childList:true});
+    });
+    expect(polls).toHaveLength(2);
+    const stale = await responseGates('/api/team/list_members', 'POST');
+    await page.clock.runFor(10000);
+    expect((await stale.arrived).response.status()).toBe(200);
+    const accepted = page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/member_access');
+    await approvalButtons(page).click();
+    expect((await accepted).status()).toBe(200);
+    await expect(approvalButtons(page)).toHaveCount(0);
+    stale.release();
+    await stale.finished;
+    await page.evaluate(() => new Promise(resolve => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = resolve;
+      channel.port2.postMessage(null);
+    }));
+    const next = page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/list_members');
+    await page.clock.runFor(10000);
+    expect((await next).status()).toBe(200);
+    await expect(approvalButtons(page)).toHaveCount(0);
+    expect(await page.evaluate(() => window.repeatedApproval)).toBe(0);
+    expect(overview).toHaveLength(1);
+
+    await changeModule(page, 'team', 'Team Workspace', 'disable');
+    await expect(teamGear(page)).toBeDisabled();
+    const remaining = polls.length;
+    await page.clock.runFor(20000);
+    expect(polls).toHaveLength(remaining);
+    await expect(approvalButtons(page)).toHaveCount(0);
+  });
+
+  test(`U06 API${protocol} Team retires old actions while importing a new generation`, async ({page, teamDevice, teamServer, responseGates}) => {
+    const {emp} = await teamDevice(protocol, {catalog:teamServer.catalog});
+    await page.clock.install();
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await emp.login(page);
+    await page.clock.pauseAt(new Date(Date.now() + 1000));
+    await openModules(page);
+    if (protocol === 2) await changeModule(page, 'team', 'Team Workspace', 'install');
+    await teamGear(page).click();
+    await teamServer.request('join', {name:'waiting', nickname:'Pending member',
+      code:teamServer.code, password:teamServer.password});
+    await signInTeam(page, teamServer, 'manager');
+    await page.keyboard.press('Escape');
+    await page.clock.runFor(1500);
+    await expect(approvalButtons(page)).toHaveCount(1);
+    await expect(page.getByRole('heading', {name:'EMPT', exact:true})).toBeVisible();
+    const script = await responseGates('/assets/module-team.js');
+    const swap = async route => {
+      if (route.request().method() !== 'GET') return route.fallback();
+      const response = await route.fetch();
+      const status = await response.json();
+      status.modules.find(row => row.id === 'team').ui.panel.generation++;
+      await route.fulfill({response, json:status});
+    };
+    await page.route('**/api/modules', swap);
+    await signalModulesChanged(page);
+    expect((await script.arrived).response.status()).toBe(200);
+    await expect(approvalButtons(page)).toHaveCount(0);
+    await expect(page.getByRole('heading', {name:'EMP', exact:true})).toBeVisible();
+    script.release();
+    await script.finished;
+  });
+}
+
+test('U06 a successful module operation refreshes configuration after a newer status read wins', async ({page, moduleEmpFactory, upstream, responseGates}) => {
+  const emp = await moduleEmpFactory({config:{
+    providers:[{id:'provider', name:'Before module operation', base_url:upstream.url + '/v1',
+      protocol:'responses', auth_mode:'api_key', api_key:'fixture-key'}]
+  }});
+  const toolbar = page.locator('#catalog_aggregate_open');
+  const providerName = () => page.evaluate(() => state.providers[0].name);
+  await emp.login(page);
+  await openModules(page);
+  await changeModule(page, 'aggregate', 'Aggregate Routing', 'install');
+  await expect.poll(providerName).toBe('Before module operation');
+
+  const committed = await responseGates('/api/modules', 'POST');
+  await moduleActions(page, 'Aggregate Routing').getByRole('button', {name:'Disable', exact:true}).click();
+  expect((await committed.arrived).response.status()).toBe(200);
+  await expect(toolbar).toHaveCount(0);
+  const config = await emp.config();
+  config.providers[0].name = 'After module operation';
+  expect((await emp.request('/api/config', config)).status).toBe(200);
+  await expect.poll(providerName).toBe('Before module operation');
+  const earlier = await responseGates('/api/modules');
+  committed.release();
+  expect((await earlier.arrived).response.status()).toBe(200);
+
+  const newer = page.waitForResponse(response => response.request().method() === 'GET'
+    && new URL(response.url()).pathname === '/api/modules');
+  await signalModulesChanged(page);
+  await (await newer).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+  earlier.release();
+  await earlier.finished;
+  await expect.poll(providerName).toBe('After module operation');
 });

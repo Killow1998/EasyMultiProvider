@@ -349,16 +349,17 @@ export const test = base.extend({
   emp: async ({ empFactory, empOptions }, use) => { await use(await empFactory(empOptions)); },
   responseGates: async ({ page }, use) => {
     const gates = [];
-    await use(async (path, method = 'GET') => {
+    await use(async (path, method = 'GET', target = page) => {
       const arrived = deferred(), released = deferred(), finished = deferred(), cancelled = deferred();
       let request, used = false;
       const gate = { arrived: arrived.promise, finished: finished.promise, cancelled: cancelled.promise,
         release: released.resolve };
       gates.push(gate);
       const onFailure = failed => { if (failed === request) cancelled.resolve(failed.failure()); };
-      page.on('requestfailed', onFailure);
-      gate.dispose = () => page.off('requestfailed', onFailure);
-      await page.route(url => url.pathname === path, async route => {
+      target.on('requestfailed', onFailure);
+      gate.dispose = () => target.off('requestfailed', onFailure);
+      gate.target = target;
+      await target.route(url => url.pathname === path, async route => {
         if (used || route.request().method() !== method) return route.fallback();
         used = true;
         request = route.request();
@@ -376,7 +377,9 @@ export const test = base.extend({
       return gate;
     });
     for (const gate of gates) gate.release();
-    await page.unrouteAll({ behavior: 'wait' });
+    for (const target of new Set(gates.map(gate => gate.target))) {
+      if (!target.isClosed()) await target.unrouteAll({behavior:'wait'});
+    }
     gates.forEach(gate => gate.dispose());
   },
 });

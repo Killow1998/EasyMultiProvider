@@ -266,6 +266,7 @@ impl Runtime {
                 json!({"format":panel.format,"id":panel.id,"digest":digest,"revision":panel.revision,
                     "generation":active.generation,"url":url,
                     "settings":panel.uses.settings,"toolbar":panel.uses.toolbar,"catalog_edit":panel.uses.catalog_edit,
+                    "background":panel.uses.background,
                     "requests":panel.requests.iter().map(|request| request.descriptor()).collect::<Vec<_>>()})
             }
         })

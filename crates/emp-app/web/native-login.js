@@ -49,13 +49,13 @@ function createNativeLogin({getState,onImported}) {
       }
     };
   }
-  function open({importing=false,back=openServiceChooser}={}) {
+  function open({importing=false,back=openServiceChooser,done}={}) {
     const mode=state.native_account?.auth_mode || 'missing';
     const nativeLabel=mode==='local_key'?'replace_local_key':mode==='api_key'?'replace_api_key':mode==='missing'?'use_native':'replace_native';
     const description=`<p>${tr('login.mode_'+mode)}</p><fieldset id="device_login_target" class="login-choice-group"><legend><span class="form-label">${tr('login.destination')}${shadowHelp('').replace('class="shadow-help"','id="device_login_help" class="shadow-help"')}</span></legend><div class="choice-grid">${[['other','use_other'],['native',nativeLabel]].map(([value,label])=>`<label class="choice native-key-choice"><input type="radio" name="device_login_target" value="${value}" ${(value==='other')===importing?'checked':''}><span><strong>${tr('login.'+label)}</strong></span></label>`).join('')}</div></fieldset><label id="device_account_fields">${tr('services.name')}<input id="device_account_name" maxlength="256" autocomplete="off" placeholder="${tr('services.for_example_work_account')}"></label>`;
     const methods=`<fieldset id="native_login_method" class="login-choice-group"><legend><span class="form-label">${tr('login.method')}${shadowHelp(tr('login.browser_help'))}</span></legend><div class="choice-grid">${['device','browser'].map(method=>`<label class="choice native-key-choice"><input type="radio" name="native_login_method" value="${method}" ${method==='device'?'checked':''}><span><strong>${tr('login.'+(method==='device'?'device_sign_in':'browser_sign_in'))}</strong></span></label>`).join('')}</div></fieldset>`;
     openModal(tr('login.subscription'),`<div id="native_login">${description}${methods}<div class="form-actions"><button type="button" data-native-login-start>${tr('login.sign_in')}</button>${!importing&&mode==='local_key'?`<button type="button" class="danger" data-native-key-remove>${tr('login.remove_key')}</button>`:''}</div><div id="native_login_progress" role="status" aria-live="polite"></div></div>`,'',null,null,{back});
-    const owner={node:$('native_login')};view=owner;
+    const owner={node:$('native_login'),done};view=owner;
     function selectDestination() {
       owner.importing=$('device_login_target').querySelector(':checked').value==='other';owner.signature=null;
       $('device_account_fields').hidden=!owner.importing;
@@ -110,6 +110,8 @@ function createNativeLogin({getState,onImported}) {
       if(result.status==='completed'){
         if(owner.importing)await onImported();
         else {state=await api('/api/config');fill();if(remove)remove.hidden=state.native_account?.auth_mode!=='local_key';}
+        if(active(owner)&&owner.done)owner.done(owner.importing
+          ? getState().accounts.find(account=>account.name===name.value.trim())?.id : '@native');
       }
     } catch(error){if(active(owner)&&owner.request===request){const key='login.'+(error.payload?.error?.code||error.message);$('modal_status').textContent=tr(key)===key?error.message:tr(key);button.disabled=false;destination.disabled=false;method.disabled=false;if(remove)remove.disabled=false;}}
   }

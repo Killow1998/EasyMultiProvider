@@ -6,12 +6,12 @@ function createTutorials({openModal, $, tr, esc, getLanguage}) {
   ];
   const teamLessons = [['team_overview','09-team-workspace'], ['team_share','10-team-share'], ['team_approve','11-team-approve'], ['team_members','12-team-members']];
   const joinLesson = ['team_join', null];
-  let teamJoined = false;
-  const groups = () => [...base, ['team', teamJoined ? [joinLesson, ...teamLessons] : [joinLesson]]];
+  let visible = new Set();
+  const groups = () => [...base, ['team', [joinLesson, ...teamLessons.filter(([id]) => visible.has(id))]]];
   const entries = () => new Map(groups().flatMap(([, items]) => items));
   let selected = 'native_context';
   const title = id => tr(`tutorials.${id}`);
-  function setTeam(joined) { teamJoined = Boolean(joined); }
+  function setVisibility(ids) { visible = new Set(ids); }
   function select(id) {
     const asset = entries().get(id);
     if (asset === undefined) return;
@@ -81,5 +81,5 @@ function createTutorials({openModal, $, tr, esc, getLanguage}) {
     };
     select(selected);
   }
-  return {open, setTeam};
+  return {open, setVisibility};
 }

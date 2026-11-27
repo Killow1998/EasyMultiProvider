@@ -2,6 +2,7 @@ use emp_modules::{
     handshake::{INITIALIZE, Initialize, Initialized},
     manifest::{
         ApiRequirement, Contribution, HookPhase, ModuleManifest, PanelRead, READ_PANEL, RouteAuth,
+        panel::{Panel, PanelFormat, PanelKind, PanelRequest, PanelUses, ToolbarSlot},
     },
     peer::{ErrorCode, Handlers, Peer, ResponseError, Side},
     team_hooks::{AccessFacts, AccessOperation, AccountsSnapshot, CatalogSnapshot, HookInput},
@@ -53,7 +54,7 @@ pub fn run(
                 ]
                 .into_iter()
                 .map(|phase| Contribution::Hook { phase })
-                .chain([Contribution::Catalog])
+                .chain([Contribution::Catalog, panel()])
                 .chain(
                     [
                         (STATUS_ROUTE, "GET", "/status"),
@@ -101,12 +102,14 @@ pub fn run(
             return Err(error(ErrorCode::InvalidParams, "unknown panel entry"));
         }
         Ok(json!(concat!(
-            "(()=>{const style=document.getElementById('emp_team_style')||document.head.appendChild(Object.assign(document.createElement('style'),{id:'emp_team_style'}));style.textContent=String.raw`",
-            include_str!("../../emp-mod-team/web/team.css"),
-            "`;})();\n",
-            include_str!("../../emp-mod-team/web/team-profile.js"),
+            "const teamStyles = String.raw`",
+            include_str!("../web/team.css"),
+            "`\n",
+            include_str!("../web/profiles.js"),
             "\n",
-            include_str!("../../emp-mod-team/web/team-workspace.js")
+            include_str!("../web/workspace.js"),
+            "\n",
+            include_str!("../web/panel.js"),
         )))
     });
     handlers.register(HookPhase::ProjectAccounts.method(), |params, _, peer| {
@@ -149,6 +152,79 @@ pub fn run(
         },
     );
     Peer::connect(Side::Module, input, output, handlers)?.wait()
+}
+
+fn panel() -> Contribution {
+    use PanelRequest::{
+        ManagementRead, ManagementWrite, NotificationRemember, NotificationShow,
+        NotificationWithdraw, PresentationUpdate,
+    };
+
+    Contribution::EsmPanel(Panel {
+        kind: PanelKind::Panel,
+        id: "settings".into(),
+        entry: "team.js".into(),
+        revision: env!("CARGO_PKG_VERSION").into(),
+        format: PanelFormat::Esm,
+        uses: PanelUses {
+            settings: true,
+            toolbar: Some(ToolbarSlot::Workspace),
+            background: true,
+            ..PanelUses::default()
+        },
+        requests: [
+            "status",
+            "refresh_status",
+            "notices",
+            "overview",
+            "usage",
+            "backup",
+            "list_members",
+            "profiles",
+            "profile",
+            "subscriptions",
+            "audit",
+            "shared_services",
+            "discover",
+            "publish_source",
+            "join_code",
+        ]
+        .into_iter()
+        .map(|name| ManagementRead {
+            operation: format!("team.{name}"),
+        })
+        .chain(
+            [
+                "login",
+                "logout",
+                "join",
+                "profile_visibility",
+                "member_access",
+                "member_tiers",
+                "remove_member",
+                "reject_member",
+                "budget",
+                "weekly_budget",
+                "handover",
+                "publish",
+                "sync",
+                "issue_invite",
+                "review_service",
+                "remove_service",
+            ]
+            .into_iter()
+            .map(|name| ManagementWrite {
+                operation: format!("team.{name}"),
+            }),
+        )
+        .chain([
+            NotificationShow,
+            NotificationWithdraw,
+            NotificationRemember,
+            PresentationUpdate,
+        ])
+        .collect(),
+    })
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, ResponseError> {
