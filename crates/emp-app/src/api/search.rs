@@ -40,7 +40,7 @@ pub(crate) fn execute(
     let policy = legacy_policy(state);
     let incoming = request.incoming();
     let hooks = policy.call_hooks_for(&incoming);
-    let mut context = AccessContext::new(&incoming, cancel.as_mut()).with_hooks(state, &hooks);
+    let mut context = AccessContext::new(&incoming, cancel.as_mut()).with_hooks(&hooks);
     let scan = policy.subscription_scan(&context);
     let mut denied = scan.project_accounts(&mut config, &context);
     let credentials = native_auth_document(&state.backend.codex.auth_path)

@@ -1209,7 +1209,7 @@ fn team_uninstall_keeps_the_api2_reservation_until_cleanup_finishes() {
                 "Team files must be removed before saving the installation table"
             );
             assert_eq!(result.unwrap_err(), "module_busy");
-            assert!(registry.hooks().is_empty());
+            assert!(registry.hooks().0.is_empty());
         };
         tokio::join!(uninstall, publish);
         assert!(!profile.exists());
@@ -1909,7 +1909,7 @@ fn hook_snapshot_excludes_modules_published_during_the_read() {
             observed(prepared).await;
         }
         let reader = Arc::clone(modules);
-        let snapshot = tokio::task::spawn_blocking(move || reader.registry.hooks())
+        let snapshot = tokio::task::spawn_blocking(move || reader.registry.hooks().0)
             .await
             .unwrap();
         let generations = snapshot
@@ -2029,57 +2029,92 @@ fn assert_legacy_team_budget(path: &str, content_type: &str, body: &[u8]) {
 }
 
 #[test]
-fn images_and_realtime_budget_use_the_captured_api2_worker_after_replacement() {
+fn images_budget_matches_the_subscription_and_uses_the_captured_api2_worker() {
+    assert_captured_api2_budget(true);
+}
+
+#[test]
+fn realtime_budget_uses_the_captured_api2_worker() {
+    assert_captured_api2_budget(false);
+}
+
+fn assert_captured_api2_budget(images: bool) {
+    let workspace =
+        OneShotUpstream::start(json!({"day":1,"used":if images { 10 } else { 2 },"limit":10}));
     let dir = fixture_dir().unwrap();
     let root = dir.path();
-    seed_disabled_team(root);
+    let base = workspace.base_url();
+    let base = base.trim_end_matches("/v1");
+    let endpoint = json!({"value":{"url":format!("{base}/workspace/v1/budget-status"),
+        "method":"get","announcement_origin":null},"error":null});
+    seed_disabled_team_with(
+        root,
+        &format!("while read -r line; do printf '%s\n' '{endpoint}'; done"),
+    );
     let auth = json!({"tokens":{"access_token":"native-token","account_id":"native-owner"}});
     std::fs::write(root.join("auth.json"), auth.to_string()).unwrap();
     let path = root.join("state/team-profile.json");
     let vault = emp_state::VaultStore::from_sources(None, &root.join("state/master.key")).unwrap();
     let mut profile = vault.read_encrypted_json(&path).unwrap();
-    profile["session"]["identity"]["native_usage"] = json!([{
-        "share":"cccccccccccccccccccccccccccccccc",
-        "account_identity":emp_state::accounts::account_auth_identity(&auth),
-    }]);
+    let identity = emp_state::accounts::account_auth_identity(&auth);
+    profile["session"]["base"] = json!(base);
+    profile["session"]["identity"]["native_usage"] = if images {
+        profile["imported"][SHARED_ACCOUNTS[0]]["account_identity"] = json!(identity);
+        json!([])
+    } else {
+        json!([{
+            "share":"cccccccccccccccccccccccccccccccc",
+            "account_identity":identity,
+        }])
+    };
     vault.write_encrypted_json(&path, &profile).unwrap();
     with_runtime_fixture(dir, async |server, _| {
-        change_module(server, "team", "enable", 200).await;
         let state = &server.state;
         let policy = crate::modules::legacy_policy(state);
-        let hooks = policy.call_hooks(None);
-        let context = crate::modules::AccessContext::default().with_hooks(state, &hooks);
-        let retired = state
-            .backend
-            .modules
-            .registry
-            .clear(TEAM_MODULE, None)
-            .unwrap();
-        assert!(
-            crate::modules::legacy_runtime("team")
-                .hold_for_test(&state.backend.modules)
-                .is_none()
-        );
-        let route = emp_domain::resolved_route_from_parts(
-            "model",
-            serde_json::from_value(json!({"id":"codex-native","base_url":"http://127.0.0.1:1",
-                "protocol":"responses","auth_mode":"forward","implicit_native":true}))
-            .unwrap(),
-            serde_json::from_value(json!({"id":"model","upstream_id":"model"})).unwrap(),
-            emp_domain::RouteSource::ImplicitNative,
-        )
-        .unwrap();
-        let images = policy.image_budget(&route, &context).err();
-        let realtime = policy.prepare_realtime(&auth, &context).err();
-        let codes =
-            [images, realtime].map(|error| error.map(|error| error.body["error"]["code"].clone()));
-        assert_eq!(
-            codes,
-            [
-                Some(json!("workspace_budget_unavailable")),
-                Some(json!("workspace_budget_unavailable"))
-            ]
-        );
-        drop(retired);
+        policy.isolate_team_for_test();
+        change_module(server, "team", "enable", 200).await;
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let policy = crate::modules::legacy_policy(&state);
+            let hooks = policy.call_hooks_for(&Default::default());
+            drop(
+                state
+                    .backend
+                    .modules
+                    .registry
+                    .clear(TEAM_MODULE, None)
+                    .unwrap(),
+            );
+            assert!(
+                crate::modules::legacy_runtime("team")
+                    .hold_for_test(&state.backend.modules)
+                    .is_none()
+            );
+            let context = crate::modules::AccessContext::default().with_hooks(&hooks);
+            if images {
+                let route = emp_domain::resolved_route_from_parts(
+                    "model",
+                    serde_json::from_value(json!({"id":"codex-native","base_url":"http://127.0.0.1:1",
+                        "protocol":"responses","auth_mode":"forward","account":{"id":"codex-native"}}))
+                    .unwrap(),
+                    serde_json::from_value(json!({"id":"model","upstream_id":"model"})).unwrap(),
+                    emp_domain::RouteSource::SubscriptionAccount,
+                )
+                .unwrap();
+                let denied = policy
+                    .image_budget(&route, &context)
+                    .err()
+                    .expect("VPS denied Images");
+                assert_eq!(denied.body["error"]["code"], "workspace_budget_reached");
+            } else {
+                assert!(
+                    policy.prepare_realtime(&auth, &context).is_ok(),
+                    "VPS allowed Realtime"
+                );
+            }
+        }).await.unwrap();
+        let (path, headers, _) = workspace.observed();
+        assert_eq!(path, "/workspace/v1/budget-status");
+        assert_eq!(headers["authorization"], "Bearer fixture");
     });
 }

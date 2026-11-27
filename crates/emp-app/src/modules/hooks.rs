@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 
-use super::registry::{ActiveModule, ModuleRegistry};
+use super::registry::ActiveModule;
 
 pub(crate) struct HookOperation {
     modules: Vec<Arc<ActiveModule>>,
@@ -76,13 +76,12 @@ impl From<CallError> for Failure {
 }
 
 impl HookOperation {
-    pub(crate) fn capture(
-        registry: &ModuleRegistry,
+    pub(crate) fn from_snapshot(
+        modules: Vec<Arc<ActiveModule>>,
         diagnostics: &Arc<Diagnostics>,
         id: Option<&str>,
         deadline: Option<Instant>,
     ) -> Option<Arc<Self>> {
-        let modules = registry.hooks();
         (!modules.is_empty()).then(|| {
             Arc::new(Self {
                 modules,

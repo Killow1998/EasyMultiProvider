@@ -83,7 +83,7 @@ impl NativeSession {
                     request_headers,
                     Some(&mut UpstreamCancel::WebSocketPeer(&mut monitor)),
                 )
-                .with_hooks(state, hooks),
+                .with_hooks(hooks),
             )
             .await;
         if matches!(

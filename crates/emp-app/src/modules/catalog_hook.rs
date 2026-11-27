@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(super) fn capture(state: &ServerState) -> Option<Arc<HookOperation>> {
-    HookOperation::capture(
-        &state.backend.modules.registry,
+    HookOperation::from_snapshot(
+        state.backend.modules.registry.hooks().0,
         &state.backend.diagnostics,
         None,
         None,

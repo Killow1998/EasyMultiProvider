@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -142,6 +142,7 @@ pub struct TeamRelay {
     drop_reply: Arc<AtomicBool>,
     hold_reply: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     reports: Arc<Mutex<Vec<Report>>>,
+    report_requests: Arc<AtomicUsize>,
     received: mpsc::Receiver<Report>,
     worker: Option<JoinHandle<()>>,
 }
@@ -159,11 +160,13 @@ impl TeamRelay {
         let drop_reply = Arc::new(AtomicBool::new(false));
         let hold_reply = Arc::new(Mutex::new(None::<mpsc::Receiver<()>>));
         let reports = Arc::new(Mutex::new(Vec::new()));
+        let report_requests = Arc::new(AtomicUsize::new(0));
         let (accepted, received) = mpsc::channel();
         let stopped = Arc::clone(&stopping);
         let discard = Arc::clone(&drop_reply);
         let hold = Arc::clone(&hold_reply);
         let observed = Arc::clone(&reports);
+        let requests = Arc::clone(&report_requests);
         let websocket_destination = websocket_port.clone();
         let worker = thread::spawn(move || {
             thread::scope(|scope| {
@@ -175,6 +178,7 @@ impl TeamRelay {
                     let discard = Arc::clone(&discard);
                     let hold = Arc::clone(&hold);
                     let observed = Arc::clone(&observed);
+                    let requests = Arc::clone(&requests);
                     let accepted = accepted.clone();
                     let websocket_destination = websocket_destination.clone();
                     scope.spawn(move || {
@@ -201,6 +205,12 @@ impl TeamRelay {
                             .expect("provider catalog reply");
                             return;
                         }
+                        let report_gate = if path == "/workspace/v1/report" {
+                            requests.fetch_add(1, Ordering::AcqRel);
+                            hold.lock().expect("report gate").take()
+                        } else {
+                            None
+                        };
                         let websocket_port = websocket_destination.load(Ordering::Acquire);
                         let upgrade = websocket_port != 0 && headers.get("upgrade")
                             .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
@@ -246,6 +256,7 @@ impl TeamRelay {
                         }
                         let (status, headers, reply) = super::http::read_message(&mut backend, true)
                             .expect("read Team response");
+                        let mut lose_reply = false;
                         if path == "/workspace/v1/report"
                             && status.split_whitespace().nth(1) == Some("200")
                         {
@@ -258,16 +269,15 @@ impl TeamRelay {
                                     .clone(),
                                 inserted: receipt["inserted"].as_u64().expect("inserted events"),
                             };
-                            let gate = hold.lock().expect("report gate").take();
-                            let lose_reply = discard.swap(false, Ordering::AcqRel);
+                            lose_reply = discard.swap(false, Ordering::AcqRel);
                             observed.lock().expect("wire reports").push(report.clone());
                             let _ = accepted.send(report);
-                            if let Some(gate) = gate {
-                                let _ = gate.recv_timeout(io_timeout().duration());
-                            }
-                            if lose_reply {
-                                return;
-                            }
+                        }
+                        if let Some(gate) = report_gate {
+                            let _ = gate.recv_timeout(io_timeout().duration());
+                        }
+                        if lose_reply {
+                            return;
                         }
                         let mut head = format!("{status}\r\n");
                         for (name, value) in headers {
@@ -297,6 +307,7 @@ impl TeamRelay {
             drop_reply,
             hold_reply,
             reports,
+            report_requests,
             received,
             worker: Some(worker),
         }
@@ -341,7 +352,7 @@ impl TeamRelay {
     }
 
     pub fn report_count(&self) -> usize {
-        self.reports.lock().expect("wire reports").len()
+        self.report_requests.load(Ordering::Acquire)
     }
 
     fn finish(mut self) -> thread::Result<()> {

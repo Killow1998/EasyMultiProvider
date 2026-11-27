@@ -1,6 +1,4 @@
-use emp_modules::team_host::{
-    BudgetKind, BudgetNotice, BudgetOccurrence, BudgetStatus, Endpoint, Method, Operation,
-};
+use emp_modules::team_host::{BudgetKind, Endpoint, Method, Operation};
 use url::Url;
 
 pub(super) fn endpoint(mut origin: Url, operation: Operation) -> Endpoint {
@@ -79,26 +77,13 @@ pub(super) fn identifier(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-pub(super) fn budget_notice(
-    status: BudgetStatus,
-    previous: &[BudgetOccurrence],
+pub(super) fn notice_text(
+    kind: BudgetKind,
     english: bool,
-) -> Option<BudgetNotice> {
-    let BudgetStatus {
-        day,
-        used,
-        limit,
-        kind,
-    } = status;
-    let (used, limit) = (used?, limit?);
-    let reached = used >= limit;
-    if (!reached && i128::from(used) * 10 < i128::from(limit) * 9)
-        || previous
-            .iter()
-            .any(|entry| entry.day == day && (entry.reached || !reached))
-    {
-        return None;
-    }
+    reached: bool,
+    used: i64,
+    limit: i64,
+) -> (String, String) {
     let remaining = limit.saturating_sub(used).max(0);
     let title = if english {
         "EMP · Team budget"
@@ -122,14 +107,7 @@ pub(super) fn budget_notice(
             format!("接近团队每周预算，剩余 US${dollars:.2}。")
         }
     };
-    Some(BudgetNotice {
-        day,
-        reached,
-        used,
-        limit,
-        title: title.into(),
-        message,
-    })
+    (title.into(), message)
 }
 
 #[cfg(test)]
@@ -176,39 +154,5 @@ mod tests {
         let backup = endpoint(origin, Operation::Backup);
         assert_eq!(backup.url, "https://workspace.example/workspace/v1/backup");
         assert!(matches!(backup.method, Method::Get));
-    }
-
-    #[test]
-    fn budget_notices_warn_once_per_period_then_allow_a_reached_notice() {
-        let weekly = |used| BudgetStatus {
-            day: 17,
-            used: Some(used),
-            limit: Some(1_000_000_000),
-            kind: BudgetKind::WeeklyUsd,
-        };
-        assert!(budget_notice(weekly(899_999_999), &[], true).is_none());
-        let near = budget_notice(weekly(900_000_000), &[], true).unwrap();
-        assert_eq!(
-            near.message,
-            "Approaching the weekly team budget. US$0.10 remaining."
-        );
-        let previous = [BudgetOccurrence {
-            day: 17,
-            reached: false,
-        }];
-        assert!(budget_notice(weekly(999_999_999), &previous, true).is_none());
-        let reached = budget_notice(weekly(1_000_000_000), &previous, false).unwrap();
-        assert_eq!(reached.message, "已达到团队每周预算。");
-        assert!(
-            budget_notice(
-                weekly(1_100_000_000),
-                &[BudgetOccurrence {
-                    day: 17,
-                    reached: true
-                }],
-                false
-            )
-            .is_none()
-        );
     }
 }

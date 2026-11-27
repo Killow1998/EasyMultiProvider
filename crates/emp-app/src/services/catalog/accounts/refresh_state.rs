@@ -92,7 +92,11 @@ impl CatalogRefreshState {
         self.poll_gate.lock().ok()
     }
 
-    pub(super) fn wait_for_work(&self, stopping: impl Fn() -> bool) -> Option<bool> {
+    pub(super) fn wait_for_work(
+        &self,
+        stopping: impl Fn() -> bool,
+        before_wait: impl Fn(),
+    ) -> Option<bool> {
         let mut queue = self.queue.lock().ok()?;
         loop {
             if stopping() {
@@ -105,6 +109,7 @@ impl CatalogRefreshState {
                 queue.running = true;
                 return Some(force);
             }
+            before_wait();
             let (next, timeout) = self
                 .wake
                 .wait_timeout(queue, CATALOG_RECONCILE_INTERVAL)

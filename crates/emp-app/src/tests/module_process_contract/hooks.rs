@@ -249,7 +249,8 @@ impl Fixture {
     }
 
     fn capture(&self, id: &str) -> Arc<HookOperation> {
-        HookOperation::capture(&self.registry, &self.diagnostics, Some(id), None).unwrap()
+        HookOperation::from_snapshot(self.registry.hooks().0, &self.diagnostics, Some(id), None)
+            .unwrap()
     }
 
     async fn event(&mut self) -> Value {
@@ -305,7 +306,10 @@ async fn receipts(process: &ModuleProcess) -> Vec<FrameReceipt> {
 #[tokio::test]
 async fn hooks_follow_id_order_and_allow_callbacks_during_dispatch() {
     let mut fixture = Fixture::new();
-    assert!(HookOperation::capture(&fixture.registry, &fixture.diagnostics, None, None).is_none());
+    assert!(
+        HookOperation::from_snapshot(fixture.registry.hooks().0, &fixture.diagnostics, None, None)
+            .is_none()
+    );
     let zeta = fixture
         .install(
             "zeta",
@@ -432,9 +436,13 @@ async fn check_shared_phase_deadline(parent_budget: Option<Duration>) {
     let (start, started) = oneshot::channel();
     let running = tokio::task::spawn_blocking(move || {
         let parent_deadline = parent_budget.map(|budget| Instant::now() + budget);
-        let operation =
-            HookOperation::capture(&registry, &diagnostics, Some("deadline"), parent_deadline)
-                .unwrap();
+        let operation = HookOperation::from_snapshot(
+            registry.hooks().0,
+            &diagnostics,
+            Some("deadline"),
+            parent_deadline,
+        )
+        .unwrap();
         start.send((Instant::now(), parent_deadline)).unwrap();
         let result = operation.dispatch::<bool, _>(
             ProjectCatalog,

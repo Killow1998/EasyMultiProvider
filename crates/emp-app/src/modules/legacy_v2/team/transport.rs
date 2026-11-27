@@ -1,4 +1,4 @@
-use super::{Failure, Result};
+use super::{super::runtime::V2Handle, Failure, Result};
 use crate::app::ServerState;
 use crate::services::configuration::{CommittedChange, after_commit};
 use emp_modules::{
@@ -11,18 +11,18 @@ use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
 
 pub(super) fn policy<T: DeserializeOwned>(state: &ServerState, request: Request) -> Result<T> {
-    let worker = state
+    policy_v2(&live_worker(state)?, request)
+}
+
+pub(super) fn live_worker(state: &ServerState) -> Result<V2Handle> {
+    state
         .backend
         .modules
         .v2(Module::Team)
-        .ok_or_else(|| Failure(400, "module_disabled".into()))?;
-    policy_v2(&worker, request)
+        .ok_or_else(|| Failure(400, "module_disabled".into()))
 }
 
-pub(super) fn policy_v2<T: DeserializeOwned>(
-    worker: &super::super::runtime::V2Handle,
-    request: Request,
-) -> Result<T> {
+pub(super) fn policy_v2<T: DeserializeOwned>(worker: &V2Handle, request: Request) -> Result<T> {
     worker
         .call_typed(Command::Team { request })
         .map_err(|error| {
@@ -36,17 +36,12 @@ pub(super) fn policy_v2<T: DeserializeOwned>(
 }
 
 pub(super) fn plan_endpoint(
-    state: &ServerState,
+    worker: &V2Handle,
     base: &str,
     operation: Operation,
 ) -> Result<Endpoint> {
-    policy(
-        state,
-        Request::Endpoint {
-            base: base.into(),
-            operation,
-        },
-    )
+    let base = base.into();
+    policy_v2(worker, Request::Endpoint { base, operation })
 }
 
 pub(super) fn request(
@@ -56,7 +51,18 @@ pub(super) fn request(
     operation: Operation,
     body: Option<&Value>,
 ) -> Result<Value> {
-    let endpoint = plan_endpoint(state, base, operation)?;
+    request_with_worker(state, &live_worker(state)?, base, token, operation, body)
+}
+
+pub(super) fn request_with_worker(
+    state: &ServerState,
+    worker: &V2Handle,
+    base: &str,
+    token: Option<&str>,
+    operation: Operation,
+    body: Option<&Value>,
+) -> Result<Value> {
+    let endpoint = plan_endpoint(worker, base, operation)?;
     let body = body.map(|body| serde_json::to_vec(body).expect("workspace request"));
     let reply = send(state, &endpoint, token, body)?;
     let valid = match operation {

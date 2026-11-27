@@ -12,7 +12,20 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-pub(crate) type CallHooks = Option<Arc<HookOperation>>;
+#[derive(Clone)]
+pub(crate) struct CallHooks {
+    pub(crate) operation: Option<Arc<HookOperation>>,
+    pub(super) legacy_team: Option<super::legacy_v2::V2Handle>,
+}
+
+impl CallHooks {
+    fn team_owns_budget(&self) -> bool {
+        self.operation
+            .as_deref()
+            .and_then(|operation| operation.module(TEAM))
+            .is_some_and(|module| module.hooks.contains(&HookPhase::ProjectAccounts))
+    }
+}
 
 pub(crate) use emp_modules::team_hooks::{AccessFacts, AccessOperation, UsageAttachment};
 
@@ -25,7 +38,6 @@ use std::time::Instant;
 #[must_use]
 pub(crate) struct TeamDelegation(pub(super) bool);
 
-/// Who checks this call's Team budget, read once from the call's snapshot.
 pub(crate) struct BudgetOwner {
     pub(super) api3: bool,
     pub(super) legacy: Option<super::legacy_v2::V2Handle>,
@@ -38,7 +50,6 @@ pub(crate) struct AccessContext<'a, 'peer> {
     pub(super) cancel: Option<&'a mut UpstreamCancel<'peer>>,
     pub(super) delegation: TeamDelegation,
     hooks: Option<&'a CallHooks>,
-    legacy_team: Option<Option<super::legacy_v2::V2Handle>>,
 }
 
 impl<'a, 'peer> AccessContext<'a, 'peer> {
@@ -48,11 +59,8 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
     ) -> Self {
         Self {
             incoming: Some(incoming),
-            deadline: None,
             cancel,
-            delegation: TeamDelegation::default(),
-            hooks: None,
-            legacy_team: None,
+            ..Self::default()
         }
     }
 
@@ -66,37 +74,24 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
         self
     }
 
-    /// Binds the call's snapshot: its hook capture and the API2 Team worker of the same moment.
-    pub(crate) fn with_hooks(mut self, state: &ServerState, hooks: &'a CallHooks) -> Self {
+    pub(crate) fn with_hooks(mut self, hooks: &'a CallHooks) -> Self {
         self.hooks = Some(hooks);
-        self.legacy_team = Some(super::legacy_v2::team_worker(state));
         self
     }
 
-    /// Whether Team API3 owns this call's budget, judged from the call's hook snapshot
-    /// (the live registry only when no snapshot was taken), so route admission and the
-    /// outbound check never see different Team generations.
     pub(crate) fn team_owns_budget(&self, state: &ServerState) -> bool {
-        match self.hooks {
-            Some(hooks) => hooks
-                .as_ref()
-                .and_then(|hooks| hooks.module(TEAM))
-                .is_some_and(|module| module.hooks.contains(&HookPhase::ProjectAccounts)),
-            None => active(state),
-        }
+        self.hooks
+            .map_or_else(|| active(state), CallHooks::team_owns_budget)
     }
 
     pub(crate) fn budget_owner(&self, state: &ServerState) -> BudgetOwner {
         BudgetOwner {
             api3: self.team_owns_budget(state),
-            legacy: self.legacy_team(state),
+            legacy: self.hooks.map_or_else(
+                || super::legacy_v2::team_worker(state),
+                |hooks| hooks.legacy_team.clone(),
+            ),
         }
-    }
-
-    pub(super) fn legacy_team(&self, state: &ServerState) -> Option<super::legacy_v2::V2Handle> {
-        self.legacy_team
-            .clone()
-            .unwrap_or_else(|| super::legacy_v2::team_worker(state))
     }
 
     pub(super) fn captured_hooks(&self, state: &ServerState) -> CallHooks {
@@ -112,7 +107,6 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
             cancel: self.cancel.as_deref_mut(),
             delegation: self.delegation,
             hooks: self.hooks,
-            legacy_team: self.legacy_team.clone(),
         }
     }
 }
@@ -170,6 +164,7 @@ pub(super) fn project_accounts(state: &ServerState, config: &mut Value, hooks: C
         })
     };
     let (permissions, sources) = hooks
+        .operation
         .and_then(|hooks| {
             hooks
                 .dispatch(
@@ -332,17 +327,12 @@ pub(super) async fn access_decision(
 ) -> Result<Option<AccessDecision>, NativeHttpError> {
     let unavailable = || super::TeamRequestDenied::BudgetUnavailable.public_error(state);
     let captured = context.hooks.cloned().unwrap_or_else(|| {
-        super::legacy_policy(state).call_hooks(
-            context
-                .incoming
-                .and_then(|headers| headers.get("X-EMP-Request-ID"))
-                .map(String::as_str),
-        )
+        let id = context
+            .incoming
+            .and_then(|headers| headers.get("X-EMP-Request-ID"));
+        super::legacy_policy(state).call_hooks(id.map(String::as_str))
     });
-    let team = captured
-        .as_ref()
-        .and_then(|hooks| hooks.module(TEAM))
-        .is_some_and(|module| module.hooks.contains(&HookPhase::ProjectAccounts));
+    let team = captured.team_owns_budget();
     let team_required = context.delegation.0
         || facts.credential_source.projected
         || matches!(
@@ -358,7 +348,10 @@ pub(super) async fn access_decision(
                     .is_some_and(|id| {
                         super::legacy_policy(state).native_usage_scope(id).is_some()
                     })));
-    let Some(hooks) = captured.filter(|hooks| hooks.has_phase(HookPhase::CheckAccess)) else {
+    let Some(hooks) = captured
+        .operation
+        .filter(|hooks| hooks.has_phase(HookPhase::CheckAccess))
+    else {
         if team_required {
             return Err(super::TeamRequestDenied::ShareUnavailable.public_error(state));
         }
@@ -369,7 +362,7 @@ pub(super) async fn access_decision(
         .and_then(|headers| headers.get("x-emp-caller-id"))
         .cloned();
     facts.caller = caller.clone();
-    struct Cancel(CallHooks);
+    struct Cancel(Option<Arc<HookOperation>>);
     impl Drop for Cancel {
         fn drop(&mut self) {
             if let Some(hooks) = &self.0 {

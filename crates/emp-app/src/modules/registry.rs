@@ -37,6 +37,7 @@ pub struct ModuleRegistry {
     pub(crate) callbacks: OnceLock<CallbackHost>,
     pub(crate) host_state: OnceLock<Weak<ServerState>>,
     pub(crate) probes: ModuleHooks,
+    pub(super) displayed_team_notices: Mutex<BTreeSet<String>>,
 }
 
 impl Default for ModuleRegistry {
@@ -57,6 +58,7 @@ impl Default for ModuleRegistry {
             callbacks: OnceLock::new(),
             host_state: OnceLock::new(),
             probes: ModuleHooks::default(),
+            displayed_team_notices: Mutex::default(),
         }
     }
 }
@@ -77,6 +79,14 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    fn selection(&self) -> Selection {
+        Selection {
+            protocol: self.protocol,
+            runtime: self.runtime.clone(),
+            error: self.error,
+        }
+    }
+
     fn draining(&self) -> bool {
         self.draining
             .as_ref()
@@ -431,11 +441,7 @@ impl ModuleRegistry {
     pub(crate) fn running(&self, module: Module) -> Selection {
         let mut slot = self.probes.read_slot(self.official(module), module.id());
         slot.refresh(module);
-        Selection {
-            protocol: slot.protocol,
-            runtime: slot.runtime.clone(),
-            error: slot.error,
-        }
+        slot.selection()
     }
 
     pub(crate) fn clear(&self, module: Module, error: Option<&'static str>) -> Option<Runtime> {
@@ -458,19 +464,19 @@ impl ModuleRegistry {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "hook snapshots are used by the unwired dispatcher"
-    )]
-    /// Blocks like [`Self::get`] while any slot is mid-handoff.
-    pub(crate) fn hooks(&self) -> Vec<Arc<ActiveModule>> {
+    pub(crate) fn hooks(&self) -> (Vec<Arc<ActiveModule>>, Selection) {
         let _saved = self.saved.lock().expect("module settings");
-        self.slots
-            .lock()
-            .expect("module registry")
-            .values()
-            .filter_map(|slot| {
-                let module = match &slot.lock().expect("module runtime").runtime {
+        let slots = self.slots.lock().expect("module registry");
+        let mut team = None;
+        let modules = slots
+            .iter()
+            .filter_map(|(id, slot)| {
+                let mut slot = slot.lock().expect("module runtime");
+                if id.as_ref() == super::host::TEAM {
+                    slot.refresh(Module::Team);
+                    team = Some(slot.selection());
+                }
+                let module = match &slot.runtime {
                     Some(Runtime::V3(module))
                         if !module.hooks.is_empty() && super::team_client::dispatching(module) =>
                     {
@@ -478,10 +484,12 @@ impl ModuleRegistry {
                     }
                     _ => return None,
                 };
+                drop(slot);
                 self.probes.after_first_hook();
                 Some(module)
             })
-            .collect()
+            .collect();
+        (modules, team.expect("official Team slot"))
     }
 
     pub fn revoke(&self, id: &str, generation: u64) {

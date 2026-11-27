@@ -49,7 +49,7 @@ pub const NATIVE_TOKEN: &str = "fixture-native-token";
 pub const PROVIDER_KEY: &str = "fixture-provider-key";
 pub const ORIGINAL_CODEX_CONFIG: &str = "# user settings\n[features]\nweb_search = true\n";
 
-fn io_timeout() -> TestBudget {
+pub(super) fn io_timeout() -> TestBudget {
     test_timeout(Duration::from_secs(15))
 }
 

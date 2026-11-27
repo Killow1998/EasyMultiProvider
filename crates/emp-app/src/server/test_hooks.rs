@@ -48,6 +48,11 @@ mod implementation {
             admit()
         }
 
+        pub(crate) fn deliver_team_notice(&self, display: impl FnOnce() -> bool) -> bool {
+            display();
+            true
+        }
+
         pub(crate) fn save_install(
             &self,
             save: impl FnOnce() -> Result<(), &'static str>,
@@ -125,6 +130,8 @@ mod implementation {
 
         #[inline]
         pub(crate) fn team_background_pass(&self, _: bool) {}
+
+        pub(crate) fn before_catalog_wait(&self) {}
 
         #[inline]
         pub(crate) fn subscription_candidate(&self) {}
@@ -295,6 +302,8 @@ mod implementation {
     type OutputProbe = Box<dyn FnOnce() + Send>;
     type PublishProbe = Arc<dyn Fn(&str, bool) + Send + Sync>;
 
+    type NoticeReceipt = Box<dyn Fn(bool) -> bool + Send>;
+
     #[derive(Default)]
     pub(crate) struct ModuleHooks {
         pub(crate) before_aero_status: Mutex<Option<OutputProbe>>,
@@ -311,6 +320,8 @@ mod implementation {
         pub(crate) after_first_hook: Mutex<Option<OutputProbe>>,
         pub(crate) before_module_revoke: Mutex<Option<OutputProbe>>,
         pub(crate) after_module_revoke: Mutex<Option<OutputProbe>>,
+        pub(crate) reject_next_notice: AtomicBool,
+        pub(crate) notice_receipt: Mutex<Option<NoticeReceipt>>,
         pub(crate) publish_probe: Mutex<Option<PublishProbe>>,
     }
 
@@ -367,6 +378,18 @@ mod implementation {
                 take_probe(&self.before_team_host_write);
             }
             Ok(active)
+        }
+
+        pub(crate) fn deliver_team_notice(&self, display: impl FnOnce() -> bool) -> bool {
+            if self.reject_next_notice.swap(false, Ordering::AcqRel) {
+                return false;
+            }
+            let displayed = display();
+            self.notice_receipt
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|receipt| receipt(displayed))
         }
 
         /// `fail_after_install_save` models a save that replaced the file and then reported an
@@ -467,6 +490,7 @@ mod implementation {
 
     #[derive(Default)]
     pub(crate) struct ServerHooks {
+        pub(crate) before_catalog_wait: Mutex<Option<OutputProbe>>,
         pub(crate) subscription_candidate: Mutex<Option<OutputProbe>>,
         pub(crate) quota_target_checked: Mutex<Option<OutputProbe>>,
         pub(crate) websocket_turn_queued: Mutex<Option<OutputProbe>>,
@@ -488,6 +512,10 @@ mod implementation {
     }
 
     impl ServerHooks {
+        pub(crate) fn before_catalog_wait(&self) {
+            take_probe(&self.before_catalog_wait);
+        }
+
         pub(crate) fn subscription_candidate(&self) {
             take_probe(&self.subscription_candidate);
         }

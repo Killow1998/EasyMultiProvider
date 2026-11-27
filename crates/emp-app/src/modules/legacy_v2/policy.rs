@@ -523,15 +523,6 @@ impl<'state> LegacyPolicy<'state> {
         }
     }
 
-    pub(crate) fn subscription_source<'a>(
-        &self,
-        provider: &'a str,
-        account: &Value,
-    ) -> std::borrow::Cow<'a, str> {
-        self.subscription_scan(&AccessContext::default())
-            .source(provider, account)
-    }
-
     pub(crate) fn shared_subscription(&self, provider: &str) -> bool {
         self.0.backend.team.0.profile.shared_subscription(provider)
     }
@@ -645,12 +636,12 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     pub(crate) fn call_hooks(&self, id: Option<&str>) -> CallHooks {
-        HookOperation::capture(
-            &self.0.backend.modules.registry,
-            &self.0.backend.diagnostics,
-            id,
-            None,
-        )
+        let modules = &self.0.backend.modules;
+        let (hooks, team) = modules.registry.hooks();
+        CallHooks {
+            operation: HookOperation::from_snapshot(hooks, &self.0.backend.diagnostics, id, None),
+            legacy_team: modules.v2_in(Module::Team, team),
+        }
     }
 
     pub(crate) fn call_finished(&self, operation: &HookOperation, event: &Value, recorded: bool) {

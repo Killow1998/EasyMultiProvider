@@ -454,7 +454,7 @@ async fn responses_turns(
                 request_body,
                 RequestOperation::Responses,
                 crate::modules::AccessContext::new(&route_headers, Some(&mut cancel))
-                    .with_hooks(state, &hooks),
+                    .with_hooks(&hooks),
                 websocket.observation,
             );
             (hooks, resolved)

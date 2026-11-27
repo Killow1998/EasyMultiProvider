@@ -364,6 +364,15 @@ pub struct BudgetOccurrence {
 }
 
 #[derive(Deserialize, Serialize)]
+pub struct DisplayNotice {
+    pub id: String,
+    pub workspace: String,
+    pub member: String,
+    pub title: String,
+    pub message: String,
+}
+
+#[derive(Deserialize, Serialize)]
 pub struct BudgetNotice {
     pub day: i64,
     pub reached: bool,

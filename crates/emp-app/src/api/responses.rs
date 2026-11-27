@@ -77,8 +77,7 @@ pub(crate) fn execute<'a>(
         state,
         body,
         RequestOperation::Responses,
-        AccessContext::new(&incoming, downstream.buffered_cancel().as_mut())
-            .with_hooks(state, &hooks),
+        AccessContext::new(&incoming, downstream.buffered_cancel().as_mut()).with_hooks(&hooks),
         observation,
     ) {
         Ok(prepared) => prepared,

@@ -1028,19 +1028,30 @@ fn api3_login_catalog_is_published_by_the_background_worker() {
         let path = catalog::generated_catalog_path(&server.state);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, br#"{"unpublished":true}"#).unwrap();
-        login(server, base, "background-publication").await;
-        assert_eq!(status(server, 200).await["joined"], true);
-        assert_eq!(fs::read(&path).unwrap(), br#"{"unpublished":true}"#);
-
-        let idle = std::thread::scope(|threads| {
-            let worker = threads.spawn(|| catalog::run_refresh_worker(&server.state));
-            let idle = server.state.catalog.wait_until_idle(budget());
-            server.state.request_shutdown();
-            catalog::stop_refresh_worker(&server.state);
-            worker.join().unwrap();
-            idle
-        });
-        assert!(idle, "catalog worker did not finish the login publication");
+        let (entered, waiting) = oneshot::channel();
+        *server
+            .state
+            .lifecycle
+            .test_hooks
+            .before_catalog_wait
+            .lock()
+            .unwrap() = Some(Box::new(move || entered.send(()).unwrap()));
+        let state = server.state.clone();
+        let worker = std::thread::spawn(move || catalog::run_refresh_worker(&state));
+        let published = async {
+            observed(waiting).await;
+            assert_eq!(fs::read(&path).unwrap(), br#"{"unpublished":true}"#);
+            login(server, base, "background-publication").await;
+            server.state.catalog.wait_until_idle(budget())
+        }
+        .await;
+        server.state.request_shutdown();
+        catalog::stop_refresh_worker(&server.state);
+        worker.join().unwrap();
+        assert!(
+            published,
+            "catalog login publication exceeded the test deadline"
+        );
         let published: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(published["models"].is_array(), "{published}");
     });
@@ -1210,11 +1221,148 @@ fn api3_budget_notice_is_retried_without_duplicate_history() {
                 let pushes = pushes.lock().unwrap();
                 assert_eq!(pushes.len(), 2);
                 assert_eq!(pushes[0], pushes[1]);
-                assert!(pushes[0][0].as_str().is_some_and(|title| !title.is_empty()));
+                assert!(
+                    pushes[0]["title"]
+                        .as_str()
+                        .is_some_and(|title| !title.is_empty())
+                );
+                assert_eq!(
+                    pushes[0]["id"],
+                    format!("team-budget-{WORKSPACE}-{MEMBER}-1-true")
+                );
             }
             assert_eq!(check().await["error"]["code"], "workspace_budget_reached");
             assert_eq!(pushes.lock().unwrap().len(), 2);
-            assert_eq!(fs::read(history).unwrap(), first);
+            let mut displayed = recorded;
+            displayed[0]["displayed"] = json!(true);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&fs::read(history).unwrap()).unwrap(),
+                displayed
+            );
         },
     );
+}
+
+const OTHER_MEMBER: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+fn exhaust_budget(workspace: &Workspace) {
+    workspace
+        .exhausted
+        .store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn notice_history(root: &Path) -> Value {
+    serde_json::from_slice(&fs::read(root.join("state/team-budget-notices.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn api3_failed_notice_does_not_follow_a_different_member() {
+    fixture(true, false, async |server, root, workspace, base| {
+        let probes = &server.state.backend.modules.registry.probes;
+        probes
+            .reject_next_notice
+            .store(true, std::sync::atomic::Ordering::Release);
+        exhaust_budget(workspace);
+        assert_eq!(
+            check_access(server, true).await["error"]["code"],
+            "workspace_budget_reached"
+        );
+        assert_eq!(notice_history(root)[0]["displayed"], false);
+
+        post(server, "logout", json!({}), 200).await;
+        let login = workspace.gate("login");
+        let mut other = identity();
+        other["member"]["id"] = json!(OTHER_MEMBER);
+        other["token"] = json!("other-member");
+        tokio::join!(
+            post(
+                server,
+                "login",
+                json!({"base":base,"name":"other-member","password":"fixture"}),
+                200
+            ),
+            async {
+                observed(login)
+                    .await
+                    .reply
+                    .send(Reply::Json(StatusCode::OK, other))
+                    .ok()
+                    .unwrap();
+            }
+        );
+        let status = workspace.gate("status");
+        let mut other = identity();
+        other["member"]["id"] = json!(OTHER_MEMBER);
+        let (synced, ()) = tokio::join!(post(server, "sync", json!({}), 200), async {
+            observed(status)
+                .await
+                .reply
+                .send(Reply::Json(StatusCode::OK, other))
+                .ok()
+                .unwrap();
+        });
+        assert_eq!(synced["synced"], 1);
+        assert_eq!(
+            check_access(server, true).await["error"]["code"],
+            "workspace_budget_reached"
+        );
+        let history = notice_history(root);
+        assert_eq!(history.as_array().unwrap().len(), 2);
+        assert_eq!(history[0]["member"], MEMBER);
+        assert_eq!(history[0]["displayed"], false);
+        assert_eq!(history[1]["member"], OTHER_MEMBER);
+        assert_eq!(history[1]["displayed"], true);
+    });
+}
+
+#[test]
+fn api3_failed_notice_is_restored_after_disable_and_enable() {
+    fixture(true, false, async |server, root, workspace, _| {
+        let probes = &server.state.backend.modules.registry.probes;
+        probes
+            .reject_next_notice
+            .store(true, std::sync::atomic::Ordering::Release);
+        exhaust_budget(workspace);
+        assert_eq!(
+            check_access(server, true).await["error"]["code"],
+            "workspace_budget_reached"
+        );
+        let mut history = notice_history(root);
+        assert_eq!(history[0]["displayed"], false);
+
+        change_module(server, "team", "disable", 200).await;
+        change_module(server, "team", "enable", 200).await;
+        assert_eq!(
+            check_access(server, true).await["error"]["code"],
+            "workspace_budget_reached"
+        );
+        history[0]["displayed"] = json!(true);
+        assert_eq!(notice_history(root), history);
+    });
+}
+
+#[test]
+fn api3_notice_is_displayed_once_when_core_receipt_is_lost() {
+    fixture(true, false, async |server, root, workspace, _| {
+        let probes = &server.state.backend.modules.registry.probes;
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        let observed = accepted.clone();
+        *probes.notice_receipt.lock().unwrap() = Some(Box::new(move |displayed| {
+            let mut attempts = observed.lock().unwrap();
+            attempts.push(displayed);
+            attempts.len() != 1
+        }));
+        exhaust_budget(workspace);
+        assert_eq!(
+            check_access(server, true).await["error"]["code"],
+            "workspace_budget_reached"
+        );
+        assert_eq!(notice_history(root)[0]["displayed"], false);
+        assert_eq!(
+            check_access(server, true).await["error"]["code"],
+            "workspace_budget_reached"
+        );
+        assert_eq!(notice_history(root)[0]["displayed"], true);
+        assert_eq!(*accepted.lock().unwrap(), [true, false]);
+    });
 }

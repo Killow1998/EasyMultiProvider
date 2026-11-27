@@ -1,6 +1,6 @@
 use super::{
     Failure, Result, Session, TeamState, plan_identity,
-    transport::{plan_endpoint, request, send},
+    transport::{live_worker, plan_endpoint, request, send},
 };
 use crate::{
     app::ServerState,
@@ -207,7 +207,7 @@ impl TeamState {
             Command::Query(operation) => request(state, base, token, operation, None),
             Command::Unknown => Err(Failure::invalid()),
             Command::IssueInvite => {
-                let endpoint = plan_endpoint(state, base, Operation::IssueInvite)?;
+                let endpoint = plan_endpoint(&live_worker(state)?, base, Operation::IssueInvite)?;
                 let reply = send(state, &endpoint, token, Some(b"{}".to_vec()))?;
                 if let Some(origin) = endpoint.announcement_origin {
                     let _ = self.discovery.announce(state, &origin, &reply);

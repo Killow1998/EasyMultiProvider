@@ -247,8 +247,9 @@ impl TeamState {
             }
             if let Ok(store) = self.profile.snapshot()
                 && let Some(session) = store.session
-                && let Ok(reply) = request(
+                && let Ok(reply) = transport::request_with_worker(
                     state,
+                    worker,
                     &session.base,
                     Some(&session.token),
                     Operation::BudgetStatus,
@@ -256,7 +257,7 @@ impl TeamState {
                 )
                 && let Ok(budget) = serde_json::from_value(reply)
             {
-                self.observe_budget(state, &session, budget);
+                self.observe_budget(state, &session, budget, worker);
                 let _ = request(
                     state,
                     &session.base,
@@ -309,7 +310,7 @@ impl TeamState {
         if receipt.inserted > events.len() {
             return Err(Failure(502, "invalid_workspace_reply".into()));
         }
-        self.observe_budget(state, session, receipt.budget);
+        self.observe_budget(state, session, receipt.budget, worker);
         let ids: Vec<_> = events.iter().map(|(id, _)| id.as_str()).collect();
         ledger
             .ack_team_events(scope, &ids)
@@ -317,7 +318,13 @@ impl TeamState {
         Ok(true)
     }
 
-    fn observe_budget(&self, state: &ServerState, session: &Session, budget: BudgetStatuses) {
+    fn observe_budget(
+        &self,
+        state: &ServerState,
+        session: &Session,
+        budget: BudgetStatuses,
+        worker: &super::runtime::V2Handle,
+    ) {
         let english = state
             .backend
             .configuration
@@ -329,10 +336,9 @@ impl TeamState {
                 .and_then(|store| store.session.as_ref())
                 .is_some_and(|current| current.token == session.token)
         {
-            self.budget_notices
-                .observe(state, english, session, budget.daily);
-            if let Some(weekly) = budget.weekly {
-                self.budget_notices.observe(state, english, session, weekly);
+            for status in std::iter::once(budget.daily).chain(budget.weekly) {
+                self.budget_notices
+                    .observe(worker, english, session, status);
             }
         }
     }

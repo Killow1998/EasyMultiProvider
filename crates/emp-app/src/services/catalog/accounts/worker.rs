@@ -10,11 +10,10 @@ use std::time::Instant;
 
 pub(crate) fn run_refresh_worker(state: &ServerState) {
     loop {
-        let Some(force) = state
-            .catalog
-            .refresh
-            .wait_for_work(|| state.lifecycle.shutdown.load(Ordering::Acquire))
-        else {
+        let Some(force) = state.catalog.refresh.wait_for_work(
+            || state.lifecycle.shutdown.load(Ordering::Acquire),
+            || state.lifecycle.test_hooks.before_catalog_wait(),
+        ) else {
             return;
         };
         refresh_due_sources(state, force);

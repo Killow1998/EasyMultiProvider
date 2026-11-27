@@ -221,7 +221,7 @@ async fn authorized_http<T>(
                     tier.as_deref(),
                     AccessContext::new(incoming, None)
                         .with_deadline(deadline)
-                        .with_hooks(state, hooks),
+                        .with_hooks(hooks),
                 )
                 .await?;
             let mut attempt = attempt.lock().unwrap();

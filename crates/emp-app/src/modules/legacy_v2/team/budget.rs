@@ -1,5 +1,5 @@
 use super::super::{super::BudgetOwner, policy::LegacyPolicy, runtime::V2Handle};
-use super::{Failure, RequestDenied, transport::request};
+use super::{Failure, RequestDenied, transport::request_with_worker};
 use emp_domain::{ResolvedRoute, RouteSource};
 use emp_modules::team::{BudgetKind, BudgetStatuses, Operation};
 
@@ -17,7 +17,12 @@ impl LegacyPolicy<'_> {
             RouteSource::ImplicitNative => self.native_budget(owner),
             RouteSource::SubscriptionAccount => {
                 let account = &route.provider.value()["account"];
-                let source = self.subscription_source(&route.provider_id, account);
+                let source = state.backend.team.0.subscription_source(
+                    state,
+                    &route.provider_id,
+                    account,
+                    owner.legacy.as_ref(),
+                );
                 self.subscription_budget(&source, owner, || {
                     crate::modules::team::stored_identity(
                         &state.backend.configuration.vault,
@@ -47,7 +52,7 @@ impl LegacyPolicy<'_> {
     ) -> Result<(), RequestDenied> {
         let state = self.0;
         let team = &state.backend.team.0;
-        let worker = owner.legacy.clone();
+        let worker = owner.legacy.as_ref();
         let active = worker.is_some();
         if self.shared_subscription(provider) {
             team.check_route(provider, active, None)?;
@@ -64,7 +69,7 @@ impl LegacyPolicy<'_> {
                 return Ok(());
             }
         }
-        self.check_budget(&worker.ok_or(RequestDenied::BudgetUnavailable)?)
+        self.check_budget(worker.ok_or(RequestDenied::BudgetUnavailable)?)
     }
 
     fn check_budget(&self, worker: &V2Handle) -> Result<(), RequestDenied> {
@@ -89,8 +94,9 @@ impl LegacyPolicy<'_> {
             .flush_batch(state, &session, &scope, worker)
             .map_err(unavailable)?
         {}
-        let reply = request(
+        let reply = request_with_worker(
             state,
+            worker,
             &session.base,
             Some(&session.token),
             Operation::BudgetStatus,
@@ -104,7 +110,7 @@ impl LegacyPolicy<'_> {
             .limit
             .is_some_and(|limit| active.used.unwrap_or(0) >= limit);
         let kind = active.kind;
-        team.observe_budget(state, &session, budgets);
+        team.observe_budget(state, &session, budgets, worker);
         if reached {
             return Err(match kind {
                 BudgetKind::DailyUsd => RequestDenied::DailyBudgetReached,

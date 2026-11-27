@@ -1,9 +1,11 @@
 use crate::{
-    protocol::budget_notice,
+    protocol::notice_text,
     rules::Session,
     workspace::{Client, Host, host, versioned},
 };
-use emp_modules::team_host::{BudgetKind, BudgetOccurrence, BudgetStatuses, DISPLAY_NOTICE};
+use emp_modules::team_host::{
+    BudgetKind, BudgetStatus, BudgetStatuses, DISPLAY_NOTICE, DisplayNotice,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -23,19 +25,77 @@ struct Notice {
     limit: i64,
     #[serde(default)]
     kind: BudgetKind,
+    #[serde(default = "displayed")]
+    displayed: bool,
+}
+
+fn displayed() -> bool {
+    true
 }
 
 impl Notice {
+    fn from_status(session: &Session, status: BudgetStatus, history: &[Self]) -> Option<Self> {
+        let (used, limit) = (status.used?, status.limit?);
+        let reached = used >= limit;
+        if (!reached && i128::from(used) * 10 < i128::from(limit) * 9)
+            || history.iter().any(|entry| {
+                entry.day == status.day
+                    && entry.kind == status.kind
+                    && entry.belongs_to(session)
+                    && (entry.reached || !reached)
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            workspace: session.workspace().to_owned(),
+            member: session.identity["member"]["id"]
+                .as_str()
+                .expect("validated member")
+                .into(),
+            day: status.day,
+            at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
+            reached,
+            used,
+            limit,
+            kind: status.kind,
+            displayed: false,
+        })
+    }
+
+    fn id(&self) -> String {
+        let prefix = match self.kind {
+            BudgetKind::DailyUsd => "team-budget",
+            BudgetKind::WeeklyUsd => "team-weekly-usds",
+        };
+        format!(
+            "{prefix}-{}-{}-{}-{}",
+            self.workspace, self.member, self.day, self.reached
+        )
+    }
+
     fn belongs_to(&self, session: &Session) -> bool {
         self.workspace == session.workspace() && session.identity["member"]["id"] == self.member
+    }
+
+    fn display(&self, english: bool) -> DisplayNotice {
+        let (title, message) = notice_text(self.kind, english, self.reached, self.used, self.limit);
+        DisplayNotice {
+            id: self.id(),
+            workspace: self.workspace.clone(),
+            member: self.member.clone(),
+            title,
+            message,
+        }
     }
 }
 
 pub(super) struct Notices {
     path: PathBuf,
     history: Mutex<Vec<Notice>>,
-    /// Recorded in history but not yet accepted by Core's display queue; resent in order.
-    undisplayed: Mutex<Vec<(String, String)>>,
 }
 
 impl Notices {
@@ -47,22 +107,28 @@ impl Notices {
         Self {
             path,
             history: Mutex::new(history),
-            undisplayed: Mutex::default(),
         }
     }
 
     pub(super) fn history(&self, session: &Session) -> Value {
         let history = self.history.lock().expect("Team notice history");
-        json!(history.iter().filter(|entry| entry.belongs_to(session)).map(|entry| {
-            let prefix = match entry.kind {
-                BudgetKind::DailyUsd => "team-budget",
-                BudgetKind::WeeklyUsd => "team-weekly-usds",
-            };
-            json!({
-                "id":format!("{prefix}-{}-{}-{}-{}",entry.workspace,entry.member,entry.day,entry.reached),
-                "at":entry.at,"reached":entry.reached,"used":entry.used,"limit":entry.limit,"kind":entry.kind
-            })
-        }).collect::<Vec<_>>())
+        json!(
+            history
+                .iter()
+                .filter(|entry| entry.belongs_to(session))
+                .map(|entry| {
+                    json!({
+                        "id":entry.id(),"at":entry.at,"reached":entry.reached,
+                        "used":entry.used,"limit":entry.limit,"kind":entry.kind
+                    })
+                })
+                .collect::<Vec<_>>()
+        )
+    }
+
+    fn save(&self, history: &[Notice]) -> Result<(), emp_files::filesystem::FilesystemError> {
+        let bytes = serde_json::to_vec(history).expect("serializable notice history");
+        emp_files::filesystem::atomic_write_private_state(&self.path, &bytes)
     }
 }
 
@@ -82,58 +148,63 @@ impl Client {
             return;
         }
         for status in std::iter::once(&status.daily).chain(status.weekly.as_ref()) {
-            let kind = status.kind;
-            let previous = history
-                .iter()
-                .filter(|entry| entry.kind == kind && entry.belongs_to(session))
-                .map(|entry| BudgetOccurrence {
-                    day: entry.day,
-                    reached: entry.reached,
-                })
-                .collect::<Vec<_>>();
-            let Some(notice) = budget_notice(*status, &previous, profile.english) else {
+            let Some(notice) = Notice::from_status(session, *status, &history) else {
                 continue;
             };
-            history.push(Notice {
-                workspace: session.workspace().to_owned(),
-                member: session.identity["member"]["id"]
-                    .as_str()
-                    .expect("validated member")
-                    .into(),
-                day: notice.day,
-                at: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64,
-                reached: notice.reached,
-                used: notice.used,
-                limit: notice.limit,
-                kind,
-            });
+            history.push(notice);
             let discard = history.len().saturating_sub(50);
-            let bytes =
-                serde_json::to_vec(&history[discard..]).expect("serializable notice history");
-            if emp_files::filesystem::atomic_write_private_state(&notices.path, &bytes).is_err() {
+            if notices.save(&history[discard..]).is_err() {
                 history.pop();
                 continue;
             }
             history.drain(..discard);
-            notices
-                .undisplayed
-                .lock()
-                .expect("Team undisplayed notices")
-                .push((notice.title, notice.message));
         }
-        drop(history);
-        let mut undisplayed = notices
-            .undisplayed
-            .lock()
-            .expect("Team undisplayed notices");
-        while let Some(notice) = undisplayed.first() {
-            if host::<Value>(peer, DISPLAY_NOTICE, notice).is_err() {
+        for index in 0..history.len() {
+            let entry = &mut history[index];
+            if entry.displayed || !entry.belongs_to(session) {
+                continue;
+            }
+            if host::<Value>(peer, DISPLAY_NOTICE, entry.display(profile.english)).is_err() {
                 break;
             }
-            undisplayed.remove(0);
+            entry.displayed = true;
+            if notices.save(&history).is_err() {
+                history[index].displayed = false;
+                break;
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_notices_warn_once_per_period_then_allow_a_reached_notice() {
+        let session = Session {
+            base: String::new(),
+            token: String::new(),
+            revision: String::new(),
+            identity: json!({"workspace":{"id":"workspace"},"member":{"id":"member"}}),
+        };
+        let weekly = |used| BudgetStatus {
+            day: 17,
+            used: Some(used),
+            limit: Some(1_000_000_000),
+            kind: BudgetKind::WeeklyUsd,
+        };
+        assert!(Notice::from_status(&session, weekly(899_999_999), &[]).is_none());
+        let near = Notice::from_status(&session, weekly(900_000_000), &[]).unwrap();
+        assert_eq!(
+            near.display(true).message,
+            "Approaching the weekly team budget. US$0.10 remaining."
+        );
+        let mut history = vec![near];
+        assert!(Notice::from_status(&session, weekly(999_999_999), &history).is_none());
+        let reached = Notice::from_status(&session, weekly(1_000_000_000), &history).unwrap();
+        assert_eq!(reached.display(false).message, "已达到团队每周预算。");
+        history.push(reached);
+        assert!(Notice::from_status(&session, weekly(1_100_000_000), &history).is_none());
     }
 }

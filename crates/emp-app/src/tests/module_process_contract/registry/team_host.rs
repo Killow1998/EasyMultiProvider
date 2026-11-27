@@ -1188,7 +1188,12 @@ fn disable_after_disconnect_waits_for_the_admitted_host_write() {
             )
             .unwrap();
         observed(writing).await;
+        let (revoked, reclaim) = oneshot::channel();
+        *probes.after_module_revoke.lock().unwrap() = Some(Box::new(move || {
+            revoked.send(()).unwrap();
+        }));
         active.take_process().unwrap().stop().await.unwrap();
+        observed(reclaim).await;
         assert!(server.state.backend.modules.registry.get("team").is_none());
 
         let (saving_gateway, release_gateway) = pause(&probes.before_install_save);

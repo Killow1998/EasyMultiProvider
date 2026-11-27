@@ -747,7 +747,7 @@ mod tests {
             .unwrap();
         assert!(modules.registry.running(Module::Team).runtime.is_some());
         assert!(modules.registry.get("team").is_none());
-        assert!(modules.registry.hooks().is_empty());
+        assert!(modules.registry.hooks().0.is_empty());
     }
 
     #[cfg(unix)]

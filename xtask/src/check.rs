@@ -385,6 +385,7 @@ fn team_access_snapshot(path: &str, source: &str, errors: &mut Vec<String>) -> R
     if ![
         "crates/emp-app/src/modules/legacy_v2/policy.rs",
         "crates/emp-app/src/modules/legacy_v2/team/budget.rs",
+        "crates/emp-app/src/modules/legacy_v2/team/transport.rs",
     ]
     .contains(&path)
     {
@@ -396,7 +397,10 @@ fn team_access_snapshot(path: &str, source: &str, errors: &mut Vec<String>) -> R
     impl LiveLookup {
         fn check(&mut self, signature: &syn::Signature, body: &syn::Block) {
             let inputs = signature.inputs.to_token_stream().to_string();
-            if inputs.contains("AccessContext") || inputs.contains("BudgetOwner") {
+            if ["AccessContext", "BudgetOwner", "V2Handle"]
+                .iter()
+                .any(|name| inputs.contains(name))
+            {
                 self.visit_block(body);
             }
         }
@@ -425,7 +429,12 @@ fn team_access_snapshot(path: &str, source: &str, errors: &mut Vec<String>) -> R
                 && let Some(name) = function.path.segments.last()
                 && matches!(
                     name.ident.to_string().as_str(),
-                    "active" | "active_module" | "team_worker"
+                    "active"
+                        | "active_module"
+                        | "team_worker"
+                        | "live_worker"
+                        | "request"
+                        | "policy"
                 )
             {
                 self.0.push(name.ident.span().start().line);
@@ -489,12 +498,22 @@ fn candidate(state: &ServerState, _context: &AccessContext<'_, '_>) {
         assert!(errors[1].contains(&format!("{path}:6:")));
         assert!(errors[2].contains(&format!("{path}:15:")));
 
-        let path = "crates/emp-app/src/modules/legacy_v2/team/budget.rs";
-        let source = "impl P {\n    fn budget(&self, owner: &BudgetOwner) {\n        self.state.backend.modules.v2(Module::Team);\n    }\n}\n";
-        let mut errors = Vec::new();
-        team_access_snapshot(path, source, &mut errors).unwrap();
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains(&format!("{path}:3:")));
+        for (path, signature) in [
+            ("policy.rs", "owner: &BudgetOwner"),
+            ("team/budget.rs", "worker: &V2Handle"),
+            ("team/transport.rs", "worker: &V2Handle"),
+        ] {
+            let path = format!("crates/emp-app/src/modules/legacy_v2/{path}");
+            let source = format!(
+                "fn budget({signature}) {{\n    state.backend.modules.v2(Module::Team);\n    live_worker(state);\n    request(state);\n}}"
+            );
+            let mut errors = Vec::new();
+            team_access_snapshot(&path, &source, &mut errors).unwrap();
+            assert_eq!(errors.len(), 3, "{errors:?}");
+            assert!(errors[0].contains(&format!("{path}:2:")));
+            assert!(errors[1].contains(&format!("{path}:3:")));
+            assert!(errors[2].contains(&format!("{path}:4:")));
+        }
     }
 
     #[test]

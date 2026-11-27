@@ -7,9 +7,9 @@ use emp_modules::{
     peer::{CancellationToken, Handlers, ResponseError},
     team_host::{
         AckUsage, BEGIN_OPERATION, CREDENTIALS_APPLY, CREDENTIALS_EXPORT, ClearSession,
-        DISPLAY_NOTICE, END_OPERATION, LoginState, PendingBatch, PendingUsage, STATE_CLEAR,
-        STATE_LOGIN, STATE_LOGOUT, STATE_READ, STATE_SAVE, USAGE_ACK, USAGE_PENDING, USAGE_READY,
-        USAGE_TAIL,
+        DISPLAY_NOTICE, DisplayNotice, END_OPERATION, LoginState, PendingBatch, PendingUsage,
+        STATE_CLEAR, STATE_LOGIN, STATE_LOGOUT, STATE_READ, STATE_SAVE, USAGE_ACK, USAGE_PENDING,
+        USAGE_READY, USAGE_TAIL,
     },
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -165,8 +165,29 @@ impl TeamHost {
                 Value::Null
             }
             DISPLAY_NOTICE => {
-                let (title, message): (String, String) = decode(params)?;
-                super::legacy_policy(&state).display_budget_notice(title, message);
+                let notice: DisplayNotice = decode(params)?;
+                let store = profile.store.lock().map_err(|_| Failure::unavailable())?;
+                let session = store
+                    .as_ref()
+                    .and_then(|store| store.session.as_ref())
+                    .ok_or_else(Failure::signed_out)?;
+                if session.workspace() != notice.workspace || session.member() != notice.member {
+                    return Err(Failure(403, "workspace_profile_scope_forbidden".into()));
+                }
+                if !registry.probes.deliver_team_notice(|| {
+                    let displayed = registry
+                        .displayed_team_notices
+                        .lock()
+                        .expect("Team notice IDs")
+                        .insert(notice.id);
+                    if displayed {
+                        super::legacy_policy(&state)
+                            .display_budget_notice(notice.title, notice.message);
+                    }
+                    displayed
+                }) {
+                    return Err(Failure::unavailable());
+                }
                 Value::Null
             }
             USAGE_TAIL => {

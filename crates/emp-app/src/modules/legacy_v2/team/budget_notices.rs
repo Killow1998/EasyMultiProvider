@@ -1,5 +1,4 @@
-use super::{Session, policy};
-use crate::app::ServerState;
+use super::{super::runtime::V2Handle, Session, transport::policy_v2};
 use crate::modules::team::{read_budget_notices, write_budget_notices};
 use emp_modules::team::{BudgetKind, BudgetNotice, BudgetOccurrence, BudgetStatus, Request};
 use serde::{Deserialize, Serialize};
@@ -49,7 +48,7 @@ impl Notices {
 
     pub(super) fn observe(
         &self,
-        state: &ServerState,
+        worker: &V2Handle,
         english: bool,
         session: &Session,
         status: BudgetStatus,
@@ -73,8 +72,8 @@ impl Notices {
             limit,
             title,
             message,
-        })) = policy::<Option<BudgetNotice>>(
-            state,
+        })) = policy_v2::<Option<BudgetNotice>>(
+            worker,
             Request::BudgetNotice {
                 status,
                 previous,

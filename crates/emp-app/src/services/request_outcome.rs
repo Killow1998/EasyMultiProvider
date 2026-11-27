@@ -496,8 +496,9 @@ impl<'a> RequestGuard<'a> {
 
     pub(crate) fn finish(&mut self) {
         if let Some(pending) = self.pending.take() {
+            let completion = self.completion.operation.take();
             tokio::task::block_in_place(|| {
-                finish_request(self.state, pending.freeze(), self.completion.take())
+                finish_request(self.state, pending.freeze(), completion)
             });
         }
     }

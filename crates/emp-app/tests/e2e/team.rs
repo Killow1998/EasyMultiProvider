@@ -397,41 +397,88 @@ fn budget_and_revocation_block_shared_requests_before_the_upstream(protocol: Pro
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
 fn m03_api2_hot_update_switches_workers_and_delivers_each_usage_event_once() {
-    hot_update_switches_workers_and_delivers_each_usage_event_once(Protocol::Api2);
+    let fixture = Team::start(Protocol::Api2);
+    let shared = fixture.share();
+    let emp = &fixture.devices[1];
+    let next = BuiltModule::next("team");
+    assert_ne!(next.version, fixture.current.version);
+    assert_ne!(next.digest, fixture.current.digest);
+    fixture.release.publish(&next, Fault::None);
+    let offers = emp.post("/api/modules", &json!({"action":"check_updates"}));
+    assert_eq!(offers.status, 200, "{}", offers.text());
+    let offers = offers.json();
+    let offer = offers["updates"]
+        .as_array()
+        .expect("updates")
+        .iter()
+        .find(|row| row["id"] == "team")
+        .expect("higher-version Team offer");
+    assert_eq!(offer["latest_version"], next.version);
+    let old_pid = emp.active(&fixture.current);
+    let other_pid = fixture.devices[0].active(&fixture.current);
+    let core_pid = emp.pid();
+
+    let (mut client, gate) = fixture.stream(&shared, "resp_m03_during_update");
+    let release_receipt = fixture.relay.hold_next_report_reply();
+    gate.finish();
+    next_event(&mut client, "response.completed");
+    client.stop_at_chunk_boundary().unwrap();
+    let in_flight = fixture.relay.next_report();
+    assert_eq!(in_flight.events.len(), 1);
+    assert_eq!(in_flight.inserted, 1);
+    release_receipt
+        .send(())
+        .expect("acknowledge real server report");
+
+    let updated = emp.post(
+        "/api/modules",
+        &json!({"id":"team","action":"update","revision":offer["revision"]}),
+    );
+    assert_eq!(updated.status, 200, "{}", updated.text());
+    assert_eq!(emp.pid(), core_pid);
+    assert_ne!(emp.active(&next), old_pid);
+    emp.assert_gone(old_pid);
+    assert_eq!(fixture.devices[0].active(&fixture.current), other_pid);
+    fixture.usage(&fixture.member, 1);
+    fixture.call(1, &shared, "resp_m03_after_update", &fixture.subscription);
+    let after = fixture.relay.next_report();
+    assert_eq!(after.events.len(), 1);
+    assert_ne!(after.events[0]["id"], in_flight.events[0]["id"]);
+    assert_eq!(after.inserted, 1);
+    fixture.usage(&fixture.member, 2);
+    for report in [in_flight, after] {
+        fixture
+            .relay
+            .assert_single_delivery(&report.events[0]["id"]);
+    }
+    fixture.stop();
+}
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_api2_disable_and_reenable_reaps_worker_and_resumes_outbox() {
+    disable_and_reenable_while_report_in_flight(Protocol::Api2);
 }
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
 fn m03_api3_disable_and_reenable_reaps_worker_and_resumes_outbox() {
-    hot_update_switches_workers_and_delivers_each_usage_event_once(Protocol::Api3);
+    disable_and_reenable_while_report_in_flight(Protocol::Api3);
 }
 
-fn hot_update_switches_workers_and_delivers_each_usage_event_once(protocol: Protocol) {
+fn disable_and_reenable_while_report_in_flight(protocol: Protocol) {
+    use crate::support::{Response, http::send_request, io_timeout};
+    use emp_test_support::{Deadline, test_timeout};
+    use std::{io::ErrorKind, time::Duration};
+
     let fixture = Team::start(protocol);
     let shared = fixture.share();
     let emp = &fixture.devices[1];
-    let upgrade = (protocol == Protocol::Api2).then(|| {
-        let next = BuiltModule::next("team");
-        assert_ne!(next.version, fixture.current.version);
-        assert_ne!(next.digest, fixture.current.digest);
-        fixture.release.publish(&next, Fault::None);
-        let offers = emp.post("/api/modules", &json!({"action":"check_updates"}));
-        assert_eq!(offers.status, 200, "{}", offers.text());
-        let offers = offers.json();
-        let offer = offers["updates"]
-            .as_array()
-            .expect("updates")
-            .iter()
-            .find(|row| row["id"] == "team")
-            .expect("higher-version Team offer");
-        assert_eq!(offer["latest_version"], next.version);
-        (next, offer["revision"].clone())
-    });
-    let old_pid = fixture.devices[1].active(&fixture.current);
+    let old_pid = emp.active(&fixture.current);
     let other_pid = fixture.devices[0].active(&fixture.current);
-    let core_pid = fixture.devices[1].pid();
-    let (mut client, gate) = fixture.stream(&shared, "resp_m03_during_update");
-    let pending = (protocol == Protocol::Api3).then(|| fixture.stream(&shared, "resp_m03_pending"));
+    let core_pid = emp.pid();
+    let (mut client, gate) = fixture.stream(&shared, "resp_m03_during_disable");
+    let (mut pending, pending_gate) = fixture.stream(&shared, "resp_m03_pending");
     let scope = fixture.member_scope(1);
     let release_receipt = fixture.relay.hold_next_report_reply();
     gate.finish();
@@ -440,93 +487,99 @@ fn hot_update_switches_workers_and_delivers_each_usage_event_once(protocol: Prot
     let in_flight = fixture.relay.next_report();
     assert_eq!(in_flight.events.len(), 1);
     assert_eq!(in_flight.inserted, 1);
+    let reports = fixture.relay.report_count();
+    assert_eq!(reports, 1);
 
-    let mut delivered = vec![in_flight.events[0]["id"].clone()];
-    let expected = if let Some((next, revision)) = &upgrade {
-        release_receipt
-            .send(())
-            .expect("acknowledge real server report");
-        let updated = emp.post(
-            "/api/modules",
-            &json!({"id":"team","action":"update","revision":revision}),
-        );
-        assert_eq!(updated.status, 200, "{}", updated.text());
-        next
-    } else {
-        std::thread::scope(|scope| {
-            let disable = scope.spawn(|| emp.change("team", "disable"));
-            poll("Team withdrawing dispatch during disable", |_| {
-                let status = emp.get("/api/team/status");
-                assert!(
-                    !disable.is_finished(),
-                    "disable returned with an unacknowledged report"
-                );
-                (status.status == 404).then_some(())
-            });
-            release_receipt
-                .send(())
-                .expect("release receipt while draining");
-            disable.join().expect("Team disable");
+    let deadline = Deadline::after(io_timeout());
+    let disable = send_request(
+        emp.port,
+        "POST",
+        "/api/modules",
+        &[
+            ("X-EMP-Session", &emp.session),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"id":"team","action":"disable"}"#,
+        &deadline,
+    )
+    .expect("send Team disable");
+    if protocol == Protocol::Api3 {
+        poll("Team withdrawing dispatch during disable", |_| {
+            (emp.get("/api/team/status").status == 404).then_some(())
         });
-        emp.assert_gone(old_pid);
-        assert!(fixture.outbox(1).is_empty());
-        denied(
-            emp.post("/api/team/status", &json!({})),
-            404,
-            "module_disabled",
-        );
-        let rejected = emp.responses(&json!({"model":shared,"input":"disabled Team"}));
-        assert!(
-            matches!(rejected.status, 400 | 403 | 404),
-            "{}",
-            rejected.text()
-        );
-        fixture.subscription.assert_idle();
-        fixture.call(
-            1,
-            "personal/model",
-            "resp_m03_while_disabled",
-            &fixture.personal,
-        );
-        let (mut pending, gate) = pending.expect("admitted stream");
-        gate.finish();
-        assert_eq!(
-            next_event(&mut pending, "response.completed")["response"]["id"],
-            "resp_m03_pending"
-        );
-        pending.stop_at_chunk_boundary().unwrap();
-        let queued = poll(
-            "admitted call committed its outbox while Team was disabled",
-            |_| {
-                let queued = fixture.outbox(1);
-                (!queued.is_empty()).then_some(queued)
-            },
-        );
-        assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].0, scope);
-        assert_eq!(fixture.relay.report_count(), 1);
-        emp.change("team", "enable");
-        let resumed = fixture.relay.next_report();
-        assert_eq!(resumed.events, [queued[0].1.clone()]);
-        assert_eq!(resumed.inserted, 1);
-        delivered.push(resumed.events[0]["id"].clone());
-        &fixture.current
-    };
-    assert_eq!(emp.pid(), core_pid);
-    let new_pid = emp.active(expected);
-    assert_ne!(new_pid, old_pid);
+    }
+    let awaiting = Deadline::after(test_timeout(Duration::from_secs(1)));
+    assert!(
+        awaiting
+            .io(&disable)
+            .peek(&mut [0])
+            .is_err_and(|error| error.kind() == ErrorKind::TimedOut),
+        "disable responded before the real VPS receipt was released"
+    );
+    release_receipt
+        .send(())
+        .expect("release receipt while draining");
+    let disabled = Response::read_before(disable, &deadline).expect("Team disable response");
+    assert_eq!(disabled.status, 200, "{}", disabled.text());
+    assert!(fixture.outbox(1).is_empty());
+    denied(
+        emp.post("/api/team/status", &json!({})),
+        404,
+        "module_disabled",
+    );
+    let rejected = emp.responses(&json!({"model":shared,"input":"disabled Team"}));
+    assert!(
+        matches!(rejected.status, 400 | 403 | 404),
+        "{}",
+        rejected.text()
+    );
+    fixture.subscription.assert_idle();
+    fixture.call(
+        1,
+        "personal/model",
+        "resp_m03_while_disabled",
+        &fixture.personal,
+    );
+
+    pending_gate.finish();
+    assert_eq!(
+        next_event(&mut pending, "response.completed")["response"]["id"],
+        "resp_m03_pending"
+    );
+    pending.stop_at_chunk_boundary().unwrap();
     emp.assert_gone(old_pid);
+    let queued = poll(
+        "admitted call committed its outbox while Team was disabled",
+        |_| {
+            let queued = fixture.outbox(1);
+            (!queued.is_empty()).then_some(queued)
+        },
+    );
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].0, scope);
+    assert_eq!(
+        fixture.relay.report_count() - reports,
+        0,
+        "report attempted during disable"
+    );
+
+    emp.change("team", "enable");
+    assert_eq!(emp.pid(), core_pid);
+    assert_ne!(emp.active(&fixture.current), old_pid);
     assert_eq!(fixture.devices[0].active(&fixture.current), other_pid);
-    fixture.usage(&fixture.member, delivered.len() as u64);
-    fixture.call(1, &shared, "resp_m03_after_update", &fixture.subscription);
+    let resumed = fixture.relay.next_report();
+    assert_eq!(resumed.events, [queued[0].1.clone()]);
+    assert_eq!(resumed.inserted, 1);
+    fixture.usage(&fixture.member, 2);
+    fixture.call(1, &shared, "resp_m03_after_enable", &fixture.subscription);
     let after = fixture.relay.next_report();
     assert_eq!(after.events.len(), 1);
-    assert_ne!(after.events[0]["id"], in_flight.events[0]["id"]);
     assert_eq!(after.inserted, 1);
-    delivered.push(after.events[0]["id"].clone());
-    fixture.usage(&fixture.member, delivered.len() as u64);
-    for id in &delivered {
-        fixture.relay.assert_single_delivery(id);
+    fixture.usage(&fixture.member, 3);
+    for report in [in_flight, resumed, after] {
+        fixture
+            .relay
+            .assert_single_delivery(&report.events[0]["id"]);
     }
     fixture.stop();
 }
