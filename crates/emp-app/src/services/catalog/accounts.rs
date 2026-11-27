@@ -30,6 +30,11 @@ pub(crate) fn request_refresh(state: &ServerState, force: bool) {
     state.catalog.refresh.request(force);
 }
 
+pub(crate) fn request_publication(state: &ServerState) {
+    state.catalog.refresh.mark_catalog_publication_pending();
+    request_refresh(state, false);
+}
+
 pub(crate) fn account_source_changed(state: &ServerState, id: &str) {
     state.catalog.refresh.account_changed(id);
 }
@@ -104,7 +109,7 @@ impl<'a> CatalogPublication<'a> {
                 ));
             }
             edit.commit_with(selection, |saved, transaction| {
-                let catalog = super::client_view(self.state, saved, catalog);
+                let catalog = super::selected_client_view(self.state, saved, catalog);
                 transaction.remember(path)?;
                 write(&catalog)?;
                 Ok::<_, emp_state::ConfigError>((model_count(&catalog), true))

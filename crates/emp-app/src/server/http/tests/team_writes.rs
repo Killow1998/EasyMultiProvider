@@ -59,6 +59,7 @@ fn fixture(base: &str) -> Fixture {
         r#"
 while read -r line; do
     case "$line" in
+        *'"action":"endpoint"'*'"base":"http://bad.example"'*) printf '%s\n' '{{"value":null,"error":"invalid_team_url"}}' ;;
         *'"action":"endpoint"'*)
             operation=${{line##*'"operation":"'}}
             operation=${{operation%%'"'*}}
@@ -75,6 +76,7 @@ while read -r line; do
             ;;
         *'"action":"identity"'*'"role":"member"'*) printf '%s\n' '{{"value":{{"migration_allowed":false,"sync_allowed":true}}}}' ;;
         *'"action":"identity"'*) printf '%s\n' '{{"value":{{"migration_allowed":true,"sync_allowed":true}}}}' ;;
+        *'"action":"sync_shares"'*'"id":"invalid"'*) printf '%s\n' '{{"value":null,"error":"invalid_workspace_share"}}' ;;
         *'"action":"sync_shares"'*) printf '%s\n' '{{"value":{{"selected":[0],"skipped_native":0}}}}' ;;
         *'"action":"discovery"'*) printf '%s\n' '{{"value":[]}}' ;;
         *) printf '%s\n' '{{"value":null,"error":"unexpected_fixture_command"}}' ;;
@@ -777,5 +779,111 @@ fn submitted_team_login_survives_disconnect_once_and_holds_drain() {
         );
         assert_eq!(saved_profile(fixture)["session"]["token"], SESSION);
         assert_refreshed_catalog(fixture);
+    });
+}
+
+pub(crate) async fn assert_team_write_gate_errors(server: &crate::lifecycle::ServerHandle) {
+    let address = server.local_addr();
+    let port = address.port();
+    let session = format!("X-EMP-Session: {}", server.session_token());
+    let path = "/api/team/members";
+    let cases = [
+        (json_request(port, path, &[], b"{"), 401, None),
+        (
+            json_request(port, path, &["Origin: https://foreign.invalid"], b"["),
+            401,
+            None,
+        ),
+        (json_request(port, path, &[&session], b"[]"), 400, None),
+        (json_request(port, path, &[&session], b"{"), 400, None),
+        (
+            request(
+                port,
+                "POST",
+                path,
+                &[
+                    &session,
+                    "Content-Type: application/json",
+                    "Content-Length: 5242881",
+                ],
+                b"",
+            ),
+            413,
+            Some("request_too_large"),
+        ),
+    ];
+    for (wire, status, code) in cases {
+        let reply = json_body(&assert_wire(address, &wire, false, status).await);
+        assert_eq!(reply["error"]["code"].as_str(), code, "{reply}");
+    }
+    assert!(
+        server
+            .state
+            .lifecycle
+            .updates()
+            .drain_for_test(wire_timeout())
+            .await
+    );
+    let bad = json_request(port, path, &[], b"{");
+    let updating = json_body(&assert_wire(address, &bad, false, 503).await);
+    assert_eq!(updating["error"]["code"], "updating");
+    let modules = server.state.backend.modules.clone();
+    tokio::task::spawn_blocking(move || modules.mark_unavailable(Module::Team, "fixture-disabled"))
+        .await
+        .unwrap();
+    let disabled = json_body(&assert_wire(address, &bad, false, 404).await);
+    assert_eq!(disabled["error"]["code"], "module_disabled");
+}
+
+#[test]
+fn api2_team_write_errors_match_api3() {
+    run_team(async |fixture, upstream, base| {
+        let signed_out = fixture.post("/api/team/missing", b"{}", 401).await;
+        assert_eq!(signed_out["error"]["code"], "workspace_login_required");
+        login(fixture, upstream, base).await;
+        for &(path, body, status, code) in crate::tests::TEAM_WRITE_VALIDATION_ERRORS {
+            let path_url = format!("/api/team/{path}");
+            let request = fixture.post(&path_url, body.as_bytes(), status);
+            let reply = if path == "publish" && body == r#"{"account_id":null}"# {
+                let version = json!({"version":4});
+                tokio::join!(
+                    request,
+                    respond(upstream, "publish-version", None, 200, &version)
+                )
+                .0
+            } else {
+                request.await
+            };
+            assert_eq!(reply["error"]["code"], code, "{path}");
+        }
+        let (reply, ()) = tokio::join!(fixture.post("/api/team/sync", b"{}", 502), async {
+            respond(upstream, "status", None, 200, &identity("Initial team")).await;
+            respond(
+                upstream,
+                "shares",
+                None,
+                200,
+                &json!({
+                    "workspace_id":WORKSPACE,
+                    "shares":[{"id":"invalid","version":1,"payload":payload("shared-account")}]
+                }),
+            )
+            .await;
+        },);
+        assert_eq!(reply["error"]["code"], "invalid_workspace_share");
+
+        let code = "workspace_authentication_required";
+        let (rejected, ()) = tokio::join!(fixture.post("/api/team/overview", b"{}", 401), async {
+            respond(
+                upstream,
+                "overview",
+                None,
+                401,
+                &json!({"error":{"code":code}}),
+            )
+            .await;
+        });
+        assert_eq!(rejected["error"]["code"], code);
+        assert_team_write_gate_errors(&fixture.server).await;
     });
 }

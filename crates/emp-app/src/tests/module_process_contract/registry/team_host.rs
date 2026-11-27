@@ -13,8 +13,9 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use emp_modules::{
     peer::{CallError, Handlers, Peer, PeerHandle, Side},
     team_host::{
-        CREDENTIALS_APPLY, CREDENTIALS_EXPORT, NATIVE_SHARE, STATE_READ, STATE_SAVE, SharePayload,
-        SubscriptionSnapshot, USAGE_ACK, USAGE_PENDING, USAGE_READY,
+        ACTIVATE, COMMAND_ROUTE, CREDENTIALS_APPLY, CREDENTIALS_EXPORT, DRAIN, NATIVE_SHARE,
+        NOTICES_ROUTE, STATE_READ, STATE_SAVE, STATUS_ROUTE, SharePayload, SubscriptionSnapshot,
+        USAGE_ACK, USAGE_PENDING, USAGE_READY,
     },
 };
 use serde_json::{Value, json};
@@ -49,10 +50,16 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
             Err(CallError::Remote(error)) if error.message == "module_generation_inactive"
         ));
         Ok(json!({
-            "manifest":{"id":"team","module_version":"3.1.0","host_api":{"major":3,"min_minor":0},"contributions":[]},
+            "manifest":{"id":"team","module_version":"3.1.0","host_api":{"major":3,"min_minor":0},"contributions":[
+                {"type":"http_route","id":STATUS_ROUTE,"path":"/status","method":"GET","auth":"management"},
+                {"type":"http_route","id":NOTICES_ROUTE,"path":"/notices","method":"GET","auth":"management"},
+                {"type":"http_route","id":COMMAND_ROUTE,"path":"/command","method":"POST","auth":"management"}
+            ]},
             "data_port": port
         }))
     });
+    handlers.register(ACTIVATE, |_, _, _| Ok(Value::Null));
+    handlers.register(DRAIN, |_, _, _| Ok(Value::Null));
     handlers.register(USAGE_READY, move |params, _, _| {
         notice.send(params).unwrap();
         Ok(Value::Null)
@@ -1100,23 +1107,29 @@ fn disable_waits_for_admitted_host_writes_and_rejects_new_ones() {
         let view = read(peer).await;
         let probes = &server.state.backend.modules.registry.probes;
         let (writing, release) = pause(&probes.before_team_host_write);
-        let (contended, contention) = oneshot::channel();
+        let (started, draining) = oneshot::channel();
+        *probes.team_drain_started.lock().unwrap() = Some(started);
         let write = call(peer, STATE_SAVE, save(&view, "completed"));
         let disable = async {
             observed(writing).await;
-            *probes.changes_contended.lock().unwrap() = Some(contended);
             change_module(server, "team", "disable", 200).await
         };
         let during_stop = async {
-            assert!(
-                observed(contention).await,
-                "disable must wait for the admitted write"
-            );
+            observed(draining).await;
             let reply = call(peer, STATE_SAVE, save(&view, "late")).await;
             release.send(()).unwrap();
             error(&reply, "module_generation_stopping");
         };
-        let (reply, _, _) = tokio::join!(write, disable, during_stop);
+        let disabled = async {
+            tokio::pin!(disable);
+            tokio::select! {
+                biased;
+                () = during_stop => {}
+                _ = &mut disable => panic!("disable returned before the admitted write finished"),
+            }
+            disable.await
+        };
+        let (reply, _) = tokio::join!(write, disabled);
         assert!(reply["value"].is_string(), "{reply}");
         let profile = server
             .state

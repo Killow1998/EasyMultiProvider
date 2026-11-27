@@ -1,13 +1,15 @@
 use super::{
     registry::ModuleRegistry,
     team::{Failure, Profile, Result, subscriptions},
+    team_client::TeamClient,
 };
 use emp_modules::{
     peer::{CancellationToken, Handlers, ResponseError},
     team_host::{
-        AckUsage, CREDENTIALS_APPLY, CREDENTIALS_EXPORT, ClearSession, DISPLAY_NOTICE, LoginState,
-        PendingBatch, PendingUsage, STATE_CLEAR, STATE_LOGIN, STATE_LOGOUT, STATE_READ, STATE_SAVE,
-        USAGE_ACK, USAGE_PENDING, USAGE_READY, USAGE_TAIL,
+        AckUsage, BEGIN_OPERATION, CREDENTIALS_APPLY, CREDENTIALS_EXPORT, ClearSession,
+        DISPLAY_NOTICE, END_OPERATION, LoginState, PendingBatch, PendingUsage, STATE_CLEAR,
+        STATE_LOGIN, STATE_LOGOUT, STATE_READ, STATE_SAVE, USAGE_ACK, USAGE_PENDING, USAGE_READY,
+        USAGE_TAIL,
     },
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -20,14 +22,14 @@ pub(crate) const TEAM: &str = "team";
 
 struct TeamHost {
     registry: Weak<ModuleRegistry>,
-    generation: u64,
+    client: Arc<TeamClient>,
     scope_ref: String,
 }
 
 pub(crate) fn handlers(
     registry: &Arc<ModuleRegistry>,
     id: &str,
-    generation: u64,
+    client: &Arc<TeamClient>,
 ) -> std::io::Result<Handlers> {
     let mut handlers = Handlers::default();
     if id != TEAM {
@@ -35,10 +37,12 @@ pub(crate) fn handlers(
     }
     let host = Arc::new(TeamHost {
         registry: Arc::downgrade(registry),
-        generation,
+        client: client.clone(),
         scope_ref: crate::util::random_hex(16).map_err(std::io::Error::other)?,
     });
     for method in [
+        BEGIN_OPERATION,
+        END_OPERATION,
         STATE_READ,
         STATE_CLEAR,
         STATE_LOGIN,
@@ -85,25 +89,37 @@ impl TeamHost {
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(inactive)?;
-        let active = || {
-            registry
-                .get_including_stopping(TEAM)
-                .filter(|active| {
-                    active.generation == self.generation && !*active.disconnected.borrow()
-                })
-                .ok_or_else(inactive)
+        let check_cancel = || {
+            if cancellation.is_cancelled() {
+                return Err(Failure(409, "module_request_cancelled".into()));
+            }
+            Ok(())
         };
-        active()?;
+        match method {
+            BEGIN_OPERATION => {
+                check_cancel()?;
+                return self.client.begin(decode(params)?).map(encode);
+            }
+            END_OPERATION => {
+                self.client.end(decode::<String>(params)?.as_str());
+                return Ok(Value::Null);
+            }
+            _ => {}
+        }
+        let (lease, params) = if params.get("lease").is_some() {
+            let call: emp_modules::team_host::LeasedCall = decode(params)?;
+            (Some(call.lease), call.params)
+        } else {
+            (None, params)
+        };
+        self.client.admit(lease.as_deref())?;
         let _change = (method != STATE_READ)
             .then(|| state.backend.modules.team_host_change())
             .transpose()
             .map_err(|code| Failure(409, code.into()))?;
         let active = registry.probes.admit_team_host_call(method, || {
-            let active = active()?;
-            if cancellation.is_cancelled() {
-                return Err(Failure(409, "module_request_cancelled".into()));
-            }
-            Ok(active)
+            check_cancel()?;
+            self.client.admit(lease.as_deref())
         })?;
         let profile = state.backend.team.profile();
         let ledger = &state.backend.usage.ledger;
@@ -150,10 +166,7 @@ impl TeamHost {
             }
             DISPLAY_NOTICE => {
                 let (title, message): (String, String) = decode(params)?;
-                #[cfg(not(windows))]
-                crate::cli::desktop::notify_budget(&title, message);
-                #[cfg(windows)]
-                drop((title, message));
+                super::legacy_policy(&state).display_budget_notice(title, message);
                 Value::Null
             }
             USAGE_TAIL => {
@@ -169,8 +182,8 @@ impl TeamHost {
                 ).optional().map_err(|_| Failure::unavailable())?;
                 encode(tail)
             }
-            STATE_SAVE => Value::String(profile.save(&state, decode(params)?)?),
-            CREDENTIALS_APPLY => encode(profile.apply(&state, decode(params)?)?),
+            STATE_SAVE => Value::String(profile.save(&state, decode(params)?, lease.is_some())?),
+            CREDENTIALS_APPLY => encode(profile.apply(&state, decode(params)?, lease.is_some())?),
             CREDENTIALS_EXPORT => encode(subscriptions::export(&state, &active, decode(params)?)?),
             USAGE_PENDING => {
                 let request: PendingUsage = decode(params)?;

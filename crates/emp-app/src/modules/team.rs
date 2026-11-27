@@ -43,6 +43,10 @@ pub(super) struct Store {
     pub(super) imported: BTreeMap<String, Imported>,
     #[serde(skip)]
     pub(super) recovery_required: bool,
+    #[serde(skip)]
+    pub(super) sequence: u64,
+    #[serde(skip)]
+    pub(super) invalidated_revision: Option<String>,
 }
 
 impl Session {
@@ -275,6 +279,7 @@ impl Profile {
         let paths = remove_team_entries(&settings.config_path, &mut updated, &old.imported, true)?;
         let store = Store {
             device: old.device,
+            sequence: old.sequence + 1,
             ..Store::default()
         };
         config.commit_with(&updated, |_, files| {

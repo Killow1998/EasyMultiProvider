@@ -124,9 +124,6 @@ pub(crate) struct PublishSelection {
 impl PublishSelection {
     pub(crate) fn confirm(state: &ServerState, account_ref: Option<String>) -> Result<Self> {
         let (source, _) = upload_source(state)?.select(account_ref.as_deref())?;
-        if source.selection.account_ref != account_ref {
-            return Err(invalid_selection());
-        }
         Ok(source.selection)
     }
 }
@@ -217,8 +214,12 @@ pub(in crate::modules) fn export(
         && let Some(selection) =
             crate::modules::team_client::publish_selection(active, &request.authorized_operation)
     {
+        let selection = selection?;
+        if account_ref.is_some() && *account_ref != selection.account_ref {
+            return Err(invalid_selection());
+        }
         return Ok(ExportResult::Selected {
-            payload: publish(state, Ok(account_ref.clone()), Some(&selection?))?,
+            payload: publish(state, Ok(selection.account_ref.clone()), Some(&selection))?,
         });
     }
     let selection = active

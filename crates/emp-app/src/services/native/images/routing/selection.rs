@@ -22,6 +22,7 @@ pub(super) fn automatic(
     state: &ServerState,
     config: &Value,
     limited: &BTreeMap<String, Instant>,
+    context: &crate::modules::AccessContext<'_, '_>,
 ) -> Result<String, NativeHttpError> {
     let native_quota = state.backend.quota.with_native_quota(Value::clone);
     let imported = config["accounts"]
@@ -36,7 +37,7 @@ pub(super) fn automatic(
         .and_then(|auth| emp_codex::account_auth_headers(&auth))
         .map(|_| ("@native", native_quota.as_ref(), &Value::Null));
     let mut first_highest_headroom: Option<(&str, Option<f64>)> = None;
-    let scan = crate::modules::legacy_policy(state).subscription_scan();
+    let scan = crate::modules::legacy_policy(state).subscription_scan(context);
     for (id, quota, account) in native.into_iter().chain(imported) {
         if limited.contains_key(id)
             || !image_supported(quota)
@@ -67,6 +68,7 @@ pub(super) fn account_route(
     config: &Value,
     id: &str,
     model: &str,
+    context: &crate::modules::AccessContext<'_, '_>,
 ) -> Result<ResolvedRoute, NativeHttpError> {
     let base = config["codex_base_url"].as_str().unwrap_or_default();
     let (provider, source) = if id == "@native" {
@@ -95,7 +97,7 @@ pub(super) fn account_route(
                 )
             })?;
         crate::modules::legacy_policy(state)
-            .subscription_scan()
+            .subscription_scan(context)
             .image_candidate(id, Some(account))?;
         if !image_supported(account.get("quota")) {
             return Err(NativeHttpError::router(

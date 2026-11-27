@@ -1,14 +1,14 @@
 use crate::{
     protocol::{endpoint, identifier, workspace_origin},
     rules::{Profile, Session},
-    workspace::{Client, Failure, failure, host, host_failure, versioned},
+    workspace::{Client, Failure, Host, failure, host, host_failure, versioned},
 };
 use emp_modules::{
     peer::{CancellationToken, PeerHandle},
     team_host::{
         CREDENTIALS_APPLY, CREDENTIALS_EXPORT, ClearSession, CommitReceipt, ExportRequest,
-        ExportResult, ExportSelection, LoginState, NATIVE_SHARE, Operation, ProfileUpdate,
-        STATE_LOGIN, STATE_LOGOUT, STATE_SAVE, SaveState, SharedCredentialChange,
+        ExportResult, ExportSelection, LoginState, ManagementClaim, NATIVE_SHARE, Operation,
+        ProfileUpdate, STATE_LOGIN, STATE_LOGOUT, STATE_SAVE, SaveState, SharedCredentialChange,
         SharedCredentialsChange, SharedService, VersionedProfile,
     },
 };
@@ -28,27 +28,33 @@ fn invalid_reply() -> Failure {
 }
 
 fn session(view: &VersionedProfile) -> Result<Session, Failure> {
-    serde_json::from_value::<Option<Session>>(view.profile["session"].clone())
+    let mut session = serde_json::from_value::<Option<Session>>(view.profile["session"].clone())
         .map_err(|_| invalid_reply())?
-        .ok_or_else(signed_out)
+        .ok_or_else(signed_out)?;
+    session.revision.clone_from(&view.revision);
+    Ok(session)
+}
+
+fn session_status(mut session: Session) -> Value {
+    session
+        .identity
+        .as_object_mut()
+        .expect("validated identity")
+        .remove("native_usage");
+    json!({"joined":true,"base":session.base,"identity":session.identity})
 }
 
 impl Client {
-    pub(super) fn status(&self, peer: &PeerHandle) -> Result<Value, Failure> {
+    pub(super) fn status(&self, peer: &Host<'_>) -> Result<Value, Failure> {
         let profile = crate::workspace::profile(peer).map_err(host_failure)?;
-        Ok(if let Some(mut session) = profile.session {
-            session
-                .identity
-                .as_object_mut()
-                .expect("validated identity")
-                .remove("native_usage");
-            json!({"joined":true,"base":session.base,"identity":session.identity})
+        Ok(if let Some(session) = profile.session {
+            session_status(session)
         } else {
             json!({"joined":false,"recovery_required":profile.recovery_required || !profile.imported.is_empty()})
         })
     }
 
-    pub(super) fn notice_history(&self, peer: &PeerHandle) -> Value {
+    pub(super) fn notice_history(&self, peer: &Host<'_>) -> Value {
         versioned(peer)
             .ok()
             .and_then(|view| session(&view).ok())
@@ -65,12 +71,21 @@ impl Client {
 
     pub(super) fn command(
         &self,
-        peer: &PeerHandle,
+        connection: &PeerHandle,
         command: &str,
         body: Value,
         authorized_operation: String,
     ) -> Result<Value, Failure> {
         let _command = self.commands.lock().expect("Team commands");
+        let operation = Host::begin(
+            connection,
+            Some(ManagementClaim {
+                key: authorized_operation.clone(),
+                command: command.into(),
+            }),
+        )
+        .map_err(host_failure)?;
+        let peer = &operation;
         let cancel = CancellationToken::default();
         if command == "discover" {
             return self.discover();
@@ -78,8 +93,8 @@ impl Client {
         let view = versioned(peer).map_err(host_failure)?;
         if matches!(command, "join" | "login") {
             let base = body["base"].as_str().ok_or_else(invalid)?;
-            let origin = workspace_origin(base).map_err(|code| failure(400, code))?;
             if command == "join" {
+                let origin = workspace_origin(base).map_err(|code| failure(400, code))?;
                 return self.send(
                     &endpoint(origin, Operation::Join),
                     None,
@@ -89,6 +104,7 @@ impl Client {
             }
             let name = body["name"].as_str().ok_or_else(invalid)?;
             let password = body["password"].as_str().ok_or_else(invalid)?;
+            let origin = workspace_origin(base).map_err(|code| failure(400, code))?;
             let mut identity: Value = self.send(
                 &endpoint(origin, Operation::Login),
                 None,
@@ -101,22 +117,24 @@ impl Client {
                 .and_then(|token| token.as_str().map(str::to_owned))
                 .ok_or_else(|| failure(503, "workspace_local_storage_unavailable"))?;
             validate_identity(&identity, None)?;
+            let session = Session {
+                base: base.into(),
+                token,
+                identity,
+                revision: String::new(),
+            };
             host::<Value>(
                 peer,
                 STATE_LOGIN,
                 LoginState {
                     authorized_operation,
                     expected_revision: view.revision,
-                    session: json!(Session {
-                        base: base.into(),
-                        token,
-                        identity
-                    }),
+                    session: json!(session),
                 },
             )
             .map_err(host_failure)?;
             self.ready.notify_one();
-            return self.status(peer);
+            return Ok(session_status(session));
         }
         let session = session(&view)?;
         let request =
@@ -263,7 +281,7 @@ impl Client {
 
     pub(super) fn refresh_status(
         &self,
-        peer: &PeerHandle,
+        peer: &Host<'_>,
         view: &VersionedProfile,
     ) -> Result<(), Failure> {
         let session = session(view)?;
@@ -273,7 +291,7 @@ impl Client {
 
     fn remote_identity(
         &self,
-        peer: &PeerHandle,
+        peer: &Host<'_>,
         session: &Session,
         cancel: &CancellationToken,
     ) -> Result<Value, Failure> {
@@ -284,7 +302,7 @@ impl Client {
 
     fn save_identity(
         &self,
-        peer: &PeerHandle,
+        peer: &Host<'_>,
         view: &VersionedProfile,
         mut session: Session,
         identity: Value,
@@ -314,7 +332,7 @@ impl Client {
 
     fn apply(
         &self,
-        peer: &PeerHandle,
+        peer: &Host<'_>,
         view: &VersionedProfile,
         session: Value,
         changes: Vec<SharedCredentialChange>,
@@ -336,7 +354,7 @@ impl Client {
 
     fn sync(
         &self,
-        peer: &PeerHandle,
+        peer: &Host<'_>,
         view: &VersionedProfile,
         mut session: Session,
         cancel: &CancellationToken,
@@ -354,6 +372,9 @@ impl Client {
         }
         let shares: Vec<SharedService> =
             serde_json::from_value(snapshot["shares"].clone()).map_err(|_| invalid_reply())?;
+        if shares.iter().any(|share| !identifier(&share.id)) {
+            return Err(failure(502, "invalid_workspace_share"));
+        }
         let profile: Profile =
             serde_json::from_value(view.profile.clone()).map_err(|_| invalid_reply())?;
         let available = shares
@@ -384,9 +405,6 @@ impl Client {
                 }),
         );
         let receipt = self.apply(peer, view, json!(session), changes, true)?;
-        if !receipt.catalog_published {
-            return Err(failure(503, "workspace_local_storage_unavailable"));
-        }
         let sync = receipt.sync.ok_or_else(invalid_reply)?;
         Ok(json!({
             "synced":sync.installed,

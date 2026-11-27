@@ -1,12 +1,9 @@
 use crate::{
     protocol::budget_notice,
     rules::Session,
-    workspace::{Client, versioned},
+    workspace::{Client, Host, host, versioned},
 };
-use emp_modules::{
-    peer::PeerHandle,
-    team_host::{BudgetKind, BudgetOccurrence, BudgetStatuses},
-};
+use emp_modules::team_host::{BudgetKind, BudgetOccurrence, BudgetStatuses, DISPLAY_NOTICE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -37,8 +34,6 @@ impl Notice {
 pub(super) struct Notices {
     path: PathBuf,
     history: Mutex<Vec<Notice>>,
-    #[cfg(windows)]
-    desktop: Mutex<std::collections::VecDeque<(String, String)>>,
 }
 
 impl Notices {
@@ -50,8 +45,6 @@ impl Notices {
         Self {
             path,
             history: Mutex::new(history),
-            #[cfg(windows)]
-            desktop: Mutex::default(),
         }
     }
 
@@ -68,19 +61,14 @@ impl Notices {
             })
         }).collect::<Vec<_>>())
     }
-
-    #[cfg(windows)]
-    pub(super) fn take_desktop(&self) -> Option<(String, String)> {
-        self.desktop.lock().ok()?.pop_front()
-    }
 }
 
 impl Client {
     pub(super) fn observe_budget(
         &self,
-        peer: &PeerHandle,
+        peer: &Host<'_>,
         session: &Session,
-        status: BudgetStatuses,
+        status: &BudgetStatuses,
     ) {
         let Some(notices) = self.notices.get() else {
             return;
@@ -90,7 +78,7 @@ impl Client {
         if profile.profile["session"]["token"] != session.token {
             return;
         }
-        for status in std::iter::once(status.daily).chain(status.weekly) {
+        for status in std::iter::once(&status.daily).chain(status.weekly.as_ref()) {
             let kind = status.kind;
             let previous = history
                 .iter()
@@ -100,7 +88,7 @@ impl Client {
                     reached: entry.reached,
                 })
                 .collect::<Vec<_>>();
-            let Some(notice) = budget_notice(status, &previous, profile.english) else {
+            let Some(notice) = budget_notice(*status, &previous, profile.english) else {
                 continue;
             };
             history.push(Notice {
@@ -127,18 +115,7 @@ impl Client {
                 continue;
             }
             history.drain(..discard);
-            #[cfg(not(windows))]
-            let _ = crate::workspace::host::<Value>(
-                peer,
-                emp_modules::team_host::DISPLAY_NOTICE,
-                (notice.title, notice.message),
-            );
-            #[cfg(windows)]
-            notices
-                .desktop
-                .lock()
-                .expect("Team desktop notices")
-                .push_back((notice.title, notice.message));
+            let _ = host::<Value>(peer, DISPLAY_NOTICE, (notice.title, notice.message));
         }
     }
 }

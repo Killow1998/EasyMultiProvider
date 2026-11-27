@@ -1,4 +1,4 @@
-use super::{Artifact, Installs, Packages};
+use super::{Artifact, Installs, Packages, save_install};
 use crate::modules::{
     CallbackHost, host,
     process::{ModuleProcess, StartError as ProcessStartError},
@@ -65,7 +65,8 @@ impl V3Host {
             .v3_state_dir(id)
             .map_err(|error| StartError::Host(io::Error::other(error)))?;
         let generation = self.generation.fetch_add(1, Ordering::Relaxed);
-        let handlers = host::handlers(registry, id, generation).map_err(StartError::Host)?;
+        let team_client = Arc::default();
+        let handlers = host::handlers(registry, id, &team_client).map_err(StartError::Host)?;
         let (process, manifest) = self
             .runtime
             .block_on(ModuleProcess::start(
@@ -80,7 +81,7 @@ impl V3Host {
                 _ => StartError::Candidate("incompatible_module"),
             })?;
         let version = manifest.module_version.clone();
-        let candidate = (manifest.id() == id).then(|| {
+        let mut candidate = (manifest.id() == id).then(|| {
             ActiveModule::from_manifest(
                 manifest,
                 generation,
@@ -89,12 +90,20 @@ impl V3Host {
                 self.key_len,
             )
         });
-        if let Some(Ok(active)) = candidate.as_ref()
-            && let Some(state) = registry.host_state.get().and_then(std::sync::Weak::upgrade)
-            && team_client::activate(&state, active).is_err()
+        if let Some(Ok(active)) = candidate.as_mut()
+            && id == host::TEAM
         {
-            let _ = self.runtime.block_on(process.stop());
-            return Err(StartError::Candidate("incompatible_module"));
+            if !team_client::uses_team_routes(active)
+                || registry
+                    .host_state
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|state| team_client::activate(&state, active).is_err())
+            {
+                let _ = self.runtime.block_on(process.stop());
+                return Err(StartError::Candidate("incompatible_module"));
+            }
+            active.team_client = team_client;
         }
         let mut process = Some(process);
         let result = match candidate {
@@ -102,10 +111,7 @@ impl V3Host {
                 .configure_v3(active, |saved, active| {
                     if let Some(updated) = updated {
                         let mut files = emp_state::FileTransaction::new();
-                        files
-                            .remember(&packages.settings_path())
-                            .map_err(|_| "module_directory_unavailable")?;
-                        registry.probes.save_install(|| packages.save(updated))?;
+                        save_install(packages, registry, updated, &mut files)?;
                         files.commit();
                         *saved.expect("official module installation") = updated.clone();
                     }

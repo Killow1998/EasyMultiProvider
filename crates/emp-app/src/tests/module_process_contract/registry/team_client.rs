@@ -9,7 +9,10 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri, header},
     response::Response,
 };
-use emp_modules::manifest::HookPhase;
+use emp_modules::{
+    manifest::HookPhase,
+    team_host::{LoginState, STATE_READ, STATE_SAVE},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,6 +34,8 @@ const SCOPE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbbbbbbbbbbbb
 struct Workspace {
     gates: Mutex<HashMap<&'static str, VecDeque<oneshot::Sender<Captured>>>>,
     charged: Mutex<BTreeSet<String>>,
+    requests: Mutex<Vec<String>>,
+    exhausted: std::sync::atomic::AtomicBool,
 }
 
 struct Captured {
@@ -44,6 +49,7 @@ enum Reply {
     Reject,
     Disconnect,
     Offline,
+    Json(StatusCode, Value),
 }
 
 impl Workspace {
@@ -83,6 +89,7 @@ async fn upstream(
     } else {
         serde_json::from_slice(&body).unwrap()
     };
+    workspace.requests.lock().unwrap().push(path.into());
     let gate = workspace
         .gates
         .lock()
@@ -118,13 +125,21 @@ async fn upstream(
     } else {
         0
     };
-    let budget = json!({"day":1,"used":0,"limit":null});
+    let budget = if workspace
+        .exhausted
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        json!({"day":1,"used":100,"limit":100})
+    } else {
+        json!({"day":1,"used":0,"limit":null})
+    };
     let (status, body) = match (action, path) {
         (Reply::Disconnect | Reply::Offline, _) => {
             return Response::new(Body::from_stream(futures_util::stream::once(async {
                 Err::<Bytes, _>(std::io::Error::other("lost receipt"))
             })));
         }
+        (Reply::Json(status, body), _) => (status, body),
         (Reply::Reject, _) => (
             StatusCode::UNAUTHORIZED,
             json!({"error":{"code":"workspace_authentication_required"}}),
@@ -150,7 +165,7 @@ async fn upstream(
             StatusCode::OK,
             json!({"backup":"x".repeat(17 * 1024 * 1024)}),
         ),
-        (_, "heartbeat" | "logout") => (StatusCode::OK, json!({})),
+        (_, "heartbeat" | "logout" | "member-access" | "overview") => (StatusCode::OK, json!({})),
         _ => panic!("unexpected VPS request {path}"),
     };
     Response::builder()
@@ -160,7 +175,11 @@ async fn upstream(
         .unwrap()
 }
 
-fn install(root: &Path, dual: bool) {
+pub(super) fn install(root: &Path, dual: bool) {
+    install_candidate(root, dual, "team-api3");
+}
+
+fn install_candidate(root: &Path, dual: bool, mode: &str) {
     let directory = root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
     let settings = directory.join("modules.json");
@@ -183,7 +202,7 @@ fn install(root: &Path, dual: bool) {
     let executable = executable.to_str().unwrap().replace('\'', "'\\''");
     let marker = root.join("api3-pids");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$$\" >> '{}'\nEMP_TEST_API3_HANDSHAKE=team-api3 exec '{executable}' --exact tests::module_process_contract::module_fixture --nocapture 3>&1 1>&2\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" >> '{}'\nEMP_TEST_API3_HANDSHAKE={mode} exec '{executable}' --exact tests::module_process_contract::module_fixture --nocapture 3>&1 1>&2\n",
         marker.display(),
     );
     let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
@@ -197,12 +216,40 @@ fn fixture(
     dual: bool,
     check: impl AsyncFnOnce(&ServerHandle, &Path, &Workspace, &str),
 ) {
+    let workspace = Arc::<Workspace>::default();
+    let heartbeat = joined.then(|| workspace.gate("heartbeat"));
+    fixture_candidate(
+        joined,
+        dual,
+        "team-api3",
+        workspace,
+        async move |server, root, workspace, base| {
+            if let Some(heartbeat) = heartbeat {
+                observed(heartbeat)
+                    .await
+                    .reply
+                    .send(Reply::Default)
+                    .ok()
+                    .unwrap();
+            }
+            check(server, root, workspace, base).await;
+        },
+    );
+}
+
+fn fixture_candidate(
+    joined: bool,
+    dual: bool,
+    mode: &str,
+    workspace: Arc<Workspace>,
+    check: impl AsyncFnOnce(&ServerHandle, &Path, &Workspace, &str),
+) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let dir = fixture_dir().unwrap();
     let root = dir.path();
-    install(root, dual);
+    install_candidate(root, dual, mode);
     let session = if joined {
         json!({"base":base,"token":"old","identity":identity()})
     } else {
@@ -237,22 +284,12 @@ fn fixture(
             .to_string(),
     )
     .unwrap();
-    let workspace = Arc::new(Workspace::default());
-    let heartbeat = joined.then(|| workspace.gate("heartbeat"));
     with_runtime_fixture(dir, async |server, root| {
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         let router = Router::new()
             .fallback(upstream)
             .with_state(workspace.clone());
         let vps = tokio::spawn(async { axum::serve(listener, router).await.unwrap() });
-        if let Some(heartbeat) = heartbeat {
-            observed(heartbeat)
-                .await
-                .reply
-                .send(Reply::Default)
-                .ok()
-                .unwrap();
-        }
         check(server, root, workspace.as_ref(), &base).await;
         vps.abort();
     });
@@ -290,9 +327,19 @@ async fn post(server: &ServerHandle, op: &str, body: Value, status: u16) -> Valu
 }
 
 async fn status(server: &ServerHandle, expected: u16) -> Value {
+    get(server, "status", expected).await
+}
+
+async fn get(server: &ServerHandle, path: &str, expected: u16) -> Value {
     let address = server.local_addr();
     let key = format!("X-EMP-Session: {}", server.session_token());
-    let wire = request(address.port(), "GET", "/api/team/status", &[&key], b"");
+    let wire = request(
+        address.port(),
+        "GET",
+        &format!("/api/team/{path}"),
+        &[&key],
+        b"",
+    );
     json_body(&assert_wire(address, &wire, false, expected).await)
 }
 
@@ -326,11 +373,21 @@ async fn check_access(server: &ServerHandle, shared: bool) -> Value {
     }), budget()).unwrap()).await.unwrap()["value"].clone()
 }
 
-fn queue(server: &ServerHandle, scope: &str, request: &str) {
-    server.state.backend.usage.ledger.record_completion(
-        &json!({"route":"responses","attempts":1,"request_id":request,"upstream_model":"demo/model",
-            "team_usage":{"scope":scope,"share":SHARE}}), 2.0, 1.0, 2.0,
-    ).unwrap();
+fn queue(server: &ServerHandle, scope: &str, request: &str) -> String {
+    server
+        .state
+        .backend
+        .usage
+        .ledger
+        .record_completion(
+            &json!({"route":"responses","attempts":1,"request_id":request,"observation_id":request,
+            "upstream_model":"demo/model","team_usage":{"scope":scope,"share":SHARE}}),
+            2.0,
+            1.0,
+            2.0,
+        )
+        .unwrap();
+    request.into()
 }
 
 fn outbox(server: &ServerHandle, scope: &str) -> Vec<(String, Value)> {
@@ -425,28 +482,31 @@ fn api3_vps_unauthorized_clears_only_the_request_session() {
 #[test]
 fn api3_budget_waits_for_its_initial_outbox_while_background_drains_new_usage() {
     fixture(true, false, async |server, _, workspace, _| {
-        for index in 0..101 {
+        for index in 0..100 {
             queue(server, SCOPE, &format!("initial-{index}"));
         }
+        let initial_tail = queue(server, SCOPE, "initial-tail");
         let first = workspace.gate("report");
         let second = workspace.gate("report");
         let late = workspace.gate("report");
-        let (decision, ()) = tokio::join!(check_access(server, true), async {
+        let (decision, late_id) = tokio::join!(check_access(server, true), async {
             let batch = observed(first).await;
             let ids = batch.body["events"].as_array().unwrap();
             assert_eq!(ids.len(), 100);
-            queue(server, SCOPE, "arrived-during-budget");
+            let late_id = queue(server, SCOPE, "arrived-during-budget");
             crate::modules::host::usage_ready(&active(server));
             batch.reply.send(Reply::Default).ok().unwrap();
             let tail = observed(second).await;
             assert_eq!(tail.body["events"].as_array().unwrap().len(), 1);
-            assert!(!ids.contains(&tail.body["events"][0]));
+            assert_eq!(tail.body["events"][0]["id"], initial_tail);
             tail.reply.send(Reply::Default).ok().unwrap();
+            late_id
         });
         assert_eq!(decision["decision"], "allow");
         assert_eq!(decision["usage_attachment"]["scope"], SCOPE);
         let report = observed(late).await;
         assert_eq!(report.body["events"].as_array().unwrap().len(), 1);
+        assert_eq!(report.body["events"][0]["id"], late_id);
         report.reply.send(Reply::Default).ok().unwrap();
     });
 }
@@ -487,7 +547,9 @@ fn api3_replays_lost_receipts_with_the_same_events_and_scope() {
 #[test]
 fn api3_disable_drains_the_active_writer_then_enable_starts_a_new_process() {
     fixture(true, false, async |server, root, workspace, _| {
-        let generation = active(server).generation;
+        let writer = active(server);
+        let generation = writer.generation;
+        let view = host_call(server, &writer, STATE_READ, Value::Null).unwrap();
         let digest = running_digest(server);
         let report = workspace.gate("report");
         queue(server, SCOPE, "accepted-before-disable");
@@ -509,7 +571,16 @@ fn api3_disable_drains_the_active_writer_then_enable_starts_a_new_process() {
             observed(draining).await;
             status(server, 404).await;
             assert_eq!(outbox(server, SCOPE).len(), 1);
+            let mut profile = view["profile"].clone();
+            profile["session"]["token"] = json!("late-write");
+            let write = host_call(
+                server,
+                &writer,
+                STATE_SAVE,
+                json!({"expected_revision":view["revision"],"profile":profile}),
+            );
             report.reply.send(Reply::Default).ok().unwrap();
+            assert_eq!(write, Err("module_generation_stopping".into()));
         };
         tokio::select! {
             _ = &mut disable => panic!("Team was disabled while a report was still blocked"),
@@ -518,12 +589,21 @@ fn api3_disable_drains_the_active_writer_then_enable_starts_a_new_process() {
         disable.await;
         assert!(outbox(server, SCOPE).is_empty());
         assert!(server.state.backend.modules.registry.get("team").is_none());
-        let charged = workspace.charged.lock().unwrap().len();
+        let report_count = || {
+            workspace
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| *path == "report")
+                .count()
+        };
+        let reports_at_disable = report_count();
         queue(server, SCOPE, "queued-while-disabled");
         let policy = crate::modules::legacy_policy(&server.state);
         assert!(policy.refresh_access(&format!("team-{SHARE}")).is_err());
         assert!(policy.refresh_access("personal").is_ok());
-        assert_eq!(workspace.charged.lock().unwrap().len(), charged);
+        assert_eq!(report_count(), reports_at_disable);
         let resumed = workspace.gate("report");
         change_module(server, "team", "enable", 200).await;
         assert_ne!(active(server).generation, generation);
@@ -549,5 +629,383 @@ fn api3_dual_record_cold_start_never_launches_the_api2_worker() {
         assert_eq!(status(server, 200).await["joined"], false);
         assert!(!root.join("api2-started").exists());
         assert!(!server.has_worker("emp-team-usage"));
+    });
+}
+
+fn host_call(
+    server: &ServerHandle,
+    active: &crate::modules::registry::ActiveModule,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    use emp_modules::peer::{CallError, Handlers, Peer, Side};
+    use std::io::{BufReader, pipe};
+    let (host_input, module_output) = pipe().unwrap();
+    let (module_input, host_output) = pipe().unwrap();
+    let handlers = crate::modules::host::handlers(
+        &server.state.backend.modules.registry,
+        "team",
+        &active.team_client,
+    )
+    .unwrap();
+    let host = Peer::connect(
+        Side::Host,
+        BufReader::new(host_input),
+        host_output,
+        handlers,
+    )
+    .unwrap();
+    let module = Peer::connect(
+        Side::Module,
+        BufReader::new(module_input),
+        module_output,
+        Handlers::default(),
+    )
+    .unwrap();
+    let result = module.handle().call(method, params, budget());
+    drop((module, host));
+    result.map_err(|error| match error {
+        CallError::Remote(error) => error.message,
+        error => panic!("unexpected Team host call error {error:?}"),
+    })
+}
+
+#[test]
+fn api3_disable_keeps_serving_on_save_failure_and_replaces_a_drained_instance() {
+    fixture(false, false, async |server, root, _, _| {
+        use std::sync::atomic::Ordering;
+        let original = active(server).generation;
+        let digest = running_digest(server);
+        let probes = &server.state.backend.modules.registry.probes;
+        let path = root.join("state/modules/modules.json");
+        let before = fs::read(&path).unwrap();
+        probes
+            .fail_after_install_save
+            .store(true, Ordering::Release);
+        change_module(server, "team", "disable", 409).await;
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(status(server, 200).await["joined"], false);
+        assert_eq!(active(server).generation, original);
+
+        probes.fail_after_team_drain.store(true, Ordering::Release);
+        change_module(server, "team", "disable", 409).await;
+        status(server, 404).await;
+        change_module(server, "team", "enable", 200).await;
+        assert_eq!(status(server, 200).await["joined"], false);
+        assert_ne!(active(server).generation, original);
+        assert_eq!(running_digest(server), digest);
+        let pids = fs::read_to_string(root.join("api3-pids")).unwrap();
+        let pids = pids.lines().collect::<BTreeSet<_>>();
+        assert_eq!(pids.len(), 2);
+    });
+}
+
+#[test]
+fn api3_hook_only_candidate_falls_back_to_api2_at_cold_start() {
+    fixture_candidate(
+        false,
+        true,
+        "team-hooks-only",
+        Arc::default(),
+        async |server, root, _, _| {
+            assert_eq!(status(server, 200).await["joined"], false);
+            assert!(root.join("api2-started").exists());
+            assert!(server.has_worker("emp-team-usage"));
+            assert!(server.state.backend.modules.registry.get("team").is_none());
+        },
+    );
+}
+
+#[test]
+fn api3_login_can_replace_the_session_just_cleared_by_its_401() {
+    fixture(true, false, async |server, _, workspace, base| {
+        let old_budget = workspace.gate("budget-status");
+        let pending_login = workspace.gate("login");
+        let (cleared, committed) = oneshot::channel();
+        let (decision, (), ()) = tokio::join!(
+            async {
+                let decision = check_access(server, true).await;
+                cleared.send(()).unwrap();
+                decision
+            },
+            login(server, base, "replacement"),
+            async {
+                let old = observed(old_budget).await;
+                let replacement = observed(pending_login).await;
+                old.reply.send(Reply::Reject).ok().unwrap();
+                observed(committed).await;
+                assert_eq!(status(server, 200).await["joined"], false);
+                replacement.reply.send(Reply::Default).ok().unwrap();
+            }
+        );
+        assert_eq!(decision["error"]["code"], "workspace_permission_required");
+        let view = host_call(server, &active(server), STATE_READ, Value::Null).unwrap();
+        assert_eq!(view["profile"]["session"]["token"], "replacement");
+    });
+}
+
+#[test]
+fn api3_late_login_cannot_overwrite_another_login_commit() {
+    fixture(true, false, async |server, _, workspace, base| {
+        let pending = workspace.gate("login");
+        let body = json!({"base":base,"name":"late","password":"fixture"});
+        let (reply, ()) = tokio::join!(post(server, "login", body, 409), async {
+            let late = observed(pending).await;
+            let view = host_call(server, &active(server), STATE_READ, Value::Null).unwrap();
+            crate::modules::legacy_policy(&server.state).commit_team_login_for_test(LoginState {
+                authorized_operation: String::new(),
+                expected_revision: view["revision"].as_str().unwrap().into(),
+                session: json!({"base":base,"token":"winner","identity":identity()}),
+            });
+            late.reply.send(Reply::Default).ok().unwrap();
+        });
+        assert_eq!(
+            reply["error"]["code"],
+            "workspace_profile_revision_conflict"
+        );
+        let view = host_call(server, &active(server), STATE_READ, Value::Null).unwrap();
+        assert_eq!(view["profile"]["session"]["token"], "winner");
+    });
+}
+
+#[test]
+fn api3_old_401_does_not_clear_a_new_revision_with_the_same_token() {
+    fixture(true, false, async |server, _, workspace, _| {
+        let old_budget = workspace.gate("budget-status");
+        let (decision, ()) = tokio::join!(check_access(server, true), async {
+            let stale = observed(old_budget).await;
+            assert_eq!(stale.token.as_deref(), Some("old"));
+            let writer = active(server);
+            let view = host_call(server, &writer, STATE_READ, Value::Null).unwrap();
+            let mut profile = view["profile"].clone();
+            profile["session"]["identity"]["workspace"]["name"] = json!("refreshed");
+            host_call(
+                server,
+                &writer,
+                STATE_SAVE,
+                json!({"expected_revision":view["revision"],"profile":profile}),
+            )
+            .unwrap();
+            stale.reply.send(Reply::Reject).ok().unwrap();
+        });
+        assert_eq!(decision["error"]["code"], "workspace_permission_required");
+        assert_eq!(
+            status(server, 200).await["identity"]["workspace"]["name"],
+            "refreshed"
+        );
+    });
+}
+
+#[test]
+fn api3_timed_out_queued_member_write_never_reaches_vps() {
+    fixture(true, false, async |server, _, workspace, _| {
+        let gate = workspace.gate("backup");
+        let (_, ()) = tokio::join!(post(server, "backup", json!({}), 200), async {
+            let backup = observed(gate).await;
+            *server
+                .state
+                .backend
+                .modules
+                .registry
+                .probes
+                .team_forward_timeout
+                .lock()
+                .unwrap() = Some(std::time::Duration::from_millis(100));
+            let error = post(
+                server,
+                "member_access",
+                json!({"id":MEMBER,"sync":false}),
+                503,
+            )
+            .await;
+            assert_eq!(error["error"]["code"], "module_unavailable");
+            backup.reply.send(Reply::Default).ok().unwrap();
+        });
+        post(server, "overview", json!({}), 200).await;
+        assert!(
+            !workspace
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path == "member-access")
+        );
+    });
+}
+
+#[test]
+fn api3_exhausted_foreground_budget_persists_and_pushes_one_notice() {
+    let workspace = Arc::<Workspace>::default();
+    workspace
+        .exhausted
+        .store(true, std::sync::atomic::Ordering::Release);
+    let background = workspace.gate("status");
+    let heartbeat = workspace.gate("heartbeat");
+    fixture_candidate(
+        true,
+        false,
+        "team-api3",
+        workspace,
+        async move |server, root, _, _| {
+            let background = observed(background).await;
+            assert!(outbox(server, SCOPE).is_empty());
+            assert_eq!(get(server, "notices", 200).await, json!([]));
+
+            let probes = &server.state.backend.modules.registry.probes;
+            let (pushing, release) = super::pause(&probes.before_team_host_write);
+            let (decision, ()) = tokio::join!(check_access(server, true), async {
+                observed(pushing).await;
+                release.send(()).unwrap();
+            });
+            assert_eq!(decision["error"]["code"], "workspace_budget_reached");
+            let history = get(server, "notices", 200).await;
+            assert_eq!(history.as_array().unwrap().len(), 1);
+            assert_eq!(history[0]["reached"], true);
+            assert_eq!(history[0]["used"], 100);
+            assert!(root.join("state/team-budget-notices.json").is_file());
+
+            background.reply.send(Reply::Default).ok().unwrap();
+            observed(heartbeat)
+                .await
+                .reply
+                .send(Reply::Default)
+                .ok()
+                .unwrap();
+            assert_eq!(get(server, "notices", 200).await, history);
+        },
+    );
+}
+
+#[test]
+fn api3_publish_without_account_uses_the_retained_subscription_and_still_requires_choice() {
+    fixture(true, false, async |server, root, workspace, _| {
+        let vault = &server.state.backend.configuration.vault;
+        let mut accounts = Vec::new();
+        for id in ["account-a", "account-b"] {
+            let auth = root.join("accounts").join(id).join("auth.json.enc");
+            let document = payload(id).subscription.unwrap().auth_document();
+            vault.write_encrypted_json(&auth, &document).unwrap();
+            accounts.push(json!({"id":id,"prefix":id,"name":id,"auth_file":auth}));
+        }
+        server
+            .state
+            .backend
+            .configuration
+            .test_config()
+            .lock()
+            .unwrap()["accounts"] = json!(accounts);
+        fs::write(root.join("auth.json"), br#"{"auth_mode":"apikey","OPENAI_API_KEY":"emp-local-fixture","emp_local_connection":true}"#).unwrap();
+        let selection = post(server, "publish", json!({}), 409).await;
+        assert_eq!(
+            selection["error"]["code"],
+            "workspace_subscription_selection_required"
+        );
+        post(server, "publish", json!({"account_id":"account-a"}), 200).await;
+        let publish = workspace.gate("publish");
+        let (reply, ()) = tokio::join!(post(server, "publish", json!({}), 200), async {
+            let request = observed(publish).await;
+            assert_eq!(
+                request.body["payload"]["subscription"]["account_id"],
+                "account-a"
+            );
+            request.reply.send(Reply::Default).ok().unwrap();
+        });
+        assert_eq!(reply["version"], 5);
+    });
+}
+
+#[test]
+fn api3_team_write_errors_match_api2() {
+    fixture(false, false, async |server, _, workspace, base| {
+        let signed_out = post(server, "missing", json!({}), 401).await;
+        assert_eq!(signed_out["error"]["code"], "workspace_login_required");
+        login(server, base, "old").await;
+        for &(path, body, status, code) in crate::tests::TEAM_WRITE_VALIDATION_ERRORS {
+            let reply = post(server, path, serde_json::from_str(body).unwrap(), status).await;
+            assert_eq!(reply["error"]["code"], code, "{path}");
+        }
+        let malformed = workspace.gate("shares");
+        let (reply, ()) = tokio::join!(post(server, "sync", json!({}), 502), async {
+            observed(malformed).await.reply.send(Reply::Json(StatusCode::OK,
+                json!({"workspace_id":WORKSPACE,"shares":[{"id":"invalid","version":1,"payload":payload("shared-account")}]}),
+            )).ok().unwrap();
+        });
+        assert_eq!(reply["error"]["code"], "invalid_workspace_share");
+
+        let overview = workspace.gate("overview");
+        let (rejected, ()) = tokio::join!(post(server, "overview", json!({}), 401), async {
+            observed(overview)
+                .await
+                .reply
+                .send(Reply::Reject)
+                .ok()
+                .unwrap();
+        });
+        assert_eq!(
+            rejected["error"]["code"],
+            "workspace_authentication_required"
+        );
+        crate::server::http::tests::team_writes::assert_team_write_gate_errors(server).await;
+    });
+}
+
+#[test]
+fn api3_login_returns_committed_session_while_catalog_contribution_times_out() {
+    fixture(false, false, async |server, root, _, base| {
+        use crate::tests::native_api_contract::images::team_hooks::install_contract;
+        let (entered, observing) = oneshot::channel();
+        let entered = Mutex::new(Some(entered));
+        let contributor = std::thread::scope(|threads| {
+            threads
+                .spawn(|| {
+                    install_contract(
+                        server,
+                        root,
+                        "catalog-fixture",
+                        1,
+                        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+                        json!({(HookPhase::ProjectCatalog.method()):"block"}),
+                        move |event| {
+                            if event["method"] == HookPhase::ProjectCatalog.method()
+                                && let Some(entered) = entered.lock().unwrap().take()
+                            {
+                                entered.send(()).unwrap();
+                            }
+                            Ok(Value::Null)
+                        },
+                    )
+                })
+                .join()
+                .unwrap()
+        });
+        let path = crate::services::catalog::generated_catalog_path(&server.state);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, br#"{"unpublished":true}"#).unwrap();
+
+        login(server, base, "committed").await;
+        assert_eq!(status(server, 200).await["joined"], true);
+        assert_eq!(fs::read(&path).unwrap(), br#"{"unpublished":true}"#);
+
+        let state = server.state.clone();
+        let publication = tokio::task::spawn_blocking(move || {
+            crate::services::catalog::publish_pending_for_test(&state).unwrap();
+        });
+        observed(observing).await;
+        publication.await.unwrap();
+        contributor
+            .connection()
+            .call("module.release", Value::Null, budget())
+            .unwrap();
+        let catalog: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(catalog["models"].is_array(), "{catalog}");
+        let events = crate::tests::internal_events_contract::flushed_journal(root, &server.state);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "module_hook_failed"
+                    && event["fields"]["phase"] == HookPhase::ProjectCatalog.method()
+                    && event["fields"]["reason"] == "Timeout"),
+            "{events:?}"
+        );
     });
 }

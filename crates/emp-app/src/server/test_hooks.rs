@@ -32,6 +32,14 @@ mod implementation {
 
         pub(crate) fn team_draining(&self) {}
 
+        pub(crate) fn finish_team_drain(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
+
+        pub(crate) fn team_forward_timeout(&self) -> std::time::Duration {
+            std::time::Duration::from_secs(300)
+        }
+
         pub(crate) fn admit_team_host_call<T, E>(
             &self,
             _: &str,
@@ -297,6 +305,8 @@ mod implementation {
         pub(crate) fail_team_commit: AtomicBool,
         pub(crate) aero_slot_contended: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) team_drain_started: Mutex<Option<oneshot::Sender<()>>>,
+        pub(crate) fail_after_team_drain: AtomicBool,
+        pub(crate) team_forward_timeout: Mutex<Option<std::time::Duration>>,
         pub(crate) changes_contended: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) after_first_hook: Mutex<Option<OutputProbe>>,
         pub(crate) before_module_revoke: Mutex<Option<OutputProbe>>,
@@ -318,6 +328,25 @@ mod implementation {
             }
         }
 
+        pub(crate) fn finish_team_drain(&self) -> Result<(), &'static str> {
+            if self
+                .fail_after_team_drain
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                Err("module_unavailable")
+            } else {
+                Ok(())
+            }
+        }
+
+        pub(crate) fn team_forward_timeout(&self) -> std::time::Duration {
+            self.team_forward_timeout
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(std::time::Duration::from_secs(300))
+        }
+
         pub(crate) fn before_aero_status(&self) {
             take_probe(&self.before_aero_status);
         }
@@ -328,12 +357,12 @@ mod implementation {
             admit: impl FnOnce() -> Result<T, E>,
         ) -> Result<T, E> {
             use emp_modules::team_host::{
-                CREDENTIALS_APPLY, CREDENTIALS_EXPORT, STATE_SAVE, USAGE_ACK,
+                CREDENTIALS_APPLY, CREDENTIALS_EXPORT, DISPLAY_NOTICE, STATE_SAVE, USAGE_ACK,
             };
             let active = admit()?;
             if matches!(
                 method,
-                STATE_SAVE | CREDENTIALS_APPLY | USAGE_ACK | CREDENTIALS_EXPORT
+                STATE_SAVE | CREDENTIALS_APPLY | USAGE_ACK | CREDENTIALS_EXPORT | DISPLAY_NOTICE
             ) {
                 take_probe(&self.before_team_host_write);
             }

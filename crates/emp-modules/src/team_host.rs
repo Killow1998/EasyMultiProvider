@@ -4,7 +4,20 @@ use serde_json::Value;
 pub const NATIVE_SHARE: &str = "subscription:@native";
 pub const ACTIVATE: &str = "team.activate";
 pub const DRAIN: &str = "team.drain";
-pub const TAKE_NOTICE: &str = "team.take_notice";
+pub const BEGIN_OPERATION: &str = "host.team.begin_operation";
+pub const END_OPERATION: &str = "host.team.end_operation";
+
+#[derive(Serialize, Deserialize)]
+pub struct LeasedCall {
+    pub lease: String,
+    pub params: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ManagementClaim {
+    pub key: String,
+    pub command: String,
+}
 pub const STATUS_ROUTE: &str = "team-status";
 pub const NOTICES_ROUTE: &str = "team-notices";
 pub const COMMAND_ROUTE: &str = "team-command";
@@ -286,7 +299,7 @@ pub enum BudgetKind {
     WeeklyUsd,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct BudgetStatus {
     pub day: i64,
     pub used: Option<i64>,

@@ -73,7 +73,7 @@ pub(crate) fn prepare_with_config(
     }
     let model = request["model"].as_str().expect("validated model");
     let modules = crate::modules::legacy_policy(state);
-    modules.project_credentials(&mut config);
+    modules.project_credentials(&mut config, &context);
     hydrate_provider_keys(&mut config, &state.backend.configuration.vault);
     if let Some(config) = config.as_object_mut() {
         if emp_codex::configuration::local_auth::mode(&state.backend.codex.auth_path) == "api_key" {

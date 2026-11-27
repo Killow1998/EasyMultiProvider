@@ -36,7 +36,7 @@ pub(crate) fn prepare_call(
     let policy = legacy_policy(state);
     let hooks = policy.call_hooks_for(&incoming);
     let (facts, delegation) = policy
-        .prepare_realtime(&auth)
+        .prepare_realtime(&auth, &AccessContext::default().with_hooks(&hooks))
         .map_err(crate::api::native_response::error_reply)?;
     let forwarded = safe_forwarded_headers(&incoming)?;
     headers.extend(forwarded);

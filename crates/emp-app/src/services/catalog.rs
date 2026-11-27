@@ -13,11 +13,12 @@ mod validation;
 #[cfg(all(test, unix))]
 pub(crate) use accounts::tests::{
     assert_subscription_refresh_receipt, forget_pending_catalog_publication,
+    publish_pending_for_test,
 };
 pub(crate) use accounts::{
     CatalogRefreshError, CatalogState, account_source_changed, refresh_catalog,
-    refresh_subscription, request_refresh, retry_catalog_publication, run_refresh_worker,
-    stop_refresh_worker,
+    refresh_subscription, request_publication, request_refresh, retry_catalog_publication,
+    run_refresh_worker, stop_refresh_worker,
 };
 pub(crate) use discovery::{
     DiscoveryError, ProviderDiscovery, discover, metadata as model_metadata,
@@ -45,22 +46,30 @@ pub(crate) fn response_catalog_etag(state: &ServerState) -> Option<String> {
 }
 
 pub(crate) fn client_catalog(state: &ServerState, config: &Value) -> Value {
-    client_view(state, config, server_catalog(state, config))
+    selected_client_view(state, config, server_catalog(state, config))
 }
 
-/// The only conversion from a server catalog to what Codex clients read: client aliases,
-/// then the selected client version's compatibility rules.
-pub(crate) fn client_view(state: &ServerState, config: &Value, server: Value) -> Value {
+pub(crate) fn client_view(
+    config: &Value,
+    server: Value,
+    version: Option<&str>,
+    with_etag: bool,
+) -> (Value, Option<emp_state::ConfigResult<String>>) {
     let catalog = emp_codex::merged_catalog::client_catalog(config, server);
-    emp_codex::merged_catalog::for_client_version(
-        catalog,
-        state
-            .backend
-            .integration
-            .inventory
-            .selected_trusted_version()
-            .as_deref(),
+    let etag = with_etag.then(|| emp_state::catalog_etag(&catalog));
+    (
+        emp_codex::merged_catalog::for_client_version(catalog, version),
+        etag,
     )
+}
+
+fn selected_client_view(state: &ServerState, config: &Value, server: Value) -> Value {
+    let version = state
+        .backend
+        .integration
+        .inventory
+        .selected_trusted_version();
+    client_view(config, server, version.as_deref(), false).0
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]

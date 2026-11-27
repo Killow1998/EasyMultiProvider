@@ -15,6 +15,8 @@ pub(super) struct Session {
     pub base: String,
     pub token: String,
     pub identity: Value,
+    #[serde(skip)]
+    pub revision: String,
 }
 
 #[derive(Deserialize)]

@@ -150,7 +150,13 @@ impl Slot {
         }
         self.error = error;
         self.rolled_back_from = rolled_back_from;
-        std::mem::replace(&mut self.runtime, next)
+        let retired = std::mem::replace(&mut self.runtime, next);
+        if id == super::host::TEAM
+            && let Some(Runtime::V3(active)) = &retired
+        {
+            active.team_client.revoke();
+        }
+        retired
     }
 }
 
@@ -207,7 +213,7 @@ pub struct ActiveModule {
     pub(super) has_plan: bool,
     pub panels: BTreeMap<String, Panel>,
     pub(crate) routes: BTreeMap<String, BTreeMap<String, HttpRoute>>,
-    pub(super) team_client: super::team_client::TeamClient,
+    pub(crate) team_client: Arc<super::team_client::TeamClient>,
 }
 
 struct InstalledV3 {
@@ -373,6 +379,9 @@ impl ModuleRegistry {
             }
             commit(saved, &mut active)?;
             let active = Arc::new(active);
+            if id.as_ref() == super::host::TEAM {
+                active.team_client.bind(&active);
+            }
             slot.transition(&id, Some(Runtime::V3(active.clone())), None, None);
             Ok(Some(active))
         };
@@ -440,14 +449,11 @@ impl ModuleRegistry {
     /// Blocks while the same ID is mid-handoff (a swap holds its slot until the old process
     /// exits); async callers go through `run_blocking`.
     pub fn get(&self, id: &str) -> Option<Arc<ActiveModule>> {
-        self.get_including_stopping(id)
-            .filter(|active| !super::team_client::stopping(active))
-    }
-
-    pub(super) fn get_including_stopping(&self, id: &str) -> Option<Arc<ActiveModule>> {
         let slot = self.slots.lock().expect("module registry").get(id)?.clone();
         match &slot.lock().expect("module runtime").runtime {
-            Some(Runtime::V3(module)) => Some(module.clone()),
+            Some(Runtime::V3(module)) if super::team_client::dispatching(module) => {
+                Some(module.clone())
+            }
             _ => None,
         }
     }
@@ -466,7 +472,7 @@ impl ModuleRegistry {
             .filter_map(|slot| {
                 let module = match &slot.lock().expect("module runtime").runtime {
                     Some(Runtime::V3(module))
-                        if !module.hooks.is_empty() && !super::team_client::stopping(module) =>
+                        if !module.hooks.is_empty() && super::team_client::dispatching(module) =>
                     {
                         module.clone()
                     }

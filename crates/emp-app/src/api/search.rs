@@ -38,10 +38,13 @@ pub(crate) fn execute(
         ("User-Agent".to_owned(), format!("EMP/{VERSION}")),
     ]);
     let policy = legacy_policy(state);
-    let scan = policy.subscription_scan();
-    let mut denied = scan.project_accounts(&mut config);
     let incoming = request.incoming();
     let hooks = policy.call_hooks_for(&incoming);
+    let mut context = AccessContext::new(&incoming, cancel.as_mut())
+        .with_hooks(&hooks)
+        .with_subscription_scan(state);
+    let scan = policy.subscription_scan(&context);
+    let mut denied = scan.project_accounts(&mut config, &context);
     let credentials = native_auth_document(&state.backend.codex.auth_path)
         .and_then(|auth| emp_state::validate_auth_json(&auth).ok())
         .and_then(|auth| {
@@ -57,11 +60,7 @@ pub(crate) fn execute(
                 .find_map(|account| {
                     let id = account["id"].as_str().expect("normalized account ID");
                     let source = scan
-                        .search_candidate(
-                            id,
-                            account,
-                            AccessContext::new(&incoming, cancel.as_mut()).with_hooks(&hooks),
-                        )
+                        .search_candidate(id, account, context.reborrow())
                         .inspect_err(|_| denied = true)
                         .ok()?;
                     let path = account.get("auth_file")?.as_str()?;
@@ -75,12 +74,7 @@ pub(crate) fn execute(
                 })
         });
     if let Some((credentials, source, account, auth)) = credentials {
-        let budget = scan.search_budget(
-            &source,
-            account,
-            &auth,
-            AccessContext::new(&incoming, cancel.as_mut()).with_hooks(&hooks),
-        );
+        let budget = scan.search_budget(&source, account, &auth, context.reborrow());
         if let Err(denial) = budget {
             return super::native_response::error_reply(denial);
         }

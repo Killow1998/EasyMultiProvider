@@ -101,8 +101,15 @@ impl Notices {
         }
         history.drain(..expired);
         drop(history);
+        self.display(title, message);
+    }
+
+    pub(super) fn display(&self, title: String, message: String) {
         #[cfg(not(windows))]
-        crate::cli::desktop::notify_budget(&title, message);
+        {
+            let _ = self;
+            crate::cli::desktop::notify_budget(&title, message);
+        }
         #[cfg(windows)]
         if let Ok(mut pending) = self.pending_desktop.lock() {
             pending.push_back((title, message));

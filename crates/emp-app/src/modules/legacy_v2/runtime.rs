@@ -139,8 +139,10 @@ fn test_module_handler(_: Module) -> Option<TestModuleHandler> {
     None
 }
 
+#[derive(Clone)]
 pub(crate) struct V2Handle(V2Instance);
 
+#[derive(Clone)]
 enum V2Instance {
     Worker(Arc<ActiveWorker>),
     Fixture(TestModuleHandler),

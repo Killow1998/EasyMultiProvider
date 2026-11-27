@@ -83,6 +83,53 @@ mod memory_routing_contract;
 mod module_disconnect_contract;
 #[cfg(unix)]
 mod module_process_contract;
+
+#[cfg(unix)]
+pub(crate) const TEAM_WRITE_VALIDATION_ERRORS: &[(&str, &str, u16, &str)] = &[
+    ("login", r#"{}"#, 400, "invalid_workspace_request"),
+    (
+        "login",
+        r#"{"base":"http://bad.example","password":"fixture"}"#,
+        400,
+        "invalid_workspace_request",
+    ),
+    (
+        "login",
+        r#"{"base":"http://bad.example","name":"fixture","password":false}"#,
+        400,
+        "invalid_workspace_request",
+    ),
+    (
+        "login",
+        r#"{"base":"http://bad.example","name":"fixture","password":"fixture"}"#,
+        400,
+        "invalid_team_url",
+    ),
+    ("join", r#"{}"#, 400, "invalid_workspace_request"),
+    ("missing", r#"{}"#, 400, "invalid_workspace_request"),
+    ("members/extra", r#"{}"#, 400, "invalid_workspace_request"),
+    ("%6dembers", r#"{}"#, 400, "invalid_workspace_request"),
+    ("notices", r#"{}"#, 400, "invalid_workspace_request"),
+    (
+        "publish_source#fragment",
+        r#"{}"#,
+        400,
+        "invalid_workspace_request",
+    ),
+    (
+        "publish",
+        r#"{"provider":false,"account_id":null}"#,
+        400,
+        "workspace_only_native_subscription",
+    ),
+    (
+        "publish",
+        r#"{"account_id":null}"#,
+        400,
+        "invalid_workspace_request",
+    ),
+];
+
 mod native_api_contract;
 #[cfg(unix)]
 pub(crate) use native_api_contract::{VertexFixture, fixture_tls};

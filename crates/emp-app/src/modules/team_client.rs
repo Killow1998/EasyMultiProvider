@@ -5,35 +5,112 @@ use super::{
 };
 use crate::{
     app::ServerState,
-    server::http::error::{EntryError, JsonReply},
+    server::{
+        connection::{ForwardCancellation, ForwardSignal},
+        http::error::{EntryError, JsonReply},
+    },
 };
 use emp_modules::{
     handshake::{OPERATION_HEADER, ROUTE_ID_HEADER},
     manifest::RouteAuth,
     team_host::{
-        ACTIVATE, COMMAND_ROUTE, DRAIN, MAX_BACKUP_WIRE_BYTES, ManagementCommand, NOTICES_ROUTE,
-        STATUS_ROUTE,
+        ACTIVATE, COMMAND_ROUTE, DRAIN, MAX_BACKUP_WIRE_BYTES, ManagementClaim, ManagementCommand,
+        NOTICES_ROUTE, STATUS_ROUTE,
     },
 };
 use emp_transport::HttpMethod;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Condvar, Mutex, Weak},
     time::Duration,
 };
 
 #[derive(Default)]
-pub(super) struct TeamClient {
-    stopping: AtomicBool,
-    operations: Mutex<HashMap<String, ManagementOperation>>,
+pub(crate) struct TeamClient {
+    admissions: Mutex<Admissions>,
+    completed: Condvar,
+}
+
+#[derive(Default)]
+struct Admissions {
+    active: Weak<ActiveModule>,
+    stopping: bool,
+    operations: HashMap<String, ManagementOperation>,
+    callbacks: std::collections::HashSet<String>,
+}
+
+impl TeamClient {
+    fn admissions(&self) -> std::sync::MutexGuard<'_, Admissions> {
+        self.admissions.lock().expect("Team generation admissions")
+    }
+
+    pub(super) fn bind(&self, active: &Arc<ActiveModule>) {
+        self.admissions().active = Arc::downgrade(active);
+    }
+
+    pub(super) fn revoke(&self) {
+        *self.admissions() = Admissions {
+            stopping: true,
+            ..Admissions::default()
+        };
+        self.completed.notify_all();
+    }
+
+    pub(super) fn admit(&self, lease: Option<&str>) -> Result<Arc<ActiveModule>> {
+        self.admissions().admit(lease)
+    }
+
+    pub(super) fn begin(&self, claim: Option<ManagementClaim>) -> Result<String> {
+        let mut admissions = self.admissions();
+        admissions.admit(None)?;
+        if let Some(ManagementClaim { key, command }) = claim {
+            let operation = admissions
+                .operations
+                .get_mut(&key)
+                .filter(|operation| {
+                    !operation.started
+                        && operation.command == command
+                        && operation.forwarding.cause().is_none()
+                })
+                .ok_or_else(|| Failure(503, "workspace_timeout".into()))?;
+            operation.started = true;
+            return Ok(key);
+        }
+        let key = crate::util::random_hex(32).map_err(|_| Failure::unavailable())?;
+        admissions.callbacks.insert(key.clone());
+        Ok(key)
+    }
+
+    pub(super) fn end(&self, key: &str) {
+        self.admissions().callbacks.remove(key);
+    }
+}
+
+impl Admissions {
+    fn admit(&self, lease: Option<&str>) -> Result<Arc<ActiveModule>> {
+        let active = self
+            .active
+            .upgrade()
+            .filter(|active| !*active.disconnected.borrow())
+            .ok_or_else(|| Failure(409, "module_generation_inactive".into()))?;
+        match lease {
+            Some(key)
+                if self.callbacks.contains(key)
+                    || self.operations.get(key).is_some_and(|op| op.started) =>
+            {
+                Ok(active)
+            }
+            None if !self.stopping => Ok(active),
+            _ => Err(Failure(409, "module_generation_stopping".into())),
+        }
+    }
 }
 
 struct ManagementOperation {
     command: String,
+    started: bool,
+    forwarding: ForwardSignal,
     selection: Option<Result<PublishSelection>>,
 }
 
@@ -55,18 +132,20 @@ pub(crate) fn uses_team_routes(active: &ActiveModule) -> bool {
         })
 }
 
-pub(super) fn stopping(active: &ActiveModule) -> bool {
-    active.team_client.stopping.load(Ordering::Acquire)
+pub(crate) fn dispatching(active: &ActiveModule) -> bool {
+    active.id.as_ref() != TEAM
+        || (!active.team_client.admissions().stopping && !*active.disconnected.borrow())
 }
 
 pub(crate) fn activate(state: &ServerState, active: &ActiveModule) -> Result<()> {
-    if uses_team_routes(active) {
-        let path = state.backend.team.profile().budget_notices_path();
-        active
-            .connection
-            .call(ACTIVATE, json!(path), Duration::from_secs(5))
-            .map_err(|_| Failure::unavailable())?;
+    if !uses_team_routes(active) {
+        return Err(Failure::unavailable());
     }
+    let path = state.backend.team.profile().budget_notices_path();
+    active
+        .connection
+        .call(ACTIVATE, json!(path), Duration::from_secs(5))
+        .map_err(|_| Failure::unavailable())?;
     Ok(())
 }
 
@@ -74,9 +153,9 @@ pub(crate) fn drain(
     active: &ActiveModule,
     probes: &crate::server::ModuleHooks,
 ) -> std::result::Result<(), &'static str> {
+    active.team_client.admissions().stopping = true;
+    probes.team_draining();
     if uses_team_routes(active) {
-        active.team_client.stopping.store(true, Ordering::Release);
-        probes.team_draining();
         match active
             .connection
             .start_request(DRAIN, Value::Null)
@@ -90,7 +169,19 @@ pub(crate) fn drain(
             Err(_) => return Err("module_unavailable"),
         }
     }
-    Ok(())
+    let client = &active.team_client;
+    drop(
+        client
+            .completed
+            .wait_while(client.admissions(), |admissions| {
+                admissions
+                    .operations
+                    .values()
+                    .any(|operation| operation.started)
+            })
+            .expect("Team management operations"),
+    );
+    probes.finish_team_drain()
 }
 
 pub(in crate::modules) fn active(state: &ServerState) -> Option<Arc<ActiveModule>> {
@@ -102,39 +193,28 @@ pub(in crate::modules) fn active(state: &ServerState) -> Option<Arc<ActiveModule
         .filter(|module| uses_team_routes(module))
 }
 
-#[cfg(windows)]
-pub(super) fn take_notice(active: &ActiveModule) -> Option<(String, String)> {
-    let reply = active
-        .connection
-        .call(
-            emp_modules::team_host::TAKE_NOTICE,
-            Value::Null,
-            Duration::from_secs(5),
-        )
-        .ok()?;
-    serde_json::from_value(reply).ok().flatten()
-}
-
 pub(super) fn authorized(active: &ActiveModule, key: &str, commands: &[&str]) -> bool {
     active
         .team_client
+        .admissions()
         .operations
-        .lock()
-        .expect("Team management operations")
         .get(key)
-        .is_some_and(|operation| commands.contains(&operation.command.as_str()))
+        .is_some_and(|operation| {
+            operation.started && commands.contains(&operation.command.as_str())
+        })
 }
 
 pub(super) fn publish_selection(
     active: &ActiveModule,
     key: &str,
 ) -> Option<Result<PublishSelection>> {
-    let operations = active
-        .team_client
+    let admissions = active.team_client.admissions();
+    admissions
         .operations
-        .lock()
-        .expect("Team management operations");
-    operations.get(key)?.selection.clone()
+        .get(key)
+        .filter(|operation| operation.started)?
+        .selection
+        .clone()
 }
 
 struct Operation<'a> {
@@ -142,13 +222,26 @@ struct Operation<'a> {
     key: String,
 }
 
+impl Operation<'_> {
+    fn started_or_cancel(&self) -> bool {
+        let admissions = self.client.admissions();
+        let Some(operation) = admissions.operations.get(&self.key) else {
+            return false;
+        };
+        if operation.started {
+            return true;
+        }
+        operation
+            .forwarding
+            .cancel(ForwardCancellation::ResponseTimeout);
+        false
+    }
+}
+
 impl Drop for Operation<'_> {
     fn drop(&mut self) {
-        self.client
-            .operations
-            .lock()
-            .expect("Team management operations")
-            .remove(&self.key);
+        self.client.admissions().operations.remove(&self.key);
+        self.client.completed.notify_all();
     }
 }
 
@@ -158,7 +251,7 @@ pub(in crate::modules) fn request(
     path: &str,
     body: Option<Value>,
 ) -> JsonReply {
-    if stopping(active) {
+    if !dispatching(active) {
         return EntryError::MODULE_DISABLED.reply();
     }
     let endpoint = active.data_endpoint.as_ref().expect("Team data endpoint");
@@ -201,17 +294,15 @@ pub(in crate::modules) fn request(
             None
         };
         let client = &active.team_client;
-        client
-            .operations
-            .lock()
-            .expect("Team management operations")
-            .insert(
-                key.clone(),
-                ManagementOperation {
-                    command: command.into(),
-                    selection,
-                },
-            );
+        client.admissions().operations.insert(
+            key.clone(),
+            ManagementOperation {
+                command: command.into(),
+                started: false,
+                forwarding: ForwardSignal::open(),
+                selection,
+            },
+        );
         headers.insert(OPERATION_HEADER.into(), key.clone());
         headers.insert("Content-Type".into(), "application/json".into());
         let bytes = serde_json::to_vec(&ManagementCommand {
@@ -231,15 +322,22 @@ pub(in crate::modules) fn request(
         16 * 1024 * 1024
     };
     let response = transport.runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(300), async {
+        let forward = async {
             let reply = transport
                 .client
                 .open(method, &target, headers, body, false)
                 .await?;
             let status = reply.status();
             reply.read_limited(limit).await.map(|bytes| (status, bytes))
-        })
-        .await
+        };
+        tokio::pin!(forward);
+        let timeout = state.backend.modules.registry.probes.team_forward_timeout();
+        match tokio::time::timeout(timeout, &mut forward).await {
+            Err(_) if operation.as_ref().is_some_and(Operation::started_or_cancel) => {
+                Ok(forward.await)
+            }
+            result => result,
+        }
     });
     drop(operation);
     match response {

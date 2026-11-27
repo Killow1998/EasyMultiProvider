@@ -99,7 +99,7 @@ fn concurrent_budget_status_requests_can_reach_the_workspace_before_either_repli
     let outcomes = std::thread::scope(|scope| {
         let query = || {
             client.budget(
-                &peer,
+                &Host::unleased(&peer),
                 &session,
                 Some("fixture"),
                 &CancellationToken::default(),

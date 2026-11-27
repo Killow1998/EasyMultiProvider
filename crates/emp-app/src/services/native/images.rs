@@ -26,12 +26,15 @@ pub(crate) fn execute(
     let mut cancel = monitor.as_deref_mut().map(UpstreamCancel::WebSocketPeer);
     let team = legacy_policy(state);
     let hooks = team.call_hooks_for(incoming);
-    let route = state.backend.transport.image_routes.resolve(
-        state,
-        body,
-        AccessContext::new(incoming, cancel.as_mut()).with_hooks(&hooks),
-    )?;
-    let delegation = team.image_budget(&route)?;
+    let mut context = AccessContext::new(incoming, cancel.as_mut())
+        .with_hooks(&hooks)
+        .with_subscription_scan(state);
+    let route = state
+        .backend
+        .transport
+        .image_routes
+        .resolve(state, body, context.reborrow())?;
+    let delegation = team.image_budget(&route, &context)?;
     let base = route
         .provider
         .value()

@@ -82,13 +82,14 @@ pub(crate) fn models_request(
             json_error_body(&format!("unknown model: {id}"), None),
         ));
     }
-    let catalog = emp_codex::merged_catalog::client_catalog(&config, catalog);
     if rich {
-        let etag = emp_state::catalog_etag(&catalog);
-        let catalog = emp_codex::merged_catalog::for_client_version(catalog, client_version);
-        return Ok(JsonReply::ok_json(&catalog)
-            .with_header("ETag", etag.map_err(|_| EntryError::internal())?));
+        let (catalog, etag) = catalog::client_view(&config, catalog, client_version, true);
+        let etag = etag
+            .expect("rich model ETag")
+            .map_err(|_| EntryError::internal())?;
+        return Ok(JsonReply::ok_json(&catalog).with_header("ETag", etag));
     }
+    let catalog = emp_codex::merged_catalog::client_catalog(&config, catalog);
     let models = catalog["models"]
         .as_array()
         .expect("catalog models")

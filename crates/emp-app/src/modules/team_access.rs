@@ -32,6 +32,7 @@ pub(crate) struct AccessContext<'a, 'peer> {
     pub(super) cancel: Option<&'a mut UpstreamCancel<'peer>>,
     pub(super) delegation: TeamDelegation,
     hooks: Option<&'a CallHooks>,
+    legacy_team: Option<Option<super::legacy_v2::V2Handle>>,
 }
 
 impl<'a, 'peer> AccessContext<'a, 'peer> {
@@ -45,6 +46,7 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
             cancel,
             delegation: TeamDelegation::default(),
             hooks: None,
+            legacy_team: None,
         }
     }
 
@@ -76,6 +78,23 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
         }
     }
 
+    pub(crate) fn with_subscription_scan(mut self, state: &ServerState) -> Self {
+        self.legacy_team = Some(super::legacy_v2::team_worker(state));
+        self
+    }
+
+    pub(super) fn legacy_team(&self, state: &ServerState) -> Option<super::legacy_v2::V2Handle> {
+        self.legacy_team
+            .clone()
+            .unwrap_or_else(|| super::legacy_v2::team_worker(state))
+    }
+
+    pub(super) fn captured_hooks(&self, state: &ServerState) -> CallHooks {
+        self.hooks
+            .cloned()
+            .unwrap_or_else(|| super::legacy_policy(state).call_hooks(None))
+    }
+
     pub(crate) fn reborrow(&mut self) -> AccessContext<'_, 'peer> {
         AccessContext {
             incoming: self.incoming,
@@ -83,6 +102,7 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
             cancel: self.cancel.as_deref_mut(),
             delegation: self.delegation,
             hooks: self.hooks,
+            legacy_team: self.legacy_team.clone(),
         }
     }
 }
@@ -103,7 +123,7 @@ pub(super) fn active_module(state: &ServerState) -> Option<Arc<super::registry::
         .filter(|module| module.hooks.contains(&HookPhase::ProjectAccounts))
 }
 
-pub(super) fn project_accounts(state: &ServerState, config: &mut Value) -> bool {
+pub(super) fn project_accounts(state: &ServerState, config: &mut Value, hooks: CallHooks) -> bool {
     let accounts = config["accounts"]
         .as_array_mut()
         .expect("normalized accounts");
@@ -139,8 +159,7 @@ pub(super) fn project_accounts(state: &ServerState, config: &mut Value) -> bool 
             emp_state::config::is_team_service_id(id) && account["workspace_shared"] == true
         })
     };
-    let (permissions, sources) = super::legacy_policy(state)
-        .call_hooks(None)
+    let (permissions, sources) = hooks
         .and_then(|hooks| {
             hooks
                 .dispatch(

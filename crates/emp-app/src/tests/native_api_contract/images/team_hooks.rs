@@ -126,7 +126,7 @@ fn install_hooks_at_generation(
     )
 }
 
-fn install_contract(
+pub(in crate::tests) fn install_contract(
     server: &ServerHandle,
     root: &Path,
     id: &str,
@@ -145,8 +145,9 @@ fn install_contract(
         .to_string(),
     );
     command.env("EMP_TEST_HOOK_BEHAVIORS", behaviors.to_string());
+    let team_client = std::sync::Arc::default();
     let mut handlers =
-        crate::modules::host::handlers(&server.state.backend.modules.registry, id, generation)
+        crate::modules::host::handlers(&server.state.backend.modules.registry, id, &team_client)
             .unwrap();
     let hook = std::sync::Arc::new(hook);
     let received = hook.clone();
@@ -167,12 +168,17 @@ fn install_contract(
             None,
         ))
         .unwrap();
+    let mut active =
+        crate::modules::registry::ActiveModule::from_manifest(manifest, generation, &process, 0, 0)
+            .unwrap();
+    active.team_client = team_client;
     server
         .state
         .backend
         .modules
         .registry
-        .publish_for_test(manifest, generation, &process, 0, 0)
+        .configure_v3(active, |_, _| Ok(()))
+        .unwrap()
         .unwrap();
     process
 }
@@ -425,7 +431,7 @@ fn api3_realtime_fails_closed_when_team_leaves_after_preparation() {
     let state = &case.server.state;
     let auth = json!({"tokens":{"access_token":"native-fixture","account_id":"native-owner"}});
     let (facts, delegation) = crate::modules::legacy_policy(state)
-        .prepare_realtime(&auth)
+        .prepare_realtime(&auth, &crate::modules::AccessContext::default())
         .unwrap();
     state
         .backend

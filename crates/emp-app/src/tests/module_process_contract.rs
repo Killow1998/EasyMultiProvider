@@ -114,6 +114,20 @@ fn module_fixture() {
         descendant.wait().unwrap();
         return;
     }
+    if mode == "team-hooks-only" {
+        let mut handlers = Handlers::default();
+        handlers.register("module.initialize", |_, _, _| {
+            Ok(json!({"manifest":{"id":"team","module_version":"0.1.0",
+                "host_api":{"major":3,"min_minor":0},
+                "contributions":[{"type":"hook","phase":"project_accounts"}]},
+                "data_port":null}))
+        });
+        Peer::connect(Side::Module, BufReader::new(io::stdin()), output, handlers)
+            .unwrap()
+            .wait()
+            .unwrap();
+        return;
+    }
     if mode == "team-api3" {
         emp_mod_team_api3::run(BufReader::new(io::stdin()), output).unwrap();
         return;

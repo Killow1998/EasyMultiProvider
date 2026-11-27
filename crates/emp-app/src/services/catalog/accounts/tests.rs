@@ -312,3 +312,7 @@ fn an_older_publication_never_overwrites_a_newer_one() {
         "a change marked after the publication started still needs one"
     );
 }
+
+pub(crate) fn publish_pending_for_test(state: &crate::app::ServerState) -> Result<(), ()> {
+    super::pipeline::publish_pending_catalog(state)
+}

@@ -1,4 +1,4 @@
-use crate::workspace::{Client, failure};
+use crate::workspace::{Client, Host, failure};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -68,8 +68,10 @@ async fn request(State(state): State<Management>, request: Request) -> Response 
             .enter()
             .ok_or_else(|| failure(404, "module_disabled"))?;
         match (method, route.as_deref()) {
-            (Method::GET, Some(STATUS_ROUTE)) => state.client.status(&state.peer),
-            (Method::GET, Some(NOTICES_ROUTE)) => Ok(state.client.notice_history(&state.peer)),
+            (Method::GET, Some(STATUS_ROUTE)) => state.client.status(&Host::unleased(&state.peer)),
+            (Method::GET, Some(NOTICES_ROUTE)) => {
+                Ok(state.client.notice_history(&Host::unleased(&state.peer)))
+            }
             (Method::POST, Some(COMMAND_ROUTE)) => {
                 let ManagementCommand { command, body } = serde_json::from_slice(&bytes)
                     .map_err(|_| failure(400, "invalid_workspace_request"))?;

@@ -80,7 +80,7 @@ pub(crate) fn native_account_snapshot(state: &ServerState, config: &Value) -> Va
 
 pub(crate) fn project_public_accounts(state: &ServerState, config: &mut Value) -> Vec<Value> {
     let team = crate::modules::legacy_policy(state);
-    team.project_credentials(config);
+    team.project_credentials(config, &crate::modules::AccessContext::default());
     let duplicates = duplicate_accounts(
         config,
         &state.backend.configuration.vault,

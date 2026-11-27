@@ -92,8 +92,8 @@ impl ImageRoutes {
                 NativeHttpError::router(503, "image routing configuration is unavailable")
             })?
             .clone();
-        let scan = crate::modules::legacy_policy(state).subscription_scan();
-        scan.project_accounts(&mut config);
+        let scan = crate::modules::legacy_policy(state).subscription_scan(&context);
+        scan.project_accounts(&mut config, &context);
         if let Some(provider_id) = incoming
             .get("X-EMP-Provider")
             .or_else(|| incoming.get("x-emp-provider"))
@@ -159,7 +159,9 @@ impl ImageRoutes {
                         ),
                         "auto" => Target::Account(match &asset_account {
                             Some(account) => account.clone(),
-                            None => selection::automatic(state, &config, &routes.limited)?,
+                            None => {
+                                selection::automatic(state, &config, &routes.limited, &context)?
+                            }
                         }),
                         "credit" => Target::Credit,
                         _ => Target::Follow {
@@ -176,20 +178,23 @@ impl ImageRoutes {
         let route = match target {
             Target::Credit => {
                 if let Some(account) = asset_account.as_deref() {
-                    selection::account_route(state, &config, account, model)
+                    selection::account_route(state, &config, account, model, &context)
                 } else {
                     match super::credit::route(state, &config, body) {
                         Ok(route) => Ok(route),
                         Err(credit_unavailable) => {
                             let routes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-                            let account = selection::automatic(state, &config, &routes.limited)
-                                .map_err(|_| credit_unavailable)?;
-                            selection::account_route(state, &config, &account, model)
+                            let account =
+                                selection::automatic(state, &config, &routes.limited, &context)
+                                    .map_err(|_| credit_unavailable)?;
+                            selection::account_route(state, &config, &account, model, &context)
                         }
                     }
                 }
             }
-            Target::Account(account) => selection::account_route(state, &config, &account, model),
+            Target::Account(account) => {
+                selection::account_route(state, &config, &account, model, &context)
+            }
             Target::Follow {
                 model: selected,
                 provider,

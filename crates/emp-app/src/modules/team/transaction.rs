@@ -1,7 +1,10 @@
 use super::{Failure, Imported, Profile, Result, Session, Store, subscriptions, valid_identifier};
 use crate::{
     app::ServerState,
-    services::configuration::{CommittedChange, after_commit},
+    services::{
+        catalog,
+        configuration::{CommittedChange, after_commit},
+    },
 };
 use emp_modules::team_host::{
     ClearSession, CommitReceipt, LoginState, SaveState, SharedCredentialChange,
@@ -27,7 +30,7 @@ impl Store {
     }
 
     fn revision(&self) -> String {
-        revision((self, &self.device, self.recovery_required))
+        revision((self, &self.device, self.recovery_required, self.sequence))
     }
 
     fn check_revision(&self, expected: &str) -> Result<()> {
@@ -109,6 +112,7 @@ impl Profile {
         &self,
         state: &ServerState,
         request: SaveState,
+        defer_publication: bool,
     ) -> Result<String> {
         let old = self.snapshot()?;
         old.check_revision(&request.expected_revision)?;
@@ -124,7 +128,9 @@ impl Profile {
                 "workspace_shared_credentials_require_apply".into(),
             ));
         }
-        let revision = next.revision();
+        next.sequence = old.sequence;
+        next.invalidated_revision
+            .clone_from(&old.invalidated_revision);
         if old != next {
             let publish =
                 old.session
@@ -133,12 +139,21 @@ impl Profile {
                     != next.session.as_ref().map(|session| {
                         (&session.identity["workspace"], &session.identity["member"])
                     });
+            next.sequence += 1;
+            next.invalidated_revision = None;
+            let revision = next.revision();
             self.commit_session(state, next)?;
             if publish {
-                after_commit(state, CommittedChange::Team).map_err(|_| Failure::unavailable())?;
+                if defer_publication {
+                    catalog::request_publication(state);
+                } else {
+                    after_commit(state, CommittedChange::Team)
+                        .map_err(|_| Failure::unavailable())?;
+                }
             }
+            return Ok(revision);
         }
-        Ok(revision)
+        Ok(old.revision())
     }
 
     pub(in crate::modules) fn login(
@@ -148,7 +163,9 @@ impl Profile {
         device: &str,
     ) -> Result<()> {
         let mut store = self.snapshot()?;
-        store.check_revision(&request.expected_revision)?;
+        if store.invalidated_revision.as_deref() != Some(&request.expected_revision) {
+            store.check_revision(&request.expected_revision)?;
+        }
         let session: Session =
             serde_json::from_value(request.session).map_err(|_| Failure::invalid())?;
         if ![
@@ -165,8 +182,10 @@ impl Profile {
         }
         store.recovery_required = false;
         store.session = Some(session);
+        store.sequence += 1;
+        store.invalidated_revision = None;
         self.commit_session(state, store)?;
-        after_commit(state, CommittedChange::Team).map_err(|_| Failure::unavailable())?;
+        catalog::request_publication(state);
         Ok(())
     }
 
@@ -184,15 +203,20 @@ impl Profile {
         {
             return Ok(());
         }
-        store.check_revision(&request.expected_revision)?;
+        if !logout && store.check_revision(&request.expected_revision).is_err() {
+            return Ok(());
+        }
         if logout {
+            store.check_revision(&request.expected_revision)?;
             self.purge_local(&state.backend.configuration, None)?;
         } else if store.session.take().is_some() {
+            store.sequence += 1;
+            store.invalidated_revision = Some(request.expected_revision);
             self.commit_session(state, store)?;
         } else {
             return Ok(());
         }
-        let _ = after_commit(state, CommittedChange::Team);
+        catalog::request_publication(state);
         Ok(())
     }
 
@@ -212,6 +236,7 @@ impl Profile {
         &self,
         state: &ServerState,
         request: SharedCredentialsChange,
+        defer_publication: bool,
     ) -> Result<CommitReceipt> {
         let settings = &state.backend.configuration;
         let mut config = settings.edit().map_err(|_| Failure::unavailable())?;
@@ -341,11 +366,15 @@ impl Profile {
         emp_state::config::preserve_service_route_names(&config, &mut updated);
         emp_state::config::validate_service_names(&config, &updated)
             .map_err(|_| Failure(409, "workspace_service_name_conflict".into()))?;
-        let profile_revision = next.revision();
         let changed = old != next
             || *config != updated
             || !legacy_paths.is_empty()
             || !credentials.is_empty();
+        if changed {
+            next.sequence += 1;
+            next.invalidated_revision = None;
+        }
+        let profile_revision = next.revision();
         if changed {
             next.check_size()?;
             self.apply_sync(
@@ -369,7 +398,10 @@ impl Profile {
             }),
             config_revision,
             profile_revision,
-            catalog_published: if changed {
+            catalog_published: if defer_publication {
+                catalog::request_publication(state);
+                false
+            } else if changed {
                 after_commit(state, CommittedChange::Team).is_ok()
             } else {
                 crate::services::catalog::retry_catalog_publication(state).is_ok()

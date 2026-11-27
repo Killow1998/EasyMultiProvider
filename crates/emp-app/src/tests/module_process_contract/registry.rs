@@ -1691,6 +1691,10 @@ fn seed_disabled_team_with(root: &Path, handler: &str) {
     let mut installs: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     installs["team"]["enabled"] = json!(false);
     fs::write(path, installs.to_string()).unwrap();
+    seed_scan_profile(root);
+}
+
+fn seed_scan_profile(root: &Path) {
     let imports = SHARED_ACCOUNTS.into_iter().map(|id| {
         (id.into(), json!({"workspace":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","share":"fixture",
             "version":1,"available":true,"expires_at":4_102_444_800_i64,"account_identity":"fixture"}))
@@ -1768,6 +1772,22 @@ fn subscription_search_does_not_admit_a_later_candidate_after_team_enables() {
 fn image_routing_keeps_the_personal_candidate_when_team_enables_mid_scan() {
     let dir = fixture_dir().unwrap();
     seed_disabled_team(dir.path());
+    image_routing_during_team_enable(dir);
+}
+
+#[test]
+fn api3_image_budget_keeps_the_personal_call_when_team_enables_mid_scan() {
+    let dir = fixture_dir().unwrap();
+    team_client::install(dir.path(), false);
+    seed_scan_profile(dir.path());
+    let path = dir.path().join("state/modules/modules.json");
+    let mut records: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    records["team"]["enabled"] = json!(false);
+    std::fs::write(path, records.to_string()).unwrap();
+    image_routing_during_team_enable(dir);
+}
+
+fn image_routing_during_team_enable(dir: tempfile::TempDir) {
     with_runtime_fixture(dir, async |server, root| {
         let upstream =
             OneShotUpstream::start(json!({"created":1,"data":[{"b64_json":"ZmFrZQ=="}]}));

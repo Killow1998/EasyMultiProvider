@@ -53,6 +53,7 @@ const RULES: &[&str] = &[
     "rust-extension-case",
     "shared-test-module",
     "single-http-driver",
+    "team-access-snapshot",
     "team-hooks-boundary",
     "test-boundary",
     "test-deadlines",
@@ -147,6 +148,7 @@ fn check_files(
             single_http_driver(path, source, errors);
             legacy_v2_imports::check(path, source, errors)?;
             team_hooks_boundary(path, source, scopes, errors)?;
+            team_access_snapshot(path, source, errors)?;
             no_now_or_never::check(path, source, scopes, errors)?;
             production_sockets::check(path, source, scopes, errors)?;
             test_drop::check(path, source, scopes, errors)?;
@@ -377,9 +379,115 @@ fn team_hooks_boundary(
     Ok(())
 }
 
+fn team_access_snapshot(path: &str, source: &str, errors: &mut Vec<String>) -> Result {
+    use syn::visit::{self, Visit};
+
+    if path != "crates/emp-app/src/modules/legacy_v2/policy.rs" {
+        return Ok(());
+    }
+
+    struct LiveLookup(Vec<usize>);
+
+    impl LiveLookup {
+        fn check(&mut self, signature: &syn::Signature, body: &syn::Block) {
+            if signature
+                .inputs
+                .to_token_stream()
+                .to_string()
+                .contains("AccessContext")
+            {
+                self.visit_block(body);
+            }
+        }
+    }
+
+    impl<'ast> Visit<'ast> for LiveLookup {
+        fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
+            self.check(&function.sig, &function.block);
+        }
+
+        fn visit_impl_item_fn(&mut self, function: &'ast syn::ImplItemFn) {
+            self.check(&function.sig, &function.block);
+        }
+
+        fn visit_expr_field(&mut self, field: &'ast syn::ExprField) {
+            if let syn::Member::Named(name) = &field.member
+                && name == "registry"
+            {
+                self.0.push(name.span().start().line);
+            }
+            visit::visit_expr_field(self, field);
+        }
+
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(function) = call.func.as_ref()
+                && let Some(name) = function.path.segments.last()
+                && matches!(
+                    name.ident.to_string().as_str(),
+                    "active" | "active_module" | "team_worker"
+                )
+            {
+                self.0.push(name.ident.span().start().line);
+            }
+            visit::visit_expr_call(self, call);
+        }
+
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            if matches!(
+                call.method.to_string().as_str(),
+                "registry"
+                    | "team_active"
+                    | "legacy_active"
+                    | "call_hooks"
+                    | "call_hooks_for"
+                    | "v2"
+            ) {
+                self.0.push(call.method.span().start().line);
+            }
+            visit::visit_expr_method_call(self, call);
+        }
+    }
+
+    let file = syn::parse_file(source).map_err(|error| format!("{path}: {error}"))?;
+    let mut lookup = LiveLookup(Vec::new());
+    lookup.visit_file(&file);
+    errors.extend(lookup.0.into_iter().map(|line| {
+        format!("[team-access-snapshot] {path}:{line}: 通过 AccessContext 使用本次调用的 Team 快照")
+    }));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_access_snapshot_checks_each_direct_registry_lookup() {
+        let path = "crates/emp-app/src/modules/legacy_v2/policy.rs";
+        let source = r#"
+impl Policy {
+    fn use_snapshot(&self, context: &AccessContext<'_, '_>) {
+        context.team_owns_budget(self.state);
+        team::active(self.state);
+        self.state.registry.get("team");
+    }
+
+    fn status(&self) {
+        team::active(self.state);
+    }
+}
+
+fn candidate(state: &ServerState, _context: &AccessContext<'_, '_>) {
+    team::active(state);
+}
+"#;
+        let mut errors = Vec::new();
+        team_access_snapshot(path, source, &mut errors).unwrap();
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors[0].contains(&format!("{path}:5:")));
+        assert!(errors[1].contains(&format!("{path}:6:")));
+        assert!(errors[2].contains(&format!("{path}:15:")));
+    }
 
     #[test]
     fn legacy_v2_imports_reports_every_violating_line() {

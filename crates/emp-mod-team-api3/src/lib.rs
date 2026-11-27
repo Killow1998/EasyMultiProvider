@@ -5,9 +5,7 @@ use emp_modules::{
     },
     peer::{ErrorCode, Handlers, Peer, ResponseError, Side},
     team_hooks::{AccessFacts, AccessOperation, AccountsSnapshot, CatalogSnapshot, HookInput},
-    team_host::{
-        ACTIVATE, COMMAND_ROUTE, DRAIN, NOTICES_ROUTE, STATUS_ROUTE, TAKE_NOTICE, USAGE_READY,
-    },
+    team_host::{ACTIVATE, COMMAND_ROUTE, DRAIN, NOTICES_ROUTE, STATUS_ROUTE, USAGE_READY},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -104,20 +102,6 @@ pub fn run(
         client.ready.notify_one();
         Ok(Value::Null)
     });
-    #[cfg(windows)]
-    {
-        let client = workspace.clone();
-        handlers.register(TAKE_NOTICE, move |_, _, _| {
-            Ok(json!(
-                client
-                    .notices
-                    .get()
-                    .and_then(notices::Notices::take_desktop)
-            ))
-        });
-    }
-    #[cfg(not(windows))]
-    let _ = TAKE_NOTICE;
     handlers.register(READ_PANEL, |params, _, _| {
         let input: PanelRead = decode(params)?;
         if input.entry != "team.js" {
@@ -134,12 +118,12 @@ pub fn run(
     });
     handlers.register(HookPhase::ProjectAccounts.method(), |params, _, peer| {
         let HookInput::<AccountsSnapshot> { input, .. } = decode(params)?;
-        let profile = workspace::profile(peer)?;
+        let profile = workspace::profile(&workspace::Host::unleased(peer))?;
         Ok(json!({"status":"claimed", "value":rules::project(&profile, input)}))
     });
     handlers.register(HookPhase::ProjectCatalog.method(), |params, _, peer| {
         let HookInput::<CatalogSnapshot> { input, .. } = decode(params)?;
-        let profile = workspace::profile(peer)?;
+        let profile = workspace::profile(&workspace::Host::unleased(peer))?;
         Ok(json!({"status":"claimed", "value":rules::project_catalog(&profile, input)}))
     });
     handlers.register(
@@ -149,6 +133,8 @@ pub fn run(
                 .enter()
                 .ok_or_else(|| error(ErrorCode::InternalError, "Team is not active"))?;
             let HookInput::<AccessFacts> { input, .. } = decode(params)?;
+            let stream = workspace::Host::begin(peer, None)?;
+            let peer = &stream;
             let profile = workspace::profile(peer)?;
             let decision = rules::access(&profile, &input, |check, session| match check {
                 AccessOperation::Reset => workspace.reset(

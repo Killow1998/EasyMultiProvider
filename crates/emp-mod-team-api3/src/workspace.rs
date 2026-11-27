@@ -3,9 +3,10 @@ use crate::{notices::Notices, protocol};
 use emp_modules::{
     peer::{CancellationToken, ErrorCode, PeerHandle, ResponseError},
     team_host::{
-        AckUsage, BudgetKind, BudgetStatuses, ClearSession, Endpoint, MAX_BACKUP_WIRE_BYTES,
-        Method, Operation, PendingBatch, PendingUsage, STATE_CLEAR, STATE_READ, USAGE_ACK,
-        USAGE_PENDING, USAGE_TAIL, VersionedProfile,
+        AckUsage, BEGIN_OPERATION, BudgetKind, BudgetStatuses, ClearSession, END_OPERATION,
+        Endpoint, LeasedCall, MAX_BACKUP_WIRE_BYTES, ManagementClaim, Method, Operation,
+        PendingBatch, PendingUsage, STATE_CLEAR, STATE_READ, USAGE_ACK, USAGE_PENDING, USAGE_TAIL,
+        VersionedProfile,
     },
 };
 use emp_transport::{HttpClient, HttpClientPolicy, HttpMethod, ProxyPolicy, TimeoutPolicy};
@@ -23,7 +24,8 @@ use std::{
 
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 const _: () = assert!(IO_TIMEOUT.as_secs() < emp_modules::manifest::CHECK_ACCESS_CEILING.as_secs());
-const HOST_TIMEOUT: Duration = Duration::from_secs(5);
+// The RPC covers the local transaction. Catalog publication runs in Core’s background worker.
+const HOST_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct Client {
     transport: HttpClient,
@@ -68,26 +70,66 @@ impl Drop for CheckPermit<'_> {
 
 pub(super) type Failure = (u16, String);
 
-pub(super) fn versioned(peer: &PeerHandle) -> Result<VersionedProfile, ResponseError> {
+pub(super) fn versioned(peer: &Host<'_>) -> Result<VersionedProfile, ResponseError> {
     host(peer, STATE_READ, ())
 }
 
-pub(super) fn profile(peer: &PeerHandle) -> Result<Profile, ResponseError> {
+pub(super) fn profile(peer: &Host<'_>) -> Result<Profile, ResponseError> {
     let raw = versioned(peer)?;
     let mut profile: Profile = crate::decode(raw.profile)?;
+    if let Some(session) = profile.session.as_mut() {
+        session.revision = raw.revision;
+    }
     profile.device = raw.device;
     profile.scope_ref = raw.scope_ref;
     profile.recovery_required = raw.recovery_required;
     Ok(profile)
 }
 
+pub(super) struct Host<'a> {
+    peer: &'a PeerHandle,
+    lease: Option<String>,
+}
+
+impl<'a> Host<'a> {
+    pub(super) fn unleased(peer: &'a PeerHandle) -> Self {
+        Self { peer, lease: None }
+    }
+
+    pub(super) fn begin(
+        peer: &'a PeerHandle,
+        claim: Option<ManagementClaim>,
+    ) -> Result<Self, ResponseError> {
+        let mut host = Self::unleased(peer);
+        host.lease = Some(self::host(&host, BEGIN_OPERATION, claim)?);
+        Ok(host)
+    }
+}
+
+impl Drop for Host<'_> {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            let _ = self.peer.notify(END_OPERATION, json!(lease));
+        }
+    }
+}
+
 pub(super) fn host<T: DeserializeOwned>(
-    peer: &PeerHandle,
+    peer: &Host<'_>,
     method: &str,
     params: impl Serialize,
 ) -> Result<T, ResponseError> {
+    let params = json!(params);
+    let params = match &peer.lease {
+        Some(lease) => json!(LeasedCall {
+            lease: lease.clone(),
+            params
+        }),
+        None => params,
+    };
     let reply = peer
-        .call(method, json!(params), HOST_TIMEOUT)
+        .peer
+        .call(method, params, HOST_COMMIT_TIMEOUT)
         .map_err(|error| match error {
             emp_modules::peer::CallError::Remote(error) => error,
             _ => crate::error(ErrorCode::InternalError, error),
@@ -164,11 +206,15 @@ impl Client {
         self.stop_discovery();
     }
 
-    fn background(&self, peer: &PeerHandle) {
+    fn background(&self, connection: &PeerHandle) {
         let mut next_budget = Instant::now();
         self.runtime.block_on(self.ready.notified());
         loop {
             let Some(permit) = self.enter() else { return };
+            let Ok(operation) = Host::begin(connection, None) else {
+                return;
+            };
+            let peer = &operation;
             let cancel = CancellationToken::default();
             if let Ok(profile) = profile(peer)
                 && let (Some(session), Some(scope)) = (profile.session, profile.scope_ref)
@@ -178,7 +224,12 @@ impl Client {
                     self.ready.notify_one();
                 }
             }
+            drop(operation);
             if Instant::now() >= next_budget {
+                let Ok(poll) = Host::begin(connection, None) else {
+                    return;
+                };
+                let peer = &poll;
                 next_budget = Instant::now() + Duration::from_secs(60);
                 if let Ok(_command) = self.commands.try_lock()
                     && let Ok(profile) = versioned(peer)
@@ -191,7 +242,7 @@ impl Client {
                     && let Ok(status) =
                         self.authenticated(peer, &session, Operation::BudgetStatus, None, &cancel)
                 {
-                    self.observe_budget(peer, &session, status);
+                    self.observe_budget(peer, &session, &status);
                     let _ = self.authenticated::<Value>(
                         peer,
                         &session,
@@ -210,7 +261,7 @@ impl Client {
 
     pub(super) fn budget(
         &self,
-        peer: &PeerHandle,
+        peer: &Host<'_>,
         session: &Session,
         scope: Option<&str>,
         cancel: &CancellationToken,
@@ -235,14 +286,16 @@ impl Client {
             {}
         }
         drop(check);
-        self.authenticated(peer, session, Operation::BudgetStatus, None, cancel)
-            .map_err(budget_failure)
-            .and_then(enforce_budget)
+        let status = self
+            .authenticated(peer, session, Operation::BudgetStatus, None, cancel)
+            .map_err(budget_failure)?;
+        self.observe_budget(peer, session, &status);
+        enforce_budget(status)
     }
 
     fn report_batch(
         &self,
-        peer: &PeerHandle,
+        peer: &Host<'_>,
         session: &Session,
         scope: &str,
         through: Option<&str>,
@@ -310,13 +363,13 @@ impl Client {
             },
         )
         .map_err(host_failure)?;
-        self.observe_budget(peer, session, receipt.budget);
+        self.observe_budget(peer, session, &receipt.budget);
         Ok(true)
     }
 
     pub(super) fn reset(
         &self,
-        peer: &PeerHandle,
+        peer: &Host<'_>,
         session: &Session,
         id: &str,
         profile: &Profile,
@@ -340,7 +393,7 @@ impl Client {
 
     pub(super) fn migration(
         &self,
-        peer: &PeerHandle,
+        peer: &Host<'_>,
         session: &Session,
         cancel: &CancellationToken,
     ) -> Result<(), Denied> {
@@ -362,7 +415,7 @@ impl Client {
 
     pub(super) fn authenticated<T: DeserializeOwned>(
         &self,
-        peer: &PeerHandle,
+        peer: &Host<'_>,
         session: &Session,
         operation: Operation,
         body: Option<Value>,
@@ -376,7 +429,7 @@ impl Client {
 
     pub(super) fn send_authenticated<T: DeserializeOwned>(
         &self,
-        peer: &PeerHandle,
+        peer: &Host<'_>,
         session: &Session,
         endpoint: &Endpoint,
         body: Option<Value>,
@@ -386,22 +439,16 @@ impl Client {
         if result.as_ref().is_err_and(|(status, code)| {
             *status == 401 && code == "workspace_authentication_required"
         }) {
-            loop {
-                let profile = versioned(peer).map_err(host_failure)?;
-                match host::<Value>(
-                    peer,
-                    STATE_CLEAR,
-                    ClearSession {
-                        authorized_operation: None,
-                        expected_revision: profile.revision,
-                        token: session.token.clone(),
-                    },
-                ) {
-                    Ok(_) => break,
-                    Err(error) if error.message == "workspace_profile_revision_conflict" => {}
-                    Err(error) => return Err(host_failure(error)),
-                }
-            }
+            host::<Value>(
+                peer,
+                STATE_CLEAR,
+                ClearSession {
+                    authorized_operation: None,
+                    expected_revision: session.revision.clone(),
+                    token: session.token.clone(),
+                },
+            )
+            .map_err(host_failure)?;
         }
         result
     }

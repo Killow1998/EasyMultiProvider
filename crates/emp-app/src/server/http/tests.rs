@@ -166,7 +166,7 @@ mod migration_writes;
 mod module_writes;
 mod report_fixture;
 #[cfg(unix)]
-mod team_writes;
+pub(crate) mod team_writes;
 #[cfg(unix)]
 mod websocket;
 pub(crate) mod wire_contract;

@@ -17,10 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
 };
 use v3::StartError;
 
@@ -32,6 +29,18 @@ const MODULE_UPDATE_ROLLED_BACK: &str = "module_update_rolled_back";
 pub(crate) type SaveUninstall<'a> =
     &'a dyn Fn(&mut emp_state::FileTransaction) -> Result<(), &'static str>;
 
+fn save_install(
+    packages: &Packages,
+    registry: &ModuleRegistry,
+    installs: &Installs,
+    files: &mut emp_state::FileTransaction,
+) -> Result<(), &'static str> {
+    files
+        .remember(&packages.settings_path())
+        .map_err(|_| "module_directory_unavailable")?;
+    registry.probes.save_install(|| packages.save(installs))
+}
+
 pub(crate) struct Modules {
     pub(crate) registry: Arc<ModuleRegistry>,
     v3: Option<V3Host>,
@@ -39,7 +48,7 @@ pub(crate) struct Modules {
     pub(crate) gateway_clients: GatewayClientsHandle,
     save_error: Option<&'static str>,
     changes: Mutex<()>,
-    team_stopping: AtomicUsize,
+    team_writes: Mutex<()>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,36 +73,12 @@ pub(crate) struct PendingModules {
     installs: Result<Option<Installs>, &'static str>,
 }
 
-struct TeamStop<'a>(&'a AtomicUsize);
-
-impl Drop for TeamStop<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 impl Modules {
-    fn team_stop(&self) -> TeamStop<'_> {
-        self.team_stopping.fetch_add(1, Ordering::AcqRel);
-        TeamStop(&self.team_stopping)
-    }
-
     pub(crate) fn team_host_change(&self) -> Result<MutexGuard<'_, ()>, &'static str> {
-        let check = || {
-            if self.team_stopping.load(Ordering::Acquire) == 0 {
-                Ok(())
-            } else {
-                Err("module_generation_stopping")
-            }
-        };
-        check()?;
-        let change = self
-            .registry
+        self.registry
             .probes
-            .lock_change(&self.changes)
-            .map_err(|_| "module_unavailable")?;
-        check()?;
-        Ok(change)
+            .lock_change(&self.team_writes)
+            .map_err(|_| "module_unavailable")
     }
 
     pub(crate) fn open(root: PathBuf) -> PendingModules {
@@ -111,10 +96,12 @@ impl Modules {
         state: &crate::app::ServerState,
         startup: Startup,
     ) -> Result<(), AppError> {
-        let Some(active) = self.registry.get(host::TEAM) else {
+        if self.registry.running(Module::Team).protocol != Some(Protocol::V3) {
             return Ok(());
-        };
-        if team_client::activate(state, &active).is_ok() {
+        }
+        if let Some(active) = self.registry.get(host::TEAM)
+            && team_client::activate(state, &active).is_ok()
+        {
             host::usage_ready(&active);
             return Ok(());
         }
@@ -148,11 +135,11 @@ impl Modules {
     }
 
     pub(crate) fn stop(&self) {
+        let _change = self.changes.lock().expect("module changes");
         if let Some(active) = self.registry.get(host::TEAM) {
             let _ = team_client::drain(&active, &self.registry.probes);
         }
-        let _stopping = self.team_stop();
-        let _change = self.changes.lock().expect("module changes");
+        let _writes = self.team_host_change();
         for module in Module::ALL {
             self.retire(self.registry.clear(module, None));
         }
@@ -309,14 +296,6 @@ impl Modules {
         if let Some(error) = self.registry_error() {
             return Err(error.into());
         }
-        if module == Module::Team
-            && action == Action::Disable
-            && let Some(active) = self.registry.get(host::TEAM)
-        {
-            team_client::drain(&active, &self.registry.probes)?;
-        }
-        let _stopping =
-            (module == Module::Team && action == Action::Disable).then(|| self.team_stop());
         let _change = self
             .registry
             .probes
@@ -374,15 +353,23 @@ impl Modules {
                 updated.remove(&module);
                 if module == Module::Team {
                     finish_uninstall(&|files| {
-                        files
-                            .remember(&self.packages.settings_path())
-                            .map_err(|_| "module_directory_unavailable")?;
-                        self.registry
-                            .probes
-                            .save_install(|| self.packages.save(&updated))
+                        save_install(&self.packages, &self.registry, &updated, files)
                     })?;
                 }
             }
+        }
+        if module == Module::Team
+            && action == Action::Disable
+            && let Some(Runtime::V3(active)) = &current
+        {
+            let mut files = emp_state::FileTransaction::new();
+            save_install(&self.packages, &self.registry, &updated, &mut files)?;
+            files.commit();
+            *self.registry.saved.lock().expect("module settings") = updated;
+            let drained = team_client::drain(active, &self.registry.probes);
+            let _writes = self.team_host_change()?;
+            self.retire(self.registry.clear(module, drained.err()));
+            return drained.map_err(str::to_owned);
         }
         if module == Module::Gateway
             && updated.get(&module).is_some_and(|install| install.enabled)
@@ -396,8 +383,11 @@ impl Modules {
             && let Some(install) = updated.get(&module)
             && let Some(artifact) = install.v3_artifact()
         {
-            if let Some(Runtime::V3(_)) = current {
-                return Ok(());
+            if let Some(Runtime::V3(active)) = &current {
+                if team_client::dispatching(active) {
+                    return Ok(());
+                }
+                self.retire(self.registry.clear(module, None));
             }
             match host.try_start(
                 &self.packages,
@@ -629,7 +619,7 @@ impl PendingModules {
             save_error,
             v3,
             changes: Mutex::new(()),
-            team_stopping: AtomicUsize::new(0),
+            team_writes: Mutex::new(()),
         };
         if let Some(error) = gateway_error {
             modules.mark_unavailable(Module::Gateway, error);

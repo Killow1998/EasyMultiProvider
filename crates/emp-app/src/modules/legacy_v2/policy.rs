@@ -144,12 +144,12 @@ impl<'state> LegacyPolicy<'state> {
             .map(|_| ())
     }
 
-    pub(crate) fn project_credentials(&self, config: &mut Value) {
+    pub(crate) fn project_credentials(&self, config: &mut Value, context: &AccessContext<'_, '_>) {
         if config.get(team_hooks::PERMISSIONS).is_some() {
             return;
         }
-        if team_hooks::active(self.0) {
-            team_hooks::project_accounts(self.0, config);
+        if context.team_owns_budget(self.0) {
+            team_hooks::project_accounts(self.0, config, context.captured_hooks(self.0));
         } else {
             self.project_legacy_credentials(config);
         }
@@ -179,7 +179,7 @@ impl<'state> LegacyPolicy<'state> {
         if config.get(team_hooks::PERMISSIONS).is_some() {
             read(config)
         } else if team_hooks::active(self.0) {
-            team_hooks::project_accounts(self.0, config);
+            team_hooks::project_accounts(self.0, config, self.call_hooks(None));
             read(config)
         } else {
             let credentials = read(config);
@@ -214,8 +214,9 @@ impl<'state> LegacyPolicy<'state> {
     pub(crate) fn image_budget(
         &self,
         route: &ResolvedRoute,
+        context: &AccessContext<'_, '_>,
     ) -> Result<TeamDelegation, NativeHttpError> {
-        if team_hooks::active(self.0) {
+        if context.team_owns_budget(self.0) {
             return Ok(TeamDelegation(true));
         }
         self.model_budget(route)
@@ -226,8 +227,9 @@ impl<'state> LegacyPolicy<'state> {
     pub(crate) fn prepare_realtime(
         &self,
         auth: &Value,
+        context: &AccessContext<'_, '_>,
     ) -> Result<(AccessFacts, TeamDelegation), NativeHttpError> {
-        let delegated = team_hooks::active(self.0);
+        let delegated = context.team_owns_budget(self.0);
         if !delegated {
             self.native_budget()
                 .map_err(|denial| denial.public_error(self.0))?;
@@ -258,7 +260,7 @@ impl<'state> LegacyPolicy<'state> {
 
     pub(crate) fn refresh_access(&self, id: &str) -> Result<(), NativeHttpError> {
         if !team_hooks::active(self.0) && self.shared_subscription(id) {
-            self.subscription_scan()
+            self.subscription_scan(&AccessContext::default())
                 .access(id)
                 .map_err(|denial| denial.public_error(self.0))?;
         }
@@ -306,7 +308,7 @@ impl<'state> LegacyPolicy<'state> {
     pub(crate) fn account_projection(&self, config: &Value) -> Option<ProjectedAccounts> {
         let version = self.projection_version()?;
         let mut effective = config.clone();
-        team_hooks::project_accounts(self.0, &mut effective);
+        team_hooks::project_accounts(self.0, &mut effective, self.call_hooks(None));
         Some(ProjectedAccounts {
             config: config.clone(),
             effective,
@@ -504,12 +506,14 @@ impl<'state> LegacyPolicy<'state> {
         self.0.backend.modules.legacy_active(Module::Team)
     }
 
-    pub(crate) fn subscription_scan(&self) -> SubscriptionScan<'state> {
-        let projected = team_hooks::active(self.0);
+    pub(crate) fn subscription_scan(
+        &self,
+        context: &AccessContext<'_, '_>,
+    ) -> SubscriptionScan<'state> {
         SubscriptionScan {
             state: self.0,
-            team: self.0.backend.modules.v2(Module::Team),
-            projected,
+            team: context.legacy_team(self.0),
+            projected: context.team_owns_budget(self.0),
         }
     }
 
@@ -518,7 +522,8 @@ impl<'state> LegacyPolicy<'state> {
         provider: &'a str,
         account: &Value,
     ) -> std::borrow::Cow<'a, str> {
-        self.subscription_scan().source(provider, account)
+        self.subscription_scan(&AccessContext::default())
+            .source(provider, account)
     }
 
     pub(crate) fn shared_subscription(&self, provider: &str) -> bool {
@@ -529,13 +534,13 @@ impl<'state> LegacyPolicy<'state> {
         TeamState::run(self.0);
     }
 
+    pub(in crate::modules) fn display_budget_notice(&self, title: String, message: String) {
+        self.0.backend.team.0.display_budget_notice(title, message);
+    }
+
     #[cfg(windows)]
     pub(crate) fn take_desktop_notice(&self) -> Option<(String, String)> {
-        if let Some(active) = crate::modules::team_client::active(self.0) {
-            crate::modules::team_client::take_notice(&active)
-        } else {
-            self.0.backend.team.0.take_desktop_notice()
-        }
+        self.0.backend.team.0.take_desktop_notice()
     }
 
     pub(crate) fn migration_restricted(&self) -> bool {
@@ -764,10 +769,14 @@ impl SubscriptionScan<'_> {
         prepare_with_config(self.state, config, input, Images, context)
     }
 
-    pub(crate) fn project_accounts(&self, config: &mut Value) -> bool {
+    pub(crate) fn project_accounts(
+        &self,
+        config: &mut Value,
+        context: &AccessContext<'_, '_>,
+    ) -> bool {
         self.projected
             && config.get(team_hooks::PERMISSIONS).is_none()
-            && team_hooks::project_accounts(self.state, config)
+            && team_hooks::project_accounts(self.state, config, context.captured_hooks(self.state))
     }
 
     pub(crate) fn search_budget(
@@ -830,6 +839,21 @@ mod tests {
     use super::*;
 
     impl LegacyPolicy<'_> {
+        pub(crate) fn commit_team_login_for_test(
+            &self,
+            request: emp_modules::team_host::LoginState,
+        ) {
+            let state = self.0;
+            let _writes = state.backend.modules.team_host_change().unwrap();
+            state
+                .backend
+                .team
+                .profile()
+                .login(state, request, "")
+                .map_err(|error| error.1)
+                .unwrap();
+        }
+
         pub(crate) fn isolate_team_for_test(&self) {
             let team = &self.0.backend.team.0;
             team.isolate_discovery_for_test();

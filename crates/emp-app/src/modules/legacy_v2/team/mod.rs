@@ -164,6 +164,14 @@ impl TeamState {
         }
     }
 
+    pub(in crate::modules::legacy_v2) fn display_budget_notice(
+        &self,
+        title: String,
+        message: String,
+    ) {
+        self.budget_notices.display(title, message);
+    }
+
     #[cfg(windows)]
     pub(in crate::modules::legacy_v2) fn take_desktop_notice(&self) -> Option<(String, String)> {
         self.budget_notices.take_desktop()
