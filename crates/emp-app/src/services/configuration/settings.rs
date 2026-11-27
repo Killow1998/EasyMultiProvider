@@ -55,14 +55,6 @@ pub(crate) fn update(
             let policy = crate::modules::legacy_policy(state);
             let before = current.clone();
             let generation = normalize.as_ref().map(|(module, _, _)| module.generation);
-            let version = generation
-                .map(|_| {
-                    state
-                        .catalog
-                        .source_version()
-                        .ok_or(ChangeError::Unavailable)
-                })
-                .transpose()?;
             let validate = || {
                 if let Some((module, key, params)) = normalize {
                     let NormalizedSettings { value } =
@@ -77,9 +69,11 @@ pub(crate) fn update(
                     updated[key] = value;
                 }
                 validate_update(state, &updated, &before).map_err(ChangeError::invalid)?;
-                policy
+                let sources = policy
                     .validate_aero_update(&before, &updated, generation.is_some())
-                    .map_err(ChangeError::invalid)
+                    .map_err(ChangeError::invalid)?;
+                state.lifecycle.test_hooks.aero_roles_validated();
+                Ok(sources)
             };
             let (mut current, validated) =
                 if generation.is_some() || policy.projects_configuration() {
@@ -97,11 +91,13 @@ pub(crate) fn update(
                 };
             let changed = *current != before;
             let commit = || {
-                validated?;
+                if validated?.is_some_and(|sources| policy.aero_role_sources(&updated) != sources) {
+                    return Err(ChangeError::Conflict("aero.settings_changed".into()));
+                }
                 commit(state, &mut current, &before, &updated, receipt)
             };
             if let Some(generation) = generation {
-                if changed || version != state.catalog.source_version() {
+                if changed {
                     return Err(ChangeError::Conflict("aero.settings_changed".into()));
                 }
                 registry

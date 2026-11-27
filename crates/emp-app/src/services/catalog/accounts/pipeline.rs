@@ -268,7 +268,7 @@ pub(super) fn persist_fetched_catalog(
     if changed {
         emp_state::filesystem::write_catalog_json(&path, &catalog)
             .map_err(|_| PersistError::Internal)?;
-        state.catalog.refresh.catalog_source_changed(true);
+        state.catalog.refresh.mark_catalog_publication_pending();
     }
     if source.native && emp_codex::preserve_native_catalog(&current).is_err() {
         return Err(PersistError::Internal);

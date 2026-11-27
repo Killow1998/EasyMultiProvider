@@ -45,6 +45,25 @@ fn admitted_settings_save_survives_a_refresh_without_source_changes() {
     });
 }
 
+#[test]
+fn admitted_settings_save_conflicts_when_a_role_model_disappears_before_commit() {
+    concurrent_settings_save(Some("aero.settings_changed"), |server, _| {
+        let native = server.state.backend.configuration.read().unwrap()["native_catalog_path"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        *server
+            .state
+            .lifecycle
+            .test_hooks
+            .aero_roles_validated
+            .lock()
+            .unwrap() = Some(Box::new(move || {
+            std::fs::write(native, br#"{"models":[{"slug":"gpt-6.1-other"}]}"#).unwrap();
+        }));
+    });
+}
+
 fn concurrent_settings_save(
     expected: Option<&str>,
     concurrent_change: impl FnOnce(&ServerHandle, u64),

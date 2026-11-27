@@ -39,7 +39,7 @@ struct QueueState {
     pending: bool,
     force: bool,
     running: bool,
-    source_version: u64,
+    /// Bumped after every source change that the generated catalog must pick up.
     publication_requested: u64,
     /// Highest request number whose publication reached disk.
     publication_done: u64,
@@ -74,15 +74,10 @@ impl CatalogRefreshState {
             let generation = queue.account_generations.entry(id.to_owned()).or_default();
             *generation = generation.wrapping_add(1);
             queue.polls.remove(id);
-            queue.source_version += 1;
             queue.publication_requested += 1;
             queue.pending = true;
             self.wake.notify_one();
         }
-    }
-
-    pub(super) fn source_version(&self) -> Option<u64> {
-        self.queue.lock().ok().map(|queue| queue.source_version)
     }
 
     pub(super) fn account_generation(&self, id: &str) -> u64 {
@@ -145,15 +140,6 @@ impl CatalogRefreshState {
     pub(super) fn mark_catalog_publication_pending(&self) {
         if let Ok(mut queue) = self.queue.lock() {
             queue.publication_requested += 1;
-        }
-    }
-
-    pub(super) fn catalog_source_changed(&self, needs_publication: bool) {
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.source_version += 1;
-            if needs_publication {
-                queue.publication_requested += 1;
-            }
         }
     }
 

@@ -401,6 +401,7 @@ fn refresh_imported_account(
         })
     };
     let auth = read_auth()?;
+    window.next_query()?;
     if native_auth_document(&state.backend.codex.auth_path)
         .is_some_and(|native| same_account_auth(&auth, &native))
     {

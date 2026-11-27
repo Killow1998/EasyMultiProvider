@@ -69,8 +69,7 @@ fn contains(models: &Value, key: &str, id: &str) -> bool {
         .any(|model| model[key] == id)
 }
 
-fn catalog_projection(hide: Value, add: Value, accepted: bool) {
-    let hides_shared = hide == json!([SHARED_MODEL]);
+fn rejected_projection(hide: Value, add: Value) {
     let (root, server) = image_server_with(
         "http://127.0.0.1:1",
         "missing-test-codex",
@@ -97,69 +96,41 @@ fn catalog_projection(hide: Value, add: Value, accepted: bool) {
     let before = client(&server, "0.168.0");
     assert!(contains(&before.0["models"], "slug", SHARED_MODEL));
     active.store(true, Ordering::Release);
-    let after = client(&server, "0.168.0");
-    if accepted {
-        assert!(contains(&after.0["models"], "slug", CONTRIBUTED));
-        assert_eq!(
-            contains(&after.0["models"], "slug", SHARED_MODEL),
-            !hides_shared
-        );
-        assert!(!contains(&after.0["models"], "slug", MODEL));
-        assert_eq!(
-            after.0["models"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|model| model["slug"] == ALIAS)
-                .count(),
-            1
-        );
-    } else {
-        assert_eq!(after, before);
-    }
+    assert_eq!(client(&server, "0.168.0"), before);
     let management = parsed_body(&request(
         &server,
         "/api/config",
         &[&session_header(&server)],
     ));
     assert!(contains(&management["catalog_models"], "id", MODEL));
-    assert_eq!(
-        contains(&management["catalog_models"], "id", CONTRIBUTED),
-        accepted
-    );
+    assert!(!contains(&management["catalog_models"], "id", CONTRIBUTED));
     server.shutdown().unwrap();
     drop(module);
 }
 
 #[test]
-fn project_catalog_skips_a_conflicting_stable_id() {
-    catalog_projection(
+fn project_catalog_rejects_the_whole_delta_on_stable_id_conflict() {
+    rejected_projection(
         json!([SHARED_MODEL]),
         json!([
             addition(CONTRIBUTED, "team"),
             addition(SHARED_MODEL, "team")
         ]),
-        true,
     );
 }
 
 #[test]
-fn project_catalog_skips_a_conflicting_final_alias() {
-    catalog_projection(
+fn project_catalog_rejects_the_whole_delta_on_final_alias_conflict() {
+    rejected_projection(
         json!([]),
         json!([addition(CONTRIBUTED, "team"), addition(ALIAS, "team")]),
-        true,
     );
 }
 
 #[test]
 fn project_catalog_rejects_foreign_hides_and_additions() {
-    catalog_projection(
-        json!([MODEL]),
-        json!([addition(CONTRIBUTED, "team")]),
-        false,
-    );
-    catalog_projection(json!([]), json!([addition(CONTRIBUTED, "other")]), false);
+    rejected_projection(json!([MODEL]), json!([addition(CONTRIBUTED, "team")]));
+    rejected_projection(json!([]), json!([addition(CONTRIBUTED, "other")]));
 }
 
 #[cfg(unix)]
@@ -390,7 +361,7 @@ fn assert_failed_team_catalog_projection(project_available: bool) {
 }
 
 #[test]
-fn catalog_projection_collects_empty_and_partial_projections_before_team() {
+fn catalog_projection_collects_empty_and_rejected_modules_before_team() {
     let (root, server) = shared_catalog_server(true, "https://example.test/v1");
     let team = catalog_contract(&server, root.path(), json!("host_reply"), |_| {
         Ok(claim(
@@ -415,13 +386,13 @@ fn catalog_projection_collects_empty_and_partial_projections_before_team() {
             Ok(claim(json!({"hide":[],"add":additions})))
         },
     );
-    for partial in [false, true] {
-        conflict.store(partial, Ordering::Release);
+    for rejected in [false, true] {
+        conflict.store(rejected, Ordering::Release);
         let catalog = client(&server, "0.168.0").0;
         let models = &catalog["models"];
         assert!(!contains(models, "slug", SHARED_MODEL), "{models}");
         assert!(contains(models, "slug", CONTRIBUTED), "{models}");
-        assert_eq!(contains(models, "slug", "alpha/valid"), partial, "{models}");
+        assert!(!contains(models, "slug", "alpha/valid"), "{models}");
         assert!(contains(models, "slug", ALIAS), "{models}");
     }
     server.shutdown().unwrap();
@@ -612,10 +583,33 @@ fn catalog_projection_cannot_claim_a_services_historical_alias() {
     });
     let models = plain_catalog(&server);
     assert!(contains(&models["data"], "id", "New/demo"), "{models}");
-    assert!(!contains(&models["data"], "id", "Old/demo"), "{models}");
-    assert!(contains(&models["data"], "id", CONTRIBUTED), "{models}");
+    for rejected in ["Old/demo", CONTRIBUTED] {
+        assert!(!contains(&models["data"], "id", rejected), "{models}");
+    }
     let wire = request(&server, "/v1/models/Old%2Fdemo", &[&session]);
     assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+#[test]
+fn catalog_projection_cannot_claim_an_aero_workflows_historical_alias() {
+    let (root, server) = image_server_with(
+        "http://127.0.0.1:1",
+        "missing-test-codex",
+        |_, config| {
+            configure(config);
+            config["aero_profiles"] = json!([{"id":FAMILY,"name":"current",
+                "route_names":["aero/previous"], "planner":{"model":MODEL},"executor":{"model":MODEL}}]);
+        },
+    );
+    let before = plain_catalog(&server);
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), |_| {
+        Ok(claim(
+            json!({"hide":[],"add":[addition(CONTRIBUTED, "team"),addition("aero/previous", "team")]}),
+        ))
+    });
+    assert_eq!(plain_catalog(&server), before);
     server.shutdown().unwrap();
     drop(team);
 }
@@ -633,11 +627,12 @@ fn executable_and_ordinary_projections_cannot_claim_an_api2_aero_history_name() 
                 "route_names":["aero/previous"], "planner":{"model":MODEL},"executor":{"model":MODEL}}]);
         },
     );
-    let executable = Arc::new(AtomicBool::new(false));
-    let use_executable = executable.clone();
+    let claimed = Arc::new(std::sync::Mutex::new(("aero/previous", false)));
+    let requested = claimed.clone();
     let team = catalog_contract(&server, root.path(), json!("host_reply"), move |_| {
-        let mut entry = addition("aero/previous", "team");
-        if use_executable.load(Ordering::Acquire) {
+        let (id, executable) = *requested.lock().unwrap();
+        let mut entry = addition(id, "team");
+        if executable {
             entry["family_id"] = json!("team/fixture");
             entry["backend_route_id"] = json!("team/route");
             entry["source_ids"] = json!([MODEL]);
@@ -646,19 +641,54 @@ fn executable_and_ordinary_projections_cannot_claim_an_api2_aero_history_name() 
             json!({"hide":[],"add":[addition(CONTRIBUTED, "team"),entry]}),
         ))
     });
-    for enabled in [false, true] {
-        executable.store(enabled, Ordering::Release);
-        let models = plain_catalog(&server);
-        assert!(contains(&models["data"], "id", CONTRIBUTED), "{models}");
-        assert!(contains(&models["data"], "id", "aero/current"), "{models}");
-        assert!(
-            !contains(&models["data"], "id", "aero/previous"),
-            "{models}"
-        );
+    for id in ["aero/previous", FAMILY] {
+        for executable in [false, true] {
+            *claimed.lock().unwrap() = (id, executable);
+            let models = plain_catalog(&server);
+            assert_eq!(
+                contains(&models["data"], "id", CONTRIBUTED),
+                executable,
+                "{id}: {models}"
+            );
+            assert!(contains(&models["data"], "id", "aero/current"), "{models}");
+            assert!(!contains(&models["data"], "id", id), "{id}: {models}");
+        }
     }
     server.shutdown().unwrap();
     drop(team);
 }
+
+#[test]
+fn executable_projection_publishes_one_model_per_raw_id() {
+    let (root, server) =
+        image_server_with("http://127.0.0.1:1", "missing-test-codex", |_, config| {
+            configure(config);
+        });
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), |_| {
+        let route = |alias: &str| {
+            let mut entry = addition("team/route-model", "team");
+            entry["family_id"] = json!("team/fixture");
+            entry["backend_route_id"] = json!("team/route");
+            entry["source_ids"] = json!([MODEL]);
+            entry["aliases"] = json!([alias]);
+            entry
+        };
+        Ok(claim(
+            json!({"hide":[],"add":[route("team/first"),route("team/second")]}),
+        ))
+    });
+    let models = plain_catalog(&server);
+    let published = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|model| model["id"] == "team/route-model")
+        .count();
+    assert_eq!(published, 1, "{models}");
+    server.shutdown().unwrap();
+    drop(team);
+}
+
 #[test]
 fn unsupported_catalog_addition_is_absent_from_all_views_and_etag() {
     let (root, server) =
@@ -795,7 +825,7 @@ fn reserved_aero_names(ordinary_current: bool) {
             "{name}: {collision}"
         );
         assert!(
-            contains(&collision["data"], "id", CONTRIBUTED),
+            !contains(&collision["data"], "id", CONTRIBUTED),
             "{collision}"
         );
     }

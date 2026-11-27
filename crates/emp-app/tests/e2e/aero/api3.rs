@@ -117,6 +117,29 @@ fn packaged_api3_uses_first_legacy_owner_and_keeps_unrelated_pairs() {
 
 #[test]
 #[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
+fn packaged_api3_rejects_a_raw_name_hidden_by_a_legacy_encoded_ambiguity() {
+    let upstream = Upstream::start();
+    let workspace = Workspace::with_routes(&upstream);
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
+    let mut first = pair("aero/first", "A%", "test/model");
+    first["route_names"] = json!(["aero/A%2525"]);
+    config["aero_profiles"] = json!([first, pair("aero/second", "A%25", "test/model")]);
+    workspace.write_config(config);
+    let emp = start_aero(&workspace, true, false);
+    let before = fs::read(&workspace.config_path).unwrap();
+    let mut public = super::report(&emp, "/api/config");
+    public["aero_profiles"][0]["name"] = json!("A%25");
+    public["aero_profiles"][1]["name"] = json!("B");
+    let rejected = emp.post("/api/config", &public);
+    assert_eq!(rejected.status, 400, "{}", rejected.text());
+    assert_eq!(rejected.json()["error"]["message"], "aero.duplicate_name");
+    assert_eq!(fs::read(&workspace.config_path).unwrap(), before);
+    emp.stop();
+}
+
+#[test]
+#[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
 fn packaged_api3_pairs_inherit_large_templates_without_sending_them_to_aero() {
     let upstream = Upstream::start();
     let workspace = Workspace::with_routes(&upstream);
@@ -124,7 +147,8 @@ fn packaged_api3_pairs_inherit_large_templates_without_sending_them_to_aero() {
     fs::write(
         workspace.root.join("native.json"),
         json!({"models":[
-            {"slug":"native-template","base_instructions":template}
+            {"slug":"native-template","base_instructions":template},
+            {"slug":["not", "a", "slug"]}
         ]})
         .to_string(),
     )
@@ -317,6 +341,7 @@ fn packaged_settings_and_catalog_agree_with_api2() {
     let legacy_detail = detail(&old, current);
     let current_detail = detail(&new, current);
     assert_eq!(current_detail.status, 200, "{}", current_detail.text());
+    assert_eq!(current_detail.json()["id"], current);
     assert_eq!(
         legacy_detail.status,
         current_detail.status,

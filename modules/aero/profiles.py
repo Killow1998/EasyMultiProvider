@@ -65,17 +65,21 @@ def normalize(raw, previous):
     return profiles
 
 
-def name_owners(profiles):
+def name_owners(profiles, forms=lambda route: (route, encoded(route))):
     owners = {}
     for profile in profiles:
         for route in [route_name(profile["name"]), *profile["route_names"]]:
-            for name in (route, encoded(route)):
+            for name in forms(route):
                 owners.setdefault(name, set()).add(profile["id"])
     return owners
 
 
 def settings_normalize(params, _cancelled, _peer):
     profiles = normalize(params["proposed"], params["before"])
+    # Raw names stay unique as Core persists them; only an encoded-name
+    # ambiguity already present before this save is tolerated.
+    if any(len(owners) > 1 for owners in name_owners(profiles, lambda route: (route,)).values()):
+        raise RpcError(400, "aero.duplicate_name")
     previous = name_owners(params["before"])
     for name, owners in name_owners(profiles).items():
         if len(owners) > 1 and not owners <= previous.get(name, set()):

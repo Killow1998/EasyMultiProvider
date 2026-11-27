@@ -528,25 +528,33 @@ impl<'state> LegacyPolicy<'state> {
         current: &Value,
         updated: &Value,
         normalized_by_module: bool,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Value>, String> {
         if current["aero_profiles"] == updated["aero_profiles"] {
-            return Ok(());
+            return Ok(None);
         }
         if !normalized_by_module && self.0.backend.modules.v2(Module::Aero).is_none() {
             return Err("module_disabled".into());
         }
+        let mut read = None;
         aero::validate_update(current, updated, || {
-            crate::services::catalog::source_catalog(
-                self.0,
-                updated,
-                self.0
-                    .backend
-                    .modules
-                    .registry
-                    .get(host::TEAM)
-                    .is_some_and(|team| team.catalog && team.hooks.contains(&ProjectCatalog)),
-            )
-        })
+            read.insert(self.aero_role_sources(updated)).clone()
+        })?;
+        Ok(read)
+    }
+
+    /// The models Aero roles are validated against. A save compares this
+    /// again before committing, so a source change after validation conflicts.
+    pub(crate) fn aero_role_sources(&self, updated: &Value) -> Value {
+        crate::services::catalog::source_catalog(
+            self.0,
+            updated,
+            self.0
+                .backend
+                .modules
+                .registry
+                .get(host::TEAM)
+                .is_some_and(|team| team.catalog && team.hooks.contains(&ProjectCatalog)),
+        )
     }
 
     pub(crate) fn subscription_scan(

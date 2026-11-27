@@ -206,13 +206,16 @@ pub(super) fn project(
             json!(CatalogInput {
                 snapshot: snapshot.clone(),
                 sources: if module.settings.is_some() {
-                    let (models, key) = management.map_or((models, "slug"), |views|
-                        (views.as_array().expect("model views"), "id"));
-                    models.iter().map(|model| json!({
+                    let source = |model: &Value, key: &str| json!({
                         "id":model[key],
                         "context_window":model["context_window"],
                         "input_modalities":model["input_modalities"],
-                    })).collect()
+                    });
+                    match management {
+                        Some(views) => views.as_array().expect("model views")
+                            .iter().map(|view| source(view, "id")).collect(),
+                        None => valid.iter().map(|model| source(model, "slug")).collect(),
+                    }
                 } else {
                     Vec::new()
                 },
@@ -251,7 +254,7 @@ pub(super) fn project(
                 let canonical_exists = ids.contains_key(entry.id.as_str());
                 let (reserved, conflict) = reserve_addition(
                     &mut entry, config, &names, canonical_exists, occupied, conflicts,
-                );
+                )?;
                 if let Some(name) = conflict {
                     state.backend.diagnostics.journal.event(
                         "warning", "catalog_name_conflict",
@@ -343,6 +346,10 @@ fn reserved_names(entry: &CatalogAddition, config: &Value) -> BTreeSet<String> {
         .collect()
 }
 
+/// An ordinary contribution that collides rejects its module's whole
+/// projection. An executable contribution degrades on its own: a taken route
+/// keeps only its free retained names, so one legacy name ambiguity cannot
+/// remove the module's unrelated routes.
 fn reserve_addition(
     entry: &mut CatalogAddition,
     config: &Value,
@@ -350,34 +357,39 @@ fn reserve_addition(
     canonical_exists: bool,
     occupied: impl Fn(&str) -> bool,
     conflicts: impl Fn(&str) -> bool,
-) -> (BTreeSet<String>, Option<String>) {
-    let executable = entry.backend_route_id.is_some();
+) -> Result<(BTreeSet<String>, Option<String>), ()> {
     let mut names = reserved_names(entry, config);
-    if executable {
-        if occupied(&entry.id) {
-            entry.model = None;
-            entry.management = None;
-        }
-        names.retain(|name| !occupied(name));
-    } else if canonical_exists {
-        return (BTreeSet::new(), Some(entry.id.clone()));
-    }
-    if let Some(name) = names.iter().find(|name| {
+    let clashes = |name: &str| {
         conflicts(name) || resolve_client_model(config, name).is_some_and(|id| entry.id != id)
-    }) {
-        return (BTreeSet::new(), Some(name.clone()));
-    }
-    let mut conflict = None;
-    names.retain(|name| {
-        if pending.contains_key(name) {
-            conflict.get_or_insert_with(|| name.clone());
-            false
-        } else {
-            true
+    };
+    if entry.backend_route_id.is_none() {
+        if canonical_exists
+            || names
+                .iter()
+                .any(|name| clashes(name) || pending.contains_key(name))
+        {
+            return Err(());
         }
-    });
-    if !executable && conflict.is_some() {
-        names.clear();
+        return Ok((names, None));
     }
-    (names, conflict)
+    if canonical_exists || occupied(&entry.id) || pending.contains_key(&entry.id) {
+        entry.model = None;
+        entry.management = None;
+    }
+    if canonical_exists {
+        names.remove(&entry.id);
+    }
+    names.retain(|name| !occupied(name));
+    if let Some(name) = names.iter().find(|name| clashes(name)) {
+        return Ok((BTreeSet::new(), Some(name.clone())));
+    }
+    let mut conflict = canonical_exists.then(|| entry.id.clone());
+    names.retain(|name| {
+        let taken = pending.contains_key(name);
+        if taken {
+            conflict.get_or_insert_with(|| name.clone());
+        }
+        !taken
+    });
+    Ok((names, conflict))
 }
