@@ -330,7 +330,7 @@ impl<'state> LegacyPolicy<'state> {
     ) -> Option<RefreshTarget> {
         let config = self.0.backend.configuration.snapshot().ok()?;
         let Some(projection) =
-            self.account_projection_with(&config, || context.captured_hooks(self.0))
+            self.account_projection_with(&config, context.captured_hooks(self.0))
         else {
             return Some(RefreshTarget {
                 replacement: self.replacement_account(id),
@@ -364,16 +364,14 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     pub(crate) fn account_projection(&self, config: &Value) -> Option<ProjectedAccounts> {
-        self.account_projection_with(config, || self.call_hooks(None, None))
+        self.account_projection_with(config, self.call_hooks(None, None))
     }
 
     fn account_projection_with(
         &self,
         config: &Value,
-        hooks: impl FnOnce() -> CallHooks,
+        hooks: CallHooks,
     ) -> Option<ProjectedAccounts> {
-        team_hooks::active_module(self.0)?;
-        let hooks = hooks();
         let version = (
             hooks.projection_generation()?,
             self.0.backend.team.profile().revision(),
@@ -402,8 +400,14 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     fn projection_version(&self) -> Option<(u64, Option<String>)> {
-        let module = team_hooks::active_module(self.0)?;
-        Some((module.generation, self.0.backend.team.profile().revision()))
+        Some((
+            self.projection_generation()?,
+            self.0.backend.team.profile().revision(),
+        ))
+    }
+
+    pub(crate) fn projection_generation(&self) -> Option<u64> {
+        team_hooks::active_module(self.0).map(|module| module.generation)
     }
 
     pub(crate) fn quota_snapshot<T>(
@@ -770,18 +774,6 @@ pub(crate) struct RefreshTarget {
 }
 
 impl RefreshTarget {
-    /// The Team module changed since the request's hook snapshot, so retrying with that snapshot
-    /// can never produce a current target.
-    pub(crate) fn generation_changed(&self, state: &ServerState) -> bool {
-        let live = legacy_policy(state)
-            .projection_version()
-            .map(|version| version.0);
-        match &self.projection {
-            Some(projection) => Some(projection.version.0) != live,
-            None => live.is_some(),
-        }
-    }
-
     pub(crate) fn unchanged(&self, state: &ServerState, id: &str) -> bool {
         match &self.projection {
             Some(projection) => projection.current(state),

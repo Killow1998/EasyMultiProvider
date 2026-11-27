@@ -599,6 +599,23 @@ mod tests {
     #[cfg(unix)]
     use emp_updater::release::UpdateEndpoints;
 
+    #[cfg(unix)]
+    #[test]
+    fn aero_api3_refuses_a_symlinked_artifact_root() {
+        let fixture = emp_test_support::fixture_dir().unwrap();
+        let state = fixture.path().join("state");
+        let artifacts = fixture.path().join("artifacts");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::create_dir(&artifacts).unwrap();
+        let root = state.join("modules");
+        std::os::unix::fs::symlink(artifacts, &root).unwrap();
+
+        assert_eq!(
+            Packages::new(root).v3_state_dir(Module::Aero.id()),
+            Err("module_directory_unavailable")
+        );
+    }
+
     #[test]
     fn install_records_preserve_both_protocols_and_keep_their_artifacts() {
         let fixture = emp_test_support::fixture_dir().unwrap();

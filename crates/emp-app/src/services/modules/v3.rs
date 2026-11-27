@@ -111,7 +111,7 @@ impl V3Host {
             Some(Ok(active)) if id != AERO_ID || active.data_endpoint.is_some() => (|| {
                 if id == AERO_ID {
                     emp_state::filesystem::create_private_directory(&state_dir)
-                        .map_err(|error| StartError::Host(io::Error::other(error)))?;
+                        .map_err(|_| StartError::Candidate("module_directory_unavailable"))?;
                     active
                         .connection
                         .call(

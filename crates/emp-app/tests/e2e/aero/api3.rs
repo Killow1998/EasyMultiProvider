@@ -74,6 +74,40 @@ fn packaged_api3_cold_start_and_disable() {
     emp.stop();
 }
 
+#[test]
+#[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
+fn packaged_api3_unusable_aero_state_leaves_core_routes_available() {
+    let upstream = Upstream::start();
+    let workspace = Workspace::with_routes(&upstream);
+    let aero_state = workspace.root.join("aero");
+    fs::write(&aero_state, b"not a directory").unwrap();
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    let api3 = BuiltModule::from_api3_binary(&package(), "aero", super::version());
+    let artifact = api3.stage(&directory);
+    fs::write(
+        directory.join("modules.json"),
+        json!({"aero":{"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}}})
+            .to_string(),
+    )
+    .unwrap();
+
+    let mut command = workspace.command();
+    command.args(workspace.serve_arguments());
+    let emp = ModuleEmp::spawn(&workspace, command);
+    let status = emp.status("aero");
+    assert_eq!(status["active"], false);
+    assert_eq!(status["error"], "module_directory_unavailable");
+    assert!(
+        super::catalog(&emp)
+            .iter()
+            .any(|model| model["slug"] == "responses/model")
+    );
+    assert_eq!(fs::read(aero_state).unwrap(), b"not a directory");
+    emp.assert_not_running(&api3);
+    emp.stop();
+}
+
 fn launch(mut command: Command) -> (OwnedChild, BufReader<PipeReader>, PipeWriter) {
     let (input, writer) = io::pipe().unwrap();
     let (reader, output) = io::pipe().unwrap();
@@ -191,9 +225,7 @@ fn packaged_api3_rejects_oversized_frame_before_reading_body() {
     );
 }
 
-#[test]
-#[ignore = "needs the Aero packager Python; run cargo xtask module-e2e"]
-fn api3_peer_correlates_concurrent_requests_and_cancels_the_running_handler() {
+fn peer_fixture() -> Command {
     let mut command = Command::new(std::env::var_os("EMP_AERO_PYTHON").unwrap());
     command
         .args([
@@ -207,7 +239,48 @@ fn api3_peer_correlates_concurrent_requests_and_cancels_the_running_handler() {
             "PYTHONPATH",
             concat!(env!("CARGO_MANIFEST_DIR"), "/../../modules/aero"),
         );
-    let (mut child, reader, writer) = launch(command);
+    command
+}
+
+#[test]
+#[ignore = "needs the Aero packager Python; run cargo xtask module-e2e"]
+fn api3_peer_disconnects_on_reply_without_a_result_or_error() {
+    let (mut child, reader, mut writer) = launch(peer_fixture());
+    let (sent, observed) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let deadline = Deadline::after(io_timeout());
+    let mut handlers = Handlers::default();
+    handlers.register("test.event", move |value, _, _| {
+        sent.send(value.clone()).unwrap();
+        let _ = held.lock().unwrap().recv_timeout(deadline.remaining());
+        Ok(value)
+    });
+    let peer = Peer::connect(Side::Host, reader, writer.try_clone().unwrap(), handlers).unwrap();
+    let pending = peer
+        .handle()
+        .start_request("test.roundtrip", json!("held"))
+        .unwrap();
+    assert_eq!(observed.recv_timeout(deadline.remaining()).unwrap(), "held");
+    let frame = br#"{"jsonrpc":"2.0","id":"m:1"}"#;
+    write!(writer, "Content-Length: {}\r\n\r\n", frame.len()).unwrap();
+    writer.write_all(frame).unwrap();
+    let result = pending.wait(deadline.remaining());
+    drop(release);
+    assert!(matches!(result, Err(CallError::Disconnected)), "{result:?}");
+    let output = child.wait_until(deadline).unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid reply"),
+        "{output:?}"
+    );
+    peer.wait().unwrap();
+}
+
+#[test]
+#[ignore = "needs the Aero packager Python; run cargo xtask module-e2e"]
+fn api3_peer_correlates_concurrent_requests_and_cancels_the_running_handler() {
+    let (mut child, reader, writer) = launch(peer_fixture());
     let (send, events) = mpsc::channel();
     let (release, held) = mpsc::channel();
     let held = Mutex::new(held);

@@ -427,6 +427,15 @@ impl Peer {
         self.closed.recv().map_err(io::Error::other)?
     }
 
+    pub fn wait_until(self, deadline: Instant) -> io::Result<()> {
+        self.closed
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
+                mpsc::RecvTimeoutError::Disconnected => io::Error::other(error),
+            })?
+    }
+
     pub fn join(mut self) -> io::Result<()> {
         let (reader, writer) = self.threads.take().unwrap();
         let read = reader.join();

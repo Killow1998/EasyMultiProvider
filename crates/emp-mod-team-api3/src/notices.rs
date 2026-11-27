@@ -9,6 +9,7 @@ use emp_modules::team_host::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    io::Write as _,
     path::PathBuf,
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -109,8 +110,16 @@ impl Notices {
             history: Mutex::default(),
         };
         let displayed: Vec<_> = history.iter().map(|entry| entry.displayed).collect();
-        if retained_notices(&displayed).contains(&false) {
-            let _ = notices.save(&mut history);
+        let keep = retained_notices(&displayed);
+        if keep.contains(&false) {
+            let mut keep = keep.into_iter();
+            history.retain(|_| keep.next().expect("one flag per notice"));
+            if let Err(error) = notices.write(&history) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Team notice history migration failed: {error}"
+                );
+            }
         }
         *notices.history.lock().expect("Team notice history") = history;
         notices
@@ -143,11 +152,18 @@ impl Notices {
             .zip(&keep)
             .filter_map(|(entry, keep)| keep.then_some(entry))
             .collect();
-        let bytes = serde_json::to_vec(&retained).expect("serializable notice history");
-        emp_files::filesystem::atomic_write_private_state(&self.path, &bytes)?;
+        self.write(&retained)?;
         let mut keep = keep.into_iter();
         history.retain(|_| keep.next().expect("one flag per notice"));
         Ok(())
+    }
+
+    fn write(
+        &self,
+        history: &impl Serialize,
+    ) -> Result<(), emp_files::filesystem::FilesystemError> {
+        let bytes = serde_json::to_vec(history).expect("serializable notice history");
+        emp_files::filesystem::atomic_write_private_state(&self.path, &bytes)
     }
 
     fn mark_displayed(

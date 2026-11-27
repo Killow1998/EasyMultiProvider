@@ -68,6 +68,7 @@ fn check_launcher(mode: &str, cancel: bool) {
                 } else {
                     Duration::from_millis(500)
                 },
+                deadline: None,
                 cancelled: cancel.then_some(&cancelled),
                 account_cancelled: None,
                 start_cancelled: None,

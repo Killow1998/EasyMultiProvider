@@ -3,6 +3,7 @@ import json
 import queue
 import re
 import threading
+import time
 from concurrent.futures import Future, TimeoutError
 
 MAX_FRAME_BYTES = 16 * 1024 * 1024
@@ -130,16 +131,19 @@ class Peer:
             self.disconnect(error)
 
     def call(self, method, params, timeout):
+        deadline = None if timeout is None else time.monotonic() + timeout
         reply = Future()
         with self.lock:
             if self.closed.is_set():
                 raise ConnectionError("peer disconnected")
             identifier = f"m:{next(self.ids)}"
             frame = encode(id=identifier, method=method, params=params)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError()
             self.pending[identifier] = reply
             self.frames.put(frame)
         try:
-            return reply.result(timeout)
+            return reply.result(None if deadline is None else max(0, deadline - time.monotonic()))
         except TimeoutError:
             with self.lock:
                 if self.pending.pop(identifier, None) is not None:
@@ -163,10 +167,23 @@ class Peer:
         params = message.get("params")
         if "method" not in message:
             identifier = request_id(message["id"], "m:")
-            error = message.get("error")
+            if ("error" in message) == ("result" in message):
+                raise ValueError("invalid reply")
+            error = None
             result = message.get("result")
-            if error is not None:
-                error = RpcError(error["code"], error["message"])
+            if "error" in message:
+                response_error = message["error"]
+                if not isinstance(response_error, dict):
+                    raise ValueError("invalid reply error")
+                code = response_error.get("code")
+                description = response_error.get("message")
+                if (
+                    type(code) is not int
+                    or not -(2**31) <= code < 2**31
+                    or not isinstance(description, str)
+                ):
+                    raise ValueError("invalid reply error")
+                error = RpcError(code, description)
             with self.lock:
                 reply = self.pending.pop(identifier, None)
                 if reply is not None:

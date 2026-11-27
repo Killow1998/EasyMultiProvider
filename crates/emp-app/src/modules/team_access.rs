@@ -25,7 +25,7 @@ impl CallHooks {
 
     /// The generation of the Team module that projects accounts in this snapshot, so a result
     /// computed from these hooks is versioned by the module that actually produced it.
-    pub(super) fn projection_generation(&self) -> Option<u64> {
+    pub(crate) fn projection_generation(&self) -> Option<u64> {
         self.operation
             .as_deref()
             .and_then(|operation| operation.module(TEAM))

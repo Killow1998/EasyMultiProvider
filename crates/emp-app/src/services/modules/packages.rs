@@ -133,6 +133,13 @@ impl Packages {
     }
 
     pub(super) fn v3_state_dir(&self, id: &str) -> Result<PathBuf, &'static str> {
+        let relative = if id == Module::Aero.id() {
+            PathBuf::new()
+        } else {
+            Path::new("api3").join(id)
+        };
+        let directory = emp_state::filesystem::create_private_subdirectories(&self.root, &relative)
+            .map_err(|_| "module_directory_unavailable")?;
         if id == Module::Aero.id() {
             let config = self
                 .root
@@ -141,11 +148,7 @@ impl Packages {
                 .ok_or("module_directory_unavailable")?;
             return Ok(config.join("aero"));
         }
-        emp_state::filesystem::create_private_subdirectories(
-            &self.root,
-            &Path::new("api3").join(id),
-        )
-        .map_err(|_| "module_directory_unavailable")
+        Ok(directory)
     }
 
     pub(super) fn load(&self) -> Result<Option<Installs>, &'static str> {

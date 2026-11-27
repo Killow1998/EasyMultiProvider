@@ -70,6 +70,7 @@ for line in sys.stdin:
                 script.to_str().unwrap(),
                 QuotaControl {
                     timeout: Duration::from_secs(10),
+                    deadline: None,
                     cancelled: Some(&cancelled),
                     account_cancelled: None,
                     start_cancelled: None,

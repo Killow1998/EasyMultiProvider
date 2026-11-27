@@ -49,6 +49,7 @@ type PersistRotation<'a> = &'a mut dyn FnMut(&Value) -> Result<(), QuotaError>;
 #[derive(Clone, Copy)]
 pub struct QuotaControl<'a> {
     pub timeout: Duration,
+    pub deadline: Option<Instant>,
     pub cancelled: Option<&'a AtomicBool>,
     pub account_cancelled: Option<&'a AtomicBool>,
     /// Checked only before a query starts; a query already running finishes, so a credential
@@ -59,6 +60,7 @@ impl From<Duration> for QuotaControl<'_> {
     fn from(timeout: Duration) -> Self {
         Self {
             timeout,
+            deadline: None,
             cancelled: None,
             account_cancelled: None,
             start_cancelled: None,

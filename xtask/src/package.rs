@@ -13,7 +13,7 @@ use flate2::write::GzEncoder;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -314,11 +314,38 @@ fn probe_aero_api3(executable: &Path) -> Result {
     )
     .map_err(|cause| error(&cause))?;
     handle.close_output();
-    if !child.0.wait().map_err(|cause| error(&cause))?.success() {
-        return Err(error(&"Aero API3 package did not exit cleanly"));
+    wait_for_aero_shutdown(&mut child.0, peer, Instant::now() + Duration::from_secs(5))
+        .map_err(|cause| error(&cause))
+}
+
+fn wait_for_aero_shutdown(child: &mut Child, peer: Peer, deadline: Instant) -> io::Result<()> {
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Aero API3 package did not exit after stdin closed",
+            ));
+        }
+        #[expect(clippy::disallowed_methods, reason = "按进程退出期限轮询制品进程")]
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    };
+    if !status.success() {
+        return Err(io::Error::other("Aero API3 package did not exit cleanly"));
     }
-    peer.wait().map_err(|cause| error(&cause))?;
-    Ok(())
+    peer.wait_until(deadline).map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Aero API3 package stdout did not close after stdin closed",
+            )
+        } else {
+            error
+        }
+    })
 }
 
 fn build_modules(
@@ -1044,6 +1071,49 @@ fn write_checksum(path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn aero_package_probe_times_out_on_process_exit_or_inherited_stdout() {
+        use emp_test_support::{Deadline, Observation, test_timeout};
+
+        for (script, diagnostic) in [
+            ("exec cat", "package did not exit"),
+            ("exec 3<&0; cat <&3 & exit", "package stdout did not close"),
+        ] {
+            let (control, release) = io::pipe().unwrap();
+            let (unused_input, input) = io::pipe().unwrap();
+            let mut child = KillOnDrop(
+                Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .stdin(control)
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let peer = Peer::connect(
+                Side::Host,
+                BufReader::new(child.0.stdout.take().unwrap()),
+                input,
+                Handlers::default(),
+            )
+            .unwrap();
+            let probe_timeout = test_timeout(Duration::from_millis(500)).duration();
+            let observation = Observation::spawn(move |probe| {
+                probe.observe(|_| {
+                    peer.handle().close_output();
+                    wait_for_aero_shutdown(&mut child.0, peer, Instant::now() + probe_timeout)
+                });
+            });
+            let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+            let result = observation.begin(deadline, diagnostic).wait();
+            drop(release);
+            drop(unused_input);
+            let error = result.unwrap().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(error.to_string().contains(diagnostic), "{error}");
+        }
+    }
 
     #[cfg(unix)]
     fn fake_hdiutil(directory: &Path, action: &str) -> Command {

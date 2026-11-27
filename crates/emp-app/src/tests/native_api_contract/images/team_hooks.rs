@@ -781,6 +781,87 @@ fn buffered_401_refresh_stops_when_team_arrives_after_the_request_snapshot() {
 }
 
 #[test]
+fn buffered_401_refresh_stops_when_team_leaves_before_the_first_401() {
+    let (send_state, state_for_upstream) =
+        mpsc::channel::<std::sync::Weak<crate::app::ServerState>>();
+    let mut first = true;
+    let upstream = OneShotUpstream::serve(2, move |stream| {
+        if std::mem::take(&mut first) {
+            let state = state_for_upstream
+                .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
+                .unwrap()
+                .upgrade()
+                .unwrap();
+            state
+                .backend
+                .modules
+                .registry
+                .revoke(crate::modules::host::TEAM, 1);
+        }
+        let body = br#"{"error":{"message":"expired"}}"#;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(body);
+    });
+    let (root, server) = image_server_with_client(
+        &upstream.base_url(),
+        "missing-test-codex",
+        None,
+        |_, config| config["accounts"][0]["credential_source"] = json!("emp_login"),
+    );
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        project(json!({})),
+        json!("host_reply"),
+        |_| Ok(allow()),
+    );
+    let state = &server.state;
+    send_state.send(std::sync::Arc::downgrade(state)).unwrap();
+    let deadline = crate::services::native::buffered_deadline(state);
+    let prepared = crate::services::request_preparation::prepare_request(
+        state,
+        json!({"model":"selected/gpt-6.1-sol","input":[],"stream":false}),
+        crate::services::request_preparation::RequestOperation::Responses,
+        crate::modules::AccessContext::default().with_deadline(Some(deadline)),
+    )
+    .unwrap();
+    let (targeted, targets) = mpsc::channel();
+    *state
+        .lifecycle
+        .test_hooks
+        .quota_target_checked
+        .lock()
+        .unwrap() = Some(Box::new(move || targeted.send(()).unwrap()));
+    let result = crate::services::native::buffered(
+        state,
+        &prepared.route,
+        &prepared.config,
+        &prepared.body,
+        (&Default::default(), &prepared.hooks),
+        false,
+        (deadline, None),
+    )
+    .expect("buffered result");
+    assert_eq!(result.err().expect("the upstream 401 stands").status, 401);
+    assert!(
+        targets.try_recv().is_err(),
+        "refresh selected a target after Team was disabled"
+    );
+    assert_eq!(
+        upstream.observed().1["authorization"],
+        "Bearer selected-fixture"
+    );
+    server.shutdown().unwrap();
+    drop(team);
+    assert!(upstream.observed.try_recv().is_err());
+}
+
+#[test]
 fn native_responses_and_compact_do_not_restart_an_elapsed_route_deadline() {
     use crate::services::{
         native,
