@@ -5,7 +5,7 @@ use crate::api::streaming::serve_native_stream;
 use crate::api::streaming::{ModelSse, ObservedSse};
 use crate::app::ServerState;
 use crate::http::request::Request;
-use crate::modules::{AccessContext, CallHooks, legacy_policy};
+use crate::modules::CallHooks;
 use crate::proxy::workflow::{self, ContextPreparation};
 use crate::server::http::stream::BodyOutput;
 use crate::server::http::{
@@ -68,16 +68,19 @@ pub(crate) fn execute<'a>(
             Err(unavailable) => unavailable.reply(&body, (request, &incoming), observation),
         };
     }
-    let hooks = legacy_policy(state).call_hooks_for(&incoming);
+    let deadline =
+        (!body.get("stream").is_some_and(json_truthy)).then(|| native::buffered_deadline(state));
     let PreparedRequest {
         config,
         route,
         body,
+        hooks,
     } = match workflow::resolve(
         state,
         body,
         RequestOperation::Responses,
-        AccessContext::new(&incoming, downstream.buffered_cancel().as_mut()).with_hooks(&hooks),
+        (&incoming, downstream.buffered_cancel().as_mut()),
+        deadline,
         observation,
     ) {
         Ok(prepared) => prepared,
@@ -170,7 +173,10 @@ pub(crate) fn execute<'a>(
             &body,
             (&incoming, &hooks),
             false,
-            monitor.as_mut(),
+            (
+                deadline.expect("buffered Responses deadline"),
+                monitor.as_mut(),
+            ),
         )
         .map_or(InferenceOutcome::Closed, |result| {
             crate::api::native_response::complete_response(result).into()

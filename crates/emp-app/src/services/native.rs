@@ -46,7 +46,7 @@ pub(crate) async fn open_stream(
         state,
         route,
         incoming,
-        AccessOperation::Responses,
+        (AccessOperation::Responses, None),
         true,
         monitor,
         usage,
@@ -90,6 +90,16 @@ pub(crate) fn record_open_disconnect(usage: &mut RequestGuard<'_>, monitor: &Dis
     }
 }
 
+pub(crate) fn buffered_deadline(state: &ServerState) -> std::time::Instant {
+    state
+        .backend
+        .transport
+        .client
+        .policy()
+        .timeout_policy()
+        .non_stream_deadline(std::time::Instant::now())
+}
+
 pub(crate) fn buffered(
     state: &ServerState,
     route: &ResolvedRoute,
@@ -97,7 +107,7 @@ pub(crate) fn buffered(
     body: &Value,
     (incoming, hooks): (&BTreeMap<String, String>, &CallHooks),
     compact: bool,
-    monitor: Option<&mut UpstreamCancel<'_>>,
+    (deadline, monitor): (std::time::Instant, Option<&mut UpstreamCancel<'_>>),
 ) -> Option<Result<NativeCompleteResponse, NativeHttpError>> {
     let (operation, label) = if compact {
         (AccessOperation::Compact, "compact")
@@ -109,21 +119,22 @@ pub(crate) fn buffered(
         state,
         route,
         incoming,
-        operation,
+        (operation, Some(deadline)),
         false,
         monitor,
         &mut usage,
         async |router, headers| {
-            router
-                .execute_buffered(
-                    route,
-                    body.as_object().unwrap(),
-                    plaintext_collaboration(config),
-                    true,
-                    compact,
-                    headers,
-                )
+            let execute = router.execute_buffered(
+                route,
+                body.as_object().unwrap(),
+                plaintext_collaboration(config),
+                true,
+                compact,
+                headers,
+            );
+            tokio::time::timeout_at(deadline.into(), execute)
                 .await
+                .map_err(|_| NativeHttpError::router(504, "upstream request timed out"))?
         },
     ));
     let DisconnectRace::Ready(result) = result else {
@@ -195,7 +206,7 @@ async fn authorized_http<T>(
     state: &ServerState,
     route: &ResolvedRoute,
     incoming: &BTreeMap<String, String>,
-    operation: AccessOperation,
+    (operation, deadline): (AccessOperation, Option<std::time::Instant>),
     streaming: bool,
     monitor: Option<&mut UpstreamCancel<'_>>,
     usage: &mut RequestGuard<'_>,
@@ -208,7 +219,7 @@ async fn authorized_http<T>(
         .cloned();
     let hooks = usage.hooks().clone();
     let attempt = Mutex::new((usage, None::<String>));
-    let before_request = |tier: Option<String>, deadline| -> Authorization<'_> {
+    let before_request = |tier: Option<String>, attempt_deadline| -> Authorization<'_> {
         let (attempt, cancel, team, hooks) = (&attempt, cancel.as_ref(), &team, &hooks);
         Box::pin(async move {
             auth::check_cancelled(cancel)?;
@@ -220,10 +231,13 @@ async fn authorized_http<T>(
                     identity,
                     tier.as_deref(),
                     AccessContext::new(incoming, None)
-                        .with_deadline(deadline)
+                        .with_deadline(deadline.or(attempt_deadline))
                         .with_hooks(hooks),
                 )
                 .await?;
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                return Err(NativeHttpError::router(504, "upstream request timed out"));
+            }
             let mut attempt = attempt.lock().unwrap();
             attempt.0.access_usage(attachment);
             attempt.0.dispatch();

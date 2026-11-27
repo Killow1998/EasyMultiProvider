@@ -36,6 +36,7 @@ pub(crate) struct PreparedRequest {
     pub(crate) config: Value,
     pub(crate) route: ResolvedRoute,
     pub(crate) body: Value,
+    pub(crate) hooks: crate::modules::CallHooks,
 }
 
 pub(crate) fn prepare_request(
@@ -58,7 +59,7 @@ pub(crate) fn prepare_with_config(
     mut config: Value,
     mut body: Value,
     operation: RequestOperation,
-    context: crate::modules::AccessContext<'_, '_>,
+    mut context: crate::modules::AccessContext<'_, '_>,
 ) -> Result<PreparedRequest, RequestPreparationError> {
     let request = body
         .as_object_mut()
@@ -73,6 +74,8 @@ pub(crate) fn prepare_with_config(
     }
     let model = request["model"].as_str().expect("validated model");
     let modules = crate::modules::legacy_policy(state);
+    let hooks = context.captured_hooks(state);
+    let context = context.reborrow().with_hooks(&hooks);
     modules.project_credentials(&mut config, &context);
     hydrate_provider_keys(&mut config, &state.backend.configuration.vault);
     if let Some(config) = config.as_object_mut() {
@@ -97,13 +100,22 @@ pub(crate) fn prepare_with_config(
             RequestOperation::Responses => resolve_auto_review_route(state, &mut config, model),
             RequestOperation::Compact | RequestOperation::Images => None,
         });
-    let mut route = automatic
-        .unwrap_or_else(|| {
-            resolve_route(&config, model, |config, slug, account| {
-                crate::services::catalog::subscription_model(state, config, slug, account)
-            })
+    let resolve = |config: &Value| {
+        resolve_route(config, model, |config, slug, account| {
+            crate::services::catalog::subscription_model(state, config, slug, account)
         })
-        .map_err(RequestPreparationError::Route)?;
+    };
+    let mut route = match automatic {
+        Some(result) => result.map_err(RequestPreparationError::Route)?,
+        None => resolve(&config).map_err(|error| {
+            if matches!(operation, RequestOperation::Responses)
+                && let Some(denial) = modules.projected_route_denial(&config, &error, resolve)
+            {
+                return RequestPreparationError::TeamAccess(denial);
+            }
+            RequestPreparationError::Route(error)
+        })?,
+    };
     modules
         .check_route(
             &route,
@@ -117,6 +129,7 @@ pub(crate) fn prepare_with_config(
         config,
         route,
         body,
+        hooks,
     })
 }
 

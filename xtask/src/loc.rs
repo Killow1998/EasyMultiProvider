@@ -6,6 +6,8 @@ use std::{
     path::Path,
     process::{Command, Stdio},
 };
+mod core_budget;
+pub(super) use core_budget::run as core_budget;
 
 const USAGE: &str =
     "usage: cargo xtask loc <base> <head> [--subtract-merge <commit>]... [--prefix <path>]...";

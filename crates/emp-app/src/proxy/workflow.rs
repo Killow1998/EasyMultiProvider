@@ -11,6 +11,7 @@ use emp_context::HistoryError;
 use emp_domain::ResolvedRoute;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::time::Instant;
 use tokio::task::block_in_place;
 
 pub(crate) enum PrepareFailure<'a> {
@@ -23,9 +24,11 @@ pub(crate) fn resolve(
     state: &ServerState,
     body: Value,
     operation: RequestOperation,
-    context: crate::modules::AccessContext<'_, '_>,
+    (incoming, monitor): (&BTreeMap<String, String>, Option<&mut UpstreamCancel<'_>>),
+    deadline: Option<Instant>,
     observation: &mut RequestObservation,
 ) -> Result<PreparedRequest, PrepareFailure<'static>> {
+    let context = crate::modules::AccessContext::new(incoming, monitor).with_deadline(deadline);
     let prepared = match operation {
         RequestOperation::Responses => {
             crate::services::memory_routing::prepare(state, body, context)

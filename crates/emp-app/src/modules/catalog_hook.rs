@@ -61,11 +61,10 @@ pub(super) fn project<'a>(
             &json!({"count": models.len() - valid.len()}),
         );
     }
-    let mut slugs = BTreeMap::new();
-    let mut entry_slugs = Vec::new();
+    let mut ids = BTreeMap::new();
     let snapshot = CatalogSnapshot {
-        entries: valid.iter().filter_map(|model| {
-            let slug = model["slug"].as_str()?;
+        entries: valid.iter().map(|model| {
+            let slug = model["slug"].as_str().expect("validated catalog slug");
             let (id, source) = match origins.get(slug) {
                 Some(CatalogOrigin::Native) => (slug, CatalogSource::Native),
                 Some(CatalogOrigin::Account(id)) => (slug, CatalogSource::Account(id.clone())),
@@ -82,18 +81,12 @@ pub(super) fn project<'a>(
                     (profile["id"].as_str().expect("Aero profile id"), CatalogSource::Aero)
                 }
             };
-            slugs.insert(id, slug);
-            entry_slugs.push(slug);
             let owner = matches!(&source, CatalogSource::Account(id) | CatalogSource::Provider(id) if shared(id))
-                .then(|| TEAM.into());
-            Some(CatalogEntry { id: id.into(), source, owner })
+                .then_some(TEAM);
+            ids.insert(id, (slug, owner));
+            CatalogEntry { id: id.into(), source, owner: owner.map(str::to_owned) }
         }).collect(),
     };
-    let ids: BTreeMap<_, _> = snapshot
-        .entries
-        .iter()
-        .map(|entry| (entry.id.as_str(), entry.owner.as_deref()))
-        .collect();
     let client = client_catalog(config, json!({"models":valid}));
     let base_aliases: Vec<_> = valid
         .iter()
@@ -115,11 +108,11 @@ pub(super) fn project<'a>(
                 || ids.len() != snapshot.entries.len()
                 || hide
                     .iter()
-                    .any(|id| ids.get(id.as_str()) != Some(&Some(owner)))
+                    .any(|id| !matches!(ids.get(id.as_str()), Some((_, Some(entry_owner))) if *entry_owner == owner))
             {
                 return Err(());
             }
-            let hide: BTreeSet<_> = hide.iter().map(|id| slugs[id.as_str()]).collect();
+            let hide: BTreeSet<_> = hide.iter().map(|id| ids[id.as_str()].0).collect();
             let mut delta_ids = BTreeSet::new();
             let mut additions = Vec::new();
             for entry in add {
@@ -142,7 +135,10 @@ pub(super) fn project<'a>(
                 .zip(client["models"].as_array().expect("client models"))
             {
                 let alias = client["slug"].as_str().expect("validated client slug");
-                if resolve_client_model(config, alias).is_some_and(|id| model["slug"] != id)
+                let slug = model["slug"].as_str().expect("validated catalog slug");
+                if resolve_client_model(config, alias).is_some_and(|id| slug != id)
+                    || super::legacy_v2::aero::profile(config, alias).is_some()
+                    || (slug != alias && super::legacy_v2::aero::profile(config, slug).is_some())
                     || contributed_aliases.contains(alias)
                     || base_aliases.iter().any(|(slug, name)| {
                         *name == alias && !hide.contains(slug) && !hidden.contains(*slug)
@@ -171,8 +167,8 @@ pub(super) fn project<'a>(
             snapshot
                 .entries
                 .iter()
-                .zip(&entry_slugs)
-                .filter_map(|(entry, slug)| {
+                .zip(&valid)
+                .filter_map(|(entry, model)| {
                     let (CatalogSource::Account(id) | CatalogSource::Provider(id)) = &entry.source
                     else {
                         return None;
@@ -181,7 +177,12 @@ pub(super) fn project<'a>(
                         || permissions
                             .get(id)
                             .is_some_and(|permission| permission["available"] != true);
-                    denied.then(|| (*slug).to_owned())
+                    denied.then(|| {
+                        model["slug"]
+                            .as_str()
+                            .expect("validated catalog slug")
+                            .to_owned()
+                    })
                 }),
         );
     }

@@ -308,6 +308,37 @@ fn api3_denial_blocks_upstream_using_actual_credential_and_tier() {
 }
 
 #[test]
+fn api3_responses_reports_when_projection_hides_the_requested_share() {
+    let case = Case::new(claim(json!({"permissions":{},"credentials":{}})), allow());
+    let reply = case.post(
+        "/v1/responses",
+        json!({"model":"other/gpt-6.1-sol","input":[]}),
+        &[],
+    );
+    assert!(
+        reply.starts_with("HTTP/1.1 403") && reply.contains("workspace_permission_required"),
+        "{reply}"
+    );
+    let mut config = case
+        .server
+        .state
+        .backend
+        .configuration
+        .test_config()
+        .lock()
+        .unwrap();
+    config["accounts"][0]["enabled"] = false.into();
+    drop(config);
+    let reply = case.response("default");
+    assert!(
+        reply.starts_with("HTTP/1.1 503") && reply.contains("upstream_5xx"),
+        "{reply}"
+    );
+    assert!(case.upstream.observed.try_recv().is_err());
+    case.close();
+}
+
+#[test]
 fn api3_access_hook_fails_closed_on_bad_reply_or_disconnection() {
     for check in [claim(json!([true])), json!("disconnect")] {
         let case = Case::new(project(json!({"selected":SHARED})), check);
@@ -426,28 +457,118 @@ fn api3_buffered_responses_accepts_an_http_write_half_close() {
 }
 
 #[test]
+fn api3_buffered_responses_candidate_uses_request_deadline() {
+    let upstream = ImageUpstream::start(200);
+    let client = emp_transport::HttpClient::new(emp_transport::HttpClientPolicy::new(
+        emp_transport::ProxyPolicy::default(),
+        emp_transport::TimeoutPolicy {
+            non_stream_wall_clock: test_timeout(Duration::from_secs(1)).duration(),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let (root, server) = image_server_with_client(
+        &upstream.base_url(),
+        "missing-test-codex",
+        Some(client),
+        |_, config| {
+            config["model_groups"] = json!([{"id":"auto/fixture","name":"Fixture","policy":"priority",
+                "sources":["selected/gpt-6.1-sol","other/gpt-6.1-sol"]}]);
+        },
+    );
+    let (sent, observed) = mpsc::channel();
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        Value::Null,
+        json!("block"),
+        move |params| {
+            if params["params"]["input"]["operation"] == "candidate" {
+                sent.send(()).unwrap();
+            }
+            Ok(Value::Null)
+        },
+    );
+    let reply = post(
+        &server,
+        "/v1/responses",
+        br#"{"model":"auto/fixture","input":[]}"#,
+        &[&session_header(&server), "session-id: deadline"],
+    );
+    assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+    let budget = test_timeout(Duration::from_secs(5)).duration();
+    observed.recv_timeout(budget).unwrap();
+    team.connection()
+        .call("module.release", Value::Null, budget)
+        .unwrap();
+    assert!(upstream.observed.try_recv().is_err());
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+#[test]
+fn native_responses_and_compact_do_not_restart_an_elapsed_route_deadline() {
+    use crate::services::{
+        native,
+        request_preparation::{RequestOperation, prepare_request},
+    };
+
+    let upstream = ImageUpstream::start(200);
+    let (_root, server) = image_server(&upstream.base_url());
+    let state = &server.state;
+    for (operation, compact) in [
+        (RequestOperation::Responses, false),
+        (RequestOperation::Compact, true),
+    ] {
+        let deadline = std::time::Instant::now();
+        let prepared = prepare_request(
+            state,
+            json!({"model":"selected/gpt-6.1-sol","input":[]}),
+            operation,
+            crate::modules::AccessContext::default().with_deadline(Some(deadline)),
+        )
+        .unwrap();
+        let result = native::buffered(
+            state,
+            &prepared.route,
+            &prepared.config,
+            &prepared.body,
+            (&Default::default(), &prepared.hooks),
+            compact,
+            (deadline, None),
+        )
+        .unwrap();
+        assert_eq!(result.err().expect("expired request").status, 504);
+    }
+    assert!(upstream.observed.try_recv().is_err());
+    server.shutdown().unwrap();
+}
+
+#[test]
 fn api3_realtime_fails_closed_when_team_leaves_after_preparation() {
+    use crate::api::realtime::{RealtimeCall, prepare_call};
+
     let case = Case::new(project(json!({"selected":SHARED})), allow());
     let state = &case.server.state;
-    let auth = json!({"tokens":{"access_token":"native-fixture","account_id":"native-owner"}});
-    let (facts, delegation) = crate::modules::legacy_policy(state)
-        .prepare_realtime(&auth, &crate::modules::AccessContext::default())
-        .unwrap();
+    let call = prepare_call(
+        state,
+        Default::default(),
+        RealtimeCall {
+            sdp: "v=0\r\n".into(),
+            session: json!({}),
+        },
+    )
+    .unwrap_or_else(|reply| panic!("{}", String::from_utf8_lossy(&reply.encode())));
     state
         .backend
         .modules
         .registry
         .revoke(crate::modules::host::TEAM, 1);
-    let error = state
-        .backend
-        .transport
-        .runtime
-        .block_on(crate::modules::legacy_policy(state).check_access(
-            facts,
-            crate::modules::AccessContext::default().with_delegation(delegation),
-        ))
-        .unwrap_err();
-    assert_eq!(error.body["error"]["code"], "workspace_permission_required");
+    let reply = state.backend.transport.runtime.block_on(call.send(state));
+    assert_eq!(reply.into_http_response().status(), 403);
+    assert!(case.facts.try_recv().is_err());
+    assert!(case.upstream.observed.try_recv().is_err());
     case.close();
 }
 
@@ -489,6 +610,15 @@ fn api3_enable_integration_can_read_team_state_during_projection() {
 
 #[test]
 fn api3_websocket_aggregate_cancellation_reaches_a_blocked_candidate() {
+    websocket_aggregate_cancellation(false);
+}
+
+#[test]
+fn api3_websocket_eof_cancels_access_with_a_queued_turn() {
+    websocket_aggregate_cancellation(true);
+}
+
+fn websocket_aggregate_cancellation(queue_next: bool) {
     let upstream = ImageUpstream::start(200);
     let (root, server) = image_server_with(
         &upstream.base_url(),
@@ -523,6 +653,23 @@ fn api3_websocket_aggregate_cancellation_reaches_a_blocked_candidate() {
     );
     let budget = test_timeout(Duration::from_secs(5)).duration();
     assert_eq!(observed.recv_timeout(budget).unwrap(), "candidate");
+    if queue_next {
+        let (queued, is_queued) = mpsc::channel();
+        *server
+            .state
+            .lifecycle
+            .test_hooks
+            .websocket_turn_queued
+            .lock()
+            .unwrap() = Some(Box::new(move || {
+            queued.send(()).unwrap();
+        }));
+        send_masked_websocket_text(
+            &mut client,
+            &json!({"type":"response.create","model":"selected/gpt-6.1-sol","input":"next"}),
+        );
+        is_queued.recv_timeout(budget).unwrap();
+    }
     drop(client);
     let cancelled = observed.recv_timeout(budget);
     team.connection()

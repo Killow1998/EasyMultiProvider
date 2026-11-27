@@ -1,6 +1,6 @@
 #![deny(private_interfaces, private_bounds)]
 
-mod aero;
+pub(super) mod aero;
 mod decision;
 mod policy;
 mod runtime;

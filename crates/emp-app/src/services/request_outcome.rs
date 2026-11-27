@@ -242,7 +242,7 @@ impl<'a> RequestGuard<'a> {
             }
         ));
         let completion = hooks.cloned().unwrap_or_else(|| {
-            crate::modules::legacy_policy(state).call_hooks(event["request_id"].as_str())
+            crate::modules::legacy_policy(state).call_hooks(event["request_id"].as_str(), None)
         });
         if let Some(team) = crate::modules::legacy_policy(state).usage_scope(route, &completion) {
             event["team_usage"] = team;

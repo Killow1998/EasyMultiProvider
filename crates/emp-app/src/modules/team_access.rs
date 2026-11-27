@@ -97,10 +97,13 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
         }
     }
 
-    pub(super) fn captured_hooks(&self, state: &ServerState) -> CallHooks {
-        self.hooks
-            .cloned()
-            .unwrap_or_else(|| super::legacy_policy(state).call_hooks(None))
+    pub(crate) fn captured_hooks(&self, state: &ServerState) -> CallHooks {
+        self.hooks.cloned().unwrap_or_else(|| {
+            let id = self
+                .incoming
+                .and_then(|headers| headers.get("X-EMP-Request-ID"));
+            super::legacy_policy(state).call_hooks(id.map(String::as_str), self.deadline)
+        })
     }
 
     pub(crate) fn reborrow(&mut self) -> AccessContext<'_, 'peer> {
@@ -116,6 +119,32 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
 
 pub(super) const PERMISSIONS: &str = "_emp_team_permissions";
 const PROJECTED: &str = "_emp_team_projected";
+const HIDDEN_ROUTE: &str = "_emp_team_hidden_route";
+
+pub(super) fn hidden_route(
+    config: &Value,
+    resolve: impl FnOnce(&Value) -> Result<ResolvedRoute, emp_domain::RouteResolutionError>,
+) -> bool {
+    let Some(accounts) = config["accounts"].as_array() else {
+        return false;
+    };
+    if !accounts.iter().any(|account| account[HIDDEN_ROUTE] == true) {
+        return false;
+    }
+    let mut restored = config.clone();
+    for account in restored["accounts"]
+        .as_array_mut()
+        .expect("normalized accounts")
+    {
+        if account[HIDDEN_ROUTE] == true {
+            account["enabled"] = true.into();
+        }
+    }
+    resolve(&restored).is_ok_and(|route| {
+        route.source == RouteSource::SubscriptionAccount
+            && route.provider.value()["account"][HIDDEN_ROUTE] == true
+    })
+}
 
 pub(super) fn active(state: &ServerState) -> bool {
     active_module(state).is_some()
@@ -217,7 +246,10 @@ pub(super) fn project_accounts(state: &ServerState, config: &mut Value, hooks: C
                 .get(id)
                 .is_none_or(|permission| !permission.available)
             {
-                denied |= account["enabled"] != false;
+                if account["enabled"] != false {
+                    denied = true;
+                    account[HIDDEN_ROUTE] = true.into();
+                }
                 account["enabled"] = false.into();
             }
         } else if let Some(source) = sources.get(id)
@@ -329,12 +361,7 @@ pub(super) async fn access_decision(
     context: &AccessContext<'_, '_>,
 ) -> Result<Option<AccessDecision>, NativeHttpError> {
     let unavailable = || super::TeamRequestDenied::BudgetUnavailable.public_error(state);
-    let captured = context.hooks.cloned().unwrap_or_else(|| {
-        let id = context
-            .incoming
-            .and_then(|headers| headers.get("X-EMP-Request-ID"));
-        super::legacy_policy(state).call_hooks(id.map(String::as_str))
-    });
+    let captured = context.captured_hooks(state);
     let team = captured.team_owns_budget();
     let team_required = context.delegation.0
         || facts.credential_source.projected
@@ -351,6 +378,15 @@ pub(super) async fn access_decision(
                     .is_some_and(|id| {
                         super::legacy_policy(state).native_usage_scope(id).is_some()
                     })));
+    if team_required
+        && !captured
+            .operation
+            .as_deref()
+            .and_then(|hooks| hooks.module(TEAM))
+            .is_some_and(super::team_client::dispatching)
+    {
+        return Err(super::TeamRequestDenied::ShareUnavailable.public_error(state));
+    }
     let Some(hooks) = captured
         .operation
         .filter(|hooks| hooks.has_phase(HookPhase::CheckAccess))

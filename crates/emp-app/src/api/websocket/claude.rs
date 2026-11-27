@@ -1,4 +1,4 @@
-use super::{ObservedWebSocket, Turn, TurnResult, control::TurnControl};
+use super::{ObservedWebSocket, Turn, TurnResult, control::TurnControl, socket::PendingTurns};
 use crate::app::ServerState;
 use crate::services::disconnect::DisconnectMonitor;
 use crate::services::providers::save_learned_protocol;
@@ -18,7 +18,7 @@ pub(super) async fn serve(
     websocket: &mut ObservedWebSocket<'_>,
     mut monitor: DisconnectMonitor,
     control: TurnControl,
-    pending_request: &mut Option<String>,
+    pending_request: &mut PendingTurns,
 ) -> TurnResult {
     let id = turn.ids.response_id().to_owned();
     if websocket

@@ -79,6 +79,13 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    fn dispatching(&self) -> Option<&Arc<ActiveModule>> {
+        match &self.runtime {
+            Some(Runtime::V3(module)) if super::team_client::dispatching(module) => Some(module),
+            _ => None,
+        }
+    }
+
     fn selection(&self) -> Selection {
         Selection {
             protocol: self.protocol,
@@ -456,12 +463,7 @@ impl ModuleRegistry {
     /// exits); async callers go through `run_blocking`.
     pub fn get(&self, id: &str) -> Option<Arc<ActiveModule>> {
         let slot = self.slots.lock().expect("module registry").get(id)?.clone();
-        match &slot.lock().expect("module runtime").runtime {
-            Some(Runtime::V3(module)) if super::team_client::dispatching(module) => {
-                Some(module.clone())
-            }
-            _ => None,
-        }
+        slot.lock().expect("module runtime").dispatching().cloned()
     }
 
     pub(crate) fn hooks(&self) -> (Vec<Arc<ActiveModule>>, Selection) {
@@ -476,14 +478,10 @@ impl ModuleRegistry {
                     slot.refresh(Module::Team);
                     team = Some(slot.selection());
                 }
-                let module = match &slot.runtime {
-                    Some(Runtime::V3(module))
-                        if !module.hooks.is_empty() && super::team_client::dispatching(module) =>
-                    {
-                        module.clone()
-                    }
-                    _ => return None,
-                };
+                let module = slot
+                    .dispatching()
+                    .filter(|module| !module.hooks.is_empty())?
+                    .clone();
                 drop(slot);
                 self.probes.after_first_hook();
                 Some(module)

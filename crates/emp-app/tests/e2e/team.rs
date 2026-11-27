@@ -355,10 +355,7 @@ fn budget_and_revocation_block_shared_requests_before_the_upstream(protocol: Pro
             rejected.status,
             rejected.json()["error"]["code"]
         );
-        match protocol {
-            Protocol::Api2 => denied(rejected, 403, "workspace_permission_required"),
-            Protocol::Api3 => denied(rejected, 503, "upstream_5xx"),
-        }
+        denied(rejected, 403, "workspace_permission_required");
         fixture.assert_shared_model_listed(false);
         let (visible, etag) = catalog();
         assert!(

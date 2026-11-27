@@ -1,7 +1,6 @@
 use crate::api::history_response::{PreparationOutput, prepare_http_error};
 use crate::app::ServerState;
 use crate::http::request::Request;
-use crate::modules::{AccessContext, legacy_policy};
 use crate::proxy::workflow::{self, ContextPreparation};
 use crate::server::http::stream::BodyOutput;
 use crate::server::http::{error::HttpReply, inference::InferenceOutcome};
@@ -37,16 +36,18 @@ pub(crate) fn execute(
             Err(unavailable) => unavailable.reply(&body, (request, &incoming), observation),
         };
     }
-    let hooks = legacy_policy(state).call_hooks_for(&incoming);
+    let deadline = native::buffered_deadline(state);
     let PreparedRequest {
         config,
         route,
         body,
+        hooks,
     } = match workflow::resolve(
         state,
         body,
         RequestOperation::Compact,
-        AccessContext::new(&incoming, downstream.buffered_cancel().as_mut()).with_hooks(&hooks),
+        (&incoming, downstream.buffered_cancel().as_mut()),
+        Some(deadline),
         observation,
     ) {
         Ok(prepared) => prepared,
@@ -77,7 +78,7 @@ pub(crate) fn execute(
             &body,
             (&incoming, &hooks),
             true,
-            monitor.as_mut(),
+            (deadline, monitor.as_mut()),
         )
         .map_or(InferenceOutcome::Closed, |result| {
             crate::api::native_response::complete_response(result).into()

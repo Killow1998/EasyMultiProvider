@@ -1,5 +1,5 @@
 use super::Turn;
-use super::socket::{Downstream, DownstreamEvent};
+use super::socket::{ClientRequest, Downstream, DownstreamEvent, PendingTurns};
 use crate::app::ServerState;
 use crate::services::events::stream_event_activity;
 use crate::services::events::terminal_stream_event;
@@ -24,7 +24,7 @@ pub(super) struct NativeSession {
     last_response_id: Option<String>,
     last_scope: (Option<String>, Option<String>),
     http_only_routes: BTreeSet<RouteKey>,
-    pub(super) pending_request: Option<String>,
+    pub(super) pending_request: PendingTurns,
     fallback_active: bool,
     connected_before: bool,
 }
@@ -71,8 +71,11 @@ impl NativeSession {
             modules::{AccessContext, AccessOperation, legacy_policy},
             server::disconnect::UpstreamCancel,
         };
-        let (control, mut monitor) =
-            super::control::TurnControl::start(state, websocket, self.pending_request.take());
+        let (control, mut monitor) = super::control::TurnControl::start(
+            state,
+            websocket,
+            std::mem::take(&mut self.pending_request),
+        );
         let checked = legacy_policy(state)
             .check_outbound(
                 route,
@@ -247,23 +250,16 @@ impl NativeSession {
             let mut replay_allowed = true;
             let mut connection_expired = false;
             loop {
-                let message = match next_message(
-                    state,
-                    client,
-                    websocket.inner,
-                    pending_request.is_none(),
-                    &mut idle_deadline,
-                )
-                .await
-                {
-                    Ok(Some(message)) => message,
-                    Ok(None) => break,
-                    Err(error) => {
-                        websocket.observation.native_continuation().transport_error =
-                            Some(error.to_string());
-                        break;
-                    }
-                };
+                let message =
+                    match next_message(state, client, websocket.inner, &mut idle_deadline).await {
+                        Ok(Some(message)) => message,
+                        Ok(None) => break,
+                        Err(error) => {
+                            websocket.observation.native_continuation().transport_error =
+                                Some(error.to_string());
+                            break;
+                        }
+                    };
                 websocket.observation.native_continuation().traffic(
                     traffic_before,
                     client.traffic(),
@@ -279,12 +275,13 @@ impl NativeSession {
                         usage.drained();
                         return NativeTurnResult::Closed;
                     }
-                    Message::Downstream(text) => {
-                        if serde_json::from_str::<Value>(&text)
+                    Message::Downstream(request) => {
+                        let ClientRequest(text, _) = &request;
+                        if serde_json::from_str::<Value>(text)
                             .ok()
                             .is_some_and(|value| value["type"] == "response.interrupt")
                         {
-                            if let Err(error) = client.send_text(&text).await {
+                            if let Err(error) = client.send_text(text).await {
                                 websocket.observation.native_continuation().transport_error =
                                     Some(error.to_string());
                                 break;
@@ -293,8 +290,9 @@ impl NativeSession {
                                 "type":"response.interrupt", "forwarded":true,
                                 "request_id":crate::services::observation::request::request_id(request_headers)
                             }));
-                        } else {
-                            *pending_request = Some(text);
+                        } else if !pending_request.push(request, websocket.inner).await {
+                            usage.disconnected();
+                            return NativeTurnResult::Closed;
                         }
                         continue;
                     }
@@ -462,7 +460,7 @@ const UPSTREAM_IDLE: Duration = Duration::from_secs(300);
 
 enum Message {
     Upstream(Value),
-    Downstream(String),
+    Downstream(ClientRequest),
     DownstreamClosed,
     ServerDraining,
 }
@@ -471,7 +469,6 @@ async fn next_message(
     state: &ServerState,
     client: &mut AsyncClientWebSocket,
     downstream: &Downstream,
-    read_downstream: bool,
     idle_deadline: &mut Instant,
 ) -> io::Result<Option<Message>> {
     loop {
@@ -482,7 +479,7 @@ async fn next_message(
                 return Ok(Some(Message::ServerDraining));
             }
             _ = tokio::time::sleep_until(*idle_deadline) => return Err(io::ErrorKind::TimedOut.into()),
-            event = downstream.read(), if read_downstream => {
+            event = downstream.read() => {
                 match downstream.finish_read(event).await {
                     DownstreamEvent::Text(text) => return Ok(Some(Message::Downstream(text))),
                     DownstreamEvent::Control => {}

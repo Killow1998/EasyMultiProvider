@@ -3,6 +3,7 @@ use emp_transport::{
     WebSocketReader, WebSocketWriter, split_websocket,
 };
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
@@ -21,9 +22,44 @@ pub(super) struct Downstream {
 }
 
 pub(super) enum DownstreamEvent {
-    Text(String),
+    Text(ClientRequest),
     Control,
     Closed,
+}
+
+pub(super) struct ClientRequest(pub(super) String, pub(super) Option<RequestBudget>);
+
+#[derive(Default)]
+pub(super) struct PendingTurns {
+    turns: VecDeque<ClientRequest>,
+    bytes: usize,
+}
+
+impl ClientRequest {
+    fn queued_bytes(&self) -> usize {
+        self.0.capacity() + std::mem::size_of::<Self>()
+    }
+}
+
+impl PendingTurns {
+    pub(super) fn pop(&mut self) -> Option<ClientRequest> {
+        let next = self.turns.pop_front()?;
+        self.bytes -= next.queued_bytes();
+        Some(next)
+    }
+
+    pub(super) async fn push(&mut self, request: ClientRequest, socket: &Downstream) -> bool {
+        let bytes = self.bytes + request.queued_bytes();
+        if !self.turns.is_empty() && bytes > MAX_RESPONSES_WEBSOCKET_BYTES {
+            socket
+                .close(1013, "pending websocket requests exceed capacity")
+                .await;
+            return false;
+        }
+        self.bytes = bytes;
+        self.turns.push_back(request);
+        true
+    }
 }
 
 impl Downstream {
@@ -60,7 +96,10 @@ impl Downstream {
         event: Result<WebSocketEvent, WebSocketError>,
     ) -> DownstreamEvent {
         match event {
-            Ok(WebSocketEvent::Text(text)) => DownstreamEvent::Text(text),
+            Ok(WebSocketEvent::Text(text)) => DownstreamEvent::Text(ClientRequest(
+                text,
+                self.reader.lock().await.take_request_budget(),
+            )),
             Ok(WebSocketEvent::Ping(payload)) => {
                 if self.writer.send_pong(&payload).await.is_ok() {
                     DownstreamEvent::Control
@@ -79,10 +118,6 @@ impl Downstream {
                 DownstreamEvent::Closed
             }
         }
-    }
-
-    pub(super) async fn take_request_budget(&self) -> Option<RequestBudget> {
-        self.reader.lock().await.take_request_budget()
     }
 
     pub(super) async fn send_json(&self, event: &Value) -> Result<(), WebSocketError> {

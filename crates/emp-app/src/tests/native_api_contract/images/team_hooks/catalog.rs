@@ -401,6 +401,15 @@ fn catalog_projection_collects_empty_and_rejected_modules_before_team() {
 
 #[test]
 fn selection_rebuilds_after_a_newer_catalog_publication() {
+    model_selection_with_publication_conflicts(1);
+}
+
+#[test]
+fn selection_returns_conflict_after_three_newer_catalog_publications() {
+    model_selection_with_publication_conflicts(3);
+}
+
+fn model_selection_with_publication_conflicts(conflicts: usize) {
     let upstream = OneShotUpstream::serve(1, |stream| {
         let body = br#"{"data":[{"id":"new"}]}"#;
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
@@ -422,7 +431,7 @@ fn selection_rebuilds_after_a_newer_catalog_publication() {
         };
         if request["method"] == HookPhase::ProjectCatalog.method()
             && contains(&request["params"]["input"]["entries"], "id", "provider/new")
-            && builds_for_hook.fetch_add(1, Ordering::AcqRel) == 0
+            && builds_for_hook.fetch_add(1, Ordering::AcqRel) < conflicts
         {
             entered.send(()).unwrap();
             released
@@ -445,28 +454,42 @@ fn selection_rebuilds_after_a_newer_catalog_publication() {
         &[&session_header(&server)],
     );
     assert_eq!(upstream.observed().0, "/v1/models");
-    waiting
-        .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
-        .unwrap();
-    revoked.store(true, Ordering::Release);
-    assert!(!contains(
-        &published_catalog(&server)["models"],
-        "slug",
-        SHARED_MODEL
-    ));
-    release.send(()).unwrap();
+    for _ in 0..conflicts {
+        waiting
+            .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
+            .unwrap();
+        revoked.store(true, Ordering::Release);
+        assert!(!contains(
+            &published_catalog(&server)["models"],
+            "slug",
+            SHARED_MODEL
+        ));
+        release.send(()).unwrap();
+    }
     let wire = complete_response(&mut response);
-    assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
-    let saved: Value = serde_json::from_slice(
-        &std::fs::read(parsed_body(&wire)["catalog_path"].as_str().unwrap()).unwrap(),
-    )
-    .unwrap();
-    assert!(
-        contains(&saved["models"], "slug", "Friendly/new"),
-        "{saved}"
-    );
-    assert!(!contains(&saved["models"], "slug", SHARED_MODEL), "{saved}");
-    assert_eq!(builds.load(Ordering::Acquire), 2);
+    if conflicts == 3 {
+        assert!(wire.starts_with("HTTP/1.1 409"), "{wire}");
+        assert_eq!(builds.load(Ordering::Acquire), 3);
+        assert!(!contains(
+            &published_catalog(&server)["models"],
+            "slug",
+            "Friendly/new"
+        ));
+        let config = server.state.backend.configuration.snapshot().unwrap();
+        assert!(!contains(&config["models"], "id", "provider/new"));
+    } else {
+        assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+        let saved: Value = serde_json::from_slice(
+            &std::fs::read(parsed_body(&wire)["catalog_path"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            contains(&saved["models"], "slug", "Friendly/new"),
+            "{saved}"
+        );
+        assert!(!contains(&saved["models"], "slug", SHARED_MODEL), "{saved}");
+        assert_eq!(builds.load(Ordering::Acquire), 2);
+    }
     server.shutdown().unwrap();
     drop(team);
 }
@@ -569,6 +592,27 @@ fn catalog_projection_cannot_claim_a_services_historical_alias() {
     drop(team);
 }
 
+#[test]
+fn catalog_projection_cannot_claim_an_aero_workflows_historical_alias() {
+    let (root, server) = image_server_with(
+        "http://127.0.0.1:1",
+        "missing-test-codex",
+        |_, config| {
+            configure(config);
+            config["aero_profiles"] = json!([{"id":FAMILY,"name":"current",
+                "route_names":["aero/previous"], "planner":{"model":MODEL},"executor":{"model":MODEL}}]);
+        },
+    );
+    let before = plain_catalog(&server);
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), |_| {
+        Ok(claim(
+            json!({"hide":[],"add":[addition(CONTRIBUTED, "team"),addition("aero/previous", "team")]}),
+        ))
+    });
+    assert_eq!(plain_catalog(&server), before);
+    server.shutdown().unwrap();
+    drop(team);
+}
 #[test]
 fn unsupported_catalog_addition_is_absent_from_all_views_and_etag() {
     let (root, server) =

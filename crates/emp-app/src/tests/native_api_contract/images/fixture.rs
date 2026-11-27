@@ -153,6 +153,15 @@ pub(super) fn image_server_with(
     binary: &str,
     configure: impl FnOnce(&Path, &mut Value),
 ) -> (TempDir, ServerHandle) {
+    image_server_with_client(base_url, binary, None, configure)
+}
+
+pub(super) fn image_server_with_client(
+    base_url: &str,
+    binary: &str,
+    client: Option<emp_transport::HttpClient>,
+    configure: impl FnOnce(&Path, &mut Value),
+) -> (TempDir, ServerHandle) {
     let directory = emp_test_support::fixture_dir().unwrap();
     let root = crate::tests::credential_root(&directory);
     let config_path = root.join("config.json");
@@ -182,13 +191,19 @@ pub(super) fn image_server_with(
         config["accounts"][index]["auth_file"] = json!(path);
     }
     std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let server = ServerHandle::start_with_config_options(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        0,
-        &config_path,
-        binary,
-        home.join("auth.json"),
-    )
+    let host = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let auth = home.join("auth.json");
+    let server = match client {
+        Some(client) => ServerHandle::start_with_config_options_and_http_client(
+            host,
+            0,
+            &config_path,
+            binary,
+            auth,
+            client,
+        ),
+        None => ServerHandle::start_with_config_options(host, 0, &config_path, binary, auth),
+    }
     .unwrap();
     for account in config["accounts"].as_array().unwrap() {
         let id = account["id"].as_str().unwrap();

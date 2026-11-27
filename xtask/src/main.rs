@@ -31,6 +31,7 @@ commands:
   module-e2e [--skip-aero]          build real modules and run ignored module journeys
   cross-check [windows|macos]      clippy the workspace for Windows and macOS from Linux
   loc BASE HEAD [--subtract-merge COMMIT]... [--prefix PATH]...
+  core-budget --base REV [--head REV]
   server-bench --bin PATH [--label NAME] [--out JSON]
   server-bench --compare BASELINE.json CANDIDATE.json
   package-smoke                    run update/install smoke tests against artifacts/
@@ -48,6 +49,7 @@ fn main() -> ExitCode {
         Some("module-e2e") => module_e2e::run(rest),
         Some("cross-check") => cross_check::run(rest),
         Some("loc") => loc::run(rest),
+        Some("core-budget") => loc::core_budget(rest),
         Some("server-bench") => server_bench::run(rest),
         Some("package-smoke") => smoke::run(rest),
         Some("validate-release") => release::validate_command(rest),

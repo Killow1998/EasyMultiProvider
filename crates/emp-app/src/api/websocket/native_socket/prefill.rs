@@ -1,6 +1,7 @@
 //! Establish large native context using generation-free, connection-local turns.
 //! Never split an input item, break a tool pair, or replay a generated turn.
 use super::super::ObservedWebSocket;
+use super::super::socket::{ClientRequest, PendingTurns};
 use super::errors::native_stream_error_value_for_route;
 use super::{Message, next_message};
 use crate::services::observation::continuation::ContinuationReason;
@@ -30,7 +31,7 @@ impl Prefill<'_> {
         client: &mut AsyncClientWebSocket,
         idle_deadline: &mut tokio::time::Instant,
         websocket: &mut ObservedWebSocket<'_>,
-        pending_request: &mut Option<String>,
+        pending_request: &mut PendingTurns,
     ) -> Result<Value, PrefillError> {
         let count = self.chunks.len();
         let mut previous = None;
@@ -55,30 +56,27 @@ impl Prefill<'_> {
                 .map_err(|error| PrefillError::Transport(std::io::Error::other(error)))?;
             websocket.observation.native_prefill_sent(bytes);
             loop {
-                let message = next_message(
-                    state,
-                    client,
-                    websocket.inner,
-                    pending_request.is_none(),
-                    idle_deadline,
-                )
-                .await
-                .map_err(PrefillError::Transport)?
-                .ok_or_else(|| PrefillError::Transport(std::io::ErrorKind::UnexpectedEof.into()))?;
+                let message = next_message(state, client, websocket.inner, idle_deadline)
+                    .await
+                    .map_err(PrefillError::Transport)?
+                    .ok_or_else(|| {
+                        PrefillError::Transport(std::io::ErrorKind::UnexpectedEof.into())
+                    })?;
                 let event = match message {
                     Message::Upstream(event) => event,
                     Message::DownstreamClosed => return Err(PrefillError::Disconnected),
                     Message::ServerDraining => return Err(PrefillError::Draining),
-                    Message::Downstream(text) => {
-                        if serde_json::from_str::<Value>(&text)
+                    Message::Downstream(request) => {
+                        let ClientRequest(text, _) = &request;
+                        if serde_json::from_str::<Value>(text)
                             .ok()
                             .is_some_and(|value| value["type"] == "response.interrupt")
                         {
-                            client.send_text(&text).await.map_err(|error| {
+                            client.send_text(text).await.map_err(|error| {
                                 PrefillError::Transport(std::io::Error::other(error))
                             })?;
-                        } else {
-                            *pending_request = Some(text);
+                        } else if !pending_request.push(request, websocket.inner).await {
+                            return Err(PrefillError::Disconnected);
                         }
                         continue;
                     }

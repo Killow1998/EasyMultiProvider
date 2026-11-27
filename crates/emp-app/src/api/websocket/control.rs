@@ -1,6 +1,5 @@
 //! Framed control ownership while a turn uses HTTP or the single-step CLI.
-//! One bounded next request is retained; cancellation reuses the I/O race.
-use super::socket::{Downstream, DownstreamEvent};
+use super::socket::{ClientRequest, Downstream, DownstreamEvent, PendingTurns};
 use super::{ObservedWebSocket, TurnResult};
 use crate::app::ServerState;
 use crate::services::disconnect::{DisconnectMonitor, DisconnectReason};
@@ -61,18 +60,22 @@ impl Control {
     }
 }
 
-type PendingTurn = (Option<String>, Option<oneshot::Sender<DisconnectReason>>);
+type ReaderResult = (
+    PendingTurns,
+    bool,
+    Option<oneshot::Sender<DisconnectReason>>,
+);
 
 pub(super) struct TurnControl {
     stop: oneshot::Sender<()>,
-    worker: JoinSet<PendingTurn>,
+    worker: JoinSet<ReaderResult>,
 }
 
 impl TurnControl {
     pub(super) fn start(
         state: &Arc<ServerState>,
         websocket: &mut ObservedWebSocket<'_>,
-        mut pending: Option<String>,
+        mut pending: PendingTurns,
     ) -> (Self, DisconnectMonitor) {
         let control = Arc::new(Control {
             previous_id: websocket.last_response_id.clone(),
@@ -93,32 +96,30 @@ impl TurnControl {
         let (stop, mut stopped) = oneshot::channel::<()>();
         let mut worker = JoinSet::new();
         worker.spawn(async move {
-            let mut sender = Some(sender);
-            loop {
+            let reason = loop {
                 let event = tokio::select! {
                     biased;
-                    _ = &mut stopped => break,
+                    _ = &mut stopped => break None,
                     _ = super::wait_for_drain(&state) => {
                         reader.close(1001, "EMP connection is draining").await;
-                        let _ = sender.take().unwrap().send(DisconnectReason::Draining);
-                        break;
+                        break Some(DisconnectReason::Draining);
                     }
-                    event = reader.read(), if pending.is_none() => event,
+                    event = reader.read() => event,
                 };
-                let text = match reader.finish_read(event).await {
-                    DownstreamEvent::Text(text) => text,
+                let request = match reader.finish_read(event).await {
+                    DownstreamEvent::Text(request) => request,
                     DownstreamEvent::Control => continue,
-                    DownstreamEvent::Closed => {
-                        let _ = sender.take().unwrap().send(DisconnectReason::Client);
-                        break;
-                    }
+                    DownstreamEvent::Closed => break Some(DisconnectReason::Client),
                 };
-                let value = serde_json::from_str::<Value>(&text).ok();
+                let ClientRequest(text, _) = &request;
+                let value = serde_json::from_str::<Value>(text).ok();
                 if value
                     .as_ref()
                     .is_none_or(|value| value["type"] != "response.interrupt")
                 {
-                    pending = Some(text);
+                    if !pending.push(request, &reader).await {
+                        break Some(DisconnectReason::Client);
+                    }
                     state.lifecycle.test_hooks.websocket_turn_queued();
                     continue;
                 }
@@ -159,11 +160,16 @@ impl TurnControl {
                     ))
                     .await;
                 } else if valid && !terminal {
-                    let _ = sender.take().unwrap().send(DisconnectReason::Interrupted);
-                    break;
+                    break Some(DisconnectReason::Interrupted);
                 }
+            };
+            if let Some(reason) = reason {
+                let closed = !matches!(reason, DisconnectReason::Interrupted);
+                let _ = sender.send(reason);
+                (pending, closed, None)
+            } else {
+                (pending, false, Some(sender))
             }
-            (pending, sender)
         });
         websocket.control = Some(control);
         (Self { stop, worker }, monitor)
@@ -172,7 +178,7 @@ impl TurnControl {
     pub(super) async fn finish_access(
         self,
         websocket: &mut ObservedWebSocket<'_>,
-        pending_request: &mut Option<String>,
+        pending_request: &mut PendingTurns,
         monitor: &DisconnectMonitor,
     ) -> TurnResult {
         let result = if monitor.is_disconnected() && !monitor.is_interrupted() {
@@ -186,11 +192,11 @@ impl TurnControl {
     pub(super) async fn finish(
         mut self,
         websocket: &mut ObservedWebSocket<'_>,
-        pending_request: &mut Option<String>,
+        pending_request: &mut PendingTurns,
         result: TurnResult,
     ) -> TurnResult {
         drop(self.stop);
-        let (pending, _sender) = self
+        let (pending, closed, _sender) = self
             .worker
             .join_next()
             .await
@@ -198,7 +204,9 @@ impl TurnControl {
             .expect("websocket control reader");
         *pending_request = pending;
         let control = websocket.control.as_ref().expect("websocket turn control");
-        let result = if let Some(event) = control.incomplete().await {
+        let result = if closed {
+            TurnResult::Closed
+        } else if let Some(event) = control.incomplete().await {
             if websocket.send_json(&event).await.is_ok() {
                 TurnResult::Finished
             } else {

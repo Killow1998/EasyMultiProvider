@@ -2146,7 +2146,7 @@ fn assert_captured_api2_budget(images: bool) {
             assert!(attributed["scope"].is_string() && attributed["share"].is_string());
             assert!(
                 policy
-                    .usage_scope(&shared, &policy.call_hooks(None))
+                    .usage_scope(&shared, &policy.call_hooks(None, None))
                     .is_none()
             );
         })

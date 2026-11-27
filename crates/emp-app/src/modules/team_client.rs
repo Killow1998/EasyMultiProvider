@@ -5,10 +5,7 @@ use super::{
 };
 use crate::{
     app::ServerState,
-    server::{
-        connection::{ForwardCancellation, ForwardSignal},
-        http::error::{EntryError, JsonReply},
-    },
+    server::http::error::{EntryError, JsonReply},
 };
 use emp_modules::{
     handshake::{OPERATION_HEADER, ROUTE_ID_HEADER},
@@ -70,11 +67,7 @@ impl TeamClient {
             let operation = admissions
                 .operations
                 .get_mut(&key)
-                .filter(|operation| {
-                    !operation.started
-                        && operation.command == command
-                        && operation.forwarding.cause().is_none()
-                })
+                .filter(|operation| !operation.started && operation.command == command)
                 .ok_or_else(|| Failure(503, "workspace_timeout".into()))?;
             operation.started = true;
             return Ok(key);
@@ -108,7 +101,10 @@ impl Admissions {
                     .callbacks
                     .get(key)
                     .is_some_and(|scope| scope.allows(method))
-                    || self.operations.get(key).is_some_and(|op| op.started) =>
+                    || self
+                        .operations
+                        .get(key)
+                        .is_some_and(|operation| operation.started) =>
             {
                 Ok(active)
             }
@@ -121,7 +117,6 @@ impl Admissions {
 struct ManagementOperation {
     command: String,
     started: bool,
-    forwarding: ForwardSignal,
     selection: Option<Result<PublishSelection>>,
 }
 
@@ -144,8 +139,7 @@ pub(crate) fn uses_team_routes(active: &ActiveModule) -> bool {
 }
 
 pub(crate) fn dispatching(active: &ActiveModule) -> bool {
-    active.id.as_ref() != TEAM
-        || (!active.team_client.admissions().stopping && !*active.disconnected.borrow())
+    active.id.as_ref() != TEAM || active.team_client.admit(None, STATE_READ).is_ok()
 }
 
 pub(crate) fn activate(state: &ServerState, active: &ActiveModule) -> Result<()> {
@@ -236,16 +230,15 @@ struct Operation<'a> {
 
 impl Operation<'_> {
     fn started_or_cancel(&self) -> bool {
-        let admissions = self.client.admissions();
-        let Some(operation) = admissions.operations.get(&self.key) else {
-            return false;
-        };
-        if operation.started {
+        let mut admissions = self.client.admissions();
+        if admissions
+            .operations
+            .get(&self.key)
+            .is_some_and(|operation| operation.started)
+        {
             return true;
         }
-        operation
-            .forwarding
-            .cancel(ForwardCancellation::ResponseTimeout);
+        admissions.operations.remove(&self.key);
         false
     }
 }
@@ -311,7 +304,6 @@ pub(in crate::modules) fn request(
             ManagementOperation {
                 command: command.into(),
                 started: false,
-                forwarding: ForwardSignal::open(),
                 selection,
             },
         );

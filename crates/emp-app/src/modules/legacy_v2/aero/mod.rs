@@ -156,7 +156,7 @@ fn route_name(profile: &Value) -> String {
     )
 }
 
-fn profile<'a>(config: &'a Value, model: &str) -> Option<&'a Value> {
+pub(in crate::modules) fn profile<'a>(config: &'a Value, model: &str) -> Option<&'a Value> {
     let matches =
         |route: &str| route == model || emp_state::config::client_model_id(route).as_ref() == model;
     let profile = config["aero_profiles"].as_array()?.iter().find(|profile| {

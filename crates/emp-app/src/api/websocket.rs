@@ -28,7 +28,7 @@ mod control;
 mod http_stream;
 mod native_socket;
 pub(crate) mod socket;
-use socket::{Downstream, DownstreamEvent};
+use socket::{ClientRequest, Downstream, DownstreamEvent};
 
 use native_socket::{NativeSession, NativeTurnResult, native_stream_error_value};
 
@@ -236,7 +236,7 @@ async fn responses_turns(
     let mut last_response_id = None;
     let incoming = request.incoming();
     loop {
-        let next = match native_session.pending_request.take() {
+        let next = match native_session.pending_request.pop() {
             Some(text) => Some(text),
             None => {
                 async {
@@ -261,10 +261,9 @@ async fn responses_turns(
                 .await
             }
         };
-        let Some(text) = next else {
+        let Some(ClientRequest(text, _request_budget)) = next else {
             return;
         };
-        let _request_budget = websocket.take_request_budget().await;
         if request
             .source
             .and_then(|source| source.caller.as_ref())
@@ -402,7 +401,11 @@ async fn responses_turns(
             }
             request_body["stream"] = Value::Bool(true);
             let request_headers = websocket.observation.headers(incoming.clone());
-            let (control, mut monitor) = control::TurnControl::start(state, &mut websocket, None);
+            let (control, mut monitor) = control::TurnControl::start(
+                state,
+                &mut websocket,
+                std::mem::take(&mut native_session.pending_request),
+            );
             let mut source = request.source.expect("authorized WebSocket caller").clone();
             source.aero_lease = Some(crate::modules::identity::CallLease {
                 connection: permit.clone(),
@@ -443,21 +446,23 @@ async fn responses_turns(
             }
             continue;
         }
-        let (control, mut preparation) = control::TurnControl::start(state, &mut websocket, None);
+        let (control, mut preparation) = control::TurnControl::start(
+            state,
+            &mut websocket,
+            std::mem::take(&mut native_session.pending_request),
+        );
         let route_headers = websocket.observation.headers(incoming.clone());
-        let (hooks, resolved) = block_in_place(|| {
-            let hooks = crate::modules::legacy_policy(state).call_hooks_for(&route_headers);
+        let resolved = block_in_place(|| {
             let mut cancel =
                 crate::server::disconnect::UpstreamCancel::WebSocketPeer(&mut preparation);
-            let resolved = workflow::resolve(
+            workflow::resolve(
                 state,
                 request_body,
                 RequestOperation::Responses,
-                crate::modules::AccessContext::new(&route_headers, Some(&mut cancel))
-                    .with_hooks(&hooks),
+                (&route_headers, Some(&mut cancel)),
+                None,
                 websocket.observation,
-            );
-            (hooks, resolved)
+            )
         });
         if matches!(
             control
@@ -478,6 +483,7 @@ async fn responses_turns(
             config,
             route,
             body: request_body,
+            hooks,
         } = match resolved {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -607,7 +613,7 @@ async fn responses_turns(
         let (control, mut monitor) = control::TurnControl::start(
             state,
             &mut websocket,
-            native_session.pending_request.take(),
+            std::mem::take(&mut native_session.pending_request),
         );
         let result = if crate::services::claude_cli::selected(&turn.route) {
             claude::serve(
