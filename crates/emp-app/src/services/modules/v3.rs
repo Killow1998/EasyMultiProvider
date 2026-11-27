@@ -3,6 +3,7 @@ use crate::modules::{
     CallbackHost, host,
     process::{ModuleProcess, StartError as ProcessStartError},
     registry::{ActiveModule, ModuleRegistry},
+    team_client,
 };
 use std::{
     io,
@@ -88,6 +89,13 @@ impl V3Host {
                 self.key_len,
             )
         });
+        if let Some(Ok(active)) = candidate.as_ref()
+            && let Some(state) = registry.host_state.get().and_then(std::sync::Weak::upgrade)
+            && team_client::activate(&state, active).is_err()
+        {
+            let _ = self.runtime.block_on(process.stop());
+            return Err(StartError::Candidate("incompatible_module"));
+        }
         let mut process = Some(process);
         let result = match candidate {
             Some(Ok(active)) => registry

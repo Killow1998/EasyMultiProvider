@@ -114,6 +114,10 @@ fn module_fixture() {
         descendant.wait().unwrap();
         return;
     }
+    if mode == "team-api3" {
+        emp_mod_team_api3::run(BufReader::new(io::stdin()), output).unwrap();
+        return;
+    }
     if mode == "team-host" {
         registry::team_host::child(output);
         return;

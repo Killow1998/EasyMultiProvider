@@ -153,7 +153,7 @@ fn save(view: &Value, token: &str) -> Value {
     json!({"expected_revision":view["revision"],"profile":profile})
 }
 
-fn payload(account: &str) -> SharePayload {
+pub(super) fn payload(account: &str) -> SharePayload {
     payload_until(account, 4_102_444_800)
 }
 

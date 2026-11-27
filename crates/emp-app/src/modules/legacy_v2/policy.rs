@@ -531,7 +531,11 @@ impl<'state> LegacyPolicy<'state> {
 
     #[cfg(windows)]
     pub(crate) fn take_desktop_notice(&self) -> Option<(String, String)> {
-        self.0.backend.team.0.take_desktop_notice()
+        if let Some(active) = crate::modules::team_client::active(self.0) {
+            crate::modules::team_client::take_notice(&active)
+        } else {
+            self.0.backend.team.0.take_desktop_notice()
+        }
     }
 
     pub(crate) fn migration_restricted(&self) -> bool {

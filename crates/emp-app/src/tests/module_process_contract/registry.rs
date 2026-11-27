@@ -23,6 +23,9 @@ use std::{io::Write, path::Path, sync::Mutex, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
+const TEAM_MODULE: emp_modules::Module = emp_modules::Module::Team;
+
+mod team_client;
 pub(super) mod team_host;
 
 const PREFIX: &str = "/api/module-runtime/fixture-module";

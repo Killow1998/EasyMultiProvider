@@ -7,6 +7,15 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 
+impl ServerHandle {
+    #[cfg(unix)]
+    pub(crate) fn has_worker(&self, name: &str) -> bool {
+        self.workers
+            .iter()
+            .any(|worker| worker.thread().name() == Some(name))
+    }
+}
+
 #[test]
 fn first_journal_part_starts_with_buffered_events_in_order() {
     let directory = emp_test_support::fixture_dir().unwrap();

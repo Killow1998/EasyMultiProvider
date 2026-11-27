@@ -6,6 +6,7 @@ mod content_encoding;
 mod failure;
 mod http_client;
 mod http_policy;
+pub mod lan_datagram;
 mod system_memory;
 mod system_proxy;
 mod websocket;
@@ -36,6 +37,16 @@ pub use websocket::{
     MAX_RESPONSES_WEBSOCKET_BYTES, WebSocketError, WebSocketEvent, WebSocketReader,
     WebSocketTraffic, WebSocketWriter, split_websocket, websocket_accept,
 };
+
+pub async fn bind_loopback() -> std::io::Result<(tokio::net::TcpListener, std::num::NonZeroU16)> {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = listener
+        .local_addr()?
+        .port()
+        .try_into()
+        .expect("bound loopback port");
+    Ok((listener, port))
+}
 
 pub const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
 

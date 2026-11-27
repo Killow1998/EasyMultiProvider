@@ -69,7 +69,7 @@ pub(super) fn entry(module: Module, v3: bool, has_panel: bool) -> Entry {
     Entry {
         copy_key,
         icon,
-        toolbar: toolbar.filter(|_| !v3),
+        toolbar: toolbar.filter(|_| !v3 || module == Module::Team && has_panel),
         factory: factory.filter(|_| !v3 || has_panel),
         model_editor: module == Module::Aero && !v3,
     }

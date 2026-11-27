@@ -1,30 +1,79 @@
 use crate::rules::{Denied, Profile, Session, administrator};
+use crate::{notices::Notices, protocol};
 use emp_modules::{
     peer::{CancellationToken, ErrorCode, PeerHandle, ResponseError},
     team_host::{
-        AckUsage, PendingBatch, PendingUsage, STATE_READ, USAGE_ACK, USAGE_PENDING,
-        VersionedProfile,
+        AckUsage, BudgetKind, BudgetStatuses, ClearSession, Endpoint, MAX_BACKUP_WIRE_BYTES,
+        Method, Operation, PendingBatch, PendingUsage, STATE_CLEAR, STATE_READ, USAGE_ACK,
+        USAGE_PENDING, USAGE_TAIL, VersionedProfile,
     },
 };
 use emp_transport::{HttpClient, HttpClientPolicy, HttpMethod, ProxyPolicy, TimeoutPolicy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{
+        Arc, Condvar, Mutex, RwLock, RwLockReadGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
-// One batch + budget-status fits; a longer backlog drains across checks (acked batches stay acked) and fails closed meanwhile.
-const _: () =
-    assert!(2 * IO_TIMEOUT.as_secs() < emp_modules::manifest::CHECK_ACCESS_CEILING.as_secs());
+const _: () = assert!(IO_TIMEOUT.as_secs() < emp_modules::manifest::CHECK_ACCESS_CEILING.as_secs());
 const HOST_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct Client {
     transport: HttpClient,
-    runtime: tokio::runtime::Runtime,
-    reports: Mutex<()>,
+    pub(super) runtime: tokio::runtime::Runtime,
+    reports: Reports,
+    pub(super) commands: Mutex<()>,
+    pub(super) announcement: Mutex<Option<tokio::task::AbortHandle>>,
+    pub(super) notices: std::sync::OnceLock<Notices>,
+    active: AtomicBool,
+    operations: RwLock<()>,
+    pub(super) ready: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct Reports {
+    state: Mutex<ReportState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct ReportState {
+    in_flight: bool,
+    checks: usize,
+}
+
+struct ReportPermit<'a>(&'a Reports);
+struct CheckPermit<'a>(&'a Reports);
+
+impl Drop for ReportPermit<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().expect("Team report state").in_flight = false;
+        self.0.changed.notify_all();
+    }
+}
+
+impl Drop for CheckPermit<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().expect("Team report state").checks -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+pub(super) type Failure = (u16, String);
+
+pub(super) fn versioned(peer: &PeerHandle) -> Result<VersionedProfile, ResponseError> {
+    host(peer, STATE_READ, ())
 }
 
 pub(super) fn profile(peer: &PeerHandle) -> Result<Profile, ResponseError> {
-    let raw: VersionedProfile = host(peer, STATE_READ, ())?;
+    let raw = versioned(peer)?;
     let mut profile: Profile = crate::decode(raw.profile)?;
     profile.device = raw.device;
     profile.scope_ref = raw.scope_ref;
@@ -32,63 +81,38 @@ pub(super) fn profile(peer: &PeerHandle) -> Result<Profile, ResponseError> {
     Ok(profile)
 }
 
-fn host<T: DeserializeOwned>(
+pub(super) fn host<T: DeserializeOwned>(
     peer: &PeerHandle,
     method: &str,
     params: impl Serialize,
 ) -> Result<T, ResponseError> {
     let reply = peer
         .call(method, json!(params), HOST_TIMEOUT)
-        .map_err(|error| crate::error(ErrorCode::InternalError, error))?;
+        .map_err(|error| match error {
+            emp_modules::peer::CallError::Remote(error) => error,
+            _ => crate::error(ErrorCode::InternalError, error),
+        })?;
     crate::decode(reply)
 }
 
-#[derive(Deserialize)]
-struct Budgets {
-    #[serde(flatten)]
-    daily: Budget,
-    weekly: Option<Budget>,
-}
-
-#[derive(Deserialize)]
-struct Budget {
-    #[serde(rename = "day")]
-    _day: i64,
-    used: Option<i64>,
-    limit: Option<i64>,
-    #[serde(default)]
-    kind: BudgetKind,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum BudgetKind {
-    #[default]
-    DailyUsd,
-    WeeklyUsd,
-}
-
-impl Budgets {
-    fn enforce(self) -> Result<(), Denied> {
-        let active = self.weekly.unwrap_or(self.daily);
-        if active
-            .limit
-            .is_some_and(|limit| active.used.unwrap_or(0) >= limit)
-        {
-            return Err(match active.kind {
-                BudgetKind::DailyUsd => Denied::DailyBudgetReached,
-                BudgetKind::WeeklyUsd => Denied::WeeklyBudgetReached,
-            });
-        }
-        Ok(())
+fn enforce_budget(budgets: BudgetStatuses) -> Result<(), Denied> {
+    let active = budgets.weekly.unwrap_or(budgets.daily);
+    if active
+        .limit
+        .is_some_and(|limit| active.used.unwrap_or(0) >= limit)
+    {
+        return Err(match active.kind {
+            BudgetKind::DailyUsd => Denied::DailyBudgetReached,
+            BudgetKind::WeeklyUsd => Denied::WeeklyBudgetReached,
+        });
     }
+    Ok(())
 }
 
 #[derive(Deserialize)]
 struct ReportReceipt {
     inserted: usize,
-    #[serde(rename = "budget")]
-    _budget: Budgets,
+    budget: BudgetStatuses,
 }
 
 impl Client {
@@ -102,8 +126,86 @@ impl Client {
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?,
-            reports: Mutex::default(),
+            reports: Reports::default(),
+            commands: Mutex::default(),
+            announcement: Mutex::default(),
+            notices: Default::default(),
+            active: AtomicBool::new(false),
+            operations: RwLock::default(),
+            ready: tokio::sync::Notify::new(),
         })
+    }
+
+    pub(super) fn enter(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        if !self.active.load(Ordering::Acquire) {
+            return None;
+        }
+        let permit = self.operations.read().expect("Team operations");
+        self.active.load(Ordering::Acquire).then_some(permit)
+    }
+
+    pub(super) fn activate(self: &Arc<Self>, peer: PeerHandle) -> io::Result<()> {
+        self.active.store(true, Ordering::Release);
+        let client = self.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("emp-team-usage".into())
+            .spawn(move || client.background(&peer))
+        {
+            self.active.store(false, Ordering::Release);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn drain(&self) {
+        self.active.store(false, Ordering::Release);
+        self.ready.notify_one();
+        let _permit = self.operations.write().expect("Team operations");
+        self.stop_discovery();
+    }
+
+    fn background(&self, peer: &PeerHandle) {
+        let mut next_budget = Instant::now();
+        self.runtime.block_on(self.ready.notified());
+        loop {
+            let Some(permit) = self.enter() else { return };
+            let cancel = CancellationToken::default();
+            if let Ok(profile) = profile(peer)
+                && let (Some(session), Some(scope)) = (profile.session, profile.scope_ref)
+            {
+                let flushed = self.report_batch(peer, &session, &scope, None, &cancel);
+                if flushed == Ok(true) {
+                    self.ready.notify_one();
+                }
+            }
+            if Instant::now() >= next_budget {
+                next_budget = Instant::now() + Duration::from_secs(60);
+                if let Ok(_command) = self.commands.try_lock()
+                    && let Ok(profile) = versioned(peer)
+                    && profile.profile["session"].is_object()
+                {
+                    let _ = self.refresh_status(peer, &profile);
+                }
+                if let Ok(profile) = profile(peer)
+                    && let Some(session) = profile.session
+                    && let Ok(status) =
+                        self.authenticated(peer, &session, Operation::BudgetStatus, None, &cancel)
+                {
+                    self.observe_budget(peer, &session, status);
+                    let _ = self.authenticated::<Value>(
+                        peer,
+                        &session,
+                        Operation::Heartbeat,
+                        None,
+                        &cancel,
+                    );
+                }
+            }
+            drop(permit);
+            self.runtime.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(15), self.ready.notified()).await;
+            });
+        }
     }
 
     pub(super) fn budget(
@@ -114,52 +216,107 @@ impl Client {
         cancel: &CancellationToken,
     ) -> Result<(), Denied> {
         let scope = scope.ok_or(Denied::BudgetUnavailable)?;
-        let reports = self.reports.lock().expect("serialize Team reports");
-        while !cancel.is_cancelled() {
+        self.reports.state.lock().expect("Team report state").checks += 1;
+        let check = CheckPermit(&self.reports);
+        let through: Option<String> = host(
+            peer,
+            USAGE_TAIL,
+            PendingUsage {
+                scope_ref: scope.into(),
+                through: None,
+            },
+        )
+        .map_err(|_| Denied::BudgetUnavailable)?;
+        if let Some(through) = through.as_deref() {
+            while !cancel.is_cancelled()
+                && self
+                    .report_batch(peer, session, scope, Some(through), cancel)
+                    .map_err(budget_failure)?
+            {}
+        }
+        drop(check);
+        self.authenticated(peer, session, Operation::BudgetStatus, None, cancel)
+            .map_err(budget_failure)
+            .and_then(enforce_budget)
+    }
+
+    fn report_batch(
+        &self,
+        peer: &PeerHandle,
+        session: &Session,
+        scope: &str,
+        through: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<bool, Failure> {
+        let mut state = self.reports.state.lock().expect("Team report state");
+        let events = loop {
+            if cancel.is_cancelled() {
+                return Err(failure(503, "workspace_timeout"));
+            }
+            if through.is_none() {
+                if !self.active.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                if state.checks > 0 {
+                    state = self.reports.changed.wait(state).expect("Team report state");
+                    continue;
+                }
+            }
             let PendingBatch { events } = host(
                 peer,
                 USAGE_PENDING,
                 PendingUsage {
                     scope_ref: scope.into(),
+                    through: through.map(str::to_owned),
                 },
             )
-            .map_err(|_| Denied::BudgetUnavailable)?;
+            .map_err(host_failure)?;
             if events.is_empty() {
-                break;
+                return Ok(false);
             }
-            let receipt: ReportReceipt = self
-                .send(session, "report", Some(json!({"events":events})), cancel)
-                .map_err(budget_failure)?;
-            if receipt.inserted > events.len() {
-                return Err(Denied::BudgetUnavailable);
+            if !state.in_flight {
+                state.in_flight = true;
+                break events;
             }
-            let event_ids = events
-                .iter()
-                .map(|event| {
-                    event["id"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .ok_or(Denied::BudgetUnavailable)
-                })
-                .collect::<Result<_, _>>()?;
-            host::<Value>(
-                peer,
-                USAGE_ACK,
-                AckUsage {
-                    scope_ref: scope.into(),
-                    event_ids,
-                },
-            )
-            .map_err(|_| Denied::BudgetUnavailable)?;
+            state = self.reports.changed.wait(state).expect("Team report state");
+        };
+        drop(state);
+        let _permit = ReportPermit(&self.reports);
+        let receipt: ReportReceipt = self.authenticated(
+            peer,
+            session,
+            Operation::Report,
+            Some(json!({"events":events})),
+            cancel,
+        )?;
+        if receipt.inserted > events.len() {
+            return Err(failure(502, "invalid_workspace_reply"));
         }
-        drop(reports);
-        self.send::<Budgets>(session, "budget-status", None, cancel)
-            .map_err(budget_failure)?
-            .enforce()
+        let event_ids = events
+            .iter()
+            .map(|event| {
+                event["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| failure(502, "invalid_workspace_reply"))
+            })
+            .collect::<Result<_, _>>()?;
+        host::<Value>(
+            peer,
+            USAGE_ACK,
+            AckUsage {
+                scope_ref: scope.into(),
+                event_ids,
+            },
+        )
+        .map_err(host_failure)?;
+        self.observe_budget(peer, session, receipt.budget);
+        Ok(true)
     }
 
     pub(super) fn reset(
         &self,
+        peer: &PeerHandle,
         session: &Session,
         id: &str,
         profile: &Profile,
@@ -167,9 +324,10 @@ impl Client {
     ) -> Result<(), Denied> {
         let record = &profile.imported[id];
         let reply: Value = self
-            .send(
+            .authenticated(
+                peer,
                 session,
-                "reset-authority",
+                Operation::ResetAuthority,
                 Some(json!({"share": record.share, "version": record.version})),
                 cancel,
             )
@@ -182,11 +340,12 @@ impl Client {
 
     pub(super) fn migration(
         &self,
+        peer: &PeerHandle,
         session: &Session,
         cancel: &CancellationToken,
     ) -> Result<(), Denied> {
         let identity: Value = self
-            .send(session, "status", None, cancel)
+            .authenticated(peer, session, Operation::Status, None, cancel)
             .map_err(|(status, code)| Denied::MigrationUnavailable(status, code))?;
         if identity["workspace"]["id"] != session.identity["workspace"]["id"]
             || identity["member"]["id"] != session.identity["member"]["id"]
@@ -201,57 +360,92 @@ impl Client {
             .ok_or(Denied::MigrationRequired)
     }
 
-    fn send<T: DeserializeOwned>(
+    pub(super) fn authenticated<T: DeserializeOwned>(
         &self,
+        peer: &PeerHandle,
         session: &Session,
-        path: &str,
+        operation: Operation,
         body: Option<Value>,
         cancel: &CancellationToken,
-    ) -> Result<T, (u16, String)> {
+    ) -> Result<T, Failure> {
+        let origin =
+            protocol::workspace_origin(&session.base).map_err(|code| failure(400, code))?;
+        let endpoint = protocol::endpoint(origin, operation);
+        self.send_authenticated(peer, session, &endpoint, body, cancel)
+    }
+
+    pub(super) fn send_authenticated<T: DeserializeOwned>(
+        &self,
+        peer: &PeerHandle,
+        session: &Session,
+        endpoint: &Endpoint,
+        body: Option<Value>,
+        cancel: &CancellationToken,
+    ) -> Result<T, Failure> {
+        let result = self.send(endpoint, Some(&session.token), body, cancel);
+        if result.as_ref().is_err_and(|(status, code)| {
+            *status == 401 && code == "workspace_authentication_required"
+        }) {
+            loop {
+                let profile = versioned(peer).map_err(host_failure)?;
+                match host::<Value>(
+                    peer,
+                    STATE_CLEAR,
+                    ClearSession {
+                        authorized_operation: None,
+                        expected_revision: profile.revision,
+                        token: session.token.clone(),
+                    },
+                ) {
+                    Ok(_) => break,
+                    Err(error) if error.message == "workspace_profile_revision_conflict" => {}
+                    Err(error) => return Err(host_failure(error)),
+                }
+            }
+        }
+        result
+    }
+
+    pub(super) fn send<T: DeserializeOwned>(
+        &self,
+        endpoint: &Endpoint,
+        token: Option<&str>,
+        body: Option<Value>,
+        cancel: &CancellationToken,
+    ) -> Result<T, Failure> {
         if cancel.is_cancelled() {
             return Err(failure(503, "workspace_timeout"));
         }
-        let base = if session.base.contains("://") {
-            session.base.clone()
-        } else {
-            format!("https://{}", session.base)
-        };
-        let mut url = url::Url::parse(&base).map_err(|_| failure(400, "invalid_team_url"))?;
-        if (url.scheme() != "https"
-            && !(url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))))
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || url.path() != "/"
-        {
-            return Err(failure(400, "invalid_team_url"));
+        let mut headers = BTreeMap::from([("Accept".into(), "application/json".into())]);
+        if let Some(token) = token {
+            headers.insert("Authorization".into(), format!("Bearer {token}"));
         }
-        url.set_path(&format!("/workspace/v1/{path}"));
-        let mut headers = BTreeMap::from([
-            ("Accept".into(), "application/json".into()),
-            ("Authorization".into(), format!("Bearer {}", session.token)),
-        ]);
-        let method = if body.is_some() {
-            headers.insert("Content-Type".into(), "application/json".into());
-            HttpMethod::Post
+        let method = match (&endpoint.method, &body) {
+            (Method::Get, None) => HttpMethod::Get,
+            (Method::Post, Some(_)) => {
+                headers.insert("Content-Type".into(), "application/json".into());
+                HttpMethod::Post
+            }
+            _ => return Err(failure(400, "invalid_module_reply")),
+        };
+        let (timeout, limit) = if endpoint.url.ends_with("/workspace/v1/backup") {
+            (Duration::from_secs(120), MAX_BACKUP_WIRE_BYTES)
         } else {
-            HttpMethod::Get
+            (IO_TIMEOUT, 16 * 1024 * 1024)
         };
         let cancelled = std::sync::Arc::new(tokio::sync::Notify::new());
         let signal = std::sync::Arc::clone(&cancelled);
         cancel.on_cancel(move || signal.notify_one());
         let (status, bytes) = self.runtime.block_on(async {
-            let request = tokio::time::timeout(IO_TIMEOUT, async {
+            let request = tokio::time::timeout(timeout, async {
                 let body = body.map(|value| serde_json::to_vec(&value).expect("workspace request"));
                 let response = self
                     .transport
-                    .open(method, url.as_str(), headers, body, false)
+                    .open(method, &endpoint.url, headers, body, false)
                     .await?;
                 let status = response.status();
                 response
-                    .read_limited(16 * 1024 * 1024)
+                    .read_limited(limit)
                     .await
                     .map(|bytes| (status, bytes))
             });
@@ -277,7 +471,14 @@ impl Client {
     }
 }
 
-fn failure(status: u16, code: &str) -> (u16, String) {
+pub(super) fn host_failure(error: ResponseError) -> Failure {
+    match u16::try_from(error.code) {
+        Ok(status @ 400..=599) => (status, error.message),
+        _ => failure(503, "workspace_local_storage_unavailable"),
+    }
+}
+
+pub(super) fn failure(status: u16, code: &str) -> (u16, String) {
     (status, code.into())
 }
 

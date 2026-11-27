@@ -17,6 +17,7 @@ pub mod process;
 pub mod registry;
 mod team;
 mod team_access;
+pub(crate) mod team_client;
 
 pub(crate) use aggregate::AggregateAvailability;
 pub(crate) use team_access::{

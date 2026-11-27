@@ -74,6 +74,7 @@ impl Imported {
 
 pub(super) type Result<T> = std::result::Result<T, Failure>;
 
+#[derive(Clone)]
 pub(crate) struct Failure(pub(in crate::modules) u16, pub(in crate::modules) String);
 
 impl Failure {
@@ -205,6 +206,10 @@ impl Profile {
 
     fn device_path(&self) -> PathBuf {
         self.path.with_file_name("team-device-id")
+    }
+
+    pub(super) fn usage_path(&self) -> PathBuf {
+        self.path.with_file_name("usage.sqlite3")
     }
 
     pub(super) fn budget_notices_path(&self) -> PathBuf {

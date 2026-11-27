@@ -30,6 +30,8 @@ mod implementation {
     impl ModuleHooks {
         pub(crate) fn before_aero_status(&self) {}
 
+        pub(crate) fn team_draining(&self) {}
+
         pub(crate) fn admit_team_host_call<T, E>(
             &self,
             _: &str,
@@ -294,6 +296,7 @@ mod implementation {
         pub(crate) fail_after_install_save: AtomicBool,
         pub(crate) fail_team_commit: AtomicBool,
         pub(crate) aero_slot_contended: Mutex<Option<oneshot::Sender<bool>>>,
+        pub(crate) team_drain_started: Mutex<Option<oneshot::Sender<()>>>,
         pub(crate) changes_contended: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) after_first_hook: Mutex<Option<OutputProbe>>,
         pub(crate) before_module_revoke: Mutex<Option<OutputProbe>>,
@@ -309,6 +312,12 @@ mod implementation {
     }
 
     impl ModuleHooks {
+        pub(crate) fn team_draining(&self) {
+            if let Some(started) = self.team_drain_started.lock().unwrap().take() {
+                let _ = started.send(());
+            }
+        }
+
         pub(crate) fn before_aero_status(&self) {
             take_probe(&self.before_aero_status);
         }

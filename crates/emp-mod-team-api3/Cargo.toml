@@ -13,8 +13,11 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+emp-files = { path = "../emp-files" }
 emp-modules = { path = "../emp-modules" }
 emp-transport = { path = "../emp-transport" }
+if-addrs = "=0.15.0"
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "sync", "time"] }

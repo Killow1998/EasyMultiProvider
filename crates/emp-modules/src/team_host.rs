@@ -2,6 +2,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const NATIVE_SHARE: &str = "subscription:@native";
+pub const ACTIVATE: &str = "team.activate";
+pub const DRAIN: &str = "team.drain";
+pub const TAKE_NOTICE: &str = "team.take_notice";
+pub const STATUS_ROUTE: &str = "team-status";
+pub const NOTICES_ROUTE: &str = "team-notices";
+pub const COMMAND_ROUTE: &str = "team-command";
+
+#[derive(Serialize, Deserialize)]
+pub struct ManagementCommand {
+    pub command: String,
+    pub body: Value,
+}
+pub const STATE_LOGIN: &str = "host.state.login";
+pub const STATE_CLEAR: &str = "host.state.clear";
+pub const STATE_LOGOUT: &str = "host.state.logout";
+pub const DISPLAY_NOTICE: &str = "host.team.display_notice";
+pub const USAGE_TAIL: &str = "host.usage.tail";
 pub const STATE_READ: &str = "host.state.read";
 pub const STATE_SAVE: &str = "host.state.save";
 pub const CREDENTIALS_APPLY: &str = "host.shared_credentials.apply";
@@ -12,12 +29,31 @@ pub const USAGE_READY: &str = "host.usage.ready";
 
 #[derive(Serialize, Deserialize)]
 pub struct VersionedProfile {
+    #[serde(default)]
+    pub english: bool,
     pub revision: String,
     pub config_revision: String,
     pub profile: Value,
     pub device: String,
     pub recovery_required: bool,
     pub scope_ref: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginState {
+    pub authorized_operation: String,
+    pub expected_revision: String,
+    pub session: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClearSession {
+    #[serde(default)]
+    pub authorized_operation: Option<String>,
+    pub expected_revision: String,
+    pub token: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -33,6 +69,8 @@ pub struct SharedCredentialsChange {
     pub expected_config: String,
     pub expected_profile: String,
     pub changes: Vec<SharedCredentialChange>,
+    #[serde(default)]
+    pub synchronize: bool,
     pub profile_update: ProfileUpdate,
 }
 
@@ -62,6 +100,14 @@ pub struct CommitReceipt {
     pub config_revision: String,
     pub profile_revision: String,
     pub catalog_published: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncCounts>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SyncCounts {
+    pub installed: usize,
+    pub skipped_native: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,6 +135,8 @@ pub enum ExportResult {
 #[serde(deny_unknown_fields)]
 pub struct PendingUsage {
     pub scope_ref: String,
+    #[serde(default)]
+    pub through: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -172,4 +220,107 @@ pub struct SharedService {
     pub payload: SharePayload,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+}
+
+pub const MAX_BACKUP_WIRE_BYTES: usize = 96 * 1024 * 1024;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Login,
+    Join,
+    JoinCode,
+    IssueInvite,
+    Status,
+    Members,
+    ListMembers,
+    MemberAccess,
+    RejectMember,
+    RemoveMember,
+    MemberTiers,
+    Budget,
+    WeeklyBudget,
+    BudgetStatus,
+    Profiles,
+    Profile,
+    ProfileVisibility,
+    Heartbeat,
+    Subscriptions,
+    SubscriptionReminder,
+    Shares,
+    Publish,
+    PublishVersion,
+    SharedServices,
+    ReviewService,
+    RemoveService,
+    ResetAuthority,
+    Usage,
+    UsageFiltered,
+    Report,
+    Overview,
+    Audit,
+    Handover,
+    Backup,
+    Logout,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Endpoint {
+    pub url: String,
+    pub method: Method,
+    pub announcement_origin: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Method {
+    Get,
+    Post,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetKind {
+    #[default]
+    DailyUsd,
+    WeeklyUsd,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct BudgetStatus {
+    pub day: i64,
+    pub used: Option<i64>,
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub kind: BudgetKind,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct BudgetStatuses {
+    #[serde(flatten)]
+    pub daily: BudgetStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly: Option<BudgetStatus>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct BudgetOccurrence {
+    pub day: i64,
+    pub reached: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct BudgetNotice {
+    pub day: i64,
+    pub reached: bool,
+    pub used: i64,
+    pub limit: i64,
+    pub title: String,
+    pub message: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct DiscoveredWorkspace {
+    pub base: String,
+    pub name: String,
 }

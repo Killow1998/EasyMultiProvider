@@ -3,14 +3,14 @@ use emp_modules::team_hooks::{
     AccountsSnapshot, CatalogProjection, CatalogSnapshot, CatalogSource, PublicError, RouteSource,
     UsageAttachment,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(super) struct Session {
     pub base: String,
     pub token: String,
@@ -22,8 +22,8 @@ pub(super) struct Imported {
     pub workspace: String,
     pub share: String,
     pub version: i64,
-    available: bool,
-    expires_at: Option<i64>,
+    pub(super) available: bool,
+    pub(super) expires_at: Option<i64>,
     account_identity: Option<String>,
 }
 

@@ -202,6 +202,25 @@ pub(in crate::modules) fn export(
     active: &ActiveModule,
     request: ExportRequest,
 ) -> Result<ExportResult> {
+    if matches!(request.selection, ExportSelection::Describe)
+        && crate::modules::team_client::authorized(
+            active,
+            &request.authorized_operation,
+            &["publish_source"],
+        )
+    {
+        return Ok(ExportResult::Description {
+            details: upload_details(state)?,
+        });
+    }
+    if let ExportSelection::Select { account_ref } = &request.selection
+        && let Some(selection) =
+            crate::modules::team_client::publish_selection(active, &request.authorized_operation)
+    {
+        return Ok(ExportResult::Selected {
+            payload: publish(state, Ok(account_ref.clone()), Some(&selection?))?,
+        });
+    }
     let selection = active
         .data_endpoint
         .as_ref()

@@ -207,6 +207,7 @@ pub struct ActiveModule {
     pub(super) has_plan: bool,
     pub panels: BTreeMap<String, Panel>,
     pub(crate) routes: BTreeMap<String, BTreeMap<String, HttpRoute>>,
+    pub(super) team_client: super::team_client::TeamClient,
 }
 
 struct InstalledV3 {
@@ -279,6 +280,7 @@ impl ActiveModule {
             has_plan,
             panels: BTreeMap::new(),
             routes: BTreeMap::new(),
+            team_client: Default::default(),
         };
         for contribution in contributions {
             match contribution {
@@ -438,6 +440,11 @@ impl ModuleRegistry {
     /// Blocks while the same ID is mid-handoff (a swap holds its slot until the old process
     /// exits); async callers go through `run_blocking`.
     pub fn get(&self, id: &str) -> Option<Arc<ActiveModule>> {
+        self.get_including_stopping(id)
+            .filter(|active| !super::team_client::stopping(active))
+    }
+
+    pub(super) fn get_including_stopping(&self, id: &str) -> Option<Arc<ActiveModule>> {
         let slot = self.slots.lock().expect("module registry").get(id)?.clone();
         match &slot.lock().expect("module runtime").runtime {
             Some(Runtime::V3(module)) => Some(module.clone()),
@@ -458,7 +465,11 @@ impl ModuleRegistry {
             .values()
             .filter_map(|slot| {
                 let module = match &slot.lock().expect("module runtime").runtime {
-                    Some(Runtime::V3(module)) if !module.hooks.is_empty() => module.clone(),
+                    Some(Runtime::V3(module))
+                        if !module.hooks.is_empty() && !super::team_client::stopping(module) =>
+                    {
+                        module.clone()
+                    }
                     _ => return None,
                 };
                 self.probes.after_first_hook();

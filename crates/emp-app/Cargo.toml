@@ -33,6 +33,7 @@ hmac = "0.12.1"
 hyper = { version = "=1.11.1", default-features = false, features = ["client", "http1", "server"] }
 hyper-util = { version = "=0.1.20", default-features = false, features = ["tokio", "service"] }
 if-addrs = "=0.15.0"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 libc = "0.2.189"
 polling = { version = "=3.11.0", default-features = false }
 portable-pty = { version = "=0.9.0", default-features = false }
@@ -66,10 +67,10 @@ emp-state = { path = "../emp-state", features = ["test-support"] }
 emp-mod-decision = { path = "../emp-mod-decision" }
 emp-mod-gateway = { path = "../emp-mod-gateway" }
 emp-mod-aggregate = { path = "../emp-mod-aggregate" }
+emp-mod-team-api3 = { path = "../emp-mod-team-api3" }
 flate2 = "1.1"
 rcgen = "0.14.10"
 ring = "=0.17.14"
-rusqlite = { version = "0.40.2", features = ["bundled"] }
 rustls = "0.23"
 tokio = { version = "1.53.1", features = ["test-util"] }
 zstd = "=0.13.3"

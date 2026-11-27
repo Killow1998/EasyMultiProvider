@@ -862,6 +862,7 @@ dependencies = [
  "emp-mod-aggregate",
  "emp-mod-decision",
  "emp-mod-gateway",
+ "emp-mod-team-api3",
  "emp-modules",
  "emp-protocol",
  "emp-router",
@@ -1071,8 +1072,11 @@ dependencies = [
 name = "emp-mod-team-api3"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "emp-files",
  "emp-modules",
  "emp-transport",
+ "if-addrs",
  "serde",
  "serde_json",
  "tokio",

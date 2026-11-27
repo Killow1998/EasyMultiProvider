@@ -5,20 +5,22 @@ use super::{
 use emp_modules::{
     peer::{CancellationToken, Handlers, ResponseError},
     team_host::{
-        AckUsage, CREDENTIALS_APPLY, CREDENTIALS_EXPORT, PendingBatch, PendingUsage, STATE_READ,
-        STATE_SAVE, USAGE_ACK, USAGE_PENDING, USAGE_READY,
+        AckUsage, CREDENTIALS_APPLY, CREDENTIALS_EXPORT, ClearSession, DISPLAY_NOTICE, LoginState,
+        PendingBatch, PendingUsage, STATE_CLEAR, STATE_LOGIN, STATE_LOGOUT, STATE_READ, STATE_SAVE,
+        USAGE_ACK, USAGE_PENDING, USAGE_READY, USAGE_TAIL,
     },
 };
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::sync::{Arc, OnceLock, Weak};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Weak};
 
 pub(crate) const TEAM: &str = "team";
 
 struct TeamHost {
     registry: Weak<ModuleRegistry>,
     generation: u64,
-    scope: OnceLock<Option<String>>,
     scope_ref: String,
 }
 
@@ -34,11 +36,15 @@ pub(crate) fn handlers(
     let host = Arc::new(TeamHost {
         registry: Arc::downgrade(registry),
         generation,
-        scope: OnceLock::new(),
         scope_ref: crate::util::random_hex(16).map_err(std::io::Error::other)?,
     });
     for method in [
         STATE_READ,
+        STATE_CLEAR,
+        STATE_LOGIN,
+        STATE_LOGOUT,
+        DISPLAY_NOTICE,
+        USAGE_TAIL,
         STATE_SAVE,
         CREDENTIALS_APPLY,
         CREDENTIALS_EXPORT,
@@ -81,7 +87,7 @@ impl TeamHost {
             .ok_or_else(inactive)?;
         let active = || {
             registry
-                .get(TEAM)
+                .get_including_stopping(TEAM)
                 .filter(|active| {
                     active.generation == self.generation && !*active.disconnected.borrow()
                 })
@@ -100,24 +106,92 @@ impl TeamHost {
             Ok(active)
         })?;
         let profile = state.backend.team.profile();
-        if self.scope.get().is_none() {
-            let _ = self.scope.set(profile.snapshot()?.scope());
-        }
         let ledger = &state.backend.usage.ledger;
         Ok(match method {
             STATE_READ => {
                 decode::<()>(params)?;
-                let scope_ref = self.current_scope(profile)?.map(|_| self.scope_ref.clone());
-                encode(profile.versioned(&state, scope_ref)?)
+                encode(profile.versioned(
+                    &state,
+                    |scope| scope.map(|scope| self.scope_reference(&scope)),
+                    &self.scope_ref,
+                )?)
+            }
+            STATE_LOGIN => {
+                let request: LoginState = decode(params)?;
+                if !super::team_client::authorized(
+                    &active,
+                    &request.authorized_operation,
+                    &["login"],
+                ) {
+                    return Err(Failure(403, "workspace_profile_scope_forbidden".into()));
+                }
+                profile.login(&state, request, &self.scope_ref)?;
+                Value::Null
+            }
+            STATE_CLEAR | STATE_LOGOUT => {
+                let request: ClearSession = decode(params)?;
+                let logout = method == STATE_LOGOUT;
+                if logout
+                    && !request
+                        .authorized_operation
+                        .as_deref()
+                        .is_some_and(|operation| {
+                            super::team_client::authorized(
+                                &active,
+                                operation,
+                                &["logout", "handover"],
+                            )
+                        })
+                {
+                    return Err(Failure(403, "workspace_profile_scope_forbidden".into()));
+                }
+                profile.clear_session(&state, request, logout)?;
+                Value::Null
+            }
+            DISPLAY_NOTICE => {
+                let (title, message): (String, String) = decode(params)?;
+                #[cfg(not(windows))]
+                crate::cli::desktop::notify_budget(&title, message);
+                #[cfg(windows)]
+                drop((title, message));
+                Value::Null
+            }
+            USAGE_TAIL => {
+                let request: PendingUsage = decode(params)?;
+                let scope = self.authorized_scope(profile, &request.scope_ref)?;
+                ledger
+                    .team_events(&scope)
+                    .map_err(|_| Failure::unavailable())?;
+                let tail = readonly_outbox(profile)?.query_row(
+                    "SELECT event_id FROM team_outbox WHERE scope=? ORDER BY rowid DESC LIMIT 1",
+                    [&scope],
+                    |row| row.get::<_, String>(0),
+                ).optional().map_err(|_| Failure::unavailable())?;
+                encode(tail)
             }
             STATE_SAVE => Value::String(profile.save(&state, decode(params)?)?),
             CREDENTIALS_APPLY => encode(profile.apply(&state, decode(params)?)?),
             CREDENTIALS_EXPORT => encode(subscriptions::export(&state, &active, decode(params)?)?),
             USAGE_PENDING => {
                 let request: PendingUsage = decode(params)?;
-                let events = ledger
-                    .team_events(self.authorized_scope(profile, &request.scope_ref)?)
+                let scope = self.authorized_scope(profile, &request.scope_ref)?;
+                let mut events = ledger
+                    .team_events(&scope)
                     .map_err(|_| Failure::unavailable())?;
+                if let Some(through) = request.through {
+                    if let Some(index) = events.iter().position(|(id, _)| *id == through) {
+                        events.truncate(index + 1);
+                    } else if !readonly_outbox(profile)?
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM team_outbox WHERE scope=? AND event_id=?)",
+                            [&scope, &through],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .map_err(|_| Failure::unavailable())?
+                    {
+                        events.clear();
+                    }
+                }
                 encode(PendingBatch {
                     events: events.into_iter().map(|(_, payload)| payload).collect(),
                 })
@@ -130,7 +204,7 @@ impl TeamHost {
                     .map(String::as_str)
                     .collect::<Vec<_>>();
                 ledger
-                    .ack_team_events(self.authorized_scope(profile, &request.scope_ref)?, &ids)
+                    .ack_team_events(&self.authorized_scope(profile, &request.scope_ref)?, &ids)
                     .map_err(|_| Failure::unavailable())?;
                 Value::Null
             }
@@ -138,18 +212,23 @@ impl TeamHost {
         })
     }
 
-    fn current_scope(&self, profile: &Profile) -> Result<Option<&str>> {
-        let current = profile.snapshot()?.scope();
-        Ok(self
-            .scope
-            .get()
-            .and_then(Option::as_deref)
-            .filter(|scope| Some(*scope) == current.as_deref()))
+    fn scope_reference(&self, scope: &str) -> String {
+        let mut digest = Sha256::new();
+        digest.update(self.scope_ref.as_bytes());
+        digest.update(scope.as_bytes());
+        format!("{:x}", digest.finalize())
     }
 
-    fn authorized_scope(&self, profile: &Profile, scope_ref: &str) -> Result<&str> {
-        self.current_scope(profile)?
-            .filter(|_| self.scope_ref == scope_ref)
+    fn authorized_scope(&self, profile: &Profile, scope_ref: &str) -> Result<String> {
+        profile
+            .snapshot()?
+            .scope()
+            .filter(|scope| self.scope_reference(scope) == scope_ref)
             .ok_or_else(|| Failure(403, "workspace_usage_scope_forbidden".into()))
     }
+}
+
+fn readonly_outbox(profile: &Profile) -> Result<Connection> {
+    Connection::open_with_flags(profile.usage_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| Failure::unavailable())
 }

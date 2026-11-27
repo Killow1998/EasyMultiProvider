@@ -4,8 +4,8 @@ use crate::{
     services::configuration::{CommittedChange, after_commit},
 };
 use emp_modules::team_host::{
-    CommitReceipt, SaveState, SharedCredentialChange, SharedCredentialsChange, SharedService,
-    VersionedProfile,
+    ClearSession, CommitReceipt, LoginState, SaveState, SharedCredentialChange,
+    SharedCredentialsChange, SharedService, SyncCounts, VersionedProfile,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -81,7 +81,8 @@ impl Profile {
     pub(in crate::modules) fn versioned(
         &self,
         state: &ServerState,
-        scope_ref: Option<String>,
+        scope_ref: impl FnOnce(Option<String>) -> Option<String>,
+        device: &str,
     ) -> Result<VersionedProfile> {
         let config = state
             .backend
@@ -91,11 +92,16 @@ impl Profile {
         let store = self.snapshot()?;
         Ok(VersionedProfile {
             revision: store.revision(),
+            english: config["language"] == "en",
             config_revision: revision(&*config),
             profile: serde_json::to_value(&store).expect("serializable Team profile"),
-            device: store.device,
+            scope_ref: scope_ref(store.scope()),
+            device: if store.device.is_empty() {
+                device.into()
+            } else {
+                store.device
+            },
             recovery_required: store.recovery_required,
-            scope_ref,
         })
     }
 
@@ -120,16 +126,86 @@ impl Profile {
         }
         let revision = next.revision();
         if old != next {
-            next.check_size()?;
-            emp_state::with_file_transaction(|files| {
-                self.write_transactional(&state.backend.configuration.vault, files, &next)
-            })?;
-            *self.store.lock().map_err(|_| Failure::unavailable())? = Some(next);
-            if self.migration_restricted() {
-                state.backend.lan_migration.cancel();
+            let publish =
+                old.session
+                    .as_ref()
+                    .map(|session| (&session.identity["workspace"], &session.identity["member"]))
+                    != next.session.as_ref().map(|session| {
+                        (&session.identity["workspace"], &session.identity["member"])
+                    });
+            self.commit_session(state, next)?;
+            if publish {
+                after_commit(state, CommittedChange::Team).map_err(|_| Failure::unavailable())?;
             }
         }
         Ok(revision)
+    }
+
+    pub(in crate::modules) fn login(
+        &self,
+        state: &ServerState,
+        request: LoginState,
+        device: &str,
+    ) -> Result<()> {
+        let mut store = self.snapshot()?;
+        store.check_revision(&request.expected_revision)?;
+        let session: Session =
+            serde_json::from_value(request.session).map_err(|_| Failure::invalid())?;
+        if ![
+            &session.identity["workspace"]["id"],
+            &session.identity["member"]["id"],
+        ]
+        .into_iter()
+        .all(|id| id.as_str().is_some_and(valid_identifier))
+        {
+            return Err(Failure(502, "invalid_workspace_identity".into()));
+        }
+        if store.device.is_empty() {
+            store.device = device.into();
+        }
+        store.recovery_required = false;
+        store.session = Some(session);
+        self.commit_session(state, store)?;
+        after_commit(state, CommittedChange::Team).map_err(|_| Failure::unavailable())?;
+        Ok(())
+    }
+
+    pub(in crate::modules) fn clear_session(
+        &self,
+        state: &ServerState,
+        request: ClearSession,
+        logout: bool,
+    ) -> Result<()> {
+        let mut store = self.snapshot()?;
+        if store
+            .session
+            .as_ref()
+            .is_some_and(|session| session.token != request.token)
+        {
+            return Ok(());
+        }
+        store.check_revision(&request.expected_revision)?;
+        if logout {
+            self.purge_local(&state.backend.configuration, None)?;
+        } else if store.session.take().is_some() {
+            self.commit_session(state, store)?;
+        } else {
+            return Ok(());
+        }
+        let _ = after_commit(state, CommittedChange::Team);
+        Ok(())
+    }
+
+    fn commit_session(&self, state: &ServerState, store: Store) -> Result<()> {
+        store.check_size()?;
+        emp_state::with_file_transaction(|files| {
+            self.write_transactional(&state.backend.configuration.vault, files, &store)
+        })?;
+        *self.store.lock().map_err(|_| Failure::unavailable())? = Some(store);
+        if self.migration_restricted() {
+            state.backend.lan_migration.cancel();
+        }
+        Ok(())
     }
 
     pub(in crate::modules) fn apply(
@@ -151,7 +227,7 @@ impl Profile {
         let session = old.session.as_ref().ok_or_else(Failure::signed_out)?;
         let workspace = session.workspace();
         let mut updated = config.clone();
-        let cleanup_legacy = !request.changes.is_empty();
+        let cleanup_legacy = request.synchronize || !request.changes.is_empty();
         let legacy: BTreeMap<_, _> = old
             .imported
             .iter()
@@ -167,6 +243,8 @@ impl Profile {
             crate::services::accounts::native_auth_document(&state.backend.codex.auth_path);
         let mut credentials = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut installed = 0;
+        let mut skipped_native = 0;
         for change in request.changes {
             let share_ref = match &change {
                 SharedCredentialChange::Upsert { share_ref, .. }
@@ -232,16 +310,18 @@ impl Profile {
                     let duplicates_native = native
                         .as_ref()
                         .is_some_and(|native| emp_state::same_account_auth(native, &document));
-                    if !duplicates_native {
-                        subscriptions::stage(
-                            state,
-                            &mut updated,
-                            session,
-                            &id,
-                            previous,
-                            &share,
-                            &mut credentials,
-                        )?;
+                    if duplicates_native {
+                        skipped_native += 1;
+                    } else if subscriptions::stage(
+                        state,
+                        &mut updated,
+                        session,
+                        &id,
+                        previous,
+                        &share,
+                        &mut credentials,
+                    )? {
+                        installed += 1;
                     }
                     imported.insert(id, subscriptions::imported(workspace, &share)?);
                 }
@@ -283,6 +363,10 @@ impl Profile {
             state.backend.lan_migration.cancel();
         }
         Ok(CommitReceipt {
+            sync: request.synchronize.then_some(SyncCounts {
+                installed,
+                skipped_native,
+            }),
             config_revision,
             profile_revision,
             catalog_published: if changed {

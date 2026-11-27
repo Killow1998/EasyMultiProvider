@@ -5,7 +5,10 @@ use super::{
 use crate::{
     app::ServerState,
     http::request::Request,
-    modules::registry::{Protocol, Runtime},
+    modules::{
+        registry::{Protocol, Runtime},
+        team_client,
+    },
     server::http::error::{EntryError, HttpReply, JsonReply},
 };
 use emp_modules::{
@@ -28,6 +31,9 @@ impl LegacyUrl<'_> {
     }
 
     pub(crate) fn require_active(&self, module: LegacyRuntime) -> Result<(), EntryError> {
+        if module.0 == Module::Team && team_client::active(self.0).is_some() {
+            return Ok(());
+        }
         self.require(module.0).map(drop)
     }
 
@@ -84,6 +90,14 @@ impl LegacyUrl<'_> {
     }
 
     pub(crate) fn team_read(&self, notices: bool) -> JsonReply {
+        if let Some(active) = team_client::active(self.0) {
+            let path = if notices {
+                "/api/team/notices"
+            } else {
+                "/api/team/status"
+            };
+            return team_client::request(self.0, &active, path, None);
+        }
         match self.require(Module::Team) {
             Ok(worker) if notices => team_http::notices(self.0, &worker),
             Ok(worker) => team_http::read(self.0, &worker),
@@ -92,6 +106,9 @@ impl LegacyUrl<'_> {
     }
 
     pub(crate) fn team_write(&self, path: &str, body: Value) -> JsonReply {
+        if let Some(active) = team_client::active(self.0) {
+            return team_client::request(self.0, &active, path, Some(body));
+        }
         match self.require(Module::Team) {
             Ok(worker) => team_http::command(self.0, path, body, &worker),
             Err(error) => error.reply(),

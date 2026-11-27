@@ -390,9 +390,7 @@ impl ServerHandle {
         });
         let registry = &state.backend.modules.registry;
         assert!(registry.host_state.set(Arc::downgrade(&state)).is_ok());
-        if let Some(team) = registry.get(crate::modules::host::TEAM) {
-            crate::modules::host::usage_ready(&team);
-        }
+        state.backend.modules.bind_team(&state, update)?;
         let journal = &state.backend.diagnostics.journal;
         journal.event(
             "info",
@@ -418,9 +416,11 @@ impl ServerHandle {
             })?;
             crate::services::catalog::request_refresh(&self.state, false);
         }
-        self.spawn_worker("emp-team-usage", |state| {
-            crate::modules::legacy_policy(&state).run_team();
-        })?;
+        if self.state.backend.modules.team_legacy_background() {
+            self.spawn_worker("emp-team-usage", |state| {
+                crate::modules::legacy_policy(&state).run_team();
+            })?;
+        }
         self.spawn_worker("emp-quota-sampler", |state| {
             crate::services::quota::run_sampler(&state);
         })?;

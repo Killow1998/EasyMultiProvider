@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn weekly_budget_supersedes_daily_and_limit_is_inclusive() {
-    let enforce = |value| serde_json::from_value::<Budgets>(value).unwrap().enforce();
+    let enforce = |value| enforce_budget(serde_json::from_value(value).unwrap());
     assert_eq!(
         enforce(json!({"day":1,"used":2,"limit":2})),
         Err(Denied::DailyBudgetReached)
@@ -45,7 +45,7 @@ fn concurrent_budget_status_requests_can_reach_the_workspace_before_either_repli
     let (host_input, module_output) = io::pipe().unwrap();
     let (module_input, host_output) = io::pipe().unwrap();
     let mut handlers = Handlers::default();
-    handlers.register(USAGE_PENDING, |_, _, _| Ok(json!({"events":[]})));
+    handlers.register(USAGE_TAIL, |_, _, _| Ok(Value::Null));
     let host = Peer::connect(
         Side::Host,
         BufReader::new(host_input),
