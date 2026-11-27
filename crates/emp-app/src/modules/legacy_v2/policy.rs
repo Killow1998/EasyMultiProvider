@@ -590,7 +590,7 @@ impl<'state> LegacyPolicy<'state> {
         if !projected {
             let mut full = serde_json::json!({});
             sources.render_views(effective, &mut full);
-            emp_codex::management_views::keep_listed_sources(&full, public);
+            emp_codex::management_views::keep_listed_sources(effective, &full, public);
         }
     }
 

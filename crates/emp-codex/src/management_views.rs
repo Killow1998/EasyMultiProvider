@@ -71,32 +71,40 @@ pub fn model_views(
 
 /// API2 management keeps listing provider and account rows Team made
 /// unavailable (runtime access checks deny them). `full` is rendered from every
-/// configured source; derived Aggregate, Aero and module rows and routes keep
-/// the visible render already in `public`.
-pub fn keep_listed_sources(full: &Value, public: &mut Value) {
+/// configured source in `config`; rows, routes and families already in
+/// `public` keep the visible render, and only families gaining a restored row
+/// are rebuilt from their final members.
+pub fn keep_listed_sources(config: &Value, full: &Value, public: &mut Value) {
     let source = |row: &Value| matches!(text(row, "source_type"), "provider" | "account");
-    public["catalog_models"] = json!(merge_rows(
-        array(full, "catalog_models"),
-        array(public, "catalog_models"),
-        source
-    ));
-    let mut families = merge_rows(
+    let shown = array(public, "catalog_models");
+    let restored: BTreeSet<String> = array(full, "catalog_models")
+        .iter()
+        .filter(|row| source(row) && !shown.iter().any(|view| view["id"] == row["id"]))
+        .map(|row| family_id(row).to_owned())
+        .collect();
+    let models = merge_rows(array(full, "catalog_models"), shown, source);
+    let families = merge_rows(
         array(full, "catalog_families"),
         array(public, "catalog_families"),
-        |family| array(family, "routes").iter().any(source),
-    );
-    for family in &mut families {
-        if let Some(listed) = array(full, "catalog_families")
-            .iter()
-            .find(|row| row["id"] == family["id"])
-        {
-            family["routes"] = json!(merge_rows(
-                array(listed, "routes"),
-                array(family, "routes"),
-                source
-            ));
+        |family| restored.contains(text(family, "id")),
+    )
+    .into_iter()
+    .map(|family| {
+        if !restored.contains(text(&family, "id")) {
+            return family;
         }
-    }
+        let members: Vec<Value> = models
+            .iter()
+            .filter(|row| family_id(row) == text(&family, "id"))
+            .cloned()
+            .collect();
+        catalog_families(config, &members)
+            .into_iter()
+            .next()
+            .unwrap_or(family)
+    })
+    .collect::<Vec<_>>();
+    public["catalog_models"] = json!(models);
     public["catalog_families"] = json!(families);
 }
 
@@ -413,19 +421,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn listed_sources_return_to_their_family_routes_beside_visible_rows() {
-        let route = |id: &str, kind: &str| json!({"id":id,"source_type":kind});
+    fn listed_sources_rebuild_only_their_families_from_final_members() {
+        let row = |id: &str, kind: &str, family: &str, window: u64| {
+            json!({"id":id,"source_type":kind,"source_id":kind,"family_id":family,"context_window":window,
+                "default_display_name":id,"supports_reasoning_summaries":true})
+        };
+        let config = json!({"providers":[],"accounts":[]});
+        let shared = row("shared/demo", "account", "demo", 128000);
+        let spare = row("spare/demo", "provider", "demo", 32000);
+        let private = row("local/demo", "account", "private", 64000);
+        let group = row("auto/demo", "aggregate", "auto/demo", 32000);
+        let full_models = [
+            shared.clone(),
+            spare.clone(),
+            row("local/demo", "provider", "demo", 1),
+            group,
+        ];
         let full = json!({
-            "catalog_models":[route("a/demo","provider"), route("b/demo","provider"), route("auto/demo","aggregate")],
-            "catalog_families":[{"id":"demo","routes":[route("a/demo","provider"), route("b/demo","provider")]},
-                {"id":"auto","routes":[route("auto/demo","aggregate")]}],
+            "catalog_models":full_models,
+            "catalog_families":catalog_families(&config, &full_models),
         });
-        let mut public = json!({
-            "catalog_models":[route("b/demo","provider"), route("aero/pair","aero")],
-            "catalog_families":[{"id":"demo","routes":[route("b/demo","provider")],"context_window":1},
-                {"id":"aero","routes":[route("aero/pair","aero")]}],
-        });
-        keep_listed_sources(&full, &mut public);
+        let shown_models = [
+            spare.clone(),
+            private.clone(),
+            row("aero/pair", "aero", "aero/pair", 8000),
+        ];
+        let mut aero = catalog_families(&config, &shown_models[2..]);
+        aero[0]["routes"][0]["sources"] = json!(["spare/demo"]);
+        let mut shown_families = catalog_families(&config, &shown_models[..2]);
+        shown_families.extend(aero);
+        let mut public = json!({"catalog_models":shown_models, "catalog_families":shown_families});
+        keep_listed_sources(&config, &full, &mut public);
         let ids = |rows: &Value| {
             rows.as_array()
                 .unwrap()
@@ -435,16 +461,27 @@ mod tests {
         };
         assert_eq!(
             ids(&public["catalog_models"]),
-            [json!("a/demo"), json!("b/demo"), json!("aero/pair")]
+            [
+                json!("shared/demo"),
+                json!("spare/demo"),
+                json!("local/demo"),
+                json!("aero/pair")
+            ]
         );
+        assert_eq!(public["catalog_models"][2]["source_type"], "account");
         assert_eq!(
             ids(&public["catalog_families"]),
-            [json!("demo"), json!("aero")]
+            [json!("demo"), json!("private"), json!("aero/pair")]
         );
+        let demo = &public["catalog_families"][0];
         assert_eq!(
-            ids(&public["catalog_families"][0]["routes"]),
-            [json!("a/demo"), json!("b/demo")]
+            ids(&demo["routes"]),
+            [json!("shared/demo"), json!("spare/demo")]
         );
-        assert_eq!(public["catalog_families"][0]["context_window"], 1);
+        assert_eq!(demo["context_window"], 128000);
+        assert_eq!(
+            public["catalog_families"][2]["routes"][0]["sources"],
+            json!(["spare/demo"])
+        );
     }
 }

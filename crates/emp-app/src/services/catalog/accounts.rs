@@ -126,10 +126,7 @@ pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), (
     }) {
         return Err(());
     }
-    if routes.expired(state) {
-        drop(current);
-        return refresh_catalog(state);
-    }
+    let expiry = routes.expires_at;
     let path = generated_catalog_path(state);
     let published = publication
         .commit(&path, catalog, routes, current.published(), None)
@@ -141,6 +138,9 @@ pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), (
                 crate::services::runtime::mark_active_pending(state, "EMP model catalog changed");
             }
             count
+        }
+        None if expiry.is_some_and(|at| at as f64 <= state.lifecycle.test_hooks.catalog_now()) => {
+            return refresh_catalog(state);
         }
         None => read_catalog(&path).as_ref().map_or(0, model_count),
     };
