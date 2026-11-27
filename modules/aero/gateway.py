@@ -600,7 +600,9 @@ def handler_for(
                     session = session or body.get("prompt_cache_key")
                     if not isinstance(session, str) or not session:
                         raise AeroError("session_id header or prompt_cache_key is required")
-                    session = session.encode("utf-8").decode("latin-1")
+                    # API2 sent the session as a header; its parser drops leading
+                    # blanks and reads the UTF-8 bytes as Latin-1.
+                    session = session.lstrip(" \t").encode("utf-8").decode("latin-1")
                     caller = context["caller_id"]
                     request_id = context["request_id"]
                     profile = next(

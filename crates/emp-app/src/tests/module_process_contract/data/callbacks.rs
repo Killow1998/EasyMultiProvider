@@ -504,6 +504,7 @@ fn callbacks_use_the_parent_slot_and_record_the_parent_caller() {
 async fn start_inference(
     server: &ServerHandle,
     root: &Path,
+    prime_index: bool,
 ) -> (
     crate::modules::process::ModuleProcess,
     TcpListener,
@@ -513,18 +514,42 @@ async fn start_inference(
     let count = root.join("catalog-calls");
     command.env(CATALOG_CALLS, &count);
     let process = publish(server, root, 1, command).await;
-    let state = server.state.clone();
-    tokio::task::spawn_blocking(move || crate::services::catalog::refresh_backend_routes(&state))
+    if prime_index {
+        let state = server.state.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::services::catalog::refresh_backend_routes(&state)
+        })
         .await
         .unwrap();
-    assert_eq!(std::fs::read(&count).unwrap(), b"p");
+        assert_eq!(std::fs::read(&count).unwrap(), b"p");
+    }
     (process, side, count)
+}
+
+#[test]
+fn a_backend_route_dispatches_before_any_index_is_built() {
+    run(2, async |server, root, _, auth, _| {
+        let (process, listener, count) = start_inference(server, root, false).await;
+        let wire = json_request(
+            server.local_addr().port(),
+            RESPONSES,
+            &[auth],
+            br#"{"model":"fixture/inference","input":"fixture","stream":true}"#,
+        );
+        let parent = send(server, &wire).await;
+        let mut side = accept_sideband(&listener).await;
+        let head = read_head(&mut side).await.unwrap();
+        assert_eq!(fields(&head, OPERATION_HEADER).len(), 1);
+        assert_eq!(std::fs::read(&count).unwrap(), b"p");
+        drop((parent, side));
+        process.stop().await.unwrap();
+    });
 }
 
 #[test]
 fn inference_backend_releases_business_at_eof_with_final_write_paused() {
     run(2, async |server, root, _, auth, _| {
-        let (process, listener, _) = start_inference(server, root).await;
+        let (process, listener, _) = start_inference(server, root, true).await;
         let wire = json_request(
             server.local_addr().port(),
             RESPONSES,
@@ -574,7 +599,7 @@ fn inference_backend_releases_business_at_eof_with_final_write_paused() {
 #[test]
 fn ordinary_inference_does_not_request_a_module_catalog_projection() {
     run(2, async |server, root, upstream, auth, _| {
-        let (process, _, count) = start_inference(server, root).await;
+        let (process, _, count) = start_inference(server, root, true).await;
         let wire = json_request(server.local_addr().port(), RESPONSES, &[auth], STREAM);
         let mut client = send(server, &wire).await;
         let mut provider = upstream_stream(upstream).await;

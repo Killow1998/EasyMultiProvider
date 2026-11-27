@@ -65,17 +65,17 @@ pub(crate) fn relay_http<'a>(
     compact: bool,
 ) -> Option<InferenceOutcome> {
     let model = body["model"].as_str()?;
-    let snapshot = state.catalog.backend_routes()?;
-    let mut target = lookup_backend(&snapshot.routes, model, compact)?;
-    let refreshed;
-    if !snapshot.is_current(state) {
-        crate::services::catalog::refresh_backend_routes(state);
-        refreshed = state
+    let current = || {
+        state
             .catalog
             .backend_routes()
-            .filter(|routes| routes.is_current(state))?;
-        target = lookup_backend(&refreshed.routes, model, compact)?;
-    }
+            .filter(|routes| routes.is_current(state))
+    };
+    let snapshot = current().or_else(|| {
+        crate::services::catalog::refresh_backend_routes(state);
+        current()
+    })?;
+    let target = lookup_backend(&snapshot.routes, model, compact)?;
     if request
         .source
         .is_some_and(|source| source.delegation.is_some())

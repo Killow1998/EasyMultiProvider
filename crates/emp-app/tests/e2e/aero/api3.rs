@@ -801,8 +801,7 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
     let workspace = inference_fixture(&upstream);
     let model = "aero/Inference";
     let tools = json!([{"type":"function","name":"exec_command","parameters":{"type":"object"}}]);
-    let input =
-        json!({"model":model,"input":"first turn in API2","tools":tools,"prompt_cache_key":"项目"});
+    let input = json!({"model":model,"input":"first turn in API2","tools":tools,"prompt_cache_key":" 项目"});
     let mut first_completion = super::response(
         "resp_api2_first",
         super::message("msg_first", "Legacy state marker"),
@@ -847,7 +846,7 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
         5,
         7,
     )]);
-    let continuation = json!({"type":"response.create","model":model,"tools":tools,"prompt_cache_key":"项目",
+    let continuation = json!({"type":"response.create","model":model,"tools":tools,"prompt_cache_key":" 项目",
         "input":[{"type":"function_call_output","call_id":"call_api2_read","output":"Tool result from API3"},
             {"role":"user","content":"second turn in API3"}],
         "previous_response_id":first.json()["id"]});
