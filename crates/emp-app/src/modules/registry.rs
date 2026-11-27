@@ -520,6 +520,10 @@ impl ModuleRegistry {
         self.catalog_generation.load(Ordering::Acquire)
     }
 
+    pub(crate) fn invalidate_catalog(&self) {
+        self.catalog_generation.fetch_add(1, Ordering::Release);
+    }
+
     pub(crate) fn has_inference_backends(&self) -> bool {
         self.slots
             .lock()

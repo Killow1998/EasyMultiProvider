@@ -1,4 +1,5 @@
 use crate::app::ServerState;
+use crate::modules::catalog_hook;
 use crate::services::accounts::subscription_auth_headers;
 use serde_json::Value;
 use std::path::Path;
@@ -24,7 +25,7 @@ pub(crate) use discovery::{
     DiscoveryError, ProviderDiscovery, discover, metadata as model_metadata,
     saved_models as saved_provider_models,
 };
-use sources::CatalogSources;
+pub(crate) use sources::CatalogSources;
 pub(super) use validation::validate_update;
 
 pub(crate) fn generated_catalog_path(state: &ServerState) -> PathBuf {
@@ -90,11 +91,18 @@ pub(crate) fn server_catalog_with_routes(
     config: &Value,
 ) -> (Value, crate::modules::catalog_hook::CatalogDelta) {
     let policy = crate::modules::legacy_policy(state);
-    policy.project_catalog(config, |mut effective, origins| {
-        let mut catalog = CatalogSources::load(state, &mut effective).merged(&effective, origins);
-        policy.augment_catalog(config, &mut catalog);
-        (catalog, effective)
-    })
+    let operation = catalog_hook::capture(state);
+    let mut effective = policy.visible_sources(
+        config,
+        operation
+            .as_deref()
+            .is_some_and(catalog_hook::team_projects),
+    );
+    let sources = CatalogSources::load(state, &mut effective);
+    let (mut catalog, delta) =
+        policy.project_catalog(config, &effective, &sources, operation.as_deref(), None);
+    delta.apply(&mut catalog);
+    (catalog, delta)
 }
 
 pub(crate) fn source_catalog(state: &ServerState, config: &Value, team_projects: bool) -> Value {
@@ -107,14 +115,7 @@ pub(crate) fn public_configuration(state: &ServerState, config: &Value) -> Value
     let sources = CatalogSources::load(state, &mut effective);
     let mut public = sources.public_configuration(state, &effective);
     let policy = crate::modules::legacy_policy(state);
-    policy.augment_public(config, &effective, &mut public, |team_projects, origins| {
-        let mut catalog = sources.merged(
-            &policy.visible_sources(&effective, team_projects),
-            Some(origins),
-        );
-        policy.augment_catalog(config, &mut catalog);
-        catalog
-    });
+    policy.augment_public(config, &effective, &mut public, &sources);
     public
 }
 

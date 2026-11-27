@@ -853,3 +853,244 @@ fn reserved_aero_names(ordinary_current: bool) {
     drop(team);
     drop(aero);
 }
+
+#[cfg(unix)]
+#[test]
+fn team_catalog_rebuilds_aggregate_and_aero_sources() {
+    let legacy = (0..=2)
+        .flat_map(|revoked| projected_routes_case(false, revoked..=revoked))
+        .collect::<Vec<_>>();
+    let current = projected_routes_case(true, 0..=2);
+    assert!(current.windows(2).all(|pair| pair[0] != pair[1]));
+    assert_eq!(current, legacy);
+}
+
+#[cfg(unix)]
+fn projected_routes_case(api3: bool, stages: std::ops::RangeInclusive<usize>) -> Vec<String> {
+    use emp_modules::aggregate_plan::PLAN;
+    const SECOND: &str = "team-2234567890abcdef1234567890abcdef";
+    const SECOND_MODEL: &str = "second/demo";
+    const AGGREGATE: &str = "auto/demo";
+    const AERO: &str = "aero/projected";
+    const AGGREGATE_PAIR: &str = "aero/aggregate";
+    let shared = [SHARED_MODEL, SECOND_MODEL];
+    let revoked = *stages.start();
+    let revocations = Arc::new(std::sync::atomic::AtomicUsize::new(revoked));
+    let hook_revocations = revocations.clone();
+    let (root, server) = image_server_with(
+        "http://127.0.0.1:1",
+        "missing-test-codex",
+        |root, config| {
+            configure(config);
+            let providers = config["providers"].as_array_mut().unwrap();
+            providers.push(
+                json!({"id":SECOND,"name":"Second","base_url":"https://example.test/v1",
+            "protocol":"responses","api_key":"second-fixture"}),
+            );
+            let models = config["models"].as_array_mut().unwrap();
+            models[1]["context_window"] = json!(32000);
+            models.push(
+                json!({"id":SECOND_MODEL,"provider":SECOND,"upstream_id":"demo",
+            "context_window":96000}),
+            );
+            config["model_groups"] = json!([{"id":AGGREGATE,"name":"Combined","policy":"priority",
+            "sources":shared}]);
+            config["aero_profiles"] = json!([
+                {"id":FAMILY,"name":"projected","planner":{"model":SHARED_MODEL},"executor":{"model":SECOND_MODEL}},
+                {"id":"aero/aggregate-id","name":"aggregate","planner":{"model":AGGREGATE},"executor":{"model":MODEL}},
+            ]);
+            config["models"][0]["context_window"] = json!(128000);
+            seed_profile(
+                root,
+                json!([]),
+                json!({
+                    (SHARED):{"workspace":WORKSPACE,"share":SHARE,"version":1,
+                        "available":api3 || revoked == 0,"expires_at":253402300799i64},
+                    (SECOND):{"workspace":WORKSPACE,"share":"2234567890abcdef1234567890abcdef","version":1,
+                        "available":api3 || revoked < 2,"expires_at":253402300799i64},
+                }),
+            );
+            if !api3 {
+                install_team_catalog_fixture(root);
+            }
+        },
+    );
+    let team = api3.then(|| install_contract(
+        &server, root.path(), "team", 1,
+        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"},
+            {"type":"hook","phase":"check_access"},{"type":"hook","phase":"project_accounts"}]),
+        json!({(HookPhase::ProjectCatalog.method()):"host_reply",
+            (HookPhase::CheckAccess.method()):"host_reply",
+            (HookPhase::ProjectAccounts.method()):claim(json!({"credentials":{},"permissions":{}}))}),
+        move |request| {
+            let revoked = hook_revocations.load(Ordering::Acquire);
+            if request["method"] == HookPhase::ProjectCatalog.method() {
+                return Ok(claim(json!({"hide":shared[..revoked],"add":[]})));
+            }
+            let source = request["params"]["input"]["selected_account"].as_str();
+            Ok(if [SHARED, SECOND][..revoked].iter().any(|id| Some(*id) == source) {
+                deny()
+            } else {
+                allow()
+            })
+        },
+    ));
+    let (candidates_seen, candidates) = mpsc::channel();
+    let aggregate = install_contract(
+        &server,
+        root.path(),
+        "aggregate",
+        1,
+        json!([{"type":"aggregate_plan"}]),
+        json!({(PLAN):"host_reply"}),
+        move |request| {
+            if request["method"] != PLAN {
+                return Ok(Value::Null);
+            }
+            let candidates = request["params"]["candidates"].as_array().unwrap();
+            if candidates
+                .first()
+                .is_none_or(|first| first["id"] != "probe/model")
+            {
+                candidates_seen.send(candidates.clone()).unwrap();
+            }
+            Ok(if let Some(first) = candidates.first() {
+                json!({"Ok":{"candidate_ids":[first["id"]],"rotate":false}})
+            } else {
+                json!({"Err":"fixture_empty_candidates"})
+            })
+        },
+    );
+    let aero = install_contract(
+        &server,
+        root.path(),
+        "aero",
+        1,
+        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"},
+            {"type":"settings_section","section":"aero_profiles"}]),
+        json!({(HookPhase::ProjectCatalog.method()):"host_reply"}),
+        move |request| {
+            if request["method"] != HookPhase::ProjectCatalog.method() {
+                return Ok(Value::Null);
+            }
+            let input = &request["params"]["input"];
+            let sources = input["sources"].as_array().unwrap();
+            let additions = input["own_settings"].as_array().unwrap().iter().map(|profile| {
+                let roles = [&profile["planner"]["model"], &profile["executor"]["model"]];
+                let window = roles.map(|id| sources.iter().find(|model| model["id"] == *id)
+                    .and_then(|model| model["context_window"].as_u64()));
+                let window = window[0].zip(window[1]).map(|(planner, executor)| planner.min(executor));
+                json!({
+                    "id":format!("aero/{}",profile["name"].as_str().unwrap()),
+                    "owner":"aero","family_id":profile["id"],"source_ids":roles,
+                    "backend_route_id":profile["id"],
+                    "model":window.map(|window| json!({"visibility":"list","context_window":window})),
+                    "management":window.map(|window| json!({"display_name":"Aero fixture","context_window":window})),
+                })
+            }).collect::<Vec<_>>();
+            Ok(claim(json!({"hide":[],"add":additions})))
+        },
+    );
+
+    let session = session_header(&server);
+    let catalog = |catalog: &Value, id: &str, key: &str, field: &str| {
+        catalog[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model[key] == id)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut etags = Vec::new();
+    for revoked in stages {
+        if let Some(previous) = server.state.catalog.backend_routes() {
+            revocations.store(revoked, Ordering::Release);
+            crate::services::catalog::request_publication(&server.state);
+            assert!(!previous.is_current(&server.state));
+        }
+        let published = published_catalog(&server);
+        let routes = server.state.catalog.backend_routes().unwrap();
+        assert!(routes.is_current(&server.state));
+        assert_eq!(routes.routes.resolve(AERO), (revoked == 0).then_some(AERO));
+        assert_eq!(contains(&published["models"], "slug", AERO), revoked == 0);
+        let (rich, etag) = client(&server, "0.168.0");
+        let plain = plain_catalog(&server);
+        let public = parsed_body(&request(&server, "/api/config", &[&session]));
+        let aggregate_model = catalog(&rich, AGGREGATE, "slug", "models");
+        assert_eq!(
+            aggregate_model["context_window"],
+            match revoked {
+                0 => json!(32000),
+                1 => json!(96000),
+                _ => Value::Null,
+            },
+            "API3 Team: {api3}, revoked: {revoked}"
+        );
+        assert_eq!(
+            catalog(&rich, AGGREGATE_PAIR, "slug", "models")["context_window"],
+            aggregate_model["context_window"],
+        );
+        let aggregate_view = catalog(&public, AGGREGATE, "id", "catalog_models");
+        assert_eq!(aggregate_view.is_null(), revoked == 2, "{public}");
+        if revoked < 2 {
+            assert_eq!(
+                aggregate_view["context_window"].as_u64().unwrap(),
+                if revoked == 0 { 30400 } else { 91200 }
+            );
+        }
+        assert_eq!(contains(&plain["data"], "id", AGGREGATE), revoked < 2);
+        assert_eq!(contains(&plain["data"], "id", AERO), revoked == 0);
+        let family = catalog(&public, FAMILY, "id", "catalog_families");
+        assert_eq!(
+            family["routes"][0]["sources"],
+            if revoked == 0 {
+                json!(shared)
+            } else {
+                Value::Null
+            }
+        );
+        let detail = request(&server, &format!("/v1/models/{AERO}"), &[&session]);
+        assert!(
+            detail.starts_with(if revoked == 0 {
+                "HTTP/1.1 200"
+            } else {
+                "HTTP/1.1 404"
+            }),
+            "{detail}"
+        );
+        let config = server.state.backend.configuration.snapshot().unwrap();
+        let body = json!({"model":AGGREGATE,"input":"fixture"});
+        let headers =
+            std::collections::BTreeMap::from([("session-id".into(), "projected-aggregate".into())]);
+        let mut context = crate::modules::AccessContext::default();
+        context.incoming = Some(&headers);
+        let route = crate::modules::legacy_policy(&server.state)
+            .select_source(&config, body.as_object().unwrap(), context)
+            .unwrap();
+        let planned = candidates
+            .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
+            .unwrap();
+        assert_eq!(
+            planned
+                .iter()
+                .map(|item| item["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            shared[revoked..],
+            "API3 Team: {api3}"
+        );
+        if revoked < 2 {
+            assert_eq!(route.unwrap().provider_id, [SHARED, SECOND][revoked]);
+        } else {
+            assert!(matches!(
+                route,
+                Err(emp_domain::RouteResolutionError::ProviderUnavailable(_))
+            ));
+        }
+        assert_eq!(etag, emp_state::catalog_etag(&rich).unwrap());
+        etags.push(etag);
+    }
+    server.shutdown().unwrap();
+    drop((team, aggregate, aero));
+    etags
+}

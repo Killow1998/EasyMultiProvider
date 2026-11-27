@@ -198,7 +198,7 @@ impl HookOperation {
             .filter(|module| module.hooks.contains(&phase))
             .collect();
         if collect {
-            modules.sort_by_key(|module| module.settings.is_none());
+            modules.sort_by_key(|module| module.settings.is_some());
         }
         for module in modules {
             let params = json!({"operation_id":self.id, "caller_id":caller, "input":input(module)});

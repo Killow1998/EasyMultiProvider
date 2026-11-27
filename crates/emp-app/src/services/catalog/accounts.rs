@@ -94,6 +94,7 @@ pub(crate) fn request_refresh(state: &ServerState, force: bool) {
 }
 
 pub(crate) fn request_publication(state: &ServerState) {
+    state.backend.modules.registry.invalidate_catalog();
     state.catalog.refresh.mark_catalog_publication_pending();
     request_refresh(state, false);
 }

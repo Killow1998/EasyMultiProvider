@@ -10,10 +10,11 @@ use emp_modules::manifest::{
 };
 use emp_state::config::{client_catalog, resolve_client_model};
 use serde_json::{Value, json};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-pub(super) fn capture(state: &ServerState) -> Option<Arc<HookOperation>> {
+pub(crate) fn capture(state: &ServerState) -> Option<Arc<HookOperation>> {
     HookOperation::from_snapshot(
         state.backend.modules.registry.hooks().0,
         &state.backend.diagnostics,
@@ -23,7 +24,7 @@ pub(super) fn capture(state: &ServerState) -> Option<Arc<HookOperation>> {
     .filter(|operation| operation.has_phase(ProjectCatalog))
 }
 
-pub(super) fn team_projects(operation: &HookOperation) -> bool {
+pub(crate) fn team_projects(operation: &HookOperation) -> bool {
     operation
         .module(TEAM)
         .is_some_and(|module| module.catalog && module.hooks.contains(&ProjectCatalog))
@@ -31,7 +32,7 @@ pub(super) fn team_projects(operation: &HookOperation) -> bool {
 
 #[derive(Default)]
 pub(crate) struct CatalogDelta {
-    hidden: BTreeSet<String>,
+    pub(crate) hidden: BTreeSet<String>,
     added: Vec<CatalogAddition>,
     routes: BTreeMap<String, usize>,
     backends: BTreeMap<Arc<str>, (Arc<super::registry::ActiveModule>, Option<Value>)>,
@@ -59,13 +60,8 @@ impl CatalogDelta {
         Some((module, settings.as_ref()))
     }
 
-    pub(super) fn apply(&self, catalog: &mut Value) {
+    pub(crate) fn apply(&self, catalog: &mut Value) {
         let models = catalog["models"].as_array_mut().expect("catalog models");
-        models.retain(|model| {
-            model["slug"]
-                .as_str()
-                .is_none_or(|slug| !self.hidden.contains(slug))
-        });
         models.extend(
             self.added
                 .iter()
@@ -147,11 +143,11 @@ pub(super) fn project(
     state: &ServerState,
     operation: &HookOperation,
     config: &Value,
-    permissions: &Value,
-    catalog: &Value,
-    origins: &BTreeMap<String, CatalogOrigin>,
-    management: Option<&Value>,
-) -> CatalogDelta {
+    initial: (&Value, &BTreeMap<String, CatalogOrigin>),
+    (permissions, management): (&Value, Option<&Value>),
+    rebuild: impl Fn(&BTreeSet<String>) -> Value,
+) -> (Option<Value>, CatalogDelta) {
+    let (catalog, origins) = initial;
     let models = catalog["models"].as_array().expect("catalog models");
     let profile = state.backend.team.profile();
     let stored = profile.snapshot().ok();
@@ -210,9 +206,31 @@ pub(super) fn project(
         .zip(client["models"].as_array().expect("client models"))
         .filter_map(|(model, client)| Some((model["slug"].as_str()?, client["slug"].as_str()?)))
         .collect();
-    let mut delta = CatalogDelta::default();
-    let mut team_projected = false;
-    let mut aero_projected = false;
+    let delta = RefCell::new(CatalogDelta::default());
+    let team_accepted = Cell::new(false);
+    let rebuilt = OnceCell::new();
+    let projected = |delta: &mut CatalogDelta| {
+        rebuilt.get_or_init(|| {
+            if team_projects(operation) && !team_accepted.get() {
+                let unavailable = profile.unavailable_providers(true, config);
+                delta
+                    .hidden
+                    .extend(snapshot.entries.iter().filter_map(|entry| {
+                        let (CatalogSource::Account(id) | CatalogSource::Provider(id)) =
+                            &entry.source
+                        else {
+                            return None;
+                        };
+                        (unavailable.contains(&id.as_str())
+                            || permissions
+                                .get(id)
+                                .is_some_and(|permission| permission["available"] != true))
+                        .then(|| entry.id.clone())
+                    }));
+            }
+            (!delta.hidden.is_empty()).then(|| rebuild(&delta.hidden))
+        })
+    };
     operation.collect(
         ProjectCatalog,
         |module| {
@@ -227,7 +245,10 @@ pub(super) fn project(
                     match management {
                         Some(views) => views.as_array().expect("model views")
                             .iter().map(|view| source(view, "id")).collect(),
-                        None => valid.iter().map(|model| source(model, "slug")).collect(),
+                        None => projected(&mut delta.borrow_mut())
+                            .as_ref().unwrap_or(catalog)["models"].as_array().expect("catalog models")
+                            .iter().filter(|model| model["slug"].is_string())
+                            .map(|model| source(model, "slug")).collect(),
                     }
                 } else {
                     Vec::new()
@@ -236,6 +257,7 @@ pub(super) fn project(
             })
         },
         |module, reply: Value| {
+            let mut delta = delta.borrow_mut();
             let CatalogProjection { hide, add } = planner::decode(reply).map_err(|_| ())?;
             let owner = module.id.as_ref();
             if !module.catalog
@@ -255,10 +277,9 @@ pub(super) fn project(
                 ids.contains_key(name) || !aero::route_available(config, name)
                     || base_aliases.iter().any(|(slug, alias)| *slug == name || *alias == name)
             };
-            let legacy_names = !aero_projected && module.settings.is_none();
             let conflicts = |name: &str| {
                 ids.contains_key(name)
-                    || (legacy_names && aero::profile(config, name).is_some())
+                    || (module.settings.is_none() && aero::profile(config, name).is_some())
                     || delta.routes.contains_key(name)
                     || base_aliases.iter().any(|(slug, alias)| {
                         *alias == name && !hide.contains(slug) && !delta.hidden.contains(*slug)
@@ -281,8 +302,9 @@ pub(super) fn project(
                     additions.push(entry);
                 }
             }
-            team_projected |= owner == TEAM;
-            aero_projected |= module.settings.is_some();
+            if owner == TEAM {
+                team_accepted.set(true);
+            }
             delta.hidden.extend(hide.into_iter().map(str::to_owned));
             delta.routes.extend(names);
             delta.added.extend(additions);
@@ -295,41 +317,23 @@ pub(super) fn project(
             Ok(())
         },
     );
-    if team_projects(operation) && !team_projected {
-        let unavailable = profile.unavailable_providers(true, config);
-        delta.hidden.extend(
-            snapshot
-                .entries
-                .iter()
-                .zip(&valid)
-                .filter_map(|(entry, model)| {
-                    let (CatalogSource::Account(id) | CatalogSource::Provider(id)) = &entry.source
-                    else {
-                        return None;
-                    };
-                    let denied = unavailable.contains(&id.as_str())
-                        || permissions
-                            .get(id)
-                            .is_some_and(|permission| permission["available"] != true);
-                    denied.then(|| {
-                        model["slug"]
-                            .as_str()
-                            .expect("validated catalog slug")
-                            .to_owned()
-                    })
-                }),
-        );
-    }
+    let mut delta = delta.into_inner();
+    projected(&mut delta);
+    let rebuilt = rebuilt.into_inner().flatten();
     if management.is_some() {
-        return delta;
+        return (rebuilt, delta);
     }
+    let sources = rebuilt.as_ref().unwrap_or(catalog)["models"]
+        .as_array()
+        .expect("catalog models");
+    let source = |id: &str| {
+        let slug = &ids.get(id)?.0["slug"];
+        sources.iter().find(|model| model["slug"] == *slug)
+    };
     for entry in &mut delta.added {
         let model = entry.model.take();
-        if entry
-            .source_ids
-            .iter()
-            .any(|id| delta.hidden.contains(id) || !ids.contains_key(id.as_str()))
-        {
+        if entry.source_ids.iter().any(|id| source(id).is_none()) {
+            entry.management = None;
             continue;
         }
         if let Some(fields) = model {
@@ -337,8 +341,8 @@ pub(super) fn project(
                 .source_ids
                 .first()
                 .map_or_else(serde_json::Map::new, |id| {
-                    ids[id.as_str()]
-                        .0
+                    source(id)
+                        .expect("validated source")
                         .as_object()
                         .expect("catalog model")
                         .clone()
@@ -354,7 +358,7 @@ pub(super) fn project(
             }
         }
     }
-    delta
+    (rebuilt, delta)
 }
 
 fn reserved_names(entry: &CatalogAddition, config: &Value) -> BTreeSet<String> {

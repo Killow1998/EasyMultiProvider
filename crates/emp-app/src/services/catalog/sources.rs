@@ -4,7 +4,7 @@ use emp_codex::merged_catalog::CatalogOrigin;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub(super) struct CatalogSources {
+pub(crate) struct CatalogSources {
     pub(super) native: Value,
     pub(super) accounts: BTreeMap<String, Value>,
     duplicates: BTreeMap<String, String>,
@@ -66,7 +66,7 @@ impl CatalogSources {
         }
     }
 
-    pub(super) fn merged(
+    pub(crate) fn merged(
         &self,
         config: &Value,
         origins: Option<&mut BTreeMap<String, CatalogOrigin>>,
@@ -113,6 +113,10 @@ impl CatalogSources {
             .unwrap_or_else(|_| json!({"unavailable":true}));
         public["native_account"] =
             crate::services::accounts::native_account_snapshot(state, config);
+        public
+    }
+
+    pub(crate) fn render_views(&self, config: &Value, public: &mut Value) {
         let views = emp_codex::management_views::model_views(
             config,
             &self.native,
@@ -125,6 +129,5 @@ impl CatalogSources {
             .as_object_mut()
             .expect("public config")
             .extend(views.as_object().expect("model views").clone());
-        public
     }
 }

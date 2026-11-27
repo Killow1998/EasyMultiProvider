@@ -122,3 +122,78 @@ fn concurrent_settings_save(
     server.shutdown().unwrap();
     drop(process);
 }
+
+#[cfg(unix)]
+#[test]
+fn catalog_projection_can_finish_during_configuration_save() {
+    let (root, server) = image_server_with("http://127.0.0.1:1", "missing-test-codex", |_, _| {});
+    let state = &server.state;
+    let aero = install_contract(
+        &server,
+        root.path(),
+        AERO_ID,
+        4,
+        json!([{"type":"settings_section","section":"aero_profiles"}]),
+        json!({(NORMALIZE):"host_reply"}),
+        |request| Ok(json!({"value":request["params"]["proposed"]})),
+    );
+    let (entered, waiting) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let exercise = Arc::new(AtomicBool::new(false));
+    let exercise_hook = exercise.clone();
+    let hook_state = state.clone();
+    let team = install_contract(
+        &server,
+        root.path(),
+        "team",
+        1,
+        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+        json!({(HookPhase::ProjectCatalog.method()):"host_reply"}),
+        move |request| {
+            if request["method"] == HookPhase::ProjectCatalog.method()
+                && exercise_hook.swap(false, Ordering::AcqRel)
+            {
+                assert!(hook_state.backend.configuration.try_lock().is_err());
+                entered.send(()).unwrap();
+                resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
+                    .unwrap();
+            }
+            Ok(claim(json!({"hide":[],"add":[]})))
+        },
+    );
+    let configuration = &state.backend.configuration;
+    let snapshot = configuration.snapshot().unwrap();
+    let state_for_projection = state.clone();
+    let built = Observation::spawn(move |probe| {
+        probe.observe(|_| {
+            crate::services::catalog::server_catalog(&state_for_projection, &snapshot)
+        });
+    });
+    let held = configuration.edit().unwrap();
+    exercise.store(true, Ordering::Release);
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+    let projected = built.begin(
+        deadline,
+        "catalog projection while configuration save holds lock",
+    );
+    waiting.recv_timeout(deadline.remaining()).unwrap();
+    release.send(()).unwrap();
+    let result = projected.wait().unwrap();
+    assert!(result["models"].is_array());
+    drop(held);
+
+    let saved = post(
+        &server,
+        "/api/config",
+        br#"{"aero_profiles":[{"id":"aero/late","name":"late","route_names":[],
+            "planner":{"model":"gpt-6.1-sol"},"executor":{"model":"gpt-6.1-sol"}}]}"#,
+        &[&session_header(&server)],
+    );
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    server.shutdown().unwrap();
+    drop((team, aero));
+}

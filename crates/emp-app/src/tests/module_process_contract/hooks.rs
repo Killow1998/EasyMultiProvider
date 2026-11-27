@@ -116,6 +116,13 @@ pub(super) fn child(output: File) {
         });
     }
     let plan = "module.aggregate.plan";
+    if behaviors[plan] == "host_reply" {
+        handlers.register(plan, move |params, _, peer| {
+            Ok(peer
+                .call(HOST_HOOK, json!({"method":plan,"params":params}), budget())
+                .unwrap())
+        });
+    }
     if behaviors[plan] == "block" {
         let gated = gated.clone();
         handlers.register(plan, move |params, _, peer| {

@@ -67,6 +67,7 @@ pub(crate) fn after_commit(
             Some(path)
         }
         CommittedChange::Team => {
+            state.backend.modules.registry.invalidate_catalog();
             let (path, _) = catalog::refresh_catalog(state)?;
             Some(path)
         }

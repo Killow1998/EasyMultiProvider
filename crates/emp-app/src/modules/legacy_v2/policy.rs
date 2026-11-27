@@ -5,6 +5,7 @@ use crate::modules::{
     UsageAttachment, catalog_hook, hooks::HookOperation, host, team_access as team_hooks,
 };
 use crate::server::disconnect::{DisconnectRace, UpstreamCancel};
+use crate::services::catalog::CatalogSources;
 use crate::{app::ServerState, server::http::error::HttpReply, services::modules::Action};
 use emp_codex::merged_catalog::CatalogOrigin;
 use emp_domain::{Dialect, ResolvedRoute, RouteResolutionError};
@@ -16,7 +17,7 @@ use emp_modules::{
 use emp_router::native_http::NativeHttpError;
 use emp_updater::manager::UpdateManager;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod team_transition;
 mod v2_team;
@@ -412,32 +413,30 @@ impl<'state> LegacyPolicy<'state> {
     pub(crate) fn project_catalog(
         &self,
         config: &Value,
-        build: impl FnOnce(Value, Option<&mut BTreeMap<String, CatalogOrigin>>) -> (Value, Value),
+        effective: &Value,
+        sources: &CatalogSources,
+        operation: Option<&HookOperation>,
+        management: Option<&Value>,
     ) -> (Value, catalog_hook::CatalogDelta) {
-        let operation = catalog_hook::capture(self.0);
+        let build = |visible: &Value, origins: Option<&mut BTreeMap<String, CatalogOrigin>>| {
+            let mut catalog = sources.merged(visible, origins);
+            self.augment_catalog(config, &mut catalog);
+            catalog
+        };
         let mut origins = BTreeMap::new();
-        let sources = self.visible_sources(
+        let catalog = build(effective, operation.map(|_| &mut origins));
+        let Some(operation) = operation else {
+            return (catalog, Default::default());
+        };
+        let (rebuilt, delta) = catalog_hook::project(
+            self.0,
+            operation,
             config,
-            operation
-                .as_deref()
-                .is_some_and(catalog_hook::team_projects),
+            (&catalog, &origins),
+            (&effective[team_hooks::PERMISSIONS], management),
+            |hidden| build(&projected_sources(effective, hidden), None),
         );
-        let (mut catalog, effective) = build(sources, operation.as_ref().map(|_| &mut origins));
-        let delta = operation
-            .as_ref()
-            .map_or_else(Default::default, |operation| {
-                catalog_hook::project(
-                    self.0,
-                    operation,
-                    config,
-                    &effective[team_hooks::PERMISSIONS],
-                    &catalog,
-                    &origins,
-                    None,
-                )
-            });
-        delta.apply(&mut catalog);
-        (catalog, delta)
+        (rebuilt.unwrap_or(catalog), delta)
     }
 
     pub(crate) fn visible_sources(&self, config: &Value, team_projects: bool) -> Value {
@@ -487,19 +486,46 @@ impl<'state> LegacyPolicy<'state> {
         config: &Value,
         effective: &Value,
         public: &mut Value,
-        build: impl FnOnce(bool, &mut BTreeMap<String, CatalogOrigin>) -> Value,
+        sources: &CatalogSources,
     ) {
         let operation = catalog_hook::capture(self.0);
-        let mut origins = BTreeMap::new();
-        let catalog = operation
+        let visible = self.visible_sources(
+            effective,
+            operation
+                .as_deref()
+                .is_some_and(catalog_hook::team_projects),
+        );
+        let projected = operation
             .as_deref()
-            .map(|operation| build(catalog_hook::team_projects(operation), &mut origins));
+            .is_some_and(HookOperation::projects_ordinary_catalog);
+        if !projected {
+            let mut views = visible.clone();
+            views["model_groups"] = effective["model_groups"].clone();
+            sources.render_views(&views, public);
+        }
+        let projection = operation.as_deref().map(|operation| {
+            self.project_catalog(
+                config,
+                &visible,
+                sources,
+                Some(operation),
+                (!projected).then_some(&public["catalog_models"]),
+            )
+        });
+        if let Some((_, delta)) = projection.as_ref().filter(|_| projected) {
+            sources.render_views(&projected_sources(&visible, &delta.hidden), public);
+        }
         if let Some(worker) = self.0.backend.modules.v2(Module::Aero) {
             public["aero_profiles"] = config
                 .get("aero_profiles")
                 .cloned()
                 .unwrap_or(serde_json::json!([]));
-            aero::augment_public(&worker, config, public, catalog.as_ref());
+            aero::augment_public(
+                &worker,
+                config,
+                public,
+                projection.as_ref().map(|(catalog, _)| catalog),
+            );
         }
         if let Some(section) = operation
             .as_deref()
@@ -508,17 +534,7 @@ impl<'state> LegacyPolicy<'state> {
         {
             public[section.key()] = section.value(config);
         }
-        if let Some((operation, mut catalog)) = operation.zip(catalog) {
-            let projected = operation.projects_ordinary_catalog();
-            let delta = catalog_hook::project(
-                self.0,
-                &operation,
-                config,
-                &effective[team_hooks::PERMISSIONS],
-                &catalog,
-                &origins,
-                (!projected).then_some(&public["catalog_models"]),
-            );
+        if let Some((mut catalog, delta)) = projection {
             delta.apply_management(config, public, &mut catalog, projected);
         }
     }
@@ -837,4 +853,27 @@ impl SubscriptionScan<'_> {
             Ok(source)
         }
     }
+}
+
+fn projected_sources(config: &Value, hidden: &BTreeSet<String>) -> Value {
+    let mut visible = config.clone();
+    visible["models"]
+        .as_array_mut()
+        .expect("normalized models")
+        .retain(|model| !hidden.contains(model["id"].as_str().expect("model ID")));
+    for account in visible["accounts"]
+        .as_array_mut()
+        .expect("normalized accounts")
+    {
+        let prefix = format!("{}/", account["prefix"].as_str().expect("account prefix"));
+        let models = hidden
+            .iter()
+            .filter_map(|id| id.strip_prefix(&prefix))
+            .map(Value::from);
+        account["hidden_models"]
+            .as_array_mut()
+            .expect("hidden models")
+            .extend(models);
+    }
+    visible
 }
