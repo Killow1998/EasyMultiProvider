@@ -65,7 +65,8 @@ def call(method, params):
 
 context = call("prompts/get", {"name": "context"})
 model = arg("--model")
-side, reader = gate("turn", model=model, context=context)
+system_prompt = Path(arg("--system-prompt-file")).read_text()
+side, reader = gate("turn", model=model, context=context, system_prompt=system_prompt)
 action = receive(reader)
 if "hold_tree" in action:
     subprocess.Popen(

@@ -30,7 +30,7 @@ pub(super) fn select_models(
     for _ in 0..3 {
         let publication = CatalogPublication::begin(state).ok_or(ChangeError::Unavailable)?;
         let snapshot = configuration
-            .snapshot()
+            .published()
             .map_err(|_| ChangeError::Unavailable)?;
         if !super::provider_models::unchanged(state, &snapshot, expected_provider) {
             return Err(DiscoveryError::Invalid(

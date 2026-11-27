@@ -253,6 +253,11 @@ fn child_process() {
                 json!({"type":"inference_backend","id":"history","responses":"/inference","compact":"/inference"}),
             ]);
         }
+        if mode == "claude-declared" {
+            manifest["contributions"].as_array_mut().unwrap().push(json!({
+                "type":"claude_cli_callbacks"
+            }));
+        }
         if matches!(mode.as_str(), "decision-panel" | "decision-empty-panel") {
             manifest["contributions"].as_array_mut().unwrap().push(json!({
                 "type":"panel","id":"decision","entry":"decision-settings.js","revision":VERSION

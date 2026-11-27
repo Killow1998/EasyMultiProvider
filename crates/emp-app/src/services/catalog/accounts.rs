@@ -29,7 +29,7 @@ pub(crate) struct CatalogState {
 }
 
 pub(crate) struct BackendRoutes {
-    config: Value,
+    config: Arc<Value>,
     generation: u64,
     pub(crate) routes: crate::modules::catalog_hook::CatalogDelta,
 }
@@ -47,7 +47,7 @@ impl BackendRoutes {
                 .backend
                 .configuration
                 .read()
-                .is_ok_and(|config| *config == self.config)
+                .is_ok_and(|config| Arc::ptr_eq(config.published(), &self.config))
     }
 }
 
@@ -58,17 +58,17 @@ pub(crate) fn refresh_backend_routes(state: &ServerState) {
     }
     let generation = registry.catalog_generation();
     let previous = state.catalog.backend_routes();
-    let Ok(config) = state.backend.configuration.snapshot() else {
+    let Ok(config) = state.backend.configuration.published() else {
         return;
     };
     let (_, routes) = server_catalog_with_routes(state, &config);
     if let Ok(current) = state.backend.configuration.read()
-        && *current == config
+        && Arc::ptr_eq(current.published(), &config)
         && let Ok(mut cached) = state.catalog.routes.lock()
         && generation == registry.catalog_generation()
         && cached.as_ref().is_none_or(|published| {
             published.generation != generation
-                || published.config != config
+                || !Arc::ptr_eq(&published.config, &config)
                 || previous
                     .as_ref()
                     .is_some_and(|previous| Arc::ptr_eq(previous, published))
@@ -120,7 +120,7 @@ fn publish_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
     }
     let path = generated_catalog_path(state);
     let published = publication
-        .commit(&path, catalog, routes, &current, None)
+        .commit(&path, catalog, routes, current.published(), None)
         .map_err(|_| ())?;
     drop(current);
     let count = match published {
@@ -158,7 +158,7 @@ impl<'a> CatalogPublication<'a> {
         path: &Path,
         catalog: Value,
         routes: crate::modules::catalog_hook::CatalogDelta,
-        config: &Value,
+        config: &Arc<Value>,
         selection: Option<(&mut ConfigurationEdit<'_>, &Value, &Value)>,
     ) -> Result<Option<(usize, bool)>, DiscoveryError> {
         let Some(slot) = self.refresh.publication_slot(self.ticket) else {
@@ -179,7 +179,7 @@ impl<'a> CatalogPublication<'a> {
                     Ok::<_, emp_state::ConfigError>((model_count(&catalog), true))
                 })
                 .map_err(|_| DiscoveryError::Unavailable)?;
-            (result, &**edit)
+            (result, edit.published())
         } else {
             let changed = read_catalog(path).as_ref() != Some(&catalog);
             if changed {

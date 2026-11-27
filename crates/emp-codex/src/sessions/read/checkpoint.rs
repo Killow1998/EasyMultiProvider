@@ -56,6 +56,7 @@ impl CodexHomeHistoryReader<'_> {
                 }
                 Err(error) if error.reason() == "compaction_identity_missing" => {
                     if committed.is_none() {
+                        self.check_cancellation()?;
                         let snapshot = self.read_rollout(&anchor, &segment.location, replay)?;
                         visible = snapshot.items;
                         source_model = snapshot.source_model.or(source_model);

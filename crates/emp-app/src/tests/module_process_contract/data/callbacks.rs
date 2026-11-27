@@ -692,6 +692,45 @@ fn inference_backend_final_write_failure_cancels_an_admitted_callback() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn inference_backend_buffered_disconnect_cancels_an_admitted_callback() {
+    assert_inference_backend_disconnect_cancels(b'e', b"409 Conflict");
+}
+
+#[cfg(unix)]
+#[test]
+fn inference_backend_end_chunk_disconnect_cancels_an_admitted_callback() {
+    assert_inference_backend_disconnect_cancels(b'f', b"0\r\n\r\n");
+}
+
+#[cfg(unix)]
+fn assert_inference_backend_disconnect_cancels(gate: u8, marker: &'static [u8]) {
+    run(2, async |server, root, upstream, auth, _| {
+        let (process, listener, _) = start_inference(server, root, true).await;
+        let (writing, resume) = server
+            .state
+            .lifecycle
+            .test_hooks
+            .pause_response_write(RESPONSES, marker);
+        let body = json!({"input":"fixture","stream":gate == b'f'});
+        let (mut client, mut side, credentials) =
+            inference_parent(server, &listener, auth, body.to_string().as_bytes()).await;
+        let mut callback = credentials.send(RESPONSES, STREAM).await;
+        let mut socket = upstream_stream(upstream).await;
+        assert_status(&read_head(&mut callback).await.unwrap(), 200);
+        side.write_u8(gate).await.unwrap();
+        writing.await.unwrap();
+        credentials.reject(&credentials.headers(), 403).await;
+        client.get_mut().set_zero_linger().unwrap();
+        drop(client);
+        let _ = resume.send(());
+        assert_closed(&mut socket).await;
+        settled(server).await;
+        process.stop().await.unwrap();
+    });
+}
+
 #[test]
 fn materialization_for_other_backends_does_not_apply_the_aero_replay_limit() {
     run(2, async |server, root, _, auth, _| {
@@ -744,9 +783,37 @@ async fn inference_parent(
             std::str::from_utf8(operation).unwrap()
         ),
     };
-    assert_status(&read_head(&mut client).await.unwrap(), 200);
-    assert_stream_bytes(&mut client, b"data:a\n\n").await;
+    if body["stream"] == true {
+        assert_status(&read_head(&mut client).await.unwrap(), 200);
+        assert_stream_bytes(&mut client, b"data:a\n\n").await;
+    }
     (client, side, credentials)
+}
+
+#[test]
+fn a_catalog_snapshot_is_current_only_for_its_published_configuration() {
+    run(2, async |server, root, _, _, _| {
+        let (process, _, count) = start_inference(server, root, true).await;
+        let state = &server.state;
+        let routes = state.catalog.backend_routes().unwrap();
+        let configuration = &state.backend.configuration;
+        let original = configuration.snapshot().unwrap();
+        {
+            let mut config = configuration.test_config().lock().unwrap();
+            *config = original.clone();
+        }
+        assert_eq!(configuration.snapshot().unwrap(), original);
+        assert!(!routes.is_current(state));
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::services::catalog::refresh_backend_routes(&state);
+            assert!(state.catalog.backend_routes().unwrap().is_current(&state));
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(count).unwrap(), b"pp");
+        process.stop().await.unwrap();
+    });
 }
 
 #[test]

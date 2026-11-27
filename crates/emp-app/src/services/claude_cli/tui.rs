@@ -1,4 +1,3 @@
-//! A temporary real TUI per user turn. Codex owns history and tool execution.
 mod attachments;
 mod session;
 mod terminal;
@@ -23,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-type TurnKey = (String, String, Option<(String, String)>);
+type TurnKey = (String, String, bool);
 type SharedTurn = Arc<tokio::sync::Mutex<Option<Turn>>>;
 
 #[derive(Default)]
@@ -68,6 +67,7 @@ struct Turn {
     cancelled: Arc<Cancellation>,
     worker: Option<JoinHandle<()>>,
     pending: Vec<String>,
+    output: Vec<Value>,
     turn_id: Option<String>,
     input_len: usize,
     history: u64,
@@ -104,20 +104,14 @@ pub(super) fn execute<'request, Output: AsMut<super::RequestGuard<'request>>>(
         .as_deref()
         .and_then(UpstreamCancel::callback)
         .cloned();
-    let identity = identity(
-        body,
-        incoming,
-        callback
-            .as_ref()
-            .map(|_| (route.provider_id.clone(), route.upstream_model.clone())),
-    );
+    let identity = identity(body, incoming, callback.is_some());
     let stateless = identity.is_none();
     let (key, turn_id) = identity.unwrap_or_else(|| {
         (
             (
                 String::new(),
                 crate::util::random_hex(16).expect("request identity"),
-                None,
+                false,
             ),
             None,
         )
@@ -175,6 +169,13 @@ pub(super) fn execute<'request, Output: AsMut<super::RequestGuard<'request>>>(
             && !turn.pending.is_empty()
             && turn.input_len <= items.len()
             && turn.history == history(&items[..turn.input_len])
+            && (callback.is_none()
+                || items[turn.input_len..]
+                    .strip_prefix(turn.output.as_slice())
+                    .is_some_and(|outputs| {
+                        outputs.len() == turn.pending.len()
+                            && outputs.iter().all(|item| tool_outputs.contains(&item))
+                    }))
             && (turn_id.is_none() || turn.turn_id.is_none() || turn_id == turn.turn_id)
             && turn
                 .pending
@@ -214,6 +215,7 @@ pub(super) fn execute<'request, Output: AsMut<super::RequestGuard<'request>>>(
             cancelled,
             worker: Some(worker),
             pending: Vec::new(),
+            output: Vec::new(),
             turn_id,
             input_len: items.len(),
             history: history(items),
@@ -300,15 +302,41 @@ pub(super) fn execute<'request, Output: AsMut<super::RequestGuard<'request>>>(
             &json!({"usage":emp_protocol::anthropic_projection::anthropic_usage(&transcript["usage"])}),
         );
     }
-    turn.pending = result
+    let output = result
         .as_ref()
         .ok()
-        .into_iter()
-        .flat_map(|response| response.body["output"].as_array().into_iter().flatten())
+        .map(|response| &response.body["output"]);
+    let items = output
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    turn.pending = items
+        .iter()
+        .filter(|item| match item["name"].as_str() {
+            Some("exit_plan_mode" | "enter_plan_mode") => callback.is_none(),
+            _ => true,
+        })
         .filter_map(|item| item["call_id"].as_str().map(str::to_owned))
         .collect();
     if stateless || turn.pending.is_empty() {
         drop(current.take());
+    } else if callback.is_some() {
+        turn.output = items
+            .iter()
+            .cloned()
+            .map(|mut item| {
+                let fields = item.as_object_mut().expect("projected response item");
+                fields.retain(|key, value| match key.as_str() {
+                    "id" | "status" => false,
+                    "namespace" => value != "",
+                    _ => true,
+                });
+                if item["type"] == "message" {
+                    item["content"][0] =
+                        json!({"type":"output_text","text":item["content"][0]["text"]});
+                }
+                item
+            })
+            .collect();
     }
     result.map(|response| ClaudeCliCompletion {
         response,
@@ -342,7 +370,7 @@ fn history(
 fn identity(
     body: &Value,
     incoming: &BTreeMap<String, String>,
-    callback_model: Option<(String, String)>,
+    private: bool,
 ) -> Option<(TurnKey, Option<String>)> {
     let header = |name: &str| {
         incoming
@@ -353,22 +381,17 @@ fn identity(
     let anchor = body
         .as_object()
         .and_then(|body| emp_context::request_history_anchor(body, incoming).ok());
-    let thread = if callback_model.is_some() {
-        header("session-id")
+    let thread = if private {
+        header("x-emp-aero-role-session").or_else(|| header("session-id"))
     } else {
         anchor
             .as_ref()
             .and_then(|anchor| anchor.thread_id.as_deref())
             .or_else(|| header("session-id"))
     }?;
-    Some((
-        (
-            header("x-emp-caller-id").unwrap_or("local").into(),
-            thread.into(),
-            callback_model,
-        ),
-        anchor.and_then(|anchor| anchor.turn_id),
-    ))
+    let caller = header("x-emp-caller-id").unwrap_or("local");
+    let key = (caller.into(), thread.into(), private);
+    Some((key, anchor.and_then(|anchor| anchor.turn_id)))
 }
 
 impl TurnPool {
@@ -392,17 +415,24 @@ impl TurnPool {
         route: &ResolvedRoute,
         body: &Value,
         incoming: &BTreeMap<String, String>,
+        callback: Option<&CallbackCancel>,
     ) {
         if super::selected(route)
+            || callback.is_some_and(|cancel| !cancel.claude_cli)
             || body["generate"] == false
             || route.upstream_model == "codex-auto-review"
             || crate::services::request_facts::memory_kind(body, incoming).is_some()
         {
             return;
         }
-        if let Some((key, _)) = identity(body, incoming, None) {
-            let old = self.0.lock().expect("Claude turn pool").remove(&key);
-            drop(old);
+        if let Some((key, _)) = identity(body, incoming, callback.is_some()) {
+            let mut pool = self.0.lock().expect("Claude turn pool");
+            let idle = pool.get(&key).map(Arc::strong_count) == Some(1);
+            if callback.is_none() || idle {
+                let old = pool.remove(&key);
+                drop(pool);
+                drop(old);
+            }
         }
     }
 }

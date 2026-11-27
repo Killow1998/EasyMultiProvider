@@ -98,7 +98,10 @@ class EmpBackend:
     def compact(self, body, cancelled):
         return self.request(body, cancelled, "/responses/compact")
 
-    def request(self, body, cancelled, path):
+    def respond_for_role(self, body, cancelled, role):
+        return self.request(body, cancelled, "/responses", role)
+
+    def request(self, body, cancelled, path, role=None):
         connection_class = (
             http.client.HTTPSConnection
             if self.url.scheme == "https"
@@ -128,6 +131,8 @@ class EmpBackend:
             if body is not None:
                 headers["Content-Type"] = "application/json"
                 headers["session-id"] = self.session + ":" + digest(body["model"])[:12]
+                if role:
+                    headers["x-emp-aero-role-session"] = digest([self.session, role])
             connection.request(
                 "POST",
                 self.url.path.rstrip("/") + path if body is not None else path,
@@ -595,12 +600,16 @@ def handler_for(
                             "Aero requires a stable session-id header or prompt_cache_key.",
                             code="aero_session_required",
                         )
-                    session = session or body.get("prompt_cache_key")
-                    if not isinstance(session, str) or not session:
-                        raise AeroError("session_id header or prompt_cache_key is required")
                     # API2 sent the session as a header; its parser drops leading
                     # blanks and reads the UTF-8 bytes as Latin-1.
-                    session = session.lstrip(" \t").encode("utf-8").decode("latin-1")
+                    session = session.lstrip(" \t")
+                    session = (
+                        session.encode("utf-8").decode("latin-1")
+                        if session
+                        else body.get("prompt_cache_key")
+                    )
+                    if not isinstance(session, str) or not session:
+                        raise AeroError("session_id header or prompt_cache_key is required")
                     caller = context["caller_id"]
                     request_id = context["request_id"]
                     profile = next(
@@ -660,7 +669,10 @@ def handler_for(
                         self.headers["x-emp-operation"] if callback else None,
                     )
                 )
-                engine = Engine(request_config, backend, lambda state: None)
+                engine = Engine(
+                    request_config, backend, lambda state: None,
+                    backend.respond_for_role if callback and not backend_factory else None,
+                )
                 session_lock = store.session_lock(key)
                 while not session_lock.acquire(timeout=0.05):
                     if cancellation() or self.client_gone():

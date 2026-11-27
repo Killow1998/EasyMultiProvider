@@ -515,7 +515,7 @@ async fn responses_turns(
         state
             .backend
             .claude_turns
-            .selected(&route, &request_body, &incoming);
+            .selected(&route, &request_body, &incoming, None);
         websocket.observation.phase(Phase::ValidateInput);
         if crate::services::claude_cli::selected(&route)
             && let Err(error) = crate::services::claude_cli::preflight_input(&request_body)

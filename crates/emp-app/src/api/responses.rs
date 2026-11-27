@@ -73,19 +73,13 @@ pub(crate) fn execute<'a>(
         }
     };
     let claude_cli = crate::services::claude_cli::selected(&route);
-    if claude_cli
-        && downstream
-            .callback_cancel()
-            .is_some_and(|cancel| !cancel.claude_cli)
-    {
+    if claude_cli && downstream.claude_callback_denied() {
         return unsupported_callback_backend();
     }
-    if downstream.callback_cancel().is_none() {
-        state
-            .backend
-            .claude_turns
-            .selected(&route, &body, &incoming);
-    }
+    state
+        .backend
+        .claude_turns
+        .selected(&route, &body, &incoming, downstream.callback_cancel());
     observation.phase(Phase::ValidateInput);
     if claude_cli && let Err(error) = crate::services::claude_cli::preflight_input(&body) {
         return crate::api::claude_response::http_response_for_route(&error, &route).into();

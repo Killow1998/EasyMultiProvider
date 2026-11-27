@@ -92,14 +92,16 @@ impl<'a> CodexHomeHistoryReader<'a> {
         let database = self.latest_state_database()?;
         let location = locate(&database, thread)?;
         if location.mode != "paginated" {
-            return self.read_rollout(
+            let snapshot = self.read_rollout(
                 anchor,
                 &location,
                 ReplayContext {
                     force_full,
                     ..ReplayContext::resume()
                 },
-            );
+            )?;
+            self.check_cancellation()?;
+            return Ok(snapshot);
         }
         let segments = self.lineage_segments(&database, location, thread)?;
         let mut visible = Vec::<VisibleItem>::new();
@@ -174,6 +176,7 @@ impl HistoryReader for CodexHomeHistoryReader<'_> {
         let database = self.latest_state_database()?;
         let location = locate(&database, source_thread)?;
         let legacy = location.mode == "legacy";
+        self.check_cancellation()?;
         let mut snapshot =
             match self.read_committed_checkpoint(&database, location, source_thread, compaction) {
                 Ok(snapshot) => snapshot,

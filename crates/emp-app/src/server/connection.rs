@@ -799,6 +799,9 @@ async fn drive_connection(
             if let Some(worker) = worker {
                 let _ = worker.await;
             }
+            stream
+                .delivery
+                .finish_response(written && encoded_reply.get().is_some());
         }
         if let Some(inference) = &inference {
             observation.model = inference.model.lock().expect("model observation").take();

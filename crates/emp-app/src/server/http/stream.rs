@@ -5,7 +5,7 @@ use crate::{
         callbacks::{CallbackCancel, OperationRef},
     },
     server::{
-        connection::ForwardCancellation,
+        connection::{ForwardCancellation, ForwardSignal},
         disconnect::{DisconnectMonitor, UpstreamCancel},
         http::error::response_head,
         test_hooks::{ServerHooksHandle, WriteHook},
@@ -27,7 +27,7 @@ use std::{
     net::TcpStream,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker, ready},
@@ -57,6 +57,7 @@ impl StreamConnection {
 #[derive(Default)]
 pub(in crate::server) struct Delivery {
     pending: Mutex<PendingFlush>,
+    backend_parent: OnceLock<ForwardSignal>,
     bytes: AtomicUsize,
     write_hook: WriteHook,
 }
@@ -76,6 +77,12 @@ struct FrameFlush {
 pub(in crate::server) struct Flushed(mpsc::Sender<()>);
 
 impl Delivery {
+    pub(in crate::server) fn finish_response(&self, written: bool) {
+        if !written && let Some(parent) = self.backend_parent.get() {
+            parent.cancel(ForwardCancellation::Peer);
+        }
+    }
+
     pub(in crate::server) fn await_flush(
         &self,
         ack: Flushed,
@@ -198,6 +205,11 @@ impl<'a> BodyOutput<'a> {
         }
     }
 
+    pub(crate) fn claude_callback_denied(&self) -> bool {
+        self.callback_cancel()
+            .is_some_and(|cancel| !cancel.claude_cli)
+    }
+
     pub(crate) fn buffered_cancel(&mut self) -> Option<UpstreamCancel<'_>> {
         match &self.peer {
             InferencePeer::Public(_) => self.response.as_mut().map(UpstreamCancel::Response),
@@ -232,6 +244,9 @@ impl<'a> BodyOutput<'a> {
     }
 
     pub(crate) fn attach_backend(&mut self, operation: OperationRef) {
+        self.delivery
+            .backend_parent
+            .get_or_init(|| operation.parent_signal());
         self.work = Some(ResponseWork::Backend(operation));
     }
 
@@ -320,10 +335,6 @@ impl<'a> BodyOutput<'a> {
     }
 
     fn finish_output(&mut self, reply: Option<Response>, delivered: bool) -> io::Result<()> {
-        let parent = match &self.work {
-            Some(ResponseWork::Backend(operation)) => Some(operation.parent_signal()),
-            _ => None,
-        };
         let confirmation = self.close(reply, delivered);
         if std::mem::take(&mut self.frame_pending)
             && confirmation
@@ -331,9 +342,6 @@ impl<'a> BodyOutput<'a> {
                 .blocking_recv()
                 .is_none()
         {
-            if let Some(parent) = parent {
-                parent.cancel(ForwardCancellation::Peer);
-            }
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         Ok(())

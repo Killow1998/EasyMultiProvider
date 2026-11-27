@@ -9,7 +9,7 @@ use emp_state::{
 use serde_json::Value;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 mod publication;
 pub(crate) mod settings;
@@ -70,18 +70,24 @@ impl ChangeError {
 }
 
 pub(crate) struct ConfigurationState {
-    config: Mutex<Value>,
+    config: Mutex<Arc<Value>>,
     pub(crate) discovery_lock: Mutex<()>,
     pub(crate) config_path: PathBuf,
     pub(crate) vault: VaultStore,
     pub(crate) official_models: RegistrySource,
 }
 
-pub(crate) struct ConfigurationRead<'a>(MutexGuard<'a, Value>);
+pub(crate) struct ConfigurationRead<'a>(MutexGuard<'a, Arc<Value>>);
 
 impl Deref for ConfigurationRead<'_> {
     type Target = Value;
     fn deref(&self) -> &Value {
+        self.published()
+    }
+}
+
+impl ConfigurationRead<'_> {
+    pub(crate) fn published(&self) -> &Arc<Value> {
         &self.0
     }
 }
@@ -106,7 +112,7 @@ impl ConfigurationState {
         official_models: RegistrySource,
     ) -> Self {
         Self {
-            config: Mutex::new(config),
+            config: Mutex::new(Arc::new(config)),
             discovery_lock: Mutex::new(()),
             config_path,
             vault,
@@ -122,9 +128,14 @@ impl ConfigurationState {
         self.read().map(|config| config.clone())
     }
 
+    pub(crate) fn published(&self) -> Result<Arc<Value>, ()> {
+        self.read().map(|config| config.published().clone())
+    }
+
     /// CLI listener overrides describe this process; startup does not save them.
     pub(crate) fn set_listener(&self, host: std::net::IpAddr, port: u16) -> Result<(), ()> {
-        let mut config = self.config.lock().map_err(|_| ())?;
+        let mut current = self.config.lock().map_err(|_| ())?;
+        let config = Arc::make_mut(&mut current);
         config["host"] = Value::String(host.to_string());
         config["port"] = Value::from(port);
         Ok(())
@@ -136,14 +147,42 @@ impl ConfigurationState {
             store: self,
         })
     }
+}
 
-    #[cfg(test)]
-    pub(crate) fn test_config(&self) -> &Mutex<Value> {
-        &self.config
+#[cfg(test)]
+mod test_access {
+    use super::{Arc, ConfigurationRead, ConfigurationState, Value};
+
+    impl ConfigurationState {
+        pub(crate) fn test_config(&self) -> &Self {
+            self
+        }
+
+        pub(crate) fn lock(&self) -> Result<ConfigurationRead<'_>, ()> {
+            self.read()
+        }
+
+        #[cfg(unix)]
+        pub(crate) fn try_lock(&self) -> Result<ConfigurationRead<'_>, ()> {
+            self.config
+                .try_lock()
+                .map(ConfigurationRead)
+                .map_err(|_| ())
+        }
+    }
+
+    impl std::ops::DerefMut for ConfigurationRead<'_> {
+        fn deref_mut(&mut self) -> &mut Value {
+            Arc::make_mut(&mut self.0)
+        }
     }
 }
 
 impl<'a> ConfigurationEdit<'a> {
+    pub(crate) fn published(&self) -> &Arc<Value> {
+        self.current.published()
+    }
+
     pub(crate) fn vault(&self) -> &'a VaultStore {
         &self.store.vault
     }
@@ -181,7 +220,7 @@ impl<'a> ConfigurationEdit<'a> {
             let result = derived(&saved, files)?;
             Ok::<_, E>((saved, result))
         })?;
-        *self.current.0 = saved;
+        *self.current.0 = Arc::new(saved);
         Ok(result)
     }
 
@@ -195,7 +234,7 @@ impl<'a> ConfigurationEdit<'a> {
         match self.persist(candidate, &mut files) {
             Ok(saved) => {
                 files.commit();
-                *self.current.0 = saved;
+                *self.current.0 = Arc::new(saved);
                 Ok(())
             }
             Err(error) => {
@@ -217,7 +256,7 @@ impl<'a> ConfigurationEdit<'a> {
             &self.store.vault,
             self.store.official_models,
         )?;
-        *self.current.0 = saved;
+        *self.current.0 = Arc::new(saved);
         Ok(summary)
     }
 
@@ -233,7 +272,7 @@ impl<'a> ConfigurationEdit<'a> {
             &self.store.vault,
             self.store.official_models,
         )?;
-        *self.current.0 = saved;
+        *self.current.0 = Arc::new(saved);
         Ok(())
     }
 }
