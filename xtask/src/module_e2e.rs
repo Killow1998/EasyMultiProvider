@@ -34,6 +34,16 @@ pub fn run(args: &[String]) -> Result {
     let source = candidate.path().join("source");
     let next_target = candidate.path().join("target");
     let current = build_modules(&root, None)?;
+    let team_packages = temporary.path().join("team");
+    for (protocol, suffix) in [(2, ""), (3, "-api3")] {
+        crate::package::write_team_package(
+            &current.join(format!(
+                "empmod-team{suffix}{}",
+                std::env::consts::EXE_SUFFIX
+            )),
+            &team_packages.join(protocol.to_string()),
+        )?;
+    }
     let transition = temporary.path().join("transition.rs");
     crate::package::write_transition_manifest(&transition, |module| {
         current.join(format!(
@@ -65,6 +75,7 @@ pub fn run(args: &[String]) -> Result {
     test.args(["test", "--locked", "-p", "emp-app", "--test", "e2e"])
         .env("EMP_TRANSITION_MANIFEST", &transition)
         .env("EMP_E2E_MODULE_NEXT_DIR", &next)
+        .env("EMP_E2E_TEAM_PACKAGES", &team_packages)
         .env_remove("EMP_E2E_AERO_PACKAGE");
     if !skip_aero {
         let output = temporary.path().join("aero");
@@ -130,7 +141,7 @@ fn build_modules(root: &Path, target: Option<&Path>) -> Result<PathBuf> {
     if let Some(target) = target {
         command.env("CARGO_TARGET_DIR", target);
     } else {
-        for id in ["aggregate", "decision", "gateway"] {
+        for id in MODULES {
             command.arg("-p").arg(format!("emp-mod-{id}-api3"));
         }
     }

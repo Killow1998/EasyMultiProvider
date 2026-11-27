@@ -35,6 +35,16 @@ fn save(workspace: &Workspace, modules: &Value) {
     );
 }
 
+pub(super) fn install_catalog_probe(workspace: &Workspace) {
+    let path = workspace.root.join("state/modules/modules.json");
+    let mut modules: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let contributor = v3(workspace, "aggregate", "m03-catalog");
+    let aero = v2(workspace, "aero", false);
+    modules["aggregate"] = install(None, Some(&contributor));
+    modules["aero"] = install(Some(&aero), None);
+    save(workspace, &modules);
+}
+
 fn install(api2: Option<&Value>, api3: Option<&Value>) -> Value {
     let mut install = json!({"enabled":true,"versions":{}});
     if let Some(api2) = api2 {

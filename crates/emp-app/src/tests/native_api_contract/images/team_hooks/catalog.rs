@@ -284,17 +284,63 @@ fn plain_catalog(server: &ServerHandle) -> Value {
 
 #[test]
 fn failed_team_catalog_projection_keeps_revoked_models_hidden() {
+    assert_failed_team_catalog_projection(false);
+}
+
+#[test]
+fn failed_team_catalog_projection_honors_core_denial_over_projected_permission() {
+    assert_failed_team_catalog_projection(true);
+}
+
+fn assert_failed_team_catalog_projection(project_available: bool) {
     let (root, server) = shared_catalog_server(false, "https://example.test/v1");
-    let team = catalog_contract(&server, root.path(), json!("host_reply"), |request| {
-        if request["method"] == HookPhase::ProjectCatalog.method() {
-            assert!(contains(
-                &request["params"]["input"]["entries"],
-                "id",
-                SHARED_MODEL
-            ));
-        }
-        Ok(claim(json!(["invalid delta"])))
-    });
+    let mut contributions = vec![
+        json!({"type":"catalog"}),
+        json!({"type":"hook","phase":"project_catalog"}),
+    ];
+    if project_available {
+        let mut config = server
+            .state
+            .backend
+            .configuration
+            .test_config()
+            .lock()
+            .unwrap();
+        config["accounts"][1]["id"] = json!(SHARED);
+        config["accounts"][1]["workspace_shared"] = json!(true);
+        contributions.push(json!({"type":"hook","phase":"project_accounts"}));
+    }
+    let team = install_contract(
+        &server,
+        root.path(),
+        "team",
+        1,
+        json!(contributions),
+        json!({
+            (HookPhase::ProjectAccounts.method()): project(json!({})),
+            (HookPhase::ProjectCatalog.method()): "host_reply",
+        }),
+        |request| {
+            if request["method"] == HookPhase::ProjectCatalog.method() {
+                assert!(contains(
+                    &request["params"]["input"]["entries"],
+                    "id",
+                    SHARED_MODEL
+                ));
+            }
+            Ok(claim(json!(["invalid delta"])))
+        },
+    );
+    if project_available {
+        let config = server.state.backend.configuration.snapshot().unwrap();
+        let projected = crate::modules::legacy_policy(&server.state)
+            .account_projection(&config)
+            .unwrap();
+        assert_eq!(
+            projected.effective["_emp_team_permissions"][SHARED]["available"],
+            true
+        );
+    }
     let plain = plain_catalog(&server);
     let public = parsed_body(&request(
         &server,

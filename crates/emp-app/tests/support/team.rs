@@ -1,14 +1,15 @@
 use super::modules::{BuiltModule, ModuleEmp, ModuleRelease, eventually};
-use super::{Emp, Response, SseClient, Upstream, Workspace, http, io_timeout, write_file};
+use super::{
+    Emp, Response, SseClient, Upstream, WebSocketUpstream, Workspace, http, io_timeout, write_file,
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use emp_test_support::{Deadline, OwnedChild, test_timeout};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,6 +18,12 @@ use tempfile::TempDir;
 pub const PASSWORD: &str = "team-e2e-password";
 pub const SHARED_MODEL: &str = "team-shared-fixture-model";
 const PERSONAL_MODEL: &str = "team-personal-fixture-model";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    Api2,
+    Api3,
+}
 
 pub fn poll<T>(description: &str, mut observe: impl FnMut(&Deadline) -> Option<T>) -> T {
     let deadline = Deadline::after(test_timeout(Duration::from_secs(30)));
@@ -67,10 +74,7 @@ impl TeamServer {
 
     pub fn restart(&mut self) {
         assert!(self.child.is_none(), "Team server is already running");
-        let binary = Path::new(env!("CARGO_BIN_EXE_EMP"))
-            .parent()
-            .expect("build directory")
-            .join(format!("empmod-team{}", std::env::consts::EXE_SUFFIX));
+        let binary = BuiltModule::team_package_path(2);
         let mut command = Command::new(&binary);
         command
             .arg("serve")
@@ -133,6 +137,7 @@ pub struct Report {
 
 pub struct TeamRelay {
     port: u16,
+    websocket_port: Arc<AtomicU16>,
     stopping: Arc<AtomicBool>,
     drop_reply: Arc<AtomicBool>,
     hold_reply: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
@@ -150,6 +155,7 @@ impl TeamRelay {
         let socket = listener();
         let port = socket.local_addr().expect("relay address").port();
         let stopping = Arc::new(AtomicBool::new(false));
+        let websocket_port = Arc::new(AtomicU16::new(0));
         let drop_reply = Arc::new(AtomicBool::new(false));
         let hold_reply = Arc::new(Mutex::new(None::<mpsc::Receiver<()>>));
         let reports = Arc::new(Mutex::new(Vec::new()));
@@ -158,20 +164,22 @@ impl TeamRelay {
         let discard = Arc::clone(&drop_reply);
         let hold = Arc::clone(&hold_reply);
         let observed = Arc::clone(&reports);
+        let websocket_destination = websocket_port.clone();
         let worker = thread::spawn(move || {
             thread::scope(|scope| {
                 for stream in socket.incoming() {
                     if stopped.load(Ordering::Acquire) {
                         break;
                     }
-                    let stream = stream.expect("Team relay connection");
+                    let downstream = stream.expect("Team relay connection");
                     let discard = Arc::clone(&discard);
                     let hold = Arc::clone(&hold);
                     let observed = Arc::clone(&observed);
                     let accepted = accepted.clone();
+                    let websocket_destination = websocket_destination.clone();
                     scope.spawn(move || {
                         let deadline = Deadline::after(io_timeout());
-                        let mut stream = deadline.io(stream);
+                        let mut stream = deadline.io(&downstream);
                         let (line, headers, body) =
                             super::http::read_message(&mut stream, false).expect("read Team request");
                         let method = line.split_whitespace().next().expect("Team HTTP method");
@@ -193,15 +201,20 @@ impl TeamRelay {
                             .expect("provider catalog reply");
                             return;
                         }
-                        let destination = if path.starts_with("/v1/") {
+                        let websocket_port = websocket_destination.load(Ordering::Acquire);
+                        let upgrade = websocket_port != 0 && headers.get("upgrade")
+                            .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+                        let destination = if upgrade {
+                            websocket_port
+                        } else if path.starts_with("/v1/") {
                             provider
                         } else {
                             server
                         };
-                        let Ok(backend) = TcpStream::connect(("127.0.0.1", destination)) else {
+                        let Ok(upstream) = TcpStream::connect(("127.0.0.1", destination)) else {
                             return;
                         };
-                        let mut backend = Deadline::after(io_timeout()).io(backend);
+                        let mut backend = Deadline::after(io_timeout()).io(&upstream);
                         write!(
                             backend,
                             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{destination}\r\n"
@@ -214,13 +227,18 @@ impl TeamRelay {
                         }
                         write!(
                             backend,
-                            "Content-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
+                            "Content-Length: {}\r\nConnection: {}\r\n\r\n",
+                            body.len(),
+                            if upgrade { "Upgrade" } else { "close" },
                         )
                         .and_then(|()| backend.write_all(&body))
                         .expect("Team request body");
                         let deadline = Deadline::after(io_timeout());
                         backend.set_deadline(&deadline);
+                        if upgrade {
+                            relay_websocket(downstream, upstream, deadline);
+                            return;
+                        }
                         if destination == provider {
                             stream.set_deadline(&deadline);
                             let _ = std::io::copy(&mut backend, &mut stream);
@@ -274,6 +292,7 @@ impl TeamRelay {
         });
         Self {
             port,
+            websocket_port,
             stopping,
             drop_reply,
             hold_reply,
@@ -285,6 +304,14 @@ impl TeamRelay {
 
     fn base(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub fn forward_websocket_to(&self, upstream: &WebSocketUpstream) {
+        let port = url::Url::parse(&upstream.base_url())
+            .unwrap()
+            .port()
+            .unwrap();
+        self.websocket_port.store(port, Ordering::Release);
     }
 
     pub fn drop_next_report_reply(&self) {
@@ -313,6 +340,10 @@ impl TeamRelay {
         assert_eq!(count, 1, "duplicate writer delivered {id}: {reports:?}");
     }
 
+    pub fn report_count(&self) -> usize {
+        self.reports.lock().expect("wire reports").len()
+    }
+
     fn finish(mut self) -> thread::Result<()> {
         self.shutdown()
     }
@@ -339,6 +370,21 @@ impl Drop for TeamRelay {
             let _ = writeln!(std::io::stderr(), "Team relay worker panicked");
         }
     }
+}
+
+fn relay_websocket(downstream: TcpStream, upstream: TcpStream, deadline: Deadline) {
+    downstream.set_nonblocking(true).unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut downstream = tokio::net::TcpStream::from_std(downstream).unwrap();
+        let mut upstream = tokio::net::TcpStream::from_std(upstream).unwrap();
+        let forward = tokio::io::copy_bidirectional(&mut downstream, &mut upstream);
+        let _ = tokio::time::timeout(deadline.remaining(), forward).await;
+    });
 }
 
 pub fn team(emp: &Emp, action: &str, body: Value, expected: u16) -> Value {
@@ -392,8 +438,11 @@ pub struct Team {
 }
 
 impl Team {
-    pub fn start() -> Self {
-        let current = BuiltModule::current("team");
+    pub fn start(protocol: Protocol) -> Self {
+        let current = match protocol {
+            Protocol::Api2 => BuiltModule::team_package(2),
+            Protocol::Api3 => BuiltModule::team_package(3),
+        };
         let server = TeamServer::start();
         let subscription = Upstream::start();
         let relay = TeamRelay::start(server.port, &subscription);
@@ -446,9 +495,27 @@ impl Team {
                 );
             }
             fixture.workspaces.push(workspace);
-            let emp = fixture.release.start_emp(&fixture.workspaces[index]);
-            emp.change("team", "install");
+            let workspace = &fixture.workspaces[index];
+            if protocol == Protocol::Api3 {
+                let directory = workspace.root.join("state/modules");
+                std::fs::create_dir_all(&directory).expect("module directory");
+                let artifact = fixture.current.stage(&directory);
+                write_file(
+                    &directory.join("modules.json"),
+                    &json!({"team":{"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}}}).to_string(),
+                );
+            }
+            let emp = fixture.release.start_emp(workspace);
+            if protocol == Protocol::Api2 {
+                emp.change("team", "install");
+            }
             emp.active(&fixture.current);
+            let panel = emp.get(&format!(
+                "/assets/module-team.js?revision={}",
+                fixture.current.digest
+            ));
+            assert_eq!(panel.status, 200, "{}", panel.text());
+            assert!(!panel.body.is_empty());
             fixture.devices.push(emp);
         }
         fixture.login(0, "deployment", "vps_admin");
@@ -514,6 +581,34 @@ impl Team {
         );
         assert_eq!(status["joined"], true);
         assert_eq!(status["identity"]["member"]["role"], role);
+    }
+
+    pub fn member_scope(&self, device: usize) -> String {
+        let status = report(&self.devices[device], "/api/team/status");
+        let workspace = status["identity"]["workspace"]["id"].as_str().unwrap();
+        assert_eq!(status["identity"]["member"]["id"], self.member);
+        let device =
+            std::fs::read_to_string(self.workspaces[device].root.join("state/team-device-id"))
+                .expect("member device identity");
+        format!("{workspace}:{}:{device}", self.member)
+    }
+
+    pub fn outbox(&self, device: usize) -> Vec<(String, Value)> {
+        let path = self.workspaces[device].root.join("state/usage.sqlite3");
+        let connection =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("open fixture usage ledger");
+        let mut query = connection
+            .prepare("SELECT scope,payload FROM team_outbox ORDER BY rowid")
+            .unwrap();
+        query
+            .query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))
+            .unwrap()
+            .map(|row| {
+                let (scope, payload) = row.unwrap();
+                (scope, serde_json::from_str(&payload).unwrap())
+            })
+            .collect()
     }
 
     pub fn share(&self) -> String {

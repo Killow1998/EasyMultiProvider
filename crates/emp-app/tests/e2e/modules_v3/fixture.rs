@@ -4,7 +4,7 @@ use emp_modules::{
     decision_plan::{DISCOVERY_PLAN, PLAN},
     gateway_plan,
     handshake::{INITIALIZE, Initialize, OPERATION_HEADER},
-    manifest::READ_PANEL,
+    manifest::{HookPhase, READ_PANEL},
 };
 use emp_test_support::{Deadline, DeadlineIo, test_timeout, write_executable};
 use serde_json::{Value, json};
@@ -186,6 +186,38 @@ fn child_process() {
     let request = read_control(&mut input).unwrap();
     assert_eq!(request["method"], INITIALIZE);
     let initialize: Initialize = serde_json::from_value(request["params"].clone()).unwrap();
+    if mode == "m03-catalog" {
+        let root = initialize.state_dir.ancestors().nth(4).unwrap();
+        let delta = root.join("catalog-delta.json");
+        let completed = root.join("call-finished.json");
+        let mut notifications = Vec::new();
+        let manifest = json!({"id":id,"module_version":"3.0.0","host_api":{"major":3,"min_minor":0},
+            "contributions":[{"type":"catalog"},{"type":"hook","phase":"project_catalog"},
+                {"type":"hook","phase":"call_finished"}]});
+        write_control(&mut output, &request["id"], json!({"manifest":manifest}));
+        while let Some(request) = read_control(&mut input) {
+            if request["id"].is_null() {
+                if request["method"] == HookPhase::CallFinished.method() {
+                    notifications
+                        .push(json!({"pid":std::process::id(),"notification":request["params"]}));
+                    emp_state::atomic_write_private_state(
+                        &completed,
+                        &serde_json::to_vec(&notifications).unwrap(),
+                    )
+                    .unwrap();
+                }
+                continue;
+            }
+            assert_eq!(request["method"], HookPhase::ProjectCatalog.method());
+            let projection: Value = serde_json::from_slice(&fs::read(&delta).unwrap()).unwrap();
+            write_control(
+                &mut output,
+                &request["id"],
+                json!({"status":"claimed","value":projection}),
+            );
+        }
+        return;
+    }
     if mode == "wrong-id" {
         let workspace = initialize.state_dir.ancestors().nth(4).unwrap();
         fs::write(
@@ -268,6 +300,12 @@ fn read_control(input: &mut impl BufRead) -> Option<Value> {
     input.read_line(&mut line).unwrap();
     assert_eq!(line, "\r\n");
     Some(serde_json::from_reader(input.take(length)).unwrap())
+}
+
+fn write_control(output: &mut impl Write, id: &Value, result: Value) {
+    let reply = json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
+    write!(output, "Content-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+    output.flush().unwrap();
 }
 
 async fn serve_plans(

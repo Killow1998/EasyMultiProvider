@@ -65,10 +65,48 @@ impl BuiltModule {
         )
     }
 
+    pub fn team_package(host_api: u64) -> Self {
+        let package = Self::team_package_path(host_api);
+        let module = if host_api == 3 {
+            Self::api3_package(
+                &package,
+                "team",
+                include_str!("../../../emp-mod-team-api3/Cargo.toml"),
+            )
+        } else {
+            Self::from_binary(&package, "team")
+        };
+        assert_eq!(module.host_api, host_api, "Team package host API");
+        let checksum = package.with_file_name(format!("{}.sha256", module.asset_name()));
+        let expected = std::fs::read_to_string(checksum).expect("Team package checksum");
+        assert_eq!(
+            expected.split_whitespace().next(),
+            Some(module.digest.as_str())
+        );
+        module
+    }
+
+    pub fn team_package_path(host_api: u64) -> PathBuf {
+        let packages =
+            std::env::var_os("EMP_E2E_TEAM_PACKAGES").expect("Team packages from module-e2e");
+        Path::new(&packages)
+            .join(host_api.to_string())
+            .join(format!(
+                "EMP-mod-team-{}-{}{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                std::env::consts::EXE_SUFFIX,
+            ))
+    }
+
     fn api3(id: &str, manifest: &str) -> Self {
         let binary = Path::new(env!("CARGO_BIN_EXE_EMP"))
             .with_file_name(format!("empmod-{id}-api3{}", std::env::consts::EXE_SUFFIX));
-        let bytes = std::fs::read(&binary)
+        Self::api3_package(&binary, id, manifest)
+    }
+
+    fn api3_package(binary: &Path, id: &str, manifest: &str) -> Self {
+        let bytes = std::fs::read(binary)
             .unwrap_or_else(|error| panic!("build {} with module-e2e: {error}", binary.display()));
         let version = manifest
             .lines()
@@ -81,6 +119,14 @@ impl BuiltModule {
             host_api: 3,
             bytes: Arc::new(bytes),
         }
+    }
+
+    pub fn stage(&self, directory: &Path) -> Value {
+        let path = self.installed_path(directory);
+        std::fs::write(&path, self.bytes.as_slice()).expect("stage packaged module");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("make packaged module executable");
+        json!({"digest":self.digest,"version":self.version})
     }
 
     fn installed_path(&self, directory: &Path) -> PathBuf {

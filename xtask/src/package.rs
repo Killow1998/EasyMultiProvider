@@ -932,6 +932,15 @@ fn write_dmg(
     run_hdiutil_create(&mut command)
 }
 
+pub(crate) fn write_team_package(binary: &Path, directory: &Path) -> Result {
+    fs::create_dir_all(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+    let artifact = directory.join(Module::Team.asset());
+    copy(binary, &artifact)?;
+    make_executable(&artifact)?;
+    write_checksum(&artifact)?;
+    Ok(())
+}
+
 fn write_checksum(path: &Path) -> Result<PathBuf> {
     let name = path
         .file_name()

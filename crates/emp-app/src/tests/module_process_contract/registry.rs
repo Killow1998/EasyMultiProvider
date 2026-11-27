@@ -2027,3 +2027,59 @@ fn assert_legacy_team_budget(path: &str, content_type: &str, body: &[u8]) {
     server.shutdown().unwrap();
     drop(observer);
 }
+
+#[test]
+fn images_and_realtime_budget_use_the_captured_api2_worker_after_replacement() {
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    seed_disabled_team(root);
+    let auth = json!({"tokens":{"access_token":"native-token","account_id":"native-owner"}});
+    std::fs::write(root.join("auth.json"), auth.to_string()).unwrap();
+    let path = root.join("state/team-profile.json");
+    let vault = emp_state::VaultStore::from_sources(None, &root.join("state/master.key")).unwrap();
+    let mut profile = vault.read_encrypted_json(&path).unwrap();
+    profile["session"]["identity"]["native_usage"] = json!([{
+        "share":"cccccccccccccccccccccccccccccccc",
+        "account_identity":emp_state::accounts::account_auth_identity(&auth),
+    }]);
+    vault.write_encrypted_json(&path, &profile).unwrap();
+    with_runtime_fixture(dir, async |server, _| {
+        change_module(server, "team", "enable", 200).await;
+        let state = &server.state;
+        let policy = crate::modules::legacy_policy(state);
+        let hooks = policy.call_hooks(None);
+        let context = crate::modules::AccessContext::default().with_hooks(state, &hooks);
+        let retired = state
+            .backend
+            .modules
+            .registry
+            .clear(TEAM_MODULE, None)
+            .unwrap();
+        assert!(
+            crate::modules::legacy_runtime("team")
+                .hold_for_test(&state.backend.modules)
+                .is_none()
+        );
+        let route = emp_domain::resolved_route_from_parts(
+            "model",
+            serde_json::from_value(json!({"id":"codex-native","base_url":"http://127.0.0.1:1",
+                "protocol":"responses","auth_mode":"forward","implicit_native":true}))
+            .unwrap(),
+            serde_json::from_value(json!({"id":"model","upstream_id":"model"})).unwrap(),
+            emp_domain::RouteSource::ImplicitNative,
+        )
+        .unwrap();
+        let images = policy.image_budget(&route, &context).err();
+        let realtime = policy.prepare_realtime(&auth, &context).err();
+        let codes =
+            [images, realtime].map(|error| error.map(|error| error.body["error"]["code"].clone()));
+        assert_eq!(
+            codes,
+            [
+                Some(json!("workspace_budget_unavailable")),
+                Some(json!("workspace_budget_unavailable"))
+            ]
+        );
+        drop(retired);
+    });
+}

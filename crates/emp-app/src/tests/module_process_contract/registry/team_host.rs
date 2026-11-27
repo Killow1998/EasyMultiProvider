@@ -1163,3 +1163,71 @@ fn disable_waits_for_admitted_host_writes_and_rejects_new_ones() {
         process.stop().await.unwrap();
     });
 }
+
+#[test]
+fn disable_after_disconnect_waits_for_the_admitted_host_write() {
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    super::seed_installed_api3(root);
+    let path = root.join("state/modules/modules.json");
+    let gateway: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    install(root);
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["gateway"] = gateway["gateway"].clone();
+    fs::write(path, saved.to_string()).unwrap();
+    with_runtime_fixture(dir, async |server, root| {
+        let active = active(server);
+        let peer = &active.connection;
+        let view = read(peer).await;
+        let probes = &server.state.backend.modules.registry.probes;
+        let (writing, release) = pause(&probes.before_team_host_write);
+        let _write = peer
+            .start_request(
+                HOST_CALL,
+                json!({"method":STATE_SAVE,"params":save(&view, "after-disconnect")}),
+            )
+            .unwrap();
+        observed(writing).await;
+        active.take_process().unwrap().stop().await.unwrap();
+        assert!(server.state.backend.modules.registry.get("team").is_none());
+
+        let (saving_gateway, release_gateway) = pause(&probes.before_install_save);
+        let gateway_enable = change_module(server, "gateway", "enable", 200);
+        let verify = async {
+            observed(saving_gateway).await;
+            let (entered, changing) = oneshot::channel();
+            *probes.changes_contended.lock().unwrap() = Some(entered);
+            let disable = change_module(server, "team", "disable", 200);
+            tokio::pin!(disable);
+            let finish_write = async {
+                assert!(
+                    observed(changing).await,
+                    "Gateway must still hold the module change lock"
+                );
+                let (waiting, contended) = oneshot::channel();
+                *probes.changes_contended.lock().unwrap() = Some(waiting);
+                release_gateway.send(()).unwrap();
+                assert!(
+                    observed(contended).await,
+                    "disable must wait for the admitted host write"
+                );
+            };
+            tokio::select! {
+                biased;
+                () = finish_write => {}
+                _ = &mut disable => panic!("disable returned while a disconnected generation was writing"),
+            }
+            release.send(()).unwrap();
+            disable.await;
+        };
+        tokio::join!(gateway_enable, verify);
+        let profile = server
+            .state
+            .backend
+            .configuration
+            .vault
+            .read_encrypted_json(&root.join(PROFILE))
+            .unwrap();
+        assert_eq!(profile["session"]["token"], "after-disconnect");
+    });
+}

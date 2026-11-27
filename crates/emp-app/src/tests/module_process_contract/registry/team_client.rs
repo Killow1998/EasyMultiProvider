@@ -358,7 +358,10 @@ async fn login(server: &ServerHandle, base: &str, name: &str) {
 }
 
 async fn check_access(server: &ServerHandle, shared: bool) -> Value {
-    let peer = active(server).connection.clone();
+    budget_request(active(server).connection.clone(), shared).await
+}
+
+async fn budget_request(peer: emp_modules::peer::PeerHandle, shared: bool) -> Value {
     let id = if shared {
         format!("team-{SHARE}")
     } else {
@@ -482,17 +485,22 @@ fn api3_vps_unauthorized_clears_only_the_request_session() {
 #[test]
 fn api3_budget_waits_for_its_initial_outbox_while_background_drains_new_usage() {
     fixture(true, false, async |server, _, workspace, _| {
-        for index in 0..100 {
-            queue(server, SCOPE, &format!("initial-{index}"));
-        }
+        let expected = (0..100)
+            .map(|index| queue(server, SCOPE, &format!("initial-{index}")))
+            .collect::<Vec<_>>();
         let initial_tail = queue(server, SCOPE, "initial-tail");
         let first = workspace.gate("report");
         let second = workspace.gate("report");
         let late = workspace.gate("report");
         let (decision, late_id) = tokio::join!(check_access(server, true), async {
             let batch = observed(first).await;
-            let ids = batch.body["events"].as_array().unwrap();
-            assert_eq!(ids.len(), 100);
+            let ids = batch.body["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["id"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(ids, expected);
             let late_id = queue(server, SCOPE, "arrived-during-budget");
             crate::modules::host::usage_ready(&active(server));
             batch.reply.send(Reply::Default).ok().unwrap();
@@ -1008,4 +1016,205 @@ fn api3_login_returns_committed_session_while_catalog_contribution_times_out() {
             "{events:?}"
         );
     });
+}
+
+#[cfg(unix)]
+#[test]
+fn api3_login_catalog_is_published_by_the_background_worker() {
+    fixture(false, false, async |server, _, _, base| {
+        use crate::services::catalog;
+
+        catalog::forget_pending_catalog_publication(&server.state);
+        let path = catalog::generated_catalog_path(&server.state);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, br#"{"unpublished":true}"#).unwrap();
+        login(server, base, "background-publication").await;
+        assert_eq!(status(server, 200).await["joined"], true);
+        assert_eq!(fs::read(&path).unwrap(), br#"{"unpublished":true}"#);
+
+        let idle = std::thread::scope(|threads| {
+            let worker = threads.spawn(|| catalog::run_refresh_worker(&server.state));
+            let idle = server.state.catalog.wait_until_idle(budget());
+            server.state.request_shutdown();
+            catalog::stop_refresh_worker(&server.state);
+            worker.join().unwrap();
+            idle
+        });
+        assert!(idle, "catalog worker did not finish the login publication");
+        let published: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(published["models"].is_array(), "{published}");
+    });
+}
+
+fn with_callback_host(
+    configure: impl FnOnce(&mut emp_modules::peer::Handlers),
+    check: impl AsyncFnOnce(&emp_modules::peer::PeerHandle, &Path, &Workspace),
+) {
+    use emp_modules::{
+        peer::Handlers,
+        team_host::{ACTIVATE, END_OPERATION, USAGE_TAIL},
+    };
+
+    let root = fixture_dir().unwrap();
+    let workspace = Arc::<Workspace>::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new()
+            .fallback(upstream)
+            .with_state(workspace.clone());
+        let vps = tokio::spawn(async { axum::serve(listener, router).await.unwrap() });
+        let mut handlers = Handlers::default();
+        handlers.register(STATE_READ, move |_, _, _| {
+            Ok(json!({
+                "revision":"fixture","config_revision":"fixture","device":DEVICE,
+                "recovery_required":false,"scope_ref":SCOPE,"english":true,
+                "profile":{"session":{"base":base,"token":"fixture","identity":identity()},
+                    "imported":{(format!("team-{SHARE}")):{
+                        "workspace":WORKSPACE,"share":SHARE,"version":1,"available":true,
+                        "expires_at":4_102_444_800_i64,
+                    }}}
+            }))
+        });
+        handlers.register(END_OPERATION, |_, _, _| Ok(Value::Null));
+        handlers.register(USAGE_TAIL, |_, _, _| Ok(Value::Null));
+        configure(&mut handlers);
+        let (process, _) = super::ModuleProcess::start(
+            super::fixture("team-api3"),
+            root.path(),
+            handlers,
+            budget(),
+            None,
+        )
+        .await
+        .unwrap();
+        let peer = process.connection();
+        let notices = root.path().join("notices.json");
+        peer.call(ACTIVATE, json!(notices), budget()).unwrap();
+        check(&peer, &notices, workspace.as_ref()).await;
+        process.stop().await.unwrap();
+        vps.abort();
+    });
+}
+
+#[test]
+fn api3_background_retries_a_rejected_usage_lease_and_reports_the_event() {
+    use emp_modules::{
+        peer::ResponseError,
+        team_host::{BEGIN_OPERATION, USAGE_ACK, USAGE_PENDING, USAGE_READY},
+    };
+
+    let (failed, rejected) = oneshot::channel();
+    let (acked, receipt) = oneshot::channel();
+    with_callback_host(
+        |handlers| {
+            let failed = Mutex::new(Some(failed));
+            handlers.register(BEGIN_OPERATION, move |params, _, _| {
+                if params["callback"] == "usage" {
+                    if let Some(failed) = failed.lock().unwrap().take() {
+                        failed.send(()).unwrap();
+                        return Err(ResponseError {
+                            code: 503,
+                            message: "lease unavailable".into(),
+                            data: None,
+                        });
+                    }
+                    return Ok(json!("usage"));
+                }
+                Err(ResponseError {
+                    code: 503,
+                    message: "poll unavailable".into(),
+                    data: None,
+                })
+            });
+            let acked = Arc::new(Mutex::new(Some(acked)));
+            let pending = acked.clone();
+            handlers.register(USAGE_PENDING, move |params, _, _| {
+                assert_eq!(params["lease"], "usage");
+                assert_eq!(params["params"]["scope_ref"], SCOPE);
+                let events = if pending.lock().unwrap().is_some() {
+                    json!([{"id":"durable-event"}])
+                } else {
+                    json!([])
+                };
+                Ok(json!({"events":events}))
+            });
+            handlers.register(USAGE_ACK, move |params, _, _| {
+                assert_eq!(params["params"]["scope_ref"], SCOPE);
+                acked
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(params["params"]["event_ids"].clone())
+                    .unwrap();
+                Ok(Value::Null)
+            });
+        },
+        async |peer, _, workspace| {
+            let report = workspace.gate("report");
+            peer.notify(USAGE_READY, Value::Null).unwrap();
+            observed(rejected).await;
+            peer.notify(USAGE_READY, Value::Null).unwrap();
+            let sent = observed(report).await;
+            assert_eq!(sent.body["events"], json!([{"id":"durable-event"}]));
+            sent.reply.send(Reply::Default).ok().unwrap();
+            assert_eq!(observed(receipt).await, json!(["durable-event"]));
+        },
+    );
+}
+
+#[test]
+fn api3_budget_notice_is_retried_without_duplicate_history() {
+    use emp_modules::{
+        peer::ResponseError,
+        team_host::{BEGIN_OPERATION, DISPLAY_NOTICE},
+    };
+
+    let pushes = Arc::new(Mutex::new(Vec::new()));
+    let captured = pushes.clone();
+    with_callback_host(
+        |handlers| {
+            handlers.register(BEGIN_OPERATION, |_, _, _| Ok(json!("usage")));
+            handlers.register(DISPLAY_NOTICE, move |params, _, _| {
+                let mut pushes = captured.lock().unwrap();
+                pushes.push(params["params"].clone());
+                if pushes.len() == 1 {
+                    return Err(ResponseError {
+                        code: 503,
+                        message: "display unavailable".into(),
+                        data: None,
+                    });
+                }
+                Ok(Value::Null)
+            });
+        },
+        async |peer, history, workspace| {
+            workspace
+                .exhausted
+                .store(true, std::sync::atomic::Ordering::Release);
+            let check = || budget_request(peer.clone(), true);
+            assert_eq!(check().await["error"]["code"], "workspace_budget_reached");
+            let first = fs::read(history).unwrap();
+            let recorded: Value = serde_json::from_slice(&first).unwrap();
+            assert_eq!(recorded.as_array().unwrap().len(), 1);
+            assert_eq!(pushes.lock().unwrap().len(), 1);
+            assert_eq!(check().await["error"]["code"], "workspace_budget_reached");
+            {
+                let pushes = pushes.lock().unwrap();
+                assert_eq!(pushes.len(), 2);
+                assert_eq!(pushes[0], pushes[1]);
+                assert!(pushes[0][0].as_str().is_some_and(|title| !title.is_empty()));
+            }
+            assert_eq!(check().await["error"]["code"], "workspace_budget_reached");
+            assert_eq!(pushes.lock().unwrap().len(), 2);
+            assert_eq!(fs::read(history).unwrap(), first);
+        },
+    );
 }
