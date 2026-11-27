@@ -875,6 +875,7 @@ fn outbox_preserves_event_ids_and_rejects_other_scopes() {
             json!([{"account_identity":"fixture-identity","share":SHARE}]);
         assert!(call(&peer, CREDENTIALS_APPLY, grant).await["value"].is_object());
         let state = server.state.clone();
+        let usage_scope = scope.clone();
         tokio::task::spawn_blocking(move || {
             let route = emp_domain::resolved_route_from_parts(
                 "demo/model",
@@ -898,6 +899,10 @@ fn outbox_preserves_event_ids_and_rejects_other_scopes() {
                 "responses",
             );
             request.native_credentials(&route, &Default::default(), Some("fixture-identity"));
+            request.access_usage(Some(Some(crate::modules::UsageAttachment {
+                scope: usage_scope,
+                share: SHARE.into(),
+            })));
             request.dispatch();
             request.status(200, "none");
             request.observe(&json!({"type":"response.completed","response":{

@@ -1,4 +1,5 @@
-use super::{aero, team::RequestDenied};
+use super::aero;
+use crate::modules::TeamRequestDenied as RequestDenied;
 use crate::modules::{
     AccessContext, AccessFacts, AccessOperation, BudgetOwner, CallHooks, TeamDelegation,
     UsageAttachment, catalog_hook, hooks::HookOperation, host, team_access as team_hooks,
@@ -17,7 +18,40 @@ use emp_updater::manager::UpdateManager;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
+mod team_transition;
 mod v2_team;
+use crate::modules::team::Profile;
+use std::sync::Arc;
+pub(super) use team_transition::TeamTransition;
+
+pub(crate) struct TeamStateHandle {
+    profile: Arc<Profile>,
+    pub(in crate::modules::legacy_v2) legacy_team_state: v2_team::LegacyTeamState,
+    pub(super) transition: Arc<TeamTransition>,
+}
+
+impl TeamStateHandle {
+    pub(crate) fn open(
+        path: std::path::PathBuf,
+        vault: &emp_state::VaultStore,
+        config: &Value,
+    ) -> Self {
+        let profile = Arc::new(Profile::open(path, vault, config));
+        let transition = Arc::<TeamTransition>::default();
+        Self {
+            legacy_team_state: v2_team::open_legacy_team(
+                Arc::clone(&profile),
+                Arc::clone(&transition),
+            ),
+            profile,
+            transition,
+        }
+    }
+
+    pub(in crate::modules) fn profile(&self) -> &Profile {
+        &self.profile
+    }
+}
 
 pub(crate) struct LegacyPolicy<'a>(pub(super) &'a ServerState);
 
@@ -42,8 +76,22 @@ impl<'state> LegacyPolicy<'state> {
         budget: bool,
         owner: &BudgetOwner,
     ) -> Result<(), RequestDenied> {
-        if route.dialect == Dialect::CodexNative && owner.api3 {
-            return Ok(());
+        if owner.api3 {
+            if route.dialect == Dialect::CodexNative {
+                return Ok(());
+            }
+            let source = route
+                .provider
+                .value()
+                .get("account")
+                .and_then(|account| account["_emp_shared_source"].as_str())
+                .unwrap_or(&route.provider_id);
+            return self
+                .0
+                .backend
+                .team
+                .profile()
+                .check_route(source, false, tier);
         }
         self.check_legacy_route(route, tier, owner, budget)
     }
@@ -268,8 +316,22 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     pub(crate) fn refresh_target(&self, id: &str) -> Option<RefreshTarget> {
+        self.0
+            .backend
+            .transport
+            .runtime
+            .block_on(self.refresh_target_until(id, AccessContext::default()))
+    }
+
+    pub(crate) async fn refresh_target_until(
+        &self,
+        id: &str,
+        context: AccessContext<'_, '_>,
+    ) -> Option<RefreshTarget> {
         let config = self.0.backend.configuration.snapshot().ok()?;
-        let Some(projection) = self.account_projection(&config) else {
+        let Some(projection) =
+            self.account_projection_with(&config, || context.captured_hooks(self.0))
+        else {
             return Some(RefreshTarget {
                 replacement: self.replacement_account(id),
                 projection: None,
@@ -282,13 +344,9 @@ impl<'state> LegacyPolicy<'state> {
         let authorized = if self.projected_share_denied(config, account) {
             Err(RequestDenied::ShareUnavailable.public_error(self.0))
         } else {
-            self.account_access(
-                AccessOperation::Refresh,
-                id,
-                account,
-                None,
-                AccessContext::default(),
-            )
+            let facts =
+                team_hooks::account_facts(self.0, AccessOperation::Refresh, id, account, None);
+            self.check_access(facts, context).await.map(|_| ())
         };
         Some(RefreshTarget {
             replacement,
@@ -306,9 +364,17 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     pub(crate) fn account_projection(&self, config: &Value) -> Option<ProjectedAccounts> {
+        self.account_projection_with(config, || self.call_hooks(None, None))
+    }
+
+    fn account_projection_with(
+        &self,
+        config: &Value,
+        hooks: impl FnOnce() -> CallHooks,
+    ) -> Option<ProjectedAccounts> {
         let version = self.projection_version()?;
         let mut effective = config.clone();
-        team_hooks::project_accounts(self.0, &mut effective, self.call_hooks(None, None));
+        team_hooks::project_accounts(self.0, &mut effective, hooks());
         Some(ProjectedAccounts {
             config: config.clone(),
             effective,
@@ -375,7 +441,13 @@ impl<'state> LegacyPolicy<'state> {
                 &effective[team_hooks::PERMISSIONS],
                 &catalog,
                 &origins,
-                || self.0.backend.team.0.unavailable_providers(true, config),
+                || {
+                    self.0
+                        .backend
+                        .team
+                        .profile()
+                        .unavailable_providers(true, config)
+                },
             );
             let models = catalog["models"].as_array_mut().expect("catalog models");
             models.retain(|model| {
@@ -409,7 +481,7 @@ impl<'state> LegacyPolicy<'state> {
             .0
             .backend
             .team
-            .0
+            .profile()
             .unavailable_providers(self.team_active(), config);
         if !unavailable.is_empty() {
             if !team_hooks::active(self.0) {
@@ -457,7 +529,13 @@ impl<'state> LegacyPolicy<'state> {
                 &effective[team_hooks::PERMISSIONS],
                 &catalog,
                 &origins,
-                || self.0.backend.team.0.unavailable_providers(true, config),
+                || {
+                    self.0
+                        .backend
+                        .team
+                        .profile()
+                        .unavailable_providers(true, config)
+                },
             );
             emp_codex::management_views::project_catalog(config, public, &catalog, &hidden, &added);
         }
@@ -502,20 +580,36 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     pub(crate) fn shared_subscription(&self, provider: &str) -> bool {
-        self.0.backend.team.0.profile.shared_subscription(provider)
+        self.0.backend.team.profile().shared_subscription(provider)
     }
 
     pub(in crate::modules) fn display_budget_notice(&self, title: String, message: String) {
-        self.0.backend.team.0.display_budget_notice(title, message);
+        self.0
+            .backend
+            .team
+            .profile()
+            .desktop_notices
+            .display(title, message);
     }
 
     #[cfg(windows)]
     pub(crate) fn take_desktop_notice(&self) -> Option<(String, String)> {
-        self.0.backend.team.0.take_desktop_notice()
+        self.0.backend.team.profile().desktop_notices.take_desktop()
+    }
+
+    pub(crate) fn exclude_shared_migration_providers(
+        &self,
+        config: &mut Value,
+    ) -> crate::modules::team::Result<()> {
+        self.0
+            .backend
+            .team
+            .profile()
+            .exclude_shared_migration_providers(config)
     }
 
     pub(crate) fn migration_restricted(&self) -> bool {
-        self.0.backend.team.0.profile.migration_restricted()
+        self.0.backend.team.profile().migration_restricted()
     }
 
     pub(crate) fn check_migration(&self) -> Result<(), HttpReply> {
@@ -570,15 +664,11 @@ impl<'state> LegacyPolicy<'state> {
             backend
                 .modules
                 .change(module, action, revision, updater, |save| {
-                    backend
-                        .team
-                        .0
-                        .purge_local(state, Some(save))
-                        .map_err(|error| error.1)
+                    self.purge_team_for_uninstall(save)
                 })
         };
         if module == Module::Team {
-            backend.team.0.change_module(state, change)
+            self.change_with_legacy_team(change)
         } else {
             change()
         }
@@ -586,7 +676,7 @@ impl<'state> LegacyPolicy<'state> {
 
     pub(crate) fn completion_recorded(&self, event: &Value) {
         if event["team_usage"].is_object() {
-            self.0.backend.team.0.event_ready();
+            self.0.backend.team.transition.events.notify_one();
             if let Some(team) = self.0.backend.modules.registry.get(host::TEAM) {
                 host::usage_ready(&team);
             }
@@ -762,45 +852,6 @@ impl SubscriptionScan<'_> {
             self.access(&source)
                 .map_err(|error| error.public_error(self.state))?;
             Ok(source)
-        }
-    }
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    impl LegacyPolicy<'_> {
-        pub(crate) fn commit_team_login_for_test(
-            &self,
-            request: emp_modules::team_host::LoginState,
-        ) {
-            let state = self.0;
-            let _writes = state.backend.modules.team_host_change().unwrap();
-            state
-                .backend
-                .team
-                .profile()
-                .login(state, request, "")
-                .map_err(|error| error.1)
-                .unwrap();
-        }
-
-        pub(crate) fn isolate_team_for_test(&self) {
-            let team = &self.0.backend.team.0;
-            team.isolate_discovery_for_test();
-            team.pause_background_for_test();
-        }
-
-        pub(crate) fn reopen_team_status_for_test(
-            &self,
-            path: std::path::PathBuf,
-            config: &Value,
-        ) -> Option<Value> {
-            super::super::TeamStateHandle::open(path, &self.0.backend.configuration.vault, config)
-                .0
-                .local_status()
-                .ok()
         }
     }
 }

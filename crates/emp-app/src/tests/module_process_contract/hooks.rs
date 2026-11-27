@@ -53,6 +53,16 @@ pub(super) fn child(output: File) {
         let behavior = behaviors[method].clone();
         let gated = gated.clone();
         handlers.register(method, move |params, token, peer| {
+            let block_operation = behavior["block_operation"].as_str();
+            let behavior = if let Some(operation) = block_operation {
+                if params["input"]["operation"] == operation {
+                    json!("block")
+                } else {
+                    json!({"status":"claimed","value":{"decision":"allow","usage_attachment":null}})
+                }
+            } else {
+                behavior.clone()
+            };
             let host_reply = peer
                 .call(
                     HOST_HOOK,
@@ -103,6 +113,19 @@ pub(super) fn child(output: File) {
             } else {
                 Ok(behavior.clone())
             }
+        });
+    }
+    let plan = "module.aggregate.plan";
+    if behaviors[plan] == "block" {
+        let gated = gated.clone();
+        handlers.register(plan, move |params, _, peer| {
+            let id = params["candidates"][0]["id"].as_str().unwrap();
+            if id != "probe/model" {
+                peer.call(HOST_HOOK, json!({"method":plan}), budget())
+                    .unwrap();
+                let _ = gated.lock().unwrap().recv_timeout(gate_budget);
+            }
+            Ok(json!({"Ok":{"candidate_ids":[id],"rotate":false}}))
         });
     }
     handlers.register("module.initialize", move |_, _, _| {

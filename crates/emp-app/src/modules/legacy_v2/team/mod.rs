@@ -1,17 +1,18 @@
 mod access;
 mod budget;
-pub(crate) use access::RequestDenied;
+use crate::modules::TeamRequestDenied as RequestDenied;
 mod budget_notices;
 mod commands;
 pub(in crate::modules::legacy_v2) use commands::Command;
 mod discovery;
+pub(super) mod http;
 mod sharing;
 mod transport;
 
 use crate::app::ServerState;
 pub(super) use crate::modules::team::Failure;
 use crate::modules::team::{
-    Imported, Profile, Result, Session, Store, can_migrate, subscriptions, valid_identifier,
+    Profile, Result, Session, Store, can_migrate, subscriptions, valid_identifier,
 };
 use crate::services::configuration::{CommittedChange, after_commit};
 use emp_modules::{
@@ -19,10 +20,9 @@ use emp_modules::{
     team::{BudgetStatuses, IdentityKey, IdentityPlan, Operation, ReportPlan, Request},
     workspace::Role,
 };
-use emp_state::VaultStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Mutex, time::Duration};
+use std::{sync::Arc, time::Duration};
 use transport::{policy, request, send};
 
 #[derive(Deserialize)]
@@ -58,28 +58,26 @@ impl TeamFixtureFlag {
 }
 
 pub(super) struct TeamState {
-    pub(super) profile: Profile,
-    operations: Mutex<()>,
-    background: Mutex<()>,
+    pub(super) profile: Arc<Profile>,
+    transition: Arc<super::policy::TeamTransition>,
     background_paused: TeamFixtureFlag,
-    events: tokio::sync::Notify,
     discovery: discovery::Discovery,
     budget_notices: budget_notices::Notices,
 }
 
-impl super::TeamStateHandle {
-    pub(crate) fn open(path: PathBuf, vault: &VaultStore, config: &Value) -> Self {
-        let profile = Profile::open(path, vault, config);
+impl TeamState {
+    pub(super) fn open(
+        profile: Arc<Profile>,
+        transition: Arc<super::policy::TeamTransition>,
+    ) -> Self {
         let budget_notices = budget_notices::Notices::open(profile.budget_notices_path());
-        Self(TeamState {
+        Self {
             profile,
-            operations: Mutex::new(()),
-            background: Mutex::new(()),
+            transition,
             background_paused: Default::default(),
-            events: Default::default(),
             discovery: Default::default(),
             budget_notices,
-        })
+        }
     }
 }
 
@@ -107,7 +105,11 @@ impl TeamState {
             return Err(denied());
         }
         if self.local_status()?["joined"] == true {
-            let _operation = self.operations.lock().map_err(|_| Failure::unavailable())?;
+            let _operation = self
+                .transition
+                .operations
+                .lock()
+                .map_err(|_| Failure::unavailable())?;
             if !self
                 .refresh_status(state, self.profile.snapshot()?)?
                 .migration_allowed
@@ -118,19 +120,8 @@ impl TeamState {
         Ok(())
     }
 
-    pub(in crate::modules::legacy_v2) fn change_module(
-        &self,
-        state: &ServerState,
-        change: impl FnOnce() -> std::result::Result<(), String>,
-    ) -> std::result::Result<(), String> {
-        let _operation = self.operations.lock().map_err(|_| "module_unavailable")?;
-        let _background = self.background.lock().map_err(|_| "module_unavailable")?;
-        change()?;
-        if !state.backend.modules.legacy_active(Module::Team) {
-            self.discovery.stop();
-        }
-        self.event_ready();
-        Ok(())
+    pub(super) fn stop_discovery(&self) {
+        self.discovery.stop();
     }
 
     pub(super) fn local_status(&self) -> Result<Value> {
@@ -164,19 +155,6 @@ impl TeamState {
         }
     }
 
-    pub(in crate::modules::legacy_v2) fn display_budget_notice(
-        &self,
-        title: String,
-        message: String,
-    ) {
-        self.budget_notices.display(title, message);
-    }
-
-    #[cfg(windows)]
-    pub(in crate::modules::legacy_v2) fn take_desktop_notice(&self) -> Option<(String, String)> {
-        self.budget_notices.take_desktop()
-    }
-
     fn refresh_status(&self, state: &ServerState, mut store: Store) -> Result<IdentityPlan> {
         let session = store.session.as_mut().ok_or_else(Failure::signed_out)?;
         let (identity, plan) = remote_identity(state, session)?;
@@ -192,12 +170,8 @@ impl TeamState {
         Ok(plan)
     }
 
-    pub(in crate::modules::legacy_v2) fn event_ready(&self) {
-        self.events.notify_one();
-    }
-
     pub(in crate::modules::legacy_v2) fn run(state: &ServerState) {
-        let team = &state.backend.team.0;
+        let team = &state.backend.team.legacy_team_state;
         let runtime = &state.backend.transport.runtime;
         let mut next_budget_check = std::time::Instant::now();
         loop {
@@ -205,7 +179,7 @@ impl TeamState {
             let stopped = runtime.block_on(async {
                 tokio::select! {
                     () = state.wait_for_shutdown() => true,
-                    () = team.events.notified() => false,
+                    () = team.transition.events.notified() => false,
                     () = tokio::time::sleep(Duration::from_secs(15)), if active => false,
                 }
             });
@@ -215,7 +189,7 @@ impl TeamState {
             if team.background_paused.enabled() {
                 continue;
             }
-            let Ok(_background) = team.background.lock() else {
+            let Ok(_background) = team.transition.background.lock() else {
                 break;
             };
             let worked = if let Some(worker) = state.backend.modules.v2(Module::Team) {
@@ -239,7 +213,7 @@ impl TeamState {
         let _ = self.flush(state, worker);
         if std::time::Instant::now() >= *next_budget_check {
             *next_budget_check = std::time::Instant::now() + Duration::from_secs(60);
-            if let Ok(_operation) = self.operations.try_lock()
+            if let Ok(_operation) = self.transition.operations.try_lock()
                 && let Ok(store) = self.profile.snapshot()
                 && store.session.is_some()
             {
@@ -249,7 +223,7 @@ impl TeamState {
                 && let Some(session) = store.session
                 && let Ok(reply) = transport::request_with_worker(
                     state,
-                    worker,
+                    (worker, None),
                     &session.base,
                     Some(&session.token),
                     Operation::BudgetStatus,
@@ -257,7 +231,7 @@ impl TeamState {
                 )
                 && let Ok(budget) = serde_json::from_value(reply)
             {
-                self.observe_budget(state, &session, budget, worker);
+                self.observe_budget(state, &session, budget, (worker, None));
                 let _ = request(
                     state,
                     &session.base,
@@ -272,7 +246,7 @@ impl TeamState {
     fn flush(&self, state: &ServerState, worker: &super::runtime::V2Handle) -> Result<()> {
         let store = self.profile.snapshot()?;
         if let Some(session) = store.session {
-            self.flush_batch(state, &session, &session.scope(&store.device), worker)?;
+            self.flush_batch(state, &session, &session.scope(&store.device), worker, None)?;
         }
         Ok(())
     }
@@ -283,6 +257,7 @@ impl TeamState {
         session: &Session,
         scope: &str,
         worker: &super::runtime::V2Handle,
+        deadline: Option<std::time::Instant>,
     ) -> Result<bool> {
         let ledger = &state.backend.usage.ledger;
         let events = ledger
@@ -296,21 +271,29 @@ impl TeamState {
             .map(|(_, event)| serde_json::from_value(event.clone()))
             .collect::<std::result::Result<_, _>>()
             .map_err(|_| Failure::unavailable())?;
-        let plan: ReportPlan = transport::policy_v2(
+        let plan: ReportPlan = transport::policy_until(
+            state,
             worker,
             Request::Report {
                 base: session.base.clone(),
                 events: report_events,
             },
+            deadline,
         )?;
         let report = serde_json::to_vec(&plan.report).expect("workspace report");
-        let reply = send(state, &plan.endpoint, Some(&session.token), Some(report))?;
+        let reply = send(
+            state,
+            &plan.endpoint,
+            Some(&session.token),
+            Some(report),
+            deadline,
+        )?;
         let receipt: ReportReceipt = serde_json::from_value(reply)
             .map_err(|_| Failure(502, "invalid_workspace_reply".into()))?;
         if receipt.inserted > events.len() {
             return Err(Failure(502, "invalid_workspace_reply".into()));
         }
-        self.observe_budget(state, session, receipt.budget, worker);
+        self.observe_budget(state, session, receipt.budget, (worker, deadline));
         let ids: Vec<_> = events.iter().map(|(id, _)| id.as_str()).collect();
         ledger
             .ack_team_events(scope, &ids)
@@ -323,7 +306,7 @@ impl TeamState {
         state: &ServerState,
         session: &Session,
         budget: BudgetStatuses,
-        worker: &super::runtime::V2Handle,
+        (worker, deadline): (&super::runtime::V2Handle, Option<std::time::Instant>),
     ) {
         let english = state
             .backend
@@ -337,8 +320,14 @@ impl TeamState {
                 .is_some_and(|current| current.token == session.token)
         {
             for status in std::iter::once(budget.daily).chain(budget.weekly) {
-                self.budget_notices
-                    .observe(worker, english, session, status);
+                if let Some((title, message)) =
+                    self.budget_notices
+                        .observe(english, session, status, |request| {
+                            transport::policy_until(state, worker, request, deadline)
+                        })
+                {
+                    self.profile.desktop_notices.display(title, message);
+                }
             }
         }
     }

@@ -57,7 +57,7 @@ impl NativeSession {
             ..
         } = turn;
         let mut fallback_usage = None;
-        let (mut plan, native_account, identity) = match tokio::task::block_in_place(|| {
+        let (mut plan, identity) = match tokio::task::block_in_place(|| {
             native::websocket_plan(state, route, config, request_body, request_headers)
         }) {
             Ok(plan) => plan,
@@ -80,7 +80,7 @@ impl NativeSession {
             .check_outbound(
                 route,
                 AccessOperation::Websocket,
-                identity,
+                identity.clone(),
                 plan.payload["service_tier"].as_str(),
                 AccessContext::new(
                     request_headers,
@@ -172,7 +172,7 @@ impl NativeSession {
             )
             .started_at(websocket.observation.execution_started())
             .transport("websocket");
-            usage.native_credentials(route, &plan.headers, native_account.as_deref());
+            usage.native_credentials(route, &plan.headers, identity.as_deref());
             usage.access_usage(attachment);
             let payload = if let Some(prefill) = prefill::Prefill::plan(&plan.payload, &plan.url) {
                 let result = prefill
@@ -250,16 +250,23 @@ impl NativeSession {
             let mut replay_allowed = true;
             let mut connection_expired = false;
             loop {
-                let message =
-                    match next_message(state, client, websocket.inner, &mut idle_deadline).await {
-                        Ok(Some(message)) => message,
-                        Ok(None) => break,
-                        Err(error) => {
-                            websocket.observation.native_continuation().transport_error =
-                                Some(error.to_string());
-                            break;
-                        }
-                    };
+                let message = match next_message(
+                    state,
+                    client,
+                    websocket.inner,
+                    &mut idle_deadline,
+                    pending_request,
+                )
+                .await
+                {
+                    Ok(Some(message)) => message,
+                    Ok(None) => break,
+                    Err(error) => {
+                        websocket.observation.native_continuation().transport_error =
+                            Some(error.to_string());
+                        break;
+                    }
+                };
                 websocket.observation.native_continuation().traffic(
                     traffic_before,
                     client.traffic(),
@@ -275,25 +282,16 @@ impl NativeSession {
                         usage.drained();
                         return NativeTurnResult::Closed;
                     }
-                    Message::Downstream(request) => {
-                        let ClientRequest(text, _) = &request;
-                        if serde_json::from_str::<Value>(text)
-                            .ok()
-                            .is_some_and(|value| value["type"] == "response.interrupt")
-                        {
-                            if let Err(error) = client.send_text(text).await {
-                                websocket.observation.native_continuation().transport_error =
-                                    Some(error.to_string());
-                                break;
-                            }
-                            state.backend.diagnostics.journal.event("info", "websocket_control", &serde_json::json!({
-                                "type":"response.interrupt", "forwarded":true,
-                                "request_id":crate::services::observation::request::request_id(request_headers)
-                            }));
-                        } else if !pending_request.push(request, websocket.inner).await {
-                            usage.disconnected();
-                            return NativeTurnResult::Closed;
+                    Message::Interrupt(ClientRequest(text, _)) => {
+                        if let Err(error) = client.send_text(&text).await {
+                            websocket.observation.native_continuation().transport_error =
+                                Some(error.to_string());
+                            break;
                         }
+                        state.backend.diagnostics.journal.event("info", "websocket_control", &serde_json::json!({
+                            "type":"response.interrupt", "forwarded":true,
+                            "request_id":crate::services::observation::request::request_id(request_headers)
+                        }));
                         continue;
                     }
                 };
@@ -460,7 +458,7 @@ const UPSTREAM_IDLE: Duration = Duration::from_secs(300);
 
 enum Message {
     Upstream(Value),
-    Downstream(ClientRequest),
+    Interrupt(ClientRequest),
     DownstreamClosed,
     ServerDraining,
 }
@@ -470,6 +468,7 @@ async fn next_message(
     client: &mut AsyncClientWebSocket,
     downstream: &Downstream,
     idle_deadline: &mut Instant,
+    pending: &mut PendingTurns,
 ) -> io::Result<Option<Message>> {
     loop {
         tokio::select! {
@@ -479,9 +478,14 @@ async fn next_message(
                 return Ok(Some(Message::ServerDraining));
             }
             _ = tokio::time::sleep_until(*idle_deadline) => return Err(io::ErrorKind::TimedOut.into()),
-            event = downstream.read() => {
+            event = downstream.read(), if pending.can_read() => {
                 match downstream.finish_read(event).await {
-                    DownstreamEvent::Text(text) => return Ok(Some(Message::Downstream(text))),
+                    DownstreamEvent::Text(request) => {
+                        if serde_json::from_str::<Value>(&request.0).ok().is_some_and(|value| value["type"] == "response.interrupt") {
+                            return Ok(Some(Message::Interrupt(request)));
+                        }
+                        pending.push(request);
+                    }
                     DownstreamEvent::Control => {}
                     DownstreamEvent::Closed => return Ok(Some(Message::DownstreamClosed)),
                 }

@@ -189,10 +189,18 @@ type BeforeRequest<'a> = dyn Fn(
     + Sync
     + 'a;
 
+type RefreshHeaders<'a> = dyn Fn(
+        std::time::Instant,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<BTreeMap<String, String>, NativeHttpError>> + Send + 'a>,
+    > + Sync
+    + 'a;
+
 pub struct NativeRouter<'a> {
     client: &'a HttpClient,
     retry_observer: Option<&'a (dyn Fn(NativeRetryDecision) + Sync)>,
     before_request: Option<&'a BeforeRequest<'a>>,
+    refresh_headers: Option<&'a RefreshHeaders<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -215,6 +223,7 @@ impl<'a> NativeRouter<'a> {
             client,
             retry_observer: None,
             before_request: None,
+            refresh_headers: None,
         }
     }
 
@@ -230,6 +239,11 @@ impl<'a> NativeRouter<'a> {
     /// Called after projection and authentication, immediately before HTTP dispatch.
     pub fn with_before_request(mut self, check: &'a BeforeRequest<'a>) -> Self {
         self.before_request = Some(check);
+        self
+    }
+
+    pub fn with_refresh_headers(mut self, refresh: &'a RefreshHeaders<'a>) -> Self {
+        self.refresh_headers = Some(refresh);
         self
     }
 
@@ -313,7 +327,7 @@ impl<'a> NativeRouter<'a> {
             body,
             plaintext_collaboration,
             allow_retries,
-            false,
+            (false, None),
             resolve_headers,
         )
         .await
@@ -325,7 +339,7 @@ impl<'a> NativeRouter<'a> {
         body: &Map<String, Value>,
         plaintext_collaboration: bool,
         allow_retries: bool,
-        compact: bool,
+        (compact, deadline): (bool, Option<std::time::Instant>),
         mut resolve_headers: F,
     ) -> Result<NativeCompleteResponse, NativeHttpError>
     where
@@ -345,7 +359,10 @@ impl<'a> NativeRouter<'a> {
         }
         let compress = !has_inline_image(&payload["input"]);
         let mut data = encoded(&payload, compress)?;
-        let deadline = Instant::now() + self.client.policy().timeout_policy().non_stream_wall_clock;
+        let deadline = deadline.map_or_else(
+            || Instant::now() + self.client.policy().timeout_policy().non_stream_wall_clock,
+            Instant::from_std,
+        );
         let url = if compact {
             compact_endpoint(route.provider.value())?
         } else {
@@ -433,6 +450,7 @@ impl<'a> NativeRouter<'a> {
                 if allow_retries
                     && attempt == 0
                     && status == 401
+                    && let Some(refresh) = self.refresh_headers
                     && route
                         .provider
                         .value()
@@ -440,15 +458,24 @@ impl<'a> NativeRouter<'a> {
                         .and_then(Value::as_str)
                         == Some("account")
                 {
-                    let refreshed = resolve_headers(true);
+                    let refreshed = timeout_at(deadline, refresh(deadline.into_std()))
+                        .await
+                        .map_err(|_| NativeHttpError::router(504, "upstream request timed out"))?;
+                    if Instant::now() >= deadline {
+                        return Err(NativeHttpError::router(504, "upstream request timed out"));
+                    }
                     self.retry_decision(
                         NativeRetryReason::AccountRefresh,
                         status,
                         refreshed.is_ok(),
                     );
-                    if let Ok(refreshed) = refreshed {
-                        headers = Some(refreshed);
-                        continue;
+                    match refreshed {
+                        Ok(refreshed) => {
+                            headers = Some(refreshed);
+                            continue;
+                        }
+                        Err(error) if matches!(error.status, 499 | 504) => return Err(error),
+                        Err(_) => {}
                     }
                 }
                 if allow_retries

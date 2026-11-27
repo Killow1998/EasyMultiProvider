@@ -1,113 +1,23 @@
 use super::super::policy::LegacyPolicy;
-use super::{
-    Imported, Result, Session, Store, TeamState, can_migrate, subscriptions, transport::request,
-};
+use super::{RequestDenied, Store, TeamState, can_migrate, subscriptions, transport::request};
 use crate::app::ServerState;
+use crate::modules::team::{Imported, access::check_tier};
 use emp_modules::{Module, team::Operation};
 use emp_state::config::is_team_service_id;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum RequestDenied {
-    ShareUnavailable,
-    Fast,
-    Ultrafast,
-    DailyBudgetReached,
-    WeeklyBudgetReached,
-    BudgetUnavailable,
-}
-
-impl RequestDenied {
-    pub(crate) fn public_error(
-        self,
-        state: &ServerState,
-    ) -> emp_router::native_http::NativeHttpError {
-        let (status, code, chinese, english) = match self {
-            Self::ShareUnavailable => (
-                403,
-                "workspace_permission_required",
-                "此团队订阅目前未向你开放。",
-                "This team subscription is not available to your account.",
-            ),
-            Self::Fast => (
-                403,
-                "workspace_fast_forbidden",
-                "团队管理员尚未授予你 Fast（快速模式）权限。",
-                "Your team administrator has not enabled Fast for you.",
-            ),
-            Self::Ultrafast => (
-                403,
-                "workspace_ultrafast_forbidden",
-                "团队管理员尚未授予你 Ultrafast（极速模式）权限。",
-                "Your team administrator has not enabled Ultrafast for you.",
-            ),
-            Self::DailyBudgetReached => (
-                403,
-                "workspace_budget_reached",
-                "你已达到团队每日 USD 上限，团队调用已暂停。",
-                "You have reached your daily team USD limit. Team requests are paused.",
-            ),
-            Self::WeeklyBudgetReached => (
-                403,
-                "workspace_budget_reached",
-                "你已达到团队每周 USD 上限，团队调用已暂停。",
-                "You have reached your weekly team USD limit. Team requests are paused.",
-            ),
-            Self::BudgetUnavailable => (
-                503,
-                "workspace_budget_unavailable",
-                "暂时无法向团队 VPS 核对预算，团队调用已暂停。",
-                "EMP could not confirm your budget with the team VPS. Team requests are paused.",
-            ),
-        };
-        let english_ui = state
-            .backend
-            .configuration
-            .read()
-            .is_ok_and(|config| config["language"] == "en");
-        let mut error = emp_router::native_http::NativeHttpError::router(
-            status,
-            if english_ui { english } else { chinese },
-        );
-        error.body["error"]["code"] = code.into();
-        error
-    }
-}
-
-impl Session {
-    fn can_sync(&self, record: &Imported) -> bool {
-        self.workspace() == record.workspace && self.identity["member"]["sync"] == true
-    }
-}
-
 impl Store {
-    pub(super) fn native_usage_grant(&self, identity: &str) -> Option<(&Session, &str)> {
-        let session = self
-            .session
-            .as_ref()
-            .filter(|session| session.identity["member"]["sync"] == true)?;
-        let share = match session.identity["native_usage"].as_array() {
-            Some(grants) => grants.iter().find_map(|grant| {
-                let share = grant["share"]
-                    .as_str()
-                    .filter(|id| super::valid_identifier(id))?;
-                (grant["account_identity"] == identity).then_some(share)
-            }),
-            None => self
-                .imported
-                .values()
-                .find(|source| {
-                    source.usable()
-                        && session.workspace() == source.workspace
-                        && source.account_identity.as_deref() == Some(identity)
-                })
-                .map(|source| source.share.as_str()),
-        }?;
-        Some((session, share))
+    fn matching_share(&self, workspace: &str, identity: &str) -> Option<(&String, &Imported)> {
+        self.imported
+            .iter()
+            .filter(|(_, record)| {
+                record.workspace == workspace
+                    && record.account_identity.as_deref() == Some(identity)
+            })
+            .max_by_key(|(_, record)| (record.usable(), record.expires_at))
     }
 }
-
 impl TeamState {
     pub(in crate::modules::legacy_v2) fn subscription_source<'a>(
         &self,
@@ -149,9 +59,7 @@ impl TeamState {
         };
         emp_codex::account_auth_headers(&auth)?;
         let identity = emp_state::accounts::account_auth_identity(&auth);
-        let (id, record) = shares
-            .filter(|(_, record)| record.account_identity.as_deref() == Some(identity.as_str()))
-            .max_by_key(|(_, record)| (record.usable(), record.expires_at))?;
+        let (id, record) = store.matching_share(workspace, &identity)?;
         Some((id.clone(), record.expires_at, auth))
     }
 
@@ -171,7 +79,7 @@ impl TeamState {
             .get("account")
             .unwrap_or(&Value::Null);
         let source = self.subscription_source(state, &route.provider_id, account, active);
-        self.check_route(&source, active, tier)?;
+        self.profile.check_route(&source, active, tier)?;
         if active
             && tier.is_some()
             && !self.profile.shared_subscription(&source)
@@ -186,60 +94,6 @@ impl TeamState {
         }
         Ok(())
     }
-
-    pub(in crate::modules::legacy_v2) fn check_route(
-        &self,
-        provider: &str,
-        active: bool,
-        tier: Option<&str>,
-    ) -> std::result::Result<(), RequestDenied> {
-        if !is_team_service_id(provider) {
-            return Ok(());
-        }
-        let store = self
-            .profile
-            .store
-            .lock()
-            .map_err(|_| RequestDenied::ShareUnavailable)?;
-        let store = store.as_ref().ok_or(RequestDenied::ShareUnavailable)?;
-        let Some(record) = store.imported.get(provider) else {
-            return if self.profile.configured_shares.contains(provider) {
-                Err(RequestDenied::ShareUnavailable)
-            } else {
-                Ok(())
-            };
-        };
-        if record.expires_at.is_none() {
-            return Err(RequestDenied::ShareUnavailable);
-        }
-        let session = store
-            .session
-            .as_ref()
-            .filter(|session| active && record.usable() && session.can_sync(record))
-            .ok_or(RequestDenied::ShareUnavailable)?;
-        check_tier(&session.identity["member"], tier)
-    }
-
-    pub(in crate::modules::legacy_v2) fn unavailable_providers<'a>(
-        &self,
-        active: bool,
-        config: &'a Value,
-    ) -> Vec<&'a str> {
-        ["accounts", "providers"]
-            .into_iter()
-            .flat_map(|kind| config[kind].as_array().expect("normalized services"))
-            .filter_map(|entry| entry["id"].as_str())
-            .filter(|id| self.check_route(id, active, None).is_err())
-            .collect()
-    }
-}
-
-fn check_tier(member: &Value, tier: Option<&str>) -> std::result::Result<(), RequestDenied> {
-    match tier {
-        Some("ultrafast") if member["ultrafast"] != true => Err(RequestDenied::Ultrafast),
-        Some("priority" | "fast") if member["fast"] != true => Err(RequestDenied::Fast),
-        _ => Ok(()),
-    }
 }
 
 impl LegacyPolicy<'_> {
@@ -249,7 +103,7 @@ impl LegacyPolicy<'_> {
         account: &Value,
     ) -> Option<&'a Value> {
         let state = self.0;
-        let team = &state.backend.team.0;
+        let team = &state.backend.team.legacy_team_state;
         if account["workspace_shared"] == true || account["_emp_shared_source"].is_string() {
             return None;
         }
@@ -259,7 +113,7 @@ impl LegacyPolicy<'_> {
         }
         let (source, shared_expiry, private_auth) =
             team.matching_subscription(state, id, account)?;
-        if team.check_route(&source, true, None).is_err() {
+        if team.profile.check_route(&source, true, None).is_err() {
             return None;
         }
         if account["credential_status"] != "invalid"
@@ -293,80 +147,51 @@ impl LegacyPolicy<'_> {
         }
     }
 
-    pub(crate) fn native_usage_scope(&self, identity: &str) -> Option<Value> {
-        let team = &self.0.backend.team.0;
-        let store = team.profile.store.lock().ok()?;
-        let store = store.as_ref()?;
-        let (session, share) = store.native_usage_grant(identity)?;
-        Some(json!({"scope":session.scope(&store.device),"share":share}))
-    }
-
-    /// Usage attribution decided from the same call snapshot that admitted the request.
     pub(crate) fn usage_scope(
         &self,
         route: &emp_domain::ResolvedRoute,
         hooks: &crate::modules::CallHooks,
+        identity: Option<&str>,
     ) -> Option<Value> {
-        let state = self.0;
-        let team = &state.backend.team.0;
-        if route.provider_id == "codex-native" {
-            return None;
-        }
         hooks.legacy_team.as_ref()?;
-        let account = route.provider.value().get("account")?;
-        let provider = team.subscription_source(state, &route.provider_id, account, true);
-        if !team.profile.shared_subscription(&provider) {
-            let identity =
-                crate::modules::team::stored_identity(&state.backend.configuration.vault, account)?;
-            return self.native_usage_scope(&identity);
-        }
-        let store = team.profile.store.lock().ok()?;
+        let profile = &self.0.backend.team.legacy_team_state.profile;
+        let store = profile.store.lock().ok()?;
         let store = store.as_ref()?;
-        let record = store
-            .imported
-            .get(provider.as_ref())
-            .filter(|source| source.usable())?;
-        let session = store
-            .session
-            .as_ref()
-            .filter(|session| session.can_sync(record))?;
-        Some(json!({"scope":session.scope(&store.device),"share":record.share}))
-    }
-
-    pub(crate) fn exclude_shared_migration_providers(&self, config: &mut Value) -> Result<()> {
-        let team = &self.0.backend.team.0;
-        let store = team.profile.snapshot()?;
-        let shared = |id: &str| {
-            store
-                .imported
-                .get(id)
-                .is_some_and(|record| record.expires_at.is_none())
+        let session = store.session.as_ref()?;
+        let account = route.provider.value().get("account");
+        let share = if route.source == emp_domain::RouteSource::ImplicitNative {
+            store.native_usage_grant(identity?)?.1
+        } else {
+            let account = account?;
+            let provider = account["_emp_shared_source"]
+                .as_str()
+                .or_else(|| {
+                    if account["workspace_shared"] == true {
+                        return None;
+                    }
+                    store
+                        .matching_share(session.workspace(), identity?)
+                        .map(|(id, _)| id.as_str())
+                })
+                .unwrap_or(&route.provider_id);
+            if is_team_service_id(provider)
+                && (store.imported.contains_key(provider)
+                    || profile.configured_shares.contains(provider))
+            {
+                &store
+                    .imported
+                    .get(provider)
+                    .filter(|source| source.usable() && session.can_sync(source))?
+                    .share
+            } else {
+                store.native_usage_grant(identity?)?.1
+            }
         };
-        config["providers"]
-            .as_array_mut()
-            .expect("normalized providers")
-            .retain(|provider| !provider["id"].as_str().is_some_and(shared));
-        config["models"]
-            .as_array_mut()
-            .expect("normalized models")
-            .retain(|model| !model["provider"].as_str().is_some_and(shared));
-        config["model_groups"]
-            .as_array_mut()
-            .expect("normalized model groups")
-            .retain(|group| {
-                !group["sources"]
-                    .as_array()
-                    .expect("normalized sources")
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter_map(|source| source.split_once('/'))
-                    .any(|(provider, _)| shared(provider))
-            });
-        Ok(())
+        Some(json!({"scope":session.scope(&store.device),"share":share}))
     }
 
     pub(in crate::modules::legacy_v2) fn legacy_account_permissions(&self, accounts: &mut Value) {
-        let team = &self.0.backend.team.0;
+        let team = &self.0.backend.team.legacy_team_state;
         let Ok(store) = team.profile.store.lock() else {
             return;
         };
@@ -390,7 +215,7 @@ impl LegacyPolicy<'_> {
 
     pub(in crate::modules::legacy_v2) fn legacy_subscription_reset(&self, id: &str) -> bool {
         let state = self.0;
-        let team = &state.backend.team.0;
+        let team = &state.backend.team.legacy_team_state;
         if !team.profile.shared_subscription(id) {
             return true;
         }

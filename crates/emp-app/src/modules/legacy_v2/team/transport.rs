@@ -8,7 +8,10 @@ use emp_modules::{
 use emp_transport::HttpMethod;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 pub(super) fn policy<T: DeserializeOwned>(state: &ServerState, request: Request) -> Result<T> {
     policy_v2(&live_worker(state)?, request)
@@ -25,14 +28,31 @@ pub(super) fn live_worker(state: &ServerState) -> Result<V2Handle> {
 pub(super) fn policy_v2<T: DeserializeOwned>(worker: &V2Handle, request: Request) -> Result<T> {
     worker
         .call_typed(Command::Team { request })
-        .map_err(|error| {
-            let status = match error.as_str() {
-                "workspace_login_required" => 401,
-                "invalid_workspace_identity" | "invalid_workspace_share" => 502,
-                _ => 400,
-            };
-            Failure(status, error)
-        })
+        .map_err(policy_failure)
+}
+
+fn policy_failure(error: String) -> Failure {
+    let status = match error.as_str() {
+        "workspace_login_required" => 401,
+        "invalid_workspace_identity" | "invalid_workspace_share" => 502,
+        _ => 400,
+    };
+    Failure(status, error)
+}
+
+pub(super) fn policy_until<T: DeserializeOwned>(
+    state: &ServerState,
+    worker: &V2Handle,
+    request: Request,
+    deadline: Option<Instant>,
+) -> Result<T> {
+    worker
+        .call_typed_until(
+            Command::Team { request },
+            deadline,
+            &state.backend.transport.runtime,
+        )
+        .map_err(policy_failure)
 }
 
 pub(super) fn plan_endpoint(
@@ -51,20 +71,35 @@ pub(super) fn request(
     operation: Operation,
     body: Option<&Value>,
 ) -> Result<Value> {
-    request_with_worker(state, &live_worker(state)?, base, token, operation, body)
+    request_with_worker(
+        state,
+        (&live_worker(state)?, None),
+        base,
+        token,
+        operation,
+        body,
+    )
 }
 
 pub(super) fn request_with_worker(
     state: &ServerState,
-    worker: &V2Handle,
+    (worker, deadline): (&V2Handle, Option<Instant>),
     base: &str,
     token: Option<&str>,
     operation: Operation,
     body: Option<&Value>,
 ) -> Result<Value> {
-    let endpoint = plan_endpoint(worker, base, operation)?;
+    let endpoint = policy_until(
+        state,
+        worker,
+        Request::Endpoint {
+            base: base.into(),
+            operation,
+        },
+        deadline,
+    )?;
     let body = body.map(|body| serde_json::to_vec(body).expect("workspace request"));
-    let reply = send(state, &endpoint, token, body)?;
+    let reply = send(state, &endpoint, token, body, deadline)?;
     let valid = match operation {
         Operation::ListMembers => reply["members"].as_array().is_some_and(|members| {
             members
@@ -114,6 +149,7 @@ pub(super) fn send(
     endpoint: &Endpoint,
     token: Option<&str>,
     body: Option<Vec<u8>>,
+    deadline: Option<Instant>,
 ) -> Result<Value> {
     let mut headers = BTreeMap::from([("Accept".into(), "application/json".into())]);
     if let Some(token) = token {
@@ -133,10 +169,16 @@ pub(super) fn send(
     } else {
         (20, 16 * 1024 * 1024)
     };
+    let deadline = deadline.map_or(Instant::now() + Duration::from_secs(timeout), |deadline| {
+        deadline.min(Instant::now() + Duration::from_secs(timeout))
+    });
+    if Instant::now() >= deadline {
+        return Err(Failure(503, "workspace_timeout".into()));
+    }
     let (status, bytes) = transport
         .runtime
         .block_on(async {
-            tokio::time::timeout(Duration::from_secs(timeout), async {
+            tokio::time::timeout_at(deadline.into(), async {
                 let response = transport
                     .client
                     .open(method, &endpoint.url, headers, body, false)
@@ -161,7 +203,7 @@ pub(super) fn send(
             && code == "workspace_authentication_required"
             && let Some(token) = token
         {
-            let profile = &state.backend.team.0.profile;
+            let profile = &state.backend.team.legacy_team_state.profile;
             let mut locked = profile.store.lock().map_err(|_| Failure::unavailable())?;
             if let Some(store) = locked.as_mut()
                 && store

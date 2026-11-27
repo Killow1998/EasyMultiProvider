@@ -339,6 +339,54 @@ fn api3_responses_reports_when_projection_hides_the_requested_share() {
 }
 
 #[test]
+fn auto_review_reports_only_projected_subscription_denials_as_permission_required() {
+    let case = Case::new(claim(json!({"permissions":{},"credentials":{}})), allow());
+    std::fs::remove_file(&case.server.state.backend.codex.auth_path).unwrap();
+    let configuration = &case.server.state.backend.configuration;
+    {
+        let mut config = configuration.test_config().lock().unwrap();
+        config["accounts"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|account| account["id"] == SHARED);
+        std::fs::write(
+            config["native_catalog_path"].as_str().unwrap(),
+            br#"{"models":[{"slug":"codex-auto-review","supported_in_api":true}]}"#,
+        )
+        .unwrap();
+        assert!(
+            crate::services::auto_review::resolve_auto_review_route(
+                &case.server.state,
+                &config,
+                "codex-auto-review"
+            )
+            .unwrap()
+            .is_ok()
+        );
+    }
+    let review = || {
+        case.post(
+            "/v1/responses",
+            json!({"model":"codex-auto-review","input":"review"}),
+            &[],
+        )
+    };
+    let revoked = review();
+    assert!(
+        revoked.starts_with("HTTP/1.1 403") && revoked.contains("workspace_permission_required"),
+        "{revoked}"
+    );
+    configuration.test_config().lock().unwrap()["accounts"] = json!([]);
+    let unavailable = review();
+    assert!(
+        unavailable.starts_with("HTTP/1.1 503") && unavailable.contains("Free and Go are excluded"),
+        "{unavailable}"
+    );
+    assert!(case.upstream.observed.try_recv().is_err());
+    case.close();
+}
+
+#[test]
 fn api3_access_hook_fails_closed_on_bad_reply_or_disconnection() {
     for check in [claim(json!([true])), json!("disconnect")] {
         let case = Case::new(project(json!({"selected":SHARED})), check);
@@ -496,7 +544,7 @@ fn api3_buffered_responses_candidate_uses_request_deadline() {
         br#"{"model":"auto/fixture","input":[]}"#,
         &[&session_header(&server), "session-id: deadline"],
     );
-    assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+    assert!(reply.starts_with("HTTP/1.1 504"), "{reply}");
     let budget = test_timeout(Duration::from_secs(5)).duration();
     observed.recv_timeout(budget).unwrap();
     team.connection()
@@ -505,6 +553,165 @@ fn api3_buffered_responses_candidate_uses_request_deadline() {
     assert!(upstream.observed.try_recv().is_err());
     server.shutdown().unwrap();
     drop(team);
+}
+
+#[test]
+fn buffered_responses_bounds_the_aggregate_plan_by_its_parent_deadline() {
+    let upstream = ImageUpstream::start(200);
+    let (root, server) = image_server_with_client(
+        &upstream.base_url(),
+        "missing-test-codex",
+        Some(short_buffered_client()),
+        |_, config| {
+            config["model_groups"] = json!([{
+                "id":"auto/fixture","name":"Fixture","policy":"priority",
+                "sources":["selected/gpt-6.1-sol","other/gpt-6.1-sol"]
+            }])
+        },
+    );
+    let (entered, planned) = mpsc::channel();
+    let planner = install_contract(
+        &server,
+        root.path(),
+        "aggregate",
+        1,
+        json!([{"type":"aggregate_plan"}]),
+        json!({"module.aggregate.plan":"block"}),
+        move |request| {
+            if request["method"] == "module.aggregate.plan" {
+                entered.send(()).unwrap();
+            }
+            Ok(Value::Null)
+        },
+    );
+    let started = std::time::Instant::now();
+    let reply = post(
+        &server,
+        "/v1/responses",
+        br#"{"model":"auto/fixture","input":[]}"#,
+        &[&session_header(&server), "session-id: deadline"],
+    );
+    let elapsed = started.elapsed();
+    let budget = test_timeout(Duration::from_secs(5)).duration();
+    planner
+        .connection()
+        .call("module.release", Value::Null, budget)
+        .unwrap();
+    planned.recv_timeout(budget).unwrap();
+    assert!(
+        reply.starts_with("HTTP/1.1 504") && elapsed < Duration::from_secs(4),
+        "{elapsed:?} {reply}"
+    );
+    assert!(upstream.observed.try_recv().is_err());
+    server.shutdown().unwrap();
+}
+
+fn short_buffered_client() -> emp_transport::HttpClient {
+    emp_transport::HttpClient::new(emp_transport::HttpClientPolicy::new(
+        emp_transport::ProxyPolicy::default(),
+        emp_transport::TimeoutPolicy {
+            non_stream_wall_clock: Duration::from_secs(1),
+            ..Default::default()
+        },
+    ))
+    .unwrap()
+}
+
+#[test]
+fn buffered_401_refresh_uses_the_remaining_request_deadline() {
+    buffered_401_refresh_is_cancellable(false);
+}
+
+#[test]
+fn buffered_401_refresh_never_retries_after_client_cancellation() {
+    buffered_401_refresh_is_cancellable(true);
+}
+
+fn buffered_401_refresh_is_cancellable(disconnect: bool) {
+    let upstream = OneShotUpstream::serve(2, |stream| {
+        let body = br#"{"error":{"message":"expired"}}"#;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(body);
+    });
+    let (root, server) = image_server_with_client(
+        &upstream.base_url(),
+        "missing-test-codex",
+        (!disconnect).then(short_buffered_client),
+        |_, config| config["accounts"][0]["credential_source"] = json!("emp_login"),
+    );
+    let (sent, observed) = mpsc::channel();
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        project(json!({})),
+        json!({"block_operation":"refresh"}),
+        move |request| {
+            if request["params"]["input"]["operation"] == "refresh"
+                || request["frame"][0] == "$/cancelRequest"
+            {
+                sent.send(request).unwrap();
+            }
+            Ok(Value::Null)
+        },
+    );
+    let wait = test_timeout(Duration::from_secs(5)).duration();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let state = server.state.clone();
+    let worker = Observation::spawn(move |probe| {
+        probe.observe(|_| {
+            let state = &state;
+            let deadline = crate::services::native::buffered_deadline(state);
+            let prepared = crate::services::request_preparation::prepare_request(
+                state,
+                json!({"model":"selected/gpt-6.1-sol","input":[],"stream":false}),
+                crate::services::request_preparation::RequestOperation::Responses,
+                crate::modules::AccessContext::default().with_deadline(Some(deadline)),
+            )
+            .unwrap();
+            let mut sender = sender;
+            let mut cancel = crate::server::disconnect::UpstreamCancel::Response(&mut sender);
+            crate::services::native::buffered(
+                state,
+                &prepared.route,
+                &prepared.config,
+                &prepared.body,
+                (&Default::default(), &prepared.hooks),
+                false,
+                (deadline, Some(&mut cancel)),
+            )
+        });
+    });
+    let completion = worker.begin(
+        Deadline::after(test_timeout(Duration::from_secs(12))),
+        "buffered request completion",
+    );
+    let refresh = observed.recv_timeout(wait);
+    if disconnect {
+        drop(receiver);
+    }
+    let cancelled = observed.recv_timeout(wait);
+    team.connection()
+        .call("module.release", Value::Null, wait)
+        .unwrap();
+    assert_eq!(refresh.unwrap()["params"]["input"]["operation"], "refresh");
+    assert_eq!(
+        upstream.observed().1["authorization"],
+        "Bearer selected-fixture"
+    );
+    assert_eq!(cancelled.unwrap()["frame"][0], "$/cancelRequest");
+    let result = completion.wait().unwrap();
+    if disconnect {
+        assert!(result.is_none(), "cancelled client received a result");
+    } else {
+        assert_eq!(result.unwrap().err().expect("expired refresh").status, 504);
+    }
+    server.shutdown().unwrap();
+    assert!(upstream.observed.try_recv().is_err());
 }
 
 #[test]
@@ -526,7 +733,7 @@ fn native_responses_and_compact_do_not_restart_an_elapsed_route_deadline() {
             state,
             json!({"model":"selected/gpt-6.1-sol","input":[]}),
             operation,
-            crate::modules::AccessContext::default().with_deadline(Some(deadline)),
+            crate::modules::AccessContext::default(),
         )
         .unwrap();
         let result = native::buffered(
@@ -565,8 +772,21 @@ fn api3_realtime_fails_closed_when_team_leaves_after_preparation() {
         .modules
         .registry
         .revoke(crate::modules::host::TEAM, 1);
-    let reply = state.backend.transport.runtime.block_on(call.send(state));
-    assert_eq!(reply.into_http_response().status(), 403);
+    let reply = state
+        .backend
+        .transport
+        .runtime
+        .block_on(call.send(state))
+        .into_http_response();
+    assert_eq!(reply.status(), 403);
+    let bytes = state
+        .backend
+        .transport
+        .runtime
+        .block_on(axum::body::to_bytes(reply.into_body(), 4096))
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "workspace_permission_required");
     assert!(case.facts.try_recv().is_err());
     assert!(case.upstream.observed.try_recv().is_err());
     case.close();
@@ -679,6 +899,67 @@ fn websocket_aggregate_cancellation(queue_next: bool) {
     assert!(upstream.observed.try_recv().is_err());
     server.shutdown().unwrap();
     drop(team);
+}
+
+#[test]
+fn websocket_reader_stops_at_the_third_create_until_the_slot_opens() {
+    let upstream = ImageUpstream::with_websocket(200, false);
+    let (root, server) = image_server(&upstream.base_url());
+    let (entered, wait_for_turn) = mpsc::channel();
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        project(json!({})),
+        json!("block"),
+        move |params| {
+            if params["method"] == HookPhase::CheckAccess.method() {
+                let _ = entered.send(());
+            }
+            Ok(Value::Null)
+        },
+    );
+    let budget = test_timeout(Duration::from_secs(5)).duration();
+    let mut client = image_socket(&server);
+    let create =
+        |input| json!({"type":"response.create","model":"selected/gpt-6.1-sol","input":input});
+    send_masked_websocket_text(&mut client, &create("first"));
+    wait_for_turn.recv_timeout(budget).unwrap();
+    for input in ["second", "third"] {
+        let (queued, observed) = mpsc::channel();
+        *server
+            .state
+            .lifecycle
+            .test_hooks
+            .websocket_turn_queued
+            .lock()
+            .unwrap() = Some(Box::new(move || {
+            let _ = queued.send(());
+        }));
+        send_masked_websocket_text(&mut client, &create(input));
+        observed.recv_timeout(budget).unwrap();
+    }
+    send_masked_websocket_text(
+        &mut client,
+        &json!({
+            "type":"response.interrupt","response_id":"invalid","mode":"discard_partial_items"
+        }),
+    );
+    let mut byte = [0];
+    client.set_deadline(&Deadline::after(test_timeout(Duration::from_millis(200))));
+    let premature = client.read(&mut byte);
+    team.connection()
+        .call("module.release", Value::Null, budget)
+        .unwrap();
+    assert!(
+        premature.is_err_and(|error| matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        )),
+        "reader handled a frame after the third create",
+    );
+    drop(client);
+    server.shutdown().unwrap();
 }
 
 #[test]

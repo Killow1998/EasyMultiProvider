@@ -293,7 +293,16 @@ async fn run(
     extra: Option<serde_json::Map<String, Value>>,
 ) -> (Value, u64) {
     let client = HttpClient::new(HttpClientPolicy::default()).unwrap();
-    let router = NativeRouter::new(&client);
+    let refreshes = std::sync::atomic::AtomicU64::new(0);
+    let refresh = |_| {
+        refreshes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(std::future::ready(resolved_headers(
+            &incoming(),
+            account,
+            true,
+        ))) as std::pin::Pin<Box<dyn Future<Output = _> + Send>>
+    };
+    let router = NativeRouter::new(&client).with_refresh_headers(&refresh);
     let mut body = json!({"model":"requested","input":"hello","stream":false,"_case":case})
         .as_object()
         .unwrap()
@@ -303,21 +312,16 @@ async fn run(
             body.insert(key, value);
         }
     }
-    let mut refreshes = 0_u64;
     let result = router
         .execute_complete(
             &route(&upstream.base_url(), account),
             &body,
             false,
             true,
-            |refresh| {
-                if refresh {
-                    refreshes += 1;
-                }
-                resolved_headers(&incoming(), account, refreshes > 0)
-            },
+            |_| resolved_headers(&incoming(), account, false),
         )
         .await;
+    let refreshes = refreshes.into_inner();
     let value = match result {
         Ok(result) => json!({
             "status":result.status,"content_type":result.content_type,

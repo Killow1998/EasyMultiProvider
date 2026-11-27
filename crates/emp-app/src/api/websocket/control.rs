@@ -104,7 +104,7 @@ impl TurnControl {
                         reader.close(1001, "EMP connection is draining").await;
                         break Some(DisconnectReason::Draining);
                     }
-                    event = reader.read() => event,
+                    event = reader.read(), if pending.can_read() => event,
                 };
                 let request = match reader.finish_read(event).await {
                     DownstreamEvent::Text(request) => request,
@@ -117,9 +117,7 @@ impl TurnControl {
                     .as_ref()
                     .is_none_or(|value| value["type"] != "response.interrupt")
                 {
-                    if !pending.push(request, &reader).await {
-                        break Some(DisconnectReason::Client);
-                    }
+                    pending.push(request);
                     state.lifecycle.test_hooks.websocket_turn_queued();
                     continue;
                 }

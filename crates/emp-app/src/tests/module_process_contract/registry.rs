@@ -2141,12 +2141,12 @@ fn assert_captured_api2_budget(images: bool) {
                 "workspace_budget_unavailable"
             );
             let attributed = policy
-                .usage_scope(&shared, &hooks)
+                .usage_scope(&shared, &hooks, None)
                 .expect("snapshot usage scope");
             assert!(attributed["scope"].is_string() && attributed["share"].is_string());
             assert!(
                 policy
-                    .usage_scope(&shared, &policy.call_hooks(None, None))
+                    .usage_scope(&shared, &policy.call_hooks(None, None), None)
                     .is_none()
             );
         })
@@ -2155,5 +2155,145 @@ fn assert_captured_api2_budget(images: bool) {
         let (path, headers, _) = workspace.observed();
         assert_eq!(path, "/workspace/v1/budget-status");
         assert_eq!(headers["authorization"], "Bearer fixture");
+    });
+}
+
+const NATIVE_USAGE_SHARE: &str = "cccccccccccccccccccccccccccccccc";
+
+fn native_budget_fixture(workspace: &OneShotUpstream) -> tempfile::TempDir {
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    let base = workspace.base_url();
+    let base = base.trim_end_matches("/v1");
+    let endpoint = json!({"value":{"url":format!("{base}/workspace/v1/budget-status"),
+        "method":"get","announcement_origin":null},"error":null});
+    seed_disabled_team_with(
+        root,
+        &format!("while read -r line; do printf '%s\n' '{endpoint}'; done"),
+    );
+    let auth = json!({"tokens":{"access_token":"native-token","account_id":"native-owner"}});
+    std::fs::write(root.join("auth.json"), auth.to_string()).unwrap();
+    let vault = emp_state::VaultStore::from_sources(None, &root.join("state/master.key")).unwrap();
+    let path = root.join("state/team-profile.json");
+    let mut profile = vault.read_encrypted_json(&path).unwrap();
+    profile["session"]["base"] = json!(base);
+    profile["session"]["identity"]["native_usage"] = json!([{
+        "share":NATIVE_USAGE_SHARE, "account_identity":emp_state::accounts::account_auth_identity(&auth)
+    }]);
+    vault.write_encrypted_json(&path, &profile).unwrap();
+    dir
+}
+
+fn native_fixture_route(base: &str) -> emp_domain::ResolvedRoute {
+    emp_domain::resolved_route_from_parts(
+        "fixture",
+        serde_json::from_value(json!({"id":"codex-native","base_url":base,
+            "protocol":"responses","auth_mode":"forward","implicit_native":true}))
+        .unwrap(),
+        serde_json::from_value(json!({"id":"fixture","upstream_id":"fixture"})).unwrap(),
+        emp_domain::RouteSource::ImplicitNative,
+    )
+    .unwrap()
+}
+
+#[test]
+fn implicit_native_usage_reaches_the_api2_outbox_after_team_stops() {
+    let workspace = OneShotUpstream::start(json!({"day":1,"used":2,"limit":10}));
+    let upstream = OneShotUpstream::start(json!({
+        "id":"fixture","object":"response","status":"completed","model":"fixture",
+        "output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}
+    }));
+    let dir = native_budget_fixture(&workspace);
+    with_runtime_fixture(dir, async |server, _| {
+        let state = &server.state;
+        let policy = crate::modules::legacy_policy(state);
+        policy.isolate_team_for_test();
+        change_module(server, "team", "enable", 200).await;
+        let route = native_fixture_route(&upstream.base_url());
+        let hooks = policy.call_hooks(None, None);
+        let (route, hooks) = tokio::task::spawn_blocking({
+            let state = state.clone();
+            move || {
+                let owner = crate::modules::AccessContext::default()
+                    .with_hooks(&hooks)
+                    .budget_owner(&state);
+                crate::modules::legacy_policy(&state)
+                    .check_route(&route, None, true, &owner)
+                    .unwrap();
+                (route, hooks)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(workspace.observed().0, "/workspace/v1/budget-status");
+        change_module(server, "team", "disable", 200).await;
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = crate::services::native::buffered(
+                &state,
+                &route,
+                &json!({}),
+                &json!({"model":"fixture","input":[]}),
+                (&Default::default(), &hooks),
+                false,
+                (crate::services::native::buffered_deadline(&state), None),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(result.status, 200);
+            let scope = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:fixture";
+            let events = state.backend.usage.ledger.team_events(scope).unwrap();
+            assert_eq!(events.len(), 1, "missing Team outbox event for {scope}");
+            assert_eq!(events[0].1["share"], NATIVE_USAGE_SHARE);
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            upstream.observed().1["authorization"],
+            "Bearer native-token"
+        );
+    });
+}
+
+#[test]
+fn api2_budget_vps_query_obeys_the_parent_deadline() {
+    let (queried, observed_query) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let wait = budget();
+    let workspace = OneShotUpstream::serve(1, move |_| {
+        let _ = queried.send(());
+        let _ = gate.recv_timeout(wait);
+    });
+    let dir = native_budget_fixture(&workspace);
+    with_runtime_fixture(dir, async |server, _| {
+        let state = server.state.clone();
+        crate::modules::legacy_policy(&state).isolate_team_for_test();
+        change_module(server, "team", "enable", 200).await;
+        let mut check = tokio::task::spawn_blocking(move || {
+            let policy = crate::modules::legacy_policy(&state);
+            let deadline =
+                std::time::Instant::now() + test_timeout(Duration::from_secs(1)).duration();
+            let owner = crate::modules::AccessContext::default()
+                .with_deadline(Some(deadline))
+                .budget_owner(&state);
+            policy
+                .check_route(
+                    &native_fixture_route("http://127.0.0.1:1/v1"),
+                    None,
+                    true,
+                    &owner,
+                )
+                .expect_err("an exhausted budget query must fail")
+                .public_error(&state)
+        });
+        let response =
+            tokio::time::timeout(test_timeout(Duration::from_secs(3)).duration(), &mut check).await;
+        release.send(()).unwrap();
+        observed_query.recv_timeout(wait).unwrap();
+        let response = response
+            .expect("budget query exceeded the parent deadline")
+            .unwrap();
+        assert_eq!(response.status, 504);
+        assert_eq!(workspace.observed().0, "/workspace/v1/budget-status");
     });
 }

@@ -393,8 +393,10 @@ that upstream owns response-ID validation and acknowledgement. An incomplete
 response with reason `interrupted` remains a valid incremental continuation base,
 as in Codex's current Responses client, without being counted as successful
 context calibration. A pipelined next request is held in one slot and re-enters
-normal route/scope validation after the current terminal. Downstream closure
-cancels a silent upstream. Once an incremental request receives an upstream
+normal route/scope validation after the current terminal. The reader continues
+to handle control frames and downstream closure while that slot is occupied.
+If another create arrives, the reader holds that frame and pauses until the
+slot opens. Frames behind that create, including Close, wait in wire order. Once an incremental request receives an upstream
 event, a broken connection is reported as an incomplete stream, not as a missing
 previous response that instructs Codex to replay the request.
 

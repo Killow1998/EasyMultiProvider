@@ -10,7 +10,7 @@ use emp_modules::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) enum Planner {
     V2(V2Handle),
@@ -36,11 +36,20 @@ impl Planner {
         input: P,
         legacy: impl FnOnce(&V2Handle, P) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.call_until(method, input, None, legacy)
+    }
+
+    pub(super) fn call_until<T: DeserializeOwned, P: Serialize>(
+        &self,
+        method: &str,
+        input: P,
+        deadline: Option<Instant>,
+        legacy: impl FnOnce(&V2Handle, P) -> Result<T, String>,
+    ) -> Result<T, String> {
         match self {
             Self::V2(worker) => legacy(worker, input),
-            Self::V3(peer) => {
-                call(peer, method, input).map_err(|error| super::call_error_code(error).into())
-            }
+            Self::V3(peer) => call_until(peer, method, input, deadline)
+                .map_err(|error| super::call_error_code(error).into()),
         }
     }
 }
@@ -52,8 +61,23 @@ pub(super) fn call<T: DeserializeOwned>(
     method: &str,
     input: impl Serialize,
 ) -> Result<T, CallError> {
+    call_until(peer, method, input, None)
+}
+
+fn call_until<T: DeserializeOwned>(
+    peer: &PeerHandle,
+    method: &str,
+    input: impl Serialize,
+    deadline: Option<Instant>,
+) -> Result<T, CallError> {
     let params = serde_json::to_value(input).expect("module plan input");
-    decode(peer.call(method, params, PLAN_TIMEOUT)?)
+    let timeout = deadline.map_or(PLAN_TIMEOUT, |deadline| {
+        PLAN_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()))
+    });
+    if timeout.is_zero() {
+        return Err(CallError::TimedOut);
+    }
+    decode(peer.call(method, params, timeout)?)
 }
 
 pub(super) fn decode<T: DeserializeOwned>(reply: Value) -> Result<T, CallError> {

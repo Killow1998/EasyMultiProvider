@@ -92,14 +92,13 @@ pub(crate) fn execute(
                         &incoming,
                     )
                     .map_err(|error| NativeHttpError::router(error.status(), error.to_string()))?,
-                    native_account: None,
                     identity: None,
                 }
             } else {
                 resolve_headers(state, &route, &incoming, false, false, None)?
             };
             for attempt in 0..2 {
-                usage.native_credentials(&route, &auth.headers, auth.native_account.as_deref());
+                usage.native_credentials(&route, &auth.headers, auth.identity.as_deref());
                 let mut cancel = monitor.as_deref_mut().map(UpstreamCancel::WebSocketPeer);
                 let context = AccessContext::new(&incoming, cancel.as_mut())
                     .with_delegation(delegation)

@@ -105,7 +105,11 @@ impl TeamState {
         state: &ServerState,
         command: Command,
     ) -> Result<Value> {
-        let _operation = self.operations.lock().map_err(|_| Failure::unavailable())?;
+        let _operation = self
+            .transition
+            .operations
+            .lock()
+            .map_err(|_| Failure::unavailable())?;
         if !state.backend.modules.legacy_active(Module::Team) {
             return Err(Failure(404, "module_disabled".into()));
         }
@@ -149,7 +153,7 @@ impl TeamState {
                 });
                 store.recovery_required = false;
                 self.save_store(state, store)?;
-                self.events.notify_one();
+                self.transition.events.notify_one();
                 after_commit(state, CommittedChange::Team).map_err(|_| Failure::unavailable())?;
                 return self.local_status();
             }
@@ -173,7 +177,7 @@ impl TeamState {
                 {
                     return Err(error);
                 }
-                self.purge_local(state, None)?;
+                self.purge_local(state)?;
                 self.local_status()
             }
             Command::Publish {
@@ -188,7 +192,7 @@ impl TeamState {
             }
             Command::Sync => self.sync(state, store),
             Command::Usage(period) => {
-                self.events.notify_one();
+                self.transition.events.notify_one();
                 if let Some(period) = period {
                     request(
                         state,
@@ -208,7 +212,7 @@ impl TeamState {
             Command::Unknown => Err(Failure::invalid()),
             Command::IssueInvite => {
                 let endpoint = plan_endpoint(&live_worker(state)?, base, Operation::IssueInvite)?;
-                let reply = send(state, &endpoint, token, Some(b"{}".to_vec()))?;
+                let reply = send(state, &endpoint, token, Some(b"{}".to_vec()), None)?;
                 if let Some(origin) = endpoint.announcement_origin {
                     let _ = self.discovery.announce(state, &origin, &reply);
                 }

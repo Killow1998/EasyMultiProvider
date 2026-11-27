@@ -1,6 +1,5 @@
 use super::{
     legacy_policy,
-    legacy_v2::V2Handle,
     planner::{self, Planner},
 };
 use crate::{
@@ -181,10 +180,13 @@ pub(super) fn resolve(
             routes.insert(source, (route, owner));
         }
         let (plan, owners) = planner
-            .call(
+            .call_until(
                 PLAN,
                 Request { policy, candidates },
-                V2Handle::plan_aggregate,
+                context.deadline,
+                |worker, input| {
+                    worker.plan_aggregate(input, context.deadline, &state.backend.transport.runtime)
+                },
             )
             .and_then(std::convert::identity)
             .and_then(|plan| {

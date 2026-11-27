@@ -126,13 +126,32 @@ impl Notices {
         )
     }
 
-    fn save<'a>(
+    fn save(
         &self,
-        history: impl IntoIterator<Item = &'a Notice>,
+        history: &mut Vec<Notice>,
     ) -> Result<(), emp_files::filesystem::FilesystemError> {
-        let history: Vec<_> = history.into_iter().collect();
-        let bytes = serde_json::to_vec(&history).expect("serializable notice history");
-        emp_files::filesystem::atomic_write_private_state(&self.path, &bytes)
+        let displayed: Vec<_> = history.iter().map(|entry| entry.displayed).collect();
+        let keep = retained_notices(&displayed);
+        let retained: Vec<_> = history
+            .iter()
+            .zip(&keep)
+            .filter_map(|(entry, keep)| keep.then_some(entry))
+            .collect();
+        let bytes = serde_json::to_vec(&retained).expect("serializable notice history");
+        emp_files::filesystem::atomic_write_private_state(&self.path, &bytes)?;
+        let mut keep = keep.into_iter();
+        history.retain(|_| keep.next().expect("one flag per notice"));
+        Ok(())
+    }
+
+    fn mark_displayed(
+        &self,
+        history: &mut Vec<Notice>,
+        index: usize,
+    ) -> Result<(), emp_files::filesystem::FilesystemError> {
+        history[index].displayed = true;
+        self.save(history)
+            .inspect_err(|_| history[index].displayed = false)
     }
 }
 
@@ -156,34 +175,18 @@ impl Client {
                 continue;
             };
             history.push(notice);
-            let displayed: Vec<_> = history.iter().map(|entry| entry.displayed).collect();
-            let keep = retained_notices(&displayed);
-            if notices
-                .save(
-                    history
-                        .iter()
-                        .zip(&keep)
-                        .filter_map(|(entry, keep)| keep.then_some(entry)),
-                )
-                .is_err()
-            {
+            if notices.save(&mut history).is_err() {
                 history.pop();
-                continue;
             }
-            let mut keep = keep.into_iter();
-            history.retain(|_| keep.next().expect("one flag per notice"));
         }
-        for index in 0..history.len() {
-            let entry = &mut history[index];
-            if entry.displayed || !entry.belongs_to(session) {
-                continue;
-            }
-            if host::<Value>(peer, DISPLAY_NOTICE, entry.display(profile.english)).is_err() {
-                break;
-            }
-            entry.displayed = true;
-            if notices.save(history.iter()).is_err() {
-                history[index].displayed = false;
+        while let Some(index) = history
+            .iter()
+            .position(|entry| !entry.displayed && entry.belongs_to(session))
+        {
+            let notice = history[index].display(profile.english);
+            if host::<Value>(peer, DISPLAY_NOTICE, notice).is_err()
+                || notices.mark_displayed(&mut history, index).is_err()
+            {
                 break;
             }
         }
@@ -193,6 +196,37 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivering_a_pending_notice_keeps_only_fifty_displayed_on_disk_and_in_memory() {
+        let root = std::env::temp_dir().join(format!("emp-team-notices-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let notices = Notices::open(root.join("notices.json"));
+        let mut history = notices.history.lock().unwrap();
+        history.extend((0..=50).map(|day| Notice {
+            workspace: "workspace".into(),
+            member: "member".into(),
+            day,
+            at: day,
+            reached: false,
+            used: 9,
+            limit: 10,
+            kind: BudgetKind::DailyUsd,
+            displayed: day < 50,
+        }));
+        notices.save(&mut history).unwrap();
+        assert_eq!(history.len(), 51);
+        notices.mark_displayed(&mut history, 50).unwrap();
+        let disk: Vec<Notice> =
+            serde_json::from_slice(&std::fs::read(&notices.path).unwrap()).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        for records in [&*history, &disk] {
+            assert_eq!(records.len(), 50);
+            assert!(records.iter().all(|notice| notice.displayed));
+            assert_eq!(records[0].day, 1);
+            assert_eq!(records[49].day, 50);
+        }
+    }
 
     #[test]
     fn budget_notices_warn_once_per_period_then_allow_a_reached_notice() {

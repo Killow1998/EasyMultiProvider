@@ -1,6 +1,7 @@
 use super::{
+    policy::legacy_policy,
     runtime::{LegacyRuntime, V2Handle},
-    team_http, ui,
+    ui,
 };
 use crate::{
     app::ServerState,
@@ -99,8 +100,7 @@ impl LegacyUrl<'_> {
             return team_client::request(self.0, &active, path, None);
         }
         match self.require(Module::Team) {
-            Ok(worker) if notices => team_http::notices(self.0, &worker),
-            Ok(worker) => team_http::read(self.0, &worker),
+            Ok(worker) => legacy_policy(self.0).legacy_team_read(&worker, notices),
             Err(error) => error.reply(),
         }
     }
@@ -110,7 +110,7 @@ impl LegacyUrl<'_> {
             return team_client::request(self.0, &active, path, Some(body));
         }
         match self.require(Module::Team) {
-            Ok(worker) => team_http::command(self.0, path, body, &worker),
+            Ok(worker) => legacy_policy(self.0).legacy_team_command(path, body, &worker),
             Err(error) => error.reply(),
         }
     }

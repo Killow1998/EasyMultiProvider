@@ -1,26 +1,9 @@
 use super::{Counter, Files, git, git_in, read_tree};
 use crate::Result;
 use std::{collections::BTreeSet, fs, path::Path};
-use syn::{Field, FieldValue, ImplItemFn, ItemFn, Member, spanned::Spanned, visit::Visit};
-
 const CORE: &str = "crates/emp-app/src/";
 const LEGACY_TEAM: &str = "modules/legacy_v2/team/";
-const LEGACY_POLICY: &str = "modules/legacy_v2/policy.rs";
 const USAGE: &str = "usage: cargo xtask core-budget --base REV [--head REV]";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Lifetime {
-    Steady,
-    Api2,
-    Transition,
-}
-
-struct Segment {
-    name: String,
-    first: usize,
-    last: usize,
-    lifetime: Lifetime,
-}
 
 #[derive(Default)]
 struct Totals {
@@ -30,109 +13,13 @@ struct Totals {
     legacy_team: i64,
 }
 
-struct Sections<'a> {
-    path: &'a str,
-    segments: Vec<Segment>,
-}
-
-impl Sections<'_> {
-    fn function(&mut self, name: &syn::Ident, span: proc_macro2::Span) {
-        let name = name.to_string();
-        let lifetime = match (self.path, name.as_str()) {
-            (
-                LEGACY_POLICY,
-                "check_legacy_route"
-                | "replacement_account"
-                | "team_active"
-                | "run_team"
-                | "source"
-                | "image_candidate"
-                | "access",
-            )
-            | ("modules/legacy_v2/mod.rs", "team_worker") => Lifetime::Api2,
-            ("modules/team_client.rs", "drain")
-            | ("services/modules.rs", "bind_team" | "team_legacy_background") => {
-                Lifetime::Transition
-            }
-            (
-                "modules/legacy_v2/team/access.rs",
-                "native_usage_grant"
-                | "native_usage_scope"
-                | "public_error"
-                | "unavailable_providers",
-            )
-            | ("modules/legacy_v2/team/mod.rs", "display_budget_notice" | "take_desktop_notice")
-            | ("modules/legacy_v2/team/budget_notices.rs", "display" | "take_desktop") => {
-                Lifetime::Steady
-            }
-            _ => return,
-        };
-        self.record(name, span, lifetime);
-    }
-
-    fn record(&mut self, name: String, span: proc_macro2::Span, lifetime: Lifetime) {
-        self.segments.push(Segment {
-            name,
-            first: span.start().line,
-            last: span.end().line,
-            lifetime,
-        });
-    }
-
-    fn api2_field(&mut self, name: &syn::Ident, span: proc_macro2::Span) {
-        if self.path == "modules/team_access.rs"
-            && matches!(name.to_string().as_str(), "legacy" | "legacy_team")
-            || self.path == LEGACY_POLICY && name == "legacy_team"
-        {
-            self.record(name.to_string(), span, Lifetime::Api2);
-        }
-    }
-}
-
-impl<'ast> Visit<'ast> for Sections<'_> {
-    fn visit_item_fn(&mut self, function: &'ast ItemFn) {
-        self.function(&function.sig.ident, function.span());
-        syn::visit::visit_item_fn(self, function);
-    }
-
-    fn visit_impl_item_fn(&mut self, method: &'ast ImplItemFn) {
-        self.function(&method.sig.ident, method.span());
-        syn::visit::visit_impl_item_fn(self, method);
-    }
-
-    fn visit_field(&mut self, field: &'ast Field) {
-        if let Some(name) = &field.ident {
-            self.api2_field(name, field.span());
-        }
-    }
-
-    fn visit_field_value(&mut self, field: &'ast FieldValue) {
-        if let Member::Named(name) = &field.member {
-            self.api2_field(name, field.span());
-        }
-    }
-}
-
 impl Totals {
-    fn measure(
-        path: &str,
-        source: &str,
-        production: i64,
-        baseline: bool,
-    ) -> Result<(Self, Vec<Segment>)> {
-        let legacy_team = path.starts_with(LEGACY_TEAM);
+    fn measure(path: &str, production: i64, baseline: bool) -> Self {
+        let legacy_team = path.starts_with(LEGACY_TEAM) || path == "modules/legacy_v2/team_http.rs";
         let mut totals = Self {
             production,
             ..Self::default()
         };
-        if production == 0 {
-            return Ok((totals, Vec::new()));
-        }
-        if legacy_team && baseline {
-            totals.legacy_team = production;
-            totals.api2 = production;
-            return Ok((totals, Vec::new()));
-        }
         if legacy_team
             || matches!(
                 path,
@@ -143,22 +30,18 @@ impl Totals {
             )
         {
             totals.api2 = production;
-        }
-        let mut sections = Sections {
-            path,
-            segments: Vec::new(),
-        };
-        let syntax = syn::parse_file(source).map_err(|error| format!("{path}: {error}"))?;
-        sections.visit_file(&syntax);
-        for segment in &sections.segments {
-            let lines = (segment.last - segment.first + 1) as i64;
-            match segment.lifetime {
-                Lifetime::Steady => totals.api2 -= lines,
-                Lifetime::Api2 => totals.api2 += lines,
-                Lifetime::Transition => totals.transition += lines,
+            if baseline && path.starts_with(LEGACY_TEAM) {
+                totals.legacy_team = production;
             }
+        } else if matches!(
+            path,
+            "modules/team_client/transition.rs"
+                | "services/modules/team_transition.rs"
+                | "modules/legacy_v2/policy/team_transition.rs"
+        ) {
+            totals.transition = production;
         }
-        Ok((totals, sections.segments))
+        totals
     }
 
     fn add(&mut self, other: &Self) {
@@ -220,21 +103,19 @@ pub(crate) fn run(args: &[String]) -> Result {
         .collect();
     let mut baseline = Totals::default();
     let mut current = Totals::default();
-    println!("path\tcore delta\tsteady\tapi2 delta\ttransition delta\tlegacy baseline\tsections");
+    println!("path\tcore delta\tsteady\tapi2 delta\ttransition delta\tlegacy baseline");
     for path in paths {
         let relative = &path[CORE.len()..];
-        let (old, _) = Totals::measure(
+        let old = Totals::measure(
             relative,
-            before.get(path).map_or("", String::as_str),
             old_counts.get(path).map_or(0, |counts| counts.production),
             true,
-        )?;
-        let (new, sections) = Totals::measure(
+        );
+        let new = Totals::measure(
             relative,
-            after.get(path).map_or("", String::as_str),
             new_counts.get(path).map_or(0, |counts| counts.production),
             false,
-        )?;
+        );
         let delta = new.production - old.production;
         let api2 = new.api2 - old.api2;
         let transition = new.transition - old.transition;
@@ -245,25 +126,8 @@ pub(crate) fn run(args: &[String]) -> Result {
             .into_iter()
             .any(|lines| lines != 0)
         {
-            let ranges = sections
-                .iter()
-                .map(|section| {
-                    format!(
-                        "{}-{} {} {}",
-                        section.first,
-                        section.last,
-                        section.name,
-                        match section.lifetime {
-                            Lifetime::Steady => "a",
-                            Lifetime::Api2 => "b",
-                            Lifetime::Transition => "c",
-                        }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
             println!(
-                "{relative}\t{delta:+}\t{steady:+}\t{api2:+}\t{transition:+}\t{}\t{ranges}",
+                "{relative}\t{delta:+}\t{steady:+}\t{api2:+}\t{transition:+}\t{}",
                 old.legacy_team
             );
         }

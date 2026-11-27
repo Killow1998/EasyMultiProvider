@@ -1,20 +1,16 @@
-use super::runtime::V2Handle;
-use crate::{
-    app::ServerState,
-    modules::legacy_v2::team::{Command, Failure},
-    server::http::error::JsonReply,
-};
+use super::{super::runtime::V2Handle, Command, Failure};
+use crate::{app::ServerState, server::http::error::JsonReply};
 use serde_json::Value;
 
-pub(super) fn read(state: &ServerState, _worker: &V2Handle) -> JsonReply {
-    render(state.backend.team.0.local_status())
+pub(in crate::modules::legacy_v2) fn read(state: &ServerState, _worker: &V2Handle) -> JsonReply {
+    render(state.backend.team.legacy_team_state.local_status())
 }
 
-pub(super) fn notices(state: &ServerState, _worker: &V2Handle) -> JsonReply {
-    render(Ok(state.backend.team.0.notices()))
+pub(in crate::modules::legacy_v2) fn notices(state: &ServerState, _worker: &V2Handle) -> JsonReply {
+    render(Ok(state.backend.team.legacy_team_state.notices()))
 }
 
-pub(super) fn command(
+pub(in crate::modules::legacy_v2) fn command(
     state: &ServerState,
     path: &str,
     body: Value,
@@ -24,7 +20,7 @@ pub(super) fn command(
         path.strip_prefix("/api/team/").expect("team write path"),
         body,
     );
-    render(state.backend.team.0.command(state, command))
+    render(state.backend.team.legacy_team_state.command(state, command))
 }
 
 fn render(result: Result<Value, Failure>) -> JsonReply {

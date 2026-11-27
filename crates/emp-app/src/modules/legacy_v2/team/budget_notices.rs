@@ -1,4 +1,4 @@
-use super::{super::runtime::V2Handle, Session, transport::policy_v2};
+use super::{Result, Session};
 use crate::modules::team::{read_budget_notices, write_budget_notices};
 use emp_modules::team::{BudgetKind, BudgetNotice, BudgetOccurrence, BudgetStatus, Request};
 use serde::{Deserialize, Serialize};
@@ -25,8 +25,6 @@ struct Notice {
 pub(super) struct Notices {
     path: PathBuf,
     history: Mutex<Vec<Notice>>,
-    #[cfg(windows)]
-    pending_desktop: Mutex<std::collections::VecDeque<(String, String)>>,
 }
 
 impl Notices {
@@ -35,8 +33,6 @@ impl Notices {
         Self {
             path,
             history: Mutex::new(history),
-            #[cfg(windows)]
-            pending_desktop: Mutex::default(),
         }
     }
 
@@ -52,14 +48,12 @@ impl Notices {
 
     pub(super) fn observe(
         &self,
-        worker: &V2Handle,
         english: bool,
         session: &Session,
         status: BudgetStatus,
-    ) {
-        let Ok(mut history) = self.history.lock() else {
-            return;
-        };
+        plan: impl FnOnce(Request) -> Result<Option<BudgetNotice>>,
+    ) -> Option<(String, String)> {
+        let mut history = self.history.lock().ok()?;
         let kind = status.kind;
         let previous = history
             .iter()
@@ -76,16 +70,13 @@ impl Notices {
             limit,
             title,
             message,
-        })) = policy_v2::<Option<BudgetNotice>>(
-            worker,
-            Request::BudgetNotice {
-                status,
-                previous,
-                english,
-            },
-        )
+        })) = plan(Request::BudgetNotice {
+            status,
+            previous,
+            english,
+        })
         else {
-            return;
+            return None;
         };
         history.push(Notice {
             workspace: session.workspace().to_owned(),
@@ -110,29 +101,11 @@ impl Notices {
             .collect();
         if write_budget_notices(&self.path, &kept).is_err() {
             history.pop();
-            return;
+            return None;
         }
         let mut keep = keep.into_iter();
         history.retain(|_| keep.next().expect("one flag per notice"));
-        drop(history);
-        self.display(title, message);
-    }
-
-    pub(super) fn display(&self, title: String, message: String) {
-        #[cfg(not(windows))]
-        {
-            let _ = self;
-            crate::cli::desktop::notify_budget(&title, message);
-        }
-        #[cfg(windows)]
-        if let Ok(mut pending) = self.pending_desktop.lock() {
-            pending.push_back((title, message));
-        }
-    }
-
-    #[cfg(windows)]
-    pub(super) fn take_desktop(&self) -> Option<(String, String)> {
-        self.pending_desktop.lock().ok()?.pop_front()
+        Some((title, message))
     }
 }
 

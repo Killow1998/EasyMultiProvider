@@ -129,7 +129,7 @@ pub(crate) fn buffered(
                 body.as_object().unwrap(),
                 plaintext_collaboration(config),
                 true,
-                compact,
+                (compact, Some(deadline)),
                 headers,
             );
             tokio::time::timeout_at(deadline.into(), execute)
@@ -181,7 +181,7 @@ pub(crate) fn websocket_plan(
     config: &Value,
     body: &Value,
     incoming: &BTreeMap<String, String>,
-) -> Result<(NativeWebSocketPlan, Option<String>, Option<String>), NativeHttpError> {
+) -> Result<(NativeWebSocketPlan, Option<String>), NativeHttpError> {
     let headers = resolve_headers(state, route, incoming, true, false, None)?;
     NativeRouter::new(&state.backend.transport.client)
         .prepare_websocket(
@@ -190,10 +190,13 @@ pub(crate) fn websocket_plan(
             plaintext_collaboration(config),
             headers.headers,
         )
-        .map(|plan| (plan, headers.native_account, headers.identity))
+        .map(|plan| (plan, headers.identity))
 }
 
 type Authorization<'a> = Pin<Box<dyn Future<Output = Result<(), NativeHttpError>> + Send + 'a>>;
+
+type RefreshedHeaders<'a> =
+    Pin<Box<dyn Future<Output = Result<BTreeMap<String, String>, NativeHttpError>> + Send + 'a>>;
 
 type HeaderResolver<'a> =
     dyn Fn(bool) -> Result<BTreeMap<String, String>, NativeHttpError> + Sync + 'a;
@@ -245,22 +248,54 @@ async fn authorized_http<T>(
         })
     };
     let on_retry = |decision| attempt.lock().unwrap().0.native_retry(decision);
+    let set_headers = |headers: auth::ResolvedHeaders| {
+        let mut attempt = attempt.lock().unwrap();
+        attempt
+            .0
+            .native_credentials(route, &headers.headers, headers.identity.as_deref());
+        attempt.1 = headers.identity;
+        headers.headers
+    };
+    let retry_refresh = crate::services::quota::RetryRefresh::default();
+    let refresh = |deadline| -> RefreshedHeaders<'_> {
+        let (hooks, cancel, set_headers, retry_refresh) =
+            (&hooks, cancel.as_ref(), &set_headers, &retry_refresh);
+        Box::pin(async move {
+            let provider = route.provider.value();
+            let account = provider["account"].as_object().expect("account route");
+            let id = auth::refreshable_account(state, account)?;
+            let mut access_cancel = cancel.cloned().map(UpstreamCancel::Callback);
+            let context = AccessContext::new(incoming, access_cancel.as_mut())
+                .with_deadline(Some(deadline))
+                .with_hooks(hooks);
+            crate::services::quota::refresh_for_retry(state, id, context, deadline, retry_refresh)
+                .await?;
+            auth::check_cancelled(cancel)?;
+            let headers = tokio::task::block_in_place(|| {
+                resolve_headers(state, route, incoming, false, false, None)
+            })?;
+            Ok(set_headers(headers))
+        })
+    };
     let router = NativeRouter::new(&state.backend.transport.client)
         .with_retry_observer(&on_retry)
-        .with_before_request(&before_request);
-    let resolve = |refresh| {
-        let read = || resolve_headers(state, route, incoming, streaming, refresh, cancel.as_ref());
-        let headers = if streaming || refresh {
+        .with_before_request(&before_request)
+        .with_refresh_headers(&refresh);
+    let resolve = |_| {
+        let read = || resolve_headers(state, route, incoming, streaming, false, cancel.as_ref());
+        let headers = if streaming {
             tokio::task::block_in_place(read)
         } else {
             read()
         }?;
-        let mut attempt = attempt.lock().unwrap();
-        attempt
-            .0
-            .native_credentials(route, &headers.headers, headers.native_account.as_deref());
-        attempt.1 = headers.identity;
-        Ok(headers.headers)
+        Ok(set_headers(headers))
     };
-    UpstreamCancel::race(monitor, execute(&router, &resolve)).await
+    let result = UpstreamCancel::race(monitor, execute(&router, &resolve)).await;
+    let completion = retry_refresh.cancel();
+    if matches!(result, DisconnectRace::Disconnected)
+        && let Some(completion) = completion
+    {
+        let _ = completion.await;
+    }
+    result
 }

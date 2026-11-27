@@ -53,7 +53,6 @@ fn account_headers(
 
 pub(super) struct ResolvedHeaders {
     pub headers: BTreeMap<String, String>,
-    pub native_account: Option<String>,
     pub identity: Option<String>,
 }
 
@@ -62,6 +61,27 @@ pub(super) fn check_cancelled(cancel: Option<&CallbackCancel>) -> Result<(), Nat
         return Err(NativeHttpError::router(499, "client disconnected"));
     }
     Ok(())
+}
+
+pub(super) fn refreshable_account<'a>(
+    state: &ServerState,
+    account: &'a Map<String, Value>,
+) -> Result<&'a str, NativeHttpError> {
+    let id = account
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !account_allows_refresh(state, id)
+        || account
+            .get("_emp_shared_source")
+            .is_some_and(Value::is_string)
+    {
+        return Err(NativeHttpError::router(
+            401,
+            "Codex account needs sign-in; sign in again and re-import the account",
+        ));
+    }
+    Ok(id)
 }
 
 pub(super) fn resolve_headers(
@@ -75,7 +95,6 @@ pub(super) fn resolve_headers(
     check_cancelled(cancel)?;
     let provider = route.provider.value();
     let selected;
-    let mut native_account = None;
     let mut identity = None;
     let auth = if provider.get("auth_mode").and_then(Value::as_str) == Some("account") {
         let account = provider
@@ -83,21 +102,7 @@ pub(super) fn resolve_headers(
             .and_then(Value::as_object)
             .ok_or_else(|| NativeHttpError::router(503, "stored encrypted auth.json is invalid"))?;
         if refresh {
-            let id = account
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if !account_allows_refresh(state, id)
-                || account
-                    .get("_emp_shared_source")
-                    .and_then(Value::as_str)
-                    .is_some()
-            {
-                return Err(NativeHttpError::router(
-                    401,
-                    "Codex account needs sign-in; sign in again and re-import the account",
-                ));
-            }
+            let id = refreshable_account(state, account)?;
             refresh_account_serialized(state, id)
                 .map_err(|error| NativeHttpError::router(503, error.to_string()))?;
             check_cancelled(cancel)?;
@@ -123,9 +128,6 @@ pub(super) fn resolve_headers(
                 .and_then(|auth| {
                     let headers = account_auth_headers(&auth)?;
                     identity = Some(emp_state::accounts::account_auth_identity(&auth));
-                    if crate::modules::legacy_policy(state).team_active() {
-                        native_account.clone_from(&identity);
-                    }
                     Some(headers)
                 })
                 .or_else(|| {
@@ -151,9 +153,5 @@ pub(super) fn resolve_headers(
         );
     }
     crate::services::usage::identities::remember(state, route, &headers);
-    Ok(ResolvedHeaders {
-        headers,
-        native_account,
-        identity,
-    })
+    Ok(ResolvedHeaders { headers, identity })
 }

@@ -91,17 +91,13 @@ impl<'a> RequestGuard<'a> {
         &mut self,
         route: &ResolvedRoute,
         headers: &BTreeMap<String, String>,
-        native_account: Option<&str>,
+        identity: Option<&str>,
     ) {
         self.owner(&account_owner(headers));
-        if route.provider_id == "codex-native" {
-            let scope = native_account
-                .and_then(|identity| {
-                    crate::modules::legacy_policy(self.state).native_usage_scope(identity)
-                })
-                .unwrap_or(Value::Null);
-            self.pending_mut().event["team_usage"] = scope;
-        }
+        let scope = crate::modules::legacy_policy(self.state)
+            .usage_scope(route, self.hooks(), identity)
+            .unwrap_or(Value::Null);
+        self.pending_mut().event["team_usage"] = scope;
     }
 
     pub(crate) fn new(
@@ -244,9 +240,6 @@ impl<'a> RequestGuard<'a> {
         let completion = hooks.cloned().unwrap_or_else(|| {
             crate::modules::legacy_policy(state).call_hooks(event["request_id"].as_str(), None)
         });
-        if let Some(team) = crate::modules::legacy_policy(state).usage_scope(route, &completion) {
-            event["team_usage"] = team;
-        }
         event["selected_name"] = route
             .model
             .value()

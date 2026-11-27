@@ -1,3 +1,4 @@
+pub(super) mod access;
 pub(super) mod subscriptions;
 mod transaction;
 
@@ -97,6 +98,7 @@ impl Failure {
 
 pub(super) struct Profile {
     path: PathBuf,
+    pub(super) desktop_notices: DesktopNotices,
     pub(super) store: Mutex<Option<Store>>,
     pub(super) configured_shares: std::collections::BTreeSet<String>,
 }
@@ -162,6 +164,7 @@ impl Profile {
             }
         }
         Self {
+            desktop_notices: Default::default(),
             path,
             store: Mutex::new(store),
             configured_shares,
@@ -484,4 +487,29 @@ pub(super) fn write_budget_notices<T: Serialize>(
 ) -> std::result::Result<(), FilesystemError> {
     let raw = serde_json::to_vec(history).expect("budget notices serialize");
     emp_state::filesystem::atomic_write_private_state(path, &raw)
+}
+
+#[derive(Default)]
+pub(super) struct DesktopNotices {
+    #[cfg(windows)]
+    pending_desktop: Mutex<std::collections::VecDeque<(String, String)>>,
+}
+
+impl DesktopNotices {
+    pub(in crate::modules) fn display(&self, title: String, message: String) {
+        #[cfg(not(windows))]
+        {
+            let _ = self;
+            crate::cli::desktop::notify_budget(&title, message);
+        }
+        #[cfg(windows)]
+        if let Ok(mut pending) = self.pending_desktop.lock() {
+            pending.push_back((title, message));
+        }
+    }
+
+    #[cfg(windows)]
+    pub(in crate::modules) fn take_desktop(&self) -> Option<(String, String)> {
+        self.pending_desktop.lock().ok()?.pop_front()
+    }
 }

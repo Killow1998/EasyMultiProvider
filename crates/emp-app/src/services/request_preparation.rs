@@ -94,18 +94,23 @@ pub(crate) fn prepare_with_config(
         );
     }
     let budget_owner = context.budget_owner(state);
-    let automatic = modules
-        .select_source(&config, request, context)
-        .or_else(|| match operation {
-            RequestOperation::Responses => resolve_auto_review_route(state, &mut config, model),
-            RequestOperation::Compact | RequestOperation::Images => None,
-        });
     let resolve = |config: &Value| {
+        if matches!(operation, RequestOperation::Responses)
+            && let Some(result) = resolve_auto_review_route(state, config, model)
+        {
+            return result;
+        }
         resolve_route(config, model, |config, slug, account| {
             crate::services::catalog::subscription_model(state, config, slug, account)
         })
     };
-    let mut route = match automatic {
+    let selected = modules.select_source(&config, request, context);
+    if budget_owner.deadline_elapsed() {
+        return Err(RequestPreparationError::TeamAccess(
+            crate::modules::TeamRequestDenied::Deadline,
+        ));
+    }
+    let mut route = match selected {
         Some(result) => result.map_err(RequestPreparationError::Route)?,
         None => resolve(&config).map_err(|error| {
             if matches!(operation, RequestOperation::Responses)

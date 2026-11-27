@@ -462,13 +462,11 @@ fn http_auto_review_excludes_free_and_go_before_and_after_quota_refresh() {
             config["accounts"][2]["enabled"] = json!(true);
             config["auto_review_fallback"] = json!(false);
             assert!(
-                resolve_auto_review_route(&server.state, &mut config, "codex-auto-review")
+                resolve_auto_review_route(&server.state, &config, "codex-auto-review")
                     .unwrap()
                     .is_err()
             );
-            assert!(
-                resolve_auto_review_route(&server.state, &mut config, "ordinary-model").is_none()
-            );
+            assert!(resolve_auto_review_route(&server.state, &config, "ordinary-model").is_none());
         }
     }
 }

@@ -27,7 +27,7 @@ pub(crate) fn is_auto_review_model(model: &str) -> bool {
 
 pub(crate) fn resolve_auto_review_route(
     state: &ServerState,
-    config: &mut Value,
+    config: &Value,
     requested_model: &str,
 ) -> Option<Result<ResolvedRoute, RouteResolutionError>> {
     if !is_auto_review_model(requested_model) {
@@ -73,10 +73,7 @@ pub(crate) fn resolve_auto_review_route(
             })
         },
     );
-    config
-        .as_object_mut()?
-        .insert("_auto_review_candidates".to_owned(), json!(candidates));
-    route_from_candidates(state, config, requested_model).or_else(|| {
+    route_from_candidates(state, config_object, requested_model, &candidates).or_else(|| {
         Some(Err(RouteResolutionError::ProviderUnavailable(
             "Auto Review requires an eligible subscription; Free and Go are excluded".to_owned(),
         )))
@@ -186,18 +183,12 @@ fn excluded_review_plan(quota: Option<&Value>, auth_plan: impl FnOnce() -> Optio
 
 fn route_from_candidates(
     state: &ServerState,
-    config: &Value,
+    config: &Map<String, Value>,
     requested_model: &str,
+    order: &[String],
 ) -> Option<Result<ResolvedRoute, RouteResolutionError>> {
-    if !is_auto_review_model(requested_model) {
-        return None;
-    }
-    let config = config.as_object()?;
-    let order = config
-        .get("_auto_review_candidates")
-        .and_then(Value::as_array)?;
     let accounts = config.get("accounts").and_then(Value::as_array);
-    for account_id in order.iter().filter_map(Value::as_str) {
+    for account_id in order.iter().map(String::as_str) {
         if account_id == "@native" {
             let Some(mut model) = crate::services::catalog::subscription_model(
                 state,

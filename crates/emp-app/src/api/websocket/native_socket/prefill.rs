@@ -56,28 +56,24 @@ impl Prefill<'_> {
                 .map_err(|error| PrefillError::Transport(std::io::Error::other(error)))?;
             websocket.observation.native_prefill_sent(bytes);
             loop {
-                let message = next_message(state, client, websocket.inner, idle_deadline)
-                    .await
-                    .map_err(PrefillError::Transport)?
-                    .ok_or_else(|| {
-                        PrefillError::Transport(std::io::ErrorKind::UnexpectedEof.into())
-                    })?;
+                let message = next_message(
+                    state,
+                    client,
+                    websocket.inner,
+                    idle_deadline,
+                    pending_request,
+                )
+                .await
+                .map_err(PrefillError::Transport)?
+                .ok_or_else(|| PrefillError::Transport(std::io::ErrorKind::UnexpectedEof.into()))?;
                 let event = match message {
                     Message::Upstream(event) => event,
                     Message::DownstreamClosed => return Err(PrefillError::Disconnected),
                     Message::ServerDraining => return Err(PrefillError::Draining),
-                    Message::Downstream(request) => {
-                        let ClientRequest(text, _) = &request;
-                        if serde_json::from_str::<Value>(text)
-                            .ok()
-                            .is_some_and(|value| value["type"] == "response.interrupt")
-                        {
-                            client.send_text(text).await.map_err(|error| {
-                                PrefillError::Transport(std::io::Error::other(error))
-                            })?;
-                        } else if !pending_request.push(request, websocket.inner).await {
-                            return Err(PrefillError::Disconnected);
-                        }
+                    Message::Interrupt(ClientRequest(text, _)) => {
+                        client.send_text(&text).await.map_err(|error| {
+                            PrefillError::Transport(std::io::Error::other(error))
+                        })?;
                         continue;
                     }
                 };

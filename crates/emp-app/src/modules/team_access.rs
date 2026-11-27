@@ -43,7 +43,15 @@ pub(crate) struct TeamDelegation(pub(super) bool);
 /// unavailable instead of skipping it.
 pub(crate) struct BudgetOwner {
     pub(super) api3: bool,
+    pub(super) deadline: Option<Instant>,
     pub(super) legacy: Option<super::legacy_v2::V2Ref>,
+}
+
+impl BudgetOwner {
+    pub(crate) fn deadline_elapsed(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
 }
 
 #[derive(Default)]
@@ -90,6 +98,7 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
     pub(crate) fn budget_owner(&self, state: &ServerState) -> BudgetOwner {
         BudgetOwner {
             api3: self.team_owns_budget(state),
+            deadline: self.deadline,
             legacy: self.hooks.map_or_else(
                 || super::legacy_v2::team_worker(state),
                 |hooks| hooks.legacy_team.clone(),
@@ -375,9 +384,7 @@ pub(super) async fn access_decision(
                     .credential_source
                     .identity
                     .as_deref()
-                    .is_some_and(|id| {
-                        super::legacy_policy(state).native_usage_scope(id).is_some()
-                    })));
+                    .is_some_and(|id| state.backend.team.profile().has_native_usage_grant(id))));
     if team_required
         && !captured
             .operation

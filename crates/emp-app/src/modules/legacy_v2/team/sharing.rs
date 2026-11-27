@@ -1,5 +1,5 @@
 use super::*;
-use crate::{modules::team::remove_team_entries, services::modules::SaveUninstall};
+use crate::modules::team::remove_team_entries;
 use emp_modules::{
     team::{ShareMetadata, SyncPlan},
     workspace::{NATIVE_SHARE, Publish, SharedService},
@@ -174,13 +174,9 @@ impl TeamState {
         }))
     }
 
-    pub(in crate::modules::legacy_v2) fn purge_local(
-        &self,
-        state: &ServerState,
-        finish_uninstall: Option<SaveUninstall<'_>>,
-    ) -> Result<()> {
+    pub(in crate::modules::legacy_v2) fn purge_local(&self, state: &ServerState) -> Result<()> {
         self.profile
-            .purge_local(&state.backend.configuration, finish_uninstall)?;
+            .purge_local(&state.backend.configuration, None)?;
         self.discovery.stop();
         let _ = after_commit(state, CommittedChange::Team);
         Ok(())

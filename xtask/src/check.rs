@@ -4,6 +4,7 @@ mod ci_profiles;
 mod comments;
 mod doc_links;
 mod imports;
+mod legacy_team_boundary;
 mod legacy_v2_imports;
 mod module_paths;
 mod modules;
@@ -39,6 +40,7 @@ const RULES: &[&str] = &[
     "doc-links",
     "docs-prose",
     "domain-purity",
+    "legacy-team-boundary",
     "legacy-v2-imports",
     "module-path-extension",
     "module-paths",
@@ -147,6 +149,7 @@ fn check_files(
         if let Ok(source) = source {
             single_http_driver(path, source, errors);
             legacy_v2_imports::check(path, source, errors)?;
+            legacy_team_boundary::check(path, source, errors)?;
             team_hooks_boundary(path, source, scopes, errors)?;
             team_access_snapshot(path, source, errors)?;
             no_now_or_never::check(path, source, scopes, errors)?;
@@ -382,12 +385,13 @@ fn team_hooks_boundary(
 fn team_access_snapshot(path: &str, source: &str, errors: &mut Vec<String>) -> Result {
     use syn::visit::{self, Visit};
 
-    if ![
-        "crates/emp-app/src/modules/legacy_v2/policy.rs",
-        "crates/emp-app/src/modules/legacy_v2/team/budget.rs",
-        "crates/emp-app/src/modules/legacy_v2/team/transport.rs",
-    ]
-    .contains(&path)
+    if !path.starts_with("crates/emp-app/src/modules/legacy_v2/policy/")
+        && ![
+            "crates/emp-app/src/modules/legacy_v2/policy.rs",
+            "crates/emp-app/src/modules/legacy_v2/team/budget.rs",
+            "crates/emp-app/src/modules/legacy_v2/team/transport.rs",
+        ]
+        .contains(&path)
     {
         return Ok(());
     }
@@ -500,6 +504,8 @@ fn candidate(state: &ServerState, _context: &AccessContext<'_, '_>) {
 
         for (path, signature) in [
             ("policy.rs", "owner: &BudgetOwner"),
+            ("policy/v2_team.rs", "owner: &BudgetOwner"),
+            ("policy/other.rs", "context: &AccessContext<'_, '_>"),
             ("team/budget.rs", "worker: &V2Handle"),
             ("team/transport.rs", "worker: &V2Handle"),
         ] {

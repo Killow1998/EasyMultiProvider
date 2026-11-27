@@ -37,7 +37,18 @@ impl Drop for ActiveWorker {
 
 impl ActiveWorker {
     pub(super) fn call(&self, command: &Command) -> Result<Value, String> {
+        self.call_until(command, None)
+    }
+
+    fn call_until(
+        &self,
+        command: &Command,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Value, String> {
         let mut process = self.process.lock().map_err(|_| "module_unavailable")?;
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err("module_timeout".into());
+        }
         match process.as_mut().ok_or("module_unavailable")?.call(command) {
             Ok(result) => result,
             Err(error) => {
@@ -194,13 +205,45 @@ impl V2Handle {
     pub(in crate::modules) fn plan_aggregate(
         &self,
         input: emp_modules::aggregate_plan::Request,
+        deadline: Option<std::time::Instant>,
+        runtime: &tokio::runtime::Runtime,
     ) -> Result<Result<emp_modules::aggregate_plan::BindingPlan, String>, String> {
         let (request, ids) = input.into_indexed();
         let mut ids: Vec<_> = ids.into_iter().map(Some).collect();
-        self.call_typed::<emp_modules::aggregate::BindingPlan>(Command::Aggregate { request })?
-            .take_ids(&mut ids)
-            .map(Ok)
-            .ok_or_else(|| "invalid_module_reply".into())
+        self.call_typed_until::<emp_modules::aggregate::BindingPlan>(
+            Command::Aggregate { request },
+            deadline,
+            runtime,
+        )?
+        .take_ids(&mut ids)
+        .map(Ok)
+        .ok_or_else(|| "invalid_module_reply".into())
+    }
+
+    pub(super) fn call_typed_until<T: DeserializeOwned>(
+        &self,
+        command: Command,
+        deadline: Option<std::time::Instant>,
+        runtime: &tokio::runtime::Runtime,
+    ) -> Result<T, String> {
+        let Some(deadline) = deadline else {
+            return self.call_typed(command);
+        };
+        let worker = self.clone();
+        runtime.block_on(async move {
+            if std::time::Instant::now() >= deadline {
+                return Err("module_timeout".into());
+            }
+            let call = tokio::task::spawn_blocking(move || match worker.0 {
+                V2Instance::Worker(worker) => worker.call_until(&command, Some(deadline)),
+                V2Instance::Fixture(run) => run(command).map_err(str::to_owned),
+            });
+            let reply = tokio::time::timeout_at(deadline.into(), call)
+                .await
+                .map_err(|_| "module_timeout")?
+                .map_err(|_| "module_unavailable")??;
+            serde_json::from_value(reply).map_err(|_| "invalid_module_reply".into())
+        })
     }
 
     pub(super) fn call_typed<T: DeserializeOwned>(&self, command: Command) -> Result<T, String> {
@@ -266,4 +309,12 @@ mod tests {
             digest
         }
     }
+}
+
+pub(in crate::modules) fn team_worker(state: &crate::app::ServerState) -> Option<V2Ref> {
+    state
+        .backend
+        .modules
+        .v2(emp_modules::Module::Team)
+        .map(|worker| worker.downgrade())
 }

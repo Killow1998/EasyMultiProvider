@@ -3,7 +3,6 @@ use emp_transport::{
     WebSocketReader, WebSocketWriter, split_websocket,
 };
 use serde_json::Value;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
@@ -31,34 +30,25 @@ pub(super) struct ClientRequest(pub(super) String, pub(super) Option<RequestBudg
 
 #[derive(Default)]
 pub(super) struct PendingTurns {
-    turns: VecDeque<ClientRequest>,
-    bytes: usize,
-}
-
-impl ClientRequest {
-    fn queued_bytes(&self) -> usize {
-        self.0.capacity() + std::mem::size_of::<Self>()
-    }
+    next: Option<ClientRequest>,
+    blocked: Option<ClientRequest>,
 }
 
 impl PendingTurns {
     pub(super) fn pop(&mut self) -> Option<ClientRequest> {
-        let next = self.turns.pop_front()?;
-        self.bytes -= next.queued_bytes();
-        Some(next)
+        std::mem::replace(&mut self.next, self.blocked.take())
     }
 
-    pub(super) async fn push(&mut self, request: ClientRequest, socket: &Downstream) -> bool {
-        let bytes = self.bytes + request.queued_bytes();
-        if !self.turns.is_empty() && bytes > MAX_RESPONSES_WEBSOCKET_BYTES {
-            socket
-                .close(1013, "pending websocket requests exceed capacity")
-                .await;
-            return false;
+    pub(super) fn can_read(&self) -> bool {
+        self.blocked.is_none()
+    }
+
+    pub(super) fn push(&mut self, request: ClientRequest) {
+        if self.next.is_none() {
+            self.next = Some(request);
+        } else {
+            self.blocked = Some(request);
         }
-        self.bytes = bytes;
-        self.turns.push_back(request);
-        true
     }
 }
 
