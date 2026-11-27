@@ -264,12 +264,9 @@ fn packaged_api3_cold_start_and_disable() {
     workspace.write_config(config);
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
-    let mut api2 = BuiltModule::from_binary(
-        &PathBuf::from(std::env::var_os("EMP_E2E_AERO_PACKAGE").unwrap()),
-        "aero",
-    );
+    let mut api2 = super::packaged_module(false);
     let (old, starts) = api2.stage_with_start_log(&directory);
-    let api3 = BuiltModule::from_api3_binary(&package(), "aero", super::version());
+    let api3 = super::packaged_module(true);
     let current = api3.stage(&directory);
     fs::write(
         directory.join("modules.json"),
@@ -293,12 +290,46 @@ fn packaged_api3_cold_start_and_disable() {
     );
     assert!(models.iter().any(|model| model["slug"] == "aero/Cold"));
 
+    let update = emp.post("/api/modules", &json!({"id":"aero","action":"update"}));
+    assert_eq!(update.status, 409, "{}", update.text());
+    assert!(update.text().contains("module_busy"), "{}", update.text());
+    assert_eq!(emp.active_processes(&api3), workers);
+    emp.assert_not_running(&api2);
+    upstream.reply_response_script(&[super::response(
+        "resp_cold",
+        super::message("msg_cold", "Retain this answer"),
+        2,
+        3,
+    )]);
+    let reply = post_inference(
+        &emp,
+        "/v1/responses",
+        "cold",
+        &json!({"model":"aero/Cold","input":"Retain this conversation"}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    upstream.next_forwarded();
+    let retained = ["sessions.sqlite3", "events.jsonl"].map(|name| {
+        let path = workspace.root.join("aero").join(name);
+        let contents = fs::read(&path).unwrap();
+        assert!(!contents.is_empty(), "{}", path.display());
+        (path, contents)
+    });
+
     emp.change("aero", "disable");
     assert_eq!(emp.status("aero")["active"], false);
     emp.assert_not_running(&api3);
     for pid in workers {
         emp.assert_gone(pid);
     }
+    for (path, contents) in &retained {
+        assert_eq!(&fs::read(path).unwrap(), contents, "disable: {path:?}");
+    }
+    emp.change("aero", "uninstall");
+    for (path, contents) in &retained {
+        assert_eq!(&fs::read(path).unwrap(), contents, "uninstall: {path:?}");
+    }
+    assert_eq!(fs::read(&starts).unwrap(), b"", "API2 worker started");
     emp.stop();
 }
 
@@ -563,7 +594,23 @@ fn packaged_api3_candidate_is_read_only_and_exits_on_eof() {
     let directory = workspace.root.join("aero");
     fs::create_dir(&directory).unwrap();
     fs::write(directory.join("events.jsonl"), b"existing log\n").unwrap();
+    fs::write(directory.join("sessions.sqlite3"), b"").unwrap();
+    workspace.write_config(json!({}));
     let before = files(&directory);
+    #[cfg(target_os = "linux")]
+    let watch = {
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+        let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+        let writes = WatchFlags::MODIFY
+            | WatchFlags::CREATE
+            | WatchFlags::MOVED_FROM
+            | WatchFlags::MOVED_TO
+            | WatchFlags::DELETE;
+        inotify::add_watch(&watch, &directory, writes).unwrap();
+        inotify::add_watch(&watch, &workspace.root, writes).unwrap();
+        inotify::add_watch(&watch, directory.join("sessions.sqlite3"), WatchFlags::OPEN).unwrap();
+        watch
+    };
     let (mut child, reader, writer) = launch(Command::new(package()));
     let peer = Peer::connect(Side::Host, reader, writer, Handlers::default()).unwrap();
     let deadline = Deadline::after(io_timeout());
@@ -580,7 +627,17 @@ fn packaged_api3_candidate_is_read_only_and_exits_on_eof() {
         .expect("Aero exit after Core closes stdin");
     assert!(output.status.success(), "{output:?}");
     peer.wait().unwrap();
-    assert_eq!(files(&directory), before);
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::{fs::inotify, io::Errno};
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 4096];
+        let mut events = inotify::Reader::new(watch, &mut buffer);
+        match events.next() {
+            Err(Errno::AGAIN) => {}
+            event => panic!("candidate touched files before activation: {event:?}"),
+        }
+    }
+    assert_eq!(files(&directory), before, "candidate touched Aero state");
     let error = Deadline::after(io_timeout())
         .connect(address)
         .expect_err("retired data port still open");
@@ -752,7 +809,7 @@ fn inference_fixture(upstream: &Upstream) -> Workspace {
     workspace
 }
 
-fn post_inference(
+pub(super) fn post_inference(
     emp: &ModuleEmp,
     path: &str,
     session: &str,
@@ -800,8 +857,9 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
     let upstream = Upstream::start();
     let workspace = inference_fixture(&upstream);
     let model = "aero/Inference";
+    let session = "项目续接";
     let tools = json!([{"type":"function","name":"exec_command","parameters":{"type":"object"}}]);
-    let input = json!({"model":model,"input":"first turn in API2","tools":tools,"prompt_cache_key":" 项目"});
+    let input = json!({"model":model,"input":"first turn in API2","tools":tools});
     let mut first_completion = super::response(
         "resp_api2_first",
         super::message("msg_first", "Legacy state marker"),
@@ -814,7 +872,7 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
     }));
     upstream.reply_response_script(&[first_completion]);
     let api2 = start_aero(&workspace, false, false);
-    let first = post_inference(&api2, "/v1/responses", "", &input);
+    let first = post_inference(&api2, "/v1/responses", session, &input);
     assert_eq!(first.status, 200, "{}", first.text());
     assert_eq!(first.json()["model"], model);
     assert_eq!(first.json()["output"][1]["name"], "exec_command");
@@ -831,7 +889,10 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
 
     let api3 = start_aero(&workspace, true, false);
     let deadline = Deadline::after(io_timeout());
-    let mut socket = crate::support::WebSocket::connect_with_thread(api3.port, "");
+    let mut socket = crate::support::WebSocket::connect_with_thread(
+        api3.port,
+        &format!("thread-id: {session}\r\n"),
+    );
     socket.send_json(
         &json!({"type":"response.create", "model":model, "generate":false}),
         &deadline,
@@ -846,7 +907,7 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
         5,
         7,
     )]);
-    let continuation = json!({"type":"response.create","model":model,"tools":tools,"prompt_cache_key":" 项目",
+    let continuation = json!({"type":"response.create","model":model,"tools":tools,
         "input":[{"type":"function_call_output","call_id":"call_api2_read","output":"Tool result from API3"},
             {"role":"user","content":"second turn in API3"}],
         "previous_response_id":first.json()["id"]});
@@ -912,6 +973,178 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
     );
     upstream.assert_idle();
     api3.stop();
+
+    #[cfg(target_os = "linux")]
+    let api2 = start_after_failed_candidate(&workspace);
+    #[cfg(not(target_os = "linux"))]
+    let api2 = start_aero(&workspace, false, false);
+
+    upstream.reply_response_script(&[super::response(
+        "resp_api2_rollback",
+        super::message("msg_rollback", "API2 continued after rollback"),
+        3,
+        2,
+    )]);
+    let reply = post_inference(
+        &api2,
+        "/v1/responses",
+        session,
+        &json!({"model":model,"input":"third turn after rollback",
+            "previous_response_id":completed["response"]["id"]}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(
+        reply.json()["output"][0]["content"][0]["text"],
+        "API2 continued after rollback"
+    );
+    let forwarded = upstream.next_forwarded().body.unwrap();
+    assert!(
+        forwarded.get("previous_response_id").is_none(),
+        "{forwarded}"
+    );
+    let input = forwarded["input"].to_string();
+    for marker in [
+        "first turn in API2",
+        "Legacy state marker",
+        "Tool result from API3",
+        "second turn in API3",
+        "API3 continued",
+        "third turn after rollback",
+    ] {
+        assert!(input.contains(marker), "missing {marker:?}: {input}");
+    }
+    upstream.assert_idle();
+    api2.stop();
+}
+
+#[cfg(target_os = "linux")]
+fn start_after_failed_candidate(workspace: &Workspace) -> ModuleEmp {
+    let directory = workspace.root.join("state/modules");
+    let mut candidate = super::packaged_module(false);
+    let (current, candidate_starts) = candidate.stage_with_start_log(&directory);
+    let mut api2 = super::packaged_module(false);
+    let (legacy, legacy_starts) = api2.stage_after_exit(&directory, &candidate_starts);
+    let emp = start_with_modules(
+        workspace,
+        &json!({"aero":{"enabled":true,"versions":{},"artifact":legacy,
+            "by_host_api":{"3":{"artifact":current}}}}),
+    );
+    let candidate_pid = fs::read_to_string(candidate_starts)
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("the API3 record must start its incompatible candidate exactly once");
+    emp.assert_gone(candidate_pid);
+    emp.assert_not_running(&candidate);
+    emp.active_processes(&api2);
+    let legacy_pid = fs::read_to_string(legacy_starts)
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .expect("API2 must start once, after the candidate exits");
+    assert!(Path::new(&format!("/proc/{legacy_pid}")).exists());
+    emp
+}
+
+#[test]
+#[ignore = "needs packaged API2 and API3 Aero"]
+fn packaged_aero_relays_the_last_frame_and_fails_an_upstream_disconnect() {
+    use crate::support::{NATIVE_TOKEN, SseClient, WebSocket, http::send_request};
+
+    for api3 in [false, true] {
+        let upstream = Upstream::start();
+        let workspace = inference_fixture(&upstream);
+        let emp = start_aero(&workspace, api3, false);
+        for websocket in [false, true] {
+            for complete in [true, false] {
+                let item = super::message("msg_tail", "before the end");
+                let frame = |event: Value| format!("data: {event}\n\n");
+                let first =
+                    frame(
+                        json!({"type":"response.output_item.added","output_index":0,"item":item}),
+                    ) + &frame(json!({"type":"response.output_text.delta","output_index":0,
+                        "item_id":"msg_tail","content_index":0,"delta":"before the end"}));
+                let tail = complete.then(|| {
+                    frame(json!({"type":"response.completed",
+                        "response":super::response("resp_tail", item, 2, 3)}))
+                        + r#"data: {"type":"response.failed"}"#
+                });
+                let gate = upstream.gate_stream(first, tail);
+                let deadline = Deadline::after(io_timeout());
+                let session = format!("tail-{websocket}-{complete}");
+                let mut request =
+                    json!({"model":"aero/Inference","stream":true,"input":"Check the final frame"});
+                let mut ws;
+                let mut sse;
+                let mut next_frame: Box<dyn FnMut() -> Option<Value>> = if websocket {
+                    ws = WebSocket::connect_with_thread(
+                        emp.port,
+                        &format!("thread-id: {session}\r\n"),
+                    );
+                    request["type"] = json!("response.create");
+                    ws.send_json(&request, &deadline);
+                    Box::new(|| ws.next_json(&deadline).unwrap())
+                } else {
+                    let connection = send_request(
+                        emp.port,
+                        "POST",
+                        "/v1/responses",
+                        &[
+                            ("Authorization", &format!("Bearer {NATIVE_TOKEN}")),
+                            ("Content-Type", "application/json"),
+                            ("session-id", &session),
+                        ],
+                        request.to_string().as_bytes(),
+                        &deadline,
+                    )
+                    .unwrap();
+                    sse = SseClient::read_head(connection, &deadline);
+                    Box::new(|| sse.next_event(&deadline).unwrap())
+                };
+                let mut next = || {
+                    std::iter::from_fn(&mut next_frame)
+                        .find(|event| event["type"] != "codex.response.metadata")
+                };
+                assert_eq!(upstream.next_forwarded().path, "/v1/responses");
+                let created = next().expect("Aero response.created");
+                assert_eq!(created["type"], "response.created");
+                loop {
+                    let event = next().expect("increment before upstream terminal");
+                    match event["type"].as_str().unwrap() {
+                        "response.output_text.delta" => {
+                            assert_eq!(event["delta"], "before the end");
+                            break;
+                        }
+                        "response.output_item.added" | "response.content_part.added" => {}
+                        kind => panic!("unexpected before the terminal is released: {kind}"),
+                    }
+                }
+                gate.finish();
+                let terminal = loop {
+                    let event = next().expect("parent terminal");
+                    if matches!(
+                        event["type"].as_str().unwrap(),
+                        "response.failed" | "response.completed" | "response.incomplete" | "error"
+                    ) {
+                        break event;
+                    }
+                };
+                if complete {
+                    assert_eq!(terminal["type"], "response.completed", "{terminal}");
+                    assert_eq!(terminal["response"]["id"], created["response"]["id"]);
+                    assert_eq!(terminal["response"]["usage"]["total_tokens"], 5);
+                } else {
+                    assert_eq!(terminal["type"], "response.failed", "{terminal}");
+                    assert!(terminal["response"]["error"]["code"].is_string());
+                }
+                if !websocket {
+                    assert_eq!(next(), None, "extra HTTP frame after terminal");
+                }
+            }
+        }
+        upstream.assert_idle();
+        emp.stop();
+    }
 }
 
 #[test]

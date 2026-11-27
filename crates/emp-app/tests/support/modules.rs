@@ -143,8 +143,24 @@ impl BuiltModule {
     }
 
     pub fn stage_with_start_log(&mut self, directory: &Path) -> (Value, PathBuf) {
+        self.stage_with_start_check(directory, "")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code, reason = "Used by the packaged Aero fallback scenario")]
+    pub fn stage_after_exit(&mut self, directory: &Path, prior_starts: &Path) -> (Value, PathBuf) {
+        let log = prior_starts.file_name().unwrap().to_str().unwrap();
+        self.stage_with_start_check(
+            directory,
+            &format!(
+                "read -r candidate < \"${{0%/*}}/{log}\" && test ! -e \"/proc/$candidate\" || exit 1\n"
+            ),
+        )
+    }
+
+    fn stage_with_start_check(&mut self, directory: &Path, check: &str) -> (Value, PathBuf) {
         let launcher = format!(
-            "#!/bin/bash\nprintf '%s\\n' \"$$\" >> \"$0.starts\" || exit 1\nexec -a \"$0\" \"$0.{}\" \"$@\"\n",
+            "#!/bin/bash\n{check}printf '%s\\n' \"$$\" >> \"$0.starts\" || exit 1\nexec -a \"$0\" \"$0.{}\" \"$@\"\n",
             self.digest,
         );
         let binary_suffix = self.digest.clone();

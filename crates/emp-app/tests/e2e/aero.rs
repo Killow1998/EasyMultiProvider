@@ -2,7 +2,9 @@ mod api3;
 mod claude;
 
 use crate::support::modules::{BuiltModule, ModuleRelease, eventually};
-use crate::support::{Emp, NATIVE_TOKEN, Upstream, Workspace, http};
+use crate::support::{Emp, Upstream, Workspace};
+#[cfg(target_os = "linux")]
+use crate::support::{NATIVE_TOKEN, http};
 use emp_test_support::{Deadline, test_timeout};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -52,7 +54,7 @@ fn m04_packaged_api3_routes_roles_and_records_actual_outbound_usage() {
     packaged_handoff(true);
 }
 
-fn packaged_handoff(api3: bool) {
+fn packaged_module(api3: bool) -> BuiltModule {
     let package = if api3 {
         api3::package()
     } else {
@@ -75,7 +77,29 @@ fn packaged_handoff(api3: bool) {
         checksum.split_whitespace().next(),
         Some(module.digest.as_str())
     );
+    module
+}
 
+#[derive(Clone, Copy, Debug)]
+enum ParentTransport {
+    Buffered,
+    Sse,
+    WebSocket,
+}
+
+fn packaged_handoff(api3: bool) {
+    let module = packaged_module(api3);
+    for transport in [
+        ParentTransport::Sse,
+        ParentTransport::Buffered,
+        ParentTransport::WebSocket,
+    ] {
+        eprintln!("M04 API{} {transport:?}", if api3 { 3 } else { 2 });
+        packaged_transport_handoff(&module, api3, transport);
+    }
+}
+
+fn packaged_transport_handoff(module: &BuiltModule, api3: bool, transport: ParentTransport) {
     let planner = Upstream::start();
     let executor = Upstream::start();
     let plan = "Implement the requested change and verify the result";
@@ -127,15 +151,15 @@ fn packaged_handoff(api3: bool) {
         config["aero_profiles"] = pair;
         workspace.write_config(config);
         let emp = api3::start_aero(&workspace, true, false);
-        let pids = emp.active_processes(&module);
+        let pids = emp.active_processes(module);
         (emp, pids, None)
     } else {
         workspace.write_config(config);
-        let release = ModuleRelease::start(std::slice::from_ref(&module));
+        let release = ModuleRelease::start(std::slice::from_ref(module));
         let emp = release.start_emp(&workspace);
         assert_eq!(emp.status("aero")["active"], false);
         emp.change("aero", "install");
-        let pids = emp.active_processes(&module);
+        let pids = emp.active_processes(module);
         assert!(
             release.downloads() > 0,
             "install must download the actual package"
@@ -154,45 +178,97 @@ fn packaged_handoff(api3: bool) {
 
     let session = "m04-session";
     let prompt = "Implement and verify the change";
-    let result = http(
-        emp.port,
-        "POST",
-        "/v1/responses",
-        &[
-            ("Authorization", &format!("Bearer {NATIVE_TOKEN}")),
-            ("Content-Type", "application/json"),
-            ("session-id", session),
-        ],
-        json!({"model":"aero/M04 Pair", "input":prompt,
-            "stream":true,"reasoning":{"effort":"medium"}})
-        .to_string()
-        .as_bytes(),
-    );
-    assert_eq!(result.status, 200, "{}", result.text());
-    assert!(
-        result
-            .header("content-type")
-            .unwrap()
-            .contains("text/event-stream")
-    );
-    let events = result.sse_events();
-    let streamed: String = events
-        .iter()
-        .filter(|event| event["type"] == "response.output_text.delta")
-        .filter_map(|event| event["delta"].as_str())
-        .collect();
-    for text in ["M04_EXECUTOR_VERIFIED", "M04_AERO_COMPLETE"] {
-        assert!(
-            streamed.contains(text),
-            "missing streamed {text}: {events:?}"
-        );
-    }
-    let completed: Vec<_> = events
-        .iter()
-        .filter(|event| event["type"] == "response.completed")
-        .collect();
-    assert_eq!(completed.len(), 1, "{events:?}");
-    let final_response = &completed[0]["response"];
+    let body = json!({"model":"aero/M04 Pair", "input":prompt,
+        "reasoning":{"effort":"medium"}});
+    let final_response = match transport {
+        ParentTransport::Buffered => {
+            let reply = api3::post_inference(&emp, "/v1/responses", session, &body);
+            assert_eq!(reply.status, 200, "{}", reply.text());
+            assert!(
+                reply
+                    .header("content-type")
+                    .unwrap()
+                    .contains("application/json")
+            );
+            assert!(
+                !reply.text().contains("exit_plan_mode"),
+                "internal handoff leaked"
+            );
+            reply.json()
+        }
+        ParentTransport::Sse | ParentTransport::WebSocket => {
+            let mut body = body;
+            let events = if matches!(transport, ParentTransport::Sse) {
+                body["stream"] = json!(true);
+                let reply = api3::post_inference(&emp, "/v1/responses", session, &body);
+                assert_eq!(reply.status, 200, "{}", reply.text());
+                assert!(
+                    reply
+                        .header("content-type")
+                        .unwrap()
+                        .contains("text/event-stream")
+                );
+                assert!(
+                    !reply.text().contains("exit_plan_mode"),
+                    "internal handoff leaked"
+                );
+                reply.sse_events()
+            } else {
+                let deadline = Deadline::after(crate::support::io_timeout());
+                let mut ws = crate::support::WebSocket::connect_with_thread(
+                    emp.port,
+                    &format!("thread-id: {session}\r\n"),
+                );
+                body["type"] = json!("response.create");
+                ws.send_json(&body, &deadline);
+                let mut events = Vec::new();
+                loop {
+                    let event = ws.next_json(&deadline).unwrap().expect("Aero WS event");
+                    let terminal = matches!(
+                        event["type"].as_str(),
+                        Some(
+                            "error"
+                                | "response.failed"
+                                | "response.incomplete"
+                                | "response.completed"
+                        )
+                    );
+                    events.push(event);
+                    if terminal {
+                        break;
+                    }
+                }
+                ws.close(&deadline);
+                assert!(
+                    !json!(events).to_string().contains("exit_plan_mode"),
+                    "internal handoff leaked"
+                );
+                events
+            };
+            let streamed: String = events
+                .iter()
+                .filter(|event| event["type"] == "response.output_text.delta")
+                .filter_map(|event| event["delta"].as_str())
+                .collect();
+            for text in ["M04_EXECUTOR_VERIFIED", "M04_AERO_COMPLETE"] {
+                assert!(
+                    streamed.contains(text),
+                    "missing streamed {text}: {events:?}"
+                );
+            }
+            assert!(!events.iter().any(|event| matches!(
+                event["type"].as_str(),
+                Some("error" | "response.failed" | "response.incomplete")
+            )));
+            let completed: Vec<_> = events
+                .iter()
+                .filter(|event| event["type"] == "response.completed")
+                .collect();
+            assert_eq!(completed.len(), 1, "{events:?}");
+            assert_eq!(events.last().unwrap()["type"], "response.completed");
+            completed[0]["response"].clone()
+        }
+    };
     assert_eq!(final_response["status"], "completed", "{final_response}");
     assert_eq!(final_response["model"], "aero/M04 Pair");
     assert_eq!(final_response["usage"]["input_tokens"], 25);
@@ -205,15 +281,6 @@ fn packaged_handoff(api3: bool) {
             .any(|item| item["phase"] == "final_answer"
                 && item["content"][0]["text"] == "M04_AERO_COMPLETE")
     );
-    assert!(!events.iter().any(|event| matches!(
-        event["type"].as_str(),
-        Some("error" | "response.failed" | "response.incomplete")
-    )));
-    assert!(
-        !result.text().contains("exit_plan_mode"),
-        "internal handoff leaked"
-    );
-
     let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
     let calls = eventually(&deadline, "three completed role calls", || {
         let response = emp.get_before("/api/calls?start=0&end=4102444800", &deadline);
@@ -311,6 +378,17 @@ fn packaged_handoff(api3: bool) {
                     "{body}"
                 );
             }
+            if reviewing {
+                assert!(
+                    input_items.iter().any(|item| {
+                        item["role"] == "assistant"
+                            && item["content"]
+                                .to_string()
+                                .contains("M04_EXECUTOR_VERIFIED")
+                    }),
+                    "{body}"
+                );
+            }
             let request_id = &request.headers["x-emp-request-id"];
             let row = records
                 .iter()
@@ -344,7 +422,7 @@ fn packaged_handoff(api3: bool) {
     assert_eq!(usage["totals"]["input_tokens"], 25, "{usage}");
     assert_eq!(usage["totals"]["output_tokens"], 11, "{usage}");
     let mut workers = pids;
-    workers.extend(emp.active_processes(&module));
+    workers.extend(emp.active_processes(module));
     workers.sort();
     workers.dedup();
     emp.change("aero", "disable");
