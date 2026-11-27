@@ -29,11 +29,6 @@ fn main() -> io::Result<()> {
                 host_api: API,
                 contributions: vec![
                     Contribution::GatewayPlan {},
-                    Contribution::Panel {
-                        id: "gateway".into(),
-                        entry: PANEL_ENTRY.into(),
-                        revision: VERSION.into(),
-                    },
                 ],
             },
             data_port: None,

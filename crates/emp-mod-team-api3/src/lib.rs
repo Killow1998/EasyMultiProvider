@@ -53,14 +53,7 @@ pub fn run(
                 ]
                 .into_iter()
                 .map(|phase| Contribution::Hook { phase })
-                .chain([
-                    Contribution::Catalog,
-                    Contribution::Panel {
-                        id: "team".into(),
-                        entry: "team.js".into(),
-                        revision: env!("CARGO_PKG_VERSION").into()
-                    }
-                ])
+                .chain([Contribution::Catalog])
                 .chain(
                     [
                         (STATUS_ROUTE, "GET", "/status"),

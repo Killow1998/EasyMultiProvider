@@ -28,11 +28,6 @@ fn main() -> io::Result<()> {
                 host_api: API,
                 contributions: vec![
                     Contribution::AggregatePlan {},
-                    Contribution::Panel {
-                        id: "aggregate".into(),
-                        entry: PANEL_ENTRY.into(),
-                        revision: VERSION.into(),
-                    },
                 ],
             },
             data_port: None,

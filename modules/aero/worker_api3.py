@@ -50,7 +50,6 @@ class Runtime:
                         {"type": "catalog"},
                         {"type": "hook", "phase": "project_catalog"},
                         {"type": "settings_section", "section": "aero_profiles"},
-                        {"type": "panel", "id": "settings", "entry": "aero-settings.js", "revision": VERSION},
                     ],
                 },
                 "data_port": port,
