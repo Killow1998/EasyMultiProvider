@@ -140,21 +140,18 @@ fn catalog_projection_can_finish_during_configuration_save() {
     let (entered, waiting) = mpsc::channel();
     let (release, resume) = mpsc::channel();
     let resume = Mutex::new(resume);
-    let exercise = Arc::new(AtomicBool::new(false));
-    let exercise_hook = exercise.clone();
-    let hook_state = state.clone();
+    let exercise = Arc::new(AtomicBool::new(true));
     let team = install_contract(
         &server,
         root.path(),
         "team",
         1,
         json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
-        json!({(HookPhase::ProjectCatalog.method()):"host_reply"}),
+        json!({(HookPhase::ProjectCatalog.method()):"catalog_state"}),
         move |request| {
             if request["method"] == HookPhase::ProjectCatalog.method()
-                && exercise_hook.swap(false, Ordering::AcqRel)
+                && exercise.swap(false, Ordering::AcqRel)
             {
-                assert!(hook_state.backend.configuration.try_lock().is_err());
                 entered.send(()).unwrap();
                 resume
                     .lock()
@@ -162,37 +159,69 @@ fn catalog_projection_can_finish_during_configuration_save() {
                     .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
                     .unwrap();
             }
-            Ok(claim(json!({"hide":[],"add":[]})))
+            Ok(claim(json!({"hide":[],"add":[{
+                "id":"team/save-projection","owner":"team","model":{"visibility":"list"}
+            }]})))
         },
     );
-    let configuration = &state.backend.configuration;
-    let snapshot = configuration.snapshot().unwrap();
-    let state_for_projection = state.clone();
-    let built = Observation::spawn(move |probe| {
-        probe.observe(|_| {
-            crate::services::catalog::server_catalog(&state_for_projection, &snapshot)
+    let (saving, committing) = mpsc::channel();
+    let (reading, callback) = mpsc::channel();
+    let deadline = Deadline::after(crate::tests::response_timeout());
+    *state
+        .lifecycle
+        .test_hooks
+        .before_configuration_commit
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        saving.send(()).unwrap();
+        callback.recv_timeout(deadline.remaining()).unwrap();
+    }));
+    *state
+        .backend
+        .modules
+        .registry
+        .probes
+        .before_team_host_read
+        .lock()
+        .unwrap() = Some(Box::new(move || reading.send(()).unwrap()));
+
+    let address = server.local_addr();
+    let session = session_header(&server);
+    let query = format!(
+        "GET /v1/models HTTP/1.1\r\nHost: {address}\r\n{session}\r\nConnection: close\r\n\r\n"
+    );
+    let response = Observation::spawn(move |probe| {
+        probe.observe(|deadline| {
+            let mut stream = deadline.io(deadline.connect(address).unwrap());
+            stream.write_all(query.as_bytes()).unwrap();
+            crate::tests::complete_response_from(&mut stream, deadline)
         });
     });
-    let held = configuration.edit().unwrap();
-    exercise.store(true, Ordering::Release);
-    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
-    let projected = built.begin(
+    let projected = response.begin(
         deadline,
-        "catalog projection while configuration save holds lock",
+        "catalog response during online configuration save",
     );
     waiting.recv_timeout(deadline.remaining()).unwrap();
-    release.send(()).unwrap();
-    let result = projected.wait().unwrap();
-    assert!(result["models"].is_array());
-    drop(held);
-
-    let saved = post(
+    let mut save = open_post_stream(
         &server,
         "/api/config",
         br#"{"aero_profiles":[{"id":"aero/late","name":"late","route_names":[],
             "planner":{"model":"gpt-6.1-sol"},"executor":{"model":"gpt-6.1-sol"}}]}"#,
-        &[&session_header(&server)],
+        &[&session],
     );
+    committing.recv_timeout(deadline.remaining()).unwrap();
+    release.send(()).unwrap();
+    let wire = projected.wait().unwrap();
+    let body = crate::tests::catalog_api_contract::parsed_body(&wire);
+    assert!(
+        body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == "team/save-projection"),
+        "{wire}"
+    );
+    let saved = complete_response(&mut save);
     assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
     server.shutdown().unwrap();
     drop((team, aero));

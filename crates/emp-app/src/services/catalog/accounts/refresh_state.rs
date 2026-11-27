@@ -27,11 +27,18 @@ pub(super) struct PublicationSlot<'a> {
 }
 
 impl PublicationSlot<'_> {
-    pub(super) fn succeeded(self) {
+    pub(super) fn succeeded(self, expires_at: Option<i64>) {
         if let Ok(mut queue) = self.state.queue.lock() {
-            queue.publication_done = queue.publication_done.max(self.ticket.0);
+            queue.publication_done = self.ticket.0;
+            queue.catalog_expires_at = expires_at;
+            self.state.wake.notify_one();
         }
     }
+}
+
+pub(super) enum Work {
+    Refresh(bool),
+    Publish,
 }
 
 #[derive(Default)]
@@ -43,6 +50,7 @@ struct QueueState {
     publication_requested: u64,
     /// Highest request number whose publication reached disk.
     publication_done: u64,
+    catalog_expires_at: Option<i64>,
     account_generations: BTreeMap<String, u64>,
     polls: BTreeMap<String, PollState>,
 }
@@ -96,28 +104,36 @@ impl CatalogRefreshState {
         &self,
         stopping: impl Fn() -> bool,
         before_wait: impl Fn(),
-    ) -> Option<bool> {
+        now: impl Fn() -> f64,
+    ) -> Option<Work> {
         let mut queue = self.queue.lock().ok()?;
         loop {
             if stopping() {
                 return None;
+            }
+            let wait = queue.catalog_expires_at.map(|expiry| expiry as f64 - now());
+            if wait.is_some_and(|wait| wait <= 0.0) {
+                queue.catalog_expires_at = None;
+                queue.publication_requested += 1;
+                queue.running = true;
+                return Some(Work::Publish);
             }
             if queue.pending {
                 let force = queue.force;
                 queue.pending = false;
                 queue.force = false;
                 queue.running = true;
-                return Some(force);
+                return Some(Work::Refresh(force));
             }
             before_wait();
-            let (next, timeout) = self
-                .wake
-                .wait_timeout(queue, CATALOG_RECONCILE_INTERVAL)
-                .ok()?;
+            let interval = wait.map_or(CATALOG_RECONCILE_INTERVAL, |wait| {
+                Duration::from_secs_f64(wait.min(CATALOG_RECONCILE_INTERVAL.as_secs_f64()))
+            });
+            let (next, timeout) = self.wake.wait_timeout(queue, interval).ok()?;
             queue = next;
-            if timeout.timed_out() {
+            if timeout.timed_out() && interval == CATALOG_RECONCILE_INTERVAL {
                 queue.running = true;
-                return Some(false);
+                return Some(Work::Refresh(false));
             }
         }
     }

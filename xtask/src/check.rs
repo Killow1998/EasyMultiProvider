@@ -351,11 +351,16 @@ fn team_hooks_boundary(
     scopes: &test_scope::TestScopes,
     errors: &mut Vec<String>,
 ) -> Result {
-    if !path.starts_with("crates/emp-app/src/")
-        || path.starts_with("crates/emp-app/src/modules/")
-        || !path.ends_with(".rs")
-        || scopes.entire_file()
-        || !source.contains("team_hooks")
+    if !path.starts_with("crates/emp-app/src/") || !path.ends_with(".rs") || scopes.entire_file() {
+        return Ok(());
+    }
+    let outside_modules = !path.starts_with("crates/emp-app/src/modules/");
+    let outside_policy = path != "crates/emp-app/src/modules/legacy_v2/policy.rs";
+    if !(outside_modules && source.contains("team_hooks")
+        || outside_policy
+            && ["capture_catalog", "team_projects"]
+                .iter()
+                .any(|name| source.contains(name)))
     {
         return Ok(());
     }
@@ -365,7 +370,14 @@ fn team_hooks_boundary(
     while let Some(tokens) = pending.pop() {
         for token in tokens {
             match token {
-                TokenTree::Ident(name) if name.unraw() == "team_hooks" => {
+                TokenTree::Ident(name)
+                    if outside_modules && name.unraw() == "team_hooks"
+                        || outside_policy
+                            && matches!(
+                                name.unraw().to_string().as_str(),
+                                "capture_catalog" | "team_projects"
+                            ) =>
+                {
                     let line = name.span().start().line;
                     if !scopes.contains(line) {
                         lines.insert(line);
@@ -474,6 +486,27 @@ fn team_access_snapshot(path: &str, source: &str, errors: &mut Vec<String>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_catalog_protocol_is_private_to_policy() {
+        let source = "fn snapshot() { capture_catalog(); team_projects(); }";
+        let scopes = test_scope::TestScopes::default();
+        let mut errors = Vec::new();
+        let policy = "crates/emp-app/src/modules/legacy_v2/policy.rs";
+        team_hooks_boundary(policy, source, &scopes, &mut errors).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        for path in [
+            "crates/emp-app/src/services/catalog.rs",
+            "crates/emp-app/src/modules/catalog_hook.rs",
+        ] {
+            for name in ["capture_catalog", "team_projects"] {
+                let source = format!("fn snapshot() {{ {name}(); }}");
+                team_hooks_boundary(path, &source, &scopes, &mut errors).unwrap();
+                assert_eq!(errors.len(), 1, "{path} {name}: {errors:?}");
+                assert!(errors.pop().unwrap().starts_with("[team-hooks-boundary]"));
+            }
+        }
+    }
 
     #[test]
     fn team_access_snapshot_checks_each_direct_registry_lookup() {

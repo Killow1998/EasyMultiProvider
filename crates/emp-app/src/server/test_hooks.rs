@@ -133,6 +133,12 @@ mod implementation {
 
         pub(crate) fn before_catalog_wait(&self) {}
 
+        pub(crate) fn catalog_now(&self) -> f64 {
+            crate::util::system_now()
+        }
+
+        pub(crate) fn before_configuration_commit(&self) {}
+
         #[inline]
         pub(crate) fn subscription_candidate(&self) {}
 
@@ -311,6 +317,7 @@ mod implementation {
     pub(crate) struct ModuleHooks {
         pub(crate) before_aero_status: Mutex<Option<OutputProbe>>,
         pub(crate) before_team_host_write: Mutex<Option<OutputProbe>>,
+        pub(crate) before_team_host_read: Mutex<Option<OutputProbe>>,
         pub(crate) before_install_save: Mutex<Option<OutputProbe>>,
         pub(crate) after_install_save: Mutex<Option<OutputProbe>>,
         pub(crate) fail_after_install_save: AtomicBool,
@@ -371,9 +378,13 @@ mod implementation {
             admit: impl FnOnce() -> Result<T, E>,
         ) -> Result<T, E> {
             use emp_modules::team_host::{
-                CREDENTIALS_APPLY, CREDENTIALS_EXPORT, DISPLAY_NOTICE, STATE_SAVE, USAGE_ACK,
+                CREDENTIALS_APPLY, CREDENTIALS_EXPORT, DISPLAY_NOTICE, STATE_READ, STATE_SAVE,
+                USAGE_ACK,
             };
             let active = admit()?;
+            if method == STATE_READ {
+                take_probe(&self.before_team_host_read);
+            }
             if matches!(
                 method,
                 STATE_SAVE | CREDENTIALS_APPLY | USAGE_ACK | CREDENTIALS_EXPORT | DISPLAY_NOTICE
@@ -494,6 +505,8 @@ mod implementation {
     #[derive(Default)]
     pub(crate) struct ServerHooks {
         pub(crate) before_catalog_wait: Mutex<Option<OutputProbe>>,
+        pub(crate) catalog_clock: Mutex<Option<f64>>,
+        pub(crate) before_configuration_commit: Mutex<Option<OutputProbe>>,
         pub(crate) subscription_candidate: Mutex<Option<OutputProbe>>,
         pub(crate) quota_target_checked: Mutex<Option<OutputProbe>>,
         pub(crate) quota_retry: Mutex<Option<OutputProbe>>,
@@ -518,6 +531,17 @@ mod implementation {
     impl ServerHooks {
         pub(crate) fn before_catalog_wait(&self) {
             take_probe(&self.before_catalog_wait);
+        }
+
+        pub(crate) fn catalog_now(&self) -> f64 {
+            self.catalog_clock
+                .lock()
+                .unwrap()
+                .unwrap_or_else(crate::util::system_now)
+        }
+
+        pub(crate) fn before_configuration_commit(&self) {
+            take_probe(&self.before_configuration_commit);
         }
 
         pub(crate) fn subscription_candidate(&self) {

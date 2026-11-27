@@ -1,6 +1,7 @@
 use super::pipeline::{
     FetchAndPersistOutcome, PersistError, RefreshSource, fetch_and_persist, publish_pending_catalog,
 };
+use super::refresh_state::Work;
 use crate::services::accounts::duplicate_accounts;
 use crate::{app::ServerState, modules::ProjectedAccounts};
 use serde_json::Value;
@@ -10,13 +11,19 @@ use std::time::Instant;
 
 pub(crate) fn run_refresh_worker(state: &ServerState) {
     loop {
-        let Some(force) = state.catalog.refresh.wait_for_work(
+        let Some(work) = state.catalog.refresh.wait_for_work(
             || state.lifecycle.shutdown.load(Ordering::Acquire),
             || state.lifecycle.test_hooks.before_catalog_wait(),
+            || state.lifecycle.test_hooks.catalog_now(),
         ) else {
             return;
         };
-        refresh_due_sources(state, force);
+        match work {
+            Work::Refresh(force) => refresh_due_sources(state, force),
+            Work::Publish => {
+                let _ = publish_pending_catalog(state);
+            }
+        }
         state.catalog.refresh.finish_pass();
     }
 }

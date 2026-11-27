@@ -291,7 +291,7 @@ pub(crate) fn forget_pending_catalog_publication(state: &crate::app::ServerState
     refresh
         .publication_slot(ticket)
         .expect("no newer publication")
-        .succeeded();
+        .succeeded(None);
 }
 
 #[test]
@@ -300,13 +300,13 @@ fn an_older_publication_never_overwrites_a_newer_one() {
     let older = refresh.begin_catalog_publication().unwrap();
     refresh.mark_catalog_publication_pending();
     let newer = refresh.begin_catalog_publication().unwrap();
-    refresh.publication_slot(newer).unwrap().succeeded();
+    refresh.publication_slot(newer).unwrap().succeeded(None);
     assert!(refresh.publication_slot(older).is_none());
     assert!(!refresh.catalog_publication_pending());
 
     let older = refresh.begin_catalog_publication().unwrap();
     refresh.mark_catalog_publication_pending();
-    refresh.publication_slot(older).unwrap().succeeded();
+    refresh.publication_slot(older).unwrap().succeeded(None);
     assert!(
         refresh.catalog_publication_pending(),
         "a change marked after the publication started still needs one"

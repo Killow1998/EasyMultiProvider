@@ -87,6 +87,7 @@ pub(crate) fn update(
                 } else {
                     (current, validate())
                 };
+            state.lifecycle.test_hooks.before_configuration_commit();
             let changed = *current != before;
             let commit = || {
                 validated?;

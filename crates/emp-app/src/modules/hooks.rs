@@ -163,13 +163,14 @@ impl HookOperation {
             },
             claim,
             (deadline, caller),
-            false,
+            None,
         )
     }
 
     pub(super) fn collect<T: DeserializeOwned>(
         &self,
         phase: HookPhase,
+        settings: bool,
         input: impl FnMut(&ActiveModule) -> Value,
         mut accept: impl FnMut(&ActiveModule, T) -> Result<(), ()>,
     ) {
@@ -178,7 +179,7 @@ impl HookOperation {
             input,
             |module, value| accept(module, value).map(|()| None),
             (None, self.caller.get().map(String::as_str)),
-            true,
+            Some(settings),
         );
     }
 
@@ -188,25 +189,16 @@ impl HookOperation {
         mut input: impl FnMut(&ActiveModule) -> Value,
         mut claim: impl FnMut(&ActiveModule, T) -> Result<Option<R>, ()>,
         (deadline, caller): (Option<Instant>, Option<&str>),
-        collect: bool,
+        collect: Option<bool>,
     ) -> Result<Option<R>, ()> {
         let deadline = self.deadline.into_iter().chain(deadline).min();
-        let start = Instant::now();
-        let mut modules: Vec<_> = self
-            .modules
-            .iter()
-            .filter(|module| module.hooks.contains(&phase))
-            .collect();
-        if collect {
-            modules.sort_by_key(|module| module.settings.is_some());
-        }
-        for module in modules {
+        let local = Instant::now() + phase.local_budget();
+        let deadline = Some(deadline.map_or(local, |deadline| deadline.min(local)));
+        for module in self.modules.iter().filter(|module| {
+            module.hooks.contains(&phase)
+                && collect.is_none_or(|settings| module.settings.is_some() == settings)
+        }) {
             let params = json!({"operation_id":self.id, "caller_id":caller, "input":input(module)});
-            let local = start + phase.local_budget();
-            let deadline = std::iter::once(local)
-                .chain(self.deadline)
-                .chain(deadline)
-                .min();
             let result = if phase == HookPhase::CallFinished {
                 module
                     .connection
@@ -266,7 +258,8 @@ impl HookOperation {
                             "phase":phase.method(), "reason":format!("{reason:?}")
                         }),
                     );
-                    if !collect && matches!(phase, HookPhase::ResolveRoute | HookPhase::CheckAccess)
+                    if collect.is_none()
+                        && matches!(phase, HookPhase::ResolveRoute | HookPhase::CheckAccess)
                     {
                         return Err(());
                     }

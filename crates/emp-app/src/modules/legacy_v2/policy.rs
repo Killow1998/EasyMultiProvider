@@ -17,7 +17,7 @@ use emp_modules::{
 use emp_router::native_http::NativeHttpError;
 use emp_updater::manager::UpdateManager;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 mod team_transition;
 mod v2_team;
@@ -236,7 +236,7 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     pub(crate) fn projects_configuration(&self) -> bool {
-        team_hooks::active(self.0) || catalog_hook::capture(self.0).is_some()
+        team_hooks::active(self.0) || self.capture_catalog().is_some()
     }
 
     pub(crate) fn image_budget(
@@ -410,50 +410,105 @@ impl<'state> LegacyPolicy<'state> {
         }
     }
 
-    pub(crate) fn project_catalog(
+    fn capture_catalog(&self) -> Option<Arc<HookOperation>> {
+        HookOperation::from_snapshot(
+            self.0.backend.modules.registry.hooks().0,
+            &self.0.backend.diagnostics,
+            None,
+            None,
+        )
+        .filter(|operation| operation.has_phase(ProjectCatalog))
+    }
+
+    pub(crate) fn execution_catalog(
         &self,
         config: &Value,
-        effective: &Value,
-        sources: &CatalogSources,
+        started_at: f64,
+    ) -> (Value, catalog_hook::CatalogDelta) {
+        let expires_at = self.catalog_expiry(config, started_at);
+        let operation = self.capture_catalog();
+        let mut visible = self.visible_sources(config, operation.as_deref());
+        let mut sources = CatalogSources::load(self.0, &mut visible);
+        let (mut catalog, mut delta) = self.project_catalog(
+            config,
+            &mut visible,
+            &mut sources,
+            operation.as_deref(),
+            None,
+        );
+        delta.expires_at = expires_at;
+        delta.apply(&mut catalog);
+        (catalog, delta)
+    }
+
+    fn catalog_expiry(&self, config: &Value, started_at: f64) -> Option<i64> {
+        let profile = self.0.backend.team.profile();
+        let store = profile.store.lock().ok()?;
+        let store = store.as_ref()?;
+        let session = store.session.as_ref()?;
+        ["accounts", "providers"]
+            .into_iter()
+            .flat_map(|kind| config[kind].as_array().expect("normalized services"))
+            .filter_map(|entry| {
+                let record = store.imported.get(entry["id"].as_str()?)?;
+                record.expires_at.filter(|expiry| {
+                    record.available && session.can_sync(record) && *expiry as f64 > started_at
+                })
+            })
+            .min()
+    }
+
+    fn project_catalog(
+        &self,
+        config: &Value,
+        visible: &mut Value,
+        sources: &mut CatalogSources,
         operation: Option<&HookOperation>,
         management: Option<&Value>,
     ) -> (Value, catalog_hook::CatalogDelta) {
-        let build = |visible: &Value, origins: Option<&mut BTreeMap<String, CatalogOrigin>>| {
+        let build = |sources: &CatalogSources,
+                     visible: &Value,
+                     origins: Option<&mut BTreeMap<String, CatalogOrigin>>| {
             let mut catalog = sources.merged(visible, origins);
             self.augment_catalog(config, &mut catalog);
             catalog
         };
         let mut origins = BTreeMap::new();
-        let catalog = build(effective, operation.map(|_| &mut origins));
+        let catalog = build(sources, &*visible, operation.map(|_| &mut origins));
         let Some(operation) = operation else {
             return (catalog, Default::default());
         };
+        let permissions = visible[team_hooks::PERMISSIONS].clone();
         let (rebuilt, delta) = catalog_hook::project(
             self.0,
             operation,
             config,
             (&catalog, &origins),
-            (&effective[team_hooks::PERMISSIONS], management),
-            |hidden| build(&projected_sources(effective, hidden), None),
+            (&permissions, management, team_projects(operation)),
+            |hidden| {
+                emp_codex::merged_catalog::hide_projected_models(
+                    visible,
+                    &mut sources.accounts,
+                    &origins,
+                    hidden,
+                );
+                build(sources, &*visible, None)
+            },
         );
         (rebuilt.unwrap_or(catalog), delta)
     }
 
-    pub(crate) fn visible_sources(&self, config: &Value, team_projects: bool) -> Value {
-        let hide_aggregates = super::super::planner::Planner::active(
-            &self.0.backend.modules,
-            Module::Aggregate,
-            false,
-        )
-        .is_none()
+    fn visible_sources(&self, config: &Value, operation: Option<&HookOperation>) -> Value {
+        let mut visible = config.clone();
+        if super::super::planner::Planner::active(&self.0.backend.modules, Module::Aggregate, false)
+            .is_none()
             && config["model_groups"]
                 .as_array()
-                .is_some_and(|groups| !groups.is_empty());
-        let mut visible = config.clone();
-        if hide_aggregates {
+                .is_some_and(|groups| !groups.is_empty())
+        {
             visible["model_groups"] = serde_json::json!([]);
         }
-        if team_projects {
+        if operation.is_some_and(team_projects) {
             return visible;
         }
         let unavailable = self
@@ -486,15 +541,10 @@ impl<'state> LegacyPolicy<'state> {
         config: &Value,
         effective: &Value,
         public: &mut Value,
-        sources: &CatalogSources,
+        sources: &mut CatalogSources,
     ) {
-        let operation = catalog_hook::capture(self.0);
-        let visible = self.visible_sources(
-            effective,
-            operation
-                .as_deref()
-                .is_some_and(catalog_hook::team_projects),
-        );
+        let operation = self.capture_catalog();
+        let mut visible = self.visible_sources(effective, operation.as_deref());
         let projected = operation
             .as_deref()
             .is_some_and(HookOperation::projects_ordinary_catalog);
@@ -506,14 +556,14 @@ impl<'state> LegacyPolicy<'state> {
         let projection = operation.as_deref().map(|operation| {
             self.project_catalog(
                 config,
-                &visible,
+                &mut visible,
                 sources,
                 Some(operation),
                 (!projected).then_some(&public["catalog_models"]),
             )
         });
-        if let Some((_, delta)) = projection.as_ref().filter(|_| projected) {
-            sources.render_views(&projected_sources(&visible, &delta.hidden), public);
+        if projected {
+            sources.render_views(&visible, public);
         }
         if let Some(worker) = self.0.backend.modules.v2(Module::Aero) {
             public["aero_profiles"] = config
@@ -555,16 +605,9 @@ impl<'state> LegacyPolicy<'state> {
             return Err("module_disabled".into());
         }
         aero::validate_update(current, updated, || {
-            crate::services::catalog::source_catalog(
-                self.0,
-                updated,
-                self.0
-                    .backend
-                    .modules
-                    .registry
-                    .get(host::TEAM)
-                    .is_some_and(|team| team.catalog && team.hooks.contains(&ProjectCatalog)),
-            )
+            let operation = self.capture_catalog();
+            let mut visible = self.visible_sources(updated, operation.as_deref());
+            CatalogSources::load(self.0, &mut visible).merged(&visible, None)
         })
     }
 
@@ -855,25 +898,8 @@ impl SubscriptionScan<'_> {
     }
 }
 
-fn projected_sources(config: &Value, hidden: &BTreeSet<String>) -> Value {
-    let mut visible = config.clone();
-    visible["models"]
-        .as_array_mut()
-        .expect("normalized models")
-        .retain(|model| !hidden.contains(model["id"].as_str().expect("model ID")));
-    for account in visible["accounts"]
-        .as_array_mut()
-        .expect("normalized accounts")
-    {
-        let prefix = format!("{}/", account["prefix"].as_str().expect("account prefix"));
-        let models = hidden
-            .iter()
-            .filter_map(|id| id.strip_prefix(&prefix))
-            .map(Value::from);
-        account["hidden_models"]
-            .as_array_mut()
-            .expect("hidden models")
-            .extend(models);
-    }
-    visible
+fn team_projects(operation: &HookOperation) -> bool {
+    operation
+        .module(host::TEAM)
+        .is_some_and(|module| module.catalog && module.hooks.contains(&ProjectCatalog))
 }

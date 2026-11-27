@@ -53,7 +53,13 @@ fn authentication_failures_back_off_and_source_changes_retry_immediately() {
 #[cfg(unix)]
 impl super::super::CatalogState {
     pub(crate) fn wait_for_refresh_request(&self, stopping: impl Fn() -> bool) -> Option<bool> {
-        self.refresh.wait_for_work(stopping, || {})
+        match self
+            .refresh
+            .wait_for_work(stopping, || {}, crate::util::system_now)?
+        {
+            super::Work::Refresh(force) => Some(force),
+            super::Work::Publish => Some(false),
+        }
     }
 
     pub(crate) fn finish_refresh_pass(&self) {

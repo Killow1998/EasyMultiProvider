@@ -1094,3 +1094,289 @@ fn projected_routes_case(api3: bool, stages: std::ops::RangeInclusive<usize>) ->
     drop((team, aggregate, aero));
     etags
 }
+
+const REVIEW_PAIR: &str = "aero/review";
+const REVIEW_HISTORY: &str = "aero/old-review";
+
+fn review_pair(config: &mut Value, planner: &str) {
+    config["aero_profiles"] = json!([{
+        "id":FAMILY, "name":"review", "route_names":[REVIEW_HISTORY],
+        "planner":{"model":planner}, "executor":{"model":MODEL}
+    }]);
+}
+
+fn review_aero(server: &ServerHandle, root: &Path) -> ModuleProcess {
+    install_contract(
+        server,
+        root,
+        "aero",
+        1,
+        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"},
+            {"type":"settings_section","section":"aero_profiles"}]),
+        json!({(HookPhase::ProjectCatalog.method()):"host_reply"}),
+        |request| {
+            if request["method"] != HookPhase::ProjectCatalog.method() {
+                return Ok(Value::Null);
+            }
+            let input = &request["params"]["input"];
+            let profile = &input["own_settings"][0];
+            let roles = [&profile["planner"]["model"], &profile["executor"]["model"]];
+            let available = roles
+                .iter()
+                .all(|id| contains(&input["sources"], "id", id.as_str().unwrap()));
+            Ok(claim(json!({"hide":[],"add":[{
+                "id":REVIEW_PAIR, "owner":"aero", "family_id":FAMILY,
+                "aliases":[REVIEW_HISTORY], "source_ids":roles, "backend_route_id":FAMILY,
+                "model":available.then(|| json!({"visibility":"list","display_name":"Review pair"}))
+            }]})))
+        },
+    )
+}
+
+#[test]
+fn team_timeout_keeps_local_aero_and_history() {
+    let (root, server) =
+        image_server_with("http://127.0.0.1:1", "missing-test-codex", |_, config| {
+            configure(config);
+            review_pair(config, MODEL);
+        });
+    let team = catalog_contract(&server, root.path(), json!("block"), |_| Ok(Value::Null));
+    let aero = review_aero(&server, root.path());
+    let release = || {
+        team.connection()
+            .call(
+                "module.release",
+                Value::Null,
+                test_timeout(Duration::from_secs(5)).duration(),
+            )
+            .unwrap()
+    };
+    let models = plain_catalog(&server);
+    release();
+    let published = published_catalog(&server);
+    release();
+    let routes = server.state.catalog.backend_routes().unwrap();
+    assert!(contains(&models["data"], "id", REVIEW_PAIR), "{models}");
+    assert!(contains(&published["models"], "slug", REVIEW_PAIR));
+    assert!(routes.is_current(&server.state));
+    assert_eq!(routes.routes.resolve(REVIEW_PAIR), Some(REVIEW_PAIR));
+    assert_eq!(routes.routes.resolve(REVIEW_HISTORY), Some(REVIEW_PAIR));
+    server.shutdown().unwrap();
+    drop((team, aero));
+}
+
+#[test]
+fn provider_projection_keeps_duplicate_login_native_model() {
+    let (root, server) = image_server_with(
+        "http://127.0.0.1:1",
+        "missing-test-codex",
+        |root, config| {
+            configure(config);
+            config["models"][1]["id"] = json!("local/demo");
+            config["accounts"][0]["prefix"] = json!("local");
+            std::fs::write(
+                root.join("codex/models.json"),
+                br#"{"models":[{"slug":"demo"}]}"#,
+            )
+            .unwrap();
+            review_pair(config, "demo");
+            seed_profile(
+                root,
+                json!([]),
+                json!({
+                    (SHARED):{"workspace":WORKSPACE,"share":SHARE,"version":1,
+                        "available":true,"expires_at":253402300799i64},
+                }),
+            );
+        },
+    );
+    let config = server.state.backend.configuration.snapshot().unwrap();
+    let auth = std::fs::read(&server.state.backend.codex.auth_path).unwrap();
+    server
+        .state
+        .backend
+        .configuration
+        .vault
+        .write_encrypted_json(
+            Path::new(config["accounts"][0]["auth_file"].as_str().unwrap()),
+            &serde_json::from_slice(&auth).unwrap(),
+        )
+        .unwrap();
+    let revoked = Arc::new(AtomicBool::new(false));
+    let hook_revoked = revoked.clone();
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), move |_| {
+        let hide = hook_revoked
+            .load(Ordering::Acquire)
+            .then_some("local/demo")
+            .into_iter()
+            .collect::<Vec<_>>();
+        Ok(claim(json!({"hide":hide,"add":[]})))
+    });
+    let aero = review_aero(&server, root.path());
+    let raw_catalog = || crate::services::catalog::server_catalog(&server.state, &config);
+    let before = raw_catalog();
+    assert!(
+        contains(&before["models"], "slug", "local/demo"),
+        "{before}"
+    );
+    assert!(contains(&before["models"], "slug", REVIEW_PAIR), "{before}");
+    revoked.store(true, Ordering::Release);
+    let after = raw_catalog();
+    assert!(!contains(&after["models"], "slug", "local/demo"), "{after}");
+    let models = plain_catalog(&server);
+    assert!(contains(&models["data"], "id", "demo"), "{models}");
+    assert!(contains(&models["data"], "id", REVIEW_PAIR), "{models}");
+    let public = parsed_body(&request(
+        &server,
+        "/api/config",
+        &[&session_header(&server)],
+    ));
+    assert!(
+        contains(&public["catalog_models"], "id", "demo"),
+        "{public}"
+    );
+    server.shutdown().unwrap();
+    drop((team, aero));
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_expiry_republishes_aggregate_and_aero_without_a_write() {
+    use crate::services::catalog;
+    const AGGREGATE: &str = "auto/review";
+    const INACTIVE: &str = "team-2234567890abcdef1234567890abcdef";
+    const INACTIVE_MODEL: &str = "inactive/demo";
+    const EXPIRY: i64 = 4_102_444_800;
+    let (root, server) = image_server_with(
+        "http://127.0.0.1:1",
+        "missing-test-codex",
+        |root, config| {
+            configure(config);
+            config["providers"].as_array_mut().unwrap().push(json!({
+                "id":INACTIVE,"name":"Inactive","base_url":"https://example.test/v1",
+                "protocol":"responses","api_key":"fixture",
+            }));
+            config["models"].as_array_mut().unwrap().push(json!({
+                "id":INACTIVE_MODEL,"provider":INACTIVE,"upstream_id":"demo",
+            }));
+            config["model_groups"] = json!([{
+                "id":AGGREGATE,"name":"Combined","policy":"priority","sources":[SHARED_MODEL,INACTIVE_MODEL],
+            }]);
+            review_pair(config, AGGREGATE);
+            seed_profile(
+                root,
+                json!([]),
+                json!({
+                    (SHARED):{"workspace":WORKSPACE,"share":SHARE,"version":1,
+                        "available":true,"expires_at":EXPIRY},
+                    (INACTIVE):{"workspace":WORKSPACE,"share":"2234567890abcdef1234567890abcdef",
+                        "version":1,"available":false,"expires_at":EXPIRY},
+                }),
+            );
+        },
+    );
+    let state = server.state.clone();
+    let hook_state = state.clone();
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), move |_| {
+        let expired = hook_state.lifecycle.test_hooks.catalog_now() >= EXPIRY as f64;
+        let hide = if expired {
+            &[INACTIVE_MODEL, SHARED_MODEL][..]
+        } else {
+            &[INACTIVE_MODEL][..]
+        };
+        Ok(claim(json!({"hide":hide,"add":[]})))
+    });
+    let aggregate = install_contract(
+        &server,
+        root.path(),
+        "aggregate",
+        1,
+        json!([{"type":"aggregate_plan"}]),
+        json!({(emp_modules::aggregate_plan::PLAN):"host_reply"}),
+        |request| {
+            Ok(json!({"Ok":{
+                "candidate_ids":[request["params"]["candidates"][0]["id"]],"rotate":false,
+            }}))
+        },
+    );
+    let aero = review_aero(&server, root.path());
+    let before = published_catalog(&server);
+    let previous = state.catalog.backend_routes().unwrap();
+    assert!(previous.is_current(&state));
+    assert_eq!(previous.routes.resolve(REVIEW_HISTORY), Some(REVIEW_PAIR));
+    for id in [AGGREGATE, REVIEW_PAIR] {
+        assert!(contains(&before["models"], "slug", id), "{before}");
+    }
+    let (_, etag) = client(&server, "0.168.0");
+
+    *state.lifecycle.test_hooks.catalog_clock.lock().unwrap() = Some(EXPIRY as f64);
+    let (live, new_etag) = client(&server, "0.168.0");
+    assert_ne!(new_etag, etag);
+    for id in [AGGREGATE, REVIEW_PAIR] {
+        assert!(!contains(&live["models"], "slug", id), "{live}");
+    }
+    let worker_state = state.clone();
+    let worker = Observation::spawn(move |probe| {
+        let request = probe.next_request().unwrap();
+        *worker_state
+            .lifecycle
+            .test_hooks
+            .before_catalog_wait
+            .lock()
+            .unwrap() = Some(Box::new(move || request.complete(())));
+        catalog::run_refresh_worker(&worker_state);
+    });
+    let idle = worker.begin(
+        Deadline::after(test_timeout(Duration::from_secs(5))),
+        "expiry publication",
+    );
+    let result = idle.wait();
+    state.request_shutdown();
+    catalog::stop_refresh_worker(&state);
+    drop(worker);
+    result.unwrap();
+    let path = catalog::generated_catalog_path(&state);
+    let after: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(!previous.is_current(&state));
+    let current = state.catalog.backend_routes().unwrap();
+    assert!(current.is_current(&state));
+    assert_eq!(current.routes.resolve(REVIEW_PAIR), None);
+    assert_eq!(current.routes.resolve(REVIEW_HISTORY), None);
+    for id in [AGGREGATE, REVIEW_PAIR] {
+        assert!(!contains(&after["models"], "slug", id), "{after}");
+    }
+    server.shutdown().unwrap();
+    drop((team, aggregate, aero));
+}
+
+#[test]
+fn catalog_etag_preserves_aero_before_ordinary_contributions() {
+    let (root, server) =
+        image_server_with("http://127.0.0.1:1", "missing-test-codex", |_, config| {
+            configure(config);
+            review_pair(config, MODEL);
+        });
+    let aero = review_aero(&server, root.path());
+    let (mut expected, _) = client(&server, "0.168.0");
+    let contribution = addition(CONTRIBUTED, "team");
+    expected["models"].as_array_mut().unwrap().push(json!({
+        "slug":CONTRIBUTED,"visibility":"list","display_name":"Contribution",
+        "family_id":FAMILY,"input_modalities":["text","audio"],
+    }));
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), move |_| {
+        Ok(claim(json!({"hide":[],"add":[contribution]})))
+    });
+    let (catalog, etag) = client(&server, "0.168.0");
+    let order = catalog["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|model| model["slug"].as_str())
+        .filter(|id| [REVIEW_PAIR, CONTRIBUTED].contains(id))
+        .collect::<Vec<_>>();
+    assert_eq!(order, [REVIEW_PAIR, CONTRIBUTED]);
+    assert_eq!(catalog, expected);
+    assert_eq!(etag, emp_state::catalog_etag(&expected).unwrap());
+    server.shutdown().unwrap();
+    drop((team, aero));
+}

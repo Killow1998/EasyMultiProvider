@@ -44,6 +44,36 @@ pub enum CatalogOrigin {
     Aggregate,
 }
 
+pub fn hide_projected_models(
+    config: &mut Value,
+    catalogs: &mut BTreeMap<String, Value>,
+    origins: &BTreeMap<String, CatalogOrigin>,
+    hidden: &BTreeSet<String>,
+) {
+    config["models"]
+        .as_array_mut()
+        .expect("normalized models")
+        .retain(|model| {
+            let id = text(model, "id");
+            !hidden.contains(id)
+                || !matches!(origins.get(id), Some(CatalogOrigin::Provider(owner)) if owner == text(model, "provider"))
+        });
+    for account in array(config.get("accounts")) {
+        let owner = text(account, "id");
+        if let Some(models) = catalogs
+            .get_mut(owner)
+            .and_then(|catalog| catalog["models"].as_array_mut())
+        {
+            let prefix = text(account, "prefix");
+            models.retain(|model| {
+                let id = format!("{prefix}/{}", text(model, "slug"));
+                !hidden.contains(&id)
+                    || !matches!(origins.get(&id), Some(CatalogOrigin::Account(id)) if id == owner)
+            });
+        }
+    }
+}
+
 pub fn build_catalog_with_origins(
     config: &Value,
     native: &Value,

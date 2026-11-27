@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 pub(crate) struct CatalogSources {
     pub(super) native: Value,
-    pub(super) accounts: BTreeMap<String, Value>,
+    pub(crate) accounts: BTreeMap<String, Value>,
     duplicates: BTreeMap<String, String>,
     native_is_local_key: bool,
     registry: emp_state::official_registry::RegistrySource,
@@ -14,7 +14,7 @@ pub(crate) struct CatalogSources {
 
 impl CatalogSources {
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    pub(super) fn load(state: &ServerState, config: &mut Value) -> Self {
+    pub(crate) fn load(state: &ServerState, config: &mut Value) -> Self {
         let native = emp_codex::load_native_catalog(config);
         let team = crate::modules::legacy_policy(state);
         let credentials = team.catalog_credentials(config, |config| {

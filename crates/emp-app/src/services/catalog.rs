@@ -1,5 +1,4 @@
 use crate::app::ServerState;
-use crate::modules::catalog_hook;
 use crate::services::accounts::subscription_auth_headers;
 use serde_json::Value;
 use std::path::Path;
@@ -90,32 +89,16 @@ pub(crate) fn server_catalog_with_routes(
     state: &ServerState,
     config: &Value,
 ) -> (Value, crate::modules::catalog_hook::CatalogDelta) {
-    let policy = crate::modules::legacy_policy(state);
-    let operation = catalog_hook::capture(state);
-    let mut effective = policy.visible_sources(
-        config,
-        operation
-            .as_deref()
-            .is_some_and(catalog_hook::team_projects),
-    );
-    let sources = CatalogSources::load(state, &mut effective);
-    let (mut catalog, delta) =
-        policy.project_catalog(config, &effective, &sources, operation.as_deref(), None);
-    delta.apply(&mut catalog);
-    (catalog, delta)
-}
-
-pub(crate) fn source_catalog(state: &ServerState, config: &Value, team_projects: bool) -> Value {
-    let mut visible = crate::modules::legacy_policy(state).visible_sources(config, team_projects);
-    CatalogSources::load(state, &mut visible).merged(&visible, None)
+    crate::modules::legacy_policy(state)
+        .execution_catalog(config, state.lifecycle.test_hooks.catalog_now())
 }
 
 pub(crate) fn public_configuration(state: &ServerState, config: &Value) -> Value {
     let mut effective = config.clone();
-    let sources = CatalogSources::load(state, &mut effective);
+    let mut sources = CatalogSources::load(state, &mut effective);
     let mut public = sources.public_configuration(state, &effective);
     let policy = crate::modules::legacy_policy(state);
-    policy.augment_public(config, &effective, &mut public, &sources);
+    policy.augment_public(config, &effective, &mut public, &mut sources);
     public
 }
 

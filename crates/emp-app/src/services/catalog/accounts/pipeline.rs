@@ -369,7 +369,7 @@ pub(crate) fn retry_catalog_publication(state: &ServerState) -> Result<(), ()> {
 }
 
 fn publish_and_report(state: &ServerState) -> Result<(), ()> {
-    let result = super::publish_catalog(state).map(|_| ());
+    let result = super::refresh_catalog(state).map(|_| ());
     state.backend.diagnostics.journal.event(
         if result.is_ok() { "info" } else { "warning" },
         "catalog_publication",

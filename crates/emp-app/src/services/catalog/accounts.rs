@@ -42,7 +42,8 @@ impl CatalogState {
 
 impl BackendRoutes {
     pub(crate) fn is_current(&self, state: &ServerState) -> bool {
-        self.generation == state.backend.modules.registry.catalog_generation()
+        !self.routes.expired(state)
+            && self.generation == state.backend.modules.registry.catalog_generation()
             && state
                 .backend
                 .configuration
@@ -71,8 +72,9 @@ pub(crate) fn refresh_backend_routes(state: &ServerState) -> Option<Arc<BackendR
     let current = state.backend.configuration.read().ok()?;
     let mut cached = state.catalog.routes.lock().ok()?;
     let live = registry.catalog_generation();
-    if Arc::ptr_eq(current.published(), &config)
-        && generation == live
+    let built_is_current = generation == live && !built.routes.expired(state);
+    if built_is_current
+        && Arc::ptr_eq(current.published(), &config)
         && cached.as_ref().is_none_or(|published| {
             published.generation != generation
                 || !Arc::ptr_eq(&published.config, &config)
@@ -84,9 +86,11 @@ pub(crate) fn refresh_backend_routes(state: &ServerState) -> Option<Arc<BackendR
         *cached = Some(Arc::clone(&built));
     }
     let published = cached.clone().filter(|routes| {
-        routes.generation == live && Arc::ptr_eq(&routes.config, current.published())
+        !routes.routes.expired(state)
+            && routes.generation == live
+            && Arc::ptr_eq(&routes.config, current.published())
     });
-    published.or_else(|| (generation == live && current.published() == &config).then_some(built))
+    published.or_else(|| (built_is_current && current.published() == &config).then_some(built))
 }
 
 pub(crate) fn request_refresh(state: &ServerState, force: bool) {
@@ -108,17 +112,15 @@ pub(crate) fn stop_refresh_worker(state: &ServerState) {
 }
 
 pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
-    publish_catalog(state)
-}
-
-fn publish_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
     let publication = CatalogPublication::begin(state).ok_or(())?;
     let configuration = &state.backend.configuration;
     let snapshot = configuration.snapshot()?;
-    let projection = crate::modules::legacy_policy(state).account_projection(&snapshot);
+    let policy = crate::modules::legacy_policy(state);
+    let started_at = state.lifecycle.test_hooks.catalog_now();
+    let projection = policy.account_projection(&snapshot);
     let projection = projection.as_ref();
     let config = projection.map_or(&snapshot, |projection| &projection.effective);
-    let (catalog, routes) = server_catalog_with_routes(state, config);
+    let (catalog, routes) = policy.execution_catalog(config, started_at);
     let catalog = super::selected_client_view(state, config, catalog);
     let current = configuration.read()?;
     if projection.map_or(*current != snapshot, |projection| {
@@ -172,6 +174,10 @@ impl<'a> CatalogPublication<'a> {
         let Some(slot) = self.refresh.publication_slot(self.ticket) else {
             return Ok(None);
         };
+        if routes.expired(self.state) {
+            request_refresh(self.state, false);
+            return Ok(None);
+        }
         let write = |catalog: &Value| write_catalog_json(path, catalog);
         let (result, config) = if let Some((edit, baseline, selection)) = selection {
             if **edit != *baseline {
@@ -195,6 +201,7 @@ impl<'a> CatalogPublication<'a> {
             }
             ((model_count(&catalog), changed), config)
         };
+        let expires_at = routes.expires_at;
         if let Ok(mut cached) = self.state.catalog.routes.lock()
             && self.generation == self.state.backend.modules.registry.catalog_generation()
         {
@@ -204,7 +211,7 @@ impl<'a> CatalogPublication<'a> {
                 routes,
             }));
         }
-        slot.succeeded();
+        slot.succeeded(expires_at);
         Ok(Some(result))
     }
 }
