@@ -7,65 +7,73 @@ use super::{
 };
 use crate::{
     app::ServerState,
-    http::request::Request,
+    http::request::{Request, query_values},
+    modules::registry::Runtime,
     server::run_blocking,
     services::{
-        configuration::{CommittedChange, after_commit},
+        configuration::{ChangeError, CommittedChange, after_commit, settings},
         modules::Action,
     },
 };
 use axum::{
-    Router,
-    extract::{FromRequest, FromRequestParts, State},
-    http::request::Parts,
+    Extension, Router,
+    extract::{FromRequest, State},
     routing::{MethodFilter, get},
 };
-use emp_modules::Module;
+use emp_modules::{
+    Module,
+    manifest::{PanelRead, READ_PANEL, panel::PanelRequest},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 pub(crate) const PATH: &str = "/api/modules";
 
-pub(crate) struct ModulePanel(Module);
-
-impl ModulePanel {
-    pub(crate) fn for_path(path: &str) -> Option<Self> {
-        let id = path.strip_prefix("/assets/module-")?.strip_suffix(".js")?;
-        Module::ALL
-            .into_iter()
-            .find(|module| module.id() == id)
-            .map(Self)
-    }
-
-    pub(crate) fn require_origin(
-        self,
-        request: Request<'_>,
-        port: u16,
-    ) -> Result<Self, EntryError> {
-        if same_origin(request, port) {
-            Ok(self)
-        } else {
-            Err(EntryError::NotFound)
+fn panel_response(module: Module, request: Request<'_>, state: &ServerState) -> HttpReply {
+    let snapshot = state.backend.modules.registry.running(module);
+    let source = snapshot.runtime.and_then(|runtime| {
+        let revision = query_values(request.target, "revision");
+        let digest = &runtime.artifact()?.digest;
+        match &runtime {
+            Runtime::V2(worker) => {
+                worker.panel(request.target.split_once('?').and_then(|(_, query)| {
+                    query
+                        .split('&')
+                        .find_map(|part| part.strip_prefix("revision="))
+                }))
+            }
+            Runtime::V3(active) => {
+                if query_values(request.target, "digest").as_slice() != [digest.as_str()] {
+                    return None;
+                }
+                let ids = query_values(request.target, "panel");
+                let [id] = ids.as_slice() else { return None };
+                let panel = active.panels.get(id)?;
+                if revision.as_slice() != [panel.revision.as_str()] {
+                    return None;
+                }
+                let reply = active
+                    .connection
+                    .call(
+                        READ_PANEL,
+                        json!(PanelRead {
+                            entry: panel.entry.clone(),
+                        }),
+                        Duration::from_secs(5),
+                    )
+                    .ok()?;
+                serde_json::from_value::<String>(reply)
+                    .ok()
+                    .filter(|source| !source.is_empty())
+            }
         }
-    }
-
-    pub(crate) fn read(self, request: Request<'_>, state: &ServerState) -> HttpReply {
-        crate::modules::legacy_url(state).panel(self.0.id(), request)
-    }
-}
-
-impl FromRequestParts<Arc<ServerState>> for ModulePanel {
-    type Rejection = EntryError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &Arc<ServerState>,
-    ) -> Result<Self, EntryError> {
-        let request = raw_head(&parts.extensions)?.request();
-        Self::for_path(request.raw_path())
-            .ok_or(EntryError::NotFound)?
-            .require_origin(request, state.port)
+    });
+    match source {
+        Some(source) => HttpReply::new(200, source.into_bytes())
+            .with_content_type("text/javascript; charset=utf-8")
+            .with_header("Cache-Control", "no-store"),
+        None => HttpReply::new(404, Vec::new()).with_content_type("text/plain"),
     }
 }
 
@@ -73,11 +81,16 @@ pub(in crate::server) fn routes() -> Router<Arc<ServerState>> {
     let write = write_route(MethodFilter::POST, |action: ModuleAction, state, _| {
         action.execute(state)
     });
-    let mut router = Router::new().route(PATH, read_route(module_status).merge(write));
+    let mut router = Router::new()
+        .route(PATH, read_route(module_status).merge(write))
+        .route(
+            "/api/modules/settings",
+            write_route(MethodFilter::POST, save_settings),
+        );
     for module in Module::ALL {
         router = router.route(
             &format!("/assets/module-{}.js", module.id()),
-            get(read_panel),
+            get(read_panel).layer(Extension(module)),
         );
     }
     router
@@ -93,12 +106,15 @@ fn module_status(state: &ServerState) -> JsonReply {
 
 async fn read_panel(
     _access: RequestAccess,
-    panel: ModulePanel,
+    Extension(module): Extension<Module>,
     State(state): State<Arc<ServerState>>,
     request: axum::extract::Request,
 ) -> Result<HttpReply, EntryError> {
     let raw = raw_head(request.extensions())?.clone();
-    run_blocking(move || panel.read(raw.request(), &state))
+    if !same_origin(raw.request(), state.port) {
+        return Err(EntryError::NotFound);
+    }
+    run_blocking(move || panel_response(module, raw.request(), &state))
         .await
         .map_err(|_| EntryError::internal())
 }
@@ -176,5 +192,75 @@ impl FromRequest<Arc<ServerState>> for JsonBody<ModuleAction> {
     ) -> Result<Self, EntryError> {
         let JsonBody(body) = JsonBody::<Value>::from_request(request, state).await?;
         Ok(Self(ModuleAction::parse(body)?))
+    }
+}
+
+fn save_settings(body: Value, state: &ServerState, request_id: Option<&str>) -> JsonReply {
+    let result = settings::update(request_id, state, |current| {
+        let invalid = || ChangeError::Invalid("invalid_module_settings".into());
+        let module = Module::deserialize(&body["module"]).map_err(|_| invalid())?;
+        let registry = &state.backend.modules.registry;
+        let owner = registry
+            .get(module.id())
+            .filter(|active| Some(active.generation) == body["generation"].as_u64());
+        if !owner
+            .as_ref()
+            .and_then(|active| active.panels.get(body["panel"].as_str()?))
+            .is_some_and(|panel| panel.requests.contains(&PanelRequest::SettingsWrite))
+        {
+            return Err(ChangeError::Conflict("module_generation_inactive".into()));
+        }
+        let id = body["id"].as_str().ok_or_else(invalid)?;
+        let value = body.get("value").ok_or_else(invalid)?;
+        let mut input = current.clone();
+        let section = match module {
+            Module::Aero => "aero_profiles",
+            Module::Aggregate => "model_groups",
+            Module::Decision => {
+                if !id.is_empty() {
+                    let provider = input["providers"]
+                        .as_array_mut()
+                        .into_iter()
+                        .flatten()
+                        .find(|provider| {
+                            provider["id"] == id
+                                && provider["enabled"] != false
+                                && provider["auth_mode"] == "api_key"
+                                && provider["execution_backend"] != "claude_cli"
+                        })
+                        .ok_or_else(invalid)?;
+                    provider["decision_api"] = value.clone();
+                }
+                input["decision_provider"] = json!(id);
+                return Ok(input);
+            }
+            _ => return Err(invalid()),
+        };
+        if id.is_empty() {
+            return Err(invalid());
+        }
+        let mut entries = input[section].as_array().cloned().unwrap_or_default();
+        let index = entries.iter().position(|entry| entry["id"] == id);
+        if value.is_null() {
+            if let Some(index) = index {
+                entries.remove(index);
+            }
+        } else {
+            let mut entry = value.as_object().cloned().ok_or_else(invalid)?;
+            entry.insert("id".to_owned(), json!(id));
+            if let Some(index) = index {
+                entries[index] = Value::Object(entry);
+            } else {
+                entries.push(Value::Object(entry));
+            }
+        }
+        input[section] = json!(entries);
+        Ok(input)
+    });
+    match result {
+        Ok(()) => JsonReply::ok_json(&json!({"status":"ok"})),
+        Err(ChangeError::Invalid(message)) => JsonReply::error(400, &message, None),
+        Err(ChangeError::Conflict(message)) => JsonReply::error(409, &message, None),
+        Err(ChangeError::Unavailable) => EntryError::internal().reply(),
     }
 }

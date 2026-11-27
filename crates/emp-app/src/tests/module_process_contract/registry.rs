@@ -176,7 +176,7 @@ fn v3_slots_close_legacy_urls_policies_and_writers() {
         let contributions = json!([
             {"type":"http_route","id":"status","method":"GET","path":"/","auth":"management"},
             {"type":"hook","phase":"check_access"}, {"type":"catalog"},
-            {"type":"panel","id":"settings","entry":"status.js","revision":"1"},
+            {"type":"panel","id":"settings","entry":"status.js","revision":"1","format":"esm","uses":{"settings":true},"requests":[]},
         ]);
         let mut processes = Vec::new();
         for id in ["decision", "gateway", "team", "aero"] {
@@ -336,7 +336,7 @@ async fn check_routes(server: &ServerHandle, state_dir: &Path) {
         {"type":"http_route","id":"post","method":"POST","path":"/items","auth":"management"},
         {"type":"http_route","id":"delete","method":"DELETE","path":"/items","auth":"management"},
         {"type":"hook","phase":"check_access"}, {"type":"catalog"},
-        {"type":"panel","id":"status","entry":"status.js","revision":"1"},
+        {"type":"panel","id":"status","entry":"status.js","revision":"1","format":"esm","uses":{"toolbar":"workspace"},"requests":[]},
     ])).await;
     registry
         .publish_for_test(manifest, 1, &old, port, key_len)

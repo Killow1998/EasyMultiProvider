@@ -15,6 +15,7 @@ pub(crate) use {
     aero::{Call, CallParent, Callers, aero_callback},
     policy::{ProjectedAccounts, RefreshTarget, TeamStateHandle, legacy_policy},
     runtime::{ActiveWorker, legacy_runtime},
+    ui::entry as panel_ui,
     url::legacy_url,
 };
 

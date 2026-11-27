@@ -6,6 +6,7 @@ mod doc_links;
 mod imports;
 mod legacy_team_boundary;
 mod legacy_v2_imports;
+mod module_panel_boundary;
 mod module_paths;
 mod modules;
 mod no_now_or_never;
@@ -42,6 +43,7 @@ const RULES: &[&str] = &[
     "domain-purity",
     "legacy-team-boundary",
     "legacy-v2-imports",
+    "module-panel-boundary",
     "module-path-extension",
     "module-paths",
     "module-sdk-deps",
@@ -148,6 +150,7 @@ fn check_files(
         let scopes = test_scopes.get(path);
         if let Ok(source) = source {
             single_http_driver(path, source, errors);
+            module_panel_boundary::check(path, source, errors);
             legacy_v2_imports::check(path, source, errors)?;
             legacy_team_boundary::check(path, source, errors)?;
             team_hooks_boundary(path, source, scopes, errors)?;

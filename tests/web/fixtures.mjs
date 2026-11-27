@@ -198,6 +198,7 @@ async function startEmp(binary, root, options) {
   await writeFile(configPath, JSON.stringify({ auto_enable_on_start: false, language: 'en',
     native_catalog_path: catalogPath, codex_base_url: 'http://127.0.0.1:9/v1',
     ...options.config }), { mode: 0o600 });
+  await options.prepareModules?.(join(root, "state/modules"));
   const port = await freePort();
   const child = spawn(binary, ['serve', '--config', configPath, '--host', '127.0.0.1', '--port', String(port)], {
     cwd: root, env: environment, detached: true, stdio: ['ignore', 'pipe', 'pipe'],

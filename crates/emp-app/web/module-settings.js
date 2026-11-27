@@ -1,10 +1,11 @@
-function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLanguage, onChange, openMountedPanel, panelContext, onTeamRemoved}) {
+function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLanguage, onChange, openPanel, onTeamRemoved}) {
   let rows = null, migrationAllowed = false;
   let offers = new Map(), updateCheck, checkedAt = 0;
-  const panels = new Map();
+  let statusRequest = 0, appliedStatus = 0;
   const rowFor = id => rows?.find(row => row.id === id);
   const moduleText = (id, suffix = '') => tr(rowFor(id).ui.copy_key + suffix);
   const active = id => rowFor(id)?.active === true;
+  const configurable = id => rowFor(id)?.ui.panel?.settings === true;
   const offerFor = id => {
     const offer = offers.get(id);
     return offer && offer.current_version === rowFor(id)?.installed_version ? offer : null;
@@ -37,31 +38,22 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
 
   async function checkHint() { await checkUpdates()?.catch(() => {}); }
 
-  async function panelInstance(row) {
-    await loadPanel(row.id);
-    if (row.active_revision !== rowFor(row.id)?.active_revision || !active(row.id)) {
-      throw new Error(tr('modules.module_unavailable'));
-    }
-    return window[row.ui.factory](panelContext());
-  }
-
   async function openOptions(id, back) {
     const row = rowFor(id);
-    if (!row?.active) throw new Error(tr('modules.module_unavailable'));
-    if (!row.ui.factory) return openMountedPanel(back);
-    return (await panelInstance(row)).open(back);
+    if (!row?.ui?.panel?.settings) throw new Error(tr('modules.module_unavailable'));
+    await openPanel(row, 'settings', back);
   }
 
-  function editModel(id, model) {
+  function editModel(id, modelId) {
     const row = rowFor(id);
-    if (!row?.active || !row.ui.model_editor) return false;
-    panelInstance(row).then(panel => panel.editProfile(model)).catch(error => notice(error.message, true));
+    if (!row?.ui?.model_editor) return false;
+    openPanel(row, 'catalog', undefined, {modelId}).catch(error => notice(error.message, true));
     return true;
   }
 
   function renderEntries() {
     document.querySelectorAll('[data-module-slot]').forEach(slot => {
-      const entries = (rows || []).filter(row => row.active && row.ui?.toolbar?.slot === slot.dataset.moduleSlot);
+      const entries = (rows || []).filter(row => row.ui?.panel && row.ui.toolbar?.slot === slot.dataset.moduleSlot);
       const labels = entries.map(row => tr(row.ui.toolbar.label));
       const signature = JSON.stringify(entries.map((row,index) => [row.id, labels[index]]));
       if (signature === slot.dataset.moduleEntries) return;
@@ -77,40 +69,26 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
         button.dataset.moduleEntry = entry.slot;
         button.dataset.icon = entry.icon;
         button.textContent = labels[index];
-        button.onclick = () => openOptions(row.id).catch(error => notice(error.message, true));
+        button.onclick = () => openPanel(rowFor(row.id), 'toolbar').catch(error => notice(error.message, true));
         return button;
       }));
     });
   }
 
-  async function loadPanel(id) {
-    const row = rowFor(id);
-    if (!row?.active) throw new Error(tr('modules.module_unavailable'));
-    const revision = row.active_revision;
-    const cached = panels.get(id);
-    if (cached && cached.revision === revision) return cached.loading;
-    const loading = new Promise((resolve, reject) => {
-      const script = document.createElement('script');
-      script.src = `/assets/module-${encodeURIComponent(id)}.js?revision=${encodeURIComponent(revision)}`;
-      script.onload = () => {script.remove(); resolve(revision);};
-      script.onerror = () => {script.remove(); reject(new Error(tr('modules.module_unavailable')));};
-      document.head.append(script);
-    });
-    panels.set(id, {revision, loading});
-    try { return await loading; }
-    catch (error) { if (panels.get(id)?.loading === loading) panels.delete(id); throw error; }
-  }
-
-  function applyStatus(data, id) {
+  function applyStatus(data, id, request = ++statusRequest) {
+    if (request < appliedStatus) return;
+    appliedStatus = request;
     if (rows && data.modules.some(row => row.installed_version && !rowFor(row.id)?.installed_version)) checkedAt = 0;
     rows = data.modules;
     migrationAllowed = data.migration_allowed !== false;
+    updateControls();
     onChange(id);
     renderUpdateHints();
   }
 
   async function refresh() {
-    applyStatus(await api('/api/modules'));
+    const request = ++statusRequest;
+    applyStatus(await api('/api/modules'), undefined, request);
   }
 
   async function openUpdates(id) {
@@ -187,7 +165,7 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
           ${actionButton(action(installAction), installAction === 'uninstall' ? 'trash' : 'download', installText, !removeBlocked, removeBlocked ? tr('modules.disable_to_remove') : installText)}
           ${actionButton(action(toggleAction), row.enabled ? 'pause' : 'play', tr('modules.' + toggleAction), installed && !row.draining)}
           ${actionButton(action('check_updates'), 'refresh', tr('modules.check_updates'), installed && !row.draining)}
-          ${actionButton(`data-module-options="${id}"`, 'settings', tr('modules.configure', {name}), row.active)}
+          ${actionButton(`data-module-options="${id}"`, 'settings', tr('modules.configure', {name}), row.ui.panel?.settings)}
         </div></div>`;
     }).join('')}</div>`, '', null, null, {reopen:open});
     const form = $('emp_modules');
@@ -246,5 +224,10 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
         }, null, {back:open});
     });
   }
-  return {active, openOptions, editModel, renderEntries, migrationAllowed:() => migrationAllowed, refresh, open, loadPanel, checkHint};
+  function updateControls() {
+    $('emp_modules')?.querySelectorAll('[data-module-options]').forEach(button => {
+      button.disabled = !configurable(button.dataset.moduleOptions);
+    });
+  }
+  return {rowFor, active, configurable, openOptions, editModel, renderEntries, migrationAllowed:() => migrationAllowed, refresh, open, updateControls, checkHint};
 }

@@ -225,7 +225,21 @@ fn module_and_gateway_writes_preserve_drain_order() {
                 200,
             )
             .await;
-        assert_eq!(enabled, initial);
+        let generation = "/ui/panel/generation";
+        assert_ne!(
+            decision(&enabled).pointer(generation),
+            decision(&initial).pointer(generation)
+        );
+        let mut expected = initial;
+        let decision_row = expected["modules"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["id"] == "decision")
+            .unwrap();
+        *decision_row.pointer_mut(generation).unwrap() =
+            decision(&enabled).pointer(generation).unwrap().clone();
+        assert_eq!(enabled, expected);
         MODULE.submit(fixture, disable, 200).await;
         let removed = MODULE
             .submit(fixture, br#"{"action":"uninstall","id":"decision"}"#, 200)

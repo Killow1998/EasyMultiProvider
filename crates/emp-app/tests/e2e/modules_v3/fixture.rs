@@ -258,10 +258,16 @@ fn child_process() {
                 "type":"claude_cli_callbacks"
             }));
         }
-        if matches!(mode.as_str(), "decision-panel" | "decision-empty-panel") {
-            manifest["contributions"].as_array_mut().unwrap().push(json!({
-                "type":"panel","id":"decision","entry":"decision-settings.js","revision":VERSION
-            }));
+        if matches!(mode.as_str(), "decision-panel" | "decision-empty-panel" | "decision-classic-panel" | "decision-legacy-panel") {
+            let mut panel = json!({
+                "type":"panel","id":"settings","entry":"decision-settings.js","revision":VERSION
+            });
+            if mode != "decision-legacy-panel" {
+                panel["format"] = json!(if mode == "decision-classic-panel" { "classic" } else { "esm" });
+                panel["uses"] = json!({"settings":true});
+                panel["requests"] = json!([{"kind":"settings.write"}]);
+            }
+            manifest["contributions"].as_array_mut().unwrap().push(panel);
         }
         let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
             "manifest":manifest,"data_port":(!aggregate && !decision && !gateway && mode != "control-only").then(|| listener.local_addr().unwrap().port())

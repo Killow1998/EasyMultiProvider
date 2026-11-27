@@ -40,6 +40,9 @@ pub struct PanelRead {
     pub entry: String,
 }
 
+#[path = "panel.rs"]
+pub mod panel;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostApi {
@@ -134,9 +137,11 @@ pub enum Contribution<RouteId = String> {
         entry: String,
         revision: String,
     },
+    #[serde(untagged)]
+    EsmPanel(panel::Panel),
 }
 
-fn valid_route_id(id: &str) -> bool {
+pub(super) fn valid_route_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
             .bytes()
@@ -249,6 +254,9 @@ pub enum ManifestError {
         index: usize,
         id: String,
     },
+    InvalidPanelContract {
+        index: usize,
+    },
 }
 
 impl fmt::Display for ManifestError {
@@ -303,6 +311,9 @@ impl fmt::Display for ManifestError {
             Self::EmptyPanelRevision { index, id } => {
                 write!(f, "贡献[{index}] 面板 {id:?} 的修订版本不能为空")
             }
+            Self::InvalidPanelContract { index } => {
+                write!(f, "贡献[{index}] 的 ESM 面板格式、入口用途或宿主请求不合规")
+            }
         }
     }
 }
@@ -310,6 +321,20 @@ impl fmt::Display for ManifestError {
 impl std::error::Error for ManifestError {}
 
 impl ModuleManifest {
+    pub fn validate_for_activation(&self, host: HostApi) -> Result<(), Vec<ManifestError>> {
+        let mut errors = self.validate(host).err().unwrap_or_default();
+        for (index, contribution) in self.contributions.iter().enumerate() {
+            if matches!(contribution, Contribution::Panel { .. }) {
+                errors.push(ManifestError::InvalidPanelContract { index });
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
     pub fn from_json(bytes: &[u8]) -> Result<Self, ManifestDecodeError> {
         Self::from_value(crate::strict_json::from_slice(bytes).map_err(ManifestDecodeError::Json)?)
     }
@@ -384,11 +409,15 @@ impl ModuleManifest {
         let mut hooks = BTreeSet::new();
         let mut has_catalog = false;
         let mut has_settings = false;
+        let mut has_panel = false;
         for (index, contribution) in self.contributions.iter().enumerate() {
-            if let Contribution::HttpRoute { id, .. }
-            | Contribution::Panel { id, .. }
-            | Contribution::InferenceBackend { id, .. } = contribution
-                && !ids.insert(id)
+            if let Some(id) = match contribution {
+                Contribution::HttpRoute { id, .. }
+                | Contribution::Panel { id, .. }
+                | Contribution::InferenceBackend { id, .. } => Some(id),
+                Contribution::EsmPanel(panel) => Some(&panel.id),
+                _ => None,
+            } && !ids.insert(id)
             {
                 errors.push(ManifestError::DuplicateContributionId {
                     index,
@@ -486,7 +515,19 @@ impl ModuleManifest {
                     id,
                     entry,
                     revision,
-                } => {
+                }
+                | Contribution::EsmPanel(panel::Panel {
+                    id,
+                    entry,
+                    revision,
+                    ..
+                }) => {
+                    if let Contribution::EsmPanel(panel) = contribution {
+                        if has_panel || !panel.valid() {
+                            errors.push(ManifestError::InvalidPanelContract { index });
+                        }
+                        has_panel = true;
+                    }
                     if !entry.ends_with(".js")
                         || !entry.split('/').all(|segment| {
                             !segment.trim_matches('.').is_empty()

@@ -193,8 +193,6 @@ impl BackendState {
         )
         .map_err(|_| AppError::ServerStopped)?
         .with_lock_path(codex_home.join("easy-multi-provider/integration/lease.lock"));
-        let management_events =
-            Arc::new(crate::services::management_events::ManagementEvents::default());
         let gateway_path = state_root.join("gateway-clients.json");
         let gateway_clients = crate::modules::GatewayClientsHandle::open(gateway_path, &vault);
         let modules = crate::services::modules::Modules::open(state_root.join("modules"));
@@ -216,6 +214,7 @@ impl BackendState {
                 gateway_key.len(),
             )),
         )?;
+        let management_events = Arc::clone(&modules.registry.management_events);
         let backend = Self {
             history_summaries: Default::default(),
             modules: Arc::new(modules),

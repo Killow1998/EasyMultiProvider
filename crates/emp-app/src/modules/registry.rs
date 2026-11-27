@@ -10,14 +10,18 @@ use crate::http::{
 use crate::{
     app::ServerState,
     server::ModuleHooks,
-    services::modules::{Artifact, Installs},
+    services::{
+        management_events::{Change, ManagementEvents},
+        modules::{Artifact, Installs},
+    },
 };
 use axum::http::HeaderValue;
 use emp_modules::{
     Module,
-    manifest::{Contribution, HookPhase, RouteAuth},
+    manifest::{Contribution, HookPhase, RouteAuth, panel::Panel},
     peer::{CallError, PeerHandle},
 };
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -32,6 +36,7 @@ type Slots = BTreeMap<Arc<str>, Arc<Mutex<Slot>>>;
 pub struct ModuleRegistry {
     slots: Mutex<Slots>,
     catalog_generation: Arc<AtomicU64>,
+    pub(crate) management_events: Arc<ManagementEvents>,
     official: BTreeMap<Module, Arc<Mutex<Slot>>>,
     pub(crate) saved: Mutex<Installs>,
     pub(crate) load_error: Option<&'static str>,
@@ -44,9 +49,14 @@ pub struct ModuleRegistry {
 impl Default for ModuleRegistry {
     fn default() -> Self {
         let catalog_generation = Arc::new(AtomicU64::new(0));
-        let official: BTreeMap<_, _> = Module::ALL
-            .map(|module| (module, Arc::new(Mutex::new(Slot::new(&catalog_generation)))))
-            .into();
+        let management_events = Arc::new(ManagementEvents::default());
+        let new_slot = || {
+            Arc::new(Mutex::new(Slot::new(
+                &catalog_generation,
+                &management_events,
+            )))
+        };
+        let official: BTreeMap<_, _> = Module::ALL.map(|module| (module, new_slot())).into();
         Self {
             slots: Mutex::new(
                 official
@@ -55,6 +65,7 @@ impl Default for ModuleRegistry {
                     .collect(),
             ),
             catalog_generation,
+            management_events,
             official,
             saved: Mutex::default(),
             load_error: None,
@@ -75,6 +86,8 @@ pub(crate) enum Protocol {
 #[derive(Default)]
 pub(crate) struct Slot {
     catalog_generation: Arc<AtomicU64>,
+    management_events: Arc<ManagementEvents>,
+    generation: u64,
     protocol: Option<Protocol>,
     runtime: Option<Runtime>,
     error: Option<&'static str>,
@@ -83,9 +96,10 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
-    fn new(catalog_generation: &Arc<AtomicU64>) -> Self {
+    fn new(catalog_generation: &Arc<AtomicU64>, management_events: &Arc<ManagementEvents>) -> Self {
         Self {
             catalog_generation: catalog_generation.clone(),
+            management_events: management_events.clone(),
             ..Self::default()
         }
     }
@@ -176,11 +190,20 @@ impl Slot {
         {
             self.draining = Some(worker.stopped());
         }
+        let reused = matches!((&self.runtime, &next),
+            (Some(Runtime::V2(current)), Some(Runtime::V2(candidate))) if Arc::ptr_eq(current, candidate));
+        let rollback_changed = self.rolled_back_from != rolled_back_from;
         self.error = error;
         self.rolled_back_from = rolled_back_from;
         let retired = std::mem::replace(&mut self.runtime, next);
         if retired.is_some() || self.runtime.is_some() {
-            self.catalog_generation.fetch_add(1, Ordering::Release);
+            let generation = self.catalog_generation.fetch_add(1, Ordering::Release) + 1;
+            if !reused {
+                self.generation = generation;
+            }
+            if !reused || rollback_changed {
+                self.management_events.publish(Change::Modules);
+            }
         }
         if id == super::host::TEAM
             && let Some(Runtime::V3(active)) = &retired
@@ -200,7 +223,7 @@ pub(crate) struct Selection {
 pub(crate) struct Status {
     pub(crate) active: bool,
     pub(crate) protocol: Option<Protocol>,
-    pub(crate) has_panel: bool,
+    pub(crate) ui: Value,
     pub(crate) artifact: Option<Artifact>,
     pub(crate) error: Option<&'static str>,
     pub(crate) rolled_back_from: Option<String>,
@@ -219,6 +242,31 @@ impl Runtime {
             Self::V2(worker) => Some(worker),
             Self::V3(_) => None,
         }
+    }
+
+    fn panel(&self, module: Module, generation: u64) -> Option<Value> {
+        let digest = &self.artifact()?.digest;
+        let asset = format!("/assets/module-{}.js", module.id());
+        Some(match self {
+            Self::V2(_) => {
+                json!({"format":"api2","id":"settings","digest":digest,"revision":digest,
+                "generation":generation,"url":format!("{asset}?revision={digest}"),"settings":true,
+                "catalog_edit": module == Module::Aero})
+            }
+            Self::V3(active) => {
+                let panel = active.panels.values().next()?;
+                let revision = url::form_urlencoded::byte_serialize(panel.revision.as_bytes())
+                    .collect::<String>();
+                let url = format!(
+                    "{asset}?digest={digest}&panel={}&revision={revision}",
+                    panel.id
+                );
+                json!({"format":panel.format,"id":panel.id,"digest":digest,"revision":panel.revision,
+                    "generation":active.generation,"url":url,
+                    "settings":panel.uses.settings,"toolbar":panel.uses.toolbar,"catalog_edit":panel.uses.catalog_edit,
+                    "requests":panel.requests.iter().map(|request| request.descriptor()).collect::<Vec<_>>()})
+            }
+        })
     }
 
     pub(crate) fn artifact(&self) -> Option<&Artifact> {
@@ -252,11 +300,6 @@ pub struct ActiveModule {
 struct InstalledV3 {
     artifact: Artifact,
     process: Mutex<Option<ModuleProcess>>,
-}
-
-pub struct Panel {
-    pub entry: String,
-    pub revision: String,
 }
 
 pub(crate) struct HttpRoute {
@@ -376,12 +419,9 @@ impl ActiveModule {
                 Contribution::SettingsSection { section } => {
                     module.settings = Some(section);
                 }
-                Contribution::Panel {
-                    id,
-                    entry,
-                    revision,
-                } => {
-                    module.panels.insert(id, Panel { entry, revision });
+                Contribution::Panel { .. } => unreachable!("validated ESM panel"),
+                Contribution::EsmPanel(panel) => {
+                    module.panels.insert(panel.id.clone(), panel);
                 }
             }
         }
@@ -448,7 +488,7 @@ impl ModuleRegistry {
             configure(&mut slot, Some(&mut saved))
         } else {
             self.probes.publish(&self.slots, &id, |slots| {
-                let mut slot = Slot::new(&self.catalog_generation);
+                let mut slot = Slot::new(&self.catalog_generation, &self.management_events);
                 if slots.contains_key(&id) {
                     return Err("module_busy");
                 }
@@ -486,7 +526,12 @@ impl ModuleRegistry {
             Status {
                 active: slot.runtime.is_some(),
                 protocol: slot.protocol,
-                has_panel: matches!(&slot.runtime, Some(Runtime::V3(active)) if !active.panels.is_empty()),
+                ui: super::panel_ui(
+                    module,
+                    slot.runtime
+                        .as_ref()
+                        .and_then(|runtime| runtime.panel(module, slot.generation)),
+                ),
                 artifact: slot.runtime.as_ref().and_then(Runtime::artifact).cloned(),
                 error: slot.error,
                 rolled_back_from: slot.rolled_back_from.clone(),

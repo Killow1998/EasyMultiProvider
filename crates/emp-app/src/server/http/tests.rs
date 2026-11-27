@@ -2610,3 +2610,53 @@ fn body_total_timeout_includes_upload_grace_without_resetting_on_progress() {
         assert_eq!(json_body(&reply)["error"]["code"], "request_timeout");
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn module_status_stream_invalidates_on_rollback_publication_and_revocation() {
+    use self::management_streams::{Stream, account_snapshot};
+    use emp_modules::Module;
+    let directory = emp_test_support::fixture_dir().unwrap();
+    let digest = install_panel_fixture(directory.path(), Module::Gateway, "const fixture = true;");
+    std::fs::write(
+        directory.path().join("state/modules/modules.json"),
+        json!({
+            "gateway":{"enabled":false,"versions":{},
+                "artifact":{"digest":"f".repeat(64),"version":"9.0.0"},
+                "previous":{"digest":digest,"version":Module::Gateway.version()}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    Fixture::with_directory(directory).run_wire(async |fixture, address| {
+        let port = fixture.port();
+        let session = fixture.session();
+        let wire = request(port, "GET", "/api/accounts/events", &[&session], b"");
+        let mut stream = Stream::open(address, &wire, "no-store").await;
+        account_snapshot(&mut stream).await;
+        for (action, enabled) in [("enable", true), ("disable", false), ("enable", true)] {
+            let input = json!({"id":"gateway","action":action}).to_string();
+            let wire = json_request(port, "/api/modules", &[&session], input.as_bytes());
+            let reply = assert_wire(address, &wire, false, 200).await;
+            let body = json_body(&reply);
+            let gateway = body["modules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == "gateway")
+                .unwrap();
+            assert_eq!(gateway["active"], enabled);
+            if enabled {
+                assert_eq!(gateway["error"], "module_update_rolled_back");
+                assert_eq!(gateway["ui"]["panel"]["digest"], digest);
+            } else {
+                assert!(gateway["ui"]["panel"].is_null());
+            }
+            assert_eq!(
+                stream.next(wire_timeout().duration()).await.as_deref(),
+                Some("event: modules-updated\ndata: {}\n\n")
+            );
+        }
+        stream.stop_at_chunk_boundary().await;
+    });
+}

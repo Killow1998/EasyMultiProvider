@@ -57,6 +57,8 @@ pub(crate) fn asset_reply(path: &str) -> Option<HttpReply> {
         "/assets/quota-history.js" => include_bytes!("../web/quota-history.js"),
         "/assets/quota-display.js" => include_bytes!("../web/quota-display.js"),
         "/assets/copy-modules.js" => include_bytes!("../web/copy-modules.js"),
+        "/assets/module-panel.js" => include_bytes!("../web/module-panel.js"),
+        "/assets/legacy-v2/panel.js" => include_bytes!("../web/legacy-v2/panel.js"),
         "/assets/module-settings.js" => include_bytes!("../web/module-settings.js"),
         "/assets/settings.js" => include_bytes!("../web/settings.js"),
         "/assets/collaboration-comparison.js" => {

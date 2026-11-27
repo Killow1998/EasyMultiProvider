@@ -110,7 +110,7 @@ impl AccountWrite {
                 .map(|()| json!({"status":"ok"}))
                 .map_err(|error| JsonReply::error(400, &error, None)),
             Self::EditConfiguration(body) => {
-                return match settings::update(id, state, &Value::Object(body)) {
+                return match settings::update(id, state, |_| Ok(Value::Object(body))) {
                     Ok(()) => super::catalog::read_configuration(state),
                     Err(ChangeError::Invalid(message)) => JsonReply::error(400, &message, None),
                     Err(ChangeError::Conflict(message)) => JsonReply::error(409, &message, None),

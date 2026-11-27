@@ -1,14 +1,6 @@
 use emp_modules::Module;
 use serde::Serialize;
-
-#[derive(Serialize)]
-pub(super) struct Entry {
-    copy_key: &'static str,
-    icon: &'static str,
-    toolbar: Option<Toolbar>,
-    factory: Option<&'static str>,
-    model_editor: bool,
-}
+use serde_json::{Value, json};
 
 #[derive(Serialize)]
 struct Toolbar {
@@ -18,7 +10,7 @@ struct Toolbar {
     icon: &'static str,
 }
 
-pub(super) fn entry(module: Module, v3: bool, has_panel: bool) -> Entry {
+pub(crate) fn entry(module: Module, panel: Option<Value>) -> Value {
     let (copy_key, icon, toolbar, factory) = match module {
         Module::Decision => (
             "modules.decision_api",
@@ -66,12 +58,22 @@ pub(super) fn entry(module: Module, v3: bool, has_panel: bool) -> Entry {
             Some("createAeroSettings"),
         ),
     };
-    Entry {
-        copy_key,
-        icon,
-        toolbar: toolbar
-            .filter(|_| !v3 || matches!(module, Module::Team | Module::Aero) && has_panel),
-        factory: factory.filter(|_| !v3 || has_panel),
-        model_editor: module == Module::Aero && (!v3 || has_panel),
-    }
+    let descriptor = panel.as_ref().unwrap_or(&Value::Null);
+    let legacy = descriptor["format"] == "api2";
+    let toolbar = if legacy {
+        json!(toolbar)
+    } else if let Some(slot) = descriptor["toolbar"].as_str() {
+        let mut entry = toolbar.map_or_else(
+            || json!({"id":format!("{}_open",module.id()),"label":copy_key,"icon":icon}),
+            |entry| json!(entry),
+        );
+        entry["slot"] = json!(slot);
+        entry
+    } else {
+        Value::Null
+    };
+    let factory = factory.filter(|_| legacy);
+    let model_editor = descriptor["catalog_edit"] == true;
+    json!({"copy_key":copy_key,"icon":icon,"toolbar":toolbar,"factory":factory,
+        "panel":panel,"model_editor":model_editor})
 }

@@ -12,7 +12,7 @@ use serde_json::Value;
 pub(crate) fn update(
     request_id: Option<&str>,
     state: &ServerState,
-    incoming: &Value,
+    incoming: impl FnOnce(&Value) -> Result<Value, ChangeError>,
 ) -> Result<(), ChangeError> {
     crate::services::observation::operation::observe(
         &state.backend.diagnostics,
@@ -33,7 +33,7 @@ pub(crate) fn update(
             let mut operation = Some(lock_operation()?);
             let current = edit()?;
             let active = registry.get(AERO_ID);
-            let mut ordinary = incoming.clone();
+            let mut ordinary = incoming(&current)?;
             let normalize = active.as_ref().and_then(|module| {
                 let section = module.settings?;
                 let proposed = ordinary.as_object_mut()?.remove(section.key())?;

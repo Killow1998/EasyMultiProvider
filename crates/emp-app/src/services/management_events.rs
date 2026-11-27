@@ -9,6 +9,7 @@ pub(crate) enum Change {
     Activity,
     Usage,
     Integration,
+    Modules,
     Quit,
 }
 
@@ -18,6 +19,7 @@ struct Revisions {
     activity: u64,
     usage: u64,
     integration: u64,
+    modules: u64,
     quit: u64,
 }
 
@@ -38,6 +40,7 @@ pub(crate) struct Changes {
     pub(crate) activity: bool,
     pub(crate) usage: bool,
     pub(crate) integration: bool,
+    pub(crate) modules: bool,
     pub(crate) quit: bool,
 }
 
@@ -45,6 +48,7 @@ pub(crate) struct Subscription {
     feed: std::sync::Arc<ManagementEvents>,
     state: watch::Receiver<State>,
     observed: Option<Revisions>,
+    initial_modules: u64,
 }
 
 impl ManagementEvents {
@@ -60,6 +64,7 @@ impl ManagementEvents {
                 Change::Activity => &mut state.revisions.activity,
                 Change::Usage => &mut state.revisions.usage,
                 Change::Integration => &mut state.revisions.integration,
+                Change::Modules => &mut state.revisions.modules,
                 Change::Quit => &mut state.revisions.quit,
             };
             *revision = revision.wrapping_add(1);
@@ -73,9 +78,12 @@ impl ManagementEvents {
                 (count < SUBSCRIBER_LIMIT).then_some(count + 1)
             })
             .ok()?;
+        let state = self.state.subscribe();
+        let initial_modules = state.borrow().revisions.modules;
         Some(Subscription {
             feed: self.clone(),
-            state: self.state.subscribe(),
+            state,
+            initial_modules,
             observed: None,
         })
     }
@@ -107,6 +115,7 @@ impl Subscription {
             return None;
         }
         let current = state.revisions;
+        let modules = observed.map_or(self.initial_modules, |old| old.modules);
         let changes = Changes {
             quit,
             quota: self.observed.is_none_or(|old| old.quota != current.quota),
@@ -114,6 +123,7 @@ impl Subscription {
                 .observed
                 .is_none_or(|old| old.activity != current.activity),
             usage: self.observed.is_none_or(|old| old.usage != current.usage),
+            modules: modules != current.modules,
             integration: self
                 .observed
                 .is_none_or(|old| old.integration != current.integration),

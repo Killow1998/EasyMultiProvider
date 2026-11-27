@@ -549,3 +549,5 @@ input::-webkit-outer-spin-button,input::-webkit-inner-spin-button{-webkit-appear
 @media(max-width:640px){#emp_version,#codex_version{display:none}}
 /* Native checkboxes, radios and ranges follow the EMP accent instead of the system theme colour. */
 html{accent-color:var(--accent)}
+
+emp-module-panel { display: contents; }

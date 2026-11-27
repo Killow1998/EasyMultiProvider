@@ -128,6 +128,7 @@
 <script src="/assets/quota-display.js"></script>
 <script src="/assets/context-help.js"></script><script src="/assets/settings.js"></script><script src="/assets/copy-modules.js"></script><script src="/assets/module-settings.js"></script>
 <script src="/assets/collaboration-comparison.js"></script>
+<script src="/assets/module-panel.js"></script><script src="/assets/legacy-v2/panel.js"></script>
 <script src="/assets/routing-settings.js"></script>
 <script src="/assets/ultra-settings.js"></script>
 <script src="/assets/copy-login.js"></script>
@@ -162,7 +163,8 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;',
 const management = createManagementClient({tr, fetch: (...args) => fetch(...args), storage:() => localStorage, window});
 const {request:api, fetch:managementFetch, establish:establishSession, errorText:upstreamErrorText} = management;
 const managementEvents = createManagementEvents({management,isRunning:()=>!management.isStopped(),onEvent:(type,data)=>processManagementEvent(type,data),
-  onStart:()=>{updateActivityDots();rescheduleActivityExpiry();void accountDetails.refresh();},onDisconnect:clearActivityConfidence});
+  onStart:()=>{updateActivityDots();rescheduleActivityExpiry();void accountDetails.refresh();},
+  onConnect:()=>{void moduleSettings.refresh().catch(() => {});},onDisconnect:clearActivityConfidence});
 const quotaDisplay = createQuotaDisplay({read:storedPreference, save:savePreference});
 const contextHelp = createContextHelp({getState:() => state, tr});
 const catalogDisplay=createCatalogDisplay({getState:()=>state,$,tr,t,esc,api,notice,cloneState,persistState,syncSavedCatalog,openModal,closeModal,activityIndicatorHtml,updateActivityDots,
@@ -173,28 +175,12 @@ const ultraSettings = createUltraSettings({getState:() => state, cloneState, per
 const nativeLogin = createNativeLogin({getState:selectableServiceState,onImported:refreshImportedAccounts});
 const tutorials = createTutorials({openModal,$,tr,esc,api,getLanguage:() => language});
 const moduleSettings = createModuleSettings({api,openModal,notice,$,esc,tr,icon:uiIcon,getLanguage:() => language,onChange:renderModuleEntries,
-  openMountedPanel:openTeamWorkspace,
-  panelContext:() => ({api,notice,getState:() => state,cloneState,persistState,openModal,$,esc,tr,help:shadowHelp,modelName:modelDisplayName,
-    openGateway:settings.openDecisionConnection,addService:openServiceChooser}),
-  onTeamRemoved:refreshImportedAccounts});
-let teamWorkspace, teamPanelRevision;
-async function getTeamWorkspace() {
-  const revision = await moduleSettings.loadPanel('team');
-  if (!teamWorkspace || teamPanelRevision !== revision) {
-    teamWorkspace?.stopInvite(); teamWorkspace?.dispose?.();
-    teamPanelRevision = revision;
-    teamWorkspace = createTeamWorkspace({api,openModal,notice,$,esc,tr,weeklyBudget:true,memberRemoval:true,getState:() => state,onChange:() => {void moduleSettings.refresh().catch(() => {});},onSync:refreshImportedAccounts});
-  }
-  return teamWorkspace;
-}
-async function openTeamWorkspace(back) {
-  const workspace = await getTeamWorkspace();
-  await workspace.refresh();
-  workspace.open(back);
-}
+  openPanel:openModulePanel, onTeamRemoved:refreshImportedAccounts});
+const currentPanelRow = row => modulePanelKey(row) === modulePanelKey(moduleSettings.rowFor(row.id));
+const legacyPanels = createLegacyModulePanels({current:currentPanelRow, show:showLegacyModulePanel,
+  teamOwner:() => modulePanel?.row.id === 'team' ? modulePanel.owner : null});
 const settings = createSettings({api, notice, modules:moduleSettings, quotaDisplay, getState:() => state, cloneState, persistState, openModal, $, esc, t, tr, help:shadowHelp, contextHelp, openAppIcon:back=>appIcon.open(back), presentationOptions:quotaChoice => presentationSettingsHtml(quotaChoice), collaborationHelp:collaborationComparison});
 const {open:openSettings, toggle:toggleSetting} = settings;
-const openAggregates = back => moduleSettings.openOptions('aggregate', back);
 function selectableServiceState() {
   return {...state, accounts:(state.accounts || []).filter(account => !(account.team_shared && account.duplicate))};
 }
@@ -381,6 +367,7 @@ function movePresentation(oldRoute, newRoute, target = state) {
 }
 
 function renderModuleEntries(changed) {
+  syncModulePanel();
   moduleSettings.renderEntries();
   $('shadow_migration_open').hidden = !moduleSettings.migrationAllowed();
   bootTeamWorkspace();
@@ -390,13 +377,17 @@ function renderModuleEntries(changed) {
 }
 // A joined EMP shows EMPT and, for administrators, raises join requests in the island without the
 // team panel being open. One status read on startup; the module keeps itself current afterwards.
-let teamBooted = false;
+let teamBooted;
 function bootTeamWorkspace() {
-  if (!moduleSettings.active('team')) { teamBooted = false; teamWorkspace?.dispose?.(); setLogoWord('EMP'); tutorials.setTeam(false); return; }
-  if (teamBooted) return;
-  teamBooted = true;
+  const row = moduleSettings.rowFor('team');
+  const key = row?.ui.panel?.format === 'api2' ? modulePanelKey(row) : null;
+  if (!key) { teamBooted = null; legacyPanels.disposeTeam(); setLogoWord('EMP'); tutorials.setTeam(false); return; }
+  if (teamBooted === key) return;
+  teamBooted = key;
   void refreshTeamNotices();
-  getTeamWorkspace().then(workspace => workspace.refresh()).catch(() => { teamBooted = false; });
+  legacyPanels.getTeam(row).then(workspace => workspace.refresh()).catch(() => {
+    if (teamBooted === key) teamBooted = null;
+  });
 }
 
 function fill() {
@@ -911,6 +902,7 @@ function quotaMetersHtml(account, busy = false, animate = false) {
 function accountQuotaSignature(account) { return JSON.stringify(account?.quota || null); }
 function processManagementEvent(eventType, data) {
   if (eventType === 'emp-exiting') { finishQuit(); return; }
+  if (eventType === 'modules-updated') { void moduleSettings.refresh().catch(() => {}); return; }
   if (document.visibilityState === 'hidden') return;
   if (eventType === 'quota-updated') requestQuotaSync();
   else if (eventType === 'usage-updated') {
@@ -1124,8 +1116,104 @@ async function testModelAudio(id) {
   } catch (error) { notice(tr("core.audio_test_did_not_succeed") + upstreamErrorText(error), true); return false; }
 }
 
+let modulePanel, panelConfigurationRefresh = Promise.resolve();
+function refreshPanelConfiguration() {
+  const refresh = panelConfigurationRefresh.then(async () => {
+    state = await api('/api/config');
+    fill();
+    void syncSavedCatalog();
+    return state;
+  });
+  panelConfigurationRefresh = refresh.catch(() => {});
+  return refresh;
+}
+function legacyPanelElement(id) {
+  return id === 'modal_body' && modulePanel?.row.ui.panel.format === 'api2' ? modulePanel.owner : $(id);
+}
+function showLegacyModulePanel(owner, ...args) {
+  if (!owner) return;
+  if (!owner.isConnected) {
+    disposeModulePanel();
+    modulePanel = owner.legacyView;
+  }
+  const [title, body, label, submit, service, navigation] = args;
+  openModal(title, body, label, submit, service, navigation, owner);
+}
+function disposeModulePanel() {
+  const previous = modulePanel;
+  modulePanel = null;
+  if (!previous) return;
+  try { previous.owner.dispose(); }
+  finally { previous.owner.remove(); }
+}
+function panelAvailable(row, use) {
+  return row?.ui.panel && (use === 'settings' ? row.ui.panel.settings
+    : use === 'toolbar' ? row.ui.toolbar : row.ui.model_editor);
+}
+function syncModulePanel() {
+  if (!modulePanel) return;
+  const {owner, row, use, back, data} = modulePanel;
+  const next = moduleSettings.rowFor(row.id);
+  if (!panelAvailable(next, use)) { disposeModulePanel(); (back || closeModal)(); return; }
+  if (!currentPanelRow(row)) {
+    void openModulePanel(next, use, back, data);
+  } else if (row.ui.panel.format === 'esm') {
+    owner.update(panelProps(row, data));
+  }
+}
+function panelProps(row, data) {
+  return {...data, language, settings:row.ui.panel.requests.some(request => request.kind === 'settings.read')
+    ? structuredClone(projectPanelSettings(row.id, state)) : undefined};
+}
+async function openModulePanel(row, use, back, data = {}) {
+  if (!panelAvailable(row, use)) throw new Error(tr('modules.module_unavailable'));
+  disposeModulePanel();
+  const owner = document.createElement('emp-module-panel');
+  const reopen = () => {
+    const next = moduleSettings.rowFor(row.id);
+    if (panelAvailable(next, use)) void openModulePanel(next, use, back, data);
+  };
+  const title = tr(row.ui.copy_key);
+  modulePanel = {owner, row, use, back, data};
+  if (row.ui.panel.format === 'api2') owner.legacyView = modulePanel;
+  openModal(title, '', '', null, null, {back, reopen}, owner);
+  const error = cause => { if (modulePanel?.owner === owner) $('modal_status').textContent = cause.message; };
+  try {
+    await owner.open(row, row.ui.panel.format === 'esm' ? panelProps(row, data) : data, {
+      api, back, error, legacy:legacyPanels, current:currentPanelRow,
+      view(view, emit) {
+        $('modal_title').textContent = view.title || title;
+        setModalSubmit(view.submitLabel, view.submitLabel ? () => emit('emp-panel-submit') : null, view.tone);
+        const leave = () => { if (emit('emp-panel-back')) (back || closeModal)(); };
+        const hasBack = Boolean(view.back || back);
+        modalNavigation.back = hasBack ? leave : null;
+        $('modal_back').hidden = !modalNavigation.back;
+        $('modal_back').onclick = modalNavigation.back;
+        $('modal_close').hidden = Boolean(modalNavigation.back);
+      },
+      navigate(destination, options, current) {
+        const returnToPanel = () => {
+          if (currentPanelRow(row)) reopen();
+        };
+        switch (destination) {
+          case 'services.add': return openServiceChooser({back:returnToPanel, done:returnToPanel});
+          case 'decision.connection': return settings.openDecisionConnection(returnToPanel, current);
+          case 'module.settings': return moduleSettings.openOptions(options.module, returnToPanel);
+          default: throw new TypeError('Unsupported panel destination');
+        }
+      },
+      settingsSaved:refreshPanelConfiguration,
+      async managementWritten(operation) {
+        if (['team.sync', 'team.logout', 'team.handover'].includes(operation)) await refreshImportedAccounts();
+      },
+      showNotice:(...args) => notifications.show(...args),
+      withdrawNotice:id => notifications.withdraw(id)
+    });
+  } catch (cause) { error(cause); }
+}
+
 function stopModalFeatures() {
-  teamWorkspace?.stopInvite();
+  legacyPanels.stopInvite();
   statistics.stop();
   callReports.stop(); usageReport.stop(); accountDetails.stop(); providerModelSettings.stop(); modelEditor.stop(); services.stop(); nativeLogin.stop();
   stopDiagnostics(); stopUpdatePoll(); quotaHistory.stop(); subscriptionSettings.stop();
@@ -1138,9 +1226,10 @@ function restoreServiceModal(context, navigation) {
   return active === 'edit' ? editProvider(id, navigation) : openProviderDetails(id, navigation);
 }
 let modalOpener = null;
-function openModal(title, body, submitLabel, submit, serviceContext = null, navigation = {}) {
+function openModal(title, body, submitLabel, submit, serviceContext = null, navigation = {}, panel = null) {
   if ($('modal_backdrop').classList.contains('hidden')) modalOpener = document.activeElement;
   const back = navigation.back;
+  if (modulePanel?.owner !== panel) disposeModulePanel();
   stopModalFeatures();
   modalNavigation = {back, reopen:navigation.reopen, done:navigation.done, service:serviceContext};
   if (serviceContext) modalNavigation.reopen = () => restoreServiceModal(serviceContext, {back});
@@ -1154,13 +1243,22 @@ function openModal(title, body, submitLabel, submit, serviceContext = null, navi
   help.hidden = !navigation.help;
   help.innerHTML = navigation.help ? shadowHelp(navigation.help) : '';
   $('modal_title').textContent = title;
-  $('modal_body').innerHTML = body;
+  const modalBody = $('modal_body');
+  if (panel) {
+    panel.innerHTML = body;
+    if (panel.parentNode !== modalBody) modalBody.replaceChildren(panel);
+  } else modalBody.innerHTML = body;
   services.mount(serviceContext);
   $('modal_body').scrollTop = 0;
   $('modal_status').textContent = '';
+  setModalSubmit(submitLabel, submit, navigation.tone);
+  $('modal_backdrop').classList.remove('hidden');
+  (back ? backButton : closeButton).focus({preventScroll:true});
+}
+function setModalSubmit(submitLabel, submit, tone) {
   const button = $('modal_submit'), label = submitLabel || tr("core.confirm");
   button.textContent = label; button.style.display = submit ? 'inline-block' : 'none'; button.disabled = false;
-  button.classList.toggle('danger', navigation.tone === 'danger');
+  button.classList.toggle('danger', tone === 'danger');
   const handler = async () => {
     button.disabled = true; button.textContent = tr("core.working"); $('modal_status').textContent = '';
     try { await submit(); } catch (error) { if (button.onclick === handler) $('modal_status').textContent = error.message; }
@@ -1170,10 +1268,8 @@ function openModal(title, body, submitLabel, submit, serviceContext = null, navi
     }
   };
   button.onclick = submit ? handler : null;
-  $('modal_backdrop').classList.remove('hidden');
-  (back ? backButton : closeButton).focus({preventScroll:true});
 }
-function closeModal() { migration.stop(); servicePresentation.hide(); stopModalFeatures(); modalNavigation = {}; $('modal_back').onclick = null; $('modal_back').hidden = true; $('modal_backdrop').classList.add('hidden'); services.mount(null); $('modal_body').innerHTML = ''; $('modal_status').textContent = ''; $('modal_submit').onclick = null; if(modalOpener?.isConnected)modalOpener.focus({preventScroll:true}); modalOpener=null; }
+function closeModal() { disposeModulePanel(); migration.stop(); servicePresentation.hide(); stopModalFeatures(); modalNavigation = {}; $('modal_back').onclick = null; $('modal_back').hidden = true; $('modal_backdrop').classList.add('hidden'); services.mount(null); $('modal_body').innerHTML = ''; $('modal_status').textContent = ''; $('modal_submit').onclick = null; if(modalOpener?.isConnected)modalOpener.focus({preventScroll:true}); modalOpener=null; }
 
 const updates=createUpdates({api,$,tr,t,esc,openModal,notice,getLanguage:()=>language,releaseHistoryText,showNotes:renderReleaseNotes,visible:()=>document.visibilityState!=='hidden',openLink:url=>window.open(url,'_blank','noopener'),copyText:text=>navigator.clipboard.writeText(text),isPreview:()=>Boolean(window.EMP_PREVIEW),reload:()=>window.location.reload()});
 const {open:openUpdate,stop:stopUpdatePoll,request:requestUpdate,render:renderUpdate,hint:renderUpdateHint,checkHint:checkUpdateHint,openRelease:openLatestRelease,copyCommands:copyLinuxMigrationCommands}=updates;
@@ -1256,12 +1352,21 @@ function handleDynamicUiChange(event) {
   const element = dynamicActionElement(event.target);
   if (element?.dataset.uiAction === 'period-edit') runDynamicUiAction(element);
 }
+function focusableModalControls(root) {
+  return [...root.querySelectorAll('*')].flatMap(node => {
+    const visible = node.matches('button,input,select,textarea,a[href],[tabindex]')
+      && !node.disabled && node.tabIndex >= 0 && node.getClientRects().length;
+    return [...(visible ? [node] : []), ...(node.shadowRoot ? focusableModalControls(node.shadowRoot) : [])];
+  });
+}
 function handleModalKeydown(event) {
   if (event.defaultPrevented || notifications.isOpen()) return;
   if (event.key === 'Tab' && !$('modal_backdrop').classList.contains('hidden')) {
-    const controls=[...$('modal_backdrop').querySelectorAll('button,input,select,textarea,a[href],[tabindex]')].filter(node=>!node.disabled && node.tabIndex>=0 && node.getClientRects().length);
+    const modal = $('modal_backdrop'), controls = focusableModalControls(modal);
+    let focused = document.activeElement;
+    while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
     const first=controls[0],last=controls.at(-1);
-    if (!$('modal_backdrop').contains(document.activeElement) || (event.shiftKey ? document.activeElement===first : document.activeElement===last)) {
+    if (!modal.contains(document.activeElement) || (event.shiftKey ? focused===first : focused===last)) {
       event.preventDefault(); (event.shiftKey ? last : first)?.focus();
     }
   }
@@ -1274,14 +1379,14 @@ document.addEventListener('click', handleDynamicUiClick);
 document.addEventListener('change', handleDynamicUiChange);
 document.addEventListener('keydown', handleModalKeydown);
 
-document.addEventListener('visibilitychange', () => { if (!management.isStopped() && document.visibilityState === 'visible') { managementEvents.start(); requestQuotaSync(); void checkUpdateHint(); void moduleSettings.checkHint(); } });
+document.addEventListener('visibilitychange', () => { if (!management.isStopped() && document.visibilityState === 'visible') { managementEvents.start(); requestQuotaSync(); void checkUpdateHint(); void moduleSettings.refresh().then(moduleSettings.checkHint).catch(() => {}); } });
 if (window.addEventListener) {
   window.addEventListener('focus', () => { if (!management.isStopped() && management.isSignedIn()) void integrationUpdated(); });
   window.addEventListener('storage', event => {
     if (!management.isStopped() && management.receiveStorageEvent(event) && document.visibilityState !== 'hidden') managementEvents.start();
   });
-  window.addEventListener('pagehide', () => managementEvents.stop());
-  window.addEventListener('pageshow', () => { if (!management.isStopped()) managementEvents.start(); });
+  window.addEventListener('pagehide', () => { managementEvents.stop(); if (modulePanel) closeModal(); });
+  window.addEventListener('pageshow', () => { if (!management.isStopped() && management.isSignedIn()) { managementEvents.start(); void moduleSettings.refresh().catch(() => {}); } });
 }
 </script>
 <script src="/assets/presentation.js"></script>

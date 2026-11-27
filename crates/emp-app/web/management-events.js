@@ -1,10 +1,11 @@
-function createManagementEvents({management,isRunning,onEvent,onStart,onDisconnect}) {
+function createManagementEvents({management,isRunning,onEvent,onStart,onConnect = () => {},onDisconnect}) {
   let quotaEventsController = null, quotaEventsConnected = false;
   let leading = false;
   const snapshots = new Map();
   let channel = typeof navigator !== 'undefined' && navigator.locks && typeof BroadcastChannel === 'function'
     ? new BroadcastChannel('emp-management-events') : null;
   function connection(connected) {
+    if (connected && !quotaEventsConnected) onConnect();
     quotaEventsConnected = connected;
     if (leading) channel?.postMessage(['$connected', connected ? '1' : '0']);
     if (!connected) onDisconnect();

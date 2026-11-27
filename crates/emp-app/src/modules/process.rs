@@ -60,7 +60,7 @@ pub struct ValidatedManifest {
 
 impl ValidatedManifest {
     fn validate(manifest: ModuleManifest) -> Result<Self, Vec<ManifestError>> {
-        manifest.validate(HOST_API_V3)?;
+        manifest.validate_for_activation(HOST_API_V3)?;
         let contributions = manifest
             .contributions
             .into_iter()
@@ -100,15 +100,8 @@ impl ValidatedManifest {
                     Contribution::SettingsSection { section } => {
                         Contribution::SettingsSection { section }
                     }
-                    Contribution::Panel {
-                        id,
-                        entry,
-                        revision,
-                    } => Contribution::Panel {
-                        id,
-                        entry,
-                        revision,
-                    },
+                    Contribution::Panel { .. } => unreachable!("validated ESM panel"),
+                    Contribution::EsmPanel(panel) => Contribution::EsmPanel(panel),
                 })
             })
             .collect::<Result<_, Vec<ManifestError>>>()?;

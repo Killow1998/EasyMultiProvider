@@ -74,7 +74,7 @@ impl ActiveWorker {
         })
     }
 
-    pub(super) fn panel(&self, revision: Option<&str>) -> Option<String> {
+    pub(crate) fn panel(&self, revision: Option<&str>) -> Option<String> {
         if revision.is_some_and(|revision| revision != self.artifact.digest) {
             return None;
         }

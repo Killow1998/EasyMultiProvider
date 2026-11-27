@@ -39,6 +39,9 @@ fn change_frame(changes: Changes, state: &ServerState) -> Vec<u8> {
     if changes.integration {
         frame.extend_from_slice(b"event: integration-updated\ndata: {}\n\n");
     }
+    if changes.modules {
+        frame.extend_from_slice(b"event: modules-updated\ndata: {}\n\n");
+    }
     if changes.activity {
         let snapshot = state
             .backend

@@ -251,6 +251,7 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
     assert_eq!(aero["active_version"], "3.1.0");
     assert_eq!(aero["ui"]["icon"], "module-aero");
     assert_eq!(aero["ui"]["copy_key"], "modules.aero");
+    assert!(aero["ui"]["panel"].is_null());
     assert!(aero["ui"]["toolbar"].is_null());
     assert!(aero["ui"]["factory"].is_null());
     assert_eq!(aero["ui"]["model_editor"], false);

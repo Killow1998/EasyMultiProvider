@@ -149,13 +149,14 @@ for (const action of ['disable', 'uninstall']) {
     expect(decisionUpstreams.map((upstream, index) => upstream.requests.slice(sent[index]))).toEqual([[], []]);
   });
 
-  test.fixme(`U06 另一标签页${label}后旧 Decision 控件不产生请求（阶段 5b）`, async ({ page, context, moduleEmpFactory, moduleRelease, decisionUpstreams }) => {
+  test(`U06 另一标签页${label}后旧 Decision 控件不产生请求`, async ({ page, context, moduleEmpFactory, moduleRelease, decisionUpstreams }) => {
     const { refresh } = await retireDecisionInOtherTab({ page, context, moduleEmpFactory, moduleRelease, decisionUpstreams }, action);
     const requests = [], errors = [];
     page.on('request', request => {
       if (new URL(request.url()).pathname.startsWith('/api/decisions/')) requests.push(request.url());
     });
     page.on('pageerror', error => errors.push(error.message));
+    await expect(refresh).toHaveCount(0);
     if (await refresh.count()) await refresh.evaluate(button => button.click());
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
     expect(requests).toEqual([]);
@@ -252,3 +253,22 @@ test('U06 Team 加入、管理员审核入口与成员同步获批共享订阅',
     await memberPage.close();
   }
 });
+
+for (const [id, name, control] of [
+  ['gateway', 'Device Gateway', 'Device connections'],
+  ['aggregate', 'Aggregate Routing', 'Add aggregate route'],
+]) {
+  test(`U06 ${name} opens through the API2 adapter`, async ({page, moduleEmpFactory, moduleRelease}) => {
+    const emp = await moduleEmpFactory();
+    await emp.login(page);
+    await openModules(page);
+    await changeModule(page, id, name, 'install');
+    await expectModule(emp, moduleRelease.modules.get(id), {installed:true, enabled:true});
+    await moduleActions(page, name).getByRole('button', {name:`Configure ${name}`, exact:true}).click();
+    const panel = dialog(page).locator('emp-module-panel');
+    await expect(panel.getByRole('button', {name:control, exact:true})).toBeVisible();
+    expect(await panel.evaluate(node => node.shadowRoot)).toBeNull();
+    await dialog(page).getByRole('button', {name:'Back to previous dialog', exact:true}).click();
+    await expect(dialog(page)).toHaveAccessibleName('Modules');
+  });
+}

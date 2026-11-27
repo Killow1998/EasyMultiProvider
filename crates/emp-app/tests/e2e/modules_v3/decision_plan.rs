@@ -462,9 +462,64 @@ fn decision_panel_uses_the_active_worker_reply() {
     ] {
         let workspace = workspace(&first, &second, "second", true);
         let emp = launch(&workspace, Some(mode));
-        let reply = emp.get("/assets/module-decision.js");
+        let panel = super::status(&emp, "decision")["ui"]["panel"].clone();
+        assert_eq!(panel["format"], "esm");
+        let asset = panel["url"].as_str().unwrap();
+        let reply = emp.get(asset);
         assert_eq!(reply.status, status, "{mode}: {}", reply.text());
         assert_eq!(reply.body, body.as_bytes(), "{mode}");
+        if status == 200 {
+            assert_eq!(
+                reply.header("Content-Type"),
+                Some("text/javascript; charset=utf-8")
+            );
+            assert_eq!(reply.header("Cache-Control"), Some("no-store"));
+            for stale in [
+                asset.replace(panel["digest"].as_str().unwrap(), "old-digest"),
+                asset.replace(
+                    &format!("revision={}", panel["revision"].as_str().unwrap()),
+                    "revision=old",
+                ),
+                asset.replace("panel=settings", "panel=old"),
+                "/assets/module-decision.js".into(),
+            ] {
+                assert_eq!(emp.get(&stale).status, 404, "{stale}");
+            }
+            assert_eq!(
+                http(
+                    emp.port,
+                    "GET",
+                    asset,
+                    &[("Origin", "http://foreign.invalid")],
+                    b""
+                )
+                .status,
+                404
+            );
+            change(&emp, "decision", "disable", 200);
+            assert!(super::status(&emp, "decision")["ui"]["panel"].is_null());
+            assert_eq!(emp.get(asset).status, 404);
+        }
+        emp.stop();
+    }
+}
+
+#[test]
+fn api3_handshake_rejects_classic_and_missing_panel_format() {
+    for mode in ["decision-classic-panel", "decision-legacy-panel"] {
+        let workspace = Workspace::new();
+        let artifact = v3(&workspace, "decision", mode);
+        save(
+            &workspace,
+            &json!({"decision":install(None, Some(&artifact))}),
+        );
+        let side = sideband();
+        let emp = start(&workspace, &side, None, None);
+        let _started = Observation::next(&side, &deadline());
+        let row = status(&emp, "decision");
+        assert_eq!(row["installed_version"], artifact["version"]);
+        assert_eq!(row["active"], false, "{mode}: {row}");
+        assert!(row["ui"]["panel"].is_null());
         emp.stop();
     }
 }

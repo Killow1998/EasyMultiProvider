@@ -172,7 +172,7 @@ impl Modules {
                     .or(rolled_back.then_some(MODULE_UPDATE_ROLLED_BACK));
                 json!({
                     "id":module,
-                    "ui":legacy_runtime(module.id()).panel_entry(v3, runtime.has_panel),
+                    "ui":runtime.ui,
                     "version":module.version(),
                     "installed_version":installed_version,
                     "active_version": artifact.map(|artifact| &artifact.version),

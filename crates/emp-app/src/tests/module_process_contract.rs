@@ -59,6 +59,40 @@ fn sideband() -> std::net::TcpStream {
         .unwrap()
 }
 
+struct HeadlessTeamOutput {
+    output: File,
+    frame: Vec<u8>,
+}
+
+impl Write for HeadlessTeamOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.frame.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let frame = std::mem::take(&mut self.frame);
+        if frame.is_empty() {
+            return self.output.flush();
+        }
+        let boundary = frame
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap();
+        let mut message: Value = serde_json::from_slice(&frame[boundary + 4..]).unwrap();
+        if let Some(contributions) = message
+            .pointer_mut("/result/manifest/contributions")
+            .and_then(Value::as_array_mut)
+        {
+            contributions.retain(|entry| entry["type"] != "panel");
+            let body = message.to_string();
+            write!(self.output, "Content-Length: {}\r\n\r\n{body}", body.len())?;
+        } else {
+            self.output.write_all(&frame)?;
+        }
+        self.output.flush()
+    }
+}
+
 #[test]
 fn module_fixture() {
     let Ok(mode) = std::env::var(CHILD_MODE) else {
@@ -129,7 +163,14 @@ fn module_fixture() {
         return;
     }
     if mode == "team-api3" {
-        emp_mod_team_api3::run(BufReader::new(io::stdin()), output).unwrap();
+        emp_mod_team_api3::run(
+            BufReader::new(io::stdin()),
+            HeadlessTeamOutput {
+                output,
+                frame: Vec::new(),
+            },
+        )
+        .unwrap();
         return;
     }
     if mode == "team-host" {

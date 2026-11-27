@@ -16,14 +16,14 @@ const CALLS: &str = "/api/calls?start=1&end=10";
 const USAGE: &str = "/api/usage?lifetime=%74rue&owner=fixture";
 const ACCEPT: &str = "Accept: text/event-stream";
 
-struct Stream {
+pub(super) struct Stream {
     io: BufReader<TcpStream>,
     headers: BTreeMap<String, String>,
     chunks: SseChunks,
 }
 
 impl Stream {
-    async fn open(address: SocketAddr, wire: &[u8], cache: &str) -> Self {
+    pub(super) async fn open(address: SocketAddr, wire: &[u8], cache: &str) -> Self {
         let RawClient { io, head } = RawClient::request(address, wire).await;
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
         let mut headers = head
@@ -49,7 +49,7 @@ impl Stream {
         }
     }
 
-    async fn next(&mut self, deadline: Duration) -> Option<String> {
+    pub(super) async fn next(&mut self, deadline: Duration) -> Option<String> {
         self.chunks.guard.resume();
         timeout(deadline, async {
             loop {
@@ -80,7 +80,7 @@ impl Stream {
         .expect("SSE event or end of stream before deadline")
     }
 
-    async fn stop_at_chunk_boundary(&mut self) {
+    pub(super) async fn stop_at_chunk_boundary(&mut self) {
         timeout(
             wire_timeout().duration(),
             self.chunks.stop_at_chunk_boundary(&mut self.io),
@@ -103,7 +103,7 @@ fn event(frame: &str) -> (&str, Value) {
     )
 }
 
-async fn account_snapshot(stream: &mut Stream) -> String {
+pub(super) async fn account_snapshot(stream: &mut Stream) -> String {
     assert_eq!(stream.headers["x-accel-buffering"], "no");
     let quota = stream.next(wire_timeout().duration()).await.unwrap();
     let integration = stream.next(wire_timeout().duration()).await.unwrap();

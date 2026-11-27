@@ -1,23 +1,14 @@
 use super::{
     policy::legacy_policy,
     runtime::{LegacyRuntime, V2Handle},
-    ui,
 };
 use crate::{
     app::ServerState,
-    http::request::Request,
-    modules::{
-        registry::{Protocol, Runtime},
-        team_client,
-    },
-    server::http::error::{EntryError, HttpReply, JsonReply},
+    modules::team_client,
+    server::http::error::{EntryError, JsonReply},
 };
-use emp_modules::{
-    Module,
-    manifest::{PanelRead, READ_PANEL},
-};
-use serde_json::{Value, json};
-use std::time::Duration;
+use emp_modules::Module;
+use serde_json::Value;
 
 pub(crate) struct LegacyUrl<'a>(&'a ServerState);
 
@@ -46,50 +37,6 @@ impl LegacyUrl<'_> {
             .ok_or(EntryError::MODULE_DISABLED)
     }
 
-    pub(crate) fn panel(&self, id: &str, request: Request<'_>) -> HttpReply {
-        let module = super::module_by_id(id);
-        let revision = request.target.split_once('?').and_then(|(_, query)| {
-            query
-                .split('&')
-                .find_map(|part| part.strip_prefix("revision="))
-        });
-        let modules = &self.0.backend.modules;
-        let slot = modules.registry.running(module);
-        let source = if slot.protocol == Some(Protocol::V3) {
-            slot.runtime.and_then(|runtime| {
-                if let Some(revision) = revision
-                    && runtime.artifact()?.digest != revision
-                {
-                    return None;
-                }
-                let Runtime::V3(active) = runtime else {
-                    return None;
-                };
-                let panel = active.panels.values().next()?;
-                let input = PanelRead {
-                    entry: panel.entry.clone(),
-                };
-                let reply = active
-                    .connection
-                    .call(READ_PANEL, json!(input), Duration::from_secs(5))
-                    .ok()?;
-                serde_json::from_value::<String>(reply)
-                    .ok()
-                    .filter(|source| !source.is_empty())
-            })
-        } else {
-            modules
-                .v2_in(module, slot)
-                .and_then(|handle| handle.worker()?.panel(revision))
-        };
-        match source {
-            Some(source) => HttpReply::new(200, source.into_bytes())
-                .with_content_type("text/javascript; charset=utf-8")
-                .with_header("Cache-Control", "no-store"),
-            None => HttpReply::new(404, Vec::new()).with_content_type("text/plain"),
-        }
-    }
-
     pub(crate) fn team_read(&self, notices: bool) -> JsonReply {
         if let Some(active) = team_client::active(self.0) {
             let path = if notices {
@@ -113,11 +60,5 @@ impl LegacyUrl<'_> {
             Ok(worker) => legacy_policy(self.0).legacy_team_command(path, body, &worker),
             Err(error) => error.reply(),
         }
-    }
-}
-
-impl super::runtime::LegacyRuntime {
-    pub(crate) fn panel_entry(&self, v3: bool, has_panel: bool) -> impl serde::Serialize {
-        ui::entry(self.0, v3, has_panel)
     }
 }
