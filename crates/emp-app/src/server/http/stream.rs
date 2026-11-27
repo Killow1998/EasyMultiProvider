@@ -5,6 +5,7 @@ use crate::{
         callbacks::{CallbackCancel, OperationRef},
     },
     server::{
+        connection::ForwardCancellation,
         disconnect::{DisconnectMonitor, UpstreamCancel},
         http::error::response_head,
         test_hooks::{ServerHooksHandle, WriteHook},
@@ -155,10 +156,7 @@ impl ResponseWork {
     fn handoff(work: Option<Self>, delivered: bool, publish: impl FnOnce()) {
         match work {
             Some(Self::Delegated(mut call)) => call.finish_with(publish),
-            Some(Self::Backend(mut operation)) => {
-                operation.finish(delivered, |_| {});
-                publish();
-            }
+            Some(Self::Backend(mut operation)) => operation.finish_with(delivered, |_| {}, publish),
             Some(Self::Request(business)) => business.finish_with(publish),
             None => publish(),
         }
@@ -322,12 +320,21 @@ impl<'a> BodyOutput<'a> {
     }
 
     fn finish_output(&mut self, reply: Option<Response>, delivered: bool) -> io::Result<()> {
+        let parent = match &self.work {
+            Some(ResponseWork::Backend(operation)) => Some(operation.parent_signal()),
+            _ => None,
+        };
         let confirmation = self.close(reply, delivered);
-        if std::mem::take(&mut self.frame_pending) {
-            confirmation
+        if std::mem::take(&mut self.frame_pending)
+            && confirmation
                 .expect("queued response frame")
                 .blocking_recv()
-                .ok_or(io::ErrorKind::BrokenPipe)?;
+                .is_none()
+        {
+            if let Some(parent) = parent {
+                parent.cancel(ForwardCancellation::Peer);
+            }
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
         Ok(())
     }

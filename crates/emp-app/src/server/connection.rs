@@ -724,7 +724,9 @@ async fn drive_connection(
                 .0
                 .control
                 .test_hooks
-                .finish_module_operation(|observe| operation.finish(delivered, observe));
+                .finish_module_operation(|observe| {
+                    operation.finish_with(delivered, observe, || {})
+                });
         }
     }
     let upgrade = context

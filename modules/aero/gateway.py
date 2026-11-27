@@ -146,8 +146,6 @@ class EmpBackend:
                     except (ValueError, KeyError, TypeError):
                         pass
                     else:
-                        if path == "/context/materialize" and response.status == 400:
-                            raise AeroError(payload["error"]["message"])
                         if isinstance(code, str) and (
                             code.startswith("workspace_")
                             or code in (
@@ -673,6 +671,7 @@ def handler_for(
                     if cancellation():
                         raise AeroError("request cancelled", 499)
                     previous = store.get(key)
+                    original = body
                     body = expand_continuation(body, previous)
                     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                         if engine.needs_history(body, previous):
@@ -691,7 +690,14 @@ def handler_for(
                                 if cancellation() or self.client_gone():
                                     cancellation.cancel()
                                     return
-                            body["_aero_visible_input"] = history.result()["input"]
+                            visible = history.result()["input"]
+                            if len(json.dumps(
+                                {**original, "_aero_visible_input": visible},
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            ).encode()) > body_limit:
+                                raise AeroError("request body must be 1..67108864 bytes")
+                            body["_aero_visible_input"] = visible
                         if events:
                             streaming = True
                             self.send_response(200)

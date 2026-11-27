@@ -111,6 +111,11 @@ pub(super) async fn child(
     let gate = side.read_u8().await.unwrap();
     match gate {
         b'f' => {}
+        b'g' => return,
+        b'e' => {
+            parent.write_all(b"HTTP/1.1 409 Conflict\r\nConnection: close\r\nX-Aero-History: thread_missing\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            return;
+        }
         b'd' => {
             assert_closed(&mut parent).await;
             side.write_u8(b'x').await.unwrap();
@@ -594,6 +599,154 @@ fn inference_backend_releases_business_at_eof_with_final_write_paused() {
         assert_eq!(tail, b"0\r\n\r\n");
         process.stop().await.unwrap();
     });
+}
+
+#[test]
+fn inference_backend_publishes_buffered_errors_and_eof_under_the_business_handoff() {
+    run(2, async |server, root, _, auth, _| {
+        let (process, listener, _) = start_inference(server, root, true).await;
+        let control = &server.state.lifecycle;
+        let mut business_during_publication = Vec::new();
+        for (gate, status) in [(b'e', 409), (b'g', 503), (b'f', 200)] {
+            let streaming = gate == b'f';
+            let (observed, handoff) = oneshot::channel();
+            let admission = control.admission.clone();
+            let probe = Box::new(move || {
+                observed.send(admission.request_business_count()).unwrap();
+            });
+            let hook = if streaming {
+                &control.test_hooks.on_stream_handoff
+            } else {
+                &control.test_hooks.output_queued
+            };
+            *hook.lock().unwrap() = Some(probe);
+            let body = json!({"model":"fixture/inference","input":"fixture","stream":streaming});
+            let wire = json_request(
+                server.local_addr().port(),
+                RESPONSES,
+                &[auth],
+                body.to_string().as_bytes(),
+            );
+            let mut client = send(server, &wire).await;
+            let mut side = BufReader::new(accept_sideband(&listener).await);
+            read_head(&mut side).await.unwrap();
+            read_head(&mut side).await.unwrap();
+            if streaming {
+                assert_status(&read_head(&mut client).await.unwrap(), 200);
+                assert_stream_bytes(&mut client, b"data:a\n\n").await;
+            }
+            side.write_u8(gate).await.unwrap();
+            business_during_publication.push(handoff.await.unwrap());
+            control.admission.wait_for_business_idle().await;
+            let mut tail = Vec::new();
+            client.read_to_end(&mut tail).await.unwrap();
+            if streaming {
+                assert!(tail.ends_with(b"0\r\n\r\n"));
+            } else {
+                assert_status(&tail, status);
+                let code = if status == 409 {
+                    "history_reconstruction_failed"
+                } else {
+                    "aero_runtime_unavailable"
+                };
+                assert_eq!(json_body(&tail)["error"]["code"], code);
+            }
+        }
+        assert_eq!(
+            business_during_publication,
+            [None, None, None],
+            "drain must wait for publication"
+        );
+        process.stop().await.unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn inference_backend_final_write_failure_cancels_an_admitted_callback() {
+    run(2, async |server, root, upstream, auth, _| {
+        let (process, listener, _) = start_inference(server, root, true).await;
+        let control = &server.state.lifecycle;
+        let (at_eof, eof) = oneshot::channel();
+        *control.test_hooks.on_stream_handoff.lock().unwrap() = Some(Box::new(move || {
+            let _ = at_eof.send(());
+        }));
+        let (writing, resume) = control
+            .test_hooks
+            .pause_response_write(RESPONSES, b"data:z");
+        let (mut client, mut side, credentials) =
+            inference_parent(server, &listener, auth, STREAM).await;
+        let mut callback = credentials.send(RESPONSES, STREAM).await;
+        let mut socket = upstream_stream(upstream).await;
+        assert_status(&read_head(&mut callback).await.unwrap(), 200);
+        side.write_u8(b'f').await.unwrap();
+        writing.await.unwrap();
+        eof.await.unwrap();
+        credentials.reject(&credentials.headers(), 403).await;
+        client.get_mut().set_zero_linger().unwrap();
+        drop(client);
+        let _ = resume.send(());
+        assert_closed(&mut socket).await;
+        settled(server).await;
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn materialization_for_other_backends_does_not_apply_the_aero_replay_limit() {
+    run(2, async |server, root, _, auth, _| {
+        let (process, listener, _) = start_inference(server, root, true).await;
+        let body = json!({"input":"a".repeat(34 * 1024 * 1024), "stream":true});
+        let (mut client, mut side, credentials) =
+            inference_parent(server, &listener, auth, body.to_string().as_bytes()).await;
+        let mut callback = credentials
+            .send(emp_modules::manifest::backend::MATERIALIZE, b"")
+            .await;
+        assert_status(&read_head(&mut callback).await.unwrap(), 200);
+        let mut history = Vec::new();
+        callback.read_to_end(&mut history).await.unwrap();
+        let projected: emp_modules::manifest::backend::MaterializedHistory =
+            serde_json::from_slice(&history).unwrap();
+        assert_eq!(projected.input, body["input"]);
+        side.write_u8(b'f').await.unwrap();
+        let mut tail = Vec::new();
+        client.read_to_end(&mut tail).await.unwrap();
+        process.stop().await.unwrap();
+    });
+}
+
+async fn inference_parent(
+    server: &ServerHandle,
+    listener: &TcpListener,
+    auth: &str,
+    body: &[u8],
+) -> (BufReader<TcpStream>, BufReader<TcpStream>, Credentials) {
+    let mut body: Value = serde_json::from_slice(body).unwrap();
+    body["model"] = json!("fixture/inference");
+    let wire = json_request(
+        server.local_addr().port(),
+        RESPONSES,
+        &[auth],
+        body.to_string().as_bytes(),
+    );
+    let mut client = send(server, &wire).await;
+    let mut side = BufReader::new(accept_sideband(listener).await);
+    let head = read_head(&mut side).await.unwrap();
+    let [operation]: [_; 1] = fields(&head, OPERATION_HEADER).try_into().unwrap();
+    let callback = read_head(&mut side).await.unwrap();
+    let mut lines = std::str::from_utf8(&callback).unwrap().lines();
+    let bearer = lines.next().unwrap().into();
+    let credentials = Credentials {
+        address: (Ipv4Addr::LOCALHOST, lines.next().unwrap().parse().unwrap()).into(),
+        bearer,
+        operation: format!(
+            "{OPERATION_HEADER}: {}",
+            std::str::from_utf8(operation).unwrap()
+        ),
+    };
+    assert_status(&read_head(&mut client).await.unwrap(), 200);
+    assert_stream_bytes(&mut client, b"data:a\n\n").await;
+    (client, side, credentials)
 }
 
 #[test]

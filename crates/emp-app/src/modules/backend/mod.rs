@@ -10,7 +10,7 @@ use crate::{
     app::ServerState,
     http::request::Request,
     server::{
-        connection::ForwardSignal,
+        connection::{ForwardCancellation, ForwardSignal},
         http::{error::HttpReply, inference::InferenceOutcome, stream::BodyOutput},
     },
     services::{
@@ -94,7 +94,11 @@ pub(crate) fn relay_http<'a>(
         &mut monitor,
         || downstream.take_business(),
     ));
-    let Some((operation, mut response)) = result else {
+    let response = result.and_then(|(operation, response)| {
+        downstream.attach_backend(operation);
+        response
+    });
+    let Some(mut response) = response else {
         return Some(
             if monitor.is_disconnected() && !monitor.generation_disconnected() {
                 InferenceOutcome::Closed
@@ -103,7 +107,6 @@ pub(crate) fn relay_http<'a>(
             },
         );
     };
-    downstream.attach_backend(operation);
     if let Some(error) = http::history_error(&response) {
         return Some(crate::api::history_http_error(&error, observation).into());
     }
@@ -124,7 +127,7 @@ impl BackendTarget<'_> {
         observation: &mut RequestObservation,
         monitor: &mut DisconnectMonitor,
         business: impl FnOnce() -> BusinessToken,
-    ) -> Option<(OperationRef, emp_transport::HttpResponse)> {
+    ) -> Option<(OperationRef, Option<emp_transport::HttpResponse>)> {
         observation.delegated_route(self.owner);
         observation.phase(Phase::Execute);
         let incoming = observation.headers(request.incoming());
@@ -173,10 +176,14 @@ impl BackendTarget<'_> {
             (OPERATION_HEADER.into(), operation.key.clone()),
         ]);
         let url = format!("http://127.0.0.1:{}{}", self.endpoint.port, self.path);
-        match http::open_json(state, monitor, &url, &headers, &payload).await {
-            DisconnectRace::Ready(Ok(response)) => Some((operation, response)),
-            _ => None,
-        }
+        let response = match http::open_json(state, monitor, &url, &headers, &payload).await {
+            DisconnectRace::Ready(Ok(response)) => Some(response),
+            _ => {
+                operation.parent_signal().cancel(ForwardCancellation::Peer);
+                None
+            }
+        };
+        Some((operation, response))
     }
 
     pub(crate) async fn serve(
@@ -189,18 +196,19 @@ impl BackendTarget<'_> {
     ) -> TurnResult {
         let source = request.source.expect("authorized WebSocket caller");
         let lease = source.aero_lease.as_ref().expect("WebSocket turn lease");
-        if let Some((mut operation, response)) = self
+        if let Some((mut operation, Some(response))) = self
             .open(state, body, request, websocket.observation, monitor, || {
                 lease.connection.admit_callback()
             })
             .await
         {
             let result = websocket::relay_response(state, websocket, monitor, response).await;
-            operation.finish(
+            operation.finish_with(
                 !matches!(result, TurnResult::Closed)
                     && !monitor.is_disconnected()
                     && !monitor.is_interrupted(),
                 |_| {},
+                || {},
             );
             return result;
         }

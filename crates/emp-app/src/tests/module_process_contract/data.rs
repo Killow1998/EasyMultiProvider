@@ -216,10 +216,16 @@ async fn serve(
     side.write_all(&head).await.unwrap();
     match path {
         b"/callback" | b"/management-callback" | b"/inference" => {
+            let mut target = target;
             if path == b"/inference" {
                 let [length]: [_; 1] = fields(&head, "content-length").try_into().unwrap();
                 let mut body = vec![0; std::str::from_utf8(length).unwrap().parse().unwrap()];
                 socket.read_exact(&mut body).await.unwrap();
+                if serde_json::from_slice::<serde_json::Value>(&body).unwrap()["body"]["stream"]
+                    == false
+                {
+                    target = b"/inference?buffered";
+                }
             }
             callbacks::child(socket, side, target, &head, &params).await;
             return;

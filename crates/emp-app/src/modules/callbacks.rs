@@ -223,8 +223,18 @@ pub(crate) enum OperationFinish {
 }
 
 impl OperationRef {
-    pub(crate) fn finish(&mut self, delivered: bool, mut observe: impl FnMut(OperationFinish)) {
+    pub(crate) fn parent_signal(&self) -> ForwardSignal {
+        self.parent.clone()
+    }
+
+    pub(crate) fn finish_with(
+        &mut self,
+        delivered: bool,
+        mut observe: impl FnMut(OperationFinish),
+        publish: impl FnOnce(),
+    ) {
         let Some(business) = self.business.take() else {
+            publish();
             return;
         };
         let mut generations = self
@@ -242,7 +252,7 @@ impl OperationRef {
         if removed.is_some() {
             observe(OperationFinish::Revoked);
         }
-        drop(business);
+        business.finish_with(publish);
         observe(OperationFinish::Released);
         drop(generations);
         drop(removed);
@@ -251,7 +261,7 @@ impl OperationRef {
 
 impl Drop for OperationRef {
     fn drop(&mut self) {
-        self.finish(false, |_| {});
+        self.finish_with(false, |_| {}, || {});
     }
 }
 

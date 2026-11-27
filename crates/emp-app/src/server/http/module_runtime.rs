@@ -196,7 +196,7 @@ async fn dispatch(
             .expect("module operation")
             .take()
     {
-        operation.finish(false, |_| {});
+        operation.finish_with(false, |_| {}, || {});
     }
     result
 }

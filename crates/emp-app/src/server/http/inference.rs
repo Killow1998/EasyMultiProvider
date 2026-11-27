@@ -230,25 +230,13 @@ async fn materialize(
             return no_response();
         }
         match prepared {
-            Ok(mut body) => {
-                let mut materialized = history.body.clone();
-                materialized["_aero_visible_input"] = body["input"].take();
-                if serde_json::to_vec(&materialized)
-                    .expect("request JSON")
-                    .len()
-                    > emp_transport::MAX_PROXY_REQUEST_BYTES
-                {
-                    HttpReply::error(
-                        400,
-                        "request body must be 1..67108864 bytes",
-                        Some("aero_error"),
-                    )
-                } else {
-                    HttpReply::ok_json(
-                        &serde_json::json!({"input": materialized["_aero_visible_input"].take()}),
-                    )
-                }
-            }
+            Ok(mut body) => HttpReply::new(
+                200,
+                serde_json::to_vec(&emp_modules::manifest::backend::MaterializedHistory {
+                    input: body["input"].take(),
+                })
+                .expect("history JSON"),
+            ),
             Err(error) => crate::api::history_conflict(&error),
         }
         .into_http_response()
