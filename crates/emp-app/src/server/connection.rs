@@ -111,7 +111,7 @@ pub(crate) enum ForwardCancellation {
 }
 
 #[derive(Clone)]
-pub(crate) struct ForwardSignal(watch::Sender<ForwardState>);
+pub(crate) struct ForwardSignal(watch::Sender<ForwardState>, Option<Instant>);
 
 #[derive(Clone, Copy)]
 enum ForwardState {
@@ -131,7 +131,12 @@ impl ForwardState {
 
 impl ForwardSignal {
     pub(crate) fn open() -> Self {
-        Self(watch::Sender::new(ForwardState::Open))
+        Self(watch::Sender::new(ForwardState::Open), None)
+    }
+
+    pub(crate) fn with_deadline(mut self, deadline: Option<std::time::Instant>) -> Self {
+        self.1 = deadline.map(Instant::from_std);
+        self
     }
 
     pub(crate) fn cancel(&self, reason: ForwardCancellation) {
@@ -149,17 +154,30 @@ impl ForwardSignal {
     }
 
     pub(crate) fn cause(&self) -> Option<ForwardCancellation> {
-        self.0.borrow().cause()
+        self.0.borrow().cause().or_else(|| {
+            self.1
+                .filter(|deadline| Instant::now() >= *deadline)
+                .map(|_| ForwardCancellation::ResponseTimeout)
+        })
     }
 
     pub(crate) async fn cancelled(&self) -> ForwardCancellation {
         let mut receiver = self.0.subscribe();
-        receiver
-            .wait_for(|state| state.cause().is_some())
-            .await
-            .expect("forwarding owns the cancellation signal")
-            .cause()
-            .expect("forwarding cancelled")
+        let signalled = async {
+            receiver
+                .wait_for(|state| state.cause().is_some())
+                .await
+                .expect("forwarding owns the cancellation signal")
+                .cause()
+                .expect("forwarding cancelled")
+        };
+        match self.1 {
+            Some(deadline) => tokio::select! {
+                reason = signalled => reason,
+                () = tokio::time::sleep_until(deadline) => ForwardCancellation::ResponseTimeout,
+            },
+            None => signalled.await,
+        }
     }
 }
 

@@ -8,7 +8,7 @@ use emp_context::{HistoryAnchor, HistoryError, HistorySnapshot};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 
-impl CodexHomeHistoryReader {
+impl CodexHomeHistoryReader<'_> {
     pub(super) fn read_rollout(
         &self,
         anchor: &HistoryAnchor,

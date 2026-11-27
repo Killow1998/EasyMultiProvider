@@ -21,16 +21,20 @@ pub(in crate::services::claude_cli) fn acquire(
     cancelled: &Cancellation,
     cancellation: &mut impl FnMut() -> Option<CancellationReason>,
 ) -> Result<Permit<'static>, &'static str> {
-    ADMISSION.get_or_init(Admission::default).acquire(
+    let mut stop = || {
+        cancellation()
+            .map(super::cancellation_error)
+            .or_else(|| cancelled.is_cancelled().then_some("claude_cli_interrupted"))
+    };
+    let permit = ADMISSION.get_or_init(Admission::default).acquire(
         Instant::now() + MAX_WAIT,
-        || {
-            if let Some(reason) = cancellation() {
-                return Some(super::cancellation_error(reason));
-            }
-            cancelled.is_cancelled().then_some("claude_cli_interrupted")
-        },
+        &mut stop,
         emp_transport::system_memory_status,
-    )
+    )?;
+    match stop() {
+        Some(reason) => Err(reason),
+        None => Ok(permit),
+    }
 }
 
 impl Admission {

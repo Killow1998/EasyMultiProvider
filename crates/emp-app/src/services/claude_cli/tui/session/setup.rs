@@ -8,6 +8,7 @@ impl Context {
         incoming: &BTreeMap<String, String>,
         executable: &emp_codex::installed_cli::InstalledClaudeCli,
         cancelled: Arc<Cancellation>,
+        callback: Option<CallbackCancel>,
     ) -> Result<Self, ClaudeCliError> {
         let root = tempfile::Builder::new()
             .prefix("emp-claude-turn-")
@@ -105,7 +106,6 @@ impl Context {
             let home = super::super::super::process::host_cli_home()
                 .ok_or(ClaudeCliError::Failure("claude_cli_local_home_unavailable"))?;
             let owner = super::super::super::verify_local_subscription(
-                state,
                 super::super::super::process::LocalCommandConfig {
                     executable: &executable.executable,
                     child_path: &executable.child_path,
@@ -116,6 +116,7 @@ impl Context {
                     working_directory: &project,
                 },
                 &cancelled,
+                || stop_reason(&state.lifecycle.shutdown, callback.as_ref()),
             )?;
             if let Some(owner) = owner {
                 state.backend.claude_quota.identify(owner);
@@ -207,6 +208,7 @@ impl Context {
             runtime: state.backend.transport.runtime.handle().clone(),
             shutdown: Arc::clone(&state.lifecycle.shutdown),
             cancelled,
+            callback,
         })
     }
 }

@@ -46,6 +46,7 @@ class Runtime:
                             "responses": "/v1/responses",
                             "compact": "/v1/responses/compact",
                         },
+                        {"type": "claude_cli_callbacks"},
                         {"type": "catalog"},
                         {"type": "hook", "phase": "project_catalog"},
                         {"type": "settings_section", "section": "aero_profiles"},

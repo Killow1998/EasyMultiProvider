@@ -152,15 +152,18 @@ impl BackendTarget<'_> {
             route_id: self.route_id,
             settings: self.settings,
         };
-        let operation = self
+        let callbacks = self
             .endpoint
             .callbacks
             .as_ref()
-            .expect("registered backend callbacks")
+            .expect("registered backend callbacks");
+        let deadline = (callbacks.claude_cli && !emp_domain::json_truthy(&body["stream"]))
+            .then(|| crate::services::native::buffered_deadline(state));
+        let operation = callbacks
             .issue(
                 identity,
                 source.aero_lease.clone()?,
-                ForwardSignal::open(),
+                ForwardSignal::open().with_deadline(deadline),
                 None,
                 Some(input.clone()),
                 business,

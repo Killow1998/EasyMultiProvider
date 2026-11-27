@@ -1,6 +1,6 @@
 mod aggregate_plan;
 mod decision_plan;
-mod fixture;
+pub(super) mod fixture;
 
 use crate::support::http::send_request;
 use crate::support::{

@@ -4,7 +4,7 @@ use emp_context::{HistoryAnchor, HistoryError, HistorySnapshot};
 use serde_json::{Map, Value};
 use std::path::Path;
 
-impl CodexHomeHistoryReader {
+impl CodexHomeHistoryReader<'_> {
     pub(super) fn read_committed_checkpoint(
         &self,
         database: &Path,
@@ -65,6 +65,7 @@ impl CodexHomeHistoryReader {
                 }
                 Err(error) => return Err(error),
             }
+            self.check_cancellation()?;
         }
         committed.ok_or_else(|| HistoryError::new("compaction_identity_missing"))
     }

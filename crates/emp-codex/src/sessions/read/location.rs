@@ -47,7 +47,7 @@ fn rollout_ids(path: &Path) -> Option<(&str, &str)> {
     Some((thread, generation.unwrap_or(thread)))
 }
 
-impl CodexHomeHistoryReader {
+impl CodexHomeHistoryReader<'_> {
     /// Resolve paginated ancestors oldest first, child last; reject cycles, excessive depth and
     /// missing ancestors (`source_missing`) rather than silently returning incomplete history.
     pub(super) fn lineage_segments(

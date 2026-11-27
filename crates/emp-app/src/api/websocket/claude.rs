@@ -67,7 +67,7 @@ pub(super) async fn serve(
             &route,
             &body,
             &headers,
-            Some(&mut monitor),
+            Some(&mut crate::services::disconnect::UpstreamCancel::WebSocketPeer(&mut monitor)),
             &mut usage,
             |_, id, text| live.push(id, text, send),
         );

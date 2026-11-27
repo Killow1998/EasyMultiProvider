@@ -95,6 +95,7 @@ impl ValidatedManifest {
                     Contribution::AggregatePlan {} => Contribution::AggregatePlan {},
                     Contribution::DecisionPlan {} => Contribution::DecisionPlan {},
                     Contribution::GatewayPlan {} => Contribution::GatewayPlan {},
+                    Contribution::ClaudeCliCallbacks {} => Contribution::ClaudeCliCallbacks {},
                     Contribution::Catalog => Contribution::Catalog,
                     Contribution::SettingsSection { section } => {
                         Contribution::SettingsSection { section }
@@ -327,7 +328,13 @@ impl ModuleProcess {
                     port,
                     authorization,
                     disconnected,
-                    callbacks: process.generation.callbacks.clone(),
+                    callbacks: process.generation.callbacks.clone().map(|mut callbacks| {
+                        callbacks.claude_cli = manifest.id() == AERO_ID
+                            && manifest
+                                .contributions
+                                .contains(&Contribution::ClaudeCliCallbacks {});
+                        callbacks
+                    }),
                 });
                 Ok((process, manifest))
             }

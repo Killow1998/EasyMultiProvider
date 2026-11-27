@@ -14,10 +14,10 @@ use crate::server::http::{
 };
 use crate::services::compaction::external_compaction_response;
 use crate::services::compaction::has_trailing_compaction_trigger;
+use crate::services::native;
 use crate::services::observation::request::{Phase, RequestObservation};
 use crate::services::providers::save_learned_protocol;
 use crate::services::request_preparation::{PreparedRequest, RequestOperation};
-use crate::services::{disconnect::UpstreamCancel, native};
 use crate::util::projection_ids;
 use emp_domain::{ResolvedRoute, json_truthy};
 use emp_router::ProjectionIds;
@@ -73,13 +73,19 @@ pub(crate) fn execute<'a>(
         }
     };
     let claude_cli = crate::services::claude_cli::selected(&route);
-    if claude_cli && downstream.callback_cancel().is_some() {
+    if claude_cli
+        && downstream
+            .callback_cancel()
+            .is_some_and(|cancel| !cancel.claude_cli)
+    {
         return unsupported_callback_backend();
     }
-    state
-        .backend
-        .claude_turns
-        .selected(&route, &body, &incoming);
+    if downstream.callback_cancel().is_none() {
+        state
+            .backend
+            .claude_turns
+            .selected(&route, &body, &incoming);
+    }
     observation.phase(Phase::ValidateInput);
     if claude_cli && let Err(error) = crate::services::claude_cli::preflight_input(&body) {
         return crate::api::claude_response::http_response_for_route(&error, &route).into();
@@ -223,7 +229,7 @@ fn execute_compaction<'a>(
             route,
             &summary_body,
             incoming,
-            monitor.as_mut().and_then(UpstreamCancel::peer),
+            monitor.as_mut(),
             &mut usage,
             |_, _, _| Ok(()),
         ) {
@@ -334,7 +340,7 @@ fn execute_claude<'a>(
         route,
         body,
         incoming,
-        monitor.as_mut().and_then(UpstreamCancel::peer),
+        monitor.as_mut(),
         &mut downstream,
         |downstream, id, text| {
             if stream_requested {

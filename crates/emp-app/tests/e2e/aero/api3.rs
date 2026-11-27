@@ -24,7 +24,7 @@ pub(super) fn package() -> PathBuf {
         .into()
 }
 
-fn aero_install(workspace: &Workspace, v3: bool) -> Value {
+pub(super) fn aero_install(workspace: &Workspace, v3: bool) -> Value {
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
     if v3 {
@@ -48,7 +48,7 @@ pub(super) fn start_aero(workspace: &Workspace, v3: bool, aggregate: bool) -> Mo
     start_with_modules(workspace, &modules)
 }
 
-fn save_modules(workspace: &Workspace, modules: &Value) {
+pub(super) fn save_modules(workspace: &Workspace, modules: &Value) {
     fs::write(
         workspace.root.join("state/modules/modules.json"),
         modules.to_string(),

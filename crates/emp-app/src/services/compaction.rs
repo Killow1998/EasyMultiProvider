@@ -46,7 +46,7 @@ pub(crate) fn execute_summary_request(
             route,
             body,
             incoming,
-            monitor.and_then(UpstreamCancel::peer),
+            monitor,
             usage,
             |_, _, _| Ok(()),
         ) {

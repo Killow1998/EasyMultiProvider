@@ -1,4 +1,5 @@
 mod api3;
+mod claude;
 
 use crate::support::modules::{BuiltModule, ModuleRelease, eventually};
 use crate::support::{Emp, NATIVE_TOKEN, Upstream, Workspace, http};

@@ -23,7 +23,7 @@ use tokio::{
     task::JoinSet,
 };
 
-pub(super) const CONTROL: &str = "EMP_M01_CONTROL";
+pub(in crate::e2e) const CONTROL: &str = "EMP_M01_CONTROL";
 const MODE: &str = "EMP_M01_MODE";
 const ID: &str = "EMP_M01_MODULE_ID";
 const VERSION: &str = "3.1.0";
@@ -37,13 +37,13 @@ pub(super) fn deadline() -> Deadline {
     Deadline::after(test_timeout(Duration::from_secs(15)))
 }
 
-pub(super) fn sideband() -> TcpListener {
+pub(in crate::e2e) fn sideband() -> TcpListener {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     listener
 }
 
-pub(super) struct Observation {
+pub(in crate::e2e) struct Observation {
     channel: BufReader<DeadlineIo<TcpStream>>,
     pub value: Value,
 }
@@ -81,7 +81,7 @@ fn shell_argument(path: &Path) -> String {
     format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
 }
 
-pub(super) fn v3(workspace: &Workspace, id: &str, mode: &str) -> Value {
+pub(in crate::e2e) fn v3(workspace: &Workspace, id: &str, mode: &str) -> Value {
     let binary = shell_argument(&std::env::current_exe().unwrap());
     let script = format!(
         "#!/bin/sh\n{MODE}={mode} {ID}={id} exec {binary} --exact {MODULE_TEST} --nocapture 3>&1 1>&2\n"

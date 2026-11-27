@@ -224,7 +224,9 @@ async fn materialize(
         if cancellation.is_cancelled() {
             return no_response();
         }
-        let reader = emp_codex::history::CodexHomeHistoryReader::new(&state.backend.codex.home);
+        let cancelled = || cancellation.is_cancelled();
+        let reader = emp_codex::history::CodexHomeHistoryReader::new(&state.backend.codex.home)
+            .with_cancellation(&cancelled);
         let prepared = emp_context::prepare(&history.body, &history.headers, false, &reader);
         if cancellation.is_cancelled() {
             return no_response();

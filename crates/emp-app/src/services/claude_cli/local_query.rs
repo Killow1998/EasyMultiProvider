@@ -26,7 +26,9 @@ pub(super) fn with_login<T>(
         temp: temp.path(),
         working_directory: &cwd,
     };
-    let login = verify_local_subscription(state, command, &cancelled);
+    let login = verify_local_subscription(command, &cancelled, || {
+        super::stop_reason(&state.lifecycle.shutdown, None)
+    });
     let identity = match login {
         Ok(Some(identity)) => identity,
         Err(ClaudeCliError::Failure("claude_cli_capacity_unavailable")) => {

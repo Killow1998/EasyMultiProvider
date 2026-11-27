@@ -368,7 +368,8 @@ impl ActiveModule {
                 Contribution::Hook { phase } => {
                     module.hooks.insert(phase);
                 }
-                Contribution::AggregatePlan {}
+                Contribution::ClaudeCliCallbacks {}
+                | Contribution::AggregatePlan {}
                 | Contribution::DecisionPlan {}
                 | Contribution::GatewayPlan {} => {}
                 Contribution::Catalog => module.catalog = true,

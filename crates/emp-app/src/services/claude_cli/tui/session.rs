@@ -1,6 +1,7 @@
-use super::super::{Cancellation, ClaudeCliError, media, projection};
+use super::super::{Cancellation, ClaudeCliError, media, projection, stop_reason};
 use super::{terminal::Terminal, transcript::Metrics};
 use crate::app::ServerState;
+use crate::modules::callbacks::CallbackCancel;
 use crate::server::claude_relay::{self, RelayListener, RelayStream};
 use emp_domain::ResolvedRoute;
 use portable_pty::CommandBuilder;
@@ -17,6 +18,7 @@ use std::{
 };
 
 pub(super) struct Context {
+    callback: Option<CallbackCancel>,
     _root: tempfile::TempDir,
     command: CommandBuilder,
     listener: RelayListener,
@@ -53,10 +55,7 @@ pub(super) fn run(
     metrics: &mut Metrics,
 ) -> Result<(), ClaudeCliError> {
     let _permit = super::super::process::admission::acquire(&context.cancelled, &mut || {
-        context
-            .shutdown
-            .load(Ordering::Acquire)
-            .then_some(super::super::process::CancellationReason::ServerShutdown)
+        stop_reason(&context.shutdown, context.callback.as_ref())
     })
     .map_err(ClaudeCliError::Failure)?;
     let mut terminal = Terminal::spawn(context.command.clone())?;
@@ -68,8 +67,12 @@ pub(super) fn run(
         if context.cancelled.is_cancelled() {
             return Err(ClaudeCliError::Disconnected);
         }
-        if context.shutdown.load(Ordering::Acquire) {
-            return Err(ClaudeCliError::ShuttingDown);
+        match &context.callback {
+            Some(callback) if callback.retired() => return Err(ClaudeCliError::Disconnected),
+            None if context.shutdown.load(Ordering::Acquire) => {
+                return Err(ClaudeCliError::ShuttingDown);
+            }
+            _ => {}
         }
         if Instant::now() >= deadline {
             return Err(ClaudeCliError::Failure("claude_cli_timeout"));
@@ -102,15 +105,22 @@ pub(super) fn run(
                     .ok_or(ClaudeCliError::Failure("claude_cli_invalid_tool_history"))?;
                 let prepared = media::prepare(&json!({"input":result.input,"tools":result.tools}))
                     .map_err(ClaudeCliError::Failure)?;
-                let result = super::attachments::prepare(
+                let content = super::attachments::prepare(
                     prepared.expected_user_content,
                     context.local,
                     &context.attachments,
                 )?;
+                if result
+                    .callback
+                    .as_ref()
+                    .is_some_and(CallbackCancel::is_cancelled)
+                {
+                    return Err(ClaudeCliError::Disconnected);
+                }
                 claude_relay::reply(
                     &mut stream,
                     200,
-                    &json!({"jsonrpc":"2.0","id":id,"result":{"content":result,"isError":false}}),
+                    &json!({"jsonrpc":"2.0","id":id,"result":{"content":content,"isError":false}}),
                 )?;
                 if context.local {
                     output

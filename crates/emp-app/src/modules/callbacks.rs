@@ -32,9 +32,11 @@ struct Generation {
 pub(crate) struct GenerationCallbacks {
     generations: Arc<Mutex<Generations>>,
     bearer: Arc<str>,
+    pub(super) claude_cli: bool,
 }
 
 struct Operation {
+    claude_cli: bool,
     identity: CallerDelegation,
     lease: CallLease,
     parent: ForwardSignal,
@@ -59,6 +61,7 @@ pub(crate) struct AdmittedOperation {
 
 #[derive(Clone)]
 pub(crate) struct CallbackCancel {
+    pub(crate) claude_cli: bool,
     parent: ForwardSignal,
     generation: watch::Receiver<bool>,
     cutoff: watch::Receiver<()>,
@@ -66,8 +69,15 @@ pub(crate) struct CallbackCancel {
 
 impl CallbackCancel {
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.parent.cause().is_some()
-            || *self.generation.borrow()
+        self.parent.cause().is_some() || self.retired()
+    }
+
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        self.generation.same_channel(&other.generation)
+    }
+
+    pub(crate) fn retired(&self) -> bool {
+        *self.generation.borrow()
             || self.generation.has_changed().is_err()
             || self.cutoff.has_changed().unwrap_or(true)
     }
@@ -113,6 +123,7 @@ impl CallbackHost {
         GenerationCallbacks {
             generations: self.generations.clone(),
             bearer,
+            claude_cli: false,
         }
     }
 
@@ -152,6 +163,7 @@ impl CallbackHost {
             identity: operation.identity.clone(),
             work: operation.lease.work.clone(),
             cancellation: CallbackCancel {
+                claude_cli: operation.claude_cli,
                 parent: operation.parent.clone(),
                 generation: generation.disconnected.clone(),
                 cutoff,
@@ -182,6 +194,7 @@ impl GenerationCallbacks {
         generation.operations.insert(
             key.clone(),
             Operation {
+                claude_cli: self.claude_cli,
                 identity,
                 lease,
                 parent: parent.clone(),
@@ -276,6 +289,7 @@ mod tests {
         let (cutoff_tx, cutoff) = watch::channel(());
         (
             CallbackCancel {
+                claude_cli: false,
                 parent: ForwardSignal::open(),
                 generation,
                 cutoff,

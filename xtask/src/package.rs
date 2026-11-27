@@ -302,6 +302,7 @@ fn probe_aero_api3(executable: &Path) -> Result {
             responses: "/v1/responses".into(),
             compact: "/v1/responses/compact".into(),
         },
+        Contribution::ClaudeCliCallbacks {},
         Contribution::Catalog,
         Contribution::Hook {
             phase: HookPhase::ProjectCatalog,

@@ -46,13 +46,29 @@ impl<'a> ReplayContext<'a> {
     }
 }
 
-pub struct CodexHomeHistoryReader {
+pub struct CodexHomeHistoryReader<'a> {
     home: PathBuf,
+    cancelled: Option<&'a (dyn Fn() -> bool + Sync)>,
 }
 
-impl CodexHomeHistoryReader {
+impl<'a> CodexHomeHistoryReader<'a> {
     pub fn new(home: impl Into<PathBuf>) -> Self {
-        Self { home: home.into() }
+        Self {
+            home: home.into(),
+            cancelled: None,
+        }
+    }
+
+    pub fn with_cancellation(mut self, cancelled: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        self.cancelled = Some(cancelled);
+        self
+    }
+
+    fn check_cancellation(&self) -> Result<(), HistoryError> {
+        if self.cancelled.is_some_and(|cancelled| cancelled()) {
+            return Err(HistoryError::new("history_cancelled"));
+        }
+        Ok(())
     }
 
     pub fn read_visible_history(
@@ -109,6 +125,7 @@ impl CodexHomeHistoryReader {
                     ..ReplayContext::resume()
                 },
             )?;
+            self.check_cancellation()?;
             visible = snapshot.items;
             if snapshot.source_model.is_some() {
                 source_model = snapshot.source_model;
@@ -122,7 +139,7 @@ impl CodexHomeHistoryReader {
     }
 }
 
-impl HistoryReader for CodexHomeHistoryReader {
+impl HistoryReader for CodexHomeHistoryReader<'_> {
     fn read_compaction_history(
         &self,
         anchor: &HistoryAnchor,

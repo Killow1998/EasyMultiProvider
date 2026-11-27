@@ -117,6 +117,7 @@ pub enum Contribution<RouteId = String> {
         responses: String,
         compact: String,
     },
+    ClaudeCliCallbacks {},
     AggregatePlan {},
     DecisionPlan {},
     GatewayPlan {},
@@ -457,7 +458,8 @@ impl ModuleManifest {
                         }
                     }
                 }
-                Contribution::AggregatePlan {}
+                Contribution::ClaudeCliCallbacks {}
+                | Contribution::AggregatePlan {}
                 | Contribution::DecisionPlan {}
                 | Contribution::GatewayPlan {} => {}
                 Contribution::Hook { phase } => {
