@@ -51,8 +51,6 @@ impl BackendRoutes {
     }
 }
 
-/// Returns the snapshot it built, published or not: a request that triggered
-/// the rebuild dispatches against the configuration it observed.
 pub(crate) fn refresh_backend_routes(state: &ServerState) -> Option<Arc<BackendRoutes>> {
     let registry = &state.backend.modules.registry;
     if !registry.has_inference_backends() {
@@ -67,8 +65,8 @@ pub(crate) fn refresh_backend_routes(state: &ServerState) -> Option<Arc<BackendR
         generation,
         routes,
     });
-    if let Ok(current) = state.backend.configuration.read()
-        && Arc::ptr_eq(current.published(), &config)
+    let current = state.backend.configuration.read().ok()?;
+    if Arc::ptr_eq(current.published(), &config)
         && let Ok(mut cached) = state.catalog.routes.lock()
         && generation == registry.catalog_generation()
         && cached.as_ref().is_none_or(|published| {
@@ -81,7 +79,7 @@ pub(crate) fn refresh_backend_routes(state: &ServerState) -> Option<Arc<BackendR
     {
         *cached = Some(Arc::clone(&built));
     }
-    Some(built)
+    (generation == registry.catalog_generation() && current.published() == &config).then_some(built)
 }
 
 pub(crate) fn request_refresh(state: &ServerState, force: bool) {

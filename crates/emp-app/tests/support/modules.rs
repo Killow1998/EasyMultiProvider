@@ -148,12 +148,18 @@ impl BuiltModule {
 
     #[cfg(target_os = "linux")]
     #[allow(dead_code, reason = "Used by the packaged Aero fallback scenario")]
-    pub fn stage_after_exit(&mut self, directory: &Path, prior_starts: &Path) -> (Value, PathBuf) {
+    pub fn stage_with_handoff_log(
+        &mut self,
+        directory: &Path,
+        prior_starts: &Path,
+    ) -> (Value, PathBuf) {
         let log = prior_starts.file_name().unwrap().to_str().unwrap();
         self.stage_with_start_check(
             directory,
             &format!(
-                "read -r candidate < \"${{0%/*}}/{log}\" && test ! -e \"/proc/$candidate\" || exit 1\n"
+                "set -o pipefail\nread -r candidate < \"${{0%/*}}/{log}\" || exit 1\n\
+                ps -eo pid=,pgid=,stat= | awk -v group=\"$candidate\" \
+                '$2 == group && $3 !~ /^[ZX]/ {{print $1}}' > \"$0.handoff\" || exit 1\n"
             ),
         )
     }

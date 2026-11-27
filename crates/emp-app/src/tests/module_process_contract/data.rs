@@ -1,6 +1,6 @@
 use super::{
     SIDEBAND, accept_sideband, budget, fixture_with_sideband, read_control_request,
-    registry::with_registry_server, write_response,
+    registry::with_registry_server, sideband, write_response,
 };
 use crate::{
     http::request::request_body_timeout,
@@ -43,6 +43,7 @@ mod callbacks;
 const PREFIX: &str = "/api/module-runtime/data";
 const LEADER_EXIT_GATE: &str = "EMP_TEST_API3_DATA_LEADER_EXIT_GATE";
 const CATALOG_CALLS: &str = "EMP_TEST_API3_DATA_CATALOG_CALLS";
+const CATALOG_RACE_MODEL: &str = "EMP_TEST_API3_DATA_CATALOG_RACE_MODEL";
 const MANIFEST: &str = r#"{
     "id":"data","module_version":"1.0.0","host_api":{"major":3,"min_minor":0},
     "contributions":[
@@ -102,6 +103,9 @@ pub(super) fn child(mut output: File) {
             let params = Arc::new(params);
             let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
             let catalog_calls = std::env::var_os(CATALOG_CALLS);
+            let race_model = std::env::var(CATALOG_RACE_MODEL).ok();
+            let owner = if race_model.is_some() { "aero" } else { "data" };
+            manifest["id"] = owner.into();
             if catalog_calls.is_some() {
                 use serde_json::json;
                 manifest["contributions"].as_array_mut().unwrap().extend([
@@ -122,16 +126,32 @@ pub(super) fn child(mut output: File) {
             let close_control = Arc::new(Notify::new());
             let mut output = Some(output);
             if let Some(path) = catalog_calls {
+                use serde_json::json;
+                use std::io::Read as _;
+
                 let mut output = output.take().unwrap();
                 tokio::task::spawn_blocking(move || {
                     let mut calls = std::fs::File::create(path).unwrap();
+                    let mut held = race_model.as_ref().map(|_| {
+                        let request = read_control_request(&mut input, HookPhase::ProjectCatalog.method());
+                        calls.write_all(b"p").unwrap();
+                        (request, sideband())
+                    });
+                    let projection = json!({"status":"claimed","value":{
+                        "hide":[],"add":[{"id":race_model.as_deref().unwrap_or("fixture/inference"),
+                        "owner":owner,"model":{"display_name":"Fixture backend"},"family_id":"fixture",
+                        "source_ids":["demo/model"],"backend_route_id":"fixture"}]}}).to_string();
                     loop {
                         let request = read_control_request(&mut input, HookPhase::ProjectCatalog.method());
                         calls.write_all(b"p").unwrap();
-                        write_response(&mut output, &request["id"], r#"{"status":"claimed","value":{
-                            "hide":[],"add":[{"id":"fixture/inference","owner":"data",
-                            "model":{"display_name":"Fixture backend"},"family_id":"fixture",
-                            "source_ids":["demo/model"],"backend_route_id":"fixture"}]}}"#);
+                        write_response(&mut output, &request["id"], &projection);
+                        if let Some((request, mut gate)) = held.take() {
+                            let mut release = [0];
+                            gate.read_exact(&mut release).unwrap();
+                            assert_eq!(release, [b'r']);
+                            write_response(&mut output, &request["id"],
+                                r#"{"status":"claimed","value":{"hide":[],"add":[]}}"#);
+                        }
                     }
                 });
             }

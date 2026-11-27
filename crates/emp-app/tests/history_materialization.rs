@@ -10,7 +10,12 @@ type Read =
 /// Cancels at each cancellation check in turn. The rollouts are deleted when
 /// the check fires, so a rollout read after it fails with another reason:
 /// dropping any check that guards a later read, or the final one, fails here.
-fn stops_at_every_check(fixture: fn(&Path) -> HistoryAnchor, read: Read) {
+fn stops_at_every_check(
+    fixture: fn(&Path) -> HistoryAnchor,
+    read: Read,
+    verify: impl FnOnce(Result<HistorySnapshot, HistoryError>),
+    minimum_checks: usize,
+) {
     let checks = {
         let home = emp_test_support::fixture_dir().unwrap();
         let anchor = fixture(home.path());
@@ -19,13 +24,16 @@ fn stops_at_every_check(fixture: fn(&Path) -> HistoryAnchor, read: Read) {
             count.fetch_add(1, Ordering::Relaxed);
             false
         };
-        let _ = read(
+        verify(read(
             &CodexHomeHistoryReader::new(home.path()).with_cancellation(&never),
             &anchor,
-        );
+        ));
         count.into_inner()
     };
-    assert!(checks >= 1, "fixture reaches no cancellation check");
+    assert!(
+        checks >= minimum_checks,
+        "expected at least {minimum_checks} cancellation checks, reached {checks}"
+    );
     for cancel_at in 1..=checks {
         let home = emp_test_support::fixture_dir().unwrap();
         let anchor = fixture(home.path());
@@ -84,11 +92,15 @@ fn paginated(home: &Path) -> HistoryAnchor {
     let sessions = home.join("sessions");
     std::fs::create_dir(&sessions).unwrap();
     let connection = threads_table(home, true);
-    let write = |thread: &str, base: Value, record: Value| {
+    let write = |thread: &str, base: Value, records: &[Value]| {
         let meta = json!({"ordinal":0,"type":"session_meta","payload":{
             "id":thread,"history_mode":"paginated","history_base":base}});
         let path = sessions.join(format!("{thread}.jsonl"));
-        std::fs::write(&path, format!("{meta}\n{record}\n")).unwrap();
+        let lines = std::iter::once(meta.to_string())
+            .chain(records.iter().map(Value::to_string))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, format!("{lines}\n")).unwrap();
         connection
             .execute(
                 "INSERT INTO threads VALUES (?1, ?2, 'paginated')",
@@ -99,15 +111,18 @@ fn paginated(home: &Path) -> HistoryAnchor {
     write(
         PARENT,
         Value::Null,
-        json!({"ordinal":1,"type":"response_item","payload":{
-        "type":"message","role":"user","content":[{"type":"input_text","text":"parent"}]}}),
+        &[json!({"ordinal":1,"type":"response_item","payload":{
+        "type":"message","role":"user","content":[{"type":"input_text","text":"parent"}]}})],
     );
     write(
         CHILD,
         json!({"thread_id":PARENT,"end_ordinal_exclusive":2}),
-        json!({
-        "ordinal":1,"type":"compacted","payload":{"message":"fixture summary","window_number":1,
-        "replacement_history":[compaction()]}}),
+        &[
+            json!({"ordinal":1,"type":"compacted","payload":{"message":"fixture summary","window_number":1,
+                "replacement_history":[compaction(),{"type":"compaction_summary","text":"fixture summary"}]}}),
+            json!({"ordinal":2,"type":"response_item","payload":{
+                "type":"message","role":"user","content":[{"type":"input_text","text":"after checkpoint"}]}}),
+        ],
     );
     HistoryAnchor {
         thread_id: Some(CHILD.to_owned()),
@@ -137,23 +152,58 @@ fn legacy(home: &Path) -> HistoryAnchor {
 
 #[test]
 fn paginated_replay_stops_at_every_segment_and_checkpoint_check() {
-    stops_at_every_check(paginated, |reader, anchor| {
-        reader.read_visible_history(anchor)
-    });
-    stops_at_every_check(paginated, |reader, anchor| {
-        reader.read_compaction_history(anchor, compaction().as_object().unwrap())
-    });
+    stops_at_every_check(
+        paginated,
+        |reader, anchor| reader.read_visible_history(anchor),
+        |result| {
+            let snapshot = result.unwrap();
+            assert!(
+                snapshot
+                    .items
+                    .last()
+                    .unwrap()
+                    .content
+                    .to_string()
+                    .contains("after checkpoint")
+            );
+        },
+        2,
+    );
+    stops_at_every_check(
+        paginated,
+        |reader, anchor| reader.read_compaction_history(anchor, compaction().as_object().unwrap()),
+        |result| {
+            let snapshot = result.unwrap();
+            assert_eq!(snapshot.thread_id, CHILD);
+            assert!(snapshot.items.iter().any(|item| {
+                item.kind == "compaction_summary" && item.content == "fixture summary"
+            }));
+            assert!(
+                !snapshot
+                    .items
+                    .iter()
+                    .any(|item| { item.content.to_string().contains("after checkpoint") })
+            );
+        },
+        3,
+    );
 }
 
 #[test]
 fn legacy_replay_stops_before_checkpoint_lookup_and_reread() {
-    let home = emp_test_support::fixture_dir().unwrap();
-    let anchor = legacy(home.path());
-    let visible = CodexHomeHistoryReader::new(home.path()).read_visible_history(&anchor);
-    assert_eq!(visible.unwrap().items.len(), 1);
-    stops_at_every_check(legacy, |reader, anchor| reader.read_visible_history(anchor));
-    stops_at_every_check(legacy, |reader, anchor| {
-        let absent = json!({"type":"compaction","encrypted_content":"absent"});
-        reader.read_compaction_history(anchor, absent.as_object().unwrap())
-    });
+    stops_at_every_check(
+        legacy,
+        |reader, anchor| reader.read_visible_history(anchor),
+        |result| assert_eq!(result.unwrap().items.len(), 1),
+        1,
+    );
+    stops_at_every_check(
+        legacy,
+        |reader, anchor| {
+            let absent = json!({"type":"compaction","encrypted_content":"absent"});
+            reader.read_compaction_history(anchor, absent.as_object().unwrap())
+        },
+        |result| assert_eq!(result.unwrap_err().reason(), "compaction_identity_missing"),
+        2,
+    );
 }

@@ -854,12 +854,27 @@ fn ws_event(socket: &mut crate::support::WebSocket, kind: &str, deadline: &Deadl
 #[test]
 #[ignore = "needs packaged API2 and API3 Aero"]
 fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
+    assert_old_database_continuation("项目续接", None);
+}
+
+#[test]
+#[ignore = "needs packaged API2 and API3 Aero"]
+fn packaged_api3_continues_api2_session_with_a_body_key() {
+    assert_old_database_continuation("", Some(" 项目"));
+}
+
+fn assert_old_database_continuation(session: &str, body_key: Option<&str>) {
     let upstream = Upstream::start();
     let workspace = inference_fixture(&upstream);
     let model = "aero/Inference";
-    let session = "项目续接";
     let tools = json!([{"type":"function","name":"exec_command","parameters":{"type":"object"}}]);
-    let input = json!({"model":model,"input":"first turn in API2","tools":tools});
+    let with_session = |mut body: Value| {
+        if let Some(key) = body_key {
+            body["prompt_cache_key"] = json!(key);
+        }
+        body
+    };
+    let input = with_session(json!({"model":model,"input":"first turn in API2","tools":tools}));
     let mut first_completion = super::response(
         "resp_api2_first",
         super::message("msg_first", "Legacy state marker"),
@@ -889,10 +904,11 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
 
     let api3 = start_aero(&workspace, true, false);
     let deadline = Deadline::after(io_timeout());
-    let mut socket = crate::support::WebSocket::connect_with_thread(
-        api3.port,
-        &format!("thread-id: {session}\r\n"),
-    );
+    let thread_header = match body_key {
+        Some(_) => String::new(),
+        None => format!("thread-id: {session}\r\n"),
+    };
+    let mut socket = crate::support::WebSocket::connect_with_thread(api3.port, &thread_header);
     socket.send_json(
         &json!({"type":"response.create", "model":model, "generate":false}),
         &deadline,
@@ -907,10 +923,10 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
         5,
         7,
     )]);
-    let continuation = json!({"type":"response.create","model":model,"tools":tools,
+    let continuation = with_session(json!({"type":"response.create","model":model,"tools":tools,
         "input":[{"type":"function_call_output","call_id":"call_api2_read","output":"Tool result from API3"},
             {"role":"user","content":"second turn in API3"}],
-        "previous_response_id":first.json()["id"]});
+        "previous_response_id":first.json()["id"]}));
     let mut wrong_name = continuation.clone();
     wrong_name["model"] = json!("aero/Retained");
     socket.send_json(&wrong_name, &deadline);
@@ -989,8 +1005,8 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
         &api2,
         "/v1/responses",
         session,
-        &json!({"model":model,"input":"third turn after rollback",
-            "previous_response_id":completed["response"]["id"]}),
+        &with_session(json!({"model":model,"input":"third turn after rollback",
+            "previous_response_id":completed["response"]["id"]})),
     );
     assert_eq!(reply.status, 200, "{}", reply.text());
     assert_eq!(
@@ -1023,7 +1039,7 @@ fn start_after_failed_candidate(workspace: &Workspace) -> ModuleEmp {
     let mut candidate = super::packaged_module(false);
     let (current, candidate_starts) = candidate.stage_with_start_log(&directory);
     let mut api2 = super::packaged_module(false);
-    let (legacy, legacy_starts) = api2.stage_after_exit(&directory, &candidate_starts);
+    let (legacy, legacy_starts) = api2.stage_with_handoff_log(&directory, &candidate_starts);
     let emp = start_with_modules(
         workspace,
         &json!({"aero":{"enabled":true,"versions":{},"artifact":legacy,
@@ -1034,6 +1050,12 @@ fn start_after_failed_candidate(workspace: &Workspace) -> ModuleEmp {
         .trim()
         .parse()
         .expect("the API3 record must start its incompatible candidate exactly once");
+    let live = fs::read_to_string(legacy_starts.with_extension("handoff"))
+        .expect("API2 must capture the candidate process group at startup");
+    assert!(
+        live.is_empty(),
+        "candidate processes alive at API2 entry: {live}"
+    );
     emp.assert_gone(candidate_pid);
     emp.assert_not_running(&candidate);
     emp.active_processes(&api2);
@@ -1051,6 +1073,7 @@ fn start_after_failed_candidate(workspace: &Workspace) -> ModuleEmp {
 fn packaged_aero_relays_the_last_frame_and_fails_an_upstream_disconnect() {
     use crate::support::{NATIVE_TOKEN, SseClient, WebSocket, http::send_request};
 
+    let mut api2_failure = None;
     for api3 in [false, true] {
         let upstream = Upstream::start();
         let workspace = inference_fixture(&upstream);
@@ -1135,7 +1158,16 @@ fn packaged_aero_relays_the_last_frame_and_fails_an_upstream_disconnect() {
                     assert_eq!(terminal["response"]["usage"]["total_tokens"], 5);
                 } else {
                     assert_eq!(terminal["type"], "response.failed", "{terminal}");
-                    assert!(terminal["response"]["error"]["code"].is_string());
+                    let response = &terminal["response"];
+                    assert!(response["error"]["code"].is_string());
+                    assert!(response["id"].is_string());
+                    let failure = (response["error"]["code"].clone(), response["id"].clone());
+                    if !api3 && !websocket {
+                        api2_failure = Some(failure);
+                    } else {
+                        assert_eq!(Some(failure), api2_failure, "{terminal}");
+                    }
+                    assert_ne!(response["id"], created["response"]["id"]);
                 }
                 if !websocket {
                     assert_eq!(next(), None, "extra HTTP frame after terminal");

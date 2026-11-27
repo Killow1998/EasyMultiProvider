@@ -1,6 +1,7 @@
 use super::{
-    CATALOG_CALLS, FIRST_EVENT, LAST_EVENT, accept_sideband, assert_stream_bytes, budget, fields,
-    finish_sse, public_request, publish, read_head, send, start, start_sse,
+    CATALOG_CALLS, CATALOG_RACE_MODEL, FIRST_EVENT, LAST_EVENT, accept_sideband,
+    assert_stream_bytes, budget, fields, finish_sse, public_request, publish, read_head, send,
+    start, start_sse,
 };
 use crate::{
     lifecycle::ServerHandle,
@@ -547,6 +548,48 @@ fn a_backend_route_dispatches_before_any_index_is_built() {
         assert_eq!(fields(&head, OPERATION_HEADER).len(), 1);
         assert_eq!(std::fs::read(&count).unwrap(), b"p");
         drop((parent, side));
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn concurrent_http_refresh_prefers_the_published_aero_route() {
+    run(2, async |server, root, _, auth, _| {
+        let (mut command, listener) = super::fixture_with_sideband("data").await;
+        let count = root.join("catalog-calls");
+        let model = "aero/Concurrent";
+        command
+            .env(CATALOG_CALLS, &count)
+            .env(CATALOG_RACE_MODEL, model);
+        let process = publish(server, root, 1, command).await;
+        let body = json!({"model":model,"input":"fixture","stream":true});
+        let wire = json_request(
+            server.local_addr().port(),
+            RESPONSES,
+            &[auth],
+            body.to_string().as_bytes(),
+        );
+        let mut first = send(server, &wire).await;
+        let mut release = accept_sideband(&listener).await;
+        let mut second = send(server, &wire).await;
+
+        for (parent, publish_won) in [(&mut second, true), (&mut first, false)] {
+            assert_status(&read_head(parent).await.unwrap(), 200);
+            if publish_won {
+                release.write_u8(b'r').await.unwrap();
+            }
+            let mut side = BufReader::new(accept_sideband(&listener).await);
+            let head = read_head(&mut side).await.unwrap();
+            assert!(head.starts_with(b"POST /inference "));
+            assert_eq!(fields(&head, OPERATION_HEADER).len(), 1);
+            assert_stream_bytes(parent, b"data:a\n\n").await;
+            side.write_u8(b'f').await.unwrap();
+            assert_stream_bytes(parent, b"data:z\n\n").await;
+            let mut tail = Vec::new();
+            parent.read_to_end(&mut tail).await.unwrap();
+            assert_eq!(tail, b"0\r\n\r\n");
+        }
+        assert_eq!(std::fs::read(&count).unwrap(), b"pp");
         process.stop().await.unwrap();
     });
 }
