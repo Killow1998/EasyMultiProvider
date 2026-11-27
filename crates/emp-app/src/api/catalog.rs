@@ -67,15 +67,14 @@ pub(crate) fn models_request(
     if let Some(raw_id) = request.raw_path().strip_prefix("/v1/models/") {
         let id = percent_decode(raw_id, false);
         let ordinary = emp_state::config::resolve_client_model(&config, &id);
-        let canonical = ordinary
-            .as_deref()
-            .or_else(|| routes.resolve(&id))
-            .unwrap_or(&id);
-        if catalog["models"].as_array().is_some_and(|models| {
-            models
-                .iter()
-                .any(|model| model.get("slug").and_then(Value::as_str) == Some(canonical))
-        }) {
+        let canonical = ordinary.as_deref().or_else(|| routes.resolve(&id));
+        if let Some(canonical) = canonical
+            && catalog["models"].as_array().is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|model| model.get("slug").and_then(Value::as_str) == Some(canonical))
+            })
+        {
             return Ok(JsonReply::ok_json(
                 &json!({"id":id,"object":"model","created":0}),
             ));

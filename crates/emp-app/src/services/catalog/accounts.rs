@@ -27,8 +27,12 @@ pub(crate) struct CatalogState {
 }
 
 impl CatalogState {
-    pub(crate) fn version(&self) -> Option<u64> {
-        self.refresh.version()
+    pub(crate) fn source_version(&self) -> Option<u64> {
+        self.refresh.source_version()
+    }
+
+    pub(crate) fn source_changed(&self) {
+        self.refresh.catalog_source_changed(false);
     }
 }
 
@@ -37,7 +41,7 @@ pub(crate) fn request_refresh(state: &ServerState, force: bool) {
 }
 
 pub(crate) fn request_publication(state: &ServerState) {
-    state.catalog.refresh.mark_catalog_publication_pending();
+    state.catalog.refresh.catalog_source_changed(true);
     request_refresh(state, false);
 }
 

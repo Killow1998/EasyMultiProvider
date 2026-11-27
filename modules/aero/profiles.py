@@ -65,21 +65,27 @@ def normalize(raw, previous):
     return profiles
 
 
-def settings_normalize(params, _cancelled, _peer):
-    profiles = normalize(params["proposed"], params["before"])
+def name_owners(profiles):
     owners = {}
     for profile in profiles:
-        identifier = profile["id"]
         for route in [route_name(profile["name"]), *profile["route_names"]]:
             for name in (route, encoded(route)):
-                if owners.setdefault(name, identifier) != identifier:
-                    raise RpcError(400, "aero.duplicate_name")
+                owners.setdefault(name, set()).add(profile["id"])
+    return owners
+
+
+def settings_normalize(params, _cancelled, _peer):
+    profiles = normalize(params["proposed"], params["before"])
+    previous = name_owners(params["before"])
+    for name, owners in name_owners(profiles).items():
+        if len(owners) > 1 and not owners <= previous.get(name, set()):
+            raise RpcError(400, "aero.duplicate_name")
     return {"value": profiles}
 
 
 def project(params, _cancelled, _peer):
     source = params["input"]
-    models = {model["slug"]: model for model in source.get("sources", [])}
+    models = {model["id"]: model for model in source.get("sources", [])}
     additions = []
     for profile in source["own_settings"] or []:
         route = route_name(profile["name"])
@@ -93,12 +99,10 @@ def project(params, _cancelled, _peer):
         roles = [models.get(identifier) for identifier in source_ids]
         model = pair_model(profile["name"], *roles) if all(role is not None for role in roles) else None
         management = None
-        if model is not None and all(role.get("management_context_window", 0) is not None for role in roles):
+        if model is not None:
             management = {
                 "display_name": model["display_name"],
-                "context_window": minimum_window(
-                    role.get("management_context_window", role.get("context_window")) for role in roles
-                ),
+                "context_window": model["context_window"],
             }
         identifier = profile["id"]
         additions.append({
@@ -122,7 +126,6 @@ def pair_model(name, planner, executor):
         if modality in (executor_modalities if isinstance(executor_modalities, list) else ["text"])
     ]
     return {
-        **planner,
         "display_name": f"aero · {name}",
         "description": "Orchestrator and executor through aero",
         "visibility": "list",

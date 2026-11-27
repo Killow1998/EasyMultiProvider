@@ -24,6 +24,194 @@ fn package() -> PathBuf {
         .into()
 }
 
+fn start_aero(workspace: &Workspace, v3: bool, aggregate: bool) -> ModuleEmp {
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    let install = if v3 {
+        let artifact =
+            BuiltModule::from_api3_binary(&package(), "aero", super::version()).stage(&directory);
+        json!({"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}})
+    } else {
+        let package = PathBuf::from(std::env::var_os("EMP_E2E_AERO_PACKAGE").unwrap());
+        let artifact = BuiltModule::from_binary(&package, "aero").stage(&directory);
+        json!({"enabled":true,"versions":{},"artifact":artifact})
+    };
+    let mut modules = json!({"aero":install});
+    if aggregate {
+        let artifact = BuiltModule::current("aggregate").stage(&directory);
+        modules["aggregate"] = json!({"enabled":true,"versions":{},"artifact":artifact});
+    }
+    fs::write(directory.join("modules.json"), modules.to_string()).unwrap();
+    let mut command = workspace.command();
+    command.args(workspace.serve_arguments());
+    ModuleEmp::spawn(workspace, command)
+}
+
+fn pair(id: &str, name: &str, planner: &str) -> Value {
+    json!({"id":id,"name":name,
+        "planner":{"model":planner},"executor":{"model":"responses/model"}})
+}
+
+#[test]
+#[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
+fn packaged_api3_can_save_its_first_pair() {
+    let upstream = Upstream::start();
+    let workspace = Workspace::with_routes(&upstream);
+    let path = "/api/config";
+    let emp = start_aero(&workspace, true, false);
+    let mut public = super::report(&emp, path);
+    let original = public["aero_profiles"].clone();
+    public["aero_profiles"] = Value::Null;
+    let invalid = emp.post(path, &public);
+    assert_eq!(invalid.status, 400, "{}", invalid.text());
+    public["aero_profiles"] = json!([pair("aero/first", "First", "test/model")]);
+    let saved = emp.post(path, &public);
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    assert_eq!(original, json!([]));
+    assert_eq!(
+        super::report(&emp, path)["aero_profiles"][0]["name"],
+        "First"
+    );
+    emp.stop();
+}
+
+#[test]
+#[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
+fn packaged_api3_uses_first_legacy_owner_and_keeps_unrelated_pairs() {
+    let upstream = Upstream::start();
+    let workspace = Workspace::with_routes(&upstream);
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
+    config["aero_profiles"] = json!([
+        pair("aero/first", "A%", "test/model"),
+        pair("aero/second", "A%25", "missing/model"),
+        pair("aero/independent", "Independent", "test/model"),
+    ]);
+    workspace.write_config(config);
+    let emp = start_aero(&workspace, true, false);
+    let catalog = super::catalog(&emp);
+    assert!(
+        catalog
+            .iter()
+            .any(|model| model["slug"] == "aero/Independent")
+    );
+    let first_owner = emp.get("/v1/models/aero/A%2525");
+    assert_eq!(first_owner.status, 200, "{}", first_owner.text());
+    let second = emp.get("/v1/models/aero/A%252525");
+    assert_eq!(second.status, 404, "{}", second.text());
+
+    let mut public = super::report(&emp, "/api/config");
+    public["aero_profiles"][2]["name"] = json!("Renamed");
+    let saved = emp.post("/api/config", &public);
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    public = saved.json();
+    public["aero_profiles"]
+        .as_array_mut()
+        .unwrap()
+        .push(pair("aero/new", "A%2525", "test/model"));
+    let rejected = emp.post("/api/config", &public);
+    assert_eq!(rejected.status, 400, "{}", rejected.text());
+    assert_eq!(rejected.json()["error"]["message"], "aero.duplicate_name");
+    emp.stop();
+}
+
+#[test]
+#[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
+fn packaged_api3_pairs_inherit_large_templates_without_sending_them_to_aero() {
+    let upstream = Upstream::start();
+    let workspace = Workspace::with_routes(&upstream);
+    let template = "a".repeat(4 * 1024 * 1024);
+    fs::write(
+        workspace.root.join("native.json"),
+        json!({"models":[
+            {"slug":"native-template","base_instructions":template}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
+    config["aero_profiles"] = json!(
+        (0..5)
+            .map(|i| pair(
+                &format!("aero/large-{i}"),
+                &format!("Large-{i}"),
+                "test/model",
+            ))
+            .collect::<Vec<_>>()
+    );
+    workspace.write_config(config);
+    let emp = start_aero(&workspace, true, false);
+    let plain = super::report(&emp, "/v1/models");
+    assert!(
+        plain["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == "aero/Large-4")
+    );
+    let published = emp.post("/api/catalog/refresh", &json!({}));
+    assert_eq!(published.status, 200, "{}", published.text());
+    let path = emp_state::generated_catalog_path(Some(&workspace.codex_home));
+    let catalog: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let model = catalog["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["slug"] == "aero/Large-4")
+        .unwrap();
+    assert!(
+        model["base_instructions"] == template,
+        "planner template was lost"
+    );
+    emp.stop();
+}
+
+#[test]
+#[ignore = "needs packaged Aero and Aggregate; run cargo xtask module-e2e"]
+fn packaged_aero_management_agrees_after_aggregate_is_disabled() {
+    let upstream = Upstream::start();
+    let workspace = Workspace::with_routes(&upstream);
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
+    config["model_groups"] = json!([{"id":"auto/pair","name":"Aggregate role",
+        "sources":["test/model","responses/model"]}]);
+    let mut views = Vec::new();
+    for v3 in [false, true] {
+        workspace.write_config(config.clone());
+        let emp = start_aero(&workspace, v3, true);
+        let mut public = super::report(&emp, "/api/config");
+        public["aero_profiles"] = json!([pair("aero/agg", "Aggregate", "auto/pair")]);
+        let saved = emp.post("/api/config", &public);
+        assert_eq!(saved.status, 200, "{}", saved.text());
+        assert_eq!(emp.get("/v1/models/aero/Aggregate").status, 200);
+        emp.change("aggregate", "disable");
+        assert_eq!(emp.get("/v1/models/aero/Aggregate").status, 404);
+        let mut public = super::report(&emp, "/api/config");
+        assert_eq!(
+            public.as_object_mut().unwrap().remove("port"),
+            Some(json!(emp.port))
+        );
+        for key in ["catalog_models", "catalog_families"] {
+            assert!(
+                public[key].as_array().unwrap().iter().any(|entry| {
+                    entry["id"]
+                        == if key == "catalog_models" {
+                            "aero/Aggregate"
+                        } else {
+                            "aero/agg"
+                        }
+                }),
+                "{key}: {}",
+                public[key]
+            );
+        }
+        views.push(public);
+        emp.stop();
+    }
+    assert_eq!(views[0], views[1]);
+}
+
 #[test]
 #[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
 fn packaged_api3_cold_start_and_disable() {
@@ -78,12 +266,7 @@ fn packaged_api3_cold_start_and_disable() {
 #[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
 fn packaged_settings_and_catalog_agree_with_api2() {
     let upstream = Upstream::start();
-    let api2 = BuiltModule::from_binary(
-        &PathBuf::from(std::env::var_os("EMP_E2E_AERO_PACKAGE").unwrap()),
-        "aero",
-    );
-    let api3 = BuiltModule::from_api3_binary(&package(), "aero", super::version());
-    let start = |module: &BuiltModule, v3| {
+    let start = |v3| {
         let workspace = Workspace::with_routes(&upstream);
         let mut config: Value =
             serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
@@ -98,26 +281,11 @@ fn packaged_settings_and_catalog_agree_with_api2() {
             "route_names":["aero/早先"],
             "planner":{"model":"responses/model","effort":"low"},"executor":{"model":"test/model"}}]);
         workspace.write_config(config);
-        let directory = workspace.root.join("state/modules");
-        fs::create_dir_all(&directory).unwrap();
-        let artifact = module.stage(&directory);
-        let install = if v3 {
-            json!({"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}})
-        } else {
-            json!({"enabled":true,"versions":{},"artifact":artifact})
-        };
-        fs::write(
-            directory.join("modules.json"),
-            json!({"aero":install}).to_string(),
-        )
-        .unwrap();
-        let mut command = workspace.command();
-        command.args(workspace.serve_arguments());
-        let emp = ModuleEmp::spawn(&workspace, command);
+        let emp = start_aero(&workspace, v3, false);
         (workspace, emp)
     };
-    let (old_home, old) = start(&api2, false);
-    let (new_home, new) = start(&api3, true);
+    let (old_home, old) = start(false);
+    let (new_home, new) = start(true);
 
     let catalog_views = |workspace: &Path, emp: &ModuleEmp| {
         let rich = emp.get("/v1/models?client_version=0.169.0");
@@ -142,11 +310,26 @@ fn packaged_settings_and_catalog_agree_with_api2() {
     );
     let current = "aero/配对 %";
     let encoded = emp_state::config::client_model_id(current);
-    for name in [current, encoded.as_ref(), "aero/早先"] {
+    let detail = |emp: &ModuleEmp, name| {
         let path = emp_state::config::client_model_id(name).replace(' ', "%20");
-        let model = new.get(&format!("/v1/models/{path}"));
-        assert_eq!(model.status, 200, "{name}: {}", model.text());
-        assert_eq!(model.json()["id"], name);
+        emp.get(&format!("/v1/models/{path}"))
+    };
+    let legacy_detail = detail(&old, current);
+    let current_detail = detail(&new, current);
+    assert_eq!(current_detail.status, 200, "{}", current_detail.text());
+    assert_eq!(
+        legacy_detail.status,
+        current_detail.status,
+        "{}",
+        legacy_detail.text()
+    );
+    assert_eq!(legacy_detail.text(), current_detail.text());
+    for name in [encoded.as_ref(), "aero/早先"] {
+        let old = detail(&old, name);
+        let new = detail(&new, name);
+        assert_eq!(old.status, 404, "{name}: {}", old.text());
+        assert_eq!(new.status, 200, "{name}: {}", new.text());
+        assert_eq!(new.json()["id"], name);
     }
 
     let panel_revision = new.status("aero")["active_revision"]

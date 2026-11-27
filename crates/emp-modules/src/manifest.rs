@@ -19,6 +19,15 @@ impl SettingsSection {
             Self::AeroProfiles => "aero_profiles",
         }
     }
+
+    pub fn value(self, config: &Value) -> Value {
+        config
+            .get(self.key())
+            .cloned()
+            .unwrap_or_else(|| match self {
+                Self::AeroProfiles => Value::Array(Vec::new()),
+            })
+    }
 }
 
 pub const HOST_API_V3: HostApi = HostApi { major: 3, minor: 0 };

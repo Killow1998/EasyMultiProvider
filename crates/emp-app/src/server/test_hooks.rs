@@ -140,6 +140,9 @@ mod implementation {
         pub(crate) fn quota_target_checked(&self) {}
 
         #[inline]
+        pub(crate) fn quota_retry(&self) {}
+
+        #[inline]
         pub(crate) fn websocket_turn_queued(&self) {}
 
         #[inline]
@@ -493,6 +496,7 @@ mod implementation {
         pub(crate) before_catalog_wait: Mutex<Option<OutputProbe>>,
         pub(crate) subscription_candidate: Mutex<Option<OutputProbe>>,
         pub(crate) quota_target_checked: Mutex<Option<OutputProbe>>,
+        pub(crate) quota_retry: Mutex<Option<OutputProbe>>,
         pub(crate) websocket_turn_queued: Mutex<Option<OutputProbe>>,
         pub(crate) team_background: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) module_routes: Mutex<Vec<(String, String, u64, String)>>,
@@ -522,6 +526,10 @@ mod implementation {
 
         pub(crate) fn quota_target_checked(&self) {
             take_probe(&self.quota_target_checked);
+        }
+
+        pub(crate) fn quota_retry(&self) {
+            take_probe(&self.quota_retry);
         }
 
         pub(crate) fn websocket_turn_queued(&self) {

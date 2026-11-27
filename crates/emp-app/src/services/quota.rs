@@ -385,7 +385,10 @@ fn refresh_imported_account(
     let credentials = AccountCredentials::for_account(state, account_id)?;
     let auth_file = credentials.auth_file();
     let allow_refresh = account_allows_refresh(state, account_id);
-    let read_auth = || credentials.read();
+    let read_auth = || {
+        window.next_query()?;
+        credentials.read()
+    };
     let query = |auth: &Value, refresh: bool| {
         let control = window.next_query()?;
         let binary = crate::services::runtime::helper_binary(state)?;
@@ -431,6 +434,7 @@ fn refresh_imported_account(
                 && (error.code() == "quota_auth_required"
                     || error.should_retry_imported_refresh()) =>
         {
+            state.lifecycle.test_hooks.quota_retry();
             let refreshed = read_auth()?;
             match query(&refreshed, true) {
                 Ok(quota) => quota,

@@ -506,7 +506,7 @@ impl<'state> LegacyPolicy<'state> {
             .and_then(|operation| operation.module(Module::Aero.id()))
             .and_then(|module| module.settings)
         {
-            public[section.key()] = config[section.key()].clone();
+            public[section.key()] = section.value(config);
         }
         if let Some((operation, mut catalog)) = operation.zip(catalog) {
             let projected = operation.projects_ordinary_catalog();

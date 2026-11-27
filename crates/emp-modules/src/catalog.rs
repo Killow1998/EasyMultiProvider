@@ -36,14 +36,17 @@ pub struct CatalogProjection {
 pub struct CatalogAddition {
     pub id: String,
     pub owner: String,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<Map<String, Value>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub family_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub backend_route_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub management: Option<ManagedRoute>,
 }
 
@@ -94,4 +97,16 @@ pub struct CatalogInput {
     pub sources: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_settings: Option<Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CatalogProjection;
+
+    #[test]
+    fn ordinary_catalog_addition_round_trips_as_api3_0() {
+        let wire = r#"{"hide":[],"add":[{"id":"team/model","owner":"team","model":{"slug":"team/model"}}]}"#;
+        let projection: CatalogProjection = serde_json::from_str(wire).unwrap();
+        assert_eq!(serde_json::to_string(&projection).unwrap(), wire);
+    }
 }

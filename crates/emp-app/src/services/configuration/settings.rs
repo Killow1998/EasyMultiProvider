@@ -35,9 +35,14 @@ pub(crate) fn update(
             let active = registry.get(AERO_ID);
             let mut ordinary = incoming.clone();
             let normalize = active.as_ref().and_then(|module| {
-                let key = module.settings?.key();
-                let proposed = ordinary.as_object_mut()?.remove(key)?;
-                (proposed != current[key]).then_some((module, key, proposed))
+                let section = module.settings?;
+                let proposed = ordinary.as_object_mut()?.remove(section.key())?;
+                let before = section.value(&current);
+                (proposed != before).then_some((
+                    module,
+                    section.key(),
+                    NormalizeSettings { before, proposed },
+                ))
             });
             let mut updated =
                 merge_web_update_with_registry(&current, &ordinary, configuration.official_models)
@@ -51,14 +56,15 @@ pub(crate) fn update(
             let before = current.clone();
             let generation = normalize.as_ref().map(|(module, _, _)| module.generation);
             let version = generation
-                .map(|_| state.catalog.version().ok_or(ChangeError::Unavailable))
+                .map(|_| {
+                    state
+                        .catalog
+                        .source_version()
+                        .ok_or(ChangeError::Unavailable)
+                })
                 .transpose()?;
             let validate = || {
-                if let Some((module, key, proposed)) = normalize {
-                    let params = NormalizeSettings {
-                        before: before[key].clone(),
-                        proposed,
-                    };
+                if let Some((module, key, params)) = normalize {
                     let NormalizedSettings { value } =
                         planner::call(&module.connection, NORMALIZE, params).map_err(|error| {
                             match error {
@@ -95,7 +101,7 @@ pub(crate) fn update(
                 commit(state, &mut current, &before, &updated, receipt)
             };
             if let Some(generation) = generation {
-                if changed || version != state.catalog.version() {
+                if changed || version != state.catalog.source_version() {
                     return Err(ChangeError::Conflict("aero.settings_changed".into()));
                 }
                 registry

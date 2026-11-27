@@ -67,10 +67,14 @@ pub(crate) fn after_commit(
             Some(path)
         }
         CommittedChange::Team => {
+            state.catalog.source_changed();
             let (path, _) = catalog::refresh_catalog(state)?;
             Some(path)
         }
-        CommittedChange::Module(Module::Aggregate | Module::Team | Module::Aero) => {
+        CommittedChange::Module(module @ (Module::Aggregate | Module::Team | Module::Aero)) => {
+            if module != Module::Aero {
+                state.catalog.source_changed();
+            }
             if let Ok((path, _)) = catalog::refresh_catalog(state) {
                 Some(path)
             } else {
@@ -80,6 +84,7 @@ pub(crate) fn after_commit(
         }
         CommittedChange::Module(_) => None,
         CommittedChange::NativeLogin => {
+            state.catalog.source_changed();
             runtime::mark_active_pending(state, "Codex login changed; restart Codex Runtime");
             state
                 .backend

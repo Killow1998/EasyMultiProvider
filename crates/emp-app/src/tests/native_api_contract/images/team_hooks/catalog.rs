@@ -69,7 +69,8 @@ fn contains(models: &Value, key: &str, id: &str) -> bool {
         .any(|model| model[key] == id)
 }
 
-fn rejected_projection(hide: Value, add: Value) {
+fn catalog_projection(hide: Value, add: Value, accepted: bool) {
+    let hides_shared = hide == json!([SHARED_MODEL]);
     let (root, server) = image_server_with(
         "http://127.0.0.1:1",
         "missing-test-codex",
@@ -96,41 +97,69 @@ fn rejected_projection(hide: Value, add: Value) {
     let before = client(&server, "0.168.0");
     assert!(contains(&before.0["models"], "slug", SHARED_MODEL));
     active.store(true, Ordering::Release);
-    assert_eq!(client(&server, "0.168.0"), before);
+    let after = client(&server, "0.168.0");
+    if accepted {
+        assert!(contains(&after.0["models"], "slug", CONTRIBUTED));
+        assert_eq!(
+            contains(&after.0["models"], "slug", SHARED_MODEL),
+            !hides_shared
+        );
+        assert!(!contains(&after.0["models"], "slug", MODEL));
+        assert_eq!(
+            after.0["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|model| model["slug"] == ALIAS)
+                .count(),
+            1
+        );
+    } else {
+        assert_eq!(after, before);
+    }
     let management = parsed_body(&request(
         &server,
         "/api/config",
         &[&session_header(&server)],
     ));
     assert!(contains(&management["catalog_models"], "id", MODEL));
-    assert!(!contains(&management["catalog_models"], "id", CONTRIBUTED));
+    assert_eq!(
+        contains(&management["catalog_models"], "id", CONTRIBUTED),
+        accepted
+    );
     server.shutdown().unwrap();
     drop(module);
 }
 
 #[test]
-fn project_catalog_rejects_the_whole_delta_on_stable_id_conflict() {
-    rejected_projection(
+fn project_catalog_skips_a_conflicting_stable_id() {
+    catalog_projection(
         json!([SHARED_MODEL]),
         json!([
             addition(CONTRIBUTED, "team"),
             addition(SHARED_MODEL, "team")
         ]),
+        true,
     );
 }
 
 #[test]
-fn project_catalog_rejects_the_whole_delta_on_final_alias_conflict() {
-    rejected_projection(
+fn project_catalog_skips_a_conflicting_final_alias() {
+    catalog_projection(
         json!([]),
         json!([addition(CONTRIBUTED, "team"), addition(ALIAS, "team")]),
+        true,
     );
 }
 
 #[test]
 fn project_catalog_rejects_foreign_hides_and_additions() {
-    rejected_projection(json!([MODEL]), json!([addition(CONTRIBUTED, "team")]));
-    rejected_projection(json!([]), json!([addition(CONTRIBUTED, "other")]));
+    catalog_projection(
+        json!([MODEL]),
+        json!([addition(CONTRIBUTED, "team")]),
+        false,
+    );
+    catalog_projection(json!([]), json!([addition(CONTRIBUTED, "other")]), false);
 }
 
 #[cfg(unix)]
@@ -361,7 +390,7 @@ fn assert_failed_team_catalog_projection(project_available: bool) {
 }
 
 #[test]
-fn catalog_projection_collects_empty_and_rejected_modules_before_team() {
+fn catalog_projection_collects_empty_and_partial_projections_before_team() {
     let (root, server) = shared_catalog_server(true, "https://example.test/v1");
     let team = catalog_contract(&server, root.path(), json!("host_reply"), |_| {
         Ok(claim(
@@ -386,13 +415,13 @@ fn catalog_projection_collects_empty_and_rejected_modules_before_team() {
             Ok(claim(json!({"hide":[],"add":additions})))
         },
     );
-    for rejected in [false, true] {
-        conflict.store(rejected, Ordering::Release);
+    for partial in [false, true] {
+        conflict.store(partial, Ordering::Release);
         let catalog = client(&server, "0.168.0").0;
         let models = &catalog["models"];
         assert!(!contains(models, "slug", SHARED_MODEL), "{models}");
         assert!(contains(models, "slug", CONTRIBUTED), "{models}");
-        assert!(!contains(models, "slug", "alpha/valid"), "{models}");
+        assert_eq!(contains(models, "slug", "alpha/valid"), partial, "{models}");
         assert!(contains(models, "slug", ALIAS), "{models}");
     }
     server.shutdown().unwrap();
@@ -583,33 +612,50 @@ fn catalog_projection_cannot_claim_a_services_historical_alias() {
     });
     let models = plain_catalog(&server);
     assert!(contains(&models["data"], "id", "New/demo"), "{models}");
-    for rejected in ["Old/demo", CONTRIBUTED] {
-        assert!(!contains(&models["data"], "id", rejected), "{models}");
-    }
+    assert!(!contains(&models["data"], "id", "Old/demo"), "{models}");
+    assert!(contains(&models["data"], "id", CONTRIBUTED), "{models}");
     let wire = request(&server, "/v1/models/Old%2Fdemo", &[&session]);
     assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
     server.shutdown().unwrap();
     drop(team);
 }
 
+#[cfg(unix)]
 #[test]
-fn catalog_projection_cannot_claim_an_aero_workflows_historical_alias() {
+fn executable_and_ordinary_projections_cannot_claim_an_api2_aero_history_name() {
     let (root, server) = image_server_with(
         "http://127.0.0.1:1",
         "missing-test-codex",
-        |_, config| {
+        |root, config| {
             configure(config);
+            install_aero_fixture(root);
             config["aero_profiles"] = json!([{"id":FAMILY,"name":"current",
                 "route_names":["aero/previous"], "planner":{"model":MODEL},"executor":{"model":MODEL}}]);
         },
     );
-    let before = plain_catalog(&server);
-    let team = catalog_contract(&server, root.path(), json!("host_reply"), |_| {
+    let executable = Arc::new(AtomicBool::new(false));
+    let use_executable = executable.clone();
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), move |_| {
+        let mut entry = addition("aero/previous", "team");
+        if use_executable.load(Ordering::Acquire) {
+            entry["family_id"] = json!("team/fixture");
+            entry["backend_route_id"] = json!("team/route");
+            entry["source_ids"] = json!([MODEL]);
+        }
         Ok(claim(
-            json!({"hide":[],"add":[addition(CONTRIBUTED, "team"),addition("aero/previous", "team")]}),
+            json!({"hide":[],"add":[addition(CONTRIBUTED, "team"),entry]}),
         ))
     });
-    assert_eq!(plain_catalog(&server), before);
+    for enabled in [false, true] {
+        executable.store(enabled, Ordering::Release);
+        let models = plain_catalog(&server);
+        assert!(contains(&models["data"], "id", CONTRIBUTED), "{models}");
+        assert!(contains(&models["data"], "id", "aero/current"), "{models}");
+        assert!(
+            !contains(&models["data"], "id", "aero/previous"),
+            "{models}"
+        );
+    }
     server.shutdown().unwrap();
     drop(team);
 }
@@ -655,14 +701,28 @@ fn unsupported_catalog_addition_is_absent_from_all_views_and_etag() {
 
 #[test]
 fn hidden_executable_catalog_entries_keep_every_reserved_name() {
+    reserved_aero_names(false);
+}
+
+#[test]
+fn an_ordinary_model_only_takes_its_own_name_from_an_aero_pair() {
+    reserved_aero_names(true);
+}
+
+fn reserved_aero_names(ordinary_current: bool) {
     let (root, server) = image_server_with(
         "http://127.0.0.1:1",
         "missing-test-codex",
         |root, config| {
             configure(config);
-            config["aero_profiles"] = json!([{"id":FAMILY,"name":"新名",
+            config["aero_profiles"] = json!([{"id":FAMILY,"name":"Current",
                 "route_names":["aero/旧名"],"planner":{"model":SHARED_MODEL},
                 "executor":{"model":MODEL}}]);
+            if ordinary_current {
+                config["models"].as_array_mut().unwrap().push(json!({
+                    "id":"aero/Current","provider":"provider","upstream_id":"ordinary",
+                }));
+            }
             seed_profile(
                 root,
                 json!([]),
@@ -673,7 +733,7 @@ fn hidden_executable_catalog_entries_keep_every_reserved_name() {
             );
         },
     );
-    let names = ["aero/新名", "aero/旧名", "aero/%E6%97%A7%E5%90%8D"];
+    let names = ["aero/Current", "aero/旧名", "aero/%E6%97%A7%E5%90%8D"];
     let aero = install_contract(
         &server,
         root.path(),
@@ -689,9 +749,14 @@ fn hidden_executable_catalog_entries_keep_every_reserved_name() {
             let input = &request["params"]["input"];
             assert_eq!(input["own_settings"][0]["id"], FAMILY);
             assert!(input.get("accounts").is_none());
+            let planner = if ordinary_current {
+                MODEL
+            } else {
+                SHARED_MODEL
+            };
             Ok(claim(json!({"hide":[],"add":[{
                 "id":names[0],"owner":"aero","model":{"display_name":"Pair","context_window":64000},
-                "family_id":FAMILY,"aliases":[names[1],names[2]],"source_ids":[SHARED_MODEL,MODEL],
+                "family_id":FAMILY,"aliases":[names[1],names[2]],"source_ids":[planner,MODEL],
                 "backend_route_id":FAMILY,
             }]})))
         },
@@ -707,14 +772,31 @@ fn hidden_executable_catalog_entries_keep_every_reserved_name() {
         Ok(claim(json!({"hide":[SHARED_MODEL],"add":add})))
     });
     let visible = plain_catalog(&server);
-    assert!(!contains(&visible["data"], "id", "aero/%E6%96%B0%E5%90%8D"));
+    assert_eq!(contains(&visible["data"], "id", names[0]), ordinary_current,);
     assert!(!contains(&visible["data"], "id", SHARED_MODEL));
+    let history = request(
+        &server,
+        "/v1/models/aero/%E6%97%A7%E5%90%8D",
+        &[&session_header(&server)],
+    );
+    assert!(history.starts_with("HTTP/1.1 404"), "{history}");
     for name in names {
         *claim_name.lock().unwrap() = Some(name);
         let collision = plain_catalog(&server);
-        assert!(
-            !contains(&collision["data"], "id", CONTRIBUTED),
+        let matches = collision["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|model| model["id"] == emp_state::config::client_model_id(name).as_ref())
+            .count();
+        assert_eq!(
+            matches,
+            usize::from(ordinary_current && name == names[0]),
             "{name}: {collision}"
+        );
+        assert!(
+            contains(&collision["data"], "id", CONTRIBUTED),
+            "{collision}"
         );
     }
     *claim_name.lock().unwrap() = Some("team/free");

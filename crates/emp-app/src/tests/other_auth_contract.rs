@@ -205,6 +205,23 @@ fn shared_quota_auth_failures_invalidate_without_retrying() {
     fixture.server.shutdown().unwrap();
 }
 
+#[test]
+fn cancelled_quota_retry_does_not_read_credentials_again() {
+    let fixture = QuotaFixture::start(Some("emp_login"));
+    fixture.mode("routing");
+    let state = &fixture.server.state;
+    let cancelled = crate::services::accounts::quota_refresh_cancellation(state, "demo").unwrap();
+    let auth_path = fixture.auth_path.clone();
+    *state.lifecycle.test_hooks.quota_retry.lock().unwrap() = Some(Box::new(move || {
+        std::fs::write(auth_path, b"unreadable credentials").unwrap();
+        cancelled.store(true, std::sync::atomic::Ordering::Release);
+    }));
+    let error = refresh_account_serialized(state, "demo").unwrap_err();
+    assert_eq!(error.code(), "quota_cancelled", "{error}");
+    assert_eq!(fixture.calls().len(), 1);
+    fixture.server.shutdown().unwrap();
+}
+
 /// Fails if EMP-owned credentials lose the explicit refresh retry or durable rotation save.
 #[test]
 fn emp_login_retries_quota_reads_and_resets_and_saves_rotation() {

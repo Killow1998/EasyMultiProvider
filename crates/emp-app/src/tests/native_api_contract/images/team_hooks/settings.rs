@@ -4,7 +4,7 @@ use std::sync::{Mutex, mpsc};
 
 #[test]
 fn admitted_settings_save_cannot_commit_after_generation_revocation() {
-    conflicting_settings_save("module_generation_inactive", |server, generation| {
+    concurrent_settings_save(Some("module_generation_inactive"), |server, generation| {
         server
             .state
             .backend
@@ -16,7 +16,7 @@ fn admitted_settings_save_cannot_commit_after_generation_revocation() {
 
 #[test]
 fn admitted_settings_save_cannot_overwrite_a_concurrent_configuration() {
-    conflicting_settings_save("aero.settings_changed", |server, _| {
+    concurrent_settings_save(Some("aero.settings_changed"), |server, _| {
         let body = json!({"language":"zh-CN"});
         let wire = post(
             server,
@@ -32,7 +32,23 @@ fn admitted_settings_save_cannot_overwrite_a_concurrent_configuration() {
     });
 }
 
-fn conflicting_settings_save(expected: &str, concurrent_change: impl FnOnce(&ServerHandle, u64)) {
+#[test]
+fn admitted_settings_save_survives_a_refresh_without_source_changes() {
+    concurrent_settings_save(None, |server, _| {
+        let reply = post(
+            server,
+            "/api/catalog/refresh",
+            b"{}",
+            &[&session_header(server)],
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    });
+}
+
+fn concurrent_settings_save(
+    expected: Option<&str>,
+    concurrent_change: impl FnOnce(&ServerHandle, u64),
+) {
     let (root, server) =
         image_server_with("http://127.0.0.1:1", "missing-test-codex", |_, config| {
             config["language"] = json!("en");
@@ -92,9 +108,17 @@ fn conflicting_settings_save(expected: &str, concurrent_change: impl FnOnce(&Ser
     let before = std::fs::read(&config.config_path).unwrap();
     release.send(()).unwrap();
     let wire = saved.wait().unwrap();
-    assert!(wire.starts_with("HTTP/1.1 409"), "{wire}");
-    assert!(wire.contains(expected), "{wire}");
-    assert_eq!(std::fs::read(&config.config_path).unwrap(), before);
+    if let Some(expected) = expected {
+        assert!(wire.starts_with("HTTP/1.1 409"), "{wire}");
+        assert!(wire.contains(expected), "{wire}");
+        assert_eq!(std::fs::read(&config.config_path).unwrap(), before);
+    } else {
+        assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+        assert_eq!(
+            config.read().unwrap()["aero_profiles"],
+            body["aero_profiles"]
+        );
+    }
     server.shutdown().unwrap();
     drop(process);
 }
