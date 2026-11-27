@@ -1,17 +1,16 @@
 use super::{
     CallParent,
     callback::AeroRoute,
-    http::{RelayError, await_module, open},
+    http::{RelayError, open},
 };
 use crate::api::{
     emp_websocket_error, history_stream_error,
     websocket::{ObservedWebSocket, TurnResult},
 };
 use crate::http::request::Request;
-use crate::services::disconnect::{DisconnectMonitor, DisconnectRace};
-use crate::services::events::terminal_stream_event;
-use emp_transport::SseJsonParser;
-use serde_json::{Value, json};
+use crate::modules::backend::websocket::{relay_response, send};
+use crate::services::disconnect::DisconnectMonitor;
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 impl AeroRoute<'_> {
@@ -24,7 +23,7 @@ impl AeroRoute<'_> {
     ) -> TurnResult {
         let state = self.state;
         let mut call = None;
-        let mut upstream = match open(
+        let upstream = match open(
             self,
             body,
             request,
@@ -62,77 +61,17 @@ impl AeroRoute<'_> {
                 return send(websocket, &event).await;
             }
         };
-        let status = upstream.response.status();
-        if !(200..300).contains(&status) {
-            let result =
-                await_module(state, monitor, upstream.response.read_limited(64 * 1024)).await;
-            let error = match result {
-                DisconnectRace::Ready(Ok(bytes)) => serde_json::from_slice::<Value>(&bytes).ok(),
-                DisconnectRace::Ready(Err(_)) => None,
-                DisconnectRace::Disconnected => return TurnResult::Closed,
-            };
-            let error = error.as_ref().and_then(|value| value.get("error"));
-            let code = error
-                .and_then(|value| value["code"].as_str())
-                .unwrap_or("aero_error");
-            let message = error
-                .and_then(|value| value["message"].as_str())
-                .unwrap_or("The Aero module rejected the request.");
-            return send(websocket, &emp_websocket_error(status, code, message)).await;
-        }
-        let mut parser = SseJsonParser::new();
-        let mut response_id = None;
-        loop {
-            let events = match await_module(state, monitor, upstream.response.next_chunk()).await {
-                DisconnectRace::Disconnected => {
-                    return if websocket.interrupted() {
-                        TurnResult::Finished
-                    } else {
-                        TurnResult::Closed
-                    };
-                }
-                DisconnectRace::Ready(Ok(Some(chunk))) => match parser.push(&chunk) {
-                    Ok(events) => events,
-                    Err(_) => break,
-                },
-                DisconnectRace::Ready(Ok(None) | Err(_)) => break,
-            };
-            for event in events {
-                let event = Value::Object(event);
-                if event["type"] == "response.created" {
-                    response_id = event["response"]["id"].as_str().map(str::to_owned);
-                }
-                if websocket.send_json(&event).await.is_err() {
-                    return TurnResult::Closed;
-                }
-                if terminal_stream_event(&event) {
-                    return TurnResult::Finished;
-                }
-            }
-        }
-        let error = emp_websocket_error(
-            502,
-            "aero_stream_incomplete",
-            "The Aero stream ended before a terminal event.",
-        );
-        match response_id {
-            Some(id) => {
-                send(
-                    websocket,
-                    &json!({"type":"response.failed","response":{
-                        "id":id, "object":"response", "status":"failed", "error":error["error"]
-                    }}),
-                )
-                .await
-            }
-            None => send(websocket, &error).await,
-        }
-    }
-}
-
-async fn send(websocket: &mut ObservedWebSocket<'_>, event: &Value) -> TurnResult {
-    match websocket.send_json(event).await {
-        Ok(()) => TurnResult::Finished,
-        Err(_) => TurnResult::Closed,
+        relay_response(
+            state,
+            websocket,
+            monitor,
+            upstream.response,
+            ("aero_error", "The Aero module rejected the request."),
+            (
+                "aero_stream_incomplete",
+                "The Aero stream ended before a terminal event.",
+            ),
+        )
+        .await
     }
 }

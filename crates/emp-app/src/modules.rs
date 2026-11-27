@@ -1,4 +1,5 @@
 mod aggregate;
+mod backend;
 pub(crate) mod callbacks;
 mod catalog_hook;
 pub(crate) mod decision;

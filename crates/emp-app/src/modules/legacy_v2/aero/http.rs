@@ -5,7 +5,10 @@ use super::{
 use crate::{
     app::ServerState,
     http::request::Request,
-    modules::identity::{CallLease, Caller},
+    modules::{
+        backend::http::{open_json, relay_response},
+        identity::{CallLease, Caller},
+    },
     server::http::stream::BodyOutput,
     server::http::{error::HttpReply, inference::InferenceOutcome},
     services::{
@@ -13,9 +16,8 @@ use crate::{
         observation::request::{Phase, RequestObservation},
     },
 };
-use axum::body::Bytes;
-use emp_transport::{HttpMethod, HttpResponse, SseFrame, SseJsonParser};
-use serde_json::{Value, json};
+use emp_transport::HttpResponse;
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub(super) enum RelayError {
@@ -43,18 +45,6 @@ impl RelayError {
 pub(super) struct Upstream {
     pub(super) response: HttpResponse,
     _relay: Relay,
-}
-
-pub(super) async fn await_module<F: std::future::Future>(
-    state: &ServerState,
-    monitor: &mut DisconnectMonitor,
-    future: F,
-) -> DisconnectRace<F::Output> {
-    tokio::select! {
-            biased;
-            _ = state.wait_for_shutdown() => DisconnectRace::Disconnected,
-            result = monitor.race(future) => result,
-    }
 }
 
 impl AeroRoute<'_> {
@@ -107,76 +97,13 @@ impl AeroRoute<'_> {
                 return InferenceOutcome::Buffered(HttpReply::error(status, message, Some(code)));
             }
         };
-        let status = upstream.response.status();
-        let content_type = upstream
-            .response
-            .header("content-type")
-            .unwrap_or("application/json");
-        let sse = content_type.starts_with("text/event-stream");
-        if observation
-            .written(
-                downstream.head(status, content_type, std::iter::empty()),
-                false,
-            )
-            .is_err()
-        {
-            return InferenceOutcome::NoBufferedReply;
-        }
-        let mut parser = sse.then(SseJsonParser::new);
-        loop {
-            let next = state
-                .backend
-                .transport
-                .runtime
-                .block_on(monitor.race(upstream.response.next_chunk()));
-            match next {
-                DisconnectRace::Ready(Ok(Some(chunk))) => {
-                    let mut events = Vec::new();
-                    if let Some(parser) = &mut parser {
-                        let mut malformed = false;
-                        for frame in parser.push_frame_results(&chunk) {
-                            match frame {
-                                Ok(SseFrame::Json(event)) => {
-                                    observation.observe_terminal_event(
-                                        event
-                                            .get("type")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default(),
-                                    );
-                                    events.push(event);
-                                }
-                                Ok(SseFrame::Done) => {}
-                                Err(_) => malformed = true,
-                            }
-                        }
-                        if malformed {
-                            events.clear();
-                        }
-                    }
-                    if downstream.flush_frame().is_err() {
-                        break;
-                    }
-                    let diagnostics = observation.frame_chunk(events);
-                    if downstream
-                        .write_frame(Bytes::from(chunk), Some(diagnostics))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                DisconnectRace::Ready(Ok(None)) => {
-                    if downstream.finish_producing().is_ok() && !sse {
-                        observation.http_response(&json!(status), Ok(()));
-                    }
-                    break;
-                }
-                _ => {
-                    let _ = downstream.finish_producing();
-                    break;
-                }
-            }
-        }
-        InferenceOutcome::NoBufferedReply
+        relay_response(
+            state,
+            downstream,
+            observation,
+            &mut monitor,
+            &mut upstream.response,
+        )
     }
 }
 
@@ -361,14 +288,7 @@ async fn open_module(
     headers: &BTreeMap<String, String>,
     body: &Value,
 ) -> Result<HttpResponse, RelayError> {
-    let future = state.backend.transport.client.open(
-        HttpMethod::Post,
-        url,
-        headers.clone(),
-        Some(serde_json::to_vec(body).expect("request JSON")),
-        true,
-    );
-    match await_module(state, monitor, future).await {
+    match open_json(state, monitor, url, headers, body).await {
         DisconnectRace::Ready(Ok(response)) => Ok(response),
         DisconnectRace::Ready(Err(_)) => Err(RelayError::unavailable()),
         DisconnectRace::Disconnected => Err(RelayError::Disconnected),
