@@ -67,7 +67,9 @@ struct Turn {
     cancelled: Arc<Cancellation>,
     worker: Option<JoinHandle<()>>,
     pending: Vec<String>,
-    output: Vec<Value>,
+    /// Count and digest of the normalized assistant output a continuation
+    /// must replay before its tool results; the items themselves are not kept.
+    output: (usize, u64),
     turn_id: Option<String>,
     input_len: usize,
     history: u64,
@@ -169,13 +171,15 @@ pub(super) fn execute<'request, Output: AsMut<super::RequestGuard<'request>>>(
             && !turn.pending.is_empty()
             && turn.input_len <= items.len()
             && turn.history == history(&items[..turn.input_len])
-            && (callback.is_none()
-                || items[turn.input_len..]
-                    .strip_prefix(turn.output.as_slice())
-                    .is_some_and(|outputs| {
-                        outputs.len() == turn.pending.len()
-                            && outputs.iter().all(|item| tool_outputs.contains(&item))
-                    }))
+            && (callback.is_none() || {
+                let (count, replayed) = turn.output;
+                let rest = &items[turn.input_len..];
+                rest.len() == count + turn.pending.len()
+                    && digest(&rest[..count]) == replayed
+                    && rest[count..]
+                        .iter()
+                        .all(|item| tool_outputs.contains(&item))
+            })
             && (turn_id.is_none() || turn.turn_id.is_none() || turn_id == turn.turn_id)
             && turn
                 .pending
@@ -215,7 +219,7 @@ pub(super) fn execute<'request, Output: AsMut<super::RequestGuard<'request>>>(
             cancelled,
             worker: Some(worker),
             pending: Vec::new(),
-            output: Vec::new(),
+            output: (0, digest(&[])),
             turn_id,
             input_len: items.len(),
             history: history(items),
@@ -320,7 +324,7 @@ pub(super) fn execute<'request, Output: AsMut<super::RequestGuard<'request>>>(
     if stateless || turn.pending.is_empty() {
         drop(current.take());
     } else if callback.is_some() {
-        turn.output = items
+        let normalized = items
             .iter()
             .cloned()
             .map(|mut item| {
@@ -336,12 +340,19 @@ pub(super) fn execute<'request, Output: AsMut<super::RequestGuard<'request>>>(
                 }
                 item
             })
-            .collect();
+            .collect::<Vec<_>>();
+        turn.output = (normalized.len(), digest(&normalized));
     }
     result.map(|response| ClaudeCliCompletion {
         response,
         route: candidate,
     })
+}
+
+fn digest(items: &[Value]) -> u64 {
+    let mut hash = DefaultHasher::new();
+    items.hash(&mut hash);
+    hash.finish()
 }
 
 fn history(

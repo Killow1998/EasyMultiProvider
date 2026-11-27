@@ -83,11 +83,13 @@ class CoreError(AeroError):
 
 class EmpBackend:
     def __init__(
-        self, base_url, token, session, on_event=None, headers=None, operation=None
+        self, base_url, token, session, on_event=None, headers=None, operation=None,
+        pair=None,
     ):
         self.url = urlsplit(base_url)
         self.token = token
         self.session = session
+        self.pair = pair
         self.on_event = on_event
         self.headers = headers or {}
         self.operation = operation
@@ -132,7 +134,7 @@ class EmpBackend:
                 headers["Content-Type"] = "application/json"
                 headers["session-id"] = self.session + ":" + digest(body["model"])[:12]
                 if role:
-                    headers["x-emp-aero-role-session"] = digest([self.session, role])
+                    headers["x-emp-aero-role-session"] = digest([self.pair, role])
             connection.request(
                 "POST",
                 self.url.path.rstrip("/") + path if body is not None else path,
@@ -667,6 +669,7 @@ def handler_for(
                             )
                         },
                         self.headers["x-emp-operation"] if callback else None,
+                        key,
                     )
                 )
                 engine = Engine(
