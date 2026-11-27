@@ -143,9 +143,6 @@ mod implementation {
         pub(crate) fn quota_retry(&self) {}
 
         #[inline]
-        pub(crate) fn aero_roles_validated(&self) {}
-
-        #[inline]
         pub(crate) fn websocket_turn_queued(&self) {}
 
         #[inline]
@@ -500,7 +497,6 @@ mod implementation {
         pub(crate) subscription_candidate: Mutex<Option<OutputProbe>>,
         pub(crate) quota_target_checked: Mutex<Option<OutputProbe>>,
         pub(crate) quota_retry: Mutex<Option<OutputProbe>>,
-        pub(crate) aero_roles_validated: Mutex<Option<OutputProbe>>,
         pub(crate) websocket_turn_queued: Mutex<Option<OutputProbe>>,
         pub(crate) team_background: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) module_routes: Mutex<Vec<(String, String, u64, String)>>,
@@ -534,10 +530,6 @@ mod implementation {
 
         pub(crate) fn quota_retry(&self) {
             take_probe(&self.quota_retry);
-        }
-
-        pub(crate) fn aero_roles_validated(&self) {
-            take_probe(&self.aero_roles_validated);
         }
 
         pub(crate) fn websocket_turn_queued(&self) {

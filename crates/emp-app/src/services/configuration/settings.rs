@@ -69,11 +69,9 @@ pub(crate) fn update(
                     updated[key] = value;
                 }
                 validate_update(state, &updated, &before).map_err(ChangeError::invalid)?;
-                let sources = policy
+                policy
                     .validate_aero_update(&before, &updated, generation.is_some())
-                    .map_err(ChangeError::invalid)?;
-                state.lifecycle.test_hooks.aero_roles_validated();
-                Ok(sources)
+                    .map_err(ChangeError::invalid)
             };
             let (mut current, validated) =
                 if generation.is_some() || policy.projects_configuration() {
@@ -91,9 +89,7 @@ pub(crate) fn update(
                 };
             let changed = *current != before;
             let commit = || {
-                if validated?.is_some_and(|sources| policy.aero_role_sources(&updated) != sources) {
-                    return Err(ChangeError::Conflict("aero.settings_changed".into()));
-                }
+                validated?;
                 commit(state, &mut current, &before, &updated, receipt)
             };
             if let Some(generation) = generation {

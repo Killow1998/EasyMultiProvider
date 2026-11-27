@@ -1159,13 +1159,6 @@ fn packaged_api3_rechecks_team_permissions_before_role_traffic() {
     let shared = fixture.share();
     fixture.devices.pop().unwrap().stop();
     let workspace = &fixture.workspaces[1];
-    let mut config: Value =
-        serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
-    config["aero_profiles"] = json!([{
-        "id":"aero/team", "name":"Team fixture", "planner":{"model":shared},
-        "executor":{"model":"personal/model"},
-    }]);
-    workspace.write_config(config);
     let directory = workspace.root.join("state/modules");
     let mut modules: Value =
         serde_json::from_slice(&fs::read(directory.join("modules.json")).unwrap()).unwrap();
@@ -1173,6 +1166,13 @@ fn packaged_api3_rechecks_team_permissions_before_role_traffic() {
     save_modules(workspace, &modules);
     fixture.devices.push(fixture.release.start_emp(workspace));
     let emp = &fixture.devices[1];
+    let mut public = super::report(emp, "/api/config");
+    public["aero_profiles"] = json!([{
+        "id":"aero/team", "name":"Team fixture", "planner":{"model":shared},
+        "executor":{"model":"personal/model"},
+    }]);
+    let saved = emp.post("/api/config", &public);
+    assert_eq!(saved.status, 200, "{}", saved.text());
 
     fixture
         .subscription

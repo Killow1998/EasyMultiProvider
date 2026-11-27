@@ -523,38 +523,33 @@ impl<'state> LegacyPolicy<'state> {
         }
     }
 
+    /// Role availability is input validation only. Sources change outside
+    /// EMP's locks, so a pair whose role later disappears is simply not
+    /// published; commit does not recheck it.
     pub(crate) fn validate_aero_update(
         &self,
         current: &Value,
         updated: &Value,
         normalized_by_module: bool,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<(), String> {
         if current["aero_profiles"] == updated["aero_profiles"] {
-            return Ok(None);
+            return Ok(());
         }
         if !normalized_by_module && self.0.backend.modules.v2(Module::Aero).is_none() {
             return Err("module_disabled".into());
         }
-        let mut read = None;
         aero::validate_update(current, updated, || {
-            read.insert(self.aero_role_sources(updated)).clone()
-        })?;
-        Ok(read)
-    }
-
-    /// The models Aero roles are validated against. A save compares this
-    /// again before committing, so a source change after validation conflicts.
-    pub(crate) fn aero_role_sources(&self, updated: &Value) -> Value {
-        crate::services::catalog::source_catalog(
-            self.0,
-            updated,
-            self.0
-                .backend
-                .modules
-                .registry
-                .get(host::TEAM)
-                .is_some_and(|team| team.catalog && team.hooks.contains(&ProjectCatalog)),
-        )
+            crate::services::catalog::source_catalog(
+                self.0,
+                updated,
+                self.0
+                    .backend
+                    .modules
+                    .registry
+                    .get(host::TEAM)
+                    .is_some_and(|team| team.catalog && team.hooks.contains(&ProjectCatalog)),
+            )
+        })
     }
 
     pub(crate) fn subscription_scan(
