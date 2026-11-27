@@ -156,13 +156,19 @@ impl InferenceRoute {
                 body.get("stream"),
             );
             observation.phase(Phase::ResolveRoute);
-            let operation = if matches!(self, Self::Compact) {
-                backend::Operation::Compact
-            } else {
-                backend::Operation::Responses
-            };
+            let compact = matches!(self, Self::Compact);
             if let Some(result) =
-                backend::relay_http(state, sink, request, &body, observation, operation)
+                backend::relay_http(state, sink, request, &body, observation, compact).or_else(
+                    || {
+                        crate::modules::aero_callback(state).relay_http(
+                            sink,
+                            request,
+                            &body,
+                            observation,
+                            compact,
+                        )
+                    },
+                )
             {
                 return result;
             }
@@ -214,14 +220,34 @@ async fn materialize(
 ) -> Response {
     run_blocking(move || {
         let _work = call.work;
-        let history = call.history.expect("admitted history capability");
+        let (history, cancellation) = call.history.expect("admitted history capability");
+        if cancellation.is_cancelled() {
+            return no_response();
+        }
         let reader = emp_codex::history::CodexHomeHistoryReader::new(&state.backend.codex.home);
-        match emp_context::prepare(&history.body, &history.headers, false, &reader) {
+        let prepared = emp_context::prepare(&history.body, &history.headers, false, &reader);
+        if cancellation.is_cancelled() {
+            return no_response();
+        }
+        match prepared {
             Ok(mut body) => {
-                let history = emp_modules::manifest::backend::MaterializedHistory {
-                    input: body["input"].take(),
-                };
-                HttpReply::new(200, serde_json::to_vec(&history).expect("history JSON"))
+                let mut materialized = history.body.clone();
+                materialized["_aero_visible_input"] = body["input"].take();
+                if serde_json::to_vec(&materialized)
+                    .expect("request JSON")
+                    .len()
+                    > emp_transport::MAX_PROXY_REQUEST_BYTES
+                {
+                    HttpReply::error(
+                        400,
+                        "request body must be 1..67108864 bytes",
+                        Some("aero_error"),
+                    )
+                } else {
+                    HttpReply::ok_json(
+                        &serde_json::json!({"input": materialized["_aero_visible_input"].take()}),
+                    )
+                }
             }
             Err(error) => crate::api::history_conflict(&error),
         }

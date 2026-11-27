@@ -252,12 +252,13 @@ pub(super) fn project(
             let mut names = BTreeMap::new();
             let mut additions = Vec::new();
             let occupied = |name: &str| {
-                !aero::route_available(config, name)
+                ids.contains_key(name) || !aero::route_available(config, name)
                     || base_aliases.iter().any(|(slug, alias)| *slug == name || *alias == name)
             };
             let legacy_names = !aero_projected && module.settings.is_none();
             let conflicts = |name: &str| {
-                (legacy_names && aero::profile(config, name).is_some())
+                ids.contains_key(name)
+                    || (legacy_names && aero::profile(config, name).is_some())
                     || delta.routes.contains_key(name)
                     || base_aliases.iter().any(|(slug, alias)| {
                         *alias == name && !hide.contains(slug) && !delta.hidden.contains(*slug)
@@ -394,9 +395,6 @@ fn reserve_addition(
     if canonical_exists || occupied(&entry.id) || pending.contains_key(&entry.id) {
         entry.model = None;
         entry.management = None;
-    }
-    if canonical_exists {
-        names.remove(&entry.id);
     }
     names.retain(|name| !occupied(name));
     if let Some(name) = names.iter().find(|name| clashes(name)) {

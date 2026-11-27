@@ -22,7 +22,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::sync::watch;
@@ -31,6 +31,7 @@ type Slots = BTreeMap<Arc<str>, Arc<Mutex<Slot>>>;
 
 pub struct ModuleRegistry {
     slots: Mutex<Slots>,
+    catalog_generation: Arc<AtomicU64>,
     official: BTreeMap<Module, Arc<Mutex<Slot>>>,
     pub(crate) saved: Mutex<Installs>,
     pub(crate) load_error: Option<&'static str>,
@@ -42,8 +43,9 @@ pub struct ModuleRegistry {
 
 impl Default for ModuleRegistry {
     fn default() -> Self {
+        let catalog_generation = Arc::new(AtomicU64::new(0));
         let official: BTreeMap<_, _> = Module::ALL
-            .map(|module| (module, Arc::new(Mutex::new(Slot::default()))))
+            .map(|module| (module, Arc::new(Mutex::new(Slot::new(&catalog_generation)))))
             .into();
         Self {
             slots: Mutex::new(
@@ -52,6 +54,7 @@ impl Default for ModuleRegistry {
                     .map(|(module, slot)| (Arc::from(module.id()), slot.clone()))
                     .collect(),
             ),
+            catalog_generation,
             official,
             saved: Mutex::default(),
             load_error: None,
@@ -71,6 +74,7 @@ pub(crate) enum Protocol {
 
 #[derive(Default)]
 pub(crate) struct Slot {
+    catalog_generation: Arc<AtomicU64>,
     protocol: Option<Protocol>,
     runtime: Option<Runtime>,
     error: Option<&'static str>,
@@ -79,6 +83,13 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    fn new(catalog_generation: &Arc<AtomicU64>) -> Self {
+        Self {
+            catalog_generation: catalog_generation.clone(),
+            ..Self::default()
+        }
+    }
+
     fn dispatching(&self) -> Option<&Arc<ActiveModule>> {
         match &self.runtime {
             Some(Runtime::V3(module)) if super::team_client::dispatching(module) => Some(module),
@@ -168,6 +179,9 @@ impl Slot {
         self.error = error;
         self.rolled_back_from = rolled_back_from;
         let retired = std::mem::replace(&mut self.runtime, next);
+        if retired.is_some() || self.runtime.is_some() {
+            self.catalog_generation.fetch_add(1, Ordering::Release);
+        }
         if id == super::host::TEAM
             && let Some(Runtime::V3(active)) = &retired
         {
@@ -433,7 +447,7 @@ impl ModuleRegistry {
             configure(&mut slot, Some(&mut saved))
         } else {
             self.probes.publish(&self.slots, &id, |slots| {
-                let mut slot = Slot::default();
+                let mut slot = Slot::new(&self.catalog_generation);
                 if slots.contains_key(&id) {
                     return Err("module_busy");
                 }
@@ -501,7 +515,11 @@ impl ModuleRegistry {
         slot.lock().expect("module runtime").dispatching().cloned()
     }
 
-    pub(super) fn has_inference_backends(&self) -> bool {
+    pub(crate) fn catalog_generation(&self) -> u64 {
+        self.catalog_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn has_inference_backends(&self) -> bool {
         self.slots
             .lock()
             .expect("module registry")
@@ -540,7 +558,7 @@ impl ModuleRegistry {
 
     pub fn revoke(&self, id: &str, generation: u64) {
         let official = official_module(id);
-        let _saved = official.map(|_| self.saved.lock().expect("module settings"));
+        let saved = official.map(|_| self.saved.lock().expect("module settings"));
         let retired = self.probes.publish(&self.slots, id, |slots| {
             let mut slot = slots.get(id)?.lock().expect("module runtime");
             if !matches!(&slot.runtime, Some(Runtime::V3(active)) if active.generation == generation)
@@ -554,6 +572,12 @@ impl ModuleRegistry {
             }
             Some(retired)
         });
-        drop(retired);
+        drop(saved);
+        if retired.is_some() {
+            drop(retired);
+            if let Some(state) = self.host_state.get().and_then(Weak::upgrade) {
+                crate::services::catalog::refresh_backend_routes(&state);
+            }
+        }
     }
 }

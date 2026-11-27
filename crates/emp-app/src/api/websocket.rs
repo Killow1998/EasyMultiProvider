@@ -387,9 +387,9 @@ async fn responses_turns(
         let etag = etag.unwrap_or_default();
         if websocket.send_json(&serde_json::json!({"type":"codex.response.metadata","headers":{"x-models-etag":etag}})).await.is_err(){return;}
         websocket.observation.phase(Phase::ResolveRoute);
-        let backend = request_body["model"].as_str().and_then(|model| {
-            backend::lookup_backend(&routes, model, backend::Operation::Responses)
-        });
+        let backend = request_body["model"]
+            .as_str()
+            .and_then(|model| backend::lookup_backend(&routes, model, false));
         let aero = backend
             .is_none()
             .then(|| block_in_place(|| crate::modules::aero_callback(state).route(&request_body)))
@@ -431,13 +431,7 @@ async fn responses_turns(
             let result = match (backend, aero) {
                 (Some(target), _) => {
                     target
-                        .serve(
-                            state,
-                            &request_body,
-                            (request, &request_headers),
-                            &mut websocket,
-                            &mut monitor,
-                        )
+                        .serve(state, &request_body, request, &mut websocket, &mut monitor)
                         .await
                 }
                 (None, Some(Ok(route))) => {

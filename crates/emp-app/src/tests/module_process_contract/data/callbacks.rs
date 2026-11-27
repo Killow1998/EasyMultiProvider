@@ -1,6 +1,6 @@
 use super::{
-    FIRST_EVENT, LAST_EVENT, accept_sideband, assert_stream_bytes, budget, fields, finish_sse,
-    public_request, read_head, send, start, start_sse,
+    CATALOG_CALLS, FIRST_EVENT, LAST_EVENT, accept_sideband, assert_stream_bytes, budget, fields,
+    finish_sse, public_request, publish, read_head, send, start, start_sse,
 };
 use crate::{
     lifecycle::ServerHandle,
@@ -103,7 +103,7 @@ pub(super) async fn child(
             .unwrap();
         return;
     }
-    let sse = target.starts_with(b"/callback?sse");
+    let sse = target.starts_with(b"/callback?sse") || target == b"/inference";
     if sse {
         parent.write_all(PARENT_STREAM).await.unwrap();
         parent.write_all(FIRST_EVENT).await.unwrap();
@@ -497,6 +497,97 @@ fn callbacks_use_the_parent_slot_and_record_the_parent_caller() {
         assert_eq!(row["calls"], 1);
         assert_eq!(row["input_tokens"], 3);
         assert_eq!(row["output_tokens"], 2);
+        process.stop().await.unwrap();
+    });
+}
+
+async fn start_inference(
+    server: &ServerHandle,
+    root: &Path,
+) -> (
+    crate::modules::process::ModuleProcess,
+    TcpListener,
+    std::path::PathBuf,
+) {
+    let (mut command, side) = super::fixture_with_sideband("data").await;
+    let count = root.join("catalog-calls");
+    command.env(CATALOG_CALLS, &count);
+    let process = publish(server, root, 1, command).await;
+    let state = server.state.clone();
+    tokio::task::spawn_blocking(move || crate::services::catalog::refresh_backend_routes(&state))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&count).unwrap(), b"p");
+    (process, side, count)
+}
+
+#[test]
+fn inference_backend_releases_business_at_eof_with_final_write_paused() {
+    run(2, async |server, root, _, auth, _| {
+        let (process, listener, _) = start_inference(server, root).await;
+        let wire = json_request(
+            server.local_addr().port(),
+            RESPONSES,
+            &[auth],
+            br#"{"model":"fixture/inference","input":"fixture","stream":true}"#,
+        );
+        let (writing, resume) = server
+            .state
+            .lifecycle
+            .test_hooks
+            .pause_response_write(RESPONSES, b"data:z");
+        let mut parent = send(server, &wire).await;
+        let mut side = accept_sideband(&listener).await;
+        let head = read_head(&mut side).await.unwrap();
+        let [operation]: [_; 1] = fields(&head, OPERATION_HEADER).try_into().unwrap();
+        let callback = read_head(&mut side).await.unwrap();
+        let callback = std::str::from_utf8(&callback).unwrap();
+        let mut lines = callback.lines();
+        let credentials = Credentials {
+            address: (Ipv4Addr::LOCALHOST, lines.nth(1).unwrap().parse().unwrap()).into(),
+            bearer: callback.lines().next().unwrap().into(),
+            operation: format!(
+                "{OPERATION_HEADER}: {}",
+                std::str::from_utf8(operation).unwrap()
+            ),
+        };
+        assert_status(&read_head(&mut parent).await.unwrap(), 200);
+        assert_stream_bytes(&mut parent, b"data:a\n\n").await;
+        side.write_u8(b'f').await.unwrap();
+        writing.await.unwrap();
+        server
+            .state
+            .lifecycle
+            .admission
+            .wait_for_business_idle()
+            .await;
+        credentials.reject(&credentials.headers(), 403).await;
+        resume.send(()).unwrap();
+        assert_stream_bytes(&mut parent, b"data:z\n\n").await;
+        let mut tail = Vec::new();
+        parent.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"0\r\n\r\n");
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn ordinary_inference_does_not_request_a_module_catalog_projection() {
+    run(2, async |server, root, upstream, auth, _| {
+        let (process, _, count) = start_inference(server, root).await;
+        let wire = json_request(server.local_addr().port(), RESPONSES, &[auth], STREAM);
+        let mut client = send(server, &wire).await;
+        let mut provider = upstream_stream(upstream).await;
+        provider.write_all(LAST).await.unwrap();
+        assert_status(&read_head(&mut client).await.unwrap(), 200);
+        let mut body = Vec::new();
+        client.read_to_end(&mut body).await.unwrap();
+        assert!(
+            String::from_utf8(body)
+                .unwrap()
+                .contains("response.completed")
+        );
+        assert_eq!(std::fs::read(&count).unwrap(), b"p");
         process.stop().await.unwrap();
     });
 }

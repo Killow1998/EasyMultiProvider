@@ -1,6 +1,9 @@
 use crate::{
     http::response::status_text,
-    modules::{Call, CallParent, callbacks::CallbackCancel},
+    modules::{
+        Call, CallParent,
+        callbacks::{CallbackCancel, OperationRef},
+    },
     server::{
         disconnect::{DisconnectMonitor, UpstreamCancel},
         http::error::response_head,
@@ -145,12 +148,17 @@ pub(crate) struct BodyOutput<'a> {
 enum ResponseWork {
     Request(BusinessToken),
     Delegated(Call),
+    Backend(OperationRef),
 }
 
 impl ResponseWork {
-    fn handoff(work: Option<Self>, publish: impl FnOnce()) {
+    fn handoff(work: Option<Self>, delivered: bool, publish: impl FnOnce()) {
         match work {
             Some(Self::Delegated(mut call)) => call.finish_with(publish),
+            Some(Self::Backend(mut operation)) => {
+                operation.finish(delivered, |_| {});
+                publish();
+            }
             Some(Self::Request(business)) => business.finish_with(publish),
             None => publish(),
         }
@@ -225,6 +233,10 @@ impl<'a> BodyOutput<'a> {
         Some(key)
     }
 
+    pub(crate) fn attach_backend(&mut self, operation: OperationRef) {
+        self.work = Some(ResponseWork::Backend(operation));
+    }
+
     pub(crate) fn head<'headers>(
         &mut self,
         status: u16,
@@ -295,21 +307,22 @@ impl<'a> BodyOutput<'a> {
 
     pub(super) fn finish(mut self, response: impl FnOnce() -> Response) -> io::Result<()> {
         let reply = self.response.is_some().then(response);
-        self.finish_output(reply)
+        self.finish_output(reply, true)
     }
 
     pub(crate) fn finish_producing(&mut self) -> io::Result<()> {
-        if matches!(self.work, Some(ResponseWork::Delegated(_))) {
-            return self.finish_output(None);
-        }
-        ResponseWork::handoff(self.work.take(), || {
+        ResponseWork::handoff(self.work.take(), true, || {
             self.hooks.stream_handoff(true);
         });
         self.flush_frame()
     }
 
-    fn finish_output(&mut self, reply: Option<Response>) -> io::Result<()> {
-        let confirmation = self.close(reply);
+    pub(crate) fn finish_module_stream(&mut self, delivered: bool) -> io::Result<()> {
+        self.finish_output(None, delivered)
+    }
+
+    fn finish_output(&mut self, reply: Option<Response>, delivered: bool) -> io::Result<()> {
+        let confirmation = self.close(reply, delivered);
         if std::mem::take(&mut self.frame_pending) {
             confirmation
                 .expect("queued response frame")
@@ -319,7 +332,7 @@ impl<'a> BodyOutput<'a> {
         Ok(())
     }
 
-    fn close(&mut self, reply: Option<Response>) -> Option<mpsc::Receiver<()>> {
+    fn close(&mut self, reply: Option<Response>, delivered: bool) -> Option<mpsc::Receiver<()>> {
         let (mut send, confirmation) = self
             .stream
             .take()
@@ -329,7 +342,7 @@ impl<'a> BodyOutput<'a> {
         let work = self.work.take();
         let stream_handoff = send.is_some() && work.is_some();
         let after_handoff = self.after_handoff.take();
-        ResponseWork::handoff(work, || {
+        ResponseWork::handoff(work, delivered, || {
             if let (Some(sender), Some(response)) = (sender, reply) {
                 self.hooks
                     .publish_output(Some(&self.delivery.write_hook), || {
@@ -351,7 +364,7 @@ impl<'a> BodyOutput<'a> {
 
 impl Drop for BodyOutput<'_> {
     fn drop(&mut self) {
-        drop(self.close(None));
+        drop(self.close(None, false));
     }
 }
 

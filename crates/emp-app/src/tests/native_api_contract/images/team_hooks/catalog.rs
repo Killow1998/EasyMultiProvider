@@ -627,11 +627,14 @@ fn executable_and_ordinary_projections_cannot_claim_an_api2_aero_history_name() 
                 "route_names":["aero/previous"], "planner":{"model":MODEL},"executor":{"model":MODEL}}]);
         },
     );
-    let claimed = Arc::new(std::sync::Mutex::new(("aero/previous", false)));
+    let claimed = Arc::new(std::sync::Mutex::new(("aero/previous", false, false)));
     let requested = claimed.clone();
     let team = catalog_contract(&server, root.path(), json!("host_reply"), move |_| {
-        let (id, executable) = *requested.lock().unwrap();
-        let mut entry = addition(id, "team");
+        let (id, executable, alias) = *requested.lock().unwrap();
+        let mut entry = addition(if alias { "team/aliased" } else { id }, "team");
+        if alias {
+            entry["aliases"] = json!([id]);
+        }
         if executable {
             entry["family_id"] = json!("team/fixture");
             entry["backend_route_id"] = json!("team/route");
@@ -643,7 +646,7 @@ fn executable_and_ordinary_projections_cannot_claim_an_api2_aero_history_name() 
     });
     for id in ["aero/previous", FAMILY] {
         for executable in [false, true] {
-            *claimed.lock().unwrap() = (id, executable);
+            *claimed.lock().unwrap() = (id, executable, false);
             let models = plain_catalog(&server);
             assert_eq!(
                 contains(&models["data"], "id", CONTRIBUTED),
@@ -653,6 +656,21 @@ fn executable_and_ordinary_projections_cannot_claim_an_api2_aero_history_name() 
             assert!(contains(&models["data"], "id", "aero/current"), "{models}");
             assert!(!contains(&models["data"], "id", id), "{id}: {models}");
         }
+    }
+    for executable in [false, true] {
+        *claimed.lock().unwrap() = (FAMILY, executable, true);
+        let config = server.state.backend.configuration.snapshot().unwrap();
+        let (catalog, routes) =
+            crate::services::catalog::server_catalog_with_routes(&server.state, &config);
+        assert_eq!(
+            contains(&catalog["models"], "slug", "team/aliased"),
+            executable
+        );
+        assert_eq!(
+            contains(&catalog["models"], "slug", CONTRIBUTED),
+            executable
+        );
+        assert_eq!(routes.resolve(FAMILY), Some(FAMILY));
     }
     server.shutdown().unwrap();
     drop(team);

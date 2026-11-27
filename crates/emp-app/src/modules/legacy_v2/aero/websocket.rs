@@ -61,17 +61,6 @@ impl AeroRoute<'_> {
                 return send(websocket, &event).await;
             }
         };
-        relay_response(
-            state,
-            websocket,
-            monitor,
-            upstream.response,
-            ("aero_error", "The Aero module rejected the request."),
-            (
-                "aero_stream_incomplete",
-                "The Aero stream ended before a terminal event.",
-            ),
-        )
-        .await
+        relay_response(state, websocket, monitor, upstream.response).await
     }
 }

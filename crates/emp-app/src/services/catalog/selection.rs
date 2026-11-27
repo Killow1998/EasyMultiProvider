@@ -1,5 +1,8 @@
 //! Selecting discovered models commits their config and generated catalog together.
-use super::{DiscoveryError, accounts::CatalogPublication, generated_catalog_path, server_catalog};
+use super::{
+    DiscoveryError, accounts::CatalogPublication, generated_catalog_path,
+    server_catalog_with_routes,
+};
 use crate::app::ServerState;
 use crate::services::configuration::ChangeError;
 use emp_state::discovery_merge::{SelectedModels, merge_model_selection};
@@ -43,11 +46,13 @@ pub(super) fn select_models(
             configuration.official_models,
         )
         .map_err(ChangeError::invalid)?;
-        let catalog = server_catalog(state, &merged.config);
+        let (catalog, routes) = server_catalog_with_routes(state, &merged.config);
         let mut config = configuration.edit().map_err(|_| ChangeError::Unavailable)?;
         if let Some((model_count, _)) = publication.commit(
             &catalog_path,
             catalog,
+            routes,
+            &snapshot,
             Some((&mut config, &snapshot, &merged.config)),
         )? {
             return Ok(ModelSelection {

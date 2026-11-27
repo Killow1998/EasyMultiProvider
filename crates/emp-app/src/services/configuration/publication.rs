@@ -78,7 +78,10 @@ pub(crate) fn after_commit(
                 None
             }
         }
-        CommittedChange::Module(_) => None,
+        CommittedChange::Module(_) => {
+            catalog::refresh_backend_routes(state);
+            None
+        }
         CommittedChange::NativeLogin => {
             runtime::mark_active_pending(state, "Codex login changed; restart Codex Runtime");
             state

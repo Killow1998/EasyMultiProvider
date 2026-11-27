@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from engine import AeroError, Engine, digest, expand_continuation
 from events import ResponseEvents
+from profiles import encoded, route_name
 from settings import DEFAULT_RUNTIME, ROOT, gateway_key, load_config
 
 
@@ -145,6 +146,8 @@ class EmpBackend:
                     except (ValueError, KeyError, TypeError):
                         pass
                     else:
+                        if path == "/context/materialize" and response.status == 400:
+                            raise AeroError(payload["error"]["message"])
                         if isinstance(code, str) and (
                             code.startswith("workspace_")
                             or code in (
@@ -597,12 +600,16 @@ def handler_for(
                     session = session or body.get("prompt_cache_key")
                     if not isinstance(session, str) or not session:
                         raise AeroError("session_id header or prompt_cache_key is required")
+                    session = session.encode("utf-8").decode("latin-1")
                     caller = context["caller_id"]
                     request_id = context["request_id"]
                     profile = next(
                         profile
-                        for profile in context["settings"]
-                        if profile["id"] == context["route_id"]
+                        for profile in reversed(context["settings"])
+                        if any(
+                            body["model"] in (route, encoded(route))
+                            for route in [route_name(profile["name"]), *profile["route_names"]]
+                        )
                     )
                     request_config = {
                         "upstream": callback[0],
@@ -807,11 +814,11 @@ def handler_for(
                     )
                     self.wfile.flush()
                 else:
-                    headers = (
-                        (("X-Aero-History", "failed"),)
-                        if code == "history_reconstruction_failed"
-                        else ()
-                    )
+                    headers = ()
+                    if code == "history_reconstruction_failed":
+                        headers = (("X-Aero-History", payload["error"]["reason"]),)
+                    elif code == "aero_session_required":
+                        headers = (("X-Aero-Error", code),)
                     self.send_json(status, payload, headers)
             except OSError:
                 self.close_connection = True

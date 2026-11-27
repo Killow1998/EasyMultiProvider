@@ -315,7 +315,7 @@ pub(super) async fn drive_http(
                 Some(AdmittedCallback {
                     identity,
                     work: Some(work),
-                    history,
+                    history: history.map(|history| (history, cancellation.clone())),
                 }),
                 Some(cancellation),
             )

@@ -117,6 +117,7 @@ pub(crate) fn update(
             )
             .map_err(|_| ChangeError::Unavailable)?;
             drop(operation);
+            crate::services::catalog::refresh_backend_routes(state);
             Ok(())
         },
     )

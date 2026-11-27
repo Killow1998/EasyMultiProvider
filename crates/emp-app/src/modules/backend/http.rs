@@ -47,7 +47,7 @@ pub(in crate::modules) fn relay_response(
     observation: &mut RequestObservation,
     monitor: &mut DisconnectMonitor,
     response: &mut HttpResponse,
-) -> bool {
+) {
     let status = response.status();
     let content_type = response
         .header("content-type")
@@ -60,7 +60,8 @@ pub(in crate::modules) fn relay_response(
         )
         .is_err()
     {
-        return false;
+        let _ = downstream.finish_module_stream(false);
+        return;
     }
     let mut parser = sse.then(SseJsonParser::new);
     loop {
@@ -94,27 +95,34 @@ pub(in crate::modules) fn relay_response(
                     }
                 }
                 if downstream.flush_frame().is_err() {
-                    return false;
+                    break;
                 }
                 let diagnostics = observation.frame_chunk(events);
                 if downstream
                     .write_frame(Bytes::from(chunk), Some(diagnostics))
                     .is_err()
                 {
-                    return false;
+                    break;
                 }
             }
             DisconnectRace::Ready(Ok(None)) => {
-                let delivered = downstream.finish_producing().is_ok();
-                if delivered && !sse {
+                if downstream.finish_module_stream(true).is_ok() && !sse {
                     observation.http_response(&json!(status), Ok(()));
                 }
-                return delivered;
+                return;
             }
-            _ => {
-                let _ = downstream.finish_producing();
-                return false;
-            }
+            _ => break,
         }
     }
+    let _ = downstream.finish_module_stream(false);
+}
+
+pub(super) fn history_error(response: &HttpResponse) -> Option<emp_context::HistoryError> {
+    (response.status() == 409)
+        .then(|| {
+            response
+                .header("x-aero-history")
+                .map(emp_context::HistoryError::new)
+        })
+        .flatten()
 }

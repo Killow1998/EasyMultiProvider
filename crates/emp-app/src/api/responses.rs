@@ -52,15 +52,6 @@ pub(crate) fn execute<'a>(
 ) -> InferenceOutcome {
     let incoming = request.incoming();
     let incoming = observation.headers(incoming);
-    if let Some(aero) = crate::modules::aero_callback(state).route(&body) {
-        if downstream.callback_cancel().is_some() {
-            return recursive_callback();
-        }
-        return match aero {
-            Ok(route) => route.relay(downstream, &body, (request, &incoming), observation, false),
-            Err(unavailable) => unavailable.reply(&body, (request, &incoming), observation),
-        };
-    }
     let deadline =
         (!body.get("stream").is_some_and(json_truthy)).then(|| native::buffered_deadline(state));
     let PreparedRequest {

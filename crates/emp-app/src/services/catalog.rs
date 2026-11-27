@@ -16,9 +16,9 @@ pub(crate) use accounts::tests::{
     publish_pending_for_test,
 };
 pub(crate) use accounts::{
-    CatalogRefreshError, CatalogState, account_source_changed, refresh_catalog,
-    refresh_subscription, request_publication, request_refresh, retry_catalog_publication,
-    run_refresh_worker, stop_refresh_worker,
+    CatalogRefreshError, CatalogState, account_source_changed, refresh_backend_routes,
+    refresh_catalog, refresh_subscription, request_publication, request_refresh,
+    retry_catalog_publication, run_refresh_worker, stop_refresh_worker,
 };
 pub(crate) use discovery::{
     DiscoveryError, ProviderDiscovery, discover, metadata as model_metadata,

@@ -1,12 +1,15 @@
 use super::{
     Relay,
-    callback::{AeroRoute, AeroUnavailable},
+    callback::{AeroCallback, AeroRoute, AeroUnavailable},
 };
 use crate::{
     app::ServerState,
     http::request::Request,
     modules::{
-        backend::http::{open_json, relay_response},
+        backend::{
+            SESSION_REQUIRED, UNAVAILABLE,
+            http::{open_json, relay_response},
+        },
         identity::{CallLease, Caller},
     },
     server::http::stream::BodyOutput,
@@ -34,11 +37,8 @@ impl RelayError {
     );
 
     fn unavailable() -> Self {
-        Self::Request(
-            503,
-            "aero_runtime_unavailable",
-            "The Aero module could not start or connect.",
-        )
+        let (status, code, message) = UNAVAILABLE;
+        Self::Request(status, code, message)
     }
 }
 
@@ -47,8 +47,29 @@ pub(super) struct Upstream {
     _relay: Relay,
 }
 
+impl AeroCallback<'_> {
+    pub(crate) fn relay_http(
+        &self,
+        downstream: &mut BodyOutput,
+        request: Request<'_>,
+        body: &Value,
+        observation: &mut RequestObservation,
+        compact: bool,
+    ) -> Option<InferenceOutcome> {
+        let aero = self.route(body)?;
+        if downstream.callback_cancel().is_some() {
+            return Some(crate::api::responses::recursive_callback());
+        }
+        let headers = observation.headers(request.incoming());
+        Some(match aero {
+            Ok(route) => route.relay(downstream, body, (request, &headers), observation, compact),
+            Err(unavailable) => unavailable.reply(body, (request, &headers), observation),
+        })
+    }
+}
+
 impl AeroRoute<'_> {
-    pub(crate) fn relay(
+    fn relay(
         &self,
         downstream: &mut BodyOutput,
         body: &Value,
@@ -134,11 +155,7 @@ fn validate(
                 .map(|(_, value)| value.as_str())
         })
         .or_else(|| body["prompt_cache_key"].as_str())
-        .ok_or((
-            400,
-            "aero_session_required",
-            "Aero requires a stable session-id header or prompt_cache_key.",
-        ))?
+        .ok_or(SESSION_REQUIRED)?
         .to_owned();
     observation.phase(Phase::Execute);
     if request

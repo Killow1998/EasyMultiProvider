@@ -1,11 +1,12 @@
 //! Refresh one subscription's entitlements, checking ownership before persistence.
-use super::{DiscoveryError, client_catalog, generated_catalog_path};
+use super::{DiscoveryError, generated_catalog_path, server_catalog_with_routes};
 use crate::app::ServerState;
 use crate::services::configuration::ConfigurationEdit;
 use emp_state::filesystem::write_catalog_json;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -24,6 +25,61 @@ pub(crate) use worker::run_refresh_worker;
 #[derive(Default)]
 pub(crate) struct CatalogState {
     refresh: CatalogRefreshState,
+    routes: Mutex<Option<Arc<BackendRoutes>>>,
+}
+
+pub(crate) struct BackendRoutes {
+    config: Value,
+    generation: u64,
+    pub(crate) routes: crate::modules::catalog_hook::CatalogDelta,
+}
+
+impl CatalogState {
+    pub(crate) fn backend_routes(&self) -> Option<Arc<BackendRoutes>> {
+        self.routes.lock().ok()?.clone()
+    }
+}
+
+impl BackendRoutes {
+    pub(crate) fn is_current(&self, state: &ServerState) -> bool {
+        self.generation == state.backend.modules.registry.catalog_generation()
+            && state
+                .backend
+                .configuration
+                .read()
+                .is_ok_and(|config| *config == self.config)
+    }
+}
+
+pub(crate) fn refresh_backend_routes(state: &ServerState) {
+    let registry = &state.backend.modules.registry;
+    if !registry.has_inference_backends() {
+        return;
+    }
+    let generation = registry.catalog_generation();
+    let previous = state.catalog.backend_routes();
+    let Ok(config) = state.backend.configuration.snapshot() else {
+        return;
+    };
+    let (_, routes) = server_catalog_with_routes(state, &config);
+    if let Ok(current) = state.backend.configuration.read()
+        && *current == config
+        && let Ok(mut cached) = state.catalog.routes.lock()
+        && generation == registry.catalog_generation()
+        && cached.as_ref().is_none_or(|published| {
+            published.generation != generation
+                || published.config != config
+                || previous
+                    .as_ref()
+                    .is_some_and(|previous| Arc::ptr_eq(previous, published))
+        })
+    {
+        *cached = Some(Arc::new(BackendRoutes {
+            config,
+            generation,
+            routes,
+        }));
+    }
 }
 
 pub(crate) fn request_refresh(state: &ServerState, force: bool) {
@@ -54,7 +110,8 @@ fn publish_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
     let projection = crate::modules::legacy_policy(state).account_projection(&snapshot);
     let projection = projection.as_ref();
     let config = projection.map_or(&snapshot, |projection| &projection.effective);
-    let catalog = client_catalog(state, config);
+    let (catalog, routes) = server_catalog_with_routes(state, config);
+    let catalog = super::selected_client_view(state, config, catalog);
     let current = configuration.read()?;
     if projection.map_or(*current != snapshot, |projection| {
         !projection.unchanged(state, &current)
@@ -62,7 +119,9 @@ fn publish_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
         return Err(());
     }
     let path = generated_catalog_path(state);
-    let published = publication.commit(&path, catalog, None).map_err(|_| ())?;
+    let published = publication
+        .commit(&path, catalog, routes, &current, None)
+        .map_err(|_| ())?;
     drop(current);
     let count = match published {
         Some((count, changed)) => {
@@ -80,6 +139,7 @@ pub(super) struct CatalogPublication<'a> {
     state: &'a ServerState,
     refresh: &'a CatalogRefreshState,
     ticket: CatalogTicket,
+    generation: u64,
 }
 
 impl<'a> CatalogPublication<'a> {
@@ -89,6 +149,7 @@ impl<'a> CatalogPublication<'a> {
             state,
             refresh,
             ticket: refresh.begin_catalog_publication()?,
+            generation: state.backend.modules.registry.catalog_generation(),
         })
     }
 
@@ -96,32 +157,45 @@ impl<'a> CatalogPublication<'a> {
         self,
         path: &Path,
         catalog: Value,
+        routes: crate::modules::catalog_hook::CatalogDelta,
+        config: &Value,
         selection: Option<(&mut ConfigurationEdit<'_>, &Value, &Value)>,
     ) -> Result<Option<(usize, bool)>, DiscoveryError> {
         let Some(slot) = self.refresh.publication_slot(self.ticket) else {
             return Ok(None);
         };
         let write = |catalog: &Value| write_catalog_json(path, catalog);
-        let result = if let Some((edit, baseline, selection)) = selection {
+        let (result, config) = if let Some((edit, baseline, selection)) = selection {
             if **edit != *baseline {
                 return Err(DiscoveryError::Invalid(
                     "Service changed; update the model list".into(),
                 ));
             }
-            edit.commit_with(selection, |saved, transaction| {
-                let catalog = super::selected_client_view(self.state, saved, catalog);
-                transaction.remember(path)?;
-                write(&catalog)?;
-                Ok::<_, emp_state::ConfigError>((model_count(&catalog), true))
-            })
-            .map_err(|_| DiscoveryError::Unavailable)?
+            let result = edit
+                .commit_with(selection, |saved, transaction| {
+                    let catalog = super::selected_client_view(self.state, saved, catalog);
+                    transaction.remember(path)?;
+                    write(&catalog)?;
+                    Ok::<_, emp_state::ConfigError>((model_count(&catalog), true))
+                })
+                .map_err(|_| DiscoveryError::Unavailable)?;
+            (result, &**edit)
         } else {
             let changed = read_catalog(path).as_ref() != Some(&catalog);
             if changed {
                 write(&catalog).map_err(|_| DiscoveryError::Unavailable)?;
             }
-            (model_count(&catalog), changed)
+            ((model_count(&catalog), changed), config)
         };
+        if let Ok(mut cached) = self.state.catalog.routes.lock()
+            && self.generation == self.state.backend.modules.registry.catalog_generation()
+        {
+            *cached = Some(Arc::new(BackendRoutes {
+                config: config.clone(),
+                generation: self.generation,
+                routes,
+            }));
+        }
         slot.succeeded();
         Ok(Some(result))
     }

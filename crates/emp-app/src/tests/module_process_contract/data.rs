@@ -15,7 +15,7 @@ use crate::{
 };
 use emp_modules::{
     handshake::{INITIALIZE, Initialize, Initialized, ROUTE_ID_HEADER},
-    manifest::ModuleManifest,
+    manifest::{HookPhase, ModuleManifest},
     peer::Handlers,
 };
 use emp_test_support::{Deadline, http::ChunkDecoder, test_timeout};
@@ -23,7 +23,7 @@ use socket2::SockRef;
 use std::{
     fs::File,
     future::pending,
-    io,
+    io::{self, Write as _},
     net::{Ipv4Addr, Shutdown},
     path::Path,
     process::{Command, Stdio},
@@ -42,6 +42,7 @@ mod callbacks;
 
 const PREFIX: &str = "/api/module-runtime/data";
 const LEADER_EXIT_GATE: &str = "EMP_TEST_API3_DATA_LEADER_EXIT_GATE";
+const CATALOG_CALLS: &str = "EMP_TEST_API3_DATA_CATALOG_CALLS";
 const MANIFEST: &str = r#"{
     "id":"data","module_version":"1.0.0","host_api":{"major":3,"min_minor":0},
     "contributions":[
@@ -99,8 +100,18 @@ pub(super) fn child(mut output: File) {
             let params: Initialize = serde_json::from_value(initialize["params"].clone()).unwrap();
             let authorization: Arc<str> = format!("Bearer {}", params.module_bearer).into();
             let params = Arc::new(params);
+            let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+            let catalog_calls = std::env::var_os(CATALOG_CALLS);
+            if catalog_calls.is_some() {
+                use serde_json::json;
+                manifest["contributions"].as_array_mut().unwrap().extend([
+                    json!({"type":"catalog"}),
+                    json!({"type":"hook","phase":"project_catalog"}),
+                    json!({"type":"inference_backend","id":"fixture","responses":"/inference","compact":"/inference"}),
+                ]);
+            }
             let initialized = Initialized {
-                manifest: ModuleManifest::from_json(MANIFEST.as_bytes()).unwrap(),
+                manifest: ModuleManifest::from_json(manifest.to_string().as_bytes()).unwrap(),
                 data_port: Some(data_port),
             };
             write_response(
@@ -110,6 +121,20 @@ pub(super) fn child(mut output: File) {
             );
             let close_control = Arc::new(Notify::new());
             let mut output = Some(output);
+            if let Some(path) = catalog_calls {
+                let mut output = output.take().unwrap();
+                tokio::task::spawn_blocking(move || {
+                    let mut calls = std::fs::File::create(path).unwrap();
+                    loop {
+                        let request = read_control_request(&mut input, HookPhase::ProjectCatalog.method());
+                        calls.write_all(b"p").unwrap();
+                        write_response(&mut output, &request["id"], r#"{"status":"claimed","value":{
+                            "hide":[],"add":[{"id":"fixture/inference","owner":"data",
+                            "model":{"display_name":"Fixture backend"},"family_id":"fixture",
+                            "source_ids":["demo/model"],"backend_route_id":"fixture"}]}}"#);
+                    }
+                });
+            }
             let mut requests = JoinSet::new();
             loop {
                 tokio::select! {
@@ -190,7 +215,12 @@ async fn serve(
         .unwrap();
     side.write_all(&head).await.unwrap();
     match path {
-        b"/callback" | b"/management-callback" => {
+        b"/callback" | b"/management-callback" | b"/inference" => {
+            if path == b"/inference" {
+                let [length]: [_; 1] = fields(&head, "content-length").try_into().unwrap();
+                let mut body = vec![0; std::str::from_utf8(length).unwrap().parse().unwrap()];
+                socket.read_exact(&mut body).await.unwrap();
+            }
             callbacks::child(socket, side, target, &head, &params).await;
             return;
         }

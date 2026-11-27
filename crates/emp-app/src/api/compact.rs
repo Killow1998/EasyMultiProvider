@@ -20,15 +20,6 @@ pub(crate) fn execute(
     observation: &mut RequestObservation,
 ) -> InferenceOutcome {
     let incoming = observation.headers(request.incoming());
-    if let Some(aero) = crate::modules::aero_callback(state).route(&body) {
-        if downstream.callback_cancel().is_some() {
-            return crate::api::responses::recursive_callback();
-        }
-        return match aero {
-            Ok(route) => route.relay(downstream, &body, (request, &incoming), observation, true),
-            Err(unavailable) => unavailable.reply(&body, (request, &incoming), observation),
-        };
-    }
     let deadline = native::buffered_deadline(state);
     let PreparedRequest {
         config,

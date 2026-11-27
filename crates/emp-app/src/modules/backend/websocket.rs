@@ -18,11 +18,13 @@ pub(in crate::modules) async fn relay_response(
     websocket: &mut ObservedWebSocket<'_>,
     monitor: &mut DisconnectMonitor,
     mut response: HttpResponse,
-    rejected: (&str, &str),
-    incomplete: (&str, &str),
 ) -> TurnResult {
     let status = response.status();
     if !(200..300).contains(&status) {
+        if let Some(error) = super::http::history_error(&response) {
+            let event = crate::api::history_stream_error(&error, websocket.observation);
+            return send(websocket, &event).await;
+        }
         let result = await_module(state, monitor, response.read_limited(64 * 1024)).await;
         let error = match result {
             DisconnectRace::Ready(Ok(bytes)) => serde_json::from_slice::<Value>(&bytes).ok(),
@@ -31,21 +33,12 @@ pub(in crate::modules) async fn relay_response(
             DisconnectRace::Disconnected => return TurnResult::Closed,
         };
         let error = error.as_ref().and_then(|value| value.get("error"));
-        if let Some(error) = error.filter(|error| error["code"] == "history_reconstruction_failed")
-            && let Some(reason) = error["reason"].as_str()
-        {
-            let event = crate::api::history_stream_error(
-                &emp_context::HistoryError::new(reason),
-                websocket.observation,
-            );
-            return send(websocket, &event).await;
-        }
         let code = error
             .and_then(|value| value["code"].as_str())
-            .unwrap_or(rejected.0);
+            .unwrap_or("aero_error");
         let message = error
             .and_then(|value| value["message"].as_str())
-            .unwrap_or(rejected.1);
+            .unwrap_or("The Aero module rejected the request.");
         return send(websocket, &emp_websocket_error(status, code, message)).await;
     }
     let mut parser = SseJsonParser::new();
@@ -79,7 +72,11 @@ pub(in crate::modules) async fn relay_response(
             }
         }
     }
-    let error = emp_websocket_error(502, incomplete.0, incomplete.1);
+    let error = emp_websocket_error(
+        502,
+        "aero_stream_incomplete",
+        "The Aero stream ended before a terminal event.",
+    );
     match response_id {
         Some(id) => {
             send(

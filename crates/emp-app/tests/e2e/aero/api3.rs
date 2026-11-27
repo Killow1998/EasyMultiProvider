@@ -758,18 +758,19 @@ fn post_inference(
     session: &str,
     body: &Value,
 ) -> crate::support::Response {
+    let authorization = format!("Bearer {}", crate::support::NATIVE_TOKEN);
+    let mut headers = vec![
+        ("Authorization", authorization.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    if !session.is_empty() {
+        headers.push(("session-id", session));
+    }
     crate::support::http(
         emp.port,
         "POST",
         path,
-        &[
-            (
-                "Authorization",
-                &format!("Bearer {}", crate::support::NATIVE_TOKEN),
-            ),
-            ("Content-Type", "application/json"),
-            ("session-id", session),
-        ],
+        &headers,
         body.to_string().as_bytes(),
     )
 }
@@ -800,7 +801,8 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
     let workspace = inference_fixture(&upstream);
     let model = "aero/Inference";
     let tools = json!([{"type":"function","name":"exec_command","parameters":{"type":"object"}}]);
-    let input = json!({"model":model,"input":"first turn in API2","tools":tools});
+    let input =
+        json!({"model":model,"input":"first turn in API2","tools":tools,"prompt_cache_key":"项目"});
     let mut first_completion = super::response(
         "resp_api2_first",
         super::message("msg_first", "Legacy state marker"),
@@ -813,7 +815,7 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
     }));
     upstream.reply_response_script(&[first_completion]);
     let api2 = start_aero(&workspace, false, false);
-    let first = post_inference(&api2, "/v1/responses", "fixture-ws-thread", &input);
+    let first = post_inference(&api2, "/v1/responses", "", &input);
     assert_eq!(first.status, 200, "{}", first.text());
     assert_eq!(first.json()["model"], model);
     assert_eq!(first.json()["output"][1]["name"], "exec_command");
@@ -830,7 +832,7 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
 
     let api3 = start_aero(&workspace, true, false);
     let deadline = Deadline::after(io_timeout());
-    let mut socket = crate::support::WebSocket::connect(api3.port);
+    let mut socket = crate::support::WebSocket::connect_with_thread(api3.port, "");
     socket.send_json(
         &json!({"type":"response.create", "model":model, "generate":false}),
         &deadline,
@@ -845,7 +847,7 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
         5,
         7,
     )]);
-    let continuation = json!({"type":"response.create","model":model,"tools":tools,
+    let continuation = json!({"type":"response.create","model":model,"tools":tools,"prompt_cache_key":"项目",
         "input":[{"type":"function_call_output","call_id":"call_api2_read","output":"Tool result from API3"},
             {"role":"user","content":"second turn in API3"}],
         "previous_response_id":first.json()["id"]});
@@ -898,7 +900,7 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
         "/v1/responses/compact",
         "",
         &json!({
-            "model":"aero/Retained","prompt_cache_key":"compact","input":[{"role":"user","content":"compact this conversation"}],
+            "model":"aero/Retained","prompt_cache_key":"独立新会话","input":[{"role":"user","content":"compact this conversation"}],
         }),
     );
     assert_eq!(compact.status, 200, "{}", compact.text());
@@ -911,6 +913,116 @@ fn packaged_api3_continues_api2_session_and_preserves_wire_formats() {
     );
     upstream.assert_idle();
     api3.stop();
+}
+
+#[test]
+#[ignore = "needs packaged API2 and API3 Aero"]
+fn packaged_aero_uses_the_last_legacy_owner_for_execution() {
+    let first = Upstream::start();
+    let last = Upstream::start();
+    let workspace = Workspace::with_routes(&last);
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
+    config["providers"].as_array_mut().unwrap().push(json!({
+        "id":"first","base_url":first.base_url(),"protocol":"responses","auth_mode":"api_key","api_key":"first-key"
+    }));
+    config["models"].as_array_mut().unwrap().push(json!({
+        "id":"first/model","provider":"first","upstream_id":"first-role","enabled":true
+    }));
+    let mut pair_one = pair("aero/first", "A%", "first/model");
+    pair_one["executor"]["model"] = json!("first/model");
+    config["aero_profiles"] = json!([pair_one, pair("aero/last", "A%25", "responses/model")]);
+    workspace.write_config(config);
+
+    for v3 in [false, true] {
+        first.reply_response_script(&[super::response(
+            "resp_wrong",
+            super::message("msg_wrong", "wrong owner"),
+            1,
+            1,
+        )]);
+        last.reply_response_script(&[super::response(
+            "resp_right",
+            super::message("msg_right", "last owner"),
+            1,
+            1,
+        )]);
+        let emp = start_aero(&workspace, v3, false);
+        let reply = post_inference(
+            &emp,
+            "/v1/responses",
+            if v3 { "v3-owner" } else { "v2-owner" },
+            &json!({"model":"aero/A%25","input":"Find the selected upstream"}),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert_eq!(
+            reply.json()["output"][0]["content"][0]["text"],
+            "last owner"
+        );
+        assert_eq!(
+            last.next_forwarded().body.unwrap()["model"],
+            "upstream-model"
+        );
+        first.assert_idle();
+        emp.stop();
+    }
+}
+
+#[test]
+#[ignore = "needs packaged API2 and API3 Aero"]
+fn packaged_aero_matches_public_missing_session_errors() {
+    let upstream = Upstream::start();
+    let workspace = inference_fixture(&upstream);
+    let errors = [false, true].map(|v3| {
+        let emp = start_aero(&workspace, v3, false);
+        let errors = ["/v1/responses", "/v1/responses/compact"].map(|path| {
+            let response = crate::support::http(
+                emp.port,
+                "POST",
+                path,
+                &[
+                    (
+                        "Authorization",
+                        &format!("Bearer {}", crate::support::NATIVE_TOKEN),
+                    ),
+                    ("Content-Type", "application/json"),
+                ],
+                br#"{"model":"aero/Inference","input":"missing session"}"#,
+            );
+            assert_eq!(response.status, 400, "{}", response.text());
+            response.json()
+        });
+        emp.stop();
+        errors
+    });
+    assert_eq!(errors[0], errors[1]);
+    upstream.assert_idle();
+}
+
+#[test]
+#[ignore = "needs packaged API3 Aero"]
+fn packaged_api3_rejects_history_that_exceeds_the_full_request_limit() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE};
+
+    let upstream = Upstream::start();
+    let workspace = inference_fixture(&upstream);
+    let checkpoint = URL_SAFE.encode(vec![b'a'; 30 * 1024 * 1024]);
+    let input = json!({
+        "model":"aero/Inference","stream":true,
+        "input":[{"type":"compaction","encrypted_content":format!("emp1:{checkpoint}")},
+                 {"role":"user","content":"continue"}],
+    });
+    let emp = start_aero(&workspace, true, false);
+    let reply = post_inference(&emp, "/v1/responses", "large-checkpoint", &input);
+    assert_eq!(reply.status, 400, "{}", reply.text());
+    assert_eq!(
+        reply.json(),
+        json!({"error":{
+            "type":"aero_error","code":"aero_error","message":"request body must be 1..67108864 bytes"
+        }})
+    );
+    upstream.assert_idle();
+    emp.stop();
 }
 
 #[test]

@@ -6,6 +6,7 @@ use crate::{
     server::connection::{ForwardCancellation, ForwardSignal},
     services::{connection_admission::BusinessToken, updates::RequestPermit},
 };
+use emp_modules::manifest::backend::BackendInput;
 use std::{
     collections::BTreeMap,
     io,
@@ -38,12 +39,7 @@ struct Operation {
     lease: CallLease,
     parent: ForwardSignal,
     team_publish: Option<PublishSelection>,
-    history: Option<Arc<HistoryRequest>>,
-}
-
-pub(crate) struct HistoryRequest {
-    pub(crate) body: serde_json::Value,
-    pub(crate) headers: BTreeMap<String, String>,
+    history: Option<Arc<BackendInput>>,
 }
 
 pub(crate) struct OperationRef {
@@ -58,7 +54,7 @@ pub(crate) struct AdmittedOperation {
     pub(crate) identity: CallerDelegation,
     pub(crate) work: Arc<RequestPermit>,
     pub(crate) cancellation: CallbackCancel,
-    pub(crate) history: Option<Arc<HistoryRequest>>,
+    pub(crate) history: Option<Arc<BackendInput>>,
 }
 
 #[derive(Clone)]
@@ -171,7 +167,7 @@ impl GenerationCallbacks {
         lease: CallLease,
         parent: ForwardSignal,
         team_publish: Option<(&ServerState, Option<String>)>,
-        history: Option<Arc<HistoryRequest>>,
+        history: Option<Arc<BackendInput>>,
         business: impl FnOnce() -> BusinessToken,
     ) -> io::Result<Option<OperationRef>> {
         let team_publish = team_publish
