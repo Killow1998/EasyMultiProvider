@@ -130,41 +130,4 @@ impl CatalogSources {
             .expect("public config")
             .extend(views.as_object().expect("model views").clone());
     }
-
-    /// API2 management keeps listing provider and account rows Team made
-    /// unavailable (runtime access checks deny them); derived Aggregate and
-    /// module rows keep the visible render.
-    pub(crate) fn keep_listed_sources(&self, effective: &Value, public: &mut Value) {
-        let mut full = json!({});
-        self.render_views(effective, &mut full);
-        for key in ["catalog_models", "catalog_families"] {
-            let shown = public[key].take();
-            let source = |row: &Value| {
-                let routes = row["routes"]
-                    .as_array()
-                    .map_or(std::slice::from_ref(row), Vec::as_slice);
-                routes.iter().all(|route| {
-                    matches!(route["source_type"].as_str(), Some("provider" | "account"))
-                })
-            };
-            let rows = full[key].as_array_mut().expect("model views").drain(..);
-            let mut listed: Vec<Value> = rows
-                .filter_map(|row| {
-                    shown
-                        .as_array()?
-                        .iter()
-                        .find(|view| view["id"] == row["id"])
-                        .cloned()
-                        .or(source(&row).then_some(row))
-                })
-                .collect();
-            let extra = shown
-                .as_array()
-                .expect("model views")
-                .iter()
-                .filter(|view| !listed.iter().any(|row| row["id"] == view["id"]));
-            listed.extend(extra.cloned().collect::<Vec<_>>());
-            public[key] = Value::Array(listed);
-        }
-    }
 }

@@ -588,7 +588,9 @@ impl<'state> LegacyPolicy<'state> {
             delta.apply_management(config, public, &mut catalog, projected);
         }
         if !projected {
-            sources.keep_listed_sources(effective, public);
+            let mut full = serde_json::json!({});
+            sources.render_views(effective, &mut full);
+            emp_codex::management_views::keep_listed_sources(&full, public);
         }
     }
 

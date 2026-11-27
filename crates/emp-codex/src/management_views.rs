@@ -69,6 +69,54 @@ pub fn model_views(
     })
 }
 
+/// API2 management keeps listing provider and account rows Team made
+/// unavailable (runtime access checks deny them). `full` is rendered from every
+/// configured source; derived Aggregate, Aero and module rows and routes keep
+/// the visible render already in `public`.
+pub fn keep_listed_sources(full: &Value, public: &mut Value) {
+    let source = |row: &Value| matches!(text(row, "source_type"), "provider" | "account");
+    public["catalog_models"] = json!(merge_rows(
+        array(full, "catalog_models"),
+        array(public, "catalog_models"),
+        source
+    ));
+    let mut families = merge_rows(
+        array(full, "catalog_families"),
+        array(public, "catalog_families"),
+        |family| array(family, "routes").iter().any(source),
+    );
+    for family in &mut families {
+        if let Some(listed) = array(full, "catalog_families")
+            .iter()
+            .find(|row| row["id"] == family["id"])
+        {
+            family["routes"] = json!(merge_rows(
+                array(listed, "routes"),
+                array(family, "routes"),
+                source
+            ));
+        }
+    }
+    public["catalog_families"] = json!(families);
+}
+
+/// Rows in `full` order: the shown row when present, else `full`'s when kept;
+/// shown rows absent from `full` follow.
+fn merge_rows(full: &[Value], shown: &[Value], keep: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let find = |rows: &[Value], id: &Value| rows.iter().find(|row| row["id"] == *id).cloned();
+    let mut rows: Vec<Value> = full
+        .iter()
+        .filter_map(|row| find(shown, &row["id"]).or_else(|| keep(row).then(|| row.clone())))
+        .collect();
+    rows.extend(
+        shown
+            .iter()
+            .filter(|row| find(full, &row["id"]).is_none())
+            .cloned(),
+    );
+    rows
+}
+
 /// Subscription edit controls use the owner's catalog limits without EMP overrides or visibility.
 pub fn subscription_model_options(catalog: &Value, include_retained: bool) -> Vec<Value> {
     array(catalog, "models").iter().filter(|model| {
@@ -357,5 +405,46 @@ fn truthy(value: &Value) -> bool {
         Value::Array(value) => !value.is_empty(),
         Value::Object(value) => !value.is_empty(),
         Value::Number(value) => value.as_f64() != Some(0.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listed_sources_return_to_their_family_routes_beside_visible_rows() {
+        let route = |id: &str, kind: &str| json!({"id":id,"source_type":kind});
+        let full = json!({
+            "catalog_models":[route("a/demo","provider"), route("b/demo","provider"), route("auto/demo","aggregate")],
+            "catalog_families":[{"id":"demo","routes":[route("a/demo","provider"), route("b/demo","provider")]},
+                {"id":"auto","routes":[route("auto/demo","aggregate")]}],
+        });
+        let mut public = json!({
+            "catalog_models":[route("b/demo","provider"), route("aero/pair","aero")],
+            "catalog_families":[{"id":"demo","routes":[route("b/demo","provider")],"context_window":1},
+                {"id":"aero","routes":[route("aero/pair","aero")]}],
+        });
+        keep_listed_sources(&full, &mut public);
+        let ids = |rows: &Value| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&public["catalog_models"]),
+            [json!("a/demo"), json!("b/demo"), json!("aero/pair")]
+        );
+        assert_eq!(
+            ids(&public["catalog_families"]),
+            [json!("demo"), json!("aero")]
+        );
+        assert_eq!(
+            ids(&public["catalog_families"][0]["routes"]),
+            [json!("a/demo"), json!("b/demo")]
+        );
+        assert_eq!(public["catalog_families"][0]["context_window"], 1);
     }
 }

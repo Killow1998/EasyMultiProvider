@@ -42,13 +42,11 @@ impl CatalogState {
 
 impl BackendRoutes {
     pub(crate) fn is_current(&self, state: &ServerState) -> bool {
-        !self.routes.expired(state)
-            && self.generation == state.backend.modules.registry.catalog_generation()
-            && state
-                .backend
-                .configuration
-                .read()
-                .is_ok_and(|config| Arc::ptr_eq(config.published(), &self.config))
+        state.backend.configuration.read().is_ok_and(|config| {
+            Arc::ptr_eq(config.published(), &self.config)
+                && self.generation == state.backend.modules.registry.catalog_generation()
+                && !self.routes.expired(state)
+        })
     }
 }
 
@@ -127,6 +125,10 @@ pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), (
         !projection.unchanged(state, &current)
     }) {
         return Err(());
+    }
+    if routes.expired(state) {
+        drop(current);
+        return refresh_catalog(state);
     }
     let path = generated_catalog_path(state);
     let published = publication
