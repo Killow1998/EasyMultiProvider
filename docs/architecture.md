@@ -395,8 +395,10 @@ as in Codex's current Responses client, without being counted as successful
 context calibration. A pipelined next request is held in one slot and re-enters
 normal route/scope validation after the current terminal. The reader continues
 to handle control frames and downstream closure while that slot is occupied.
-If another create arrives, the reader holds that frame and pauses until the
-slot opens. Frames behind that create, including Close, wait in wire order. Once an incremental request receives an upstream
+If another data frame arrives (a create, or any other non-interrupt text, which
+is answered as an invalid request only in turn order), the reader holds that
+frame and pauses until the slot opens. Frames behind it, including Close, wait
+in wire order. Once an incremental request receives an upstream
 event, a broken connection is reported as an incomplete stream, not as a missing
 previous response that instructs Codex to replay the request.
 

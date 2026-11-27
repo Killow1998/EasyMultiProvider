@@ -372,9 +372,14 @@ impl<'state> LegacyPolicy<'state> {
         config: &Value,
         hooks: impl FnOnce() -> CallHooks,
     ) -> Option<ProjectedAccounts> {
-        let version = self.projection_version()?;
+        team_hooks::active_module(self.0)?;
+        let hooks = hooks();
+        let version = (
+            hooks.projection_generation()?,
+            self.0.backend.team.profile().revision(),
+        );
         let mut effective = config.clone();
-        team_hooks::project_accounts(self.0, &mut effective, hooks());
+        team_hooks::project_accounts(self.0, &mut effective, hooks);
         Some(ProjectedAccounts {
             config: config.clone(),
             effective,
@@ -765,6 +770,18 @@ pub(crate) struct RefreshTarget {
 }
 
 impl RefreshTarget {
+    /// The Team module changed since the request's hook snapshot, so retrying with that snapshot
+    /// can never produce a current target.
+    pub(crate) fn generation_changed(&self, state: &ServerState) -> bool {
+        let live = legacy_policy(state)
+            .projection_version()
+            .map(|version| version.0);
+        match &self.projection {
+            Some(projection) => Some(projection.version.0) != live,
+            None => live.is_some(),
+        }
+    }
+
     pub(crate) fn unchanged(&self, state: &ServerState, id: &str) -> bool {
         match &self.projection {
             Some(projection) => projection.current(state),

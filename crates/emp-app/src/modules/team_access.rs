@@ -20,10 +20,17 @@ pub(crate) struct CallHooks {
 
 impl CallHooks {
     fn team_owns_budget(&self) -> bool {
+        self.projection_generation().is_some()
+    }
+
+    /// The generation of the Team module that projects accounts in this snapshot, so a result
+    /// computed from these hooks is versioned by the module that actually produced it.
+    pub(super) fn projection_generation(&self) -> Option<u64> {
         self.operation
             .as_deref()
             .and_then(|operation| operation.module(TEAM))
-            .is_some_and(|module| module.hooks.contains(&HookPhase::ProjectAccounts))
+            .filter(|module| module.hooks.contains(&HookPhase::ProjectAccounts))
+            .map(|module| module.generation)
     }
 }
 

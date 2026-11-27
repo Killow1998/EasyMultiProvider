@@ -70,6 +70,7 @@ fn check_launcher(mode: &str, cancel: bool) {
                 },
                 cancelled: cancel.then_some(&cancelled),
                 account_cancelled: None,
+                start_cancelled: None,
             },
             true,
             |auth| {

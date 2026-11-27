@@ -95,8 +95,102 @@ fn quota_control(state: &ServerState) -> QuotaControl<'_> {
         timeout: Duration::from_secs(45),
         cancelled: Some(&state.lifecycle.shutdown),
         account_cancelled: None,
+        start_cancelled: None,
     }
 }
+
+mod refresh_window {
+    use super::*;
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Instant,
+    };
+
+    /// One imported-account refresh's quota queries. Each query starts only while the refresh is
+    /// still wanted and gets what is left of the refresh's own timeout. The refresh holds no
+    /// other [`QuotaControl`], so every query goes through [`RefreshWindow::next_query`].
+    #[derive(Clone, Copy)]
+    pub(super) struct RefreshWindow<'a> {
+        control: QuotaControl<'a>,
+        until: Instant,
+    }
+
+    impl<'a> RefreshWindow<'a> {
+        pub(super) fn new(control: QuotaControl<'a>) -> Self {
+            Self {
+                control,
+                until: Instant::now() + control.timeout,
+            }
+        }
+
+        pub(super) fn with_account_cancelled<'b>(
+            self,
+            cancelled: &'b AtomicBool,
+        ) -> RefreshWindow<'b>
+        where
+            'a: 'b,
+        {
+            RefreshWindow {
+                control: QuotaControl {
+                    account_cancelled: Some(cancelled),
+                    ..self.control
+                },
+                until: self.until,
+            }
+        }
+
+        pub(super) fn next_query(&self) -> Result<QuotaControl<'a>, QuotaError> {
+            let cancelled =
+                |flag: Option<&AtomicBool>| flag.is_some_and(|flag| flag.load(Ordering::Acquire));
+            if cancelled(self.control.start_cancelled) || cancelled(self.control.account_cancelled)
+            {
+                return Err(QuotaError::new(
+                    "Quota check was cancelled",
+                    "quota_cancelled",
+                ));
+            }
+            let timeout = self.until.saturating_duration_since(Instant::now());
+            if timeout.is_zero() {
+                return Err(QuotaError::new(
+                    "Codex account quota check timed out",
+                    "quota_timeout",
+                ));
+            }
+            Ok(QuotaControl {
+                timeout,
+                ..self.control
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_refresh_query_starts_only_while_wanted_and_within_the_refresh_timeout() {
+            let wanted = AtomicBool::new(false);
+            let account = AtomicBool::new(false);
+            let window = RefreshWindow::new(QuotaControl {
+                start_cancelled: Some(&wanted),
+                ..QuotaControl::from(Duration::from_secs(10))
+            })
+            .with_account_cancelled(&account);
+            assert!(window.next_query().unwrap().timeout <= Duration::from_secs(10));
+            let elapsed = RefreshWindow {
+                until: Instant::now(),
+                ..window
+            };
+            assert_eq!(elapsed.next_query().err().unwrap().code(), "quota_timeout");
+            account.store(true, Ordering::Release);
+            assert_eq!(window.next_query().err().unwrap().code(), "quota_cancelled");
+            account.store(false, Ordering::Release);
+            wanted.store(true, Ordering::Release);
+            assert_eq!(window.next_query().err().unwrap().code(), "quota_cancelled");
+        }
+    }
+}
+use refresh_window::RefreshWindow;
 
 enum QuotaSnapshot {
     Public(Value),
@@ -263,28 +357,21 @@ fn record_quota_snapshot(state: &ServerState, account_id: &str, quota: &Value) {
 fn refresh_imported_account(
     state: &ServerState,
     account_id: &str,
-    control: QuotaControl<'_>,
+    window: RefreshWindow<'_>,
 ) -> Result<QuotaSnapshot, QuotaError> {
     crate::modules::legacy_policy(state)
         .refresh_access(account_id)
         .map_err(quota_auth_required)?;
     let cancellation = quota_refresh_cancellation(state, account_id)
         .ok_or_else(|| QuotaError::new("Codex account quota check failed", "quota_error"))?;
-    let control = QuotaControl {
-        account_cancelled: Some(&cancellation),
-        ..control
-    };
-    if cancellation.load(std::sync::atomic::Ordering::Acquire) {
-        return Err(QuotaError::new(
-            "Quota check was cancelled",
-            "quota_cancelled",
-        ));
-    }
+    let window = window.with_account_cancelled(&cancellation);
+    window.next_query()?;
     let credentials = AccountCredentials::for_account(state, account_id)?;
     let auth_file = credentials.auth_file();
     let allow_refresh = account_allows_refresh(state, account_id);
     let read_auth = || credentials.read();
     let query = |auth: &Value, refresh: bool| {
+        let control = window.next_query()?;
         let binary = crate::services::runtime::helper_binary(state)?;
         if !allow_refresh {
             return run_quota_query(&access_token_snapshot(auth), &binary, control, false)
@@ -301,7 +388,7 @@ fn refresh_imported_account(
         return match read_native_login_quota(
             &state.backend.codex.auth_path,
             &crate::services::runtime::helper_binary(state)?,
-            control,
+            window.next_query()?,
         ) {
             Ok(quota) => {
                 let _ = state.backend.quota.set_native_quota(Some(quota.clone()));
@@ -407,7 +494,7 @@ fn refresh_locked_account_inner(
         return QuotaSnapshot::imported(state, account_id);
     }
     if account_id != "@native" {
-        return refresh_imported_account(state, account_id, control);
+        return refresh_imported_account(state, account_id, RefreshWindow::new(control));
     }
     let quota = read_native_login_quota(
         &state.backend.codex.auth_path,
@@ -597,29 +684,31 @@ pub(crate) fn refresh_account_serialized(
 }
 
 #[derive(Clone, Default)]
-pub(super) struct RetryRefresh(Arc<Mutex<RetryRefreshState>>);
+pub(super) struct RetryRefresh(Arc<RetryRefreshState>);
 
 #[derive(Default)]
 struct RetryRefreshState {
-    cancelled: bool,
-    completion: Option<oneshot::Receiver<()>>,
+    cancelled: std::sync::atomic::AtomicBool,
+    completion: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl RetryRefresh {
     fn begin(&self) -> Option<oneshot::Sender<()>> {
-        let mut state = self.0.lock().unwrap();
-        if state.cancelled {
+        let mut completion = self.0.completion.lock().unwrap();
+        if self.0.cancelled.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        let (finished, completion) = oneshot::channel();
-        state.completion = Some(completion);
+        let (finished, receiver) = oneshot::channel();
+        *completion = Some(receiver);
         Some(finished)
     }
 
     pub(super) fn cancel(&self) -> Option<oneshot::Receiver<()>> {
-        let mut state = self.0.lock().unwrap();
-        state.cancelled = true;
-        state.completion.take()
+        let mut completion = self.0.completion.lock().unwrap();
+        self.0
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        completion.take()
     }
 }
 
@@ -647,6 +736,9 @@ pub(super) async fn refresh_for_retry(
             .refresh_target_until(account_id, context.reborrow())
             .await
             .ok_or_else(unavailable)?;
+        if target.generation_changed(&state) {
+            return Err(unavailable());
+        }
         state.lifecycle.test_hooks.quota_target_checked();
         let state = Arc::clone(&state);
         let refresh = refresh.clone();
@@ -665,6 +757,7 @@ pub(super) async fn refresh_for_retry(
                     target.replacement.as_deref(),
                     QuotaControl {
                         timeout: remaining.min(Duration::from_secs(45)),
+                        start_cancelled: Some(&refresh.0.cancelled),
                         ..quota_control(&state)
                     },
                 )

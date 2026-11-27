@@ -715,6 +715,72 @@ fn buffered_401_refresh_is_cancellable(disconnect: bool) {
 }
 
 #[test]
+fn buffered_401_refresh_stops_when_team_arrives_after_the_request_snapshot() {
+    let upstream = OneShotUpstream::serve(2, |stream| {
+        let body = br#"{"error":{"message":"expired"}}"#;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(body);
+    });
+    let (root, server) = image_server_with_client(
+        &upstream.base_url(),
+        "missing-test-codex",
+        None,
+        |_, config| config["accounts"][0]["credential_source"] = json!("emp_login"),
+    );
+    let state = &server.state;
+    let deadline = crate::services::native::buffered_deadline(state);
+    let prepared = crate::services::request_preparation::prepare_request(
+        state,
+        json!({"model":"selected/gpt-6.1-sol","input":[],"stream":false}),
+        crate::services::request_preparation::RequestOperation::Responses,
+        crate::modules::AccessContext::default().with_deadline(Some(deadline)),
+    )
+    .unwrap();
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        project(json!({})),
+        json!("host_reply"),
+        |_| Ok(allow()),
+    );
+    let targeted = std::sync::Arc::new(AtomicBool::new(false));
+    let observed = targeted.clone();
+    *state
+        .lifecycle
+        .test_hooks
+        .quota_target_checked
+        .lock()
+        .unwrap() = Some(Box::new(move || observed.store(true, Ordering::Release)));
+    let result = crate::services::native::buffered(
+        state,
+        &prepared.route,
+        &prepared.config,
+        &prepared.body,
+        (&Default::default(), &prepared.hooks),
+        false,
+        (deadline, None),
+    )
+    .expect("buffered result");
+    assert_eq!(result.err().expect("the upstream 401 stands").status, 401);
+    assert!(
+        !targeted.load(Ordering::Acquire),
+        "refresh used a projection from before Team was enabled"
+    );
+    assert_eq!(
+        upstream.observed().1["authorization"],
+        "Bearer selected-fixture"
+    );
+    server.shutdown().unwrap();
+    drop(team);
+    assert!(upstream.observed.try_recv().is_err());
+}
+
+#[test]
 fn native_responses_and_compact_do_not_restart_an_elapsed_route_deadline() {
     use crate::services::{
         native,

@@ -72,6 +72,7 @@ for line in sys.stdin:
                     timeout: Duration::from_secs(10),
                     cancelled: Some(&cancelled),
                     account_cancelled: None,
+                    start_cancelled: None,
                 },
                 false,
                 |auth| {

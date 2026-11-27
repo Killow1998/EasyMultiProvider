@@ -100,14 +100,20 @@ pub(super) struct Notices {
 
 impl Notices {
     pub(super) fn open(path: PathBuf) -> Self {
-        let history = std::fs::read(&path)
+        let mut history: Vec<Notice> = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Self {
+        let notices = Self {
             path,
-            history: Mutex::new(history),
+            history: Mutex::default(),
+        };
+        let displayed: Vec<_> = history.iter().map(|entry| entry.displayed).collect();
+        if retained_notices(&displayed).contains(&false) {
+            let _ = notices.save(&mut history);
         }
+        *notices.history.lock().expect("Team notice history") = history;
+        notices
     }
 
     pub(super) fn history(&self, session: &Session) -> Value {
@@ -225,6 +231,30 @@ mod tests {
             assert!(records.iter().all(|notice| notice.displayed));
             assert_eq!(records[0].day, 1);
             assert_eq!(records[49].day, 50);
+        }
+    }
+
+    #[test]
+    fn opening_an_over_limit_history_trims_it_on_disk_and_in_memory() {
+        let root =
+            std::env::temp_dir().join(format!("emp-team-notices-open-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("notices.json");
+        let records: Vec<_> = (0..=50)
+            .map(|day| {
+                json!({"workspace":"workspace","member":"member","day":day,"at":day,
+                "reached":false,"used":9,"limit":10})
+            })
+            .collect();
+        std::fs::write(&path, serde_json::to_vec(&records).unwrap()).unwrap();
+        let notices = Notices::open(path);
+        let disk: Vec<Notice> =
+            serde_json::from_slice(&std::fs::read(&notices.path).unwrap()).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        let history = notices.history.lock().unwrap();
+        for records in [&*history, &disk] {
+            assert_eq!(records.len(), 50);
+            assert_eq!(records[0].day, 1);
         }
     }
 

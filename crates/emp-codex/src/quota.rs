@@ -51,6 +51,9 @@ pub struct QuotaControl<'a> {
     pub timeout: Duration,
     pub cancelled: Option<&'a AtomicBool>,
     pub account_cancelled: Option<&'a AtomicBool>,
+    /// Checked only before a query starts; a query already running finishes, so a credential
+    /// rotation it began is still persisted.
+    pub start_cancelled: Option<&'a AtomicBool>,
 }
 impl From<Duration> for QuotaControl<'_> {
     fn from(timeout: Duration) -> Self {
@@ -58,6 +61,7 @@ impl From<Duration> for QuotaControl<'_> {
             timeout,
             cancelled: None,
             account_cancelled: None,
+            start_cancelled: None,
         }
     }
 }
