@@ -43,14 +43,23 @@ pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
                 continue;
             }
         }
-        modules.entry(module).or_insert(path);
-    }
-    for (module, source) in modules {
-        let (file, key) = if module == "modules/aero" {
-            ("worker.py", "VERSION")
+        if module == "modules/aero" {
+            let file = parts[2];
+            if !matches!(file, "worker_api3.py" | "peer.py") {
+                modules
+                    .entry((module.clone(), "worker.py", "VERSION"))
+                    .or_insert_with(|| path.clone());
+            }
+            modules
+                .entry((module, "worker_api3.py", "VERSION"))
+                .or_insert(path);
         } else {
-            ("Cargo.toml", "version")
-        };
+            modules
+                .entry((module, "Cargo.toml", "version"))
+                .or_insert(path);
+        }
+    }
+    for ((module, file, key), source) in modules {
         let path = format!("{module}/{file}");
         if !root.join(&module).exists() {
             continue;
@@ -88,7 +97,7 @@ fn without_lints(manifest: &str) -> Vec<&str> {
         .collect()
 }
 
-fn version<'a>(contents: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn version<'a>(contents: &'a str, key: &str) -> Option<&'a str> {
     let mut package = key == "VERSION";
     for line in contents.lines().map(str::trim) {
         if let Some(section) = line.strip_prefix('[') {

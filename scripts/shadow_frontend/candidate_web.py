@@ -28,6 +28,8 @@ def forward_stream(handler, response):
 
 
 def asset_file(web, name):
+    if name == 'legacy-v2/panel.js':
+        return web / name
     if '/' in name or '\\' in name or name in {'', '.', '..'}:
         return None
     if name.startswith('tutorial-') and name.endswith('.gif'):
@@ -49,7 +51,7 @@ def candidate_frontend(stack, backend, web, index_extra="", port=0, index_head="
         def serve(self):
             path = urlsplit(self.path).path
             backend_asset = path in BACKEND_ASSETS or (path.startswith('/assets/module-') and path.endswith('.js')
-                                                       and path != '/assets/module-settings.js')
+                                                       and path not in {'/assets/module-settings.js', '/assets/module-panel.js'})
             if self.command == 'GET' and path in (pages or {}):
                 body = pages[path]().encode()
                 status, content_type = 200, 'text/html; charset=utf-8'

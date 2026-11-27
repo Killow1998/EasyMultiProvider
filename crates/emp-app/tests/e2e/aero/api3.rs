@@ -28,8 +28,8 @@ pub(super) fn aero_install(workspace: &Workspace, v3: bool) -> Value {
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
     if v3 {
-        let artifact =
-            BuiltModule::from_api3_binary(&package(), "aero", super::version()).stage(&directory);
+        let artifact = BuiltModule::from_api3_binary(&package(), "aero", super::version(true))
+            .stage(&directory);
         json!({"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}})
     } else {
         let package = PathBuf::from(std::env::var_os("EMP_E2E_AERO_PACKAGE").unwrap());
@@ -404,18 +404,23 @@ fn packaged_settings_and_catalog_agree_with_api2() {
         assert_eq!(new.json()["id"], name);
     }
 
-    let panel_revision = new.status("aero")["active_revision"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let panel = new.get(&format!("/assets/module-aero.js?revision={panel_revision}"));
-    assert_eq!(panel.status, 200, "{}", panel.text());
-    assert!(
-        panel
-            .header("content-type")
-            .unwrap()
-            .starts_with("text/javascript")
-    );
+    let classic = old.get("/assets/module-aero.js");
+    assert_eq!(classic.status, 200, "{}", classic.text());
+    assert!(classic.text().contains(include_str!(
+        "../../../../../modules/aero/web/aero-settings.js"
+    )));
+    let status = new.status("aero");
+    assert!(status["ui"]["panel"].is_null(), "{status}");
+    assert!(status["ui"]["toolbar"].is_null(), "{status}");
+    assert_eq!(status["ui"]["model_editor"], false, "{status}");
+    let revision = status["active_revision"].as_str().unwrap();
+    for path in [
+        "/assets/module-aero.js".into(),
+        format!("/assets/module-aero.js?revision={revision}"),
+    ] {
+        let panel = new.get(&path);
+        assert_eq!(panel.status, 404, "{path}: {}", panel.text());
+    }
 
     let path = "/api/config";
     let mut public = super::report(&new, path);
@@ -515,7 +520,7 @@ fn unusable_state_leaves_core_routes_available(
     let upstream = Upstream::start();
     let workspace = Workspace::with_routes(&upstream);
     let directory = prepare(&workspace);
-    let api3 = BuiltModule::from_api3_binary(&package(), "aero", super::version());
+    let api3 = BuiltModule::from_api3_binary(&package(), "aero", super::version(true));
     let artifact = api3.stage(&directory);
     fs::write(
         directory.join("modules.json"),
@@ -563,7 +568,7 @@ fn initialize(peer: &Peer, state_dir: &Path, deadline: &Deadline) -> SocketAddr 
         .unwrap();
     let initialized: Initialized = serde_json::from_value(result).unwrap();
     assert_eq!(initialized.manifest.id, "aero");
-    assert_eq!(initialized.manifest.module_version, super::version());
+    assert_eq!(initialized.manifest.module_version, super::version(true));
     assert!(initialized.manifest.contributions.contains(
         &emp_modules::manifest::Contribution::SettingsSection {
             section: emp_modules::manifest::SettingsSection::AeroProfiles

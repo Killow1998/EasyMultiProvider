@@ -35,8 +35,13 @@ fn catalog(emp: &Emp) -> Vec<Value> {
         .clone()
 }
 
-fn version() -> &'static str {
-    include_str!("../../../../modules/aero/worker.py")
+fn version(api3: bool) -> &'static str {
+    let worker = if api3 {
+        include_str!("../../../../modules/aero/worker_api3.py")
+    } else {
+        include_str!("../../../../modules/aero/worker.py")
+    };
+    worker
         .lines()
         .find_map(|line| line.strip_prefix("VERSION = \"")?.strip_suffix('"'))
         .expect("Aero package source version")
@@ -63,11 +68,11 @@ fn packaged_module(api3: bool) -> BuiltModule {
         ))
     };
     let module = if api3 {
-        BuiltModule::from_api3_binary(&package, "aero", version())
+        BuiltModule::from_api3_binary(&package, "aero", version(true))
     } else {
         BuiltModule::from_binary(&package, "aero")
     };
-    assert_eq!(module.version, version(), "stale Aero package");
+    assert_eq!(module.version, version(api3), "stale Aero package");
     let checksum = std::fs::read_to_string(package.with_file_name(format!(
         "{}.sha256",
         package.file_name().expect("package filename").to_string_lossy()
@@ -511,7 +516,7 @@ fn callback_completes_with_public_slots_full_and_during_drain(api3: bool) {
     }));
     let (emp, workers, release) = if api3 {
         let emp = api3::start_aero(&workspace, true, false);
-        let module = BuiltModule::from_api3_binary(&api3::package(), "aero", version());
+        let module = BuiltModule::from_api3_binary(&api3::package(), "aero", version(true));
         let workers = emp.active_processes(&module);
         (emp, workers, None)
     } else {

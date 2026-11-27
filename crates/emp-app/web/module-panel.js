@@ -47,15 +47,15 @@ class EmpModulePanel extends HTMLElement {
           }
           case 'settings.write': {
             const {id, value} = payload;
-            await host.api('/api/modules/settings', {method:'POST', body:JSON.stringify({
+            const receipt = await host.api('/api/modules/settings', {method:'POST', body:JSON.stringify({
               module:row.id, panel:panel.id, generation:panel.generation, id, value
             })});
-            const saved = await host.settingsSaved();
+            await host.settingsSaved();
             ensureCurrent();
-            return projectPanelSettings(row.id, saved);
+            return receipt;
           }
           case 'navigation.open':
-            return host.navigate(payload.destination, payload.data, current);
+            return host.navigate(payload.destination, structuredClone(payload.data), current);
           case 'notification.show': {
             const id = host.showNotice(payload.message, payload.error, {
               persist:payload.persist, actions:payload.actions?.map(({id, label, primary}) => ({
@@ -77,6 +77,12 @@ class EmpModulePanel extends HTMLElement {
     }};
     root.addEventListener('emp-panel-view', event => {
       if (current()) host.view(event.detail, type => {
+        if (type === 'emp-panel-submit') {
+          ensureCurrent();
+          const operations = [];
+          root.dispatchEvent(new CustomEvent(type, {detail:{waitUntil:operation => operations.push(operation)}}));
+          return Promise.all(operations);
+        }
         return current() && root.dispatchEvent(new Event(type, {cancelable:true}));
       });
     }, {signal:reads.signal});

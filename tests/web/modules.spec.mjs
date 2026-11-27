@@ -108,7 +108,7 @@ test('U06 Decision 面板保存所选服务和模型后真实请求切换上游'
   await expect(dialog(page).getByLabel('Decision model', { exact: true })).toHaveValue('spare-model');
 });
 
-async function retireDecisionInOtherTab({ page, context, moduleEmpFactory, moduleRelease, decisionUpstreams }, action) {
+async function retireDecisionInOtherTab({ page, context, moduleEmpFactory, moduleRelease, decisionUpstreams }, action, beforeRetire = () => {}) {
   const emp = await moduleEmpFactory(decisionOptions(decisionUpstreams));
   const module = moduleRelease.modules.get('decision');
   await emp.login(page);
@@ -122,6 +122,7 @@ async function retireDecisionInOtherTab({ page, context, moduleEmpFactory, modul
   await refresh.click();
   expect((await refreshed).status()).toBe(200);
   await expect(refresh).toBeEnabled();
+  await beforeRetire(refresh);
   const controller = await context.newPage();
   try {
     await controller.goto(emp.baseURL);
@@ -150,14 +151,16 @@ for (const action of ['disable', 'uninstall']) {
   });
 
   test(`U06 另一标签页${label}后旧 Decision 控件不产生请求`, async ({ page, context, moduleEmpFactory, moduleRelease, decisionUpstreams }) => {
-    const { refresh } = await retireDecisionInOtherTab({ page, context, moduleEmpFactory, moduleRelease, decisionUpstreams }, action);
     const requests = [], errors = [];
-    page.on('request', request => {
-      if (new URL(request.url()).pathname.startsWith('/api/decisions/')) requests.push(request.url());
+    const { refresh } = await retireDecisionInOtherTab({ page, context, moduleEmpFactory, moduleRelease, decisionUpstreams }, action, async control => {
+      await control.evaluate(button => { window.retiredDecisionRefresh = () => button.click(); });
+      page.on('request', request => {
+        if (new URL(request.url()).pathname.startsWith('/api/decisions/')) requests.push(request.url());
+      });
+      page.on('pageerror', error => errors.push(error.message));
     });
-    page.on('pageerror', error => errors.push(error.message));
     await expect(refresh).toHaveCount(0);
-    if (await refresh.count()) await refresh.evaluate(button => button.click());
+    await page.evaluate(() => window.retiredDecisionRefresh());
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
     expect(requests).toEqual([]);
     expect(errors).toEqual([]);
@@ -272,3 +275,121 @@ for (const [id, name, control] of [
     await expect(dialog(page)).toHaveAccessibleName('Modules');
   });
 }
+
+test('U06 a delayed enable response cannot restore the Aggregate gear or toolbar', async ({page, context, moduleEmpFactory, responseGates}) => {
+  const emp = await moduleEmpFactory();
+  const id = 'aggregate', name = 'Aggregate Routing';
+  await emp.login(page);
+  await openModules(page);
+  await changeModule(page, id, name, 'install');
+  await changeModule(page, id, name, 'disable');
+  const gear = moduleActions(page, name).getByRole('button', {name:'Configure ' + name, exact:true});
+  const toolbar = page.locator('#catalog_aggregate_open');
+  const gate = await responseGates('/api/modules', 'POST');
+  await moduleActions(page, name).getByRole('button', {name:'Enable', exact:true}).click();
+  expect((await gate.arrived).response.status()).toBe(200);
+  await expect(toolbar).toHaveCount(1);
+  const controller = await context.newPage();
+  try {
+    await controller.goto(emp.baseURL);
+    await openModules(controller);
+    await changeModule(controller, id, name, 'disable');
+    await expect(toolbar).toHaveCount(0);
+    await expect(gear).toBeDisabled();
+    gate.release();
+    await gate.finished;
+    await expect(dialog(page).locator('#modal_status')).toBeEmpty();
+    await expect(gear).toBeDisabled();
+    await expect(toolbar).toHaveCount(0);
+  } finally {
+    await controller.close();
+  }
+});
+
+for (const leave of ['Back', 'Escape']) {
+  test(`U06 ${leave} leaves Add Service after Decision is disabled from another tab`, async ({page, context, moduleEmpFactory, decisionUpstreams}) => {
+    const emp = await moduleEmpFactory(decisionOptions(decisionUpstreams));
+    await emp.login(page);
+    await openModules(page);
+    await changeModule(page, 'decision', 'Decision API', 'install');
+    await openDecision(page);
+    await dialog(page).locator('[data-decision-add-service]').click();
+    const controller = await context.newPage();
+    try {
+      await controller.goto(emp.baseURL);
+      await openModules(controller);
+      await changeModule(controller, 'decision', 'Decision API', 'disable');
+      await expect.poll(() => page.evaluate(() => moduleSettings.active('decision'))).toBe(false);
+      if (leave === 'Back') await dialog(page).getByRole('button', {name:'Back to previous dialog'}).click();
+      else await page.keyboard.press('Escape');
+      await expect(dialog(page)).toHaveAccessibleName('Modules');
+      await expect(moduleActions(page, 'Decision API').getByRole('button', {name:'Configure Decision API'})).toBeDisabled();
+    } finally {
+      await controller.close();
+    }
+  });
+}
+
+test('U06 a retired Team approval read cannot issue a notice or schedule another poll', async ({page, context, moduleEmpFactory, teamServer}) => {
+  const emp = await moduleEmpFactory({catalog:teamServer.catalog});
+  await emp.login(page);
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await openModules(page);
+  await changeModule(page, 'team', 'Team Workspace', 'install');
+  const gear = () => moduleActions(page, 'Team Workspace').getByRole('button', {name:'Configure Team Workspace', exact:true});
+  await gear().click();
+  await signInTeam(page, teamServer, 'manager');
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => {
+    const text = Response.prototype.text;
+    const schedule = window.setTimeout;
+    let release, captured;
+    const held = new Promise(resolve => { release = resolve; });
+    window.approvalRead = {
+      release, captured:new Promise(resolve => { captured = resolve; }), scheduled:0
+    };
+    window.setTimeout = (callback, delay, ...args) => {
+      if (delay === 10000 && callback.name === 'checkApprovals') window.approvalRead.scheduled++;
+      return schedule(callback, delay, ...args);
+    };
+    Response.prototype.text = async function () {
+      const body = await text.call(this);
+      if (new URL(this.url).pathname !== '/api/team/list_members') return body;
+      Response.prototype.text = text;
+      captured(this.status);
+      await held;
+      return JSON.stringify({members:[{id:'retired-approval', name:'Retired member', pending:true}]});
+    };
+  });
+  await page.clock.runFor(1500);
+  expect(await page.evaluate(() => window.approvalRead.captured)).toBe(200);
+  const controller = await context.newPage();
+  try {
+    await controller.goto(emp.baseURL);
+    await openModules(controller);
+    await changeModule(controller, 'team', 'Team Workspace', 'disable');
+    await expect(gear()).toBeDisabled();
+    await changeModule(controller, 'team', 'Team Workspace', 'enable');
+    await expect(gear()).toBeEnabled();
+    await gear().click();
+    await expect(dialog(page).getByRole('button', {name:'Manage', exact:true})).toBeVisible();
+    await page.keyboard.press('Escape');
+    await page.evaluate(async () => {
+      window.approvalRead.release();
+      await new Promise(resolve => {
+        const boundary = new MessageChannel();
+        boundary.port1.onmessage = resolve;
+        boundary.port2.postMessage(null);
+      });
+    });
+    await expect(page.locator('[data-island-member-approve="retired-approval"]')).toHaveCount(0);
+    expect(await page.evaluate(() => window.approvalRead.scheduled)).toBe(0);
+    const nextPoll = page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/list_members');
+    await page.clock.runFor(1500);
+    expect((await nextPoll).status()).toBe(200);
+    await expect.poll(() => page.evaluate(() => window.approvalRead.scheduled)).toBe(1);
+  } finally {
+    await controller.close();
+  }
+});

@@ -30,7 +30,7 @@ pub use callbacks::CallbackHost;
 pub(crate) use gateway::GatewayClientsHandle;
 pub(crate) use legacy_v2::{
     ActiveWorker, Call, CallParent, Callers, ProjectedAccounts, RefreshTarget, TeamStateHandle,
-    aero_callback, legacy_policy, legacy_runtime, legacy_url, panel_ui,
+    aero_callback, legacy_policy, legacy_runtime, legacy_url,
 };
 
 fn call_error_code(error: emp_modules::peer::CallError) -> &'static str {

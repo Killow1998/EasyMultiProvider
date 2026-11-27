@@ -8,26 +8,32 @@ const panelSource = await readFile(new URL('./fixtures/module-panel.mjs', import
 const workerSource = await readFile(new URL('./fixtures/module-panel-worker.cjs', import.meta.url), 'utf8');
 const asset = '/assets/module-decision.js';
 
-test.use({empOptions:{
-  config:{decision_provider:'first', providers:['first', 'second'].map(id => ({
-    id, name:id, base_url:'http://127.0.0.1:9/v1', protocol:'responses', auth_mode:'api_key',
-    api_key:'fixture-key', decision_api:{protocol:'openai', model:'fixture-model'}
-  }))},
-  async prepareModules(directory) {
-    const version = '3.1.0';
-    const manifest = {id:'decision', module_version:version, host_api:{major:3,min_minor:0}, contributions:[{
-      type:'panel', id:'settings', format:'esm', entry:'panel.js', revision:'one',
-      uses:{settings:true}, requests:[{kind:'settings.read'}, {kind:'settings.write'}]
-    }]};
-    const worker = `#!${process.execPath}\nconst manifest = ${JSON.stringify(manifest)};\nconst panelSource = ${JSON.stringify(panelSource)};\n${workerSource}`;
-    const digest = createHash('sha256').update(worker).digest('hex');
-    await mkdir(directory, {recursive:true, mode:0o700});
-    await writeFile(join(directory, 'decision-' + digest), worker, {mode:0o700});
-    await writeFile(join(directory, 'modules.json'), JSON.stringify({
-      decision:{enabled:true, versions:{}, by_host_api:{3:{artifact:{digest, version}}}}
-    }), {mode:0o600});
-  }
-}});
+const settingsRequests = [{kind:'settings.read'}, {kind:'settings.write'}];
+function panelOptions({requests = settingsRequests, uses = {settings:true}} = {}) {
+  return {
+    config:{decision_provider:'first', providers:['first', 'second'].map(id => ({
+      id, name:id, base_url:'http://127.0.0.1:9/v1', protocol:'responses', auth_mode:'api_key',
+      api_key:'fixture-key', decision_api:{protocol:'openai', model:'fixture-model'}
+    }))},
+    async prepareModules(directory) {
+      const version = '3.1.0';
+      const id = 'decision';
+      const manifest = {id, module_version:version, host_api:{major:3,min_minor:0}, contributions:[{
+        type:'panel', id:'settings', format:'esm', entry:'panel.js', revision:'one',
+        uses, requests
+      }]};
+      const worker = `#!${process.execPath}\nconst manifest = ${JSON.stringify(manifest)};\nconst panelSource = ${JSON.stringify(panelSource)};\n${workerSource}`;
+      const digest = createHash('sha256').update(worker).digest('hex');
+      await mkdir(directory, {recursive:true, mode:0o700});
+      await writeFile(join(directory, id + '-' + digest), worker, {mode:0o700});
+      await writeFile(join(directory, 'modules.json'), JSON.stringify({
+        [id]:{enabled:true, versions:{}, by_host_api:{3:{artifact:{digest, version}}}}
+      }), {mode:0o600});
+    }
+  };
+}
+
+test.use({empOptions:panelOptions()});
 
 async function openPanel(page) {
   await page.getByRole('button', {name:/^(Modules|模组)$/}).click();
@@ -210,4 +216,137 @@ test('S11a the panel inherits the theme, isolates selectors and participates in 
   await expect(draft(page)).toBeVisible();
   await back.click();
   await expect(dialog(page)).toHaveAccessibleName('Modules');
+});
+
+test.describe('write-only Decision panel', () => {
+  test.use({empOptions:panelOptions({requests:[{kind:'settings.write'}]})});
+  test('saving returns only the successful generation receipt', async ({page, emp}) => {
+    await emp.login(page);
+    await openPanel(page);
+    await draft(page).fill('write-only-model');
+    const status = await emp.json('/api/modules');
+    const generation = status.modules.find(row => row.id === 'decision').ui.panel.generation;
+    expect(await page.evaluate(() => window.panelFixture.write())).toEqual({status:'ok', generation});
+    expect((await emp.storedConfig()).providers.find(row => row.id === 'second').decision_api.model).toBe('write-only-model');
+    await expect(page.evaluate(() => window.panelFixture.request('settings.read'))).rejects.toThrow('Unsupported panel request');
+  });
+});
+
+test('editing the Decision projection cannot leak into another settings save', async ({page, emp}) => {
+  await emp.login(page);
+  await openPanel(page);
+  await draft(page).fill('saved-model');
+  await page.evaluate(async () => {
+    const write = await window.panelFixture.write();
+    const projection = write.providers ? write : await window.panelFixture.request('settings.read');
+    projection.providers.find(row => row.id === 'first').decision_api.model = 'unsaved-write-response';
+    window.panelFixture.editProjection('unsaved-props');
+    const config = cloneState();
+    config.providers.find(row => row.id === 'second').name = 'Unrelated rename';
+    await persistState('', config);
+  });
+  const {providers} = await emp.storedConfig();
+  expect(providers.find(row => row.id === 'second').name).toBe('Unrelated rename');
+  expect(providers.find(row => row.id === 'first').decision_api.model).toBe('fixture-model');
+});
+
+test.describe('Decision panel navigation and ESM status entries', () => {
+  test.use({empOptions:panelOptions({
+    requests:[...settingsRequests, {kind:'navigation.open'}],
+    uses:{settings:true, toolbar:'model-routes', catalog_edit:true}
+  })});
+
+  test('adding a service returns the original draft and the new service ID', async ({page, emp}) => {
+    await emp.login(page);
+    const {modules} = await emp.json('/api/modules');
+    const row = modules.find(row => row.id === 'decision');
+    expect(row.ui).toMatchObject({model_editor:true, factory:null, toolbar:{slot:'model-routes', id:'decision_open'}});
+    await openPanel(page);
+    await draft(page).fill('unsaved navigation draft');
+    await page.evaluate(() => window.panelFixture.navigate());
+    await dialog(page).getByRole('button', {name:/^Custom API/}).click();
+    await dialog(page).locator('#modal_provider_name').fill('New Decision service');
+    await dialog(page).locator('#modal_provider_base').fill('http://127.0.0.1:9/v1');
+    await dialog(page).locator('#modal_provider_key').fill('fixture-new-key');
+    await dialog(page).getByRole('button', {name:'Save service', exact:true}).click();
+    await expect(draft(page)).toHaveValue('unsaved navigation draft');
+    const added = (await emp.storedConfig()).providers.find(row => row.name === 'New Decision service');
+    await expect(draft(page)).toHaveAttribute('data-added-service', added.id);
+  });
+
+  test('Escape leaves the service chooser when its Decision owner was revoked', async ({page, emp}) => {
+    await emp.login(page);
+    await openPanel(page);
+    await draft(page).fill('unsaved navigation draft');
+    await page.evaluate(() => window.panelFixture.navigate());
+    const desired = page.waitForResponse(async response => {
+      if (new URL(response.url()).pathname !== '/api/modules' || response.request().method() !== 'GET') return false;
+      return !(await response.json()).modules.find(row => row.id === 'decision').active;
+    });
+    await emp.json('/api/modules', {id:'decision', action:'disable'});
+    await desired;
+    await expect(page.locator('#decision_open')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(dialog(page)).toHaveAccessibleName('Modules');
+    await expect(dialog(page).getByRole('button', {name:'Configure Decision API'})).toBeDisabled();
+  });
+});
+
+test('panel submit waits for its write, including after a view update, and displays failures', async ({page, emp, responseGates}) => {
+  await page.addInitScript(() => { window.panelFixtureMode = 'submit'; });
+  await emp.login(page);
+  await openPanel(page);
+  await draft(page).fill('panel-submit-model');
+  const gate = await responseGates('/api/modules/settings', 'POST');
+  const writes = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/modules/settings') writes.push(request);
+  });
+  const submit = dialog(page).locator('#modal_submit');
+  await submit.click();
+  expect((await gate.arrived).response.status()).toBe(200);
+  await page.evaluate(() => window.panelFixture.refreshView());
+  await submit.evaluate(button => button.click());
+  await expect(submit).toBeDisabled();
+  gate.release();
+  await gate.finished;
+  await expect(submit).toBeEnabled();
+  expect(writes).toHaveLength(1);
+  await page.route('**/api/modules/settings', route => route.fulfill({status:409, json:{
+    error:{code:'fixture_write_failed', message:'Fixture rejected the write'}
+  }}), {times:1});
+  await submit.click();
+  await expect(dialog(page).locator('#modal_status')).toHaveText('Fixture rejected the write');
+  await expect(submit).toBeEnabled();
+});
+
+test.describe('Team management operations', () => {
+  const operations = [
+    ...['profiles', 'profile', 'subscriptions'].map(operation => ({kind:'management.read', operation:'team.' + operation})),
+    ...['profile_visibility', 'members', 'subscription_reminder'].map(operation => ({kind:'management.write', operation:'team.' + operation}))
+  ];
+  test.use({empOptions:panelOptions({requests:operations})});
+
+  test('the Team manifest accepts profiles, subscriptions and visibility, and aborts POST reads on close', async ({page, emp, responseGates}) => {
+    await emp.login(page);
+    const {modules} = await emp.json('/api/modules');
+    expect(modules.find(row => row.id === 'decision').ui.panel.requests).toEqual(
+      operations.map(request => ({...request, method:'POST', path:'/api/' + request.operation.replace('.', '/')}))
+    );
+    await openPanel(page);
+    await expect(draft(page)).toBeVisible();
+    const gate = await responseGates('/api/team/profile', 'POST');
+    await page.evaluate(() => {
+      window.profileRead = window.panelFixture.request('management.read', {
+        operation:'team.profile', data:{member:'fixture'}
+      }).then(() => 'delivered', error => error.name);
+    });
+    const {request} = await gate.arrived;
+    expect(request.postDataJSON()).toEqual({member:'fixture'});
+    await dialog(page).getByRole('button', {name:'Back to previous dialog'}).click();
+    gate.release();
+    const failure = await Promise.race([gate.cancelled, gate.finished.then(() => null)]);
+    expect(failure?.errorText).toMatch(/ABORTED|CANCELLED/i);
+    expect(await page.evaluate(() => window.profileRead)).toBe('AbortError');
+  });
 });

@@ -11,12 +11,14 @@ import time
 from importlib.metadata import distribution
 from pathlib import Path
 
-from worker import VERSION
+from worker import VERSION as API2_VERSION
+from worker_api3 import VERSION as API3_VERSION
 
 
 def build(output, host_api):
     root = Path(__file__).resolve().parent
     entry = "worker_api3.py" if host_api == 3 else "worker.py"
+    version = API3_VERSION if host_api == 3 else API2_VERSION
     operating_system = {"linux": "linux", "darwin": "macos", "win32": "windows"}[
         sys.platform
     ]
@@ -86,8 +88,8 @@ def build(output, host_api):
         hello = json.loads(result.stdout)
         assert hello == {
             "module": "aero",
-            "version": VERSION,
-            "module_version": VERSION,
+            "version": version,
+            "module_version": version,
             "protocol": 1,
             "host_api": 2,
         }, hello
@@ -96,7 +98,7 @@ def build(output, host_api):
         hashlib.sha256(asset.read_bytes()).hexdigest() + "  " + asset.name + "\n",
         encoding="utf-8",
     )
-    report = {"asset": str(asset), "checksum": str(checksum), "version": VERSION}
+    report = {"asset": str(asset), "checksum": str(checksum), "version": version}
     if host_api == 2:
         report["cold_start_and_exit_seconds"] = round(time.monotonic() - started, 3)
     print(json.dumps(report))

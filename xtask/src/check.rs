@@ -8,7 +8,7 @@ mod legacy_team_boundary;
 mod legacy_v2_imports;
 mod module_panel_boundary;
 mod module_paths;
-mod modules;
+pub(crate) mod modules;
 mod no_now_or_never;
 mod production_sockets;
 mod prose;

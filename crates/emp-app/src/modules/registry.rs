@@ -1,3 +1,5 @@
+mod panel_ui;
+
 use super::{
     ActiveWorker,
     callbacks::CallbackHost,
@@ -526,7 +528,7 @@ impl ModuleRegistry {
             Status {
                 active: slot.runtime.is_some(),
                 protocol: slot.protocol,
-                ui: super::panel_ui(
+                ui: panel_ui::entry(
                     module,
                     slot.runtime
                         .as_ref()

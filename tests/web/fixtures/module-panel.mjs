@@ -12,7 +12,10 @@ export function mount(root, context) {
     <button type="button" data-read>Read panel settings</button>
     <button type="button" data-write>Save panel settings</button>`;
   const draft = root.querySelector('input');
-  const view = title => root.dispatchEvent(new CustomEvent('emp-panel-view', {detail:{title}}));
+  const mode = window.panelFixtureMode;
+  const view = title => root.dispatchEvent(new CustomEvent('emp-panel-view', {
+    detail:{title, submitLabel:mode === 'submit' ? 'Submit panel' : undefined}
+  }));
   view('Fixture panel ' + revision);
   window.addEventListener('panel-fixture-ping', () => record('ping'), {signal:context.signal});
   const timer = setInterval(() => record('tick'), 250);
@@ -21,14 +24,38 @@ export function mount(root, context) {
     record('read');
     draft.value = settings.decision_provider;
   }).catch(report);
-  root.querySelector('[data-write]').onclick = () => context.request('settings.write', {
+  const write = () => context.request('settings.write', {
     id:'second', value:{protocol:'openai', model:draft.value}
-  }).then(() => {
+  });
+  root.querySelector('[data-write]').onclick = () => write().then(() => {
     record('write');
     view('Saved panel ' + revision);
   }).catch(report);
+  root.addEventListener('emp-panel-submit', event => {
+    const operation = write();
+    if (event.detail) event.detail.waitUntil(operation);
+    else void operation.catch(report);
+  });
+  let settings;
+  window.panelFixture = {
+    request:context.request,
+    write,
+    editProjection(model) { settings.providers[0].decision_api.model = model; },
+    navigate() {
+      const data = {draft:{model:draft.value}};
+      const navigation = context.request('navigation.open', {destination:'services.add', data});
+      data.draft.model = 'edited after departure';
+      return navigation;
+    },
+    refreshView:() => view('Updated panel ' + revision)
+  };
   return {
-    update(props) { root.dataset.defaultProvider = props.settings.decision_provider; },
+    update(props) {
+      settings = props.settings;
+      root.dataset.defaultProvider = settings?.decision_provider;
+      draft.dataset.addedService = props.serviceId ?? '';
+      if (props.draft) draft.value = props.draft.model;
+    },
     dispose() { clearInterval(timer); record('dispose'); }
   };
 }

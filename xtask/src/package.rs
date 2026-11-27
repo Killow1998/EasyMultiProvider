@@ -311,8 +311,11 @@ fn probe_aero_api3(executable: &Path) -> Result {
             section: SettingsSection::AeroProfiles,
         },
     ];
+    let source = include_str!("../../modules/aero/worker_api3.py");
+    let version = crate::check::modules::version(source, "VERSION")
+        .ok_or("missing Aero API3 package version")?;
     if manifest.id != Module::Aero.id()
-        || manifest.module_version != Module::Aero.version()
+        || manifest.module_version != version
         || manifest.host_api
             != (ApiRequirement {
                 major: 3,

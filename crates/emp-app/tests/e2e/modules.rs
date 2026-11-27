@@ -799,13 +799,25 @@ fn m02_decision_api3_cold_start_uses_one_worker_and_serves_the_legacy_urls() {
     let emp = ModuleEmp::spawn(&workspace, command);
     let pid = emp.active(&api3);
     emp.assert_not_running(&api2);
-    assert_decision_panel(&emp, &api3.digest);
+    assert_no_classic_panel(&emp, &api3);
     exercise_decision_services(&emp, &routes);
     assert_eq!(emp.active(&api3), pid);
     emp.assert_not_running(&api2);
     emp.stop();
     assert_eq!(fs::read_to_string(api2_starts).unwrap(), "");
     assert_eq!(fs::read_to_string(api3_starts).unwrap(), format!("{pid}\n"));
+}
+
+fn assert_no_classic_panel(emp: &ModuleEmp, module: &BuiltModule) {
+    let status = emp.status(&module.id);
+    assert!(status["ui"]["panel"].is_null(), "{status}");
+    assert!(status["ui"]["toolbar"].is_null(), "{status}");
+    assert_eq!(status["ui"]["model_editor"], false, "{status}");
+    let path = format!("/assets/module-{}.js", module.id);
+    for url in [format!("{path}?revision={}", module.digest), path] {
+        let panel = emp.get(&url);
+        assert_eq!(panel.status, 404, "{url}: {}", panel.text());
+    }
 }
 
 fn assert_decision_panel(emp: &ModuleEmp, digest: &str) {
@@ -1056,19 +1068,23 @@ fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
             emp.assert_not_running(&api2);
         }
 
-        let panel = emp.get(&format!(
-            "/assets/module-gateway.js?revision={}",
-            module.digest
-        ));
-        assert_eq!(panel.status, 200);
-        assert_eq!(
-            panel.body,
-            include_bytes!("../../../emp-mod-gateway/web/gateway-settings.js")
-        );
-        assert_eq!(
-            emp.status("gateway")["ui"]["factory"],
-            "createGatewaySettings"
-        );
+        if v3 {
+            assert_no_classic_panel(&emp, module);
+        } else {
+            let panel = emp.get(&format!(
+                "/assets/module-gateway.js?revision={}",
+                module.digest
+            ));
+            assert_eq!(panel.status, 200);
+            assert_eq!(
+                panel.body,
+                include_bytes!("../../../emp-mod-gateway/web/gateway-settings.js")
+            );
+            assert_eq!(
+                emp.status("gateway")["ui"]["factory"],
+                "createGatewaySettings"
+            );
+        }
         let device = gateway_client(&emp, &json!({"name":"  Desktop  "}));
         let remaining = gateway_client(&emp, &json!({"name":"Laptop"}));
         assert_eq!(device["name"], "Desktop");
@@ -1428,15 +1444,19 @@ fn m02_aggregate_api2_and_api3_enforce_the_same_routing_contract() {
         let emp = ModuleEmp::spawn(&workspace, command);
         let module = api3.as_ref().map_or(&api2, |(module, _)| module);
         let pid = emp.active(module);
-        let panel = emp.get(&format!(
-            "/assets/module-aggregate.js?revision={}",
-            module.digest
-        ));
-        assert_eq!(panel.status, 200, "{}", panel.text());
-        assert_eq!(
-            panel.body,
-            include_bytes!("../../../emp-mod-aggregate/web/aggregate-settings.js")
-        );
+        if use_api3 {
+            assert_no_classic_panel(&emp, module);
+        } else {
+            let panel = emp.get(&format!(
+                "/assets/module-aggregate.js?revision={}",
+                module.digest
+            ));
+            assert_eq!(panel.status, 200, "{}", panel.text());
+            assert_eq!(
+                panel.body,
+                include_bytes!("../../../emp-mod-aggregate/web/aggregate-settings.js")
+            );
+        }
         assert_aggregate_catalog(&emp, true);
 
         for (group, thread, session, account) in [

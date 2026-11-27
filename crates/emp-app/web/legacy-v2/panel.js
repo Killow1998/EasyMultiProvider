@@ -1,6 +1,15 @@
 function createLegacyModulePanels({current, show, teamOwner}) {
   const scripts = new Map();
-  let workspace, workspaceKey;
+  let workspace;
+
+  function disposeTeam() {
+    if (!workspace) return;
+    const {controller, panel} = workspace;
+    workspace = undefined;
+    controller.abort();
+    panel.stopInvite();
+    panel.dispose();
+  }
 
   async function load(row) {
     const key = modulePanelKey(row), id = row.id;
@@ -21,15 +30,26 @@ function createLegacyModulePanels({current, show, teamOwner}) {
     const factory = await load(row);
     if (!current(row)) throw new Error(tr('modules.module_unavailable'));
     const key = modulePanelKey(row);
-    if (workspaceKey !== key) {
-      workspace?.stopInvite();
-      workspace?.dispose?.();
-      workspace = factory({api, openModal:(...args) => show(teamOwner(), ...args), notice, $:legacyPanelElement, esc, tr,
+    if (workspace?.key !== key) {
+      disposeTeam();
+      const controller = new AbortController();
+      const live = () => !controller.signal.aborted && current(row);
+      const ownedApi = (path, options) => new Promise((resolve, reject) => {
+        if (!live()) return;
+        const read = !options?.method || path === '/api/team/list_members';
+        api(path, read ? {...options, signal:controller.signal} : options).then(
+          value => { if (live()) resolve(value); },
+          error => { if (live()) reject(error); }
+        );
+      });
+      const panel = factory({api:ownedApi, openModal:(...args) => { if (live()) show(teamOwner(), ...args); },
+        notice:(...args) => { if (live()) notice(...args); }, $:legacyPanelElement, esc, tr,
         weeklyBudget:true, memberRemoval:true, getState:() => state,
-        onChange:() => { void moduleSettings.refresh().catch(() => {}); }, onSync:refreshImportedAccounts});
-      workspaceKey = key;
+        onChange:() => { if (live()) void moduleSettings.refresh().catch(() => {}); },
+        onSync:() => { if (live()) return refreshImportedAccounts(); }});
+      workspace = {key, controller, panel};
     }
-    return workspace;
+    return workspace.panel;
   }
 
   async function open(owner, row, {modelId}, back) {
@@ -42,15 +62,22 @@ function createLegacyModulePanels({current, show, teamOwner}) {
     }
     const factory = await load(row);
     if (!owner.isConnected || !current(row)) return;
+    const active = () => owner.isConnected && current(row);
+    for (const type of ['click', 'input', 'change']) {
+      owner.addEventListener(type, event => {
+        if (!active()) event.stopImmediatePropagation();
+      }, true);
+    }
     let returning = false;
     const resume = callback => (...args) => {
-      if (!current(row)) return;
+      if (!current(row)) return (back || closeModal)();
       returning = true;
       try { return callback(...args); }
       finally { returning = false; }
     };
     const panelContext = {
-      api, notice, getState:() => state, cloneState, persistState, $:legacyPanelElement, esc, tr, help:shadowHelp, modelName:modelDisplayName,
+      api:(...args) => active() ? api(...args) : Promise.reject(new DOMException('Panel closed', 'AbortError')),
+      notice, getState:() => state, cloneState, persistState, $:legacyPanelElement, esc, tr, help:shadowHelp, modelName:modelDisplayName,
       openModal:(...args) => {
         if (current(row) && (owner.isConnected || returning)) show(owner, ...args);
       },
@@ -62,9 +89,5 @@ function createLegacyModulePanels({current, show, teamOwner}) {
     else return panel.open(back);
   }
 
-  return {open, getTeam, stopInvite:() => workspace?.stopInvite(), disposeTeam:() => {
-    workspace?.stopInvite();
-    workspace?.dispose?.();
-    workspace = workspaceKey = undefined;
-  }};
+  return {open, getTeam, stopInvite:() => workspace?.panel.stopInvite(), disposeTeam};
 }

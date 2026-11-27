@@ -75,7 +75,9 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
     });
   }
 
-  function applyStatus(data, id, request = ++statusRequest) {
+  async function refresh(id) {
+    const request = ++statusRequest;
+    const data = await api('/api/modules');
     if (request < appliedStatus) return;
     appliedStatus = request;
     if (rows && data.modules.some(row => row.installed_version && !rowFor(row.id)?.installed_version)) checkedAt = 0;
@@ -84,11 +86,6 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
     updateControls();
     onChange(id);
     renderUpdateHints();
-  }
-
-  async function refresh() {
-    const request = ++statusRequest;
-    applyStatus(await api('/api/modules'), undefined, request);
   }
 
   async function openUpdates(id) {
@@ -117,7 +114,8 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
       tr('modules.install_update'), async () => {
         const owner = $('module_release_notes');
         try {
-          applyStatus(await api('/api/modules', {method:'POST', body:JSON.stringify({id,action:'update',revision:offer.revision})}), id);
+          await api('/api/modules', {method:'POST', body:JSON.stringify({id,action:'update',revision:offer.revision})});
+          await refresh(id);
         } catch (error) {
           if (error.payload?.error?.code !== 'module_update_changed') throw error;
           offers.delete(id);
@@ -201,14 +199,16 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
       actions.forEach(control => control.disabled = true);
       $('modal_status').textContent = tr('modules.working');
       try {
-        applyStatus(await api('/api/modules', {method:'POST',body:JSON.stringify({
+        await api('/api/modules', {method:'POST',body:JSON.stringify({
           id:button.dataset.moduleId,action:button.dataset.moduleAction
-        })}), button.dataset.moduleId);
+        })});
+        await refresh(button.dataset.moduleId);
         if (form.isConnected) open();
       } catch (error) {
         if (form.isConnected) $('modal_status').textContent = error.payload?.error?.code || error.message;
       } finally {
         actions.forEach(control => control.disabled = false);
+        if (form.isConnected) updateControls();
       }
     };
     form.querySelectorAll('[data-module-action]').forEach(button => button.onclick = () => {

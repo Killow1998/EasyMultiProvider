@@ -258,7 +258,7 @@ fn save_settings(body: Value, state: &ServerState, request_id: Option<&str>) -> 
         Ok(input)
     });
     match result {
-        Ok(()) => JsonReply::ok_json(&json!({"status":"ok"})),
+        Ok(()) => JsonReply::ok_json(&json!({"status":"ok","generation":body["generation"]})),
         Err(ChangeError::Invalid(message)) => JsonReply::error(400, &message, None),
         Err(ChangeError::Conflict(message)) => JsonReply::error(409, &message, None),
         Err(ChangeError::Unavailable) => EntryError::internal().reply(),

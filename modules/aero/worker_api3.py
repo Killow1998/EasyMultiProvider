@@ -6,7 +6,9 @@ from pathlib import Path
 from gateway import create_server
 from peer import Peer, RpcError
 from profiles import project, settings_normalize
-from worker import VERSION, panel
+from worker import panel
+
+VERSION = "0.10.13-beta"
 
 
 class Runtime:

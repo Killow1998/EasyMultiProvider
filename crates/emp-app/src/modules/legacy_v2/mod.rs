@@ -10,12 +10,12 @@ mod url;
 mod worker;
 
 pub(super) use runtime::{V2Handle, V2Ref, team_worker};
+pub(super) use ui::factory as panel_factory;
 
 pub(crate) use {
     aero::{Call, CallParent, Callers, aero_callback},
     policy::{ProjectedAccounts, RefreshTarget, TeamStateHandle, legacy_policy},
     runtime::{ActiveWorker, legacy_runtime},
-    ui::entry as panel_ui,
     url::legacy_url,
 };
 
