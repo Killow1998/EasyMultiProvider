@@ -224,6 +224,23 @@ pub struct SubscriptionSnapshot {
     pub plan: Option<String>,
 }
 
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn notice_trimming_caps_displayed_history_and_keeps_every_pending_entry() {
+        let displayed: Vec<_> = std::iter::once(false)
+            .chain(std::iter::repeat_n(true, 60))
+            .chain(std::iter::once(false))
+            .collect();
+        let keep = super::retained_notices(&displayed);
+        let kept: Vec<_> = (0..displayed.len()).filter(|index| keep[*index]).collect();
+        assert_eq!(kept.len(), 52);
+        assert_eq!(kept[0], 0);
+        assert_eq!(kept[1], 11);
+        assert_eq!(kept[51], 61);
+    }
+}
+
 impl SubscriptionSnapshot {
     pub fn auth_document(&self) -> Value {
         serde_json::json!({"auth_mode":"chatgptAuthTokens","tokens":{
@@ -361,6 +378,26 @@ pub struct BudgetStatuses {
 pub struct BudgetOccurrence {
     pub day: i64,
     pub reached: bool,
+}
+
+/// Which budget-notice history entries survive a rewrite, given each entry's displayed flag in
+/// file order. Both Team protocols share the history file: only displayed entries are capped at
+/// 50, oldest first, and an entry Core has not accepted yet is kept until it is displayed.
+#[must_use]
+pub fn retained_notices(displayed: &[bool]) -> Vec<bool> {
+    let mut excess = displayed
+        .iter()
+        .filter(|shown| **shown)
+        .count()
+        .saturating_sub(50);
+    displayed
+        .iter()
+        .map(|shown| {
+            let discard = *shown && excess > 0;
+            excess -= usize::from(discard);
+            !discard
+        })
+        .collect()
 }
 
 #[derive(Deserialize, Serialize)]

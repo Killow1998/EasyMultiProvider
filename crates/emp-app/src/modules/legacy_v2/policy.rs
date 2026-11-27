@@ -63,7 +63,7 @@ impl<'state> LegacyPolicy<'state> {
             .backend
             .team
             .0
-            .check_model_route(self.0, route, tier, owner.legacy.as_ref())
+            .check_model_route(self.0, route, tier, owner.legacy.is_some())
     }
 
     pub(crate) fn route_candidate(
@@ -640,7 +640,9 @@ impl<'state> LegacyPolicy<'state> {
         let (hooks, team) = modules.registry.hooks();
         CallHooks {
             operation: HookOperation::from_snapshot(hooks, &self.0.backend.diagnostics, id, None),
-            legacy_team: modules.v2_in(Module::Team, team),
+            legacy_team: modules
+                .v2_in(Module::Team, team)
+                .map(|worker| worker.downgrade()),
         }
     }
 
@@ -735,7 +737,7 @@ impl SubscriptionScan<'_> {
             self.state,
             provider,
             account,
-            self.owner.legacy.as_ref(),
+            self.owner.legacy.is_some(),
         )
     }
 

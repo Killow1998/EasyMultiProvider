@@ -2038,9 +2038,20 @@ fn realtime_budget_uses_the_captured_api2_worker() {
     assert_captured_api2_budget(false);
 }
 
+/// The VPS fixture answers a second connection too, so a budget call through a stopped worker
+/// would come back reached or allowed rather than refused; only a skipped call is unavailable.
 fn assert_captured_api2_budget(images: bool) {
-    let workspace =
-        OneShotUpstream::start(json!({"day":1,"used":if images { 10 } else { 2 },"limit":10}));
+    let reply = json!({"day":1,"used":if images { 10 } else { 2 },"limit":10}).to_string();
+    let workspace = OneShotUpstream::serve(2, move |stream| {
+        let _ = std::io::Write::write_all(
+            stream,
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .as_bytes(),
+        );
+    });
     let dir = fixture_dir().unwrap();
     let root = dir.path();
     let base = workspace.base_url();
@@ -2077,6 +2088,9 @@ fn assert_captured_api2_budget(images: bool) {
         tokio::task::spawn_blocking(move || {
             let policy = crate::modules::legacy_policy(&state);
             let hooks = policy.call_hooks_for(&Default::default());
+            let in_flight = crate::modules::legacy_runtime("team")
+                .hold_for_test(&state.backend.modules)
+                .expect("running API2 Team");
             drop(
                 state
                     .backend
@@ -2091,28 +2105,53 @@ fn assert_captured_api2_budget(images: bool) {
                     .is_none()
             );
             let context = crate::modules::AccessContext::default().with_hooks(&hooks);
-            if images {
-                let route = emp_domain::resolved_route_from_parts(
+            let route = |id: &str, account: Value| {
+                emp_domain::resolved_route_from_parts(
                     "model",
-                    serde_json::from_value(json!({"id":"codex-native","base_url":"http://127.0.0.1:1",
-                        "protocol":"responses","auth_mode":"forward","account":{"id":"codex-native"}}))
+                    serde_json::from_value(json!({"id":id,"base_url":"http://127.0.0.1:1",
+                        "protocol":"responses","auth_mode":"forward","account":account}))
                     .unwrap(),
                     serde_json::from_value(json!({"id":"model","upstream_id":"model"})).unwrap(),
                     emp_domain::RouteSource::SubscriptionAccount,
                 )
-                .unwrap();
-                let denied = policy
-                    .image_budget(&route, &context)
-                    .err()
-                    .expect("VPS denied Images");
+                .unwrap()
+            };
+            let shared = route(
+                "shared",
+                json!({"id":"shared","_emp_shared_source":SHARED_ACCOUNTS[0]}),
+            );
+            let native = route("codex-native", json!({"id":"codex-native"}));
+            let check = || {
+                if images {
+                    policy.image_budget(&native, &context).map(|_| ())
+                } else {
+                    policy.prepare_realtime(&auth, &context).map(|_| ())
+                }
+            };
+            if images {
+                let denied = check().expect_err("VPS denied Images");
                 assert_eq!(denied.body["error"]["code"], "workspace_budget_reached");
             } else {
-                assert!(
-                    policy.prepare_realtime(&auth, &context).is_ok(),
-                    "VPS allowed Realtime"
-                );
+                assert!(check().is_ok(), "VPS allowed Realtime");
             }
-        }).await.unwrap();
+            drop(in_flight);
+            let stopped = check().expect_err("a stopped worker leaves the budget unavailable");
+            assert_eq!(
+                stopped.body["error"]["code"],
+                "workspace_budget_unavailable"
+            );
+            let attributed = policy
+                .usage_scope(&shared, &hooks)
+                .expect("snapshot usage scope");
+            assert!(attributed["scope"].is_string() && attributed["share"].is_string());
+            assert!(
+                policy
+                    .usage_scope(&shared, &policy.call_hooks(None))
+                    .is_none()
+            );
+        })
+        .await
+        .unwrap();
         let (path, headers, _) = workspace.observed();
         assert_eq!(path, "/workspace/v1/budget-status");
         assert_eq!(headers["authorization"], "Bearer fixture");

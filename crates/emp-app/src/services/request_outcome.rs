@@ -241,7 +241,10 @@ impl<'a> RequestGuard<'a> {
                 body.get("client_metadata")
             }
         ));
-        if let Some(team) = crate::modules::legacy_policy(state).usage_scope(route) {
+        let completion = hooks.cloned().unwrap_or_else(|| {
+            crate::modules::legacy_policy(state).call_hooks(event["request_id"].as_str())
+        });
+        if let Some(team) = crate::modules::legacy_policy(state).usage_scope(route, &completion) {
             event["team_usage"] = team;
         }
         event["selected_name"] = route
@@ -273,9 +276,6 @@ impl<'a> RequestGuard<'a> {
             "request_id":record["request_id"], "protocol":record["protocol"], "transport":record["transport"],
             "provider_id":record["provider_id"], "model_id":record["model_id"], "route":operation,
         }));
-        let completion = hooks.cloned().unwrap_or_else(|| {
-            crate::modules::legacy_policy(state).call_hooks(event["request_id"].as_str())
-        });
         let pending = PendingRequest {
             aggregate_owner: route
                 .model

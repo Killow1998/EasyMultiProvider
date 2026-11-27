@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -148,7 +148,35 @@ enum V2Instance {
     Fixture(TestModuleHandler),
 }
 
+/// A captured API2 module that does not keep its process alive; a call snapshot holds this
+/// so that disabling the module stops the worker even while the call is still streaming.
+#[derive(Clone)]
+pub(crate) struct V2Ref(V2Weak);
+
+#[derive(Clone)]
+enum V2Weak {
+    Worker(Weak<ActiveWorker>),
+    Fixture(TestModuleHandler),
+}
+
+impl V2Ref {
+    /// The captured worker if it is still running; `None` once the module was stopped.
+    pub(in crate::modules) fn upgrade(&self) -> Option<V2Handle> {
+        Some(V2Handle(match &self.0 {
+            V2Weak::Worker(worker) => V2Instance::Worker(worker.upgrade()?),
+            V2Weak::Fixture(run) => V2Instance::Fixture(*run),
+        }))
+    }
+}
+
 impl V2Handle {
+    pub(in crate::modules) fn downgrade(&self) -> V2Ref {
+        V2Ref(match &self.0 {
+            V2Instance::Worker(worker) => V2Weak::Worker(Arc::downgrade(worker)),
+            V2Instance::Fixture(run) => V2Weak::Fixture(*run),
+        })
+    }
+
     pub(super) fn worker(&self) -> Option<&Arc<ActiveWorker>> {
         match &self.0 {
             V2Instance::Worker(worker) => Some(worker),

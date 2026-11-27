@@ -16,6 +16,10 @@ struct Notice {
     limit: i64,
     #[serde(default)]
     kind: BudgetKind,
+    /// API3's pending-display flag; kept on rewrite so a fallback to API2 does not mark
+    /// API3's undelivered notices as delivered. Absent means displayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    displayed: Option<bool>,
 }
 
 pub(super) struct Notices {
@@ -92,13 +96,24 @@ impl Notices {
             used,
             limit,
             kind,
+            displayed: None,
         });
-        let expired = history.len().saturating_sub(50);
-        if write_budget_notices(&self.path, &history[expired..]).is_err() {
+        let displayed: Vec<_> = history
+            .iter()
+            .map(|entry| entry.displayed != Some(false))
+            .collect();
+        let keep = emp_modules::team_host::retained_notices(&displayed);
+        let kept: Vec<_> = history
+            .iter()
+            .zip(&keep)
+            .filter_map(|(entry, keep)| keep.then_some(entry))
+            .collect();
+        if write_budget_notices(&self.path, &kept).is_err() {
             history.pop();
             return;
         }
-        history.drain(..expired);
+        let mut keep = keep.into_iter();
+        history.retain(|_| keep.next().expect("one flag per notice"));
         drop(history);
         self.display(title, message);
     }
@@ -131,5 +146,27 @@ impl Notice {
 
     fn belongs_to(&self, session: &Session) -> bool {
         self.workspace == session.workspace() && self.member == session.member()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rewriting_history_keeps_the_api3_pending_flag_and_the_legacy_default() {
+        let entry = |extra: serde_json::Value| {
+            let mut entry = serde_json::json!({"workspace":"w","member":"m","day":1,"at":1,
+                "reached":true,"used":10,"limit":10,"kind":"daily_usd"});
+            entry
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            entry
+        };
+        let file = serde_json::json!([
+            entry(serde_json::json!({"displayed":false})),
+            entry(serde_json::json!({}))
+        ]);
+        let history: Vec<super::Notice> = serde_json::from_value(file.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&history).unwrap(), file);
     }
 }

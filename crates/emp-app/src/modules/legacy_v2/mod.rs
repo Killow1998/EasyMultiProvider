@@ -10,7 +10,7 @@ mod ui;
 mod url;
 mod worker;
 
-pub(super) use runtime::V2Handle;
+pub(super) use runtime::{V2Handle, V2Ref};
 
 pub(crate) use {
     aero::{Call, CallParent, Callers, aero_callback},
@@ -20,8 +20,12 @@ pub(crate) use {
     url::legacy_url,
 };
 
-pub(super) fn team_worker(state: &crate::app::ServerState) -> Option<V2Handle> {
-    state.backend.modules.v2(emp_modules::Module::Team)
+pub(super) fn team_worker(state: &crate::app::ServerState) -> Option<V2Ref> {
+    state
+        .backend
+        .modules
+        .v2(emp_modules::Module::Team)
+        .map(|worker| worker.downgrade())
 }
 
 pub(crate) struct TeamStateHandle(team::TeamState);

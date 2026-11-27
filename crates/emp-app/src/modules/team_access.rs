@@ -15,7 +15,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(crate) struct CallHooks {
     pub(crate) operation: Option<Arc<HookOperation>>,
-    pub(super) legacy_team: Option<super::legacy_v2::V2Handle>,
+    pub(super) legacy_team: Option<super::legacy_v2::V2Ref>,
 }
 
 impl CallHooks {
@@ -38,9 +38,12 @@ use std::time::Instant;
 #[must_use]
 pub(crate) struct TeamDelegation(pub(super) bool);
 
+/// Who checks the budget, as of the call snapshot. `legacy` is set when API2 Team was running
+/// then; it is upgraded only for the VPS budget call, and a stopped worker makes that call
+/// unavailable instead of skipping it.
 pub(crate) struct BudgetOwner {
     pub(super) api3: bool,
-    pub(super) legacy: Option<super::legacy_v2::V2Handle>,
+    pub(super) legacy: Option<super::legacy_v2::V2Ref>,
 }
 
 #[derive(Default)]

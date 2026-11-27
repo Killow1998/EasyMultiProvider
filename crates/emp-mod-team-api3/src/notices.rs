@@ -4,7 +4,7 @@ use crate::{
     workspace::{Client, Host, host, versioned},
 };
 use emp_modules::team_host::{
-    BudgetKind, BudgetStatus, BudgetStatuses, DISPLAY_NOTICE, DisplayNotice,
+    BudgetKind, BudgetStatus, BudgetStatuses, DISPLAY_NOTICE, DisplayNotice, retained_notices,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -126,8 +126,12 @@ impl Notices {
         )
     }
 
-    fn save(&self, history: &[Notice]) -> Result<(), emp_files::filesystem::FilesystemError> {
-        let bytes = serde_json::to_vec(history).expect("serializable notice history");
+    fn save<'a>(
+        &self,
+        history: impl IntoIterator<Item = &'a Notice>,
+    ) -> Result<(), emp_files::filesystem::FilesystemError> {
+        let history: Vec<_> = history.into_iter().collect();
+        let bytes = serde_json::to_vec(&history).expect("serializable notice history");
         emp_files::filesystem::atomic_write_private_state(&self.path, &bytes)
     }
 }
@@ -152,12 +156,22 @@ impl Client {
                 continue;
             };
             history.push(notice);
-            let discard = history.len().saturating_sub(50);
-            if notices.save(&history[discard..]).is_err() {
+            let displayed: Vec<_> = history.iter().map(|entry| entry.displayed).collect();
+            let keep = retained_notices(&displayed);
+            if notices
+                .save(
+                    history
+                        .iter()
+                        .zip(&keep)
+                        .filter_map(|(entry, keep)| keep.then_some(entry)),
+                )
+                .is_err()
+            {
                 history.pop();
                 continue;
             }
-            history.drain(..discard);
+            let mut keep = keep.into_iter();
+            history.retain(|_| keep.next().expect("one flag per notice"));
         }
         for index in 0..history.len() {
             let entry = &mut history[index];
@@ -168,7 +182,7 @@ impl Client {
                 break;
             }
             entry.displayed = true;
-            if notices.save(&history).is_err() {
+            if notices.save(history.iter()).is_err() {
                 history[index].displayed = false;
                 break;
             }

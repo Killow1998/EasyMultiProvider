@@ -521,6 +521,7 @@ fn disable_and_reenable_while_report_in_flight(protocol: Protocol) {
         .expect("release receipt while draining");
     let disabled = Response::read_before(disable, &deadline).expect("Team disable response");
     assert_eq!(disabled.status, 200, "{}", disabled.text());
+    emp.assert_gone(old_pid);
     assert!(fixture.outbox(1).is_empty());
     denied(
         emp.post("/api/team/status", &json!({})),
@@ -547,7 +548,6 @@ fn disable_and_reenable_while_report_in_flight(protocol: Protocol) {
         "resp_m03_pending"
     );
     pending.stop_at_chunk_boundary().unwrap();
-    emp.assert_gone(old_pid);
     let queued = poll(
         "admitted call committed its outbox while Team was disabled",
         |_| {

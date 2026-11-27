@@ -21,7 +21,7 @@ impl LegacyPolicy<'_> {
                     state,
                     &route.provider_id,
                     account,
-                    owner.legacy.as_ref(),
+                    owner.legacy.is_some(),
                 );
                 self.subscription_budget(&source, owner, || {
                     crate::modules::team::stored_identity(
@@ -52,8 +52,7 @@ impl LegacyPolicy<'_> {
     ) -> Result<(), RequestDenied> {
         let state = self.0;
         let team = &state.backend.team.0;
-        let worker = owner.legacy.as_ref();
-        let active = worker.is_some();
+        let active = owner.legacy.is_some();
         if self.shared_subscription(provider) {
             team.check_route(provider, active, None)?;
         } else {
@@ -69,7 +68,8 @@ impl LegacyPolicy<'_> {
                 return Ok(());
             }
         }
-        self.check_budget(worker.ok_or(RequestDenied::BudgetUnavailable)?)
+        let worker = owner.legacy.as_ref().and_then(|worker| worker.upgrade());
+        self.check_budget(&worker.ok_or(RequestDenied::BudgetUnavailable)?)
     }
 
     fn check_budget(&self, worker: &V2Handle) -> Result<(), RequestDenied> {
