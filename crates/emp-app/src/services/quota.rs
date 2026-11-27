@@ -128,8 +128,10 @@ mod refresh_window {
             })
         }
 
-        pub(super) fn next_query(&self) -> QuotaControl<'a> {
-            self.0
+        /// The control for the refresh's next step; fails once the refresh is no longer wanted
+        /// or its deadline has passed, before any credential read or helper lookup.
+        pub(super) fn next_query(&self) -> Result<QuotaControl<'a>, QuotaError> {
+            self.0.check_start().map(|()| self.0)
         }
     }
 
@@ -138,27 +140,32 @@ mod refresh_window {
         use super::*;
 
         #[test]
-        fn refresh_queries_keep_the_original_deadline() {
-            let past = emp_test_support::test_timeout(Duration::from_secs(1)).duration();
-            let deadline = Instant::now() - past;
-            let cancelled = AtomicBool::new(false);
+        fn refresh_steps_keep_the_original_deadline_and_stop_once_unwanted() {
+            let budget = emp_test_support::test_timeout(Duration::from_secs(10)).duration();
+            let deadline = Instant::now() + budget;
+            let (wanted, account) = (AtomicBool::new(false), AtomicBool::new(false));
             let window = RefreshWindow::new(QuotaControl {
                 deadline: Some(deadline),
-                ..QuotaControl::from(Duration::from_secs(10))
+                start_cancelled: Some(&wanted),
+                ..QuotaControl::from(Duration::from_secs(1))
+            })
+            .with_account_cancelled(&account);
+            assert_eq!(window.next_query().unwrap().deadline, Some(deadline));
+            account.store(true, std::sync::atomic::Ordering::Release);
+            assert_eq!(window.next_query().err().unwrap().code(), "quota_cancelled");
+            account.store(false, std::sync::atomic::Ordering::Release);
+            wanted.store(true, std::sync::atomic::Ordering::Release);
+            assert_eq!(window.next_query().err().unwrap().code(), "quota_cancelled");
+            let expired = RefreshWindow::new(QuotaControl {
+                deadline: Some(Instant::now()),
+                ..QuotaControl::from(Duration::from_secs(1))
             });
-            assert_eq!(window.next_query().deadline, Some(deadline));
-            assert_eq!(
-                window
-                    .with_account_cancelled(&cancelled)
-                    .next_query()
-                    .deadline,
-                Some(deadline)
-            );
+            assert_eq!(expired.next_query().err().unwrap().code(), "quota_timeout");
         }
 
         #[cfg(unix)]
         #[test]
-        fn refresh_query_does_not_spawn_after_cancellation_or_deadline() {
+        fn a_query_does_not_spawn_once_cancelled_or_past_its_deadline() {
             use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::Ordering};
 
             let root = emp_test_support::fixture_dir().unwrap();
@@ -167,28 +174,33 @@ mod refresh_window {
             fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
             let auth =
                 serde_json::json!({"tokens":{"access_token":"fixture","account_id":"fixture"}});
-            let cancelled = AtomicBool::new(false);
-            let control = QuotaControl {
-                start_cancelled: Some(&cancelled),
+            let (wanted, account) = (AtomicBool::new(false), AtomicBool::new(false));
+            let window = RefreshWindow::new(QuotaControl {
+                start_cancelled: Some(&wanted),
                 ..QuotaControl::from(Duration::from_secs(10))
-            };
-            let query = RefreshWindow::new(control).next_query();
-            cancelled.store(true, Ordering::Release);
-            let cancelled_query =
-                run_quota_query(&auth, helper.to_str().unwrap(), query, true).unwrap_err();
-
-            cancelled.store(false, Ordering::Release);
-            let past = emp_test_support::test_timeout(Duration::from_secs(1)).duration();
-            let query = RefreshWindow::new(QuotaControl {
-                deadline: Some(Instant::now() - past),
-                ..control
             })
-            .next_query();
-            let expired_query =
-                run_quota_query(&auth, helper.to_str().unwrap(), query, true).unwrap_err();
+            .with_account_cancelled(&account);
+            let run = |control| {
+                run_quota_query(&auth, helper.to_str().unwrap(), control, true)
+                    .err()
+                    .unwrap()
+                    .code()
+                    .to_owned()
+            };
+            let control = window.next_query().unwrap();
+            wanted.store(true, Ordering::Release);
+            let start_cancelled = run(control);
+            wanted.store(false, Ordering::Release);
+            account.store(true, Ordering::Release);
+            let account_cancelled = run(control);
+            account.store(false, Ordering::Release);
+            let expired = run(QuotaControl {
+                deadline: Some(Instant::now()),
+                ..control
+            });
             assert_eq!(
-                [cancelled_query.code(), expired_query.code()],
-                ["quota_cancelled", "quota_timeout"]
+                [start_cancelled, account_cancelled, expired],
+                ["quota_cancelled", "quota_cancelled", "quota_timeout"]
             );
             assert!(!helper.with_extension("started").exists());
         }
@@ -369,12 +381,13 @@ fn refresh_imported_account(
     let cancellation = quota_refresh_cancellation(state, account_id)
         .ok_or_else(|| QuotaError::new("Codex account quota check failed", "quota_error"))?;
     let window = window.with_account_cancelled(&cancellation);
+    window.next_query()?;
     let credentials = AccountCredentials::for_account(state, account_id)?;
     let auth_file = credentials.auth_file();
     let allow_refresh = account_allows_refresh(state, account_id);
     let read_auth = || credentials.read();
     let query = |auth: &Value, refresh: bool| {
-        let control = window.next_query();
+        let control = window.next_query()?;
         let binary = crate::services::runtime::helper_binary(state)?;
         if !allow_refresh {
             return run_quota_query(&access_token_snapshot(auth), &binary, control, false)
@@ -388,10 +401,11 @@ fn refresh_imported_account(
     if native_auth_document(&state.backend.codex.auth_path)
         .is_some_and(|native| same_account_auth(&auth, &native))
     {
+        let control = window.next_query()?;
         return match read_native_login_quota(
             &state.backend.codex.auth_path,
             &crate::services::runtime::helper_binary(state)?,
-            window.next_query(),
+            control,
         ) {
             Ok(quota) => {
                 let _ = state.backend.quota.set_native_quota(Some(quota.clone()));

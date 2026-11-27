@@ -68,6 +68,28 @@ impl From<Duration> for QuotaControl<'_> {
     }
 }
 impl QuotaControl<'_> {
+    /// The checks a query makes before it starts: cancellation (including `start_cancelled`)
+    /// and an absolute deadline that has already passed.
+    pub fn check_start(self) -> Result<(), QuotaError> {
+        self.check()?;
+        if self
+            .start_cancelled
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(QuotaError::new(
+                "Quota check was cancelled",
+                "quota_cancelled",
+            ));
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            return Err(quota_timeout());
+        }
+        Ok(())
+    }
+
     fn check(self) -> Result<(), QuotaError> {
         if [self.cancelled, self.account_cancelled]
             .into_iter()
@@ -345,6 +367,10 @@ pub fn validated_reset_credit_id(value: Option<&str>) -> Result<Option<&str>, Qu
         )),
         _ => Ok(value),
     }
+}
+
+fn quota_timeout() -> QuotaError {
+    QuotaError::new("Codex account quota check timed out", "quota_timeout")
 }
 
 #[cfg(all(test, unix))]

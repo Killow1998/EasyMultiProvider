@@ -41,6 +41,7 @@ fn check_launcher(mode: &str, cancel: bool) {
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(root.path().join("mode"), mode).unwrap();
     let cancelled = AtomicBool::new(false);
+    let budget = Duration::from_millis(500);
     let started = Instant::now();
     let mut saved = None;
     let result = thread::scope(|scope| {
@@ -63,12 +64,12 @@ fn check_launcher(mode: &str, cancel: bool) {
             &json!({"tokens":{"access_token":"fixture", "account_id":"fixture"}}),
             launcher.to_str().unwrap(),
             QuotaControl {
-                timeout: if cancel || mode == "success" {
+                timeout: if cancel || mode == "success" || mode == "deadline" {
                     Duration::from_secs(4)
                 } else {
                     Duration::from_millis(500)
                 },
-                deadline: None,
+                deadline: (mode == "deadline").then(|| started + budget),
                 cancelled: cancel.then_some(&cancelled),
                 account_cancelled: None,
                 start_cancelled: None,
@@ -129,6 +130,13 @@ fn check_launcher(mode: &str, cancel: bool) {
 #[test]
 fn timeout_stops_the_launcher_tree_and_preserves_rotated_credentials() {
     check_launcher("timeout", false);
+}
+
+/// The relative timeout (4 s) outlasts the 3 s bound, so only waiting on the absolute deadline
+/// passes: the helper must not get a fresh timeout once it has started.
+#[test]
+fn an_absolute_deadline_bounds_the_reply_wait_after_the_helper_starts() {
+    check_launcher("deadline", false);
 }
 
 #[test]

@@ -77,12 +77,39 @@ fn packaged_api3_cold_start_and_disable() {
 #[test]
 #[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
 fn packaged_api3_unusable_aero_state_leaves_core_routes_available() {
+    let workspace = unusable_state_leaves_core_routes_available(|workspace| {
+        fs::write(workspace.root.join("aero"), b"not a directory").unwrap();
+        let directory = workspace.root.join("state/modules");
+        fs::create_dir_all(&directory).unwrap();
+        directory
+    });
+    assert_eq!(
+        fs::read(workspace.root.join("aero")).unwrap(),
+        b"not a directory"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
+fn packaged_api3_symlinked_module_root_leaves_core_routes_available() {
+    unusable_state_leaves_core_routes_available(|workspace| {
+        let elsewhere = workspace.root.join("modules-elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(workspace.root.join("state")).unwrap();
+        let directory = workspace.root.join("state/modules");
+        std::os::unix::fs::symlink(&elsewhere, &directory).unwrap();
+        directory
+    });
+}
+
+/// An unusable Aero state location makes Aero unavailable without stopping Core's cold start.
+fn unusable_state_leaves_core_routes_available(
+    prepare: impl FnOnce(&Workspace) -> PathBuf,
+) -> Workspace {
     let upstream = Upstream::start();
     let workspace = Workspace::with_routes(&upstream);
-    let aero_state = workspace.root.join("aero");
-    fs::write(&aero_state, b"not a directory").unwrap();
-    let directory = workspace.root.join("state/modules");
-    fs::create_dir_all(&directory).unwrap();
+    let directory = prepare(&workspace);
     let api3 = BuiltModule::from_api3_binary(&package(), "aero", super::version());
     let artifact = api3.stage(&directory);
     fs::write(
@@ -103,9 +130,9 @@ fn packaged_api3_unusable_aero_state_leaves_core_routes_available() {
             .iter()
             .any(|model| model["slug"] == "responses/model")
     );
-    assert_eq!(fs::read(aero_state).unwrap(), b"not a directory");
     emp.assert_not_running(&api3);
     emp.stop();
+    workspace
 }
 
 fn launch(mut command: Command) -> (OwnedChild, BufReader<PipeReader>, PipeWriter) {

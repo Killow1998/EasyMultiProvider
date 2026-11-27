@@ -202,26 +202,11 @@ pub(super) fn run_isolated_quota_process<'a>(
     )?;
 
     let mut command = app_server_command(binary, directory.path())?;
-    control.check()?;
-    if control
-        .start_cancelled
-        .is_some_and(|flag| flag.load(Ordering::Acquire))
-    {
-        return Err(QuotaError::new(
-            "Quota check was cancelled",
-            "quota_cancelled",
-        ));
-    }
-    let now = Instant::now();
-    let deadline = control.deadline.unwrap_or_else(|| now + control.timeout);
-    if now >= deadline {
-        return Err(quota_timeout());
-    }
+    control.check_start()?;
     let mut child = QuotaChild::spawn(&mut command).map_err(|_| quota_check_failed())?;
     let result = query_child(
         &mut child,
         control,
-        deadline,
         allow_refresh,
         reset_idempotency_key,
         reset_credit_id,
@@ -387,7 +372,6 @@ fn stdout_reader(stdout: impl Read + Send + 'static) -> (Receiver<ProcessLine>, 
 fn query_child(
     child: &mut QuotaChild,
     control: QuotaControl<'_>,
-    deadline: Instant,
     allow_refresh: bool,
     reset_idempotency_key: Option<&str>,
     reset_credit_id: Option<&str>,
@@ -408,6 +392,9 @@ fn query_child(
     let stderr_worker = thread::spawn(move || {
         let _ = std::io::copy(&mut BufReader::new(stderr), &mut std::io::sink());
     });
+    let deadline = control
+        .deadline
+        .unwrap_or_else(|| Instant::now() + control.timeout);
     let requests = [
         json!({
             "id": 1,
@@ -468,10 +455,6 @@ fn query_child(
     let _ = stdout_worker.join();
     let _ = stderr_worker.join();
     result.and_then(|output| cleanup.map(|()| output))
-}
-
-fn quota_timeout() -> QuotaError {
-    QuotaError::new("Codex account quota check timed out", "quota_timeout")
 }
 
 fn wait_for_response(

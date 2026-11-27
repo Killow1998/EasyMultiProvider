@@ -62,9 +62,7 @@ impl V3Host {
         let path = packages
             .verified_path(id, &artifact.digest)
             .map_err(StartError::Candidate)?;
-        let state_dir = packages
-            .v3_state_dir(id)
-            .map_err(|error| StartError::Host(io::Error::other(error)))?;
+        let state_dir = packages.v3_state_dir(id).map_err(StartError::Candidate)?;
         let generation = self.generation.fetch_add(1, Ordering::Relaxed);
         let team_client = Arc::default();
         let handlers = host::handlers(registry, id, &team_client).map_err(StartError::Host)?;
