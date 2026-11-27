@@ -158,6 +158,7 @@ impl BuiltModule {
             directory,
             &format!(
                 "set -o pipefail\nread -r candidate < \"${{0%/*}}/{log}\" || exit 1\n\
+                test ! -e \"/proc/$candidate\" || exit 1\n\
                 ps -eo pid=,pgid=,stat= | awk -v group=\"$candidate\" \
                 '$2 == group && $3 !~ /^[ZX]/ {{print $1}}' > \"$0.handoff\" || exit 1\n"
             ),

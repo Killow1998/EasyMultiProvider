@@ -51,6 +51,9 @@ impl BackendRoutes {
     }
 }
 
+/// Returns the index a request should dispatch against, chosen under one
+/// configuration read: the current published index, else this rebuild when
+/// it still matches the configuration content and module generation.
 pub(crate) fn refresh_backend_routes(state: &ServerState) -> Option<Arc<BackendRoutes>> {
     let registry = &state.backend.modules.registry;
     if !registry.has_inference_backends() {
@@ -66,9 +69,10 @@ pub(crate) fn refresh_backend_routes(state: &ServerState) -> Option<Arc<BackendR
         routes,
     });
     let current = state.backend.configuration.read().ok()?;
+    let mut cached = state.catalog.routes.lock().ok()?;
+    let live = registry.catalog_generation();
     if Arc::ptr_eq(current.published(), &config)
-        && let Ok(mut cached) = state.catalog.routes.lock()
-        && generation == registry.catalog_generation()
+        && generation == live
         && cached.as_ref().is_none_or(|published| {
             published.generation != generation
                 || !Arc::ptr_eq(&published.config, &config)
@@ -79,7 +83,10 @@ pub(crate) fn refresh_backend_routes(state: &ServerState) -> Option<Arc<BackendR
     {
         *cached = Some(Arc::clone(&built));
     }
-    (generation == registry.catalog_generation() && current.published() == &config).then_some(built)
+    let published = cached.clone().filter(|routes| {
+        routes.generation == live && Arc::ptr_eq(&routes.config, current.published())
+    });
+    published.or_else(|| (generation == live && current.published() == &config).then_some(built))
 }
 
 pub(crate) fn request_refresh(state: &ServerState, force: bool) {

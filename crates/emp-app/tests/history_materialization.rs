@@ -207,3 +207,28 @@ fn legacy_replay_stops_before_checkpoint_lookup_and_reread() {
         2,
     );
 }
+
+/// The rollouts disappear at the second check, which still answers "not
+/// cancelled"; the third check is the checkpoint-scan entry. Without that
+/// check the scan reads the removed rollouts and fails with another reason.
+#[test]
+fn checkpoint_scan_entry_checks_cancellation_before_reading() {
+    let home = emp_test_support::fixture_dir().unwrap();
+    let anchor = paginated(home.path());
+    let count = AtomicUsize::new(0);
+    let cancelled = || match count.fetch_add(1, Ordering::Relaxed) + 1 {
+        2 => {
+            for entry in std::fs::read_dir(home.path().join("sessions")).unwrap() {
+                std::fs::remove_file(entry.unwrap().path()).unwrap();
+            }
+            false
+        }
+        check => check >= 3,
+    };
+    let reader = CodexHomeHistoryReader::new(home.path()).with_cancellation(&cancelled);
+    let error = reader
+        .read_compaction_history(&anchor, compaction().as_object().unwrap())
+        .unwrap_err();
+    assert_eq!(error.reason(), "history_cancelled");
+    assert_eq!(count.into_inner(), 3);
+}

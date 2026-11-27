@@ -71,10 +71,7 @@ pub(crate) fn relay_http<'a>(
             .backend_routes()
             .filter(|routes| routes.is_current(state))
     };
-    let snapshot = current().or_else(|| {
-        let built = crate::services::catalog::refresh_backend_routes(state);
-        current().or(built)
-    })?;
+    let snapshot = current().or_else(|| crate::services::catalog::refresh_backend_routes(state))?;
     let target = lookup_backend(&snapshot.routes, model, compact)?;
     if request
         .source
