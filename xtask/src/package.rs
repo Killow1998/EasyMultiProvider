@@ -310,11 +310,6 @@ fn probe_aero_api3(executable: &Path) -> Result {
         Contribution::SettingsSection {
             section: SettingsSection::AeroProfiles,
         },
-        Contribution::Panel {
-            id: "settings".into(),
-            entry: "aero-settings.js".into(),
-            revision: Module::Aero.version().into(),
-        },
     ];
     if manifest.id != Module::Aero.id()
         || manifest.module_version != Module::Aero.version()
