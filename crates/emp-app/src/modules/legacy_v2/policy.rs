@@ -587,6 +587,9 @@ impl<'state> LegacyPolicy<'state> {
         if let Some((mut catalog, delta)) = projection {
             delta.apply_management(config, public, &mut catalog, projected);
         }
+        if !projected {
+            sources.keep_listed_providers(effective, public);
+        }
     }
 
     /// Role availability is input validation only. Sources change outside
