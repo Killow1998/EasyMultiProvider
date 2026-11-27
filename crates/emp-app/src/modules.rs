@@ -21,7 +21,8 @@ pub(crate) mod team_client;
 
 pub(crate) use aggregate::AggregateAvailability;
 pub(crate) use team_access::{
-    AccessContext, AccessFacts, AccessOperation, CallHooks, TeamDelegation, UsageAttachment,
+    AccessContext, AccessFacts, AccessOperation, BudgetOwner, CallHooks, TeamDelegation,
+    UsageAttachment,
 };
 
 pub use callbacks::CallbackHost;

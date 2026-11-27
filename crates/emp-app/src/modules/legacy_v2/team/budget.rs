@@ -1,23 +1,24 @@
-use super::super::{policy::LegacyPolicy, runtime::V2Handle};
+use super::super::{super::BudgetOwner, policy::LegacyPolicy, runtime::V2Handle};
 use super::{Failure, RequestDenied, transport::request};
 use emp_domain::{ResolvedRoute, RouteSource};
-use emp_modules::{
-    Module,
-    team::{BudgetKind, BudgetStatuses, Operation},
-};
+use emp_modules::team::{BudgetKind, BudgetStatuses, Operation};
 
 impl LegacyPolicy<'_> {
-    pub(crate) fn model_budget(&self, route: &ResolvedRoute) -> Result<(), RequestDenied> {
+    pub(crate) fn model_budget(
+        &self,
+        route: &ResolvedRoute,
+        owner: &BudgetOwner,
+    ) -> Result<(), RequestDenied> {
         let state = self.0;
-        if !self.team_active() {
+        if owner.legacy.is_none() {
             return Ok(());
         }
         match route.source {
-            RouteSource::ImplicitNative => self.native_budget(),
+            RouteSource::ImplicitNative => self.native_budget(owner),
             RouteSource::SubscriptionAccount => {
                 let account = &route.provider.value()["account"];
                 let source = self.subscription_source(&route.provider_id, account);
-                self.subscription_budget(&source, || {
+                self.subscription_budget(&source, owner, || {
                     crate::modules::team::stored_identity(
                         &state.backend.configuration.vault,
                         account,
@@ -28,9 +29,9 @@ impl LegacyPolicy<'_> {
         }
     }
 
-    pub(crate) fn native_budget(&self) -> Result<(), RequestDenied> {
+    pub(crate) fn native_budget(&self, owner: &BudgetOwner) -> Result<(), RequestDenied> {
         let state = self.0;
-        self.subscription_budget("codex-native", || {
+        self.subscription_budget("codex-native", owner, || {
             let auth =
                 crate::services::accounts::native_auth_document(&state.backend.codex.auth_path)?;
             emp_codex::account_auth_headers(&auth)?;
@@ -41,11 +42,12 @@ impl LegacyPolicy<'_> {
     pub(crate) fn subscription_budget(
         &self,
         provider: &str,
+        owner: &BudgetOwner,
         identity: impl FnOnce() -> Option<String>,
     ) -> Result<(), RequestDenied> {
         let state = self.0;
         let team = &state.backend.team.0;
-        let worker = state.backend.modules.v2(Module::Team);
+        let worker = owner.legacy.clone();
         let active = worker.is_some();
         if self.shared_subscription(provider) {
             team.check_route(provider, active, None)?;

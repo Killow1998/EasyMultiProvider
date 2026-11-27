@@ -34,6 +34,8 @@ impl Notice {
 pub(super) struct Notices {
     path: PathBuf,
     history: Mutex<Vec<Notice>>,
+    /// Recorded in history but not yet accepted by Core's display queue; resent in order.
+    undisplayed: Mutex<Vec<(String, String)>>,
 }
 
 impl Notices {
@@ -45,6 +47,7 @@ impl Notices {
         Self {
             path,
             history: Mutex::new(history),
+            undisplayed: Mutex::default(),
         }
     }
 
@@ -115,7 +118,22 @@ impl Client {
                 continue;
             }
             history.drain(..discard);
-            let _ = host::<Value>(peer, DISPLAY_NOTICE, (notice.title, notice.message));
+            notices
+                .undisplayed
+                .lock()
+                .expect("Team undisplayed notices")
+                .push((notice.title, notice.message));
+        }
+        drop(history);
+        let mut undisplayed = notices
+            .undisplayed
+            .lock()
+            .expect("Team undisplayed notices");
+        while let Some(notice) = undisplayed.first() {
+            if host::<Value>(peer, DISPLAY_NOTICE, notice).is_err() {
+                break;
+            }
+            undisplayed.remove(0);
         }
     }
 }

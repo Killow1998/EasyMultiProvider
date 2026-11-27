@@ -1,11 +1,10 @@
 use super::{
     aero,
-    runtime::V2Handle,
     team::{Failure, RequestDenied, TeamState},
 };
 use crate::modules::{
-    AccessContext, AccessFacts, AccessOperation, CallHooks, TeamDelegation, UsageAttachment,
-    catalog_hook, hooks::HookOperation, host, team_access as team_hooks,
+    AccessContext, AccessFacts, AccessOperation, BudgetOwner, CallHooks, TeamDelegation,
+    UsageAttachment, catalog_hook, hooks::HookOperation, host, team_access as team_hooks,
 };
 use crate::server::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::{app::ServerState, server::http::error::HttpReply, services::modules::Action};
@@ -42,14 +41,14 @@ impl<'state> LegacyPolicy<'state> {
         route: &ResolvedRoute,
         tier: Option<&str>,
         budget: bool,
-        team_owns_budget: bool,
+        owner: &BudgetOwner,
     ) -> Result<(), RequestDenied> {
-        if route.dialect == Dialect::CodexNative && team_owns_budget {
+        if route.dialect == Dialect::CodexNative && owner.api3 {
             return Ok(());
         }
-        self.check_legacy_route(route, tier)?;
+        self.check_legacy_route(route, tier, owner)?;
         if budget {
-            self.model_budget(route)?;
+            self.model_budget(route, owner)?;
         }
         Ok(())
     }
@@ -58,8 +57,13 @@ impl<'state> LegacyPolicy<'state> {
         &self,
         route: &ResolvedRoute,
         tier: Option<&str>,
+        owner: &BudgetOwner,
     ) -> Result<(), RequestDenied> {
-        self.0.backend.team.0.check_model_route(self.0, route, tier)
+        self.0
+            .backend
+            .team
+            .0
+            .check_model_route(self.0, route, tier, owner.legacy.as_ref())
     }
 
     pub(crate) fn route_candidate(
@@ -69,7 +73,8 @@ impl<'state> LegacyPolicy<'state> {
         context: AccessContext<'_, '_>,
     ) -> bool {
         let state = self.0;
-        if !context.team_owns_budget(state) && self.check_legacy_route(route, tier).is_err() {
+        let owner = context.budget_owner(state);
+        if !owner.api3 && self.check_legacy_route(route, tier, &owner).is_err() {
             return false;
         }
         let identity = route.provider.value().get("account").and_then(|account| {
@@ -216,10 +221,11 @@ impl<'state> LegacyPolicy<'state> {
         route: &ResolvedRoute,
         context: &AccessContext<'_, '_>,
     ) -> Result<TeamDelegation, NativeHttpError> {
-        if context.team_owns_budget(self.0) {
+        let owner = context.budget_owner(self.0);
+        if owner.api3 {
             return Ok(TeamDelegation(true));
         }
-        self.model_budget(route)
+        self.model_budget(route, &owner)
             .map_err(|error| error.public_error(self.0))?;
         Ok(TeamDelegation(false))
     }
@@ -229,9 +235,10 @@ impl<'state> LegacyPolicy<'state> {
         auth: &Value,
         context: &AccessContext<'_, '_>,
     ) -> Result<(AccessFacts, TeamDelegation), NativeHttpError> {
-        let delegated = context.team_owns_budget(self.0);
+        let owner = context.budget_owner(self.0);
+        let delegated = owner.api3;
         if !delegated {
-            self.native_budget()
+            self.native_budget(&owner)
                 .map_err(|denial| denial.public_error(self.0))?;
         }
         let facts = team_hooks::account_facts(
@@ -512,8 +519,7 @@ impl<'state> LegacyPolicy<'state> {
     ) -> SubscriptionScan<'state> {
         SubscriptionScan {
             state: self.0,
-            team: context.legacy_team(self.0),
-            projected: context.team_owns_budget(self.0),
+            owner: context.budget_owner(self.0),
         }
     }
 
@@ -725,8 +731,7 @@ fn find_account<'a>(config: &'a Value, id: &str) -> Option<&'a Value> {
 
 pub(crate) struct SubscriptionScan<'a> {
     state: &'a ServerState,
-    team: Option<V2Handle>,
-    projected: bool,
+    owner: BudgetOwner,
 }
 
 impl SubscriptionScan<'_> {
@@ -739,7 +744,7 @@ impl SubscriptionScan<'_> {
             self.state,
             provider,
             account,
-            self.team.as_ref(),
+            self.owner.legacy.as_ref(),
         )
     }
 
@@ -748,7 +753,7 @@ impl SubscriptionScan<'_> {
         id: &str,
         account: Option<&Value>,
     ) -> Result<(), NativeHttpError> {
-        if !self.projected {
+        if !self.owner.api3 {
             let source = account.map_or(id.into(), |account| self.source(id, account));
             self.access(&source)
                 .map_err(|error| error.public_error(self.state))?;
@@ -774,7 +779,7 @@ impl SubscriptionScan<'_> {
         config: &mut Value,
         context: &AccessContext<'_, '_>,
     ) -> bool {
-        self.projected
+        self.owner.api3
             && config.get(team_hooks::PERMISSIONS).is_none()
             && team_hooks::project_accounts(self.state, config, context.captured_hooks(self.state))
     }
@@ -788,11 +793,11 @@ impl SubscriptionScan<'_> {
     ) -> Result<(), NativeHttpError> {
         let team = legacy_policy(self.state);
         let identity = || Some(emp_state::accounts::account_auth_identity(auth));
-        if !self.projected {
+        if !self.owner.api3 {
             let result = if id == "codex-native" {
-                team.native_budget()
+                team.native_budget(&self.owner)
             } else {
-                team.subscription_budget(id, identity)
+                team.subscription_budget(id, &self.owner, identity)
             };
             result.map_err(|denial| denial.public_error(self.state))?;
         }
@@ -805,7 +810,7 @@ impl SubscriptionScan<'_> {
         account: &Value,
         context: AccessContext<'_, '_>,
     ) -> Result<std::borrow::Cow<'a, str>, NativeHttpError> {
-        if self.projected {
+        if self.owner.api3 {
             legacy_policy(self.state).account_access(
                 AccessOperation::Candidate,
                 id,
@@ -823,12 +828,12 @@ impl SubscriptionScan<'_> {
     }
 
     fn access(&self, provider: &str) -> Result<(), RequestDenied> {
-        let access = self
-            .state
-            .backend
-            .team
-            .0
-            .check_route(provider, self.team.is_some(), None);
+        let access =
+            self.state
+                .backend
+                .team
+                .0
+                .check_route(provider, self.owner.legacy.is_some(), None);
         self.state.lifecycle.test_hooks.subscription_candidate();
         access
     }

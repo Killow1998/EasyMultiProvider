@@ -18,6 +18,47 @@ pub struct ManagementClaim {
     pub key: String,
     pub command: String,
 }
+
+/// What a background or hook lease was granted for; the host admits only these callbacks.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum CallbackScope {
+    /// Usage backfill and foreground access checks.
+    Usage,
+    /// Identity and budget polling.
+    Poll,
+}
+
+impl CallbackScope {
+    #[must_use]
+    pub fn allows(self, method: &str) -> bool {
+        let allowed: &[&str] = match self {
+            Self::Usage => &[
+                STATE_READ,
+                STATE_CLEAR,
+                DISPLAY_NOTICE,
+                USAGE_TAIL,
+                USAGE_PENDING,
+                USAGE_ACK,
+            ],
+            Self::Poll => &[
+                STATE_READ,
+                STATE_CLEAR,
+                DISPLAY_NOTICE,
+                STATE_SAVE,
+                CREDENTIALS_APPLY,
+            ],
+        };
+        allowed.contains(&method)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationClaim {
+    Callback(CallbackScope),
+    Management(ManagementClaim),
+}
 pub const STATUS_ROUTE: &str = "team-status";
 pub const NOTICES_ROUTE: &str = "team-notices";
 pub const COMMAND_ROUTE: &str = "team-command";

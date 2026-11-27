@@ -25,6 +25,12 @@ use std::time::Instant;
 #[must_use]
 pub(crate) struct TeamDelegation(pub(super) bool);
 
+/// Who checks this call's Team budget, read once from the call's snapshot.
+pub(crate) struct BudgetOwner {
+    pub(super) api3: bool,
+    pub(super) legacy: Option<super::legacy_v2::V2Handle>,
+}
+
 #[derive(Default)]
 pub(crate) struct AccessContext<'a, 'peer> {
     pub(crate) incoming: Option<&'a BTreeMap<String, String>>,
@@ -60,8 +66,10 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
         self
     }
 
-    pub(crate) fn with_hooks(mut self, hooks: &'a CallHooks) -> Self {
+    /// Binds the call's snapshot: its hook capture and the API2 Team worker of the same moment.
+    pub(crate) fn with_hooks(mut self, state: &ServerState, hooks: &'a CallHooks) -> Self {
         self.hooks = Some(hooks);
+        self.legacy_team = Some(super::legacy_v2::team_worker(state));
         self
     }
 
@@ -78,9 +86,11 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
         }
     }
 
-    pub(crate) fn with_subscription_scan(mut self, state: &ServerState) -> Self {
-        self.legacy_team = Some(super::legacy_v2::team_worker(state));
-        self
+    pub(crate) fn budget_owner(&self, state: &ServerState) -> BudgetOwner {
+        BudgetOwner {
+            api3: self.team_owns_budget(state),
+            legacy: self.legacy_team(state),
+        }
     }
 
     pub(super) fn legacy_team(&self, state: &ServerState) -> Option<super::legacy_v2::V2Handle> {

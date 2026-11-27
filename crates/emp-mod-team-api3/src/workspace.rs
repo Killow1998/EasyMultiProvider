@@ -3,10 +3,10 @@ use crate::{notices::Notices, protocol};
 use emp_modules::{
     peer::{CancellationToken, ErrorCode, PeerHandle, ResponseError},
     team_host::{
-        AckUsage, BEGIN_OPERATION, BudgetKind, BudgetStatuses, ClearSession, END_OPERATION,
-        Endpoint, LeasedCall, MAX_BACKUP_WIRE_BYTES, ManagementClaim, Method, Operation,
-        PendingBatch, PendingUsage, STATE_CLEAR, STATE_READ, USAGE_ACK, USAGE_PENDING, USAGE_TAIL,
-        VersionedProfile,
+        AckUsage, BEGIN_OPERATION, BudgetKind, BudgetStatuses, CallbackScope, ClearSession,
+        END_OPERATION, Endpoint, LeasedCall, MAX_BACKUP_WIRE_BYTES, Method, Operation,
+        OperationClaim, PendingBatch, PendingUsage, STATE_CLEAR, STATE_READ, USAGE_ACK,
+        USAGE_PENDING, USAGE_TAIL, VersionedProfile,
     },
 };
 use emp_transport::{HttpClient, HttpClientPolicy, HttpMethod, ProxyPolicy, TimeoutPolicy};
@@ -98,7 +98,7 @@ impl<'a> Host<'a> {
 
     pub(super) fn begin(
         peer: &'a PeerHandle,
-        claim: Option<ManagementClaim>,
+        claim: OperationClaim,
     ) -> Result<Self, ResponseError> {
         let mut host = Self::unleased(peer);
         host.lease = Some(self::host(&host, BEGIN_OPERATION, claim)?);
@@ -211,25 +211,26 @@ impl Client {
         self.runtime.block_on(self.ready.notified());
         loop {
             let Some(permit) = self.enter() else { return };
-            let Ok(operation) = Host::begin(connection, None) else {
-                return;
-            };
-            let peer = &operation;
-            let cancel = CancellationToken::default();
-            if let Ok(profile) = profile(peer)
-                && let (Some(session), Some(scope)) = (profile.session, profile.scope_ref)
+            if let Ok(operation) =
+                Host::begin(connection, OperationClaim::Callback(CallbackScope::Usage))
             {
-                let flushed = self.report_batch(peer, &session, &scope, None, &cancel);
-                if flushed == Ok(true) {
-                    self.ready.notify_one();
+                let peer = &operation;
+                let cancel = CancellationToken::default();
+                if let Ok(profile) = profile(peer)
+                    && let (Some(session), Some(scope)) = (profile.session, profile.scope_ref)
+                {
+                    let flushed = self.report_batch(peer, &session, &scope, None, &cancel);
+                    if flushed == Ok(true) {
+                        self.ready.notify_one();
+                    }
                 }
             }
-            drop(operation);
-            if Instant::now() >= next_budget {
-                let Ok(poll) = Host::begin(connection, None) else {
-                    return;
-                };
+            if Instant::now() >= next_budget
+                && let Ok(poll) =
+                    Host::begin(connection, OperationClaim::Callback(CallbackScope::Poll))
+            {
                 let peer = &poll;
+                let cancel = CancellationToken::default();
                 next_budget = Instant::now() + Duration::from_secs(60);
                 if let Ok(_command) = self.commands.try_lock()
                     && let Ok(profile) = versioned(peer)

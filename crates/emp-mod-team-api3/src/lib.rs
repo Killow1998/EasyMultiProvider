@@ -133,7 +133,12 @@ pub fn run(
                 .enter()
                 .ok_or_else(|| error(ErrorCode::InternalError, "Team is not active"))?;
             let HookInput::<AccessFacts> { input, .. } = decode(params)?;
-            let stream = workspace::Host::begin(peer, None)?;
+            let stream = workspace::Host::begin(
+                peer,
+                emp_modules::team_host::OperationClaim::Callback(
+                    emp_modules::team_host::CallbackScope::Usage,
+                ),
+            )?;
             let peer = &stream;
             let profile = workspace::profile(peer)?;
             let decision = rules::access(&profile, &input, |check, session| match check {

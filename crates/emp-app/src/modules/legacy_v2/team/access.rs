@@ -160,18 +160,18 @@ impl TeamState {
         state: &ServerState,
         route: &emp_domain::ResolvedRoute,
         tier: Option<&str>,
+        team: Option<&V2Handle>,
     ) -> std::result::Result<(), RequestDenied> {
         if route.provider.value().get("implicit_native") == Some(&Value::Bool(true)) {
             return Ok(());
         }
-        let team = state.backend.modules.v2(Module::Team);
         let active = team.is_some();
         let account = route
             .provider
             .value()
             .get("account")
             .unwrap_or(&Value::Null);
-        let source = self.subscription_source(state, &route.provider_id, account, team.as_ref());
+        let source = self.subscription_source(state, &route.provider_id, account, team);
         self.check_route(&source, active, tier)?;
         if active
             && tier.is_some()

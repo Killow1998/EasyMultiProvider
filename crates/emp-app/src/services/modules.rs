@@ -310,6 +310,11 @@ impl Modules {
         let selection = self.registry.running(module);
         let protocol = selection.protocol;
         let current = selection.runtime;
+        let _team_writes = (module == Module::Team
+            && matches!(action, Action::Disable | Action::Uninstall)
+            && !matches!(current, Some(Runtime::V3(_))))
+        .then(|| self.team_host_change())
+        .transpose()?;
         if matches!(action, Action::Install | Action::Update)
             && self.protocol(protocol, updated.get(&module)) == Protocol::V3
         {

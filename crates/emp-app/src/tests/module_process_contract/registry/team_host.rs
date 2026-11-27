@@ -13,9 +13,9 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use emp_modules::{
     peer::{CallError, Handlers, Peer, PeerHandle, Side},
     team_host::{
-        ACTIVATE, COMMAND_ROUTE, CREDENTIALS_APPLY, CREDENTIALS_EXPORT, DRAIN, NATIVE_SHARE,
-        NOTICES_ROUTE, STATE_READ, STATE_SAVE, STATUS_ROUTE, SharePayload, SubscriptionSnapshot,
-        USAGE_ACK, USAGE_PENDING, USAGE_READY,
+        ACTIVATE, BEGIN_OPERATION, COMMAND_ROUTE, CREDENTIALS_APPLY, CREDENTIALS_EXPORT, DRAIN,
+        NATIVE_SHARE, NOTICES_ROUTE, STATE_READ, STATE_SAVE, STATUS_ROUTE, SharePayload,
+        SubscriptionSnapshot, USAGE_ACK, USAGE_PENDING, USAGE_READY,
     },
 };
 use serde_json::{Value, json};
@@ -58,7 +58,13 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
             "data_port": port
         }))
     });
-    handlers.register(ACTIVATE, |_, _, _| Ok(Value::Null));
+    handlers.register(ACTIVATE, |_, _, peer| {
+        assert!(matches!(
+            peer.call(STATE_SAVE, Value::Null, budget()),
+            Err(CallError::Remote(error)) if error.message == "module_generation_inactive"
+        ));
+        Ok(Value::Null)
+    });
     handlers.register(DRAIN, |_, _, _| Ok(Value::Null));
     handlers.register(USAGE_READY, move |params, _, _| {
         notice.send(params).unwrap();
@@ -1002,10 +1008,10 @@ fn cancelled_writes_waiting_for_the_change_lock_leave_state_intact() {
         observed(writing).await;
         let mut pending = Vec::new();
         for (request_id, method, params) in [
-            ("m:4", STATE_SAVE, save(&view, "cancelled")),
-            ("m:5", CREDENTIALS_APPLY, sync),
+            ("m:5", STATE_SAVE, save(&view, "cancelled")),
+            ("m:6", CREDENTIALS_APPLY, sync),
             (
-                "m:6",
+                "m:7",
                 USAGE_ACK,
                 json!({"scope_ref":view["scope_ref"],"event_ids":[id]}),
             ),
@@ -1105,6 +1111,10 @@ fn disable_waits_for_admitted_host_writes_and_rejects_new_ones() {
         let process = active.take_process().unwrap();
         let peer = &active.connection;
         let view = read(peer).await;
+        let lease = call(peer, BEGIN_OPERATION, json!({"callback":"usage"})).await["value"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let probes = &server.state.backend.modules.registry.probes;
         let (writing, release) = pause(&probes.before_team_host_write);
         let (started, draining) = oneshot::channel();
@@ -1116,6 +1126,17 @@ fn disable_waits_for_admitted_host_writes_and_rejects_new_ones() {
         };
         let during_stop = async {
             observed(draining).await;
+            let leased = tokio::time::timeout(
+                budget(),
+                call(
+                    peer,
+                    STATE_SAVE,
+                    json!({"lease":lease,"params":save(&view, "leased")}),
+                ),
+            )
+            .await
+            .expect("a usage lease must not admit a profile write");
+            error(&leased, "module_generation_stopping");
             let reply = call(peer, STATE_SAVE, save(&view, "late")).await;
             release.send(()).unwrap();
             error(&reply, "module_generation_stopping");

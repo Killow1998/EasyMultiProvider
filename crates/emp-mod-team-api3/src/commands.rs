@@ -8,8 +8,8 @@ use emp_modules::{
     team_host::{
         CREDENTIALS_APPLY, CREDENTIALS_EXPORT, ClearSession, CommitReceipt, ExportRequest,
         ExportResult, ExportSelection, LoginState, ManagementClaim, NATIVE_SHARE, Operation,
-        ProfileUpdate, STATE_LOGIN, STATE_LOGOUT, STATE_SAVE, SaveState, SharedCredentialChange,
-        SharedCredentialsChange, SharedService, VersionedProfile,
+        OperationClaim, ProfileUpdate, STATE_LOGIN, STATE_LOGOUT, STATE_SAVE, SaveState,
+        SharedCredentialChange, SharedCredentialsChange, SharedService, VersionedProfile,
     },
 };
 use serde_json::{Value, json};
@@ -79,7 +79,7 @@ impl Client {
         let _command = self.commands.lock().expect("Team commands");
         let operation = Host::begin(
             connection,
-            Some(ManagementClaim {
+            OperationClaim::Management(ManagementClaim {
                 key: authorized_operation.clone(),
                 command: command.into(),
             }),

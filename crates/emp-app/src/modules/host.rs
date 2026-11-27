@@ -112,14 +112,14 @@ impl TeamHost {
         } else {
             (None, params)
         };
-        self.client.admit(lease.as_deref())?;
-        let _change = (method != STATE_READ)
+        self.client.admit(lease.as_deref(), method)?;
+        let _change = (!matches!(method, STATE_READ | DISPLAY_NOTICE))
             .then(|| state.backend.modules.team_host_change())
             .transpose()
             .map_err(|code| Failure(409, code.into()))?;
         let active = registry.probes.admit_team_host_call(method, || {
             check_cancel()?;
-            self.client.admit(lease.as_deref())
+            self.client.admit(lease.as_deref(), method)
         })?;
         let profile = state.backend.team.profile();
         let ledger = &state.backend.usage.ledger;

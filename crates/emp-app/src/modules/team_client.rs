@@ -14,8 +14,9 @@ use emp_modules::{
     handshake::{OPERATION_HEADER, ROUTE_ID_HEADER},
     manifest::RouteAuth,
     team_host::{
-        ACTIVATE, COMMAND_ROUTE, DRAIN, MAX_BACKUP_WIRE_BYTES, ManagementClaim, ManagementCommand,
-        NOTICES_ROUTE, STATUS_ROUTE,
+        ACTIVATE, BEGIN_OPERATION, COMMAND_ROUTE, CallbackScope, DRAIN, MAX_BACKUP_WIRE_BYTES,
+        ManagementClaim, ManagementCommand, NOTICES_ROUTE, OperationClaim, STATE_READ,
+        STATUS_ROUTE,
     },
 };
 use emp_transport::HttpMethod;
@@ -36,8 +37,9 @@ pub(crate) struct TeamClient {
 struct Admissions {
     active: Weak<ActiveModule>,
     stopping: bool,
+    activated: bool,
     operations: HashMap<String, ManagementOperation>,
-    callbacks: std::collections::HashSet<String>,
+    callbacks: HashMap<String, CallbackScope>,
 }
 
 impl TeamClient {
@@ -57,14 +59,14 @@ impl TeamClient {
         self.completed.notify_all();
     }
 
-    pub(super) fn admit(&self, lease: Option<&str>) -> Result<Arc<ActiveModule>> {
-        self.admissions().admit(lease)
+    pub(super) fn admit(&self, lease: Option<&str>, method: &str) -> Result<Arc<ActiveModule>> {
+        self.admissions().admit(lease, method)
     }
 
-    pub(super) fn begin(&self, claim: Option<ManagementClaim>) -> Result<String> {
+    pub(super) fn begin(&self, claim: OperationClaim) -> Result<String> {
         let mut admissions = self.admissions();
-        admissions.admit(None)?;
-        if let Some(ManagementClaim { key, command }) = claim {
+        admissions.admit(None, BEGIN_OPERATION)?;
+        if let OperationClaim::Management(ManagementClaim { key, command }) = claim {
             let operation = admissions
                 .operations
                 .get_mut(&key)
@@ -77,8 +79,11 @@ impl TeamClient {
             operation.started = true;
             return Ok(key);
         }
+        let OperationClaim::Callback(scope) = claim else {
+            unreachable!("management claims return above")
+        };
         let key = crate::util::random_hex(32).map_err(|_| Failure::unavailable())?;
-        admissions.callbacks.insert(key.clone());
+        admissions.callbacks.insert(key.clone(), scope);
         Ok(key)
     }
 
@@ -88,15 +93,21 @@ impl TeamClient {
 }
 
 impl Admissions {
-    fn admit(&self, lease: Option<&str>) -> Result<Arc<ActiveModule>> {
+    /// A generation that goes through `ACTIVATE` gets writes and leases only after it
+    /// succeeded; a callback lease admits only the callbacks of the scope it was granted for.
+    fn admit(&self, lease: Option<&str>, method: &str) -> Result<Arc<ActiveModule>> {
         let active = self
             .active
             .upgrade()
             .filter(|active| !*active.disconnected.borrow())
+            .filter(|active| self.activated || method == STATE_READ || !uses_team_routes(active))
             .ok_or_else(|| Failure(409, "module_generation_inactive".into()))?;
         match lease {
             Some(key)
-                if self.callbacks.contains(key)
+                if self
+                    .callbacks
+                    .get(key)
+                    .is_some_and(|scope| scope.allows(method))
                     || self.operations.get(key).is_some_and(|op| op.started) =>
             {
                 Ok(active)
@@ -146,6 +157,7 @@ pub(crate) fn activate(state: &ServerState, active: &ActiveModule) -> Result<()>
         .connection
         .call(ACTIVATE, json!(path), Duration::from_secs(5))
         .map_err(|_| Failure::unavailable())?;
+    active.team_client.admissions().activated = true;
     Ok(())
 }
 

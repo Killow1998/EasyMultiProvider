@@ -93,6 +93,7 @@ impl V3Host {
         if let Some(Ok(active)) = candidate.as_mut()
             && id == host::TEAM
         {
+            active.team_client = team_client;
             if !team_client::uses_team_routes(active)
                 || registry
                     .host_state
@@ -103,7 +104,6 @@ impl V3Host {
                 let _ = self.runtime.block_on(process.stop());
                 return Err(StartError::Candidate("incompatible_module"));
             }
-            active.team_client = team_client;
         }
         let mut process = Some(process);
         let result = match candidate {

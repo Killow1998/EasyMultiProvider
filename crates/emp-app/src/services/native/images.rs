@@ -26,9 +26,7 @@ pub(crate) fn execute(
     let mut cancel = monitor.as_deref_mut().map(UpstreamCancel::WebSocketPeer);
     let team = legacy_policy(state);
     let hooks = team.call_hooks_for(incoming);
-    let mut context = AccessContext::new(incoming, cancel.as_mut())
-        .with_hooks(&hooks)
-        .with_subscription_scan(state);
+    let mut context = AccessContext::new(incoming, cancel.as_mut()).with_hooks(state, &hooks);
     let route = state
         .backend
         .transport
@@ -105,7 +103,7 @@ pub(crate) fn execute(
                 let mut cancel = monitor.as_deref_mut().map(UpstreamCancel::WebSocketPeer);
                 let context = AccessContext::new(&incoming, cancel.as_mut())
                     .with_delegation(delegation)
-                    .with_hooks(&hooks);
+                    .with_hooks(state, &hooks);
                 usage.access_usage(state.backend.transport.runtime.block_on(
                     team.check_outbound(
                         &route,

@@ -382,7 +382,12 @@ fn team_hooks_boundary(
 fn team_access_snapshot(path: &str, source: &str, errors: &mut Vec<String>) -> Result {
     use syn::visit::{self, Visit};
 
-    if path != "crates/emp-app/src/modules/legacy_v2/policy.rs" {
+    if ![
+        "crates/emp-app/src/modules/legacy_v2/policy.rs",
+        "crates/emp-app/src/modules/legacy_v2/team/budget.rs",
+    ]
+    .contains(&path)
+    {
         return Ok(());
     }
 
@@ -390,12 +395,8 @@ fn team_access_snapshot(path: &str, source: &str, errors: &mut Vec<String>) -> R
 
     impl LiveLookup {
         fn check(&mut self, signature: &syn::Signature, body: &syn::Block) {
-            if signature
-                .inputs
-                .to_token_stream()
-                .to_string()
-                .contains("AccessContext")
-            {
+            let inputs = signature.inputs.to_token_stream().to_string();
+            if inputs.contains("AccessContext") || inputs.contains("BudgetOwner") {
                 self.visit_block(body);
             }
         }
@@ -487,6 +488,13 @@ fn candidate(state: &ServerState, _context: &AccessContext<'_, '_>) {
         assert!(errors[0].contains(&format!("{path}:5:")));
         assert!(errors[1].contains(&format!("{path}:6:")));
         assert!(errors[2].contains(&format!("{path}:15:")));
+
+        let path = "crates/emp-app/src/modules/legacy_v2/team/budget.rs";
+        let source = "impl P {\n    fn budget(&self, owner: &BudgetOwner) {\n        self.state.backend.modules.v2(Module::Team);\n    }\n}\n";
+        let mut errors = Vec::new();
+        team_access_snapshot(path, source, &mut errors).unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains(&format!("{path}:3:")));
     }
 
     #[test]
