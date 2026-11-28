@@ -143,7 +143,16 @@
 <script src="/assets/usage-report.js"></script>
 <script src="/assets/diagnostics.js"></script><script src="/assets/service-errors.js"></script><script src="/assets/request-errors.js"></script><script src="/assets/interactions.js"></script><script src="/assets/motion.js"></script><script src="/assets/usage-data.js"></script><script src="/assets/session-bills.js"></script><script src="/assets/statistics.js"></script>
 <script>
-let state = null;
+let state = null, configurationRequest = 0, configurationRevision = 0;
+async function refreshConfiguration(read = () => api('/api/config'), render = true) {
+  const request = ++configurationRequest;
+  const config = await read();
+  if (request !== configurationRequest) return;
+  state = config;
+  configurationRevision = request;
+  if (render) fill();
+  return config;
+}
 let integrationInfo = null;
 let quotaStateTimer = null;
 let quotaStateBusy = false;
@@ -270,7 +279,7 @@ const services = createServiceList({
 });
 const {render:renderServices, details:openProviderDetails} = services;
 const accountDetails = createAccountDetails({renderInfo:renderAccountInfo,getState:() => state, $, tr, esc, api, services, serviceUsage, persistState, uiIcon,
-  confirmRemoval:question=>confirm(question),notice,closeModal,syncSavedCatalog,onRemoved:value=>{state=value;fill();}});
+  confirmRemoval:question=>confirm(question),notice,closeModal,syncSavedCatalog,onRemoved:refreshConfiguration});
 const {open:openAccountDetails, saveAlias:saveAccountAlias} = accountDetails;
 const {open:openServiceChooser} = createServiceChooser({tr, esc, presets:officialProviders, icon:serviceIconHtml, openModal, getState:() => state});
 
@@ -368,7 +377,7 @@ function moduleCommitted(ui, action) {
   if (action === 'uninstall' && ui.uninstall_impact === 'signs_out_and_removes_synced_credentials') {
     return refreshImportedAccounts();
   }
-  if (ui.refresh_config) return api('/api/config').then(config => { state = config; fill(); })
+  if (ui.refresh_config) return refreshConfiguration()
     .catch(error => notice(error.message, true));
 }
 function moduleAccountsChanged() {
@@ -401,7 +410,7 @@ function fill() {
 async function load() {
   applyPreferences(); drawLogo();
   try {
-    state = await api('/api/config');
+    await refreshConfiguration(undefined, false);
     void syncLanguage();
     const integration = loadIntegration();
     void moduleSettings.refresh().then(moduleSettings.checkHint).catch(() => {});
@@ -646,9 +655,8 @@ function syncSavedCatalog() {
   return catalogSync;
 }
 async function persistState(message, candidate = state) {
-  const saved = await api('/api/config', {method:'POST', body:JSON.stringify(candidate)});
-  state = saved;
-  fill(); if (message) notice(message);
+  await refreshConfiguration(() => api('/api/config', {method:'POST', body:JSON.stringify(candidate)}));
+  if (message) notice(message);
   void syncSavedCatalog();
 }
 
@@ -1031,10 +1039,13 @@ const {open:openQuotaHistory} = quotaHistory;
 
 async function refreshImportedAccounts() {
   accountDetails.reset();
-  const refreshed = api('/api/catalog/refresh', {method:'POST', body:'{}'});
-  await refreshed.catch(() => {});
-  state = await api('/api/config');
-  fill(); await loadIntegration();
+  let refreshed;
+  await refreshConfiguration(async () => {
+    refreshed = api('/api/catalog/refresh', {method:'POST', body:'{}'});
+    await refreshed.catch(() => {});
+    return api('/api/config');
+  });
+  await loadIntegration();
   await refreshed;
 }
 const codexAccountImport = createCodexAccountImport({$, tr, api, openModal, closeModal, notice, modalReturn,
@@ -1119,15 +1130,20 @@ async function testModelAudio(id) {
   } catch (error) { notice(tr("core.audio_test_did_not_succeed") + upstreamErrorText(error), true); return false; }
 }
 
-let modulePanel, panelConfigurationRefresh = Promise.resolve();
+let modulePanel;
+async function readPanelConfiguration(signal) {
+  const applied = await refreshConfiguration(async () => {
+    const config = await api('/api/config', {signal});
+    signal.throwIfAborted();
+    return config;
+  });
+  return applied ?? state;
+}
 function refreshPanelConfiguration() {
-  panelConfigurationRefresh = panelConfigurationRefresh.then(async () => {
-    state = await api('/api/config');
-    fill();
+  return refreshConfiguration().then(config => {
     void syncSavedCatalog();
-    return state;
+    return config;
   }).catch(panelRefreshFailed);
-  return panelConfigurationRefresh;
 }
 function legacyPanelElement(id) {
   return id === 'modal_body' && modulePanel?.row.ui.panel.format === 'api2' ? modulePanel.owner : $(id);
@@ -1164,7 +1180,7 @@ function syncModulePanel() {
   }
 }
 function panelProps(row) {
-  return {...moduleProps(), settings:row.ui.panel.requests.some(request => request.kind === 'settings.read')
+  return {...moduleProps(), configurationRevision, settings:row.ui.panel.requests.some(request => request.kind === 'settings.read')
     ? structuredClone(projectPanelSettings(row.id, state)) : undefined};
 }
 async function openModulePanel(row, use, back, {draft, serviceId, ...data} = {}) {
@@ -1206,6 +1222,7 @@ async function openModulePanel(row, use, back, {draft, serviceId, ...data} = {})
         }
       },
       settingsSaved:refreshPanelConfiguration,
+      readSettings:readPanelConfiguration,
       managementWritten:moduleManagementWritten,
       showNotice:(...args) => notifications.show(...args),
       withdrawNotice:id => notifications.withdraw(id)

@@ -8,7 +8,7 @@ from peer import Peer, RpcError
 from profiles import project, settings_normalize
 from settings import ROOT
 
-VERSION = "0.10.14-beta"
+VERSION = "0.10.15-beta"
 PANEL_ENTRY = "panel.js"
 
 
@@ -96,7 +96,7 @@ class Runtime:
 def read_panel(params, _cancelled, _peer):
     if params["entry"] != PANEL_ENTRY:
         raise RpcError(404, "Aero panel unavailable")
-    return (ROOT / "web" / PANEL_ENTRY).read_text(encoding="utf-8")
+    return (ROOT / "web-api3" / PANEL_ENTRY).read_text(encoding="utf-8")
 
 
 def main():

@@ -71,7 +71,7 @@ def build(output, host_api):
                 "--specpath",
                 str(scratch),
                 "--add-data",
-                str(root / web) + ":web",
+                f"{root / web}:{web}",
                 "--add-data",
                 str(licenses) + ":licenses",
                 str(root / entry),

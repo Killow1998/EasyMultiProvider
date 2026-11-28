@@ -120,9 +120,9 @@ function modulePanelContext(row, reads, current, host, onAction) {
           return value;
         }
         case 'settings.read': {
-          const state = await host.api('/api/config', {signal:reads.signal});
+          const state = await host.readSettings(reads.signal);
           ensureCurrent();
-          return projectPanelSettings(row.id, state);
+          return structuredClone(projectPanelSettings(row.id, state));
         }
         case 'settings.write': {
           const receipt = await writePanelSettings(host.api, row, payload);

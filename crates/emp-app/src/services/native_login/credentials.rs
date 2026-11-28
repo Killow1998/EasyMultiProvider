@@ -4,10 +4,12 @@ use crate::services::configuration::{CommittedChange, after_commit};
 pub(super) enum Source {
     ApiKey(String),
     Account(String),
+    LocalKey { keep_account: bool },
 }
 
 pub(super) fn switch(state: &ServerState, source: Source) -> Result<Value, &'static str> {
     let auth = match source {
+        Source::LocalKey { keep_account } => return use_local_key(state, keep_account),
         Source::ApiKey(key) => json!({"auth_mode":"apikey","OPENAI_API_KEY":key}),
         Source::Account(id) => {
             if crate::modules::legacy_policy(state).shared_subscription(&id) {
@@ -61,21 +63,15 @@ pub(super) fn install(
         return Err("login_auth_changed");
     }
     let _ = state.backend.quota.set_native_quota(None);
-    let integration_updated = !manager
-        .status()
-        .map_err(|_| "login_busy")?
-        .relation
-        .eq("applied")
+    let active = manager.status().map_err(|_| "login_busy")?.relation == "applied";
+    let integration_updated = !active
         || crate::services::integration::enable::apply(state).is_ok_and(|result| result.ok());
     let _ = after_commit(state, CommittedChange::NativeLogin);
     Ok(
         json!({"status":"completed","restart_required":true,"integration_updated":integration_updated}),
     )
 }
-pub(super) fn use_local_key(
-    state: &ServerState,
-    action: AccountAction,
-) -> Result<Value, &'static str> {
+fn use_local_key(state: &ServerState, keep_account: bool) -> Result<Value, &'static str> {
     let manager = &state.backend.integration.manager;
     let _operation = manager.operation_lock().map_err(|_| "login_busy")?;
     let path = &state.backend.codex.auth_path;
@@ -83,9 +79,10 @@ pub(super) fn use_local_key(
         .map_err(|_| "login_auth_unreadable")?
         .ok_or("login_auth_unreadable")?;
     let active = manager.status().map_err(|_| "login_busy")?.relation == "applied";
-    let retained = match action {
-        AccountAction::Keep => retained::import_native(state, &auth)?,
-        AccountAction::Remove => retained::Selection::Removed,
+    let retained = if keep_account {
+        retained::import_native(state, &auth)?
+    } else {
+        retained::Selection::Removed
     };
     let mut files = emp_state::FileTransaction::new();
     files

@@ -1125,3 +1125,105 @@ for (const protocol of [2, 3]) {
     await expect(approvalButtons(page)).toHaveCount(1);
   });
 }
+
+test('S11cdfix API2 keeps the logout configuration when sync refresh arrives later', async ({page, teamDevice, teamServer, responseGates}) => {
+  const emp = await teamReviewDevice(page, teamDevice, teamServer, 2);
+  await signInTeam(page, teamServer, 'manager');
+  const config = await emp.config();
+  const older = await responseGates('/api/config', 'GET', page,
+    {...config, accounts:[...config.accounts,{id:'stale-sync',name:'Stale sync',prefix:'stale-sync',enabled:true}]});
+  await page.route('**/api/team/sync', route => route.fulfill({json:{synced:1}}), {times:1});
+  await dialog(page).getByRole('button', {name:'Sync', exact:true}).click();
+  expect((await older.arrived).response.status()).toBe(200);
+  const newer = await responseGates('/api/config', 'GET', page, {...config,emp_version:'after-logout'});
+  await dialog(page).getByRole('button', {name:'Sign out', exact:true}).click();
+  await dialog(page).getByRole('button', {name:'Sign out', exact:true}).click();
+  expect((await newer.arrived).response.status()).toBe(200);
+  newer.release();
+  await expect(page.locator('#emp_version')).toHaveText('vafter-logout');
+  older.release();
+  await older.finished;
+  await browserTurn(page);
+  await expect(page.locator('#emp_version')).toHaveText('vafter-logout');
+  expect(await page.evaluate(() => state.accounts.map(account => account.id))).not.toContain('stale-sync');
+});
+
+test('S11cdfix API2 cancels old budget reads when a closed window’s sync loses authentication', async ({page, teamDevice, teamServer,responseGates}) => {
+  await teamReviewDevice(page, teamDevice, teamServer, 2);
+  await signInTeam(page, teamServer, 'manager');
+  const history = await responseGates('/api/team/notices', 'GET', page,
+    [{id:'revoked-budget',at:1800000000,kind:'daily_usd',used:90e9,limit:100e9,reached:false}]);
+  await page.clock.runFor(60000);
+  expect((await history.arrived).response.status()).toBe(200);
+  let release, reached;
+  const pending = new Promise(resolve => { release = resolve; });
+  const syncing = new Promise(resolve => { reached = resolve; });
+  await page.route('**/api/team/sync', async route => {
+    reached();
+    await pending;
+    await route.fulfill({status:401, json:{error:{code:'workspace_authentication_required',message:'Team sign-in required'}}});
+  }, {times:1});
+  await dialog(page).getByRole('button', {name:'Sync', exact:true}).click();
+  await syncing;
+  await page.keyboard.press('Escape');
+  const response = teamResponse(page, 'sync');
+  release();
+  expect((await response).status()).toBe(401);
+  await browserTurn(page);
+  history.release();
+  expect(await Promise.race([history.cancelled, history.finished.then(() => null)]))
+    .toMatchObject({errorText:'net::ERR_ABORTED'});
+  await page.keyboard.press('Escape');
+  await page.locator('#notification_mailbox').click();
+  await expect(page.locator('#notification_history')).not.toContainText('Approaching the daily team budget.');
+});
+
+for (const confirmed of [true, false]) {
+  test(`S11cdfix API3 member-table approval keeps actions only for an unconfirmed 401 (${confirmed})`, async ({page, teamDevice, teamServer}) => {
+    await teamReviewDevice(page, teamDevice, teamServer, 3);
+    await signInTeam(page, teamServer, 'manager');
+    await addPendingMember(teamServer);
+    await dialog(page).getByRole('button', {name:'Manage', exact:true}).click();
+    const row = dialog(page).getByRole('row').filter({hasText:'Review member'});
+    const approve = row.getByRole('button', {name:'Approve', exact:true});
+    const decline = row.getByRole('button', {name:'Decline', exact:true});
+    await page.route('**/api/team/member_access', route => route.fulfill({
+      status:401, json:{error:{message:'Approval denied', ...(confirmed ? {code:'workspace_authentication_required'} : {})}}
+    }), {times:1});
+    await approve.click();
+    if (confirmed) {
+      await expect(page.getByRole('heading', {name:'EMP', exact:true})).toBeVisible();
+      await expect(approve).toHaveCount(0);
+      await expect(decline).toHaveCount(0);
+    } else {
+      await expect(dialog(page).locator('#modal_status')).toHaveText('Approval denied');
+      await expect(approve).toBeEnabled();
+      await expect(decline).toBeEnabled();
+      await expect(page.getByRole('heading', {name:'EMPT', exact:true})).toBeVisible();
+    }
+  });
+}
+
+test('S11cdfix API3 drops a successful identity response arriving after authentication loss', async ({page, teamDevice, teamServer, responseGates}) => {
+  await teamReviewDevice(page, teamDevice, teamServer, 3);
+  const identity = await responseGates('/api/team/status', 'POST');
+  await signInTeam(page, teamServer, 'manager');
+  const {response} = await identity.arrived;
+  expect(await response.json()).toMatchObject({joined:true});
+  await page.route('**/api/team/list_members', route => route.fulfill({
+    status:401, json:{error:{code:'workspace_authentication_required',message:'Team sign-in required'}}
+  }), {times:1});
+  const rejected = teamResponse(page, 'list_members');
+  await page.clock.runFor(1500);
+  expect((await rejected).status()).toBe(401);
+  await expect(page.getByRole('heading', {name:'EMP', exact:true})).toBeVisible();
+  identity.release();
+  await identity.finished;
+  await browserTurn(page);
+  await expect(page.getByRole('heading', {name:'EMP', exact:true})).toBeVisible();
+  await page.evaluate(() => tutorialGuide.open());
+  await expect(page.locator('[data-tutorial="team_approve"]')).toHaveCount(0);
+  const polls = teamRequests(page, 'list_members');
+  await page.clock.runFor(10000);
+  expect(polls).toHaveLength(0);
+});

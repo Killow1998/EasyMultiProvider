@@ -156,7 +156,7 @@ function createMigration() {
       $('shadow_migration').setAttribute('aria-busy','true');
       try {
         await api('/api/migration/import',{method:'POST',body:JSON.stringify({token:candidate.token,selections:selected,...options(candidate)})});
-        state=await api('/api/config');fill();
+        await refreshConfiguration();
         if(active(candidate))closeModal();
         notice(tr("transfers.selected_services_imported"));
       } finally {

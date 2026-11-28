@@ -259,16 +259,16 @@ pub(crate) fn build_aero(output: &Path, api3: bool) -> Result<PathBuf> {
     run_command(&mut build)?;
     let asset = output.join(Module::Aero.asset());
     if api3 {
-        probe_aero_api3(&asset)?;
+        probe_aero_api3(Command::new(crate::physical(&asset)?), &asset)?;
     }
     Ok(asset)
 }
 
-fn probe_aero_api3(executable: &Path) -> Result {
+fn probe_aero_api3(mut command: Command, executable: &Path) -> Result {
     let error = |error: &dyn std::fmt::Display| format!("{}: {error}", executable.display());
     let state = crate::temporary_directory("emp-aero-package-")?;
     let mut child = KillOnDrop(
-        Command::new(crate::physical(executable)?)
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -1132,6 +1132,15 @@ fn write_checksum(path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn aero_source_exposes_the_packaged_panel_contract() {
+        let worker = project_root().join("modules/aero/worker_api3.py");
+        let mut python = Command::new("python3");
+        python.arg("-B").arg(&worker);
+        probe_aero_api3(python, &worker).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

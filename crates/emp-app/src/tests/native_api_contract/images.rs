@@ -18,6 +18,72 @@ fn install_aero_fixture(root: &Path) {
 }
 
 #[cfg(unix)]
+#[test]
+fn legacy_aero_panel_write_cannot_commit_after_disable() {
+    use std::sync::mpsc;
+
+    let (_root, server) =
+        image_server_with("http://127.0.0.1:1", "missing-test-codex", |root, _| {
+            install_aero_fixture(root);
+        });
+    let state = &server.state;
+    let before = state.backend.configuration.read().unwrap()["aero_profiles"].clone();
+    let session = session_header(&server);
+    let status = post(
+        &server,
+        "/api/modules",
+        br#"{"id":"aero","action":"enable"}"#,
+        &[&session],
+    );
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    let status = crate::tests::catalog_api_contract::parsed_body(&status);
+    let aero = status["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "aero")
+        .unwrap();
+    let deadline = Deadline::after(crate::tests::response_timeout());
+    let (validated, reached) = mpsc::channel();
+    let (release, commit) = mpsc::channel();
+    *state
+        .lifecycle
+        .test_hooks
+        .before_configuration_commit
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        validated.send(()).unwrap();
+        commit.recv_timeout(deadline.remaining()).unwrap();
+    }));
+    let body = json!({"module":"aero","panel":"settings","generation":aero["ui"]["panel"]["generation"],
+        "id":"aero/late","value":{"name":"Late","planner":{"model":"gpt-6.1-sol"},"executor":{"model":"gpt-6.1-sol"}}});
+    let mut write = open_post_stream(
+        &server,
+        "/api/modules/settings",
+        body.to_string().as_bytes(),
+        &[&session],
+    );
+    reached.recv_timeout(deadline.remaining()).unwrap();
+    let retired = state
+        .backend
+        .modules
+        .registry
+        .clear(emp_modules::Module::Aero, None);
+    assert!(retired.is_some());
+    release.send(()).unwrap();
+    let response = complete_response(&mut write);
+    assert!(
+        response.starts_with("HTTP/1.1 409") && response.contains("module_generation_inactive"),
+        "{response}"
+    );
+    assert_eq!(
+        state.backend.configuration.read().unwrap()["aero_profiles"],
+        before
+    );
+    server.shutdown().unwrap();
+}
+
+#[cfg(unix)]
 fn install_team_catalog_fixture(root: &Path) {
     crate::server::http::tests::install_worker_fixture(
         root,

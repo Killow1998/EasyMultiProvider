@@ -1,3 +1,9 @@
+function teamIdentityLost(error) {
+  const code = error.payload?.error?.code;
+  return !error.session && (code === 'workspace_login_required'
+    || error.status === 401 && code === 'workspace_authentication_required');
+}
+
 const legacyTeamReadOperations = new Set([
   'status', 'notices', 'list_members', 'usage', 'overview', 'discover', 'backup',
   'profiles', 'profile', 'subscriptions', 'audit', 'shared_services', 'publish_source', 'join_code'
@@ -70,9 +76,10 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
         const operation = path.slice('/api/team/'.length);
         const read = legacyTeamReadOperations.has(operation);
         const approval = operation === 'member_access' || operation === 'reject_member';
-        const signal = session.reads.signal, owner = session.owner;
+        const signal = session.reads.signal, budgetSignal = session.backgroundReads.signal, owner = session.owner;
         const deliver = () => live() && (read ? !signal.aborted : approval || session.owner === owner);
         api(path, read ? {...options, signal} : options).then(async value => {
+          if (operation === 'login' && live()) session.resetBudgetReads();
           if (operation === 'status' && deliver()) {
             session.statusKnown = true;
             if (!value.joined) session.resetBudgetReads();
@@ -99,7 +106,7 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
             void session.panel.refresh().catch(() => {});
           }
         }).catch(error => {
-          if (deliver() && !error.session && (error.status === 401 || error.payload?.error?.code === 'workspace_authentication_required')) {
+          if (live() && !budgetSignal.aborted && teamIdentityLost(error)) {
             session.resetBudgetReads();
           }
           if (deliver() || operation === 'status') reject(error);
@@ -151,7 +158,7 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
     const active = () => owner.isConnected && current(row);
     let aeroConfig;
     if (row.id === 'aero') {
-      aeroConfig = await api('/api/config', {signal:reads.signal});
+      aeroConfig = await readPanelConfiguration(reads.signal);
       if (!active()) return;
     }
     for (const type of ['click', 'input', 'change']) {
@@ -201,11 +208,13 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
         const {id, ...value} = changed ?? previous.find(profile => !next.some(after => after.id === profile.id)) ?? {};
         if (!id) { notice(message); return; }
         reads.signal.throwIfAborted();
-        await writePanelSettings(api, row, {id, value:changed ? value : null});
-        const refreshed = await refreshPanelConfiguration();
-        if (!active()) return;
-        aeroConfig = refreshed ?? candidate;
-        notice(message);
+        const receipt = await writePanelSettings(api, row, {id, value:changed ? value : null});
+        aeroConfig = candidate;
+        if (active()) notice(message);
+        void refreshPanelConfiguration().then(config => {
+          if (config && aeroConfig === candidate) aeroConfig = config;
+        });
+        return receipt;
       };
     }
     const panel = factory(panelContext);

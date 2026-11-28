@@ -47,7 +47,7 @@ export function mount(root, context) {
   const signal = context.signal;
   const emit = (type, detail) => root.dispatchEvent(new CustomEvent(type, {detail}));
   const element = id => body.querySelector('#' + id);
-  let language, sharedCopy, settings, initialized = false, ready = false, editor, removing;
+  let language, sharedCopy, settings, revision, modelId, readFailed = false, editor, removing;
   const tr = key => (copy[key] ?? sharedCopy[key])?.[language === 'en' ? 1 : 0] ?? key;
   const model = id => settings.catalog_models.find(candidate => candidate.id === id);
   const label = candidate => {
@@ -146,11 +146,19 @@ export function mount(root, context) {
       return [role, effort ? {model, effort} : {model}];
     }))} : null;
     event.detail.waitUntil(context.request('settings.write', {id:current.id, value}).then(() => {
-      if (current !== (editor ?? removing)) return;
+      const profiles = new Map(settings.aero_profiles.map(profile => [profile.id, profile]));
+      if (value) profiles.set(current.id, {id:current.id, ...value});
+      else profiles.delete(current.id);
+      settings = {...settings, aero_profiles:[...profiles.values()]};
+      if (current !== (editor ?? removing)) {
+        if (!editor && !removing) render();
+        return;
+      }
       editor = removing = undefined;
       render();
       return context.request('notification.show', {message:tr('aero.saved')});
     }, error => {
+      if (current !== (editor ?? removing)) return;
       const message = tr(error.message);
       throw message === error.message ? error : new Error(message, {cause:error});
     }));
@@ -158,22 +166,30 @@ export function mount(root, context) {
 
   return {
     update(props) {
-      const changed = language !== props.language || JSON.stringify(settings) !== JSON.stringify(props.settings);
+      const languageChanged = language !== props.language;
       language = props.language;
       sharedCopy = props.copy;
-      settings = props.settings;
-      if (!initialized) {
-        initialized = true;
-        void context.request('settings.read').then(value => {
-          settings = value;
-          ready = true;
-          const profile = settings.aero_profiles.find(profile => profile.id === props.modelId);
-          if (profile) openEditor(profile);
-          else render();
-        }).catch(error => {
-          if (!signal.aborted) emit('emp-panel-status', tr(error.message));
+      if (revision === undefined) {
+        revision = props.configurationRevision;
+        modelId = props.modelId;
+        void context.request('settings.read').catch(error => {
+          if (!settings && !signal.aborted) {
+            readFailed = true;
+            emit('emp-panel-status', tr(error.message));
+          }
         });
-      } else if (ready && changed) render();
+      } else if (revision !== props.configurationRevision || readFailed && !settings) {
+        revision = props.configurationRevision;
+        const first = !settings;
+        const changed = JSON.stringify(settings) !== JSON.stringify(props.settings);
+        settings = props.settings;
+        if (first) {
+          emit('emp-panel-status', '');
+          const profile = settings.aero_profiles.find(profile => profile.id === modelId);
+          if (profile) { openEditor(profile); return; }
+        }
+        if (changed || languageChanged) render();
+      } else if (settings && languageChanged) render();
     },
     dispose() {}
   };

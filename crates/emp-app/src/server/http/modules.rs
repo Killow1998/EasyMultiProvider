@@ -8,7 +8,7 @@ use super::{
 use crate::{
     app::ServerState,
     http::request::{Request, query_values},
-    modules::registry::Runtime,
+    modules::registry::{Protocol, Runtime},
     server::run_blocking,
     services::{
         configuration::{ChangeError, CommittedChange, after_commit, settings},
@@ -199,23 +199,26 @@ fn save_settings(body: Value, state: &ServerState, request_id: Option<&str>) -> 
     let result = settings::update(request_id, state, |current| {
         let invalid = || ChangeError::Invalid("invalid_module_settings".into());
         let module = Module::deserialize(&body["module"]).map_err(|_| invalid())?;
+        let inactive = || ChangeError::Conflict("module_generation_inactive".into());
+        let generation = body["generation"].as_u64().ok_or_else(inactive)?;
         let registry = &state.backend.modules.registry;
-        let allowed = body["generation"].as_u64().is_some_and(|generation| {
-            registry
+        let panel = body["panel"].as_str();
+        let legacy_aero = module == Module::Aero
+            && panel == Some("settings")
+            && registry
+                .with_aero_generation((generation, Protocol::V2), || ())
+                .is_some();
+        if !legacy_aero
+            && !registry
                 .get(module.id())
                 .filter(|active| active.generation == generation)
                 .is_some_and(|active| {
-                    body["panel"]
-                        .as_str()
+                    panel
                         .and_then(|id| active.panels.get(id))
                         .is_some_and(|panel| panel.requests.contains(&PanelRequest::SettingsWrite))
                 })
-                || (module == Module::Aero
-                    && body["panel"] == "settings"
-                    && registry.legacy_aero_panel(generation))
-        });
-        if !allowed {
-            return Err(ChangeError::Conflict("module_generation_inactive".into()));
+        {
+            return Err(inactive());
         }
         let id = body["id"].as_str().ok_or_else(invalid)?;
         let value = body.get("value").ok_or_else(invalid)?;
@@ -239,7 +242,7 @@ fn save_settings(body: Value, state: &ServerState, request_id: Option<&str>) -> 
                     provider["decision_api"] = value.clone();
                 }
                 input["decision_provider"] = json!(id);
-                return Ok(input);
+                return Ok((input, None));
             }
             _ => return Err(invalid()),
         };
@@ -262,7 +265,7 @@ fn save_settings(body: Value, state: &ServerState, request_id: Option<&str>) -> 
             }
         }
         input[section] = json!(entries);
-        Ok(input)
+        Ok((input, legacy_aero.then_some(generation)))
     });
     match result {
         Ok(()) => JsonReply::ok_json(&json!({"status":"ok","generation":body["generation"]})),

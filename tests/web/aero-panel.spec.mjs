@@ -166,3 +166,88 @@ for (const protocol of [2, 3]) {
     }
   });
 }
+
+test.describe('S11cdfix Aero configuration ordering and receipts', () => {
+  for (const protocol of [2, 3]) {
+    test(`API${protocol} removes a committed pairing while refresh is pending and reports refresh failure`, async ({page, empFactory}) => {
+      test.skip(!packages[protocol], 'Set the Aero package path from the module packager');
+      const emp = await startAero(protocol, page, empFactory);
+      await aeroEntry(page).click();
+      await dialog(page).getByRole('button', {name:'Remove Seed pair', exact:true}).click();
+      let release, reached;
+      const pending = new Promise(resolve => { release = resolve; });
+      const refreshing = new Promise(resolve => { reached = resolve; });
+      await page.route('**/api/config', async route => {
+        if (route.request().method() !== 'GET') return route.fallback();
+        reached();
+        await pending;
+        await route.fulfill({status:503, json:{error:{message:'Pairing projection unavailable'}}});
+      }, {times:1});
+      await dialog(page).getByRole('button', {name:'Remove', exact:true}).click();
+      try {
+        await refreshing;
+        await expect(addPairing(page)).toBeVisible();
+        await expect(dialog(page).getByRole('button', {name:'Edit pairing Seed pair'})).toHaveCount(0);
+        expect((await emp.storedConfig()).aero_profiles).toEqual([]);
+      } finally { release(); }
+      await expect(page.locator('#status')).toContainText('Refresh failed: Pairing projection unavailable');
+      await expect(dialog(page).getByRole('button', {name:'Edit pairing Seed pair'})).toHaveCount(0);
+    });
+  }
+
+  test('API3 keeps a pairing saved in another tab through a visibility refresh', async ({page, context, empFactory}) => {
+    test.skip(!packages[3], 'Set the API3 Aero package path from the module packager');
+    const emp = await startAero(3, page, empFactory);
+    const other = await context.newPage();
+    await other.goto(emp.baseURL);
+    await aeroEntry(other).click();
+    await addPairing(other).click();
+    await pairingName(other).fill('Pair from another tab');
+    await dialog(other).getByRole('button', {name:'Save', exact:true}).click();
+    await expect(dialog(other).getByRole('button', {name:'Edit pairing Pair from another tab'})).toBeVisible();
+    await aeroEntry(page).click();
+    const pairing = dialog(page).getByRole('button', {name:'Edit pairing Pair from another tab'});
+    await expect(pairing).toBeVisible();
+    await page.bringToFront();
+    const status = page.waitForResponse(response => new URL(response.url()).pathname === '/api/modules');
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    expect((await status).status()).toBe(200);
+    await expect.poll(() => page.evaluate(() => state.aero_profiles.map(profile => profile.name)))
+      .toContain('Pair from another tab');
+    await expect(pairing).toBeVisible();
+  });
+
+  test('API3 renders after the first settings read fails and host pushes configuration', async ({page, empFactory, responseGates}) => {
+    test.skip(!packages[3], 'Set the API3 Aero package path from the module packager');
+    await startAero(3, page, empFactory);
+    await page.route('**/api/config', route => route.fulfill({
+      status:503, json:{error:{message:'First pairing read failed'}}
+    }), {times:1});
+    await aeroEntry(page).click();
+    await expect(dialog(page).locator('#modal_status')).toHaveText('First pairing read failed');
+    const status = await responseGates('/api/modules');
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    expect((await status.arrived).response.status()).toBe(200);
+    status.release();
+    await expect(dialog(page).getByRole('button', {name:'Edit pairing Seed pair'})).toBeVisible();
+    await expect(dialog(page).locator('#modal_status')).toBeEmpty();
+  });
+
+  test('API3 hides an earlier editor error from the next editor', async ({page, empFactory, responseGates}) => {
+    test.skip(!packages[3], 'Set the API3 Aero package path from the module packager');
+    await startAero(3, page, empFactory);
+    await aeroEntry(page).click();
+    await dialog(page).getByRole('button', {name:'Edit pairing Seed pair'}).click();
+    await pairingName(page).fill('Invalid/pair');
+    const save = await responseGates('/api/modules/settings', 'POST');
+    await dialog(page).getByRole('button', {name:'Save', exact:true}).click();
+    expect((await save.arrived).response.status()).toBe(400);
+    await page.keyboard.press('Escape');
+    await addPairing(page).click();
+    await pairingName(page).fill('Next editor');
+    save.release();
+    await expect(dialog(page).getByRole('button', {name:'Save', exact:true})).toBeEnabled();
+    await expect(dialog(page).locator('#modal_status')).toBeEmpty();
+    await expect(pairingName(page)).toHaveValue('Next editor');
+  });
+});

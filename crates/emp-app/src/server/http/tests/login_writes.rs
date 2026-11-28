@@ -728,13 +728,17 @@ fn submitted_login_survives_disconnect_and_completion_is_applied_once() {
             let native = read_json(native_auth(fixture));
             assert_eq!(native["tokens"]["access_token"], "fixture-access");
             assert_eq!(native["tokens"]["account_id"], "fixture-login");
-            let done = fixture.post(status, b"{}", 200).await;
+            let progress = fixture.post(status, b"{}", 200).await;
+            assert!(progress.get("account_id").is_none());
+            let claim = json!({"attempt_id":pending["attempt_id"]}).to_string();
+            let done = fixture.post(status, claim.as_bytes(), 200).await;
             assert_eq!(done["status"], "completed");
             assert_eq!(done["restart_required"], !importing);
             if let Some(id) = &id {
                 assert_eq!(done["account_id"], id.as_str());
             }
-            assert_eq!(fixture.post(status, b"{}", 200).await, done);
+            assert_eq!(fixture.post(status, b"{}", 200).await, progress);
+            assert_eq!(fixture.post(status, claim.as_bytes(), 200).await, progress);
             assert_eq!(written(), before);
             {
                 std::fs::remove_file(fixture.directory.path().join("login-control")).unwrap();

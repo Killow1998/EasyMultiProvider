@@ -40,7 +40,11 @@ function management(context, kind, name, data, signal) {
 
 let background, pendingAccount;
 
-const identityLost = error => !error.session && (error.status === 401 || error.payload?.error?.code === 'workspace_authentication_required');
+function identityLost(error) {
+  const code = error.payload?.error?.code;
+  return !error.session && (code === 'workspace_login_required'
+    || error.status === 401 && code === 'workspace_authentication_required');
+}
 const membership = ({base, identity}) => JSON.stringify([base, identity?.workspace.id, identity?.member.id]);
 
 export function mount(root, context) {
@@ -106,7 +110,7 @@ export function mount(root, context) {
       refreshView();
     }
   });
-  const approvals = {read, update:workspace.approvals, removeApproval:workspace.removeApproval};
+  const approvals = {read, update:workspace.approvals, removeApproval:workspace.removeApproval, revoke:workspace.revokeApprovals};
   root.addEventListener('emp-panel-submit', event => {
     event.detail.waitUntil(submit());
   }, {signal:context.signal});
@@ -145,14 +149,18 @@ export function startBackground(context, initialProps) {
   const recentlyAnswered = id => Date.now() - (resolved.get(id) || 0) < 30000;
   async function checkIdentity(request, signal = context.signal) {
     const requestedIn = session;
-    try {
-      return await request;
-    } catch (error) {
-      if (!context.signal.aborted && !signal.aborted && requestedIn === session && identityLost(error)) {
-        setStatus({joined:false});
-      }
+    const ensureSession = () => {
+      context.signal.throwIfAborted();
+      signal.throwIfAborted();
+      if (requestedIn !== session) throw new DOMException('Team session changed', 'AbortError');
+    };
+    const value = await request.catch(error => {
+      ensureSession();
+      if (identityLost(error)) setStatus({joined:false}, true);
       throw error;
-    }
+    });
+    ensureSession();
+    return value;
   }
   function withdraw(memberId) {
     const approval = approvals.get(memberId);
@@ -166,9 +174,8 @@ export function startBackground(context, initialProps) {
   }
   async function approveMember(id, approve) {
     const data = approve ? {id, role:'member', publish:false, sync:true, enabled:true} : {id};
-    const requestedIn = session;
     await checkIdentity(write(approve ? 'member_access' : 'reject_member', data));
-    if (requestedIn === session) answered(id);
+    answered(id);
   }
   function reschedule() {
     clearTimeout(timer);
@@ -231,7 +238,7 @@ export function startBackground(context, initialProps) {
       else await notify('show',{message});
       front?.update();
     } catch (error) {
-      if (context.signal.aborted) return;
+      if (context.signal.aborted || error.name === 'AbortError') return;
       const code = error.payload?.error?.code;
       if (code === 'workspace_member_not_pending' || code === 'workspace_member_not_found') {
         answered(member.id);
@@ -241,7 +248,12 @@ export function startBackground(context, initialProps) {
     }
   }
   function setStatus(status, sessionChanged = false) {
-    if (sessionChanged || membership(status) !== membership(current)) session++;
+    if (sessionChanged || membership(status) !== membership(current)) {
+      session++;
+      front?.revoke();
+      for (const id of approvals.keys()) withdraw(id);
+      resolved.clear();
+    }
     current = status;
     statusKnown = true;
     if (status.joined) pendingAccount = undefined;

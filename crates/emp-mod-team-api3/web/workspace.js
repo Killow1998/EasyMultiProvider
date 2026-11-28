@@ -37,7 +37,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
   const roleBadge = role => `<span class="team-role-icon team-role-${escapeHtml(role)}" role="img" aria-label="${escapeHtml(roleName(role))}" title="${escapeHtml(roleName(role))}">${roleSvg(role)}</span>`;
   const action = (name, body) => teamReads.has(name) ? read(name,body) : write(name,body);
   const failure = error => teamFailure(tr, error);
-  const showError = (owner, error) => { if (owner.isConnected) element('modal_status').textContent = failure(error); };
+  const showError = (owner, error) => { if (owner.isConnected && error.name !== 'AbortError') element('modal_status').textContent = failure(error); };
   const locale = () => document.documentElement.lang;
   const finite = value => Number.isFinite(value) ? value : null;
   const money = (nanos, currency = true) => finite(nanos) == null ? '—' : new Intl.NumberFormat(locale(), {
@@ -710,7 +710,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
       if (element('team_leave_confirm')) home();
     });
 
-    membersView = ({quiet = false} = {}) => { if (panel.isConnected && !(quiet && panel.contains(panel.getRootNode().activeElement) && panel.getRootNode().activeElement.matches('input,textarea'))) reopen(); };
+    const updateMembers = membersView = ({quiet = false} = {}) => { if (panel.isConnected && !(quiet && panel.contains(panel.getRootNode().activeElement) && panel.getRootNode().activeElement.matches('input,textarea'))) reopen(); };
     const table = panel.querySelector('[data-team-usage-table]');
     const modePicker = panel.querySelector('[data-team-budget-mode]');
     const resetButton = panel.querySelector('[data-team-weekly-reset]');
@@ -723,7 +723,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
       table.setAttribute('aria-busy','true');
       try {
         const [list,report] = await Promise.all([members ? null : action('list_members'),action('usage',{period})]);
-        if (!table.isConnected || request !== generation) return;
+        if (!table.isConnected || membersView !== updateMembers || request !== generation) return;
         const byId = new Map(report.rows.map(row => [row.member,row]));
         if (members) {
           for (const row of table.querySelectorAll('[data-team-member]')) {
@@ -802,7 +802,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
           <thead><tr>${columns.map(label => `<th scope="col">${label}</th>`).join('')}</tr></thead>
           <tbody>${rows}</tbody></table></div>`;
       } catch (error) {
-        if (table.isConnected && request === generation) {
+        if (table.isConnected && request === generation && error.name !== 'AbortError') {
           if (members) showError(table,error);
           else table.textContent = failure(error);
         }
@@ -835,6 +835,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
         await approveMember(member.id, approve);
         if (panel.isConnected) reopen();
       } catch (error) {
+        if (error.name === 'AbortError' || !button.isConnected) return;
         showError(panel,error);
         button.disabled = false;
       }
@@ -1079,6 +1080,9 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
 
   return {load, stopView, approvals:options => membersView?.(options), removeApproval(id) {
     element('team_manage')?.querySelector(`[data-team-member="${CSS.escape(id)}"] .team-pending-actions`)?.remove();
+  }, revokeApprovals() {
+    membersView = null;
+    element('team_manage')?.querySelectorAll('.team-pending-actions').forEach(actions => actions.remove());
   }, dispose() {
     stopView();
     membersView = null;

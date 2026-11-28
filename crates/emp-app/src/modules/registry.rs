@@ -506,21 +506,20 @@ impl ModuleRegistry {
 
     pub(crate) fn with_aero_generation<T>(
         &self,
-        generation: u64,
+        (generation, protocol): (u64, Protocol),
         commit: impl FnOnce() -> T,
     ) -> Option<T> {
         let slot = self.official(Module::Aero).lock().ok()?;
+        if protocol == Protocol::V2 {
+            return (slot.generation == generation
+                && matches!(&slot.runtime, Some(Runtime::V2(worker)) if worker.is_running()))
+            .then(commit);
+        }
         let active = slot
             .dispatching()
             .filter(|active| active.generation == generation)?;
         let disconnected = active.disconnected.borrow();
         (!*disconnected).then(commit)
-    }
-
-    pub(crate) fn legacy_aero_panel(&self, generation: u64) -> bool {
-        let slot = self.official(Module::Aero).lock().expect("module runtime");
-        slot.generation == generation
-            && matches!(&slot.runtime, Some(Runtime::V2(worker)) if worker.is_running())
     }
 
     pub(crate) fn official(&self, module: Module) -> &Mutex<Slot> {

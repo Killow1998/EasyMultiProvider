@@ -1,6 +1,9 @@
 use super::{ChangeError, CommittedChange, ConfigurationEdit, after_commit};
 use crate::services::catalog::validate_update;
-use crate::{app::ServerState, modules::planner};
+use crate::{
+    app::ServerState,
+    modules::{planner, registry::Protocol},
+};
 use emp_modules::{
     handshake::AERO_ID,
     manifest::settings::{NORMALIZE, NormalizeSettings, NormalizedSettings},
@@ -12,7 +15,7 @@ use serde_json::Value;
 pub(crate) fn update(
     request_id: Option<&str>,
     state: &ServerState,
-    incoming: impl FnOnce(&Value) -> Result<Value, ChangeError>,
+    incoming: impl FnOnce(&Value) -> Result<(Value, Option<u64>), ChangeError>,
 ) -> Result<(), ChangeError> {
     crate::services::observation::operation::observe(
         &state.backend.diagnostics,
@@ -33,7 +36,8 @@ pub(crate) fn update(
             let mut operation = Some(lock_operation()?);
             let current = edit()?;
             let active = registry.get(AERO_ID);
-            let mut ordinary = incoming(&current)?;
+            let (mut ordinary, legacy_aero_generation) = incoming(&current)?;
+            let active = active.filter(|_| legacy_aero_generation.is_none());
             let normalize = active.as_ref().and_then(|module| {
                 let section = module.settings?;
                 let proposed = ordinary.as_object_mut()?.remove(section.key())?;
@@ -54,7 +58,11 @@ pub(crate) fn update(
 
             let policy = crate::modules::legacy_policy(state);
             let before = current.clone();
-            let generation = normalize.as_ref().map(|(module, _, _)| module.generation);
+            let normalizing = normalize.is_some();
+            let generation = normalize
+                .as_ref()
+                .map(|(module, _, _)| (module.generation, Protocol::V3))
+                .or(legacy_aero_generation.map(|generation| (generation, Protocol::V2)));
             let validate = || {
                 if let Some((module, key, params)) = normalize {
                     let NormalizedSettings { value } =
@@ -70,40 +78,34 @@ pub(crate) fn update(
                 }
                 validate_update(state, &updated, &before).map_err(ChangeError::invalid)?;
                 policy
-                    .validate_aero_update(&before, &updated, generation.is_some())
+                    .validate_aero_update(&before, &updated, normalizing)
                     .map_err(ChangeError::invalid)
             };
             let (mut current, validated) =
                 if generation.is_some() || policy.projects_configuration() {
                     drop(current);
-                    if generation.is_some() {
-                        drop(operation.take());
-                    }
+                    drop(operation.take_if(|_| normalizing));
                     let validated = validate();
-                    if operation.is_none() {
-                        operation = Some(lock_operation()?);
-                    }
+                    operation = Some(operation.map_or_else(lock_operation, Ok)?);
                     (edit()?, validated)
                 } else {
                     (current, validate())
                 };
             state.lifecycle.test_hooks.before_configuration_commit();
-            let changed = *current != before;
+            if *current != before {
+                return Err(generation.map_or(ChangeError::Unavailable, |_| {
+                    ChangeError::Conflict("aero.settings_changed".into())
+                }));
+            }
             let commit = || {
                 validated?;
                 commit(state, &mut current, &before, &updated, receipt)
             };
             if let Some(generation) = generation {
-                if changed {
-                    return Err(ChangeError::Conflict("aero.settings_changed".into()));
-                }
                 registry
                     .with_aero_generation(generation, commit)
                     .ok_or_else(|| ChangeError::Conflict("module_generation_inactive".into()))??;
             } else {
-                if changed {
-                    return Err(ChangeError::Unavailable);
-                }
                 commit()?;
             }
             receipt.check("configuration_committed", Some(true));

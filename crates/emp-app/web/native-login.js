@@ -27,7 +27,7 @@ function createNativeLogin({getState,onImported}) {
   async function saveCredential(operation,body,owner) {
     try {
       const result=await api('/api/native/login/'+operation,{method:'POST',body:JSON.stringify(body)});
-      state=await api('/api/config');fill();if(owner.isConnected)closeModal();notice(tr(result.integration_updated?'login.credential_saved':'login.credential_integration_failed'),!result.integration_updated);
+      await refreshConfiguration();if(owner.isConnected)closeModal();notice(tr(result.integration_updated?'login.credential_saved':'login.credential_integration_failed'),!result.integration_updated);
     } catch(error) {
       const key='login.'+(error.payload?.error?.code||error.message);
       throw new Error(tr(key)===key?error.message:tr(key));
@@ -43,7 +43,7 @@ function createNativeLogin({getState,onImported}) {
       button.disabled=true;
       try {
         const result=await api('/api/native/login/use-local-key',{method:'POST',body:JSON.stringify({account_action:subscription?owner.querySelector('[name=native_key_action]:checked').value:'remove'})});
-        state=await api('/api/config');fill();if(owner.isConnected)closeModal();notice(tr(result.integration_updated?'login.switch_done':'login.switch_integration_failed'),!result.integration_updated);
+        await refreshConfiguration();if(owner.isConnected)closeModal();notice(tr(result.integration_updated?'login.switch_done':'login.switch_integration_failed'),!result.integration_updated);
       } catch(error) {
         if(owner.isConnected){const key='login.'+(error.payload?.error?.code||error.message);$('modal_status').textContent=tr(key)===key?error.message:tr(key);button.disabled=false;}
       }
@@ -68,7 +68,7 @@ function createNativeLogin({getState,onImported}) {
     owner.node.querySelector('[data-native-login-start]').onclick=()=>run(owner,'start');
     owner.node.querySelector('[data-native-key-remove]')?.addEventListener('click',async()=>{
       if(!confirm(tr('login.remove_confirm')))return;
-      try {await api('/api/native/login/cancel',{method:'POST',body:'{}'});await api('/api/integration/restore',{method:'POST',body:JSON.stringify({confirm_reload:true})});state=await api('/api/config');fill();if(active(owner))closeModal();notice(tr('login.removed'));}
+      try {await api('/api/native/login/cancel',{method:'POST',body:'{}'});await api('/api/integration/restore',{method:'POST',body:JSON.stringify({confirm_reload:true})});await refreshConfiguration();if(active(owner))closeModal();notice(tr('login.removed'));}
       catch(error){if(active(owner))$('modal_status').textContent=error.message;}
     });
     selectDestination();
@@ -86,12 +86,12 @@ function createNativeLogin({getState,onImported}) {
     try {
       const name=owner.node.querySelector('#device_account_name');
       if(operation==='start'&&owner.importing&&!name.value.trim())throw new Error(tr('login.login_name_required'));
-      const result=await api((owner.importing?'/api/accounts/login/':'/api/native/login/')+operation,{method:'POST',body:JSON.stringify(operation==='start'?{method:method.querySelector(':checked').value,...(owner.importing?{name:name.value.trim()}:{})}:{})});
+      const result=await api((owner.importing?'/api/accounts/login/':'/api/native/login/')+operation,{method:'POST',body:JSON.stringify(operation==='start'?{method:method.querySelector(':checked').value,...(owner.importing?{name:name.value.trim()}:{})}:{attempt_id:owner.attemptId ?? undefined})});
       if(!active(owner)||owner.request!==request)return;
       const pending=['starting','pending'].includes(result.status);
       if(operation==='start'&&result.started)owner.attemptId=result.attempt_id;
       const owned=result.attempt_id!=null&&owner.attemptId===result.attempt_id;
-      const completed=result.status==='completed'&&owned;
+      const completed=result.status==='completed'&&owned&&(owner.importing?result.account_id!=null:Object.hasOwn(result,'integration_updated'));
       button.disabled=pending;destination.disabled=pending;
       method.disabled=pending;
       if(remove)remove.disabled=pending;
@@ -119,7 +119,7 @@ function createNativeLogin({getState,onImported}) {
       box.querySelector('[data-login-cancel]')?.addEventListener('click',()=>run(owner,'cancel'));
       if(completed){
         if(owner.importing)await onImported();
-        else {state=await api('/api/config');fill();if(remove)remove.hidden=state.native_account?.auth_mode!=='local_key';}
+        else {await refreshConfiguration();if(remove)remove.hidden=state.native_account?.auth_mode!=='local_key';}
         if(active(owner)&&owner.request===request)owner.done?.(owner.importing?result.account_id:'@native');
       }
     } catch(error){if(active(owner)&&owner.request===request){const key='login.'+(error.payload?.error?.code||error.message);$('modal_status').textContent=tr(key)===key?error.message:tr(key);button.disabled=false;destination.disabled=false;method.disabled=false;if(remove)remove.disabled=false;}}

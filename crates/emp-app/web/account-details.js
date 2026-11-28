@@ -89,7 +89,7 @@ function createAccountDetails({getState, $, tr, esc, api, services, serviceUsage
     try {
       await api('/api/accounts/'+encodeURIComponent(id),{method:'DELETE'});
       discard(id);
-      onRemoved(await api('/api/config'));
+      await onRemoved();
       if(current===owner && owner?.id===id)closeModal();
       notice(tr("services.account_removed"));
       void syncSavedCatalog();
