@@ -67,6 +67,7 @@ const RULES: &[&str] = &[
     "test-socket-timeouts",
     "test-thread-observations",
     "tracked-sources",
+    "whole-config-draft",
     "workflow-cargo-test",
     "workflow-location",
 ];
@@ -151,6 +152,7 @@ fn check_files(
         if let Ok(source) = source {
             single_http_driver(path, source, errors);
             module_panel_boundary::check(path, source, errors);
+            module_panel_boundary::whole_config_draft(path, source, errors);
             legacy_v2_imports::check(path, source, errors)?;
             legacy_team_boundary::check(path, source, errors)?;
             team_hooks_boundary(path, source, scopes, errors)?;

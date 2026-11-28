@@ -96,13 +96,6 @@ function importModulePanel({ui:{panel}}) {
   return import(`${panel.url}&generation=${panel.generation}`);
 }
 
-function writePanelSettings(api, row, {id, value}) {
-  const panel = row.ui.panel;
-  return api('/api/modules/settings', {method:'POST', body:JSON.stringify({
-    module:row.id, panel:panel.id, generation:panel.generation, id, value
-  })});
-}
-
 function modulePanelContext(row, reads, current, host, onAction, onSaved) {
   const panel = row.ui.panel, notices = new Set();
   let presented = false;
@@ -135,11 +128,12 @@ function modulePanelContext(row, reads, current, host, onAction, onSaved) {
         case 'settings.read': {
           const state = await host.readSettings(reads.signal);
           ensureCurrent();
-          return structuredClone(projectPanelSettings(row.id, state));
+          return structuredClone(projectPanelSettings(row.id, state, host.settingsSelection()));
         }
         case 'settings.write': {
-          const receipt = await writePanelSettings(host.api, row, payload);
-          host.settingsSaved(receipt, () => {
+          const stamp = await host.writeSettings(row, payload);
+          const receipt = stamp.snapshot;
+          host.settingsSaved(stamp, () => {
             const change = receipt.decision ?? receipt.aggregate;
             if (change && current()) onSaved?.(structuredClone(change));
           });
@@ -249,7 +243,7 @@ function projectPanelSettings(module, config, selection) {
     case 'decision': return {decision_provider:config.decision_provider, providers:providers
       .filter(row => row.enabled !== false && row.auth_mode === 'api_key' && row.execution_backend !== 'claude_cli')
       .map(({id, name, base_url, decision_api}) => ({id, name, base_url,
-        ...(!selection || id === (selection.id ?? config.decision_provider) ? {decision_api} : {})
+        ...(id === (selection ?? config.decision_provider) ? {decision_api} : {})
       }))};
     default: return {};
   }

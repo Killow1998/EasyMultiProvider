@@ -1,9 +1,9 @@
 function createServiceList({getState, $, esc, tr, presets, icon, activity, accountSummary, quotaMeters,
-  refreshingAccounts, refreshErrors, quotaAnimationAccounts, updateActivityDots, openModal, api,
+  refreshingAccounts, refreshErrors, quotaAnimationAccounts, updateActivityDots, openModal, api, draftFor,
   usageSummary, notice, balances, poolQuotas, settingsConflict = () => false, serviceIcon = (kind,id,label,brand,cpa) => activity(kind,id,label)+icon(brand,cpa), updateServiceErrors = () => {}, onMount = () => {}}) {
   const refreshing = new Set(), errors = new Map();
-  let detailsController = null;
-  function stop() { detailsController?.abort(); detailsController = null; }
+  let detailsController = null, detailsDraft;
+  function stop() { detailsController?.abort(); detailsController = null; detailsDraft = undefined; }
   function providerBrand(provider) {
     if (provider.execution_backend === 'claude_cli') return 'claudecode';
     if (provider.vertex) return 'gemini';
@@ -101,9 +101,11 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
       (account.duplicate_of==='当前 Codex 登录'?owner.native:owner.id===account.duplicate_of)));
   }
   async function details(id, navigation = {}) {
-    const provider = (getState().providers || []).find(item => item.id === id);
+    const config = draftFor(() => details(id, navigation));
+    const provider = config.snapshot.providers.find(item => item.id === id);
     if (!provider) return;
     open(id, 'provider', 'details', `<div class="service-detail-actions"></div>${balances.details(id)}<div id="service_usage">${tr("services.loading_usage")}</div>`, '', null, navigation);
+    detailsDraft = config;
     const box = $('service_usage');
     const controller = new AbortController(); detailsController = controller;
     usageSummary.loading(box);
@@ -137,5 +139,5 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
       return false;
     } finally { refreshing.delete(id); render(); }
   }
-  return {render, details, refresh, open, mount, stop, accounts:visibleAccounts};
+  return {render, details, detailsDraft:() => detailsDraft, refresh, open, mount, stop, accounts:visibleAccounts};
 }

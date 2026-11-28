@@ -1,4 +1,4 @@
-function createUltraSettings({getState, persistState, openModal, closeModal, $, esc, tr, help}) {
+function createUltraSettings({draftFor, openModal, closeModal, $, esc, tr, help}) {
   function models(state) {
     const eligible = (state.catalog_models || []).filter(model => model.ultra_reasoning_levels?.length);
     return (state.catalog_families || []).flatMap(family => {
@@ -10,7 +10,7 @@ function createUltraSettings({getState, persistState, openModal, closeModal, $, 
     });
   }
   function open({back} = {}) {
-    const state = getState(), entries = models(state);
+    const config = draftFor(() => open({back})), state = config.snapshot, entries = models(state);
     const body = entries.map((model, index) => {
       const selected = state.ultra_reasoning_efforts?.[model.id] || 'auto';
       const unavailable = selected !== 'auto' && !model.levels.includes(selected);
@@ -19,7 +19,7 @@ function createUltraSettings({getState, persistState, openModal, closeModal, $, 
     }).join('');
     openModal(tr('models.ultra_actual_effort'), `<div id="ultra_settings" class="routing-settings"><div class="collaboration-title"><p class="setting-help">${tr('models.ultra_hint')}</p>${help(tr('models.ultra_help'))}</div>${body || `<p class="muted">${tr('models.ultra_unavailable')}</p>`}</div>`, entries.length ? tr('save_display') : '', entries.length ? async () => {
       const form = $('ultra_settings'), controls = [...form.querySelectorAll('select')];
-      const candidate = structuredClone(state);
+      const candidate = config.copy();
       candidate.ultra_reasoning_efforts ||= {};
       for (const control of controls) {
         const family = control.dataset.ultraFamily;
@@ -28,9 +28,7 @@ function createUltraSettings({getState, persistState, openModal, closeModal, $, 
       }
       controls.forEach(control => control.disabled = true);
       try {
-        await persistState(tr('models.ultra_saved'), candidate, message => {
-          if (form.isConnected) { open({back}); $('modal_status').textContent = message; }
-        });
+        await config.save(tr('models.ultra_saved'), candidate);
         if (form.isConnected) (back || closeModal)();
       } finally { controls.forEach(control => control.disabled = false); }
     } : null, null, {back});

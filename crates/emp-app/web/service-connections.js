@@ -1,4 +1,4 @@
-function createServiceConnections({getState,getLanguage=()=> 'en',cloneState,$,tr,esc,api,openModal,closeModal,persistState,notice,presets,protocolLabel,authLabel,randomId,confirmRemoval}) {
+function createServiceConnections({getState,getLanguage=()=> 'en',draftFor,$,tr,esc,api,openModal,closeModal,notice,presets,protocolLabel,authLabel,randomId,confirmRemoval}) {
 function normalizedIdentity(value) { return String(value || '').trim().toLocaleLowerCase(); }
 function providerIdentityTaken(id) {
   const identity = normalizedIdentity(id);
@@ -56,6 +56,7 @@ function openClaudeCpaForm(existing = {}, serviceContext = null, navigation = {}
   serviceContext ||= existing.id ? {id:existing.id, kind:'provider', active:'edit'} : null;
   const editing = Boolean(existing.id);
   const identity = editing ? {} : defaultClaudeProviderIdentity('cpa');
+  const config = draftFor(() => openClaudeCpaForm(reloadProvider(existing.id), serviceContext, navigation));
   const switchingFromLocal = existing.auth_mode === 'claude_login';
   const switchButton = editing ? `<button type="button" class="secondary" data-ui-action="claude-change-connection" data-id="${esc(existing.id)}">${tr("services.change_connection_method")}</button>` : '';
   const quotaHelp = `<button type="button" class="shadow-help" data-cpa-quota-help data-shadow-help="" data-shadow-help-template="cpa_quota_help" aria-label="${esc(tr('services.cpa_quota_integration'))}" aria-haspopup="dialog" aria-expanded="false" aria-controls="shadow_feedback">?</button><template id="cpa_quota_help"><div class="collaboration-comparison"><strong>${tr('services.cpa_quota_integration')}</strong>${tr('services.cpa_quota_api_help').split('\n\n').map(text=>`<p>${esc(text)}</p>`).join('')}<a href="https://github.com/Killow1998/EasyMultiProvider/blob/main/docs/usage-accounting.md#cpa-operator-integration" target="_blank" rel="noopener">${tr('services.cpa_quota_api_docs')}</a></div></template>`;
@@ -67,7 +68,7 @@ function openClaudeCpaForm(existing = {}, serviceContext = null, navigation = {}
     if (!id || !baseUrl) throw new Error(tr("services.cpa_base_url_is_required"));
     if (!editing && providerIdentityTaken(id)) throw new Error(tr("services.service_reference_conflict_reopen_this_dialog"));
     if (!apiKey && !existing.api_key_set) throw new Error(tr("services.enter_the_cpa_api_key"));
-    await saveAndClose({
+    await saveAndClose(config, {
       id,
       name:$('modal_cpa_name').value.trim() || existing.name || identity.name,
       base_url:baseUrl,
@@ -82,6 +83,7 @@ function openClaudeCpaForm(existing = {}, serviceContext = null, navigation = {}
 function openLocalClaudeSubscriptionForm(existing = {}, serviceContext = null, navigation = {}) {
   serviceContext ||= existing.id ? {id:existing.id, kind:'provider', active:'edit'} : null;
   const editing = Boolean(existing.id);
+  const config = draftFor(() => openLocalClaudeSubscriptionForm(reloadProvider(existing.id), serviceContext, navigation));
   const identity = editing ? {} : defaultClaudeProviderIdentity('local');
   const protocol = ['auto', 'anthropic_messages'].includes(existing.protocol) ? existing.protocol : 'anthropic_messages';
   const switchButton = editing ? `<button type="button" class="secondary" data-ui-action="claude-change-connection" data-id="${esc(existing.id)}">${tr("services.change_connection_method")}</button>` : '';
@@ -90,7 +92,7 @@ function openLocalClaudeSubscriptionForm(existing = {}, serviceContext = null, n
     const id = existing.id || identity.id;
     if (!id) throw new Error(tr("services.unable_to_create_a_service_reopen_this_dialog"));
     if (!editing && providerIdentityTaken(id)) throw new Error(tr("services.service_reference_conflict_reopen_this_dialog"));
-    await saveAndClose({
+    await saveAndClose(config, {
       id,
       name:$('modal_local_claude_name').value.trim() || existing.name || identity.name,
       execution_backend:'claude_cli',
@@ -111,15 +113,17 @@ function editClaudeProvider(provider, serviceContext = null, navigation = {}) {
 function chooseOfficialProvider(key, serviceContext = null, navigation = {}) {
   const preset = presets[key]; const existing = (getState().providers || []).find(p => p.id === preset.id);
   if (existing?.execution_backend === 'claude_cli') return editClaudeProvider(existing, serviceContext, navigation);
+  const config = draftFor(() => chooseOfficialProvider(key, serviceContext, navigation));
   const keyField = preset.auth_mode === 'forward' ? `<p class="muted">${tr("services.use_codex_sign_in")}</p>` : apiKeyField('modal_provider_key', existing?.api_key_set);
   openModal(tr("services.configure") + preset.name, `${keyField}<details class="provider-connection-details"><summary>${tr("services.connection_details")}</summary><p class="muted">${tr("common.base_url")}: <code>${esc(preset.base_url)}</code><br>${tr("reports.protocol")}: ${esc(protocolLabel(preset.protocol))}<br>${tr("services.authentication")}: ${esc(authLabel(preset.auth_mode))}</p></details>`, tr("services.save_service"), async () => {
     const keyValue = preset.auth_mode === 'forward' ? '' : $('modal_provider_key').value.trim(); if (preset.auth_mode !== 'forward' && !keyValue && !(existing && existing.api_key_set)) throw new Error(tr("services.enter_an_api_key"));
-    await saveAndClose(Object.assign({}, preset, {api_key:keyValue}), navigation.done);
+    await saveAndClose(config, Object.assign({}, preset, {api_key:keyValue}), navigation.done);
   }, serviceContext, navigation);
 }
 function openVertexProvider(existing = {}, serviceContext = null, navigation = {}) {
   const editing = Boolean(existing.id);
   serviceContext ||= editing ? {id:existing.id, kind:'provider', active:'edit'} : null;
+  const config = draftFor(() => openVertexProvider(reloadProvider(existing.id), serviceContext, navigation));
   let defaultName = 'Vertex AI';
   for (let suffix = 2; !editing && providerNameTaken(defaultName); suffix++) defaultName = `Vertex AI ${suffix}`;
   const body = `<div class="grid">
@@ -143,7 +147,7 @@ function openVertexProvider(existing = {}, serviceContext = null, navigation = {
       try { parsed = JSON.parse(key); } catch (_) { throw new Error(tr('services.vertex_json_invalid')); }
       if (parsed.type !== 'service_account' || !parsed.private_key || !parsed.client_email) throw new Error(tr('services.vertex_json_invalid'));
     }
-    await saveAndClose({id:existing.id || 'service-'+randomId().slice(0,8),
+    await saveAndClose(config, {id:existing.id || 'service-'+randomId().slice(0,8),
       name:$('modal_vertex_name').value.trim() || defaultName, base_url:'https://aiplatform.googleapis.com/v1',
       protocol:'auto', auth_mode:mode, api_key:key,
       vertex:{project, location:$('modal_vertex_location').value.trim() || 'global'}}, navigation.done);
@@ -183,16 +187,18 @@ function openVertexProvider(existing = {}, serviceContext = null, navigation = {
 function openCustomProviderForm(existing, serviceContext = null, navigation = {}) {
   existing = existing || {};
   if (existing.execution_backend === 'claude_cli') return editClaudeProvider(existing, serviceContext, navigation);
+  const config = draftFor(() => openCustomProviderForm(reloadProvider(existing.id), serviceContext, navigation));
   const forwardAuthOption = existing.auth_mode === 'forward' ? `<option value="forward">Forward Codex auth</option>` : '';
   openModal(existing.id ? tr("services.edit_custom_provider") : tr("services.add_custom_provider"), `<div class="grid"><div><label>${tr("services.name")}</label><input id="modal_provider_name" value="${esc(existing.name || '')}" placeholder="${tr("services.for_example_work_service")}"></div><div class="wide"><label>${tr("common.base_url")}</label><input id="modal_provider_base" value="${esc(existing.base_url || '')}" placeholder="https://api.example.com"></div><div><label>${tr("reports.protocol")}</label><select id="modal_provider_protocol"></select></div><div><label>${tr("services.authentication")}</label><select id="modal_provider_auth"><option value="api_key">Bearer API Key</option><option value="anthropic_api_key">Anthropic API Key</option>${forwardAuthOption}</select></div><div class="wide">${apiKeyField('modal_provider_key', existing.api_key_set)}</div></div>`, tr("services.save_service"), async () => {
     const id = existing.id || 'service-'+randomId().slice(0,8); const base = $('modal_provider_base').value.trim(); if (!base) throw new Error(tr("services.base_url_is_required")); const keyValue = $('modal_provider_key').value.trim();
     const protocolValue = $('modal_provider_protocol').value; const authMode = $('modal_provider_auth').value;
     if (authMode !== 'forward' && !keyValue && !existing.api_key_set) throw new Error(tr("services.enter_an_api_key"));
-    await saveAndClose({id, name:$('modal_provider_name').value.trim() || tr("services.api_service"), base_url:base, protocol:protocolValue, auth_mode:authMode, api_key:keyValue}, navigation.done);
+    await saveAndClose(config, {id, name:$('modal_provider_name').value.trim() || tr("services.api_service"), base_url:base, protocol:protocolValue, auth_mode:authMode, api_key:keyValue}, navigation.done);
   }, serviceContext, navigation);
   const protocol = $('modal_provider_protocol'); protocol.innerHTML = providerProtocolOptions(); protocol.value = existing.protocol || 'auto';
   if (existing.auth_mode) $('modal_provider_auth').value = existing.auth_mode;
 }
+const reloadProvider = id => getState().providers.find(provider => provider.id === id) ?? {};
 function editProvider(id, navigation = {}) {
   const provider = (getState().providers || []).find(p => p.id === id); if (!provider) return;
   const context = {id, kind:'provider', active:'edit'};
@@ -200,31 +206,32 @@ function editProvider(id, navigation = {}) {
   else if (provider.execution_backend === 'claude_cli') editClaudeProvider(provider, context, navigation);
   else openCustomProviderForm(provider, context, navigation);
 }
-async function saveAndClose(provider, done) {
+async function saveAndClose(config, provider, done) {
   const owner=$('modal_body').firstElementChild;
-  await saveProvider(provider);
+  await saveProvider(config, provider);
   if(owner?.isConnected)done ? done(provider.id) : closeModal();
 }
-async function saveProvider(provider) {
-  const old = (getState().providers || []).find(p => p.id === provider.id); const localLogin = provider.execution_backend === 'claude_cli' && provider.auth_mode === 'claude_login';
+async function saveProvider(config, provider) {
+  const candidate = config.copy();
+  const old = candidate.providers.find(p => p.id === provider.id); const localLogin = provider.execution_backend === 'claude_cli' && provider.auth_mode === 'claude_login';
   const vertexAdc = provider.auth_mode === 'vertex_adc';
   const authChanged = old && (old.vertex || provider.vertex) && old.auth_mode !== provider.auth_mode;
   const apiKey = localLogin || vertexAdc ? '' : provider.api_key || (old && old.api_key_set && !authChanged ? '••••••••' : '');
-  const candidate = cloneState(); const next = Object.assign({}, old || {}, provider, {api_key:apiKey, enabled:true});
+  const next = Object.assign({}, old || {}, provider, {api_key:apiKey, enabled:true});
   if (localLogin) { next.base_url = ''; next.api_key = ''; next.api_key_file = ''; delete next.api_key_set; }
-  const index = candidate.providers.findIndex(p => p.id === next.id); if (index >= 0) candidate.providers[index] = next; else candidate.providers.push(next); await persistState('', candidate);
+  const index = candidate.providers.findIndex(p => p.id === next.id); if (index >= 0) candidate.providers[index] = next; else candidate.providers.push(next); await config.save('', candidate);
   const saved = (getState().providers || []).find(p => p.id === provider.id);
   if (!saved || (!['forward', 'claude_login', 'vertex_adc'].includes(saved.auth_mode) && !saved.api_key_set)) throw new Error(tr("services.the_api_key_was_not_saved_enter_it_again"));
   notice(tr("services.service_saved"));
 }
-async function removeProvider(id) {
-  const name=(getState().providers||[]).find(p=>p.id===id)?.name||tr("core.unnamed_service");
+async function removeProvider(id, config) {
+  const name=config.snapshot.providers.find(p=>p.id===id)?.name||tr("core.unnamed_service");
   if(!confirmRemoval(tr("services.remove_service_and_its_models", {name:name})))return;
-  const owner=$('modal_body').firstElementChild,candidate=cloneState();
+  const owner=$('modal_body').firstElementChild,candidate=config.copy();
   candidate.providers=candidate.providers.filter(p=>p.id!==id);
   candidate.models=candidate.models.filter(m=>m.provider!==id);
   try {
-    await persistState(tr("services.service_removed"),candidate);
+    await config.save(tr("services.service_removed"),candidate);
     if(owner?.isConnected)closeModal();
   } catch(error) { notice(error.message,true); }
 }

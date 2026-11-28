@@ -321,8 +321,93 @@ fn probe_aero_api3(command: Command, executable: &Path) -> Result {
         }
         Ok((
             entry.into(),
-            include_str!("../../modules/aero/web-api3/panel.js").replace("\r\n", "\n"),
+            include_str!("../../modules/aero/web-api3/panel.js")
+                .replace("\r\n", "\n")
+                .into_bytes(),
         ))
+    })
+}
+
+fn rust_panel_contract(module: Module, version: &str) -> Result<(Contribution, Panel)> {
+    let (expected, requests) = match module {
+        Module::Gateway => (
+            Contribution::GatewayPlan {},
+            ["connection", "clients", "usage"]
+                .map(|operation| PanelRequest::ManagementRead {
+                    operation: format!("gateway.{operation}"),
+                })
+                .into_iter()
+                .chain(
+                    ["create_client", "rotate_client", "revoke_client"].map(|operation| {
+                        PanelRequest::ManagementWrite {
+                            operation: format!("gateway.{operation}"),
+                        }
+                    }),
+                )
+                .chain([PanelRequest::NotificationShow])
+                .collect(),
+        ),
+        Module::Decision => (
+            Contribution::DecisionPlan {},
+            vec![
+                PanelRequest::SettingsRead,
+                PanelRequest::SettingsWrite,
+                PanelRequest::ManagementRead {
+                    operation: "decision.models".into(),
+                },
+                PanelRequest::NavigationOpen,
+            ],
+        ),
+        Module::Aggregate => (
+            Contribution::AggregatePlan {},
+            vec![
+                PanelRequest::SettingsRead,
+                PanelRequest::SettingsWrite,
+                PanelRequest::NotificationShow,
+            ],
+        ),
+        _ => return Err("unexpected API3 package module".into()),
+    };
+    let mut panel = Panel::settings("panel.js", version, requests);
+    if module == Module::Aggregate {
+        panel.uses.toolbar = Some(ToolbarSlot::ModelRoutes);
+    }
+    Ok((expected, panel))
+}
+
+fn probe_rust_api3(module: Module, crate_root: &Path, command: Command, binary: &Path) -> Result {
+    let manifest =
+        fs::read_to_string(crate_root.join("Cargo.toml")).map_err(|error| error.to_string())?;
+    let version = crate::check::modules::version(&manifest, "version")
+        .ok_or("missing API3 package version")?;
+    let (expected, panel) = rust_panel_contract(module, version)?;
+    let source =
+        fs::read(crate_root.join("web").join(&panel.entry)).map_err(|error| error.to_string())?;
+    let entry = panel.entry.clone();
+    probe_api3(command, binary, false, |manifest| {
+        let matches_panel = manifest.contributions.iter().any(|entry| {
+            let Contribution::EsmPanel(declaration) = entry else {
+                return false;
+            };
+            let mut declaration = declaration.clone();
+            declaration.requests.sort_by_key(|request| {
+                panel
+                    .requests
+                    .iter()
+                    .position(|required| required == request)
+            });
+            declaration == panel
+        });
+        if manifest.id != module.id()
+            || manifest.module_version != version
+            || manifest.validate(HOST_API_V3).is_err()
+            || manifest.contributions.len() != 2
+            || !manifest.contributions.contains(&expected)
+            || !matches_panel
+        {
+            return Err("invalid API3 package manifest".into());
+        }
+        Ok((entry, source))
     })
 }
 
@@ -330,7 +415,7 @@ fn probe_api3(
     mut command: Command,
     executable: &Path,
     has_data_port: bool,
-    validate: impl FnOnce(emp_modules::manifest::ModuleManifest) -> Result<(String, String)>,
+    validate: impl FnOnce(emp_modules::manifest::ModuleManifest) -> Result<(String, Vec<u8>)>,
 ) -> Result {
     let error = |error: &dyn std::fmt::Display| format!("{}: {error}", executable.display());
     let state = crate::temporary_directory("emp-api3-package-")?;
@@ -378,7 +463,7 @@ fn probe_api3(
             .map_err(|cause| error(&cause))?,
     )
     .map_err(|cause| error(&cause))?;
-    if panel != source {
+    if panel.as_bytes() != source {
         return Err(error(&"invalid API3 package panel resource"));
     }
     if has_data_port != data_port.is_some() {
@@ -467,45 +552,7 @@ fn build_modules(
             ));
             if api3 {
                 let crate_root = root.join(format!("crates/emp-mod-{}{suffix}", module.id()));
-                let manifest = fs::read_to_string(crate_root.join("Cargo.toml"))
-                    .map_err(|error| error.to_string())?;
-                let version = crate::check::modules::version(&manifest, "version")
-                    .ok_or("missing API3 package version")?;
-                let source = fs::read_to_string(crate_root.join("web/panel.js"))
-                    .map_err(|error| error.to_string())?;
-                probe_api3(Command::new(&binary), &binary, false, |manifest| {
-                    let expected = match module {
-                        Module::Gateway => Contribution::GatewayPlan {},
-                        Module::Decision => Contribution::DecisionPlan {},
-                        Module::Aggregate => Contribution::AggregatePlan {},
-                        _ => return Err("unexpected API3 package module".into()),
-                    };
-                    let panel = manifest.contributions.iter().find_map(|entry| {
-                        if let Contribution::EsmPanel(panel) = entry {
-                            Some(panel)
-                        } else {
-                            None
-                        }
-                    });
-                    let Some(panel) = panel else {
-                        return Err("missing API3 settings panel".into());
-                    };
-                    let mut expected_panel =
-                        Panel::settings("panel.js", version, panel.requests.clone());
-                    if *module == Module::Aggregate {
-                        expected_panel.uses.toolbar = Some(ToolbarSlot::ModelRoutes);
-                    }
-                    if manifest.id != module.id()
-                        || manifest.module_version != version
-                        || manifest.validate(HOST_API_V3).is_err()
-                        || manifest.contributions.len() != 2
-                        || !manifest.contributions.contains(&expected)
-                        || *panel != expected_panel
-                    {
-                        return Err("invalid API3 package manifest".into());
-                    }
-                    Ok((panel.entry.clone(), source.replace("\r\n", "\n")))
-                })?;
+                probe_rust_api3(*module, &crate_root, Command::new(&binary), &binary)?;
             } else {
                 let handshake = Command::new(&binary)
                     .stdin(Stdio::null())
@@ -1197,6 +1244,103 @@ fn write_checksum(path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn decision_probe_fixture() -> (tempfile::TempDir, emp_modules::manifest::ModuleManifest) {
+        let dir = emp_test_support::fixture_dir().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nversion = \"1.2.3\"\n",
+        )
+        .unwrap();
+        fs::create_dir(dir.path().join("web")).unwrap();
+        let manifest = emp_modules::manifest::ModuleManifest {
+            id: "decision".into(),
+            module_version: "1.2.3".into(),
+            host_api: ApiRequirement {
+                major: 3,
+                min_minor: 0,
+            },
+            contributions: vec![
+                Contribution::DecisionPlan {},
+                Contribution::EsmPanel(Panel::settings(
+                    "panel.js",
+                    "1.2.3",
+                    vec![
+                        PanelRequest::SettingsRead,
+                        PanelRequest::SettingsWrite,
+                        PanelRequest::ManagementRead {
+                            operation: "decision.models".into(),
+                        },
+                        PanelRequest::NavigationOpen,
+                    ],
+                )),
+            ],
+        };
+        (dir, manifest)
+    }
+
+    #[cfg(unix)]
+    fn run_decision_probe(
+        root: &Path,
+        manifest: &emp_modules::manifest::ModuleManifest,
+        panel: &str,
+    ) -> Result {
+        let mut python = Command::new("python3");
+        python
+            .args([
+                "-B",
+                "-c",
+                r#"
+import json, sys
+source, sink = sys.stdin.buffer, sys.stdout.buffer
+manifest, panel = json.loads(sys.argv[1]), sys.argv[2]
+while header := source.readline():
+    length = int(header.split(b":", 1)[1])
+    assert source.readline() == b"\r\n"
+    request = json.loads(source.read(length))
+    result = {"manifest": manifest} if request["method"] == "module.initialize" else panel
+    reply = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+    sink.write(f"Content-Length: {len(reply)}\r\n\r\n".encode() + reply)
+    sink.flush()
+"#,
+            ])
+            .arg(serde_json::to_string(manifest).unwrap())
+            .arg(panel);
+        probe_rust_api3(Module::Decision, root, python, Path::new("probe-fixture"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rust_package_probe_requires_the_exact_crlf_build_input() {
+        let (dir, manifest) = decision_probe_fixture();
+        let panel = "export function mount() {\r\n}\r\n";
+        fs::write(dir.path().join("web/panel.js"), panel).unwrap();
+        run_decision_probe(dir.path(), &manifest, panel).unwrap();
+        let error =
+            run_decision_probe(dir.path(), &manifest, &panel.replace("\r\n", "\n")).unwrap_err();
+        assert!(
+            error.contains("invalid API3 package panel resource"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decision_package_probe_rejects_a_manifest_without_settings_write() {
+        let (dir, mut manifest) = decision_probe_fixture();
+        let panel = "export function mount() {}\n";
+        fs::write(dir.path().join("web/panel.js"), panel).unwrap();
+        let Contribution::EsmPanel(declaration) = &mut manifest.contributions[1] else {
+            unreachable!()
+        };
+        declaration
+            .requests
+            .retain(|request| *request != PanelRequest::SettingsWrite);
+        assert!(manifest.validate(HOST_API_V3).is_ok());
+        let error = run_decision_probe(dir.path(), &manifest, panel).unwrap_err();
+        assert!(error.contains("invalid API3 package manifest"), "{error}");
+    }
 
     #[cfg(unix)]
     #[test]

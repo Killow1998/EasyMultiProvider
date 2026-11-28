@@ -1,4 +1,4 @@
-function createModelEditor({getState, $, tr, esc, api, persistState, openModal, closeModal, notice, help, contextHelp,
+function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, closeModal, notice, help, contextHelp,
   upstreamErrorText, testModelAudio, testModelVision, movePresentation, format}) {
   const {visionStatus, modalityLabel, compactContext, usableContext} = format;
   const COMMON_MODALITIES = ['text','image'];
@@ -29,7 +29,8 @@ function createModelEditor({getState, $, tr, esc, api, persistState, openModal, 
     if (await testModelVision(editingModelId) && $('model_editor') === root) { const box = document.querySelector('[data-modality][value="image"]'); if (box) box.checked = true; modalVisionStatus = 'supported'; modalModalitiesEdited = true; }
   }
   function openManualModelModal(modelId = '', preferredProviderId = '', navigation = {}) {
-    const existing = (getState().models || []).find(m => m.id === modelId) || {};
+    const config = draftFor(() => openManualModelModal(modelId, preferredProviderId, navigation), getState());
+    const existing = (config.snapshot.models || []).find(m => m.id === modelId) || {};
     const selectedProviderId = existing.provider || preferredProviderId || (getState().providers || [])[0]?.id || '';
     const selectedProvider = (getState().providers || []).find(provider => provider.id === selectedProviderId);
     const localClaude = selectedProvider?.auth_mode === 'claude_login';
@@ -53,7 +54,7 @@ function createModelEditor({getState, $, tr, esc, api, persistState, openModal, 
       <div class="wide"><label>${tr("models.available_reasoning_levels")} ${help(tr("models.choose_the_effort_when_selecting_a_model_in_codex"))}</label><div id="modal_model_reasoning" class="modality-options">${reasoningOptions(modalReasoningLevels || [])}</div></div>
       <div class="wide"><label>${tr("models.input_modalities")}</label><div id="modal_model_modalities" class="modality-options">${modalityOptions(inputModalities, vision, Boolean(modelId))}</div></div>
       <code id="modal_model_route" hidden></code></div>`;
-    openModal(modelId ? tr("models.edit_model") : tr("add_model"), `<div id="model_editor">${body}</div>`, tr("models.save_model"), async () => { const node = $('model_editor'); await saveManualModel(); if ($('model_editor') === node) closeModal(); }, null, navigation);
+    openModal(modelId ? tr("models.edit_model") : tr("add_model"), `<div id="model_editor">${body}</div>`, tr("models.save_model"), async () => { const node = $('model_editor'); await saveManualModel(config); if ($('model_editor') === node) closeModal(); }, null, navigation);
     const root = $('model_editor');
     root.onchange = event => {
       const action = event.target.dataset.editorChange;
@@ -126,7 +127,8 @@ function createModelEditor({getState, $, tr, esc, api, persistState, openModal, 
       notice(tr("models.limits_fetched_input_output", {inputTokenLimit:Number(result.input_token_limit).toLocaleString(), outputTokenLimit:Number(result.output_token_limit).toLocaleString()}));
     } catch (error) { if (!controller.signal.aborted && $('model_editor') === root) notice(tr("models.fetch_failed") + upstreamErrorText(error),true); }
   }
-  async function saveManualModel() {
+  async function saveManualModel(config) {
+    const candidate = config.copy();
     const root = $('model_editor');
     const provider = $('modal_model_provider').value;
     const entered = $('modal_model_upstream').value.trim();
@@ -134,14 +136,14 @@ function createModelEditor({getState, $, tr, esc, api, persistState, openModal, 
     const prefix = provider + '/';
     const upstream = entered.startsWith(prefix) ? entered.slice(prefix.length) : entered;
     const id = prefix + upstream;
-    const previous = getState().models.find(m => m.id === editingModelId);
+    const previous = candidate.models.find(m => m.id === editingModelId);
     const contextSource = $('modal_model_context').dataset.source;
     const outputSource = $('modal_model_output').dataset.source;
     const contextWindow = Number($('modal_model_context').value) || 0;
     const outputText = $('modal_model_output').value.trim();
     const outputLimit = outputText ? Number(outputText) : 0;
     if (outputText && (!/^\d+$/.test(outputText) || !Number.isSafeInteger(outputLimit) || outputLimit<=0)) throw new Error(tr('models.invalid_output_limit'));
-    const collision = getState().models.find(m => m.id === id && m.id !== editingModelId);
+    const collision = candidate.models.find(m => m.id === id && m.id !== editingModelId);
     if (collision) throw new Error(tr("models.that_model_route_already_exists_and_cannot_overwrite_another"));
     const imageChecked = Boolean(document.querySelector('[data-modality][value="image"]:checked'));
     const vision = imageChecked ? 'supported' : (modalVisionStatus === 'unknown' ? 'unknown' : 'unsupported');
@@ -173,14 +175,13 @@ function createModelEditor({getState, $, tr, esc, api, persistState, openModal, 
         ...(modalReasoningEdited ? {reasoning_levels:{source:'manual'}, supports_reasoning:{source:'manual'}} : {})},
       enabled:previous ? previous.enabled : true,
     };
-    const candidate = structuredClone(getState());
     if (editingModelId && editingModelId !== id) {
       candidate.models = candidate.models.filter(m => m.id !== editingModelId);
       movePresentation(editingModelId, id, candidate);
     }
     const index = candidate.models.findIndex(m => m.id === id);
     if (index >= 0) candidate.models[index] = model; else candidate.models.push(model);
-    await persistState(previous ? tr("models.model_updated") : tr("models.model_added"), candidate);
+    await config.save(previous ? tr("models.model_updated") : tr("models.model_added"), candidate);
     if ($('model_editor') === root) {
       editingModelId = ''; modalReasoningLevels = null;
       modalReasoningSupport = null; modalReasoningSummarySupport = null;

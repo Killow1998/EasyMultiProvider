@@ -1178,7 +1178,7 @@ test('S11e a late-started GET cannot hide a committed POST', async ({page, emp})
     await held;
     await route.continue();
   });
-  await page.evaluate(() => { window.configWrite = persistState('', {...cloneState(), auto_enable_on_start:true}); });
+  await page.evaluate(() => { const config = draftFor(); window.configWrite = config.save('', {...config.copy(), auto_enable_on_start:true}); });
   try {
     await started;
     expect((await page.evaluate(() => refreshConfiguration())).auto_enable_on_start).toBe(false);
@@ -1214,8 +1214,10 @@ test('S11efix a stale tab refreshes on conflict and can save without losing the 
   const other = await context.newPage();
   await other.goto(emp.baseURL);
   await expect(other.locator('#emp_version')).not.toBeEmpty();
-  const save = (tab, field, value) => tab.evaluate(([field, value]) =>
-    persistState('', {...cloneState(), [field]:value}), [field, value]);
+  const save = (tab, field, value) => tab.evaluate(([field, value]) => {
+    const config = draftFor();
+    return config.save('', {...config.copy(), [field]:value});
+  }, [field, value]);
   await save(page, 'auto_enable_on_start', true);
   const rejected = other.waitForResponse(response => new URL(response.url()).pathname === '/api/config'
     && response.request().method() === 'POST');
@@ -1245,9 +1247,9 @@ test('S11efix a late quota receipt cannot restore the name from before a rename'
   await requested;
   try {
     await page.evaluate(() => {
-      const candidate = cloneState();
+      const config = draftFor(), candidate = config.copy();
       candidate.accounts[0].name = 'Confirmed new name';
-      return persistState('', candidate);
+      return config.save('', candidate);
     });
     await expect(serviceCard(page, 'Confirmed new name')).toBeVisible();
   } finally { release(); }
@@ -1629,7 +1631,6 @@ for (const protocol of [2, 3]) {
     await savePanel(page);
     if (protocol === 2) {
       await expect(dialog(page).locator('#modal_status')).toContainText('Configuration changed elsewhere');
-      await edit.click();
       expect(await order()).toEqual(reversed);
       await dialog(page).locator('#aggregate_prefix').fill('u06');
       await savePanel(page);
@@ -1709,4 +1710,158 @@ test('S11c2 a late complete snapshot preserves both confirmed Decision services'
   const corrected = await page.evaluate(() => window.staleDecisionRefresh);
   expect(preferences(corrected)).toEqual(['spare-model','spare-model']);
   expect(corrected.decision_provider).toBe('second');
+});
+
+test('S11c2fix a late API2 Aggregate edit conflict cannot retarget the returned list', async ({page, context, panelDevice, decisionUpstreams, responseGates}) => {
+  const options = aggregateOptions(decisionUpstreams);
+  options.config.model_groups = ['A','B','C'].map(name => ({
+    id:'auto/' + name, name, policy:'priority', sources:['first/fixture-model','second/fixture-model']
+  }));
+  const {emp} = await panelDevice('aggregate', 2, options);
+  await emp.login(page);
+  const other = await secondTab(context, emp);
+  for (const tab of [page, other]) await openSettingsPanel(tab, 'Aggregate Routing');
+  const remove = (tab, name) => dialog(tab).getByRole('button', {name:new RegExp('^Remove .*' + name + '$')});
+  const row = remove(other, 'B').locator('../..');
+  await row.locator('[data-aggregate-edit]').click();
+  await dialog(other).locator('#aggregate_prefix').fill('stale edit');
+  await remove(page, 'A').click();
+  await expect(remove(page, 'A')).toHaveCount(0);
+  const post = await responseGates('/api/config', 'POST', other);
+  await savePanel(other);
+  expect((await post.arrived).response.status()).toBe(409);
+  await back(other);
+  await expect(remove(other, 'B')).toBeVisible();
+  const refresh = await responseGates('/api/config', 'GET', other);
+  post.release();
+  expect((await refresh.arrived).response.status()).toBe(200);
+  refresh.release();
+  await refresh.finished;
+  await browserTurn(other);
+  await expect(remove(other, 'A')).toHaveCount(0);
+  const deleting = other.waitForResponse(response => new URL(response.url()).pathname === '/api/config'
+    && response.request().method() === 'POST');
+  await remove(other, 'B').click();
+  expect((await deleting).status()).toBe(200);
+  expect((await emp.storedConfig()).model_groups.map(group => group.id)).toEqual(['auto/C']);
+  await expect(remove(other, 'B')).toHaveCount(0);
+});
+
+test('S11c2fix API2 Decision retries a model edit with the confirmed protocol', async ({page, context, panelDevice, decisionUpstreams}) => {
+  const {emp} = await panelDevice('decision', 2, decisionOptions(decisionUpstreams));
+  await emp.login(page);
+  const other = await secondTab(context, emp);
+  for (const tab of [page, other]) await openSettingsPanel(tab, 'Decision API');
+  const protocol = tab => dialog(tab).locator('#decision_api');
+  const model = tab => dialog(tab).locator('#decision_model');
+  await expect(model(other)).toBeEnabled();
+  await protocol(page).selectOption('openrouter');
+  await model(page).selectOption('fixture-model');
+  await savePanel(page);
+  await expect(dialog(page)).toHaveAccessibleName('Modules');
+  await model(other).selectOption('spare-model');
+  await savePanel(other);
+  await expect(dialog(other).locator('#modal_status')).toContainText('Configuration changed elsewhere');
+  await expect(protocol(other)).toHaveValue('openrouter');
+  await expect(model(other)).toHaveValue('spare-model');
+  await savePanel(other);
+  await expect(dialog(other)).toHaveAccessibleName('Modules');
+  expect((await emp.storedConfig()).providers[0].decision_api).toEqual({protocol:'openrouter', model:'spare-model'});
+});
+
+test('S11c2fix the image credit retry keeps the confirmed budget', async ({page, context, empFactory}) => {
+  const now = Math.floor(Date.now() / 1000);
+  const emp = await empFactory({config:{
+    providers:[{id:'openai-image-credit', name:'Image credit', base_url:'https://api.openai.com/v1',
+      auth_mode:'api_key', protocol:'responses', api_key:'fixture-key'}],
+    image_routing:{mode:'credit', credit:{provider:'openai-image-credit', model:'gpt-image-2.6-flare',
+      cycle_started_at:now-3600, expires_at:now+86400, budget_cents:1000, percent:95}}
+  }});
+  await emp.login(page);
+  const other = await secondTab(context, emp);
+  for (const tab of [page, other]) {
+    await tab.getByRole('button', {name:'Add service', exact:true}).click();
+    await dialog(tab).locator('[data-ui-action=openai-image-credit-choose]').click();
+  }
+  const budget = tab => dialog(tab).locator('#credit_connect_budget');
+  const expiry = dialog(other).locator('#credit_connect_expiry');
+  const newExpiry = await expiry.evaluate(input => {
+    const value = new Date(input.value + ':00Z');
+    value.setUTCDate(value.getUTCDate() + 1);
+    return value.toISOString().slice(0, 16);
+  });
+  await budget(page).fill('20');
+  await savePanel(page);
+  await expect(budget(page)).toHaveCount(0);
+  await expiry.fill(newExpiry);
+  await savePanel(other);
+  await expect(dialog(other).locator('#modal_status')).toContainText('Configuration changed elsewhere');
+  await expect(budget(other)).toHaveValue('20');
+  await expiry.fill(newExpiry);
+  const expiresAt = await expiry.evaluate(input => new Date(input.value).getTime() / 1000);
+  await savePanel(other);
+  await expect(expiry).toHaveCount(0);
+  expect((await emp.storedConfig()).image_routing.credit).toMatchObject({budget_cents:2000, expires_at:expiresAt});
+});
+
+test('S11c2fix an untouched API3 Decision form follows the refreshed default', async ({page, context, panelDevice, decisionUpstreams, responseGates}) => {
+  const options = decisionOptions(decisionUpstreams);
+  options.config.providers[1].decision_api.model = 'spare-model';
+  const {emp} = await panelDevice('decision', 3, options);
+  await emp.login(page);
+  const other = await secondTab(context, emp);
+  await openSettingsPanel(other, 'Decision API');
+  await dialog(other).locator('#decision_provider').selectOption('second');
+  await savePanel(other);
+  await expect(dialog(other)).toHaveAccessibleName('Modules');
+  const refresh = await responseGates('/api/config');
+  await openSettingsPanel(page, 'Decision API');
+  expect((await refresh.arrived).response.status()).toBe(200);
+  const provider = dialog(page).locator('#decision_provider');
+  await expect(provider).toHaveValue('first');
+  refresh.release();
+  await expect(provider).toHaveValue('second');
+  await expect(dialog(page).locator('#decision_model')).toHaveValue('spare-model');
+  await savePanel(page);
+  await expect(dialog(page)).toHaveAccessibleName('Modules');
+  expect((await emp.storedConfig()).decision_provider).toBe('second');
+});
+
+test('S11c2fix an earlier accounts read cannot replace a same-revision Native quota receipt', async ({page, emp, responseGates}) => {
+  await emp.login(page);
+  await expect.poll(() => page.evaluate(() => !quotaStateBusy)).toBe(true);
+  const before = await emp.json('/api/accounts'), id = before.native_account.id;
+  const held = await responseGates('/api/accounts', 'GET', page, {
+    ...before, native_account:{...before.native_account, quota:{updated_at:100}}
+  });
+  const reading = page.evaluate(() => refreshQuotaState());
+  expect((await held.arrived).response.status()).toBe(200);
+  await page.route('**/api/accounts/' + encodeURIComponent(id) + '/quota', route => route.fulfill({json:{
+    instance:before.instance, revision:before.revision, account:{...before.native_account, quota:{updated_at:200}}
+  }}), {times:1});
+  expect(await page.evaluate(id => refreshAccount(id), id)).toBe(true);
+  expect(await page.evaluate(() => state.native_account.quota.updated_at)).toBe(200);
+  held.release();
+  await reading;
+  expect(await page.evaluate(() => state.native_account.quota.updated_at)).toBe(200);
+});
+
+test('S11c2fix the import configuration read is ordered after the directory refresh', async ({page, empFactory, responseGates}) => {
+  const emp = await empFactory({catalog:[{slug:'gpt-fixture', display_name:'Fixture GPT', context_window:64000, visibility:'list', supported_in_api:true}]});
+  await emp.login(page);
+  const before = await emp.config();
+  const refresh = await responseGates('/api/catalog/refresh', 'POST');
+  const importing = page.evaluate(() => refreshImportedAccounts());
+  expect((await refresh.arrived).response.status()).toBe(200);
+  await page.route('**/api/config', route => route.fulfill({json:before}), {times:1});
+  await page.evaluate(() => refreshConfiguration());
+  const family = before.catalog_families.find(row => row.id === 'gpt-fixture');
+  expect(family).toBeDefined();
+  const after = {...before, catalog_families:before.catalog_families.map(row => row === family ? {...row, default_display_name:'Imported directory'} : row)};
+  const config = await responseGates('/api/config', 'GET', page, after);
+  refresh.release();
+  expect((await config.arrived).response.status()).toBe(200);
+  config.release();
+  await importing;
+  expect(await page.evaluate(() => state.catalog_families.find(row => row.id === 'gpt-fixture').default_display_name)).toBe('Imported directory');
 });

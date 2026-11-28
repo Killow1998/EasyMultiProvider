@@ -10,7 +10,7 @@ function usableContext(model) {
 }
 function canonicalDisplayName(value) { return String(value || '').replace(/^\[\s*(?:\d+(?:\.\d+)?(?:K|M)?|\?)\]\s+/, '').replace(/\s+\[\s*(?:\d+(?:\.\d+)?(?:K|M)?|\?)\]$/, ''); }
 
-function createCatalogDisplay({getState, $, tr, t, esc, api, notice, cloneState, persistState, refreshConfiguration, syncSavedCatalog, openModal, closeModal, activityIndicatorHtml, updateActivityDots, editModuleModel = () => false}) {
+function createCatalogDisplay({getState, $, tr, t, esc, api, notice, draftFor, refreshConfiguration, syncSavedCatalog, openModal, closeModal, activityIndicatorHtml, updateActivityDots, editModuleModel = () => false}) {
   function familyPresentationFor(family) {
     const state = getState();
     const fallback = state.catalog_families.find(item => item.id === family)?.presentation;
@@ -172,22 +172,22 @@ function createCatalogDisplay({getState, $, tr, t, esc, api, notice, cloneState,
   }
   function openCatalogDisplayEditor(button) {
     const family = button.dataset.id || '', sourceType = button.dataset.sourceType;
-    const records = getState().catalog_families.filter(item => item.id === family);
+    const config = draftFor(() => openCatalogDisplayEditor(button));
+    const records = config.snapshot.catalog_families.filter(item => item.id === family);
     const group = records.find(item => item.routes[0]?.source_type === sourceType) || records[0]; if (!group) return;
     if (editModuleModel(group.routes[0]?.source_type, family)) return;
     const presentation = familyPresentationFor(family);
     const routes = [...new Set(group.routes.flatMap(catalogSourceLabels))].join(' · ');
     openModal(tr("core.edit_model_display"), `<p><strong>${esc(group.default_display_name || group.display_name || family)}</strong><br><code>${esc(routes)}</code></p><label>${esc(tr("core.display_name"))}<input id="modal_catalog_alias" value="${esc(presentation.catalog_alias || '')}" placeholder="${esc(group.default_display_name || family)}"></label>`, tr("core.done"), async () => {
       const owner = $('modal_body').firstElementChild;
-      const candidate = cloneState();
-      const current = familyPresentationFor(family);
-      const presentation = {...current, catalog_alias:$('modal_catalog_alias').value.trim()};
-      if (group.routes[0].source_type === 'aggregate') candidate.catalog_presentations[family] = presentation;
+      const candidate = config.copy();
+      const updated = {...presentation, catalog_alias:$('modal_catalog_alias').value.trim()};
+      if (group.routes[0].source_type === 'aggregate') candidate.catalog_presentations[family] = updated;
       else {
-        candidate.catalog_family_presentations[family] = presentation;
+        candidate.catalog_family_presentations[family] = updated;
         for (const route of group.routes) delete candidate.catalog_presentations[route.id];
       }
-      await persistState(tr("core.model_display_saved"), candidate);
+      await config.save(tr("core.model_display_saved"), candidate);
       if (owner?.isConnected) closeModal();
     });
   }

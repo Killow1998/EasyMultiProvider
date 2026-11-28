@@ -251,15 +251,25 @@ test('editing the Decision projection cannot leak into another settings save', a
   await page.evaluate(async () => {
     const write = await window.panelFixture.write();
     const projection = write.providers ? write : await window.panelFixture.request('settings.read');
-    projection.providers.find(row => row.id === 'first').decision_api.model = 'unsaved-write-response';
+    projection.providers.find(row => row.id === projection.decision_provider).decision_api.model = 'unsaved-write-response';
     window.panelFixture.editProjection('unsaved-props');
-    const config = cloneState();
+    const draft = draftFor(), config = draft.copy();
     config.providers.find(row => row.id === 'second').name = 'Unrelated rename';
-    await persistState('', config);
+    await draft.save('', config);
   });
   const {providers} = await emp.storedConfig();
   expect(providers.find(row => row.id === 'second').name).toBe('Unrelated rename');
   expect(providers.find(row => row.id === 'first').decision_api.model).toBe('fixture-model');
+  expect(providers.find(row => row.id === 'second').decision_api.model).toBe('saved-model');
+});
+
+test('S11c2fix settings.read without a selection projects only default Decision settings', async ({page, emp}) => {
+  await emp.login(page);
+  await openPanel(page);
+  await expect(draft(page)).toBeVisible();
+  const projection = await page.evaluate(() => window.panelFixture.request('settings.read'));
+  expect(projection.decision_provider).toBe('first');
+  expect(projection.providers.filter(provider => Object.hasOwn(provider, 'decision_api')).map(provider => provider.id)).toEqual(['first']);
 });
 
 test.describe('Decision panel navigation and ESM status entries', () => {

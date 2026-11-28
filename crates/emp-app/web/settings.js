@@ -1,4 +1,4 @@
-function createSettings({getState, cloneState, persistState, openModal, api, notice, modules = null, $, esc, t, tr, quotaDisplay, help, contextHelp, openAppIcon, presentationOptions = () => '', collaborationHelp = () => ''}) {
+function createSettings({draftFor, openModal, api, notice, modules = null, $, esc, t, tr, quotaDisplay, help, contextHelp, openAppIcon, presentationOptions = () => '', collaborationHelp = () => ''}) {
   async function openDecisionConnection(back, current = () => true, signal) {
     if (modules?.configurable('gateway') !== false) return modules.openOptions('gateway', back);
     const data = await api('/api/decisions/connection', {signal});
@@ -12,6 +12,7 @@ function createSettings({getState, cloneState, persistState, openModal, api, not
       catch(error) { notice(error.message,true); }
     };
   }
+  let settingsDraft;
   function openSettings(section) {
     const categories = [
       ['general', 'models.settings_general', 'models.settings_general_help'],
@@ -24,7 +25,7 @@ function createSettings({getState, cloneState, persistState, openModal, api, not
       return;
     }
     const reopen = () => openSettings(section);
-    const state = getState();
+    const state = (settingsDraft = draftFor(reopen)).snapshot;
     const toggle = (id, enabled, label, description) => `<div class="setting-row"><div class="setting-title collaboration-title"><span id="setting-${id}-label">${esc(tr(label))}</span>${help(tr(description))}</div><button type="button" class="setting-switch" role="switch" aria-checked="${enabled}" aria-labelledby="setting-${id}-label" data-ui-action="setting-toggle" data-id="${id}"></button></div>`;
     const quotaChoice = `<div class="setting-row"><div class="setting-title" id="quota-display-label">${tr("models.quota_display")}</div><div class="quota-display-choice" role="group" aria-labelledby="quota-display-label">${['remaining','used'].map(mode => `<button type="button" class="secondary" data-ui-action="quota-display" data-mode="${mode}" aria-pressed="${quotaDisplay.mode() === mode}">${mode === 'remaining' ? tr("core.remaining") : tr("core.used")}</button>`).join('')}</div></div>`;
     const backgroundEnabled = typeof state.background_compaction === 'boolean' ? state.background_compaction : state.codex_context_settings?.background_enabled === true;
@@ -65,7 +66,7 @@ function createSettings({getState, cloneState, persistState, openModal, api, not
   async function toggleSetting(element) {
     if (element.disabled) return;
     const enabled = element.getAttribute('aria-checked') !== 'true';
-    const candidate = cloneState(), key = element.dataset.id;
+    const draft = settingsDraft, candidate = draft.copy(), key = element.dataset.id;
     if (key === 'subscription_search') candidate.subscription_search = {enabled, account_id:''};
     else if (key === 'auto_enable_on_start' || key === 'background_compaction') candidate[key] = enabled;
     else if (key === 'external_collaboration' && ['off','on'].includes(element.dataset.mode)) candidate[key] = element.dataset.mode;
@@ -73,10 +74,8 @@ function createSettings({getState, cloneState, persistState, openModal, api, not
     const controls = [...$('modal_body').querySelectorAll('[data-ui-action="setting-toggle"]')].map(button => ({button,disabled:button.disabled}));
     controls.forEach(({button}) => button.disabled = true);
     try {
-      await persistState(tr("models.settings_saved"), candidate);
-      if (key === 'external_collaboration' && element.isConnected) {
-        controls.filter(({button}) => button.dataset.id === key).forEach(({button}) => button.setAttribute('aria-pressed', String(button.dataset.mode === candidate[key])));
-      } else element.setAttribute('aria-checked', String(enabled));
+      await draft.save(tr("models.settings_saved"), candidate);
+      if (element.isConnected) openSettings($('modal_body').firstElementChild.dataset.settingsSection);
     } catch (error) { if (element.isConnected) $('modal_status').textContent = error.message; }
     finally { controls.forEach(({button,disabled}) => button.disabled = disabled); }
   }

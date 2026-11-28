@@ -42,7 +42,7 @@ function applySubscriptionPreferences(candidate, source) {
   return candidate;
 }
 
-function createSubscriptionSettings({getState,cloneState,$,tr,esc,api,services,persistState,closeModal,notice,help,contextHelp,compactNumber,compactContext,canonicalDisplayName,modelSort,uiIcon}) {
+function createSubscriptionSettings({draftFor,$,tr,esc,api,services,closeModal,notice,help,contextHelp,compactNumber,compactContext,canonicalDisplayName,modelSort,uiIcon}) {
   let editor=null;
   function stop(){editor?.controller.abort();editor=null;}
   function current(candidate){return editor===candidate&&!$('modal_backdrop').classList.contains('hidden');}
@@ -66,7 +66,7 @@ function createSubscriptionSettings({getState,cloneState,$,tr,esc,api,services,p
     const list=$('subscription_model_list'),input=list.querySelector(`[data-context-index="${index}"]`);
     if(!input.checkValidity()){input.reportValidity();return;}
     capture(editor);editor.syncModels.add(model.id);
-    const state=getState(),targets=(state.accounts||[]).filter(a=>a.id!==editor.account.id).length+(!editor.native&&state.native_account?1:0);
+    const state=editor.config.snapshot,targets=(state.accounts||[]).filter(a=>a.id!==editor.account.id).length+(!editor.native&&state.native_account?1:0);
     const button=list.querySelector(`[data-shadow-subscription-sync="${index}"]`);
     button.dataset.icon='check';button.title=button.ariaLabel=tr("models.sync_to_other_subscriptions_when_saving", {targets:targets});
   }
@@ -120,10 +120,10 @@ function createSubscriptionSettings({getState,cloneState,$,tr,esc,api,services,p
     if(refresh&&result)$('modal_status').textContent=tr("models.model_list_refreshed");
   }
   function open(id,navigation={}){
-    const state=getState(),account=state.native_account?.id===id?state.native_account:(state.accounts||[]).find(a=>a.id===id);if(!account)return;
+    const config=draftFor(()=>open(id,navigation)),state=config.snapshot,account=state.native_account?.id===id?state.native_account:(state.accounts||[]).find(a=>a.id===id);if(!account)return;
     if(account.duplicate&&account.duplicate_of==='当前 Codex 登录')return notice(tr("models.adjust_model_visibility_from_the_native_account"),true);
     const native=account.native===true;
-    const candidate={account,native,models:native?(state.subscription_models||[]):[],hidden:new Set(account.hidden_models||[]),windows:{...(account.model_context_windows||{})},syncModels:new Set(),controller:new AbortController()};
+    const candidate={config,account,native,models:native?(state.subscription_models||[]):[],hidden:new Set(account.hidden_models||[]),windows:{...(account.model_context_windows||{})},syncModels:new Set(),controller:new AbortController()};
     candidate.sources=[account,...subscriptionPeers(state,id,candidate.native)].map(source=>({label:source.native?'Native':source.name||tr("models.imported_settings"),hidden:new Set(source.hidden_models||[]),windows:source.model_context_windows||{}}));
     candidate.resolved=new Set();
     const body=`<div class="toolbar"><button id="subscription_model_refresh" type="button" class="secondary" data-icon="refresh">${tr("models.refresh_model_list")}</button></div>
@@ -135,8 +135,8 @@ function createSubscriptionSettings({getState,cloneState,$,tr,esc,api,services,p
         if(!input.checkValidity()){input.reportValidity();throw new Error(tr("models.context_must_be_a_positive_integer_within_the_catalog"));}
       }
       capture(candidate);const windows=Object.fromEntries(Object.entries(candidate.windows).map(([model,value])=>[model,Number(value)]));
-      const config=applySubscriptionPreferences(cloneState(),{id,native:candidate.native,hidden:candidate.hidden,windows,syncModels:candidate.syncModels});
-      await persistState(tr("models.account_saved"),config);if(current(candidate))closeModal();
+      const updated=applySubscriptionPreferences(config.copy(),{id,native:candidate.native,hidden:candidate.hidden,windows,syncModels:candidate.syncModels});
+      await config.save(tr("models.account_saved"),updated);if(current(candidate))closeModal();
     },navigation);
     editor=candidate;
     $('modal_submit').disabled=true;

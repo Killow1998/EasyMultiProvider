@@ -160,19 +160,35 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
     const factory = await load(row);
     if (!owner.isConnected || !current(row)) return;
     const active = () => owner.isConnected && current(row);
-    let aeroConfig;
-    let aggregateConfig;
-    if (row.id === 'aero') {
-      aeroConfig = await readPanelConfiguration(reads.signal);
-      if (!active()) return;
-    }
-    if (row.id === 'aggregate') {
-      aggregateConfig = await refreshPanelSettings(reads.signal);
-      if (!active()) return;
-    }
+    const aggregate = row.id === 'aggregate';
+    const decision = row.id === 'decision', wholeConfig = aggregate || decision;
+    const decisionFields = new Map();
+    let decisionProviderEdited = false;
+    let aeroConfig, config, renderConfig, editId;
+    if (row.id === 'aero') aeroConfig = await readPanelConfiguration(reads.signal);
+    if (aggregate) await refreshPanelSettings(reads.signal);
+    if (!active()) return;
+    const renderFresh = callback => {
+      renderConfig = wholeConfig ? draftFor() : undefined;
+      try { return callback(); }
+      finally { renderConfig = undefined; }
+    };
     for (const type of ['click', 'input', 'change']) {
       owner.addEventListener(type, event => {
         if (!active()) event.stopImmediatePropagation();
+        else if (aggregate && type === 'click') {
+          const index = event.target.closest('[data-aggregate-edit]')?.dataset.aggregateEdit;
+          if (index !== undefined) editId = config.snapshot.model_groups[index].id;
+        } else if (decision && type === 'change') {
+          const field = event.target.id;
+          if (field === 'decision_provider') decisionProviderEdited = true;
+          else if (['decision_api', 'decision_model', 'decision_custom_model'].includes(field)) {
+            const id = owner.querySelector('#decision_provider').value;
+            const fields = decisionFields.get(id) ?? new Set();
+            fields.add(field === 'decision_api' ? 'protocol' : 'model');
+            decisionFields.set(id, fields);
+          }
+        }
       }, true);
     }
     let returning = false;
@@ -180,7 +196,7 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
       if (!current(row)) return (back || closeModal)();
       if (!owner.isConnected) resetReads();
       returning = true;
-      try { return callback(...args); }
+      try { return renderFresh(() => callback(...args)); }
       finally { returning = false; }
     };
     const guarded = new WeakSet();
@@ -203,10 +219,26 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
     const panelContext = {
       api:(path, options) => active() ? api(path, row.id === 'gateway' && !options?.method || path === '/api/decisions/models'
         ? {...options, signal:reads.signal} : options) : Promise.reject(new DOMException('Panel closed', 'AbortError')),
-      notice, getState:() => aeroConfig ?? aggregateConfig ?? state, cloneState, persistState, $:element, esc, tr, help:shadowHelp, modelName:modelDisplayName,
-      openModal:(...args) => {
+      notice, getState:() => aeroConfig ?? (renderConfig ?? config)?.snapshot ?? state,
+      cloneState:() => config.copy(), $:element, esc, tr, help:shadowHelp, modelName:modelDisplayName,
+      openModal:(title, body, label, submit, service, navigation) => {
         if (current(row) && (owner.isConnected || returning)) {
-          show(owner, ...args);
+          config = renderConfig ?? config;
+          if (aggregate && submit) {
+            const leaveEdit = navigation.back;
+            navigation = {...navigation, back:() => {
+              renderFresh(leaveEdit);
+              const rendered = owner.firstElementChild, {instance, revision} = config.snapshot;
+              void refreshPanelSettings(reads.signal).then(snapshot => {
+                if (active() && rendered.isConnected && (snapshot.instance !== instance || snapshot.revision !== revision)) {
+                  renderFresh(leaveEdit);
+                }
+              }).catch(error => {
+                if (active() && rendered.isConnected) $('modal_status').textContent = error.message;
+              });
+            }};
+          } else if (aggregate) editId = undefined;
+          show(owner, title, body, label, submit, service, navigation);
           if (aeroConfig !== state && owner.updateAeroConfiguration) queueMicrotask(owner.updateAeroConfiguration);
         }
       },
@@ -224,30 +256,47 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
         const {id, ...value} = changed ?? previous.find(profile => !next.some(after => after.id === profile.id)) ?? {};
         if (!id) { notice(message); return; }
         reads.signal.throwIfAborted();
-        const receipt = await writePanelSettings(api, row, {id, value:changed ? value : null});
-        applyPanelWrite(receipt, active() ? message : undefined);
-        return receipt;
+        const stamp = await writePanelSettings(row, {id, value:changed ? value : null});
+        applyPanelWrite(stamp, active() ? message : undefined);
+        return stamp.snapshot;
       };
     }
-    if (aggregateConfig) {
-      panelContext.cloneState = () => structuredClone(aggregateConfig);
+    if (wholeConfig) {
       panelContext.persistState = async (message, candidate) => {
-        const rendered = owner.firstElementChild;
-        const before = aggregateConfig.model_groups ?? [];
-        const byId = new Map(candidate.model_groups.map(group => [group.id, group]));
-        const groups = before.flatMap(({id}) => {
-          const group = byId.get(id);
-          byId.delete(id);
-          return group ? [group] : [];
-        });
-        await persistState(message, {...aggregateConfig, model_groups:[...groups, ...byId.values()]}, conflict => {
-          aggregateConfig = state;
-          if (active() && rendered.isConnected) {
-            panel.open(back);
-            $('modal_status').textContent = conflict;
+        const rendered = owner.firstElementChild, draft = config;
+        const visible = () => active() && rendered.isConnected;
+        const editing = aggregate && Boolean(owner.querySelector('#aggregate_sources'));
+        const id = editId;
+        if (aggregate) {
+          const changes = new Map(candidate.model_groups.map(group => [group.id, group]));
+          const groups = (draft.snapshot.model_groups ?? []).flatMap(group => {
+            const updated = changes.get(group.id);
+            changes.delete(group.id);
+            return updated ? [updated] : [];
+          });
+          candidate.model_groups = [...groups, ...changes.values()];
+        }
+        await draft.save(message, candidate, {current:visible, reopen:() => {
+          renderFresh(() => {
+            if (!decision) return panel.open(back);
+            const snapshot = renderConfig.snapshot;
+            const providerId = decisionProviderEdited ? candidate.decision_provider : snapshot.decision_provider;
+            const fields = decisionFields.get(providerId);
+            const saved = snapshot.providers.find(provider => provider.id === providerId)?.decision_api;
+            const submitted = candidate.providers.find(provider => provider.id === providerId)?.decision_api;
+            const selections = new Map();
+            if (submitted && fields) selections.set(providerId, saved ? {
+              ...saved, ...Object.fromEntries([...fields].map(field => [field, submitted[field]]))
+            } : submitted);
+            panel.open(back, {providerId, selections});
+          });
+          if (editing) {
+            const index = (config.snapshot.model_groups ?? []).findIndex(group => group.id === id);
+            const selector = id ? `[data-aggregate-edit="${index}"]` : '[data-aggregate-add]';
+            owner.querySelector(selector)?.click();
           }
-        });
-        aggregateConfig = state;
+        }});
+        if (aggregate && visible()) renderFresh(() => panel.open(back));
       };
     }
     const panel = factory(panelContext);
@@ -258,7 +307,7 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
       }
     };
     if (modelId !== undefined) panel.editProfile(modelId);
-    else return panel.open(back);
+    else return renderFresh(() => panel.open(back));
   }
 
   return {open, hasBackground, startBackground, stopBackground};

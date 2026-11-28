@@ -41,7 +41,7 @@ export function mount(root, context) {
   window.panelFixture = {
     request:context.request,
     write,
-    editProjection(model) { settings.providers[0].decision_api.model = model; },
+    editProjection(model) { settings.providers.find(provider => provider.id === settings.decision_provider).decision_api.model = model; },
     navigate() {
       const data = {draft:{model:draft.value}};
       const navigation = context.request('navigation.open', {destination:'services.add', data});

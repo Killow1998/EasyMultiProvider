@@ -10,25 +10,18 @@ export function mount(root, context) {
   const element = id => body.querySelector('#' + id);
   const {signal, request} = context;
   const catalogs = new Map();
-  let settings, copy, language, selected, activeRead, selections = new Map();
+  let settings, copy, language, selected, selectedDraft, activeRead, selections = new Map();
   const tr = (key, values = {}) => (copy[key]?.[language === 'en' ? 1 : 0] ?? key)
     .replace(/\{([^{}]+)\}/g, (entry, name) => values[name] ?? entry);
   const help = key => `<details><summary aria-label="${escapeHtml(tr(key))}">?</summary><p>${escapeHtml(tr(key))}</p></details>`;
   const provider = () => settings.providers.find(provider => provider.id === selected);
-  const preference = () => selections.get(selected) ?? provider()?.decision_api ?? {
-    protocol:({'api.openai.com':'openai', 'api.typesafe.ai':'systemone'})[new URL(provider().base_url).hostname] ?? 'openrouter',
-    model:''
+  const preference = () => {
+    const service = provider();
+    if (!service) return;
+    const protocol = ({'api.openai.com':'openai', 'api.typesafe.ai':'systemone'})[new URL(service.base_url).hostname] ?? 'openrouter';
+    return {protocol, model:'', ...service.decision_api, ...selections.get(selected)};
   };
-  const formReady = () => !element('decision_model').disabled;
-
-  function remember() {
-    if (!provider() || !formReady()) return;
-    const model = element('decision_model').value;
-    selections.set(selected, {
-      protocol:element('decision_api').value,
-      model:model === '@custom' ? element('decision_custom_model').value.trim() : model
-    });
-  }
+  const edit = patch => selections.set(selected, {...selections.get(selected), ...patch});
 
   function view(disabled) {
     emit('view', {title:tr('core.decision_models'), submitLabel:tr('save_display'), disabled});
@@ -102,43 +95,43 @@ export function mount(root, context) {
     const selector = element('decision_provider');
     selector.value = selected;
     selector.onchange = () => {
-      remember();
-      selected = selector.value;
+      selectedDraft = selector.value;
       emit('status', '');
-      emit('settings-select', selected);
-      void fill();
+      emit('settings-select', selectedDraft);
     };
     element('decision_api').onchange = () => {
-      selections.set(selected, {protocol:element('decision_api').value, model:''});
+      edit({protocol:element('decision_api').value});
       emit('status', '');
       void fill();
     };
-    element('decision_model').onchange = () => { element('decision_custom_row').hidden = element('decision_model').value !== '@custom'; };
-    element('decision_refresh').onclick = () => { remember(); void fill(true); };
+    element('decision_model').onchange = () => {
+      const model = element('decision_model').value;
+      element('decision_custom_row').hidden = model !== '@custom';
+      edit({model:model === '@custom' ? element('decision_custom_model').value.trim() : model});
+    };
+    element('decision_custom_model').oninput = () => edit({model:element('decision_custom_model').value.trim()});
+    element('decision_refresh').onclick = () => void fill(true);
     const navigate = async destination => {
-      remember();
       const owner = element('decision_settings');
       const id = selected;
       try {
-        await request('navigation.open', {destination, data:{draft:{selected, selections}, presets:['openai','openrouter']}});
+        await request('navigation.open', {destination, data:{draft:{selected:selectedDraft, selections}, presets:['openai','openrouter']}});
       } catch (error) {
         if (owner.isConnected && id === selected && !signal.aborted) emit('status', error.message);
       }
     };
     body.querySelector('[data-decision-gateway]').onclick = () => navigate('decision.connection');
     body.querySelector('[data-decision-add-service]').onclick = () => navigate('services.add');
-    emit('settings-select', selected);
     void fill();
   }
 
   root.addEventListener('emp-panel-settings-saved', ({detail:{id,value}}) => {
     settings.decision_provider = id;
-    if (id) selections.set(id, value);
+    if (id) settings.providers = settings.providers.map(service => service.id === id ? {...service, decision_api:value} : service);
   }, {signal});
   root.addEventListener('emp-panel-submit', event => {
     const owner = element('decision_settings'), id = selected;
-    remember();
-    const value = id ? selections.get(id) : null;
+    const value = id ? preference() : null;
     event.detail.waitUntil((async () => {
       if (id && !provider()) throw new Error(tr('core.decision_service_required'));
       if (id && !value?.model) throw new Error(tr('core.decision_model_required'));
@@ -156,20 +149,30 @@ export function mount(root, context) {
   }, {signal});
 
   const summaries = ({providers}) => JSON.stringify(providers.map(({id,name,base_url}) => [id,name,base_url]));
-  emit('settings-select');
   emit('settings-refresh');
   return {
     update(props) {
-      const first = !settings;
+      const first = !settings, previous = selected, choice = first ? undefined : preference();
       const rerender = first || language !== props.language || summaries(settings) !== summaries(props.settings);
-      if (rerender && !first) remember();
       ({settings, copy, language} = props);
       if (first) {
         selections = props.draft?.selections ?? selections;
-        selected = settings.providers.some(provider => provider.id === props.serviceId)
-          ? props.serviceId : props.draft?.selected ?? settings.decision_provider ?? '';
+        selectedDraft = settings.providers.some(provider => provider.id === props.serviceId)
+          ? props.serviceId : props.draft?.selected;
+        if (selectedDraft !== undefined) {
+          emit('settings-select', selectedDraft);
+          return;
+        }
       }
-      if (rerender) render();
+      selected = selectedDraft ?? settings.decision_provider ?? '';
+      if (rerender || !element('decision_settings')) render();
+      else {
+        const next = preference();
+        if (previous !== selected || choice?.protocol !== next?.protocol || choice?.model !== next?.model) {
+          element('decision_provider').value = selected;
+          void fill();
+        }
+      }
     },
     dispose() { activeRead?.abort(); }
   };

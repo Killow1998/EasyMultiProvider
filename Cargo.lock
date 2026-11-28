@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "emp-mod-decision-api3"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "emp-mod-decision",
  "emp-modules",

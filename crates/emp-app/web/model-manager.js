@@ -1,9 +1,9 @@
-function createProviderModelManager({getState,cloneState,$,tr,esc,api,persistState,openModal,notice,modelSort,compactContext,capabilitySummary,uiIcon,testModel,createEditor,isPreview}) {
+function createProviderModelManager({getState,draftFor,$,tr,esc,api,openModal,notice,modelSort,compactContext,capabilitySummary,uiIcon,testModel,createEditor,isPreview}) {
   let active=null, editor=null;
   function stop(){active?.controller.abort();active=null;editor?.stop();editor=null;}
   function current(view){return active===view && $('shadow_model_manager')===view.node;}
-  function rows(view){
-    const configured=(getState().models||[]).filter(model=>model.provider===view.id);
+  function rows(view,state=view.config.snapshot){
+    const configured=(state.models||[]).filter(model=>model.provider===view.id);
     const combined=new Map(view.models.map(model=>[model.upstream_id,model]));
     for(const model of configured){
       const listed=combined.get(model.upstream_id);
@@ -25,6 +25,7 @@ function createProviderModelManager({getState,cloneState,$,tr,esc,api,persistSta
   }
   function render(view){
     if(!current(view))return;
+    view.config=draftFor(()=>render(view));
     const query=view.query.toLowerCase().trim(), all=rows(view), visible=all.filter(model=>((model.display_name||'')+' '+model.upstream_id).toLowerCase().includes(query));
     $('shadow_model_count').textContent=tr("models.visible_matches", {count:all.filter(model=>model.enabled).length, count2:all.length, count3:visible.length});
     $('shadow_managed_models').innerHTML=visible.map(model=>`<div class="shadow-managed-model ${model.enabled?'':'is-hidden'}" data-managed-model="${esc(model.upstream_id)}" data-visible="${model.enabled}">
@@ -49,12 +50,14 @@ function createProviderModelManager({getState,cloneState,$,tr,esc,api,persistSta
       if(action==='test'){if(isPreview()){notice(tr("models.the_shadow_page_does_not_send_real_model_requests"));return;}const route=(getState().models||[]).find(item=>item.provider===id&&item.upstream_id===model.upstream_id);if(!route){notice(tr("models.add_the_model_before_testing_its_connection"),true);return;}return testModel(route.id);}
       if(action==='edit')return edit(view,model);
       control.disabled=true;
+      const config=view.config,visible=()=>current(view)&&view.config===config;
       try{
-        const candidate=cloneState();let saved=candidate.models.find(item=>item.provider===id&&item.upstream_id===model.upstream_id);
+        const candidate=config.copy(),saved=candidate.models.find(item=>item.provider===id&&item.upstream_id===model.upstream_id);
         if(saved)saved.enabled=!model.enabled;
         else candidate.models.push({...model,id:id+'/'+model.upstream_id,provider:id,enabled:true});
-        await persistState('',candidate);render(view);
-      }catch(error){if(current(view))$('modal_status').textContent=error.message;}
+        await config.save('',candidate,{current:visible});
+        if(visible())render(view);
+      }catch(error){if(visible())$('modal_status').textContent=error.message;}
       finally{if(control.isConnected)control.disabled=false;}
     };
     await load(view);
@@ -70,10 +73,15 @@ function createProviderModelManager({getState,cloneState,$,tr,esc,api,persistSta
   }
   function edit(view,model){
     const id=view.id, query=view.query, route=model ? model.id||id+'/'+model.upstream_id : '';
-    const existing=model&&(getState().models||[]).some(item=>item.id===route);
-    const draft=model ? {...model,id:route,provider:id,enabled:Boolean(existing && model.enabled)} : null;
     const back=()=>open(id,query,view.navigation);
-    const instance=createEditor({getState:()=>draft?{...getState(),models:existing?getState().models.map(item=>item.id===route?draft:item):[...getState().models,draft]}:getState(),closeModal:back});
+    const instance=createEditor({getState:()=>{
+      const state=getState();
+      const selected=model&&rows(view,state).find(item=>item.upstream_id===model.upstream_id);
+      if(!selected)return state;
+      const draft={...selected,id:route,provider:id};
+      const existing=state.models.some(item=>item.id===route);
+      return {...state,models:existing?state.models.map(item=>item.id===route?draft:item):[...state.models,draft]};
+    },closeModal:back});
     instance.open(route,id,{back});editor=instance;
     $('modal_model_provider').disabled=true;
   }
