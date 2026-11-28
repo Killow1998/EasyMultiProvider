@@ -1031,9 +1031,11 @@ const {open:openQuotaHistory} = quotaHistory;
 
 async function refreshImportedAccounts() {
   accountDetails.reset();
+  const refreshed = api('/api/catalog/refresh', {method:'POST', body:'{}'});
+  await refreshed.catch(() => {});
   state = await api('/api/config');
-  await api('/api/catalog/refresh', {method:'POST', body:'{}'});
   fill(); await loadIntegration();
+  await refreshed;
 }
 const codexAccountImport = createCodexAccountImport({$, tr, api, openModal, closeModal, notice, modalReturn,
   onSaved:async () => {
