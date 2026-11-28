@@ -149,9 +149,12 @@ function createCatalogDisplay({getState, $, tr, t, esc, api, notice, cloneState,
     const entries = new Map(state.catalog_models.map(model => [model.id, model]));
     const query = $('catalog_display_search').value.trim().toLowerCase();
     const matching = all.filter(model => !query || `${model.id} ${model.default_display_name} ${model.display_name} ${model.routes.map(route => `${route.id} ${entries.get(route.id)?.display_name || ''}`).join(' ')}`.toLowerCase().includes(query));
-    const order = new Map(all.filter(model => model.routes[0]?.source_type !== 'aggregate').map((model, index) => [model.id, index]));
-    const familyOrder = model => order.get(entries.get(model.routes[0]?.id)?.family_id || model.id) ?? all.length;
-    const visible = matching.toSorted((left, right) => familyOrder(left) - familyOrder(right) || Number(left.routes[0]?.source_type === 'aggregate') - Number(right.routes[0]?.source_type === 'aggregate'));
+    const isAggregate = model => model.routes[0]?.source_type === 'aggregate';
+    const position = new Map(all.map((model, index) => [model, index]));
+    const familyStart = new Map();
+    all.forEach((model, index) => { if (!isAggregate(model) && !familyStart.has(model.id)) familyStart.set(model.id, index); });
+    const ownPositionOrFamilyStart = model => isAggregate(model) ? familyStart.get(entries.get(model.routes[0]?.id)?.family_id || model.id) ?? all.length : position.get(model);
+    const visible = matching.toSorted((left, right) => ownPositionOrFamilyStart(left) - ownPositionOrFamilyStart(right) || Number(isAggregate(left)) - Number(isAggregate(right)));
     if (!all.length) { $('catalog_display_models').innerHTML = `<p class="muted">${esc(t('no_models'))}</p>`; return; }
     if (!visible.length) { $('catalog_display_models').innerHTML = `<p class="muted">${esc(t('no_matches'))}</p>`; return; }
     $('catalog_display_models').innerHTML = visible.map(model => {
@@ -167,7 +170,8 @@ function createCatalogDisplay({getState, $, tr, t, esc, api, notice, cloneState,
     }).join('');
     updateActivityDots();
   }
-  function openCatalogDisplayEditor(family, sourceType) {
+  function openCatalogDisplayEditor(button) {
+    const family = button.dataset.id || '', sourceType = button.dataset.sourceType;
     const records = getState().catalog_families.filter(item => item.id === family);
     const group = records.find(item => item.routes[0]?.source_type === sourceType) || records[0]; if (!group) return;
     if (editModuleModel(group.routes[0]?.source_type, family)) return;
