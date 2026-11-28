@@ -98,10 +98,19 @@ pub fn keep_listed_sources(config: &Value, full: &Value, public: &mut Value) {
             .filter(|row| family_id(row) == text(&family, "id"))
             .cloned()
             .collect();
-        catalog_families(config, &members)
+        let mut rebuilt = catalog_families(config, &members)
             .into_iter()
             .next()
-            .unwrap_or(family)
+            .unwrap_or_else(|| family.clone());
+        for route in rebuilt["routes"].as_array_mut().into_iter().flatten() {
+            let shown = array(&family, "routes")
+                .iter()
+                .find(|old| old["id"] == route["id"] && old["source_type"] == route["source_type"]);
+            if let Some(shown) = shown {
+                *route = shown.clone();
+            }
+        }
+        rebuilt
     })
     .collect::<Vec<_>>();
     public["catalog_models"] = json!(models);
@@ -445,11 +454,11 @@ mod tests {
             spare.clone(),
             private.clone(),
             row("aero/pair", "aero", "aero/pair", 8000),
+            row("aero/demo", "aero", "demo", 8000),
         ];
-        let mut aero = catalog_families(&config, &shown_models[2..]);
-        aero[0]["routes"][0]["sources"] = json!(["spare/demo"]);
-        let mut shown_families = catalog_families(&config, &shown_models[..2]);
-        shown_families.extend(aero);
+        let mut shown_families = catalog_families(&config, &shown_models);
+        shown_families[0]["routes"][1]["sources"] = json!(["shared/demo"]);
+        shown_families[2]["routes"][0]["sources"] = json!(["spare/demo"]);
         let mut public = json!({"catalog_models":shown_models, "catalog_families":shown_families});
         keep_listed_sources(&config, &full, &mut public);
         let ids = |rows: &Value| {
@@ -465,7 +474,8 @@ mod tests {
                 json!("shared/demo"),
                 json!("spare/demo"),
                 json!("local/demo"),
-                json!("aero/pair")
+                json!("aero/pair"),
+                json!("aero/demo")
             ]
         );
         assert_eq!(public["catalog_models"][2]["source_type"], "account");
@@ -476,8 +486,13 @@ mod tests {
         let demo = &public["catalog_families"][0];
         assert_eq!(
             ids(&demo["routes"]),
-            [json!("shared/demo"), json!("spare/demo")]
+            [
+                json!("shared/demo"),
+                json!("spare/demo"),
+                json!("aero/demo")
+            ]
         );
+        assert_eq!(demo["routes"][2]["sources"], json!(["shared/demo"]));
         assert_eq!(demo["context_window"], 128000);
         assert_eq!(
             public["catalog_families"][2]["routes"][0]["sources"],

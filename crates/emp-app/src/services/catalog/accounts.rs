@@ -126,25 +126,32 @@ pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), (
     }) {
         return Err(());
     }
-    let expiry = routes.expires_at;
     let path = generated_catalog_path(state);
     let published = publication
         .commit(&path, catalog, routes, current.published(), None)
         .map_err(|_| ())?;
     drop(current);
     let count = match published {
-        Some((count, changed)) => {
+        Committed::Written(count, changed) => {
             if changed {
                 crate::services::runtime::mark_active_pending(state, "EMP model catalog changed");
             }
             count
         }
-        None if expiry.is_some_and(|at| at as f64 <= state.lifecycle.test_hooks.catalog_now()) => {
-            return refresh_catalog(state);
-        }
-        None => read_catalog(&path).as_ref().map_or(0, model_count),
+        Committed::Expired => return refresh_catalog(state),
+        Committed::Superseded => read_catalog(&path).as_ref().map_or(0, model_count),
     };
     Ok((path, count))
+}
+
+/// Outcome of [`CatalogPublication::commit`].
+pub(super) enum Committed {
+    /// Written with its model count and whether the file changed.
+    Written(usize, bool),
+    /// A publication with a newer ticket already reached disk.
+    Superseded,
+    /// A grant in the projection expired; the caller re-projects.
+    Expired,
 }
 
 pub(super) struct CatalogPublication<'a> {
@@ -172,13 +179,13 @@ impl<'a> CatalogPublication<'a> {
         routes: crate::modules::catalog_hook::CatalogDelta,
         config: &Arc<Value>,
         selection: Option<(&mut ConfigurationEdit<'_>, &Value, &Value)>,
-    ) -> Result<Option<(usize, bool)>, DiscoveryError> {
+    ) -> Result<Committed, DiscoveryError> {
         let Some(slot) = self.refresh.publication_slot(self.ticket) else {
-            return Ok(None);
+            return Ok(Committed::Superseded);
         };
         if routes.expired(self.state) {
             request_refresh(self.state, false);
-            return Ok(None);
+            return Ok(Committed::Expired);
         }
         let write = |catalog: &Value| write_catalog_json(path, catalog);
         let (result, config) = if let Some((edit, baseline, selection)) = selection {
@@ -214,7 +221,7 @@ impl<'a> CatalogPublication<'a> {
             }));
         }
         slot.succeeded(expires_at);
-        Ok(Some(result))
+        Ok(Committed::Written(result.0, result.1))
     }
 }
 
