@@ -85,11 +85,62 @@ fn settings_save_rejects_invalid_state_and_preserves_credentials_across_restart(
         root.join("codex/auth.json"),
     )
     .expect("restart");
-    assert_eq!(
-        parsed_body(&request(&restarted, "/api/config", &[&cookie])),
-        actual[4]["payload"]
-    );
+    let mut reopened = parsed_body(&request(&restarted, "/api/config", &[&cookie]));
+    let mut committed = actual[4]["payload"].clone();
+    let metadata = |config: &mut Value| {
+        let config = config.as_object_mut().unwrap();
+        (
+            config.remove("instance").unwrap(),
+            config.remove("revision").unwrap(),
+        )
+    };
+    let (reopened_instance, reopened_revision) = metadata(&mut reopened);
+    assert_ne!(reopened_instance, metadata(&mut committed).0);
+    assert_eq!(reopened_revision, 0);
+    assert_eq!(reopened, committed);
     restarted.shutdown().expect("shutdown restarted");
+}
+
+#[test]
+fn configuration_revisions_follow_commits_and_match_the_returned_content() {
+    let (_directory, server) = test_server();
+    let session = session_header(&server);
+    let read = |path| parsed_body(&request(&server, path, &[&session]));
+    let first = read("/api/config");
+    let start = std::sync::Barrier::new(3);
+    let save = |enabled| {
+        let mut body = first.clone();
+        body["auto_enable_on_start"] = json!(enabled);
+        let body = serde_json::to_vec(&body).unwrap();
+        start.wait();
+        let wire = post(&server, "/api/config", &body, &[&session]);
+        assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+        let saved = parsed_body(&wire);
+        assert_eq!(saved["auto_enable_on_start"], enabled);
+        saved
+    };
+    let saves = std::thread::scope(|scope| {
+        let enabled = scope.spawn(|| save(true));
+        let disabled = scope.spawn(|| save(false));
+        start.wait();
+        [enabled.join().unwrap(), disabled.join().unwrap()]
+    });
+    let revision = |config: &Value| config["revision"].as_u64().unwrap();
+    let mut saves = saves;
+    saves.sort_by_key(revision);
+    assert_eq!(revision(&saves[0]), revision(&first) + 1);
+    assert_eq!(revision(&saves[1]), revision(&first) + 2);
+    let current = read("/api/config");
+    assert_eq!(
+        current["auto_enable_on_start"],
+        saves[1]["auto_enable_on_start"]
+    );
+    for snapshot in [&saves[0], &saves[1], &current, &read("/api/accounts")] {
+        assert_eq!(snapshot["instance"], first["instance"]);
+    }
+    assert_eq!(revision(&current), revision(&saves[1]));
+    assert_eq!(revision(&read("/api/accounts")), revision(&current));
+    server.shutdown().unwrap();
 }
 
 #[test]

@@ -5,6 +5,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
+use tokio::io::AsyncReadExt;
 
 const NATIVE: [&str; 3] = [
     "/api/native/login/start",
@@ -731,6 +732,19 @@ fn submitted_login_survives_disconnect_and_completion_is_applied_once() {
             let progress = fixture.post(status, b"{}", 200).await;
             assert!(progress.get("account_id").is_none());
             let claim = json!({"attempt_id":pending["attempt_id"]}).to_string();
+            let mut interrupted = TcpStream::connect(address).await.unwrap();
+            interrupted
+                .write_all(&json_request(
+                    fixture.port(),
+                    status,
+                    &[&fixture.session()],
+                    claim.as_bytes(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(interrupted.read_u8().await.unwrap(), b'H');
+            interrupted.set_zero_linger().unwrap();
+            drop(interrupted);
             let done = fixture.post(status, claim.as_bytes(), 200).await;
             assert_eq!(done["status"], "completed");
             assert_eq!(done["restart_required"], !importing);
@@ -738,6 +752,12 @@ fn submitted_login_survives_disconnect_and_completion_is_applied_once() {
                 assert_eq!(done["account_id"], id.as_str());
             }
             assert_eq!(fixture.post(status, b"{}", 200).await, progress);
+            assert_eq!(fixture.post(status, claim.as_bytes(), 200).await, done);
+            let confirm = json!({"attempt_id":pending["attempt_id"],"confirm":true}).to_string();
+            assert_eq!(
+                fixture.post(status, confirm.as_bytes(), 200).await,
+                progress
+            );
             assert_eq!(fixture.post(status, claim.as_bytes(), 200).await, progress);
             assert_eq!(written(), before);
             {

@@ -126,9 +126,10 @@ function modulePanelContext(row, reads, current, host, onAction) {
         }
         case 'settings.write': {
           const receipt = await writePanelSettings(host.api, row, payload);
-          void host.settingsSaved();
+          host.settingsSaved(receipt);
           ensureCurrent();
-          return receipt;
+          const {status, generation} = receipt;
+          return {status, generation};
         }
         case 'navigation.open':
           return host.navigate(payload.destination, structuredClone(payload.data), current);

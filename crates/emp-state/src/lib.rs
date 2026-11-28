@@ -1,6 +1,8 @@
 pub mod filesystem;
+mod revision;
 pub use emp_config::{accounts, config, discovery_merge, migration, official_registry};
 pub use emp_storage::{gateway_key, web_session};
+pub use revision::ConfigurationSnapshot;
 
 pub use emp_config::accounts::{
     AccountError, AccountResult, account_auth_path, duplicate_account_status, normalize_account,

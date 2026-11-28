@@ -143,15 +143,23 @@
 <script src="/assets/usage-report.js"></script>
 <script src="/assets/diagnostics.js"></script><script src="/assets/service-errors.js"></script><script src="/assets/request-errors.js"></script><script src="/assets/interactions.js"></script><script src="/assets/motion.js"></script><script src="/assets/usage-data.js"></script><script src="/assets/session-bills.js"></script><script src="/assets/statistics.js"></script>
 <script>
-let state = null, configurationRequest = 0, configurationRevision = 0;
-async function refreshConfiguration(read = () => api('/api/config'), render = true) {
-  const request = ++configurationRequest;
-  const config = await read();
-  if (request !== configurationRequest) return;
-  state = config;
-  configurationRevision = request;
+let state = null, fullRevision, configurationProjection = 0;
+const previousInstances = new Set();
+function applyConfiguration(snapshot, patch, render = true) {
+  const {instance, revision} = snapshot;
+  if (state?.instance !== instance) {
+    if (patch || previousInstances.has(instance)) return false;
+    if (state) previousInstances.add(state.instance);
+  } else if (state && (revision < state.revision || !patch && revision === fullRevision)) return false;
+  state = patch ? {...state, ...patch, instance, revision} : snapshot;
+  if (!patch) fullRevision = revision;
+  configurationProjection++;
   if (render) fill();
-  return config;
+  return true;
+}
+async function refreshConfiguration(read = () => api('/api/config'), render = true) {
+  applyConfiguration(await read(), null, render);
+  return state;
 }
 let integrationInfo = null;
 let quotaStateTimer = null;
@@ -191,6 +199,7 @@ const legacyPanels = createLegacyModulePanels({current:currentPanelRow, show:sho
   rememberNotices:entries => notifications.remember(entries)});
 const moduleBackgrounds = createModuleBackgrounds({
   api, managementWritten:moduleManagementWritten, props:moduleProps, present:presentModule,
+  readSettings:readPanelConfiguration, settingsSaved:applyPanelWrite,
   rememberNotices:entries => notifications.remember(entries), showNotice:(...args) => notifications.show(...args),
   withdrawNotice:id => notifications.withdraw(id)
 }, legacyPanels);
@@ -940,14 +949,15 @@ async function refreshQuotaState() {
   quotaStateBusy = true;
   try {
     const snapshot = await api('/api/accounts');
+    if (snapshot.instance !== state.instance) {
+      if (!previousInstances.has(snapshot.instance)) await refreshConfiguration();
+      return false;
+    }
+    if (snapshot.revision < state.revision) return false;
     const previous = [...(state.native_account ? [state.native_account] : []), ...(state.accounts || [])];
     const next = [...(snapshot.native_account ? [snapshot.native_account] : []), ...(snapshot.accounts || [])];
     const previousById = new Map(previous.map(account => [account.id, account]));
     const claudeChanged = JSON.stringify([state.claude_quota,state.provider_quotas]) !== JSON.stringify([snapshot.claude_quota,snapshot.provider_quotas]);
-    state.claude_quota = snapshot.claude_quota || null;
-    state.provider_quotas = snapshot.provider_quotas || {};
-    state.memory_routing_status = snapshot.memory_routing_status || null;
-    routingSettings.refresh();
     let changed = claudeChanged || JSON.stringify({native_account:state.native_account || null,accounts:state.accounts || []}) !== JSON.stringify({native_account:snapshot.native_account || null,accounts:snapshot.accounts || []});
     // Background samples update the numbers quietly; only a refresh the user clicked animates.
     for (const account of next) if (accountQuotaSignature(previousById.get(account.id)) !== accountQuotaSignature(account)) delete refreshErrors[account.id];
@@ -957,7 +967,9 @@ async function refreshQuotaState() {
       for (const [id,code] of Object.entries(snapshot.refresh_errors)) refreshErrors[id] = quotaErrorText({payload:{error:{code}},message:tr("core.quota_query_failed")},id);
       changed = changed || before !== JSON.stringify(refreshErrors);
     }
-    state.native_account = snapshot.native_account || null; state.accounts = Array.isArray(snapshot.accounts) ? snapshot.accounts : [];
+    const {claude_quota, provider_quotas, memory_routing_status, native_account, accounts} = snapshot;
+    applyConfiguration(snapshot, {claude_quota, provider_quotas, memory_routing_status, native_account, accounts}, false);
+    routingSettings.refresh();
     void accountDetails.sync();
     if (changed) renderServices();
     return changed;
@@ -1132,18 +1144,26 @@ async function testModelAudio(id) {
 
 let modulePanel;
 async function readPanelConfiguration(signal) {
-  const applied = await refreshConfiguration(async () => {
-    const config = await api('/api/config', {signal});
-    signal.throwIfAborted();
-    return config;
+  signal.throwIfAborted();
+  const {promise, resolve, reject} = Promise.withResolvers();
+  const abort = () => reject(signal.reason);
+  signal.addEventListener('abort', abort, {once:true});
+  void refreshConfiguration().then(resolve, reject).finally(() => {
+    signal.removeEventListener('abort', abort);
   });
-  return applied ?? state;
+  return promise;
 }
-function refreshPanelConfiguration() {
-  return refreshConfiguration().then(config => {
-    void syncSavedCatalog();
-    return config;
-  }).catch(panelRefreshFailed);
+function applyPanelWrite(receipt, message) {
+  const {aero_profiles, model_groups, decision} = receipt;
+  const patch = {aero_profiles, model_groups};
+  if (decision) {
+    patch.decision_provider = decision.id;
+    patch.providers = state.providers.map(provider => provider.id === decision.id
+      ? {...provider, decision_api:decision.value} : provider);
+  }
+  applyConfiguration(receipt, patch);
+  if (message) notice(message);
+  void refreshConfiguration().then(syncSavedCatalog).catch(panelRefreshFailed);
 }
 function legacyPanelElement(id) {
   return id === 'modal_body' && modulePanel?.row.ui.panel.format === 'api2' ? modulePanel.owner : $(id);
@@ -1177,10 +1197,12 @@ function syncModulePanel() {
     void openModulePanel(next, use, back, data);
   } else if (row.ui.panel.format === 'esm') {
     owner.update(panelProps(row));
+  } else {
+    owner.updateAeroConfiguration?.();
   }
 }
 function panelProps(row) {
-  return {...moduleProps(), configurationRevision, settings:row.ui.panel.requests.some(request => request.kind === 'settings.read')
+  return {...moduleProps(), configurationRevision:configurationProjection, settings:row.ui.panel.requests.some(request => request.kind === 'settings.read')
     ? structuredClone(projectPanelSettings(row.id, state)) : undefined};
 }
 async function openModulePanel(row, use, back, {draft, serviceId, ...data} = {}) {
@@ -1221,7 +1243,7 @@ async function openModulePanel(row, use, back, {draft, serviceId, ...data} = {})
           default: throw new TypeError('Unsupported panel destination');
         }
       },
-      settingsSaved:refreshPanelConfiguration,
+      settingsSaved:applyPanelWrite,
       readSettings:readPanelConfiguration,
       managementWritten:moduleManagementWritten,
       showNotice:(...args) => notifications.show(...args),

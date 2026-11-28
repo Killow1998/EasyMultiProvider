@@ -1131,11 +1131,11 @@ test('S11cdfix API2 keeps the logout configuration when sync refresh arrives lat
   await signInTeam(page, teamServer, 'manager');
   const config = await emp.config();
   const older = await responseGates('/api/config', 'GET', page,
-    {...config, accounts:[...config.accounts,{id:'stale-sync',name:'Stale sync',prefix:'stale-sync',enabled:true}]});
+    {...config, revision:config.revision+1, accounts:[...config.accounts,{id:'stale-sync',name:'Stale sync',prefix:'stale-sync',enabled:true}]});
   await page.route('**/api/team/sync', route => route.fulfill({json:{synced:1}}), {times:1});
   await dialog(page).getByRole('button', {name:'Sync', exact:true}).click();
   expect((await older.arrived).response.status()).toBe(200);
-  const newer = await responseGates('/api/config', 'GET', page, {...config,emp_version:'after-logout'});
+  const newer = await responseGates('/api/config', 'GET', page, {...config,revision:config.revision+2,emp_version:'after-logout'});
   await dialog(page).getByRole('button', {name:'Sign out', exact:true}).click();
   await dialog(page).getByRole('button', {name:'Sign out', exact:true}).click();
   expect((await newer.arrived).response.status()).toBe(200);
@@ -1146,6 +1146,107 @@ test('S11cdfix API2 keeps the logout configuration when sync refresh arrives lat
   await browserTurn(page);
   await expect(page.locator('#emp_version')).toHaveText('vafter-logout');
   expect(await page.evaluate(() => state.accounts.map(account => account.id))).not.toContain('stale-sync');
+});
+
+test('S11e a late-started GET cannot hide a committed POST', async ({page, emp}) => {
+  await emp.login(page);
+  let start, release;
+  const started = new Promise(resolve => { start = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/config', async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    start();
+    await held;
+    await route.continue();
+  });
+  await page.evaluate(() => { window.configWrite = persistState('', {...cloneState(), auto_enable_on_start:true}); });
+  try {
+    await started;
+    expect((await page.evaluate(() => refreshConfiguration())).auto_enable_on_start).toBe(false);
+  } finally { release(); }
+  await page.evaluate(() => window.configWrite);
+  expect((await emp.storedConfig()).auto_enable_on_start).toBe(true);
+  expect(await page.evaluate(() => state.auto_enable_on_start)).toBe(true);
+});
+
+test('S11e an accounts response from before logout cannot restore the old subscription', async ({page, emp, responseGates}) => {
+  await emp.login(page);
+  const config = await emp.config();
+  const account = {id:'old-team', name:'Previous workspace subscription', prefix:'old-team', enabled:true};
+  const joined = {...config, revision:config.revision+1, accounts:[account]};
+  await page.route('**/api/config', route => route.fulfill({json:joined}), {times:1});
+  await page.evaluate(() => refreshConfiguration());
+  await expect(serviceCard(page, account.name)).toBeVisible();
+  await expect.poll(() => page.evaluate(() => !quotaStateBusy)).toBe(true);
+  const partial = await responseGates('/api/accounts', 'GET', page, {...await emp.json('/api/accounts'),
+    instance:joined.instance, revision:joined.revision, accounts:[account]});
+  const quota = page.evaluate(() => refreshQuotaState());
+  expect((await partial.arrived).response.status()).toBe(200);
+  await page.route('**/api/config', route => route.fulfill({json:{...config, revision:joined.revision+1}}), {times:1});
+  await page.evaluate(() => moduleAccountsChanged());
+  await expect(serviceCard(page, account.name)).toHaveCount(0);
+  partial.release();
+  await quota;
+  await expect(serviceCard(page, account.name)).toHaveCount(0);
+});
+
+test('S11e a dropped device receipt is retried before the window confirms it', async ({page, emp}) => {
+  await page.clock.install();
+  await emp.login(page);
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  const attempt_id = 'interrupted-attempt';
+  let claims = 0;
+  await page.route('**/api/accounts/login/*', route => {
+    const body = route.request().postDataJSON();
+    if (new URL(route.request().url()).pathname.endsWith('/start')) return route.fulfill({json:{
+      status:'pending', started:true, attempt_id, user_code:'TEST-CODE',
+      verification_url:'https://example.invalid/device', expires_at:1800000000
+    }});
+    if (body.confirm || body.attempt_id !== attempt_id) return route.fulfill({json:{status:'idle'}});
+    return ++claims === 1 ? route.abort('failed') : route.fulfill({json:{status:'completed', attempt_id, account_id:'confirmed-account'}});
+  });
+  await page.evaluate(() => openServiceChooser({done:id => {
+    openModal('Selected account', '<output id="selected_account"></output>');
+    document.getElementById('selected_account').textContent = id;
+  }}));
+  await dialog(page).getByRole('button', {name:/Device-code sign-in/}).click();
+  await dialog(page).getByLabel('Name', {exact:true}).fill('Retry account');
+  await dialog(page).getByRole('button', {name:'Sign in to a subscription', exact:true}).click();
+  await expect(dialog(page).getByText('TEST-CODE')).toBeVisible();
+  await page.clock.runFor(1000);
+  await expect(dialog(page).locator('#modal_status')).toContainText('Failed to fetch');
+  const confirmation = page.waitForRequest(request => new URL(request.url()).pathname.endsWith('/login/status')
+    && request.postDataJSON().confirm);
+  await page.clock.runFor(1000);
+  await expect(dialog(page).locator('#selected_account')).toHaveText('confirmed-account');
+  expect((await confirmation).postDataJSON()).toEqual({attempt_id, confirm:true});
+  expect(claims).toBe(2);
+});
+
+test('S11e API3 Team first mount shares the pending background identity', async ({page, teamDevice, teamServer, responseGates}) => {
+  await teamReviewDevice(page, teamDevice, teamServer, 3);
+  await signInTeam(page, teamServer, 'manager');
+  let releaseForeground;
+  const afterBackground = new Promise(resolve => { releaseForeground = resolve; });
+  await page.route('**/api/team/status', async route => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    const response = await route.fetch();
+    await afterBackground;
+    await route.fulfill({response});
+  });
+  const identity = await responseGates('/api/team/status');
+  const requests = teamRequests(page, 'status');
+  await page.reload();
+  expect((await identity.arrived).response.status()).toBe(200);
+  try {
+    await openModules(page);
+    await teamGear(page).click();
+    await expect(page.locator('emp-module-panel link').first()).toBeAttached();
+    identity.release();
+    await expect(page.getByRole('heading', {name:'EMPT', exact:true})).toBeVisible();
+  } finally { releaseForeground(); }
+  await expect(dialog(page).getByRole('button', {name:'Manage', exact:true})).toBeVisible();
+  expect(requests.filter(request => request.method() === 'GET')).toHaveLength(1);
 });
 
 test('S11cdfix API2 cancels old budget reads when a closed window’s sync loses authentication', async ({page, teamDevice, teamServer,responseGates}) => {

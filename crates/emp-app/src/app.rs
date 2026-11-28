@@ -232,7 +232,8 @@ impl BackendState {
             ),
             diagnostics,
             configuration: ConfigurationState::new(
-                config,
+                emp_state::ConfigurationSnapshot::new(config)
+                    .map_err(|_| AppError::RandomUnavailable)?,
                 config_path.to_path_buf(),
                 vault,
                 sources.official_models,

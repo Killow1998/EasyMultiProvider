@@ -69,6 +69,8 @@ export function mount(root, context) {
     return body.querySelector('#' + CSS.escape(id));
   };
   const read = async (name, data, signal = reads.signal) => {
+    const pending = name === 'status' && generation.pendingStatus(signal);
+    if (pending) return pending;
     const statusRead = name === 'status' || name === 'refresh_status';
     const request = management(context, 'management.read', name, data, signal);
     const value = await (statusRead || name === 'list_members' ? generation.checkIdentity(request, signal) : request);
@@ -264,10 +266,12 @@ export function startBackground(context, initialProps) {
     reschedule();
   }
   function refreshStatus() {
-    if (statusKnown || statusRead) return;
-    statusRead = checkIdentity(read('status')).then(status => {
-      if (!statusKnown) setStatus(status);
-    }).catch(() => {}).finally(() => { statusRead = undefined; });
+    if (statusKnown) return;
+    statusRead ??= checkIdentity(read('status')).then(setStatus)
+      .catch(error => { if (!statusKnown) throw error; })
+      .finally(() => { statusRead = undefined; });
+    void statusRead.catch(() => {});
+    return statusRead;
   }
   async function refresh(props) {
     try {
@@ -284,6 +288,13 @@ export function startBackground(context, initialProps) {
   background = {
     attach(owner) { front = owner; reschedule(); },
     detach(owner) { if (front === owner) { front = null; reschedule(); } },
+    pendingStatus(signal) {
+      return statusRead?.then(() => {
+        context.signal.throwIfAborted();
+        signal.throwIfAborted();
+        return current;
+      });
+    },
     approveMember, recentlyAnswered, checkIdentity, setStatus, write, refreshStatus,
     action:action => void decide(action),
     refresh,

@@ -268,7 +268,10 @@ fn save_settings(body: Value, state: &ServerState, request_id: Option<&str>) -> 
         Ok((input, legacy_aero.then_some(generation)))
     });
     match result {
-        Ok(()) => JsonReply::ok_json(&json!({"status":"ok","generation":body["generation"]})),
+        Ok(saved) => JsonReply::ok_json(&saved.stamp(json!({
+            "status":"ok", "generation":body["generation"], "aero_profiles":saved.config["aero_profiles"],
+            "model_groups":saved.config["model_groups"], "decision":(body["module"] == "decision").then(|| json!({"id":saved.config["decision_provider"],"value":body["value"]}))
+        }))),
         Err(ChangeError::Invalid(message)) => JsonReply::error(400, &message, None),
         Err(ChangeError::Conflict(message)) => JsonReply::error(409, &message, None),
         Err(ChangeError::Unavailable) => EntryError::internal().reply(),

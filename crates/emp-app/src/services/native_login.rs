@@ -42,7 +42,7 @@ pub(crate) struct LoginOperation {
 
 enum LoginCommand {
     Start(Result<LoginStart, &'static str>),
-    Status(Option<String>),
+    Status(Option<String>, bool),
     Cancel,
     UseCredentials(Result<credentials::Source, &'static str>),
     Unknown,
@@ -57,7 +57,10 @@ impl LoginOperation {
     pub(crate) fn parse(operation: &str, body: &Value, importing: bool) -> Self {
         let command = match operation {
             "start" => LoginCommand::Start(LoginStart::parse(body, importing)),
-            "status" => LoginCommand::Status(body["attempt_id"].as_str().map(str::to_owned)),
+            "status" => LoginCommand::Status(
+                body["attempt_id"].as_str().map(str::to_owned),
+                body["confirm"] == true,
+            ),
             "cancel" => LoginCommand::Cancel,
             "use-api-key" if !importing => LoginCommand::UseCredentials(
                 body["api_key"]
@@ -158,7 +161,11 @@ pub(crate) fn execute(
             None
         }
         LoginCommand::Start(_) => None,
-        LoginCommand::Status(id) => id,
+        LoginCommand::Status(Some(id), true) => {
+            completed.retain(|(_, value)| value["attempt_id"] != id);
+            None
+        }
+        LoginCommand::Status(id, _) => id,
         LoginCommand::Unknown => return Err("login_unknown_operation"),
     };
     if let LoginState::Pending(pending) = &*login {
@@ -212,9 +219,8 @@ pub(crate) fn execute(
     }
     let receipt = completed
         .iter()
-        .position(|(_, value)| value["attempt_id"].as_str() == claim.as_deref())
-        .and_then(|index| completed.remove(index))
-        .map(|(_, value)| value);
+        .find(|(_, value)| value["attempt_id"].as_str() == claim.as_deref())
+        .map(|(_, value)| value.clone());
     let mut receipt = receipt.unwrap_or_else(|| match &*login {
         LoginState::Idle => json!({"status":"idle"}),
         LoginState::Pending(pending) => pending.helper.snapshot(),
@@ -411,6 +417,16 @@ mod tests {
                 .unwrap()
             };
             assert_eq!(claim(&started)["account_id"], owned["id"]);
+            assert_eq!(claim(&started)["account_id"], owned["id"]);
+            execute(
+                &server.state,
+                LoginOperation::parse(
+                    "status",
+                    &json!({"attempt_id":started["attempt_id"], "confirm":true}),
+                    true,
+                ),
+            )
+            .unwrap();
             assert!(claim(&started).get("account_id").is_none());
             assert!(completed(&second["attempt_id"]).get("account_id").is_none());
             let second_account = claim(&second)["account_id"].clone();

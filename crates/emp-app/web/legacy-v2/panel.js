@@ -194,7 +194,10 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
       api:(...args) => active() ? api(...args) : Promise.reject(new DOMException('Panel closed', 'AbortError')),
       notice, getState:() => aeroConfig ?? state, cloneState, persistState, $:element, esc, tr, help:shadowHelp, modelName:modelDisplayName,
       openModal:(...args) => {
-        if (current(row) && (owner.isConnected || returning)) show(owner, ...args);
+        if (current(row) && (owner.isConnected || returning)) {
+          show(owner, ...args);
+          if (aeroConfig !== state && owner.updateAeroConfiguration) queueMicrotask(owner.updateAeroConfiguration);
+        }
       },
       openGateway:back => settings.openDecisionConnection(resume(back), () => owner.isConnected && current(row)),
       addService:options => openServiceChooser({...options, back:resume(options.back), done:resume(options.done)})
@@ -209,15 +212,17 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
         if (!id) { notice(message); return; }
         reads.signal.throwIfAborted();
         const receipt = await writePanelSettings(api, row, {id, value:changed ? value : null});
-        aeroConfig = candidate;
-        if (active()) notice(message);
-        void refreshPanelConfiguration().then(config => {
-          if (config && aeroConfig === candidate) aeroConfig = config;
-        });
+        applyPanelWrite(receipt, active() ? message : undefined);
         return receipt;
       };
     }
     const panel = factory(panelContext);
+    if (aeroConfig) owner.updateAeroConfiguration = () => {
+      if (active() && aeroConfig !== state && owner.querySelector('[data-aero-add]')) {
+        aeroConfig = state;
+        panel.open(back);
+      }
+    };
     if (modelId !== undefined) panel.editProfile(modelId);
     else return panel.open(back);
   }

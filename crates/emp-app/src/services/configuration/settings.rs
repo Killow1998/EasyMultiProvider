@@ -9,14 +9,16 @@ use emp_modules::{
     manifest::settings::{NORMALIZE, NormalizeSettings, NormalizedSettings},
     peer::CallError,
 };
-use emp_state::{canonicalize_private_paths, config::merge_web_update_with_registry};
+use emp_state::{
+    ConfigurationSnapshot, canonicalize_private_paths, config::merge_web_update_with_registry,
+};
 use serde_json::Value;
 
 pub(crate) fn update(
     request_id: Option<&str>,
     state: &ServerState,
     incoming: impl FnOnce(&Value) -> Result<(Value, Option<u64>), ChangeError>,
-) -> Result<(), ChangeError> {
+) -> Result<ConfigurationSnapshot, ChangeError> {
     crate::services::observation::operation::observe(
         &state.backend.diagnostics,
         request_id,
@@ -110,6 +112,7 @@ pub(crate) fn update(
             }
             receipt.check("configuration_committed", Some(true));
             let ConfigurationEdit { current, .. } = current;
+            let saved = (*current.0).clone();
             after_commit(
                 state,
                 CommittedChange::Settings {
@@ -121,7 +124,7 @@ pub(crate) fn update(
             .map_err(|_| ChangeError::Unavailable)?;
             drop(operation);
             crate::services::catalog::refresh_backend_routes(state);
-            Ok(())
+            Ok(saved)
         },
     )
 }

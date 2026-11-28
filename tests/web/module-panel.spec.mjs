@@ -9,7 +9,7 @@ const workerSource = await readFile(new URL('./fixtures/module-panel-worker.cjs'
 const asset = '/assets/module-decision.js';
 
 const settingsRequests = [{kind:'settings.read'}, {kind:'settings.write'}];
-function panelOptions({requests = settingsRequests, uses = {settings:true}} = {}) {
+function panelOptions({requests = settingsRequests, uses = {settings:true}, background = false} = {}) {
   return {
     config:{decision_provider:'first', providers:['first', 'second'].map(id => ({
       id, name:id, base_url:'http://127.0.0.1:9/v1', protocol:'responses', auth_mode:'api_key',
@@ -20,7 +20,7 @@ function panelOptions({requests = settingsRequests, uses = {settings:true}} = {}
       const id = 'decision';
       const manifest = {id, module_version:version, host_api:{major:3,min_minor:0}, contributions:[{
         type:'panel', id:'settings', format:'esm', entry:'panel.js', revision:'one',
-        uses, requests
+        uses:{...uses, background}, requests
       }]};
       const worker = `#!${process.execPath}\nconst manifest = ${JSON.stringify(manifest)};\nconst panelSource = ${JSON.stringify(panelSource)};\n${workerSource}`;
       const digest = createHash('sha256').update(worker).digest('hex');
@@ -34,6 +34,14 @@ function panelOptions({requests = settingsRequests, uses = {settings:true}} = {}
 }
 
 test.use({empOptions:panelOptions()});
+
+test.describe('background configuration', () => {
+  test.use({empOptions:panelOptions({background:true})});
+  test('S11e a background panel can read the host settings projection', async ({page, emp}) => {
+    await emp.login(page);
+    await expect.poll(() => page.evaluate(() => window.panelBackgroundSettings)).toMatchObject({decision_provider:'first'});
+  });
+});
 
 async function openPanel(page) {
   await page.getByRole('button', {name:/^(Modules|模组)$/}).click();
@@ -95,8 +103,8 @@ for (const leave of ['back', 'other tab']) {
     }
     await expect(dialog(page)).toHaveAccessibleName('Modules');
     gate.release();
-    const failure = await Promise.race([gate.cancelled, gate.finished.then(() => null)]);
-    expect(failure?.errorText).toMatch(/ABORTED|CANCELLED/i);
+    await record(page, 'one', 'AbortError');
+    await gate.finished;
     await record(page, 'one', 'dispose');
     const before = await page.evaluate(() => window.panelFixtureLog.filter(([, event]) => ['ping','tick'].includes(event)));
     await page.evaluate(() => window.dispatchEvent(new Event('panel-fixture-ping')));
@@ -368,6 +376,7 @@ test.describe('write receipts and configuration refresh', () => {
           expect(app.providers.find(row => row.id === 'second').decision_api.model).toBe('committed-before-refresh');
           const {modules} = await emp.json('/api/modules');
           await expect.poll(received).toEqual({status:'ok', generation:modules.find(row => row.id === 'decision').ui.panel.generation});
+          await expect.poll(() => page.evaluate(() => state.decision_provider)).toBe('second');
         } else {
           await expect.poll(received).toEqual(expected);
         }

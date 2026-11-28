@@ -1,7 +1,7 @@
 //! Readers cannot publish edits; serialize writes and publish only after durable transactions and reloads succeed.
 
 use emp_state::{
-    ConfigError, FileTransaction, VaultStore,
+    ConfigError, ConfigurationSnapshot, FileTransaction, VaultStore,
     config::{load_configuration_with_registry, save_configuration_in_transaction_with_registry},
     official_registry::RegistrySource,
     with_file_transaction,
@@ -70,14 +70,14 @@ impl ChangeError {
 }
 
 pub(crate) struct ConfigurationState {
-    config: Mutex<Arc<Value>>,
+    config: Mutex<ConfigurationSnapshot>,
     pub(crate) discovery_lock: Mutex<()>,
     pub(crate) config_path: PathBuf,
     pub(crate) vault: VaultStore,
     pub(crate) official_models: RegistrySource,
 }
 
-pub(crate) struct ConfigurationRead<'a>(MutexGuard<'a, Arc<Value>>);
+pub(crate) struct ConfigurationRead<'a>(MutexGuard<'a, ConfigurationSnapshot>);
 
 impl Deref for ConfigurationRead<'_> {
     type Target = Value;
@@ -88,7 +88,7 @@ impl Deref for ConfigurationRead<'_> {
 
 impl ConfigurationRead<'_> {
     pub(crate) fn published(&self) -> &Arc<Value> {
-        &self.0
+        &self.0.config
     }
 }
 
@@ -106,13 +106,13 @@ impl Deref for ConfigurationEdit<'_> {
 
 impl ConfigurationState {
     pub(crate) fn new(
-        config: Value,
+        config: ConfigurationSnapshot,
         config_path: PathBuf,
         vault: VaultStore,
         official_models: RegistrySource,
     ) -> Self {
         Self {
-            config: Mutex::new(Arc::new(config)),
+            config: Mutex::new(config),
             discovery_lock: Mutex::new(()),
             config_path,
             vault,
@@ -128,6 +128,10 @@ impl ConfigurationState {
         self.read().map(|config| config.clone())
     }
 
+    pub(crate) fn versioned(&self) -> Result<ConfigurationSnapshot, ()> {
+        self.read().map(|config| (*config.0).clone())
+    }
+
     pub(crate) fn published(&self) -> Result<Arc<Value>, ()> {
         self.read().map(|config| config.published().clone())
     }
@@ -135,7 +139,7 @@ impl ConfigurationState {
     /// CLI listener overrides describe this process; startup does not save them.
     pub(crate) fn set_listener(&self, host: std::net::IpAddr, port: u16) -> Result<(), ()> {
         let mut current = self.config.lock().map_err(|_| ())?;
-        let config = Arc::make_mut(&mut current);
+        let config = Arc::make_mut(&mut current.config);
         config["host"] = Value::String(host.to_string());
         config["port"] = Value::from(port);
         Ok(())
@@ -173,7 +177,7 @@ mod test_access {
 
     impl std::ops::DerefMut for ConfigurationRead<'_> {
         fn deref_mut(&mut self) -> &mut Value {
-            Arc::make_mut(&mut self.0)
+            Arc::make_mut(&mut self.0.config)
         }
     }
 }
@@ -220,7 +224,7 @@ impl<'a> ConfigurationEdit<'a> {
             let result = derived(&saved, files)?;
             Ok::<_, E>((saved, result))
         })?;
-        *self.current.0 = Arc::new(saved);
+        self.current.0.publish(saved);
         Ok(result)
     }
 
@@ -234,7 +238,7 @@ impl<'a> ConfigurationEdit<'a> {
         match self.persist(candidate, &mut files) {
             Ok(saved) => {
                 files.commit();
-                *self.current.0 = Arc::new(saved);
+                self.current.0.publish(saved);
                 Ok(())
             }
             Err(error) => {
@@ -256,7 +260,7 @@ impl<'a> ConfigurationEdit<'a> {
             &self.store.vault,
             self.store.official_models,
         )?;
-        *self.current.0 = Arc::new(saved);
+        self.current.0.publish(saved);
         Ok(summary)
     }
 
@@ -272,7 +276,7 @@ impl<'a> ConfigurationEdit<'a> {
             &self.store.vault,
             self.store.official_models,
         )?;
-        *self.current.0 = Arc::new(saved);
+        self.current.0.publish(saved);
         Ok(())
     }
 }

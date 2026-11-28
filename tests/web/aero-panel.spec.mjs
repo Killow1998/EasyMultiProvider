@@ -119,8 +119,8 @@ for (const protocol of [2, 3]) {
         }
         await expect(dialog(page)).toBeHidden();
         read.release();
-        const failure = await Promise.race([read.cancelled, read.finished.then(() => undefined)]);
-        expect(failure?.errorText).toMatch(/ABORTED|CANCELLED/i);
+        await read.finished;
+        await expect(dialog(page)).toBeHidden();
 
         if (leave === 'replace') await emp.json('/api/modules', {action:'enable', id:'aero'});
         await page.evaluate(() => {
@@ -192,6 +192,15 @@ test.describe('S11cdfix Aero configuration ordering and receipts', () => {
       } finally { release(); }
       await expect(page.locator('#status')).toContainText('Refresh failed: Pairing projection unavailable');
       await expect(dialog(page).getByRole('button', {name:'Edit pairing Seed pair'})).toHaveCount(0);
+      await page.keyboard.press('Escape');
+      await page.locator('button[onclick="openSettings()"]').click();
+      await dialog(page).locator('[data-settings-category="general"]').click();
+      const autostart = dialog(page).locator('[data-id="auto_enable_on_start"]');
+      const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/config'
+        && response.request().method() === 'POST');
+      await autostart.click();
+      expect((await saved).status()).toBe(200);
+      expect((await emp.storedConfig()).aero_profiles).toEqual([]);
     });
   }
 
@@ -250,4 +259,73 @@ test.describe('S11cdfix Aero configuration ordering and receipts', () => {
     await expect(dialog(page).locator('#modal_status')).toBeEmpty();
     await expect(pairingName(page)).toHaveValue('Next editor');
   });
+});
+
+test('S11e API2 redraws edit buttons against the calibrated pairing order', async ({page, empFactory, responseGates}) => {
+  test.skip(!packages[2], 'Set the API2 Aero package path from the module packager');
+  const emp = await startAero(2, page, empFactory);
+  const config = await emp.config();
+  const [first] = config.aero_profiles;
+  const second = {...first, id:'aero/pair-b', name:'Pair B'};
+  const third = {...first, id:'aero/pair-c', name:'Pair C'};
+  expect((await emp.request('/api/config', {...config, aero_profiles:[first, second, third]})).status).toBe(200);
+  await aeroEntry(page).click();
+  await expect(dialog(page).getByRole('button', {name:'Edit pairing Seed pair'})).toBeVisible();
+  expect((await emp.request('/api/config', {...config, aero_profiles:[second, third]})).status).toBe(200);
+  await dialog(page).getByRole('button', {name:'Edit pairing Pair B'}).click();
+  await pairingName(page).fill('Pair B renamed');
+  const read = await responseGates('/api/config');
+  await dialog(page).getByRole('button', {name:'Save', exact:true}).click();
+  expect((await read.arrived).response.status()).toBe(200);
+  await expect(dialog(page).getByRole('button', {name:'Edit pairing Pair B renamed'})).toBeVisible();
+  const calibrated = page.waitForResponse(response => new URL(response.url()).pathname === '/api/catalog/refresh'
+    && response.request().method() === 'POST');
+  read.release();
+  await (await calibrated).finished();
+  await dialog(page).getByRole('button', {name:'Edit pairing Pair B renamed'}).click();
+  await expect(pairingName(page)).toHaveValue('Pair B renamed');
+  await page.keyboard.press('Escape');
+  await expect(dialog(page).getByRole('button', {name:'Edit pairing Seed pair'})).toHaveCount(0);
+});
+
+test('S11e API3 deletion invalidates the reopened editor for that ID', async ({page, empFactory, responseGates}) => {
+  test.skip(!packages[3], 'Set the API3 Aero package path from the module packager');
+  const emp = await startAero(3, page, empFactory);
+  await aeroEntry(page).click();
+  await dialog(page).getByRole('button', {name:'Remove Seed pair', exact:true}).click();
+  const deletion = await responseGates('/api/modules/settings', 'POST');
+  await dialog(page).getByRole('button', {name:'Remove', exact:true}).click();
+  const {response} = await deletion.arrived;
+  expect(response.status()).toBe(200);
+  await page.keyboard.press('Escape');
+  await dialog(page).getByRole('button', {name:'Edit pairing Seed pair'}).click();
+  await expect(pairingName(page)).toHaveValue('Seed pair');
+  deletion.release();
+  await expect(addPairing(page)).toBeVisible();
+  await expect(dialog(page).getByRole('button', {name:'Save', exact:true})).toHaveCount(0);
+  expect((await emp.storedConfig()).aero_profiles).toEqual([]);
+});
+
+test('S11e closing Aero does not discard the pending Team logout projection', async ({page, empFactory, responseGates}) => {
+  test.skip(!packages[3], 'Set the API3 Aero package path from the module packager');
+  const emp = await startAero(3, page, empFactory);
+  const config = await emp.config();
+  const account = {id:'old-team', name:'Previous workspace subscription', prefix:'old-team', enabled:true};
+  const joined = {...config, revision:config.revision+1, accounts:[account]};
+  await page.route('**/api/config', route => route.fulfill({json:joined}), {times:1});
+  await page.evaluate(() => refreshConfiguration());
+  await expect(serviceCard(page, account.name)).toBeVisible();
+  const projection = await responseGates('/api/config', 'GET', page, {...config, revision:joined.revision+1});
+  const logoutRefresh = page.evaluate(() => moduleAccountsChanged());
+  expect((await projection.arrived).response.status()).toBe(200);
+  const opening = await responseGates('/api/config', 'GET', page, joined);
+  await aeroEntry(page).click();
+  expect((await opening.arrived).response.status()).toBe(200);
+  await page.keyboard.press('Escape');
+  projection.release();
+  await logoutRefresh;
+  await expect(serviceCard(page, account.name)).toHaveCount(0);
+  opening.release();
+  await opening.finished;
+  await expect(serviceCard(page, account.name)).toHaveCount(0);
 });

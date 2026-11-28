@@ -83,10 +83,11 @@ function createNativeLogin({getState,onImported}) {
     const destination=owner.node.querySelector('#device_login_target');destination.disabled=true;
     const method=owner.node.querySelector('#native_login_method');method.disabled=true;
     const remove=owner.node.querySelector('[data-native-key-remove]');if(remove)remove.disabled=true;
+    const endpoint=(owner.importing?'/api/accounts/login/':'/api/native/login/');
     try {
       const name=owner.node.querySelector('#device_account_name');
       if(operation==='start'&&owner.importing&&!name.value.trim())throw new Error(tr('login.login_name_required'));
-      const result=await api((owner.importing?'/api/accounts/login/':'/api/native/login/')+operation,{method:'POST',body:JSON.stringify(operation==='start'?{method:method.querySelector(':checked').value,...(owner.importing?{name:name.value.trim()}:{})}:{attempt_id:owner.attemptId ?? undefined})});
+      const result=await api(endpoint+operation,{method:'POST',body:JSON.stringify(operation==='start'?{method:method.querySelector(':checked').value,...(owner.importing?{name:name.value.trim()}:{})}:{attempt_id:owner.attemptId ?? undefined})});
       if(!active(owner)||owner.request!==request)return;
       const pending=['starting','pending'].includes(result.status);
       if(operation==='start'&&result.started)owner.attemptId=result.attempt_id;
@@ -98,7 +99,7 @@ function createNativeLogin({getState,onImported}) {
       if(name)name.disabled=pending;
       if(pending)timer=setTimeout(()=>run(owner,'status'),1000);
       const signature=JSON.stringify([result.status,result.attempt_id,owned,result.user_code,result.verification_url,result.code]);
-      if(owner.signature===signature)return;
+      if(owner.signature===signature&&!completed)return;
       owner.signature=signature;
       const box=$('native_login_progress');
       box.replaceChildren();
@@ -120,9 +121,15 @@ function createNativeLogin({getState,onImported}) {
       if(completed){
         if(owner.importing)await onImported();
         else {await refreshConfiguration();if(remove)remove.hidden=state.native_account?.auth_mode!=='local_key';}
-        if(active(owner)&&owner.request===request)owner.done?.(owner.importing?result.account_id:'@native');
+        if(active(owner)&&owner.request===request){
+          owner.done?.(owner.importing?result.account_id:'@native');
+          void api(endpoint+'status',{method:'POST',body:JSON.stringify({attempt_id:result.attempt_id,confirm:true})}).catch(()=>{});
+        }
       }
-    } catch(error){if(active(owner)&&owner.request===request){const key='login.'+(error.payload?.error?.code||error.message);$('modal_status').textContent=tr(key)===key?error.message:tr(key);button.disabled=false;destination.disabled=false;method.disabled=false;if(remove)remove.disabled=false;}}
+    } catch(error){if(active(owner)&&owner.request===request){
+      if(operation==='status'&&owner.attemptId&&!error.status)timer=setTimeout(()=>run(owner,'status'),1000);
+      const key='login.'+(error.payload?.error?.code||error.message);$('modal_status').textContent=tr(key)===key?error.message:tr(key);button.disabled=false;destination.disabled=false;method.disabled=false;if(remove)remove.disabled=false;
+    }}
   }
   return {open,manage,openLocalKey,stop};
 }

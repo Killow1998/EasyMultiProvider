@@ -429,8 +429,11 @@ fn management_json_and_error_responses() {
             let origin = format!("Origin: http://{address}");
             let locale = br#"{"language":"zh-CN"}"#;
             let auth = [session.as_str(), origin.as_str()];
+            let stamp = fixture.server.state.backend.configuration.versioned().unwrap();
+            let accounts = stamp.stamp(serde_json::from_slice(ACCOUNTS).unwrap()).to_string();
+            let accounts_head = format!(json_head!("200 OK", "{}"), accounts.len());
             for (name, wire, head, body) in [
-                ("management read", request(port, "GET", "/api/accounts", &auth, b""), json_head!("200 OK", "298"), ACCOUNTS),
+                ("management read", request(port, "GET", "/api/accounts", &auth, b""), accounts_head.as_str(), accounts.as_bytes()),
                 ("management write", json_request(port, "/api/language", &auth, locale), json_head!("200 OK", "20"), locale.as_slice()),
                 ("unauthorized", request(port, "GET", "/api/accounts", &[], b""), json_head!("401 Unauthorized", "54"), SESSION_REQUIRED),
                 ("cross origin", request(port, "GET", "/api/accounts", &[&session, "Origin: https://other.invalid"], b""), json_head!("403 Forbidden", "54"), SESSION_REQUIRED),

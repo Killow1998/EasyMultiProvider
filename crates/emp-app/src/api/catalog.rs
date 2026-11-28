@@ -110,15 +110,22 @@ pub(crate) fn models_request(
 }
 
 pub(crate) fn read_configuration(state: &ServerState) -> JsonReply {
-    let config = match state.backend.configuration.read() {
-        Ok(config) => config.clone(),
-        Err(_) => return EntryError::internal().reply(),
+    let Ok(snapshot) = state.backend.configuration.versioned() else {
+        return EntryError::internal().reply();
     };
-    let mut public = crate::services::catalog::public_configuration(state, &config);
-    public["provider_balances"] = crate::services::provider_balance::snapshot(state, &config);
-    public["provider_quotas"] = crate::services::cpa_quota::snapshot(state, &config);
+    configuration_reply(state, snapshot)
+}
+
+pub(super) fn configuration_reply(
+    state: &ServerState,
+    snapshot: emp_state::ConfigurationSnapshot,
+) -> JsonReply {
+    let config = &snapshot.config;
+    let mut public = crate::services::catalog::public_configuration(state, config);
+    public["provider_balances"] = crate::services::provider_balance::snapshot(state, config);
+    public["provider_quotas"] = crate::services::cpa_quota::snapshot(state, config);
     public["app_icon"] = state.backend.app_icon.snapshot().metadata();
-    JsonReply::ok_json(&public)
+    JsonReply::ok_json(&snapshot.stamp(public))
 }
 
 pub(crate) fn provider_models_request(id: Option<&str>, state: &ServerState) -> JsonReply {

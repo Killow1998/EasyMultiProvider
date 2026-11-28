@@ -61,3 +61,7 @@ export function mount(root, context) {
     dispose() { clearInterval(timer); record('dispose'); }
   };
 }
+export function startBackground(context) {
+  void context.request('settings.read').then(value => { window.panelBackgroundSettings = value; });
+  return {refresh() {}, dispose() {}};
+}

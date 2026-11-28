@@ -14,17 +14,18 @@ use crate::services::quota::{QuotaHistoryResponseError, quota_history_response};
 use serde_json::{Map, Value, json};
 
 pub(super) fn accounts_snapshot(state: &ServerState) -> Option<Value> {
-    let mut config = state.backend.configuration.snapshot().ok()?;
+    let snapshot = state.backend.configuration.versioned().ok()?;
+    let mut config = (*snapshot.config).clone();
     let accounts = project_public_accounts(state, &mut config);
     let errors = state.backend.accounts.refresh_errors(&config)?;
-    Some(json!({
+    Some(snapshot.stamp(json!({
         "native_account": native_account_snapshot(state, &config),
         "accounts": Value::Array(accounts),
         "refresh_errors": errors,
         "claude_quota": state.backend.claude_quota.snapshot(crate::util::system_now()),
         "provider_quotas": cpa_quota::snapshot(state, &config),
         "memory_routing_status": state.backend.memory_status.snapshot(),
-    }))
+    })))
 }
 
 pub(crate) fn read(
@@ -111,7 +112,7 @@ impl AccountWrite {
                 .map_err(|error| JsonReply::error(400, &error, None)),
             Self::EditConfiguration(body) => {
                 return match settings::update(id, state, |_| Ok((Value::Object(body), None))) {
-                    Ok(()) => super::catalog::read_configuration(state),
+                    Ok(saved) => super::catalog::configuration_reply(state, saved),
                     Err(ChangeError::Invalid(message)) => JsonReply::error(400, &message, None),
                     Err(ChangeError::Conflict(message)) => JsonReply::error(409, &message, None),
                     Err(ChangeError::Unavailable) => EntryError::internal().reply(),

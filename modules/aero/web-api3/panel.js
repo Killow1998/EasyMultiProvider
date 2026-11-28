@@ -146,14 +146,7 @@ export function mount(root, context) {
       return [role, effort ? {model, effort} : {model}];
     }))} : null;
     event.detail.waitUntil(context.request('settings.write', {id:current.id, value}).then(() => {
-      const profiles = new Map(settings.aero_profiles.map(profile => [profile.id, profile]));
-      if (value) profiles.set(current.id, {id:current.id, ...value});
-      else profiles.delete(current.id);
-      settings = {...settings, aero_profiles:[...profiles.values()]};
-      if (current !== (editor ?? removing)) {
-        if (!editor && !removing) render();
-        return;
-      }
+      if (value ? current !== editor : current.id !== (editor ?? removing)?.id) return;
       editor = removing = undefined;
       render();
       return context.request('notification.show', {message:tr('aero.saved')});
@@ -164,6 +157,18 @@ export function mount(root, context) {
     }));
   }, {signal});
 
+  function applySettings(next, languageChanged = false) {
+    const first = !settings;
+    const changed = JSON.stringify(settings) !== JSON.stringify(next);
+    settings = next;
+    if (first) {
+      emit('emp-panel-status', '');
+      const profile = settings.aero_profiles.find(profile => profile.id === modelId);
+      if (profile) { openEditor(profile); return; }
+    }
+    if (changed || languageChanged) render();
+  }
+
   return {
     update(props) {
       const languageChanged = language !== props.language;
@@ -172,7 +177,9 @@ export function mount(root, context) {
       if (revision === undefined) {
         revision = props.configurationRevision;
         modelId = props.modelId;
-        void context.request('settings.read').catch(error => {
+        void context.request('settings.read').then(next => {
+          if (!settings) applySettings(next);
+        }).catch(error => {
           if (!settings && !signal.aborted) {
             readFailed = true;
             emit('emp-panel-status', tr(error.message));
@@ -180,15 +187,7 @@ export function mount(root, context) {
         });
       } else if (revision !== props.configurationRevision || readFailed && !settings) {
         revision = props.configurationRevision;
-        const first = !settings;
-        const changed = JSON.stringify(settings) !== JSON.stringify(props.settings);
-        settings = props.settings;
-        if (first) {
-          emit('emp-panel-status', '');
-          const profile = settings.aero_profiles.find(profile => profile.id === modelId);
-          if (profile) { openEditor(profile); return; }
-        }
-        if (changed || languageChanged) render();
+        applySettings(props.settings, languageChanged);
       } else if (settings && languageChanged) render();
     },
     dispose() {}
