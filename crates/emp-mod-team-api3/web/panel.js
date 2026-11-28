@@ -38,9 +38,12 @@ function management(context, kind, name, data, signal) {
   return context.request(kind, {operation:'team.' + name, data, signal});
 }
 
-let background;
+let background, pendingAccount;
+
+const identityLost = error => error.status === 401 || error.payload?.error?.code === 'workspace_authentication_required';
 
 export function mount(root, context) {
+  const generation = background;
   const styles = ['/assets/style.css', '/assets/service-presentation.css'].map(href =>
     Object.assign(document.createElement('link'), {rel:'stylesheet', href}));
   const style = document.createElement('style');
@@ -61,9 +64,15 @@ export function mount(root, context) {
     return body.querySelector('#' + CSS.escape(id));
   };
   const read = async (name, data, signal = reads.signal) => {
-    const value = await management(context, 'management.read', name, data, signal);
-    if (name === 'refresh_status') background?.setStatus(value);
-    return value;
+    const statusRead = name === 'status' || name === 'refresh_status';
+    try {
+      const value = await management(context, 'management.read', name, data, signal);
+      if (statusRead) generation.setStatus(value);
+      return value;
+    } catch (error) {
+      if (statusRead && !signal.aborted && !context.signal.aborted && identityLost(error)) generation.setStatus({joined:false});
+      throw error;
+    }
   };
   const write = async (name, data) => {
     const signal = reads.signal;
@@ -74,7 +83,9 @@ export function mount(root, context) {
   const workspace = createWorkspaceView({
     read, write, element, tr:(...args) => tr(...args),
     notice:(message, error) => { void context.request('notification.show', {message,error}).catch(() => {}); },
-    notifyApproval:id => background?.answered(id),
+    writeForGeneration: generation.write,
+    approveMember: generation.approveMember,
+    recentlyAnswered: generation.recentlyAnswered,
     renderView(title, html, submitLabel, onSubmit, navigation = {}) {
       workspace.stopView();
       reads.abort();
@@ -112,7 +123,7 @@ export function mount(root, context) {
       tr = translator(next);
       if (started) return;
       started = true;
-      background?.attach(approvals);
+      generation.attach(approvals);
       void workspace.load().catch(error => {
         if (error.name !== 'AbortError') status.textContent = error.message;
       });
@@ -120,16 +131,17 @@ export function mount(root, context) {
     dispose() {
       reads.abort();
       workspace.dispose();
-      background?.detach(approvals);
+      generation.detach(approvals);
     }
   };
 }
 
 export function startBackground(context, initialProps) {
-  let current = {joined:false}, front, timer, polling, statusKnown = false;
+  let current = {joined:false}, front, timer, polling, statusRead, statusKnown = false;
   const tr = translator(initialProps);
   const approvals = new Map(), resolved = new Map();
   const read = (name, data, signal) => management(context, 'management.read', name, data, signal);
+  const write = (name, data) => management(context, 'management.write', name, data);
   const notify = (kind, data) => context.request('notification.' + kind, data);
   const canApprove = () => current.joined && ['team_admin','vps_admin'].includes(current.identity?.member?.role);
   const recentlyAnswered = id => Date.now() - (resolved.get(id) || 0) < 30000;
@@ -141,6 +153,11 @@ export function startBackground(context, initialProps) {
   function answered(memberId) {
     resolved.set(memberId, Date.now());
     withdraw(memberId);
+  }
+  async function approveMember(id, approve) {
+    const data = approve ? {id, role:'member', publish:false, sync:true, enabled:true} : {id};
+    await write(approve ? 'member_access' : 'reject_member', data);
+    answered(id);
   }
   function reschedule() {
     clearTimeout(timer);
@@ -172,8 +189,8 @@ export function startBackground(context, initialProps) {
           const id = await notify('show', {
             message:tr('modules.join_request',{name,workspace}), persist:true, group:'team-join',
             actions:[
-              {id:'approve:' + member.id, label:tr('modules.accept_member'), primary:true, attributes:{'data-island-member-approve':member.id}},
-              {id:'decline:' + member.id, label:tr('modules.decline_member'), attributes:{'data-island-member-decline':member.id}}
+              {id:'approve:' + member.id, label:tr('modules.accept_member'), primary:true},
+              {id:'decline:' + member.id, label:tr('modules.decline_member')}
             ]
           });
           if (signal.aborted || recentlyAnswered(member.id)) {
@@ -196,9 +213,7 @@ export function startBackground(context, initialProps) {
     const approve = verb === 'approve';
     const name = member.nickname || member.name;
     try {
-      const data = approve ? {id:member.id, role:'member', publish:false, sync:true, enabled:true} : {id:member.id};
-      await management(context, 'management.write', approve ? 'member_access' : 'reject_member', data);
-      answered(member.id);
+      await approveMember(member.id, approve);
       const message = tr(approve ? 'modules.member_accepted' : 'modules.member_declined',{name});
       if (approvals.size) await notify('remember',{entries:[{id:`team-${member.id}-${Date.now()}`, message, time:Date.now()}]});
       else await notify('show',{message});
@@ -216,11 +231,20 @@ export function startBackground(context, initialProps) {
   function setStatus(status) {
     current = status;
     statusKnown = true;
+    if (status.joined) pendingAccount = undefined;
     void context.request('presentation.update', {
       logo:current.joined ? 'EMPT' : 'EMP',
       tutorials:current.joined ? workspaceLessons : []
     }).catch(() => {});
     reschedule();
+  }
+  function refreshStatus() {
+    if (statusKnown || statusRead) return;
+    statusRead = read('status').then(status => {
+      if (!statusKnown) setStatus(status);
+    }).catch(error => {
+      if (!statusKnown && !context.signal.aborted && identityLost(error)) setStatus({joined:false});
+    }).finally(() => { statusRead = undefined; });
   }
   async function refresh(props) {
     try {
@@ -237,15 +261,15 @@ export function startBackground(context, initialProps) {
   background = {
     attach(owner) { front = owner; reschedule(); },
     detach(owner) { if (front === owner) { front = null; reschedule(); } },
-    answered, setStatus,
+    approveMember, recentlyAnswered, setStatus, write, refreshStatus,
     action:action => void decide(action),
     refresh,
     written(operation, value) {
       if (['team.login','team.logout','team.handover'].includes(operation)) setStatus(value);
     },
-    dispose() { clearTimeout(timer); polling?.abort(); background = undefined; }
+    dispose() { clearTimeout(timer); polling?.abort(); pendingAccount = background = undefined; }
   };
-  void read('status').then(status => { if (!statusKnown) setStatus(status); }).catch(() => {});
+  refreshStatus();
   void refresh(initialProps);
   return background;
 }

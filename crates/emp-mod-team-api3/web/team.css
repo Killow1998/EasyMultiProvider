@@ -44,13 +44,6 @@
 @media(max-width:640px){.team-usage-summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:420px){.team-identity{flex-wrap:wrap}.team-meta{margin:2px 0 0;flex-basis:100%}}
 
-.team-model-usage{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px 16px;margin:0;font-variant-numeric:tabular-nums}
-.team-model-usage dt{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.team-model-usage dd{margin:0;text-align:right;white-space:nowrap}
-.team-model-usage dd small{display:block;color:var(--muted);font-size:11px}
-.team-model-usage .team-model-head{color:var(--muted);font-size:12px;font-weight:400}
-.team-model-usage .team-breakdown-total{padding-top:6px;border-top:1px solid var(--border);font-weight:600}
-.shadow-feedback-table:has(.team-model-usage){width:360px}
 
 .team-members-toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px}
 .team-members-toolbar .period-presets{margin:0}

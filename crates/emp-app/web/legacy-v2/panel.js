@@ -16,6 +16,7 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
     const previous = workspace;
     workspace = undefined;
     previous.reads.abort();
+    previous.backgroundReads.abort();
     previous.panel?.stopInvite();
     previous.panel?.dispose();
     present({});
@@ -38,13 +39,18 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
 
   function startBackground(row) {
     const session = workspace = {
-      key:modulePanelKey(row), reads:new AbortController(),
+      key:modulePanelKey(row), reads:new AbortController(), backgroundReads:new AbortController(),
       resetReads() { this.reads.abort(); this.reads = new AbortController(); }
     };
     const live = () => workspace === session && current(row);
+    const answered = new Map();
+    const refreshStatus = () => {
+      if (session.statusKnown || session.statusRead) return;
+      session.statusRead = session.panel.refresh().catch(() => {}).finally(() => { session.statusRead = null; });
+    };
     const refresh = async () => {
       try {
-        const signal = session.reads.signal;
+        const signal = session.backgroundReads.signal;
         const entries = await api('/api/team/notices', {signal});
         if (!live() || signal.aborted) return;
         const currency = new Intl.NumberFormat(props().language,{style:'currency',currency:'USD'});
@@ -62,22 +68,32 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
         if (!live()) return;
         const operation = path.slice('/api/team/'.length);
         const read = legacyTeamReadOperations.has(operation);
+        const approval = operation === 'member_access' || operation === 'reject_member';
         const signal = session.reads.signal, owner = session.owner;
-        const deliver = () => live() && (read ? !signal.aborted : session.owner === owner);
+        const deliver = () => live() && (read ? !signal.aborted : approval || session.owner === owner);
         api(path, read ? {...options, signal} : options).then(async value => {
           if (operation === 'status' && deliver()) session.statusKnown = true;
+          if (approval && live()) answered.set(JSON.parse(options.body).id, Date.now() + 30000);
           if (live() && (operation === 'logout' || operation === 'handover')) {
             session.resetReads();
             session.panel.dispose();
             present({});
           }
           if (legacyTeamAccountWrites.has(operation)) await accountsChanged();
-          if (deliver()) resolve(value);
+          if (deliver()) {
+            if (operation === 'list_members') {
+              const now = Date.now();
+              for (const [id, expires] of answered) if (expires <= now) answered.delete(id);
+              value.members = value.members.filter(member => !member.pending || !answered.has(member.id));
+            }
+            resolve(value);
+          }
+          else if (operation === 'status') reject(signal.reason);
           else if (live() && ['login','logout','handover'].includes(operation)) {
             session.resetReads();
             void session.panel.refresh().catch(() => {});
           }
-        }).catch(error => { if (deliver()) reject(error); });
+        }).catch(error => { if (deliver() || operation === 'status') reject(error); });
       });
       session.panel = factory({api:ownedApi, openModal:(...args) => {
         if (live() && session.owner?.isConnected) {
@@ -87,10 +103,10 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
       }, notice:(...args) => { if (live()) notice(...args); }, $:legacyPanelElement, esc, tr,
         weeklyBudget:true, memberRemoval:true, getState:() => state,
         onChange:() => { if (live()) void moduleSettings.refresh().catch(() => {}); }, onSync:() => {}});
-      void session.panel.refresh().catch(() => {});
+      refreshStatus();
     });
     void refresh();
-    return session.loading.then(() => ({refresh}));
+    return session.loading.then(() => ({refresh, refreshStatus}));
   }
 
   async function open(owner, row, {modelId}, back) {
@@ -109,7 +125,7 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
         session.resetReads();
         session.panel.stopInvite();
         if (session.statusKnown) session.panel.watch();
-        else void session.panel.refresh().catch(() => {});
+        else refreshStatus();
       };
       await session.panel.refresh();
       if (owner.isConnected && current(row)) {

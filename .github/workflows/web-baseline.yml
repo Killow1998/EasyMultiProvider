@@ -28,7 +28,7 @@ jobs:
           shared-key: web-baseline-1.93.1
           cache-bin: false
       - name: Build the real EMP application and official modules
-        run: cargo build --locked -p emp-app -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team --bins
+        run: cargo build --locked -p emp-app -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team -p emp-mod-team-api3 --bins
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: "22"

@@ -173,7 +173,7 @@ pub(crate) fn execute(
                     return Err("login_cancelled");
                 }
                 if let Some(name) = &pending.account_name {
-                    crate::services::accounts::import_emp_login_account_state(
+                    let account = crate::services::accounts::import_emp_login_account_state(
                         state,
                         &json!({"name":name,"auth_json":auth}),
                     )
@@ -184,7 +184,7 @@ pub(crate) fn execute(
                             "login_import_failed"
                         }
                     })?;
-                    return Ok(json!({"status":"completed","restart_required":false}));
+                    return Ok(json!({"status":"completed","restart_required":false,"account_id":account["id"]}));
                 }
                 credentials::install(state, &pending.expected, &auth)
             });

@@ -731,6 +731,9 @@ fn submitted_login_survives_disconnect_and_completion_is_applied_once() {
             let done = fixture.post(status, b"{}", 200).await;
             assert_eq!(done["status"], "completed");
             assert_eq!(done["restart_required"], !importing);
+            if let Some(id) = &id {
+                assert_eq!(done["account_id"], id.as_str());
+            }
             assert_eq!(fixture.post(status, b"{}", 200).await, done);
             assert_eq!(written(), before);
             {

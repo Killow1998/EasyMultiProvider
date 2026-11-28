@@ -72,6 +72,7 @@ function createNotifications({$, tr, getLanguage}) {
     const button = document.createElement('button');
     button.type = 'button'; button.textContent = action.label;
     button.className = action.primary ? 'notification-action primary' : 'notification-action';
+    if (action.id !== undefined) button.dataset.notificationAction = action.id;
     for (const [name,value] of Object.entries(action.attributes || {})) button.setAttribute(name, value);
     button.onclick = () => {
       if (item.persist ? stickies.includes(item) : currentId === item.id) action.run?.();

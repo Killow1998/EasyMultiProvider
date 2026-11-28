@@ -131,9 +131,8 @@ function modulePanelContext(row, reads, current, host, onAction) {
         case 'notification.show': {
           const id = host.showNotice(payload.message, payload.error, {
             persist:payload.persist, group:payload.group,
-            actions:payload.actions?.map(({id, label, primary, attributes}) => ({
-              label, primary,
-              attributes:Object.fromEntries(Object.entries(attributes ?? {}).filter(([key]) => /^data-[a-z0-9-]+$/.test(key))),
+            actions:payload.actions?.map(({id, label, primary}) => ({
+              id, label, primary,
               run:() => { if (current()) onAction(id); }
             }))
           });
@@ -170,7 +169,11 @@ function createModuleBackgrounds(host, legacy) {
       owner.dispose();
     }
     for (const [id, row] of desired) {
-      if (active.has(id)) continue;
+      const previous = active.get(id);
+      if (previous) {
+        previous.instance?.refreshStatus?.();
+        continue;
+      }
       const reads = new AbortController(), owner = {key:modulePanelKey(row)};
       const current = () => active.get(id) === owner;
       const {context, dispose} = modulePanelContext(row, reads, current, host, action => owner.instance.action(action));

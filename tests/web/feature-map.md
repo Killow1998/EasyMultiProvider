@@ -8,7 +8,7 @@ U01–U06 的浏览器测试入口。这里的入口来自 `crates/emp-app/web/`
 
 ```bash
 cargo build --locked -p emp-app
-cargo build --locked -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team --bins
+cargo build --locked -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team -p emp-mod-team-api3 --bins
 export EMP_BIN="$PWD/target/debug/EMP"
 cd tests/web
 npm ci
@@ -28,13 +28,13 @@ npm test -- recovery.spec.mjs
 npm test -- modules.spec.mjs
 ```
 
-完整入口应发现 **23 个测试**（U06 为 5 个），其中 U04 编辑中打开通知信箱的 1 项标为 `test.fail`（已知产品问题，预期失败）；不能把零测试、跳过项或过滤后的局部结果当作全部基线通过。只运行一个 Chromium headless project，`workers: 1`、不自动重试。用例以 U 编号命名，结果附二进制路径、SHA-256、浏览器和 Node 版本；失败保留 trace、截图和脱敏 EMP 日志
+完整入口应发现 **67 个测试**（`modules.spec.mjs` 为 33 个），其中 U04 编辑中打开通知信箱的 1 项标为 `test.fail`（已知产品问题，预期失败）；不能把零测试、跳过项或过滤后的局部结果当作全部基线通过。只运行一个 Chromium headless project，`workers: 1`、不自动重试。结果附二进制路径、SHA-256、浏览器和 Node 版本；失败保留 trace、截图和脱敏 EMP 日志
 
 每个 EMP 实例使用独立临时工作目录、HOME、CODEX_HOME、XDG 目录和配置。只继承 PATH、系统路径和语言环境；不继承凭据或桌面会话。端口随机分配且必须高于 4300。外网请求在夹具环境中指向不可达的环回代理，环回假上游直连；浏览器只放行 `127.0.0.1` 上高于 4300 的 HTTP 端口，其余请求中止。结束时对自己的进程组发送 TERM，退出后清除残余子进程，再回收临时目录。不会连接运行中的 EMP 或使用真实模型凭据
 
 `fixtures.mjs` 默认将 `EMP_UPDATE_TEST_REPOSITORY_URL` 和 `EMP_UPDATE_TEST_API_URL` 设为不可达的 `http://127.0.0.1:9/releases`；U05、U06 通过 `release: { repositoryURL, apiURL }` 将其指向本地 Release 服务。`services/updates.rs` 的 `test_endpoints()` 仅在 debug 构建接收它们，因此本基线要求 debug 二进制；默认夹具日志中的 `EMP update retry ... os_error 111` 是预期结果
 
-U06 从 `EMP_BIN` 同目录读取四个 `empmod-*` 可执行文件，缺失或不可执行时直接失败并给出上面的模组构建命令；不自动构建或下载。模组版本和宿主 API 由真实二进制握手读取，Core 版本由 `EMP --version` 读取。`modules-fixture.mjs` 提供与 Rust `ModuleRelease` 相同的资产命名、大小、SHA-256 digest、下载地址和分页 Release 元数据：第一页为当前 Core tag，第二页为独立模组 tag。所有安装及 registry 写入都由正式 UI 安装入口完成，夹具不预写模组 registry
+U06 从 `EMP_BIN` 同目录读取 API2 模组和 API3 Team 的 `empmod-*` 可执行文件，缺失或不可执行时直接失败并给出上面的模组构建命令；不自动构建或下载。API2 模组版本和宿主 API 由真实二进制握手读取，Core 版本由 `EMP --version` 读取。`modules-fixture.mjs` 提供与 Rust `ModuleRelease` 相同的资产命名、大小、SHA-256 digest、下载地址和分页 Release 元数据：第一页为当前 Core tag，第二页为独立模组 tag。API2 经正式 UI 安装，API3 Team 由夹具预置真实制品及隔离 registry
 
 Team 运行真实 `empmod-team serve --state DIR --listen 127.0.0.1:PORT`，状态目录和 HOME 隔离。夹具只通过真实 Team HTTP 接口建立团队管理员账号和邀请码；浏览器负责登录、成员申请、批准、上传、审核及同步。环回 relay 将团队请求交给真实 Team 服务，将模型目录和推理请求交给本地假上游。浏览器的非环回请求及 `/api/team/discover` 被中止，测试使用手动填写的环回地址；邀请码在 Team 服务端直接签发，避免启动局域网发现广播。EMP、Release、上游、relay 和 Team 监听端口均随机且高于 4300
 

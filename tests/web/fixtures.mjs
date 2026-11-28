@@ -349,7 +349,7 @@ export const test = base.extend({
   emp: async ({ empFactory, empOptions }, use) => { await use(await empFactory(empOptions)); },
   responseGates: async ({ page }, use) => {
     const gates = [];
-    await use(async (path, method = 'GET', target = page) => {
+    await use(async (path, method = 'GET', target = page, json) => {
       const arrived = deferred(), released = deferred(), finished = deferred(), cancelled = deferred();
       let request, used = false;
       const gate = { arrived: arrived.promise, finished: finished.promise, cancelled: cancelled.promise,
@@ -367,7 +367,7 @@ export const test = base.extend({
         arrived.resolve({ request, response });
         await released.promise;
         // Always settle the route: an aborted request still goes through fulfill (which throws), otherwise unrouteAll waits forever.
-        try { await route.fulfill({ response }); }
+        try { await route.fulfill(json === undefined ? { response } : { response, json }); }
         catch (error) {
           if (!request.failure()) throw error;
           return;

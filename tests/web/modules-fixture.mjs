@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test as base, expect, fakeUpstream, freePort, isolatedEnvironment, listen } from './fixtures.mjs';
 
-const buildModules = 'cargo build --locked -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team --bins';
+const buildModules = 'cargo build --locked -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team -p emp-mod-team-api3 --bins';
 
 function moduleProcesses(emp, id = '') {
   const prefix = join(emp.root, 'state', 'modules', id ? id + '-' : '');
@@ -144,6 +144,8 @@ export const test = base.extend({
       const legacy = moduleRelease.modules.get('team');
       if (protocol === 2) return {emp:await moduleEmpFactory(options), module:legacy};
       const path = join(dirname(binary.path), 'empmod-team-api3');
+      try { await access(path, constants.X_OK); }
+      catch (error) { throw new Error(`Missing real module binary ${path}: ${error.message}; first run ${buildModules} with the same target directory and profile as EMP`); }
       const bytes = await readFile(path);
       const manifest = await readFile(new URL('../../crates/emp-mod-team-api3/Cargo.toml', import.meta.url), 'utf8');
       const version = manifest.match(/^version = "([^"]+)"/m)[1];
@@ -218,7 +220,7 @@ export const test = base.extend({
       expect(relayPort).toBeGreaterThan(4300);
       const url = `http://127.0.0.1:${relayPort}`;
       const request = async (path, body, token) => {
-        const response = await fetch(url + '/workspace/v1/' + path, { method: 'POST',
+        const response = await fetch(url + '/workspace/v1/' + path, { method: body === undefined ? 'GET' : 'POST',
           headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
           body: JSON.stringify(body) });
         expect(response.status, await response.clone().text()).toBe(200);
@@ -229,7 +231,7 @@ export const test = base.extend({
       const manager = await request('login', { name: 'manager', password, device: 'b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1' });
       const invite = await request('join-code', {}, manager.token);
       await testInfo.attach('team-server', { body: JSON.stringify({ pid: child.pid, port, relayPort }), contentType: 'application/json' });
-      await use({ url, password, code: invite.code, catalog, request });
+      await use({ url, password, code: invite.code, catalog, request, managerToken: manager.token });
     } finally {
       try {
         if (relay?.listening) await closeServer(relay);

@@ -11,7 +11,7 @@ function teamFailure(tr, error) {
     ? tr('modules.' + code) : error.message;
 }
 
-function createWorkspaceView({read, write, renderView, notice, element, tr, notifyApproval}) {
+function createWorkspaceView({read, write, renderView, notice, element, tr, writeForGeneration, approveMember, recentlyAnswered}) {
   const periodPresetLabel = id => tr(({all:'core.all_history','1d':'core.last_day','7d':'core.last_7_days','30d':'core.last_30_days'})[id] || id);
   const subscriptionPlanLabel = value => {
     const normalized = value.trim().toLowerCase().replace(/[\s-]+/g,'_');
@@ -47,7 +47,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, noti
   const dashboardMoney = nanos => money(nanos,false);
   const spendLimit = (row, limit) => `${escapeHtml(dashboardMoney(spend(row)))} / ${budgetDisplay(limit,dashboardMoney)}`;
   const number = value => Number.isFinite(value) ? value.toLocaleString(locale()) : '—';
-  const weeklyResetDefault = () => action('weekly_budget', {
+  const weeklyResetDefault = (save = write) => save('weekly_budget', {
     action:'initialize',timezone:Intl.DateTimeFormat().resolvedOptions().timeZone
   });
   const weekday = value => new Intl.DateTimeFormat(locale(),{weekday:'long',timeZone:'UTC'})
@@ -80,8 +80,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, noti
   }
 
   function open(back) {
-    stopPending();
-    if (!current.joined) return join(back);
+    if (!current.joined) return pendingAccount ? pending(back, pendingAccount) : join(back);
     remember(current.base, current.identity?.workspace?.name);
     const member = scope();
     const workspace = current.identity.workspace.name;
@@ -174,7 +173,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, noti
       }
     }).catch(error => {
       if (!view.isConnected) return;
-      if (error.status === 401 || error.payload?.error?.code === 'workspace_authentication_required') {
+      if (identityLost(error)) {
         current = {joined:false,base:current.base};
         join(back, true);
       } else showError(view,error);
@@ -524,8 +523,11 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, noti
   }
 
   function pending(back, account) {
-    stopPending();
-    const signIn = () => join(back, true, {base:account.base,workspace:account.workspace,name:account.name,nickname:account.nickname});
+    pendingAccount = account;
+    const signIn = () => {
+      pendingAccount = undefined;
+      join(back, true, {base:account.base,workspace:account.workspace,name:account.name,nickname:account.nickname});
+    };
     renderView(tr('modules.join_workspace'), `<div id="team_pending" class="team-pending" role="status">
       <span class="team-pending-spinner" aria-hidden="true"></span>
       <h3>${tr('modules.waiting_for_approval')}</h3>
@@ -538,7 +540,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, noti
     const poll = async () => {
       if (!view.isConnected) return;
       try {
-        const signedIn = await action('login', account);
+        const signedIn = await writeForGeneration('login', account);
         if (!view.isConnected) return;
         current = signedIn;
         open(back);
@@ -549,6 +551,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, noti
         if (code === 'workspace_join_pending' || code === 'workspace_login_limited' || !error.status || error.status >= 500) {
           pendingTick = setTimeout(poll, 5000);
         } else if (code === 'workspace_join_rejected') {
+          pendingAccount = undefined;
           join(back, false, {base:account.base,workspace:account.workspace,name:account.name,nickname:account.nickname});
           notice(failure(error), true);
         } else {
@@ -647,11 +650,11 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, noti
   function modelUsage(row) {
     const models = [...row.models].sort((left, right) => (tokens(right) ?? 0) - (tokens(left) ?? 0));
     const unknown = value => value ? `<small>${escapeHtml(tr('modules.unknown_count',{count:number(value)}))}</small>` : '';
-    return `<dl class="team-model-usage">
-      <dt class="team-model-head">${tr('modules.model')}</dt><dd class="team-model-head">Token</dd><dd class="team-model-head">${tr('modules.spend')}</dd>
-      ${models.map(model => `<dt title="${escapeHtml(model.model)}">${escapeHtml(model.model)}</dt><dd>${escapeHtml(number(tokens(model)))}</dd><dd>${escapeHtml(money(spend(model)))}${unknown(model.unknown_cost_requests)}</dd>`).join('')}
-      <dt class="team-breakdown-total">${tr('modules.total')}</dt><dd class="team-breakdown-total">${escapeHtml(number(tokens(row)))}</dd><dd class="team-breakdown-total">${escapeHtml(money(spend(row)))}</dd>
-    </dl>`;
+    return `<table>
+      <thead><tr><th scope="col">${tr('modules.model')}</th><th scope="col">Token</th><th scope="col">${tr('modules.spend')}</th></tr></thead>
+      <tbody>${models.map(model => `<tr><th scope="row">${escapeHtml(model.model)}</th><td>${escapeHtml(number(tokens(model)))}</td><td>${escapeHtml(money(spend(model)))}${unknown(model.unknown_cost_requests)}</td></tr>`).join('')}</tbody>
+      <tfoot><tr><th scope="row">${tr('modules.total')}</th><td>${escapeHtml(number(tokens(row)))}</td><td>${escapeHtml(money(spend(row)))}</td></tr></tfoot>
+    </table>`;
   }
 
   const managementTabs = [['members','data-team-manage-members','modules.manage_members'],
@@ -728,17 +731,19 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, noti
           }
           return;
         }
-        members = list.members;
+        members = list.members.filter(member => !member.pending || !recentlyAnswered(member.id));
         const hasRemoval = members.some(member => Object.hasOwn(member,'can_remove'));
         const hasModes = Object.hasOwn(list,'budget_mode');
         weeklyMode = hasModes && list.budget_mode === 'weekly_usd';
         modePicker.hidden = !hasModes;
         modePicker.value = list.budget_mode || 'daily_usd';
         modePicker.onchange = async () => {
+          if (!panel.isConnected) return;
+          const mode = modePicker.value;
           modePicker.disabled = true;
           try {
-            if (modePicker.value === 'weekly_usd' && !list.weekly_reset) await weeklyResetDefault();
-            await action('weekly_budget',{action:'mode',mode:modePicker.value});
+            if (mode === 'weekly_usd' && !list.weekly_reset) await weeklyResetDefault(writeForGeneration);
+            await writeForGeneration('weekly_budget',{action:'mode',mode});
             if (panel.isConnected) reopen();
           } catch (error) {
             modePicker.value = list.budget_mode;
@@ -823,12 +828,10 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, noti
       const button = event.target.closest('[data-member-approve],[data-member-decline]');
       const approve = button?.hasAttribute('data-member-approve');
       const member = members?.find(item => item.id === (approve ? button.dataset.memberApprove : button?.dataset.memberDecline));
-      if (!member) return;
+      if (!member || !table.isConnected) return;
       button.disabled = true;
       try {
-        if (approve) await action('member_access',{id:member.id,role:'member',publish:false,sync:true,enabled:true});
-        else await action('reject_member',{id:member.id});
-        notifyApproval(member.id);
+        await approveMember(member.id, approve);
         if (panel.isConnected) reopen();
       } catch (error) {
         showError(panel,error);
