@@ -1,4 +1,4 @@
-function createRoutingSettings({api, getState, cloneState, persistState, openModal, closeModal, $, esc, tr}) {
+function createRoutingSettings({api, getState, persistState, openModal, closeModal, $, esc, tr}) {
   const memoryStages = [
     {field:'memory_extraction_model', effort:'memory_extraction_effort', defaultEffort:'low', id:'routing_memory_extraction_model', kind:'memory_extraction', defaultKey:'extract_model', label:'models.memory_extraction_model', help:'models.memory_extraction_help'},
     {field:'memory_model', effort:'memory_consolidation_effort', defaultEffort:'medium', id:'routing_memory_model', kind:'memory_consolidation', defaultKey:'consolidation_model', label:'models.memory_model', help:'models.memory_routing_help'},
@@ -77,8 +77,8 @@ function createRoutingSettings({api, getState, cloneState, persistState, openMod
       }
     };
   }
-  function open({back} = {}, draft) {
-    const state = getState(), eligible = accounts(state);
+  function open({back} = {}, draft, state = getState()) {
+    const eligible = accounts(state);
     draft ||= {review:state.auto_review_fallback !== false, mode:state.image_routing?.mode || 'follow', account:state.image_routing?.account_id || '', credit:state.image_routing?.credit || {}, memory_model:state.memory_model || '', memory_extraction_model:state.memory_extraction_model ?? state.memory_model ?? '', memory_extraction_effort:state.memory_extraction_effort || '', memory_consolidation_effort:state.memory_consolidation_effort || ''};
     const selected = draft.account || eligible[0]?.id || '';
     const options = eligible.map(account => `<option value="${esc(account.id)}" ${account.id === selected ? 'selected' : ''}>${esc(account.name || account.id)}</option>`).join('');
@@ -118,7 +118,7 @@ function createRoutingSettings({api, getState, cloneState, persistState, openMod
       </div>
       ${memoryRows}
     </div>`, tr("save_display"), async () => {
-      const candidate = cloneState(), form = $('routing_image_mode').closest('.routing-settings'), controls = [...form.querySelectorAll('input,select,button')];
+      const candidate = structuredClone(state), form = $('routing_image_mode').closest('.routing-settings'), controls = [...form.querySelectorAll('input,select,button')];
       candidate.auto_review_fallback = $('routing_review').getAttribute('aria-checked') === 'true';
       const mode = $('routing_image_mode').value, account = $('routing_image_account').value;
       if (mode === 'account' && !accounts(getState()).some(item => item.id === account)) throw new Error(tr("models.choose_an_available_subscription_account"));
@@ -140,10 +140,12 @@ function createRoutingSettings({api, getState, cloneState, persistState, openMod
       const effortChanged = memoryStages.some(stage => candidate[stage.effort] !== (getState()[stage.effort] ?? ''));
       controls.forEach(control => control.disabled = true);
       try {
-        await persistState(tr(memoryChanged ? 'models.memory_routing_saved' : effortChanged ? 'models.memory_effort_saved' : 'models.routing_settings_saved'), candidate);
+        await persistState(tr(memoryChanged ? 'models.memory_routing_saved' : effortChanged ? 'models.memory_effort_saved' : 'models.routing_settings_saved'), candidate, message => {
+          if (form.isConnected) { open({back}); $('modal_status').textContent = message; }
+        });
         if (form.isConnected) (back || closeModal)();
       } finally { controls.forEach(control => control.disabled = false); }
-    }, null, {back, reopen:() => open({back}, read())});
+    }, null, {back, reopen:() => open({back}, read(), state)});
     function readCredit() {
       return {provider:$('credit_provider').value, model:$('credit_model').value,
         budget_cents:Math.round($('credit_budget').valueAsNumber * 100), percent:$('credit_percent').valueAsNumber,

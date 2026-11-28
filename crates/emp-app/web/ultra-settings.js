@@ -1,4 +1,4 @@
-function createUltraSettings({getState, cloneState, persistState, openModal, closeModal, $, esc, tr, help}) {
+function createUltraSettings({getState, persistState, openModal, closeModal, $, esc, tr, help}) {
   function models(state) {
     const eligible = (state.catalog_models || []).filter(model => model.ultra_reasoning_levels?.length);
     return (state.catalog_families || []).flatMap(family => {
@@ -19,7 +19,7 @@ function createUltraSettings({getState, cloneState, persistState, openModal, clo
     }).join('');
     openModal(tr('models.ultra_actual_effort'), `<div id="ultra_settings" class="routing-settings"><div class="collaboration-title"><p class="setting-help">${tr('models.ultra_hint')}</p>${help(tr('models.ultra_help'))}</div>${body || `<p class="muted">${tr('models.ultra_unavailable')}</p>`}</div>`, entries.length ? tr('save_display') : '', entries.length ? async () => {
       const form = $('ultra_settings'), controls = [...form.querySelectorAll('select')];
-      const candidate = cloneState();
+      const candidate = structuredClone(state);
       candidate.ultra_reasoning_efforts ||= {};
       for (const control of controls) {
         const family = control.dataset.ultraFamily;
@@ -28,7 +28,9 @@ function createUltraSettings({getState, cloneState, persistState, openModal, clo
       }
       controls.forEach(control => control.disabled = true);
       try {
-        await persistState(tr('models.ultra_saved'), candidate);
+        await persistState(tr('models.ultra_saved'), candidate, message => {
+          if (form.isConnected) { open({back}); $('modal_status').textContent = message; }
+        });
         if (form.isConnected) (back || closeModal)();
       } finally { controls.forEach(control => control.disabled = false); }
     } : null, null, {back});

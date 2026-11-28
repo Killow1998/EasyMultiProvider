@@ -158,6 +158,7 @@ fn build(root: &Path, skip_service_smoke: bool) -> Result<Vec<PathBuf>> {
         &artifacts,
         &emp_modules::Module::STANDARD,
         Some(VERSION),
+        false,
     )?;
     let manifest = build_root.join("transition.rs");
     write_transition_manifest(&manifest, |module| artifacts.join(module.asset()))?;
@@ -220,11 +221,11 @@ pub fn run_module(args: &[String]) -> Result {
     let (id, api3, output) = match args {
         [id] => (id, false, project_root().join("artifacts")),
         [id, flag, path] if flag == "--output" => (id, false, PathBuf::from(path)),
-        [id, flag, api] if id == "aero" && flag == "--host-api" && api == "3" => {
+        [id, flag, api] if id != "team" && flag == "--host-api" && api == "3" => {
             (id, true, project_root().join("artifacts/3"))
         }
         [id, flag, api, out, path]
-            if id == "aero" && flag == "--host-api" && api == "3" && out == "--output" =>
+            if id != "team" && flag == "--host-api" && api == "3" && out == "--output" =>
         {
             (id, true, PathBuf::from(path))
         }
@@ -238,7 +239,7 @@ pub fn run_module(args: &[String]) -> Result {
         .find(|module| module.id() == id)
         .ok_or_else(usage)?;
     fs::create_dir_all(&output).map_err(|error| format!("create {}: {error}", output.display()))?;
-    let asset = build_modules(&project_root(), &output, &[module], None)?.remove(0);
+    let asset = build_modules(&project_root(), &output, &[module], None, api3)?.remove(0);
     let checksum = write_checksum(&asset)?;
     println!("{}\n{}", asset.display(), checksum.display());
     Ok(())
@@ -264,9 +265,75 @@ pub(crate) fn build_aero(output: &Path, api3: bool) -> Result<PathBuf> {
     Ok(asset)
 }
 
-fn probe_aero_api3(mut command: Command, executable: &Path) -> Result {
+fn probe_aero_api3(command: Command, executable: &Path) -> Result {
+    probe_api3(command, executable, true, |manifest| {
+        let entry = "panel.js";
+        let expected = [
+            Contribution::InferenceBackend {
+                id: Module::Aero.id().into(),
+                responses: "/v1/responses".into(),
+                compact: "/v1/responses/compact".into(),
+            },
+            Contribution::ClaudeCliCallbacks {},
+            Contribution::Catalog,
+            Contribution::Hook {
+                phase: HookPhase::ProjectCatalog,
+            },
+            Contribution::SettingsSection {
+                section: SettingsSection::AeroProfiles,
+            },
+            Contribution::EsmPanel(Panel {
+                kind: PanelKind::Panel,
+                id: "settings".into(),
+                entry: entry.into(),
+                revision: "1".into(),
+                format: PanelFormat::Esm,
+                uses: PanelUses {
+                    settings: true,
+                    toolbar: Some(ToolbarSlot::ModelRoutes),
+                    catalog_edit: true,
+                    background: false,
+                },
+                requests: vec![
+                    PanelRequest::SettingsRead,
+                    PanelRequest::SettingsWrite,
+                    PanelRequest::NotificationShow,
+                ],
+            }),
+        ];
+        let source = include_str!("../../modules/aero/worker_api3.py");
+        let version = crate::check::modules::version(source, "VERSION")
+            .ok_or("missing Aero API3 package version")?;
+        if manifest.id != Module::Aero.id()
+            || manifest.module_version != version
+            || manifest.host_api
+                != (ApiRequirement {
+                    major: 3,
+                    min_minor: 0,
+                })
+            || manifest.contributions.len() != expected.len()
+            || !expected
+                .iter()
+                .all(|entry| manifest.contributions.contains(entry))
+            || manifest.validate(HOST_API_V3).is_err()
+        {
+            return Err("invalid Aero API3 package manifest".into());
+        }
+        Ok((
+            entry.into(),
+            include_str!("../../modules/aero/web-api3/panel.js").replace("\r\n", "\n"),
+        ))
+    })
+}
+
+fn probe_api3(
+    mut command: Command,
+    executable: &Path,
+    has_data_port: bool,
+    validate: impl FnOnce(emp_modules::manifest::ModuleManifest) -> Result<(String, String)>,
+) -> Result {
     let error = |error: &dyn std::fmt::Display| format!("{}: {error}", executable.display());
-    let state = crate::temporary_directory("emp-aero-package-")?;
+    let state = crate::temporary_directory("emp-api3-package-")?;
     let mut child = KillOnDrop(
         command
             .stdin(Stdio::piped())
@@ -282,7 +349,7 @@ fn probe_aero_api3(mut command: Command, executable: &Path) -> Result {
     )
     .map_err(|cause| error(&cause))?;
     let bearer = ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new())
-        .map_err(|_| "could not generate Aero package probe bearer")?;
+        .map_err(|_| "could not generate API3 package probe bearer")?;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     let params = serde_json::to_value(Initialize {
         host_api: HOST_API_V3,
@@ -300,86 +367,36 @@ fn probe_aero_api3(mut command: Command, executable: &Path) -> Result {
         manifest,
         data_port,
     } = serde_json::from_value(reply).map_err(|cause| error(&cause))?;
-    let entry = "panel.js";
-    let expected = [
-        Contribution::InferenceBackend {
-            id: Module::Aero.id().into(),
-            responses: "/v1/responses".into(),
-            compact: "/v1/responses/compact".into(),
-        },
-        Contribution::ClaudeCliCallbacks {},
-        Contribution::Catalog,
-        Contribution::Hook {
-            phase: HookPhase::ProjectCatalog,
-        },
-        Contribution::SettingsSection {
-            section: SettingsSection::AeroProfiles,
-        },
-        Contribution::EsmPanel(Panel {
-            kind: PanelKind::Panel,
-            id: "settings".into(),
-            entry: entry.into(),
-            revision: "1".into(),
-            format: PanelFormat::Esm,
-            uses: PanelUses {
-                settings: true,
-                toolbar: Some(ToolbarSlot::ModelRoutes),
-                catalog_edit: true,
-                background: false,
-            },
-            requests: vec![
-                PanelRequest::SettingsRead,
-                PanelRequest::SettingsWrite,
-                PanelRequest::NotificationShow,
-            ],
-        }),
-    ];
-    let source = include_str!("../../modules/aero/worker_api3.py");
-    let version = crate::check::modules::version(source, "VERSION")
-        .ok_or("missing Aero API3 package version")?;
-    if manifest.id != Module::Aero.id()
-        || manifest.module_version != version
-        || manifest.host_api
-            != (ApiRequirement {
-                major: 3,
-                min_minor: 0,
-            })
-        || manifest.contributions.len() != expected.len()
-        || !expected
-            .iter()
-            .all(|entry| manifest.contributions.contains(entry))
-        || manifest.validate(HOST_API_V3).is_err()
-    {
-        return Err(error(&"invalid Aero API3 package manifest"));
-    }
+    let (entry, source) = validate(manifest).map_err(|cause| error(&cause))?;
     let panel: String = serde_json::from_value(
         handle
             .call(
                 READ_PANEL,
-                serde_json::to_value(PanelRead {
-                    entry: entry.into(),
-                })
-                .map_err(|cause| error(&cause))?,
+                serde_json::to_value(PanelRead { entry }).map_err(|cause| error(&cause))?,
                 Duration::from_secs(5),
             )
             .map_err(|cause| error(&cause))?,
     )
     .map_err(|cause| error(&cause))?;
-    if panel != include_str!("../../modules/aero/web-api3/panel.js").replace("\r\n", "\n") {
-        return Err(error(&"invalid Aero API3 package panel resource"));
+    if panel != source {
+        return Err(error(&"invalid API3 package panel resource"));
     }
-    let port = data_port.ok_or_else(|| error(&"missing Aero API3 data port"))?;
-    TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port.get())),
-        Duration::from_secs(5),
-    )
-    .map_err(|cause| error(&cause))?;
+    if has_data_port != data_port.is_some() {
+        return Err(error(&"unexpected API3 package data port"));
+    }
+    if let Some(port) = data_port {
+        TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port.get())),
+            Duration::from_secs(5),
+        )
+        .map_err(|cause| error(&cause))?;
+    }
     handle.close_output();
-    wait_for_aero_shutdown(&mut child.0, peer, Instant::now() + Duration::from_secs(5))
+    wait_for_api3_shutdown(&mut child.0, peer, Instant::now() + Duration::from_secs(5))
         .map_err(|cause| error(&cause))
 }
 
-fn wait_for_aero_shutdown(child: &mut Child, peer: Peer, deadline: Instant) -> io::Result<()> {
+fn wait_for_api3_shutdown(child: &mut Child, peer: Peer, deadline: Instant) -> io::Result<()> {
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -388,20 +405,20 @@ fn wait_for_aero_shutdown(child: &mut Child, peer: Peer, deadline: Instant) -> i
         if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "Aero API3 package did not exit after stdin closed",
+                "API3 package did not exit after stdin closed",
             ));
         }
         #[expect(clippy::disallowed_methods, reason = "按进程退出期限轮询制品进程")]
         std::thread::sleep(remaining.min(Duration::from_millis(10)));
     };
     if !status.success() {
-        return Err(io::Error::other("Aero API3 package did not exit cleanly"));
+        return Err(io::Error::other("API3 package did not exit cleanly"));
     }
     peer.wait_until(deadline).map_err(|error| {
         if error.kind() == io::ErrorKind::TimedOut {
             io::Error::new(
                 io::ErrorKind::TimedOut,
-                "Aero API3 package stdout did not close after stdin closed",
+                "API3 package stdout did not close after stdin closed",
             )
         } else {
             error
@@ -414,14 +431,18 @@ fn build_modules(
     artifacts: &Path,
     modules: &[emp_modules::Module],
     legacy_core: Option<&str>,
+    api3: bool,
 ) -> Result<Vec<PathBuf>> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     command
         .current_dir(root)
         .args(["build", "--locked", "--release", "--bins"]);
+    let suffix = if api3 { "-api3" } else { "" };
     for module in modules {
-        command.arg("-p").arg(format!("emp-mod-{}", module.id()));
+        command
+            .arg("-p")
+            .arg(format!("emp-mod-{}{suffix}", module.id()));
     }
     match legacy_core {
         Some(version) => {
@@ -440,24 +461,68 @@ fn build_modules(
         .iter()
         .map(|module| {
             let binary = target.join(format!(
-                "empmod-{}{}",
+                "empmod-{}{suffix}{}",
                 module.id(),
                 std::env::consts::EXE_SUFFIX
             ));
-            let handshake = Command::new(&binary)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|error| error.to_string())?;
-            let hello: emp_modules::legacy_v2::Hello = serde_json::from_slice(&handshake.stdout)
-                .map_err(|_| format!("Invalid module handshake for {}", module.id()))?;
-            if !handshake.status.success()
-                || hello.module != *module
-                || hello.protocol != emp_modules::legacy_v2::PROTOCOL
-                || hello.host_api != Some(emp_modules::legacy_v2::HOST_API)
-                || hello.module_version.as_deref().is_none_or(str::is_empty)
-                || legacy_core.is_some_and(|version| hello.version != version)
-            {
-                return Err(format!("Invalid version for module {}", module.id()));
+            if api3 {
+                let crate_root = root.join(format!("crates/emp-mod-{}{suffix}", module.id()));
+                let manifest = fs::read_to_string(crate_root.join("Cargo.toml"))
+                    .map_err(|error| error.to_string())?;
+                let version = crate::check::modules::version(&manifest, "version")
+                    .ok_or("missing API3 package version")?;
+                let source = fs::read_to_string(crate_root.join("web/panel.js"))
+                    .map_err(|error| error.to_string())?;
+                probe_api3(Command::new(&binary), &binary, false, |manifest| {
+                    let expected = match module {
+                        Module::Gateway => Contribution::GatewayPlan {},
+                        Module::Decision => Contribution::DecisionPlan {},
+                        Module::Aggregate => Contribution::AggregatePlan {},
+                        _ => return Err("unexpected API3 package module".into()),
+                    };
+                    let panel = manifest.contributions.iter().find_map(|entry| {
+                        if let Contribution::EsmPanel(panel) = entry {
+                            Some(panel)
+                        } else {
+                            None
+                        }
+                    });
+                    let Some(panel) = panel else {
+                        return Err("missing API3 settings panel".into());
+                    };
+                    let mut expected_panel =
+                        Panel::settings("panel.js", version, panel.requests.clone());
+                    if *module == Module::Aggregate {
+                        expected_panel.uses.toolbar = Some(ToolbarSlot::ModelRoutes);
+                    }
+                    if manifest.id != module.id()
+                        || manifest.module_version != version
+                        || manifest.validate(HOST_API_V3).is_err()
+                        || manifest.contributions.len() != 2
+                        || !manifest.contributions.contains(&expected)
+                        || *panel != expected_panel
+                    {
+                        return Err("invalid API3 package manifest".into());
+                    }
+                    Ok((panel.entry.clone(), source.replace("\r\n", "\n")))
+                })?;
+            } else {
+                let handshake = Command::new(&binary)
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|error| error.to_string())?;
+                let hello: emp_modules::legacy_v2::Hello =
+                    serde_json::from_slice(&handshake.stdout)
+                        .map_err(|_| format!("Invalid module handshake for {}", module.id()))?;
+                if !handshake.status.success()
+                    || hello.module != *module
+                    || hello.protocol != emp_modules::legacy_v2::PROTOCOL
+                    || hello.host_api != Some(emp_modules::legacy_v2::HOST_API)
+                    || hello.module_version.as_deref().is_none_or(str::is_empty)
+                    || legacy_core.is_some_and(|version| hello.version != version)
+                {
+                    return Err(format!("Invalid version for module {}", module.id()));
+                }
             }
             let artifact = artifacts.join(module.asset());
             copy(&binary, &artifact)?;
@@ -1172,7 +1237,7 @@ mod tests {
             let observation = Observation::spawn(move |probe| {
                 probe.observe(|_| {
                     peer.handle().close_output();
-                    wait_for_aero_shutdown(&mut child.0, peer, Instant::now() + probe_timeout)
+                    wait_for_api3_shutdown(&mut child.0, peer, Instant::now() + probe_timeout)
                 });
             });
             let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));

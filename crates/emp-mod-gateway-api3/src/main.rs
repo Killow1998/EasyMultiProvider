@@ -1,6 +1,7 @@
 use emp_modules::{
     gateway_plan::{PLAN, Reply, Request},
     handshake::{INITIALIZE, Initialize, Initialized},
+    manifest::panel::{Panel, PanelRequest},
     manifest::{ApiRequirement, Contribution, ModuleManifest, PanelRead, READ_PANEL},
     peer::{ErrorCode, Handlers, Peer, ResponseError, Side},
 };
@@ -9,8 +10,8 @@ use serde_json::Value;
 use std::io::{self, BufReader};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PANEL_ENTRY: &str = "gateway-settings.js";
-const PANEL_SOURCE: &str = include_str!("../../emp-mod-gateway/web/gateway-settings.js");
+const PANEL_ENTRY: &str = "panel.js";
+const PANEL_SOURCE: &str = include_str!("../web/panel.js");
 const API: ApiRequirement = ApiRequirement {
     major: 3,
     min_minor: 0,
@@ -27,7 +28,25 @@ fn main() -> io::Result<()> {
                 id: "gateway".into(),
                 module_version: VERSION.into(),
                 host_api: API,
-                contributions: vec![Contribution::GatewayPlan {}],
+                contributions: vec![
+                    Contribution::GatewayPlan {},
+                    Contribution::EsmPanel(Panel::settings(
+                        PANEL_ENTRY,
+                        VERSION,
+                        ["connection", "clients", "usage"]
+                            .map(|operation| PanelRequest::ManagementRead {
+                                operation: format!("gateway.{operation}"),
+                            })
+                            .into_iter()
+                            .chain(["create_client", "rotate_client", "revoke_client"].map(
+                                |operation| PanelRequest::ManagementWrite {
+                                    operation: format!("gateway.{operation}"),
+                                },
+                            ))
+                            .chain([PanelRequest::NotificationShow])
+                            .collect(),
+                    )),
+                ],
             },
             data_port: None,
         })

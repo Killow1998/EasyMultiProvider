@@ -1,4 +1,6 @@
-import { access } from 'node:fs/promises';
+import { access, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { test, expect, expectModule } from './modules-fixture.mjs';
 import { dialog, serviceCard } from './ui.mjs';
 
@@ -64,50 +66,67 @@ test('U06 模组安装、启停、设置入口与卸载对应真实状态和进�
   await expectModule(emp, module, { installed: false });
 });
 
-test('U06 Decision 面板保存所选服务和模型后真实请求切换上游', async ({ page, moduleEmpFactory, moduleRelease, decisionUpstreams }) => {
-  const emp = await moduleEmpFactory(decisionOptions(decisionUpstreams));
-  const module = moduleRelease.modules.get('decision');
-  await emp.login(page);
-  await openModules(page);
-  await changeModule(page, 'decision', 'Decision API', 'install');
-  await expectModule(emp, module, { installed: true, enabled: true });
-  const { api_key: key } = await emp.json('/api/decisions/connection');
-  expect(key).toEqual(expect.any(String));
-  const call = async () => {
-    const response = await fetch(emp.baseURL + '/v1/decisions', { method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
-      body: JSON.stringify({ state: 'U06 fixture', questions: {} }),
-    });
-    expect(response.status, await response.clone().text()).toBe(200);
-    expect(await response.json()).toMatchObject({ status: 'completed' });
-  };
-  await call();
-  expect(decisionUpstreams[0].requests.filter(row => row.method === 'POST')).toEqual([
-    expect.objectContaining({ path: '/v1/decisions', authorization: 'Bearer first-key', model: 'fixture-model' }),
-  ]);
-  expect(decisionUpstreams[1].requests.filter(row => row.method === 'POST')).toEqual([]);
-  await openDecision(page);
-  await dialog(page).getByLabel('Default service', { exact: true }).selectOption({ label: 'Second API' });
-  await expect(dialog(page).getByLabel('Decision model', { exact: true })).toBeEnabled();
-  await dialog(page).getByLabel('Decision model', { exact: true }).selectOption('spare-model');
-  await dialog(page).getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(dialog(page).getByRole('heading', { name: 'Modules', exact: true })).toBeVisible();
-  for (const config of [await emp.config(), await emp.storedConfig()]) {
-    expect(config.decision_provider).toBe('second');
-    expect(config.providers.find(row => row.id === 'second').decision_api)
-      .toEqual({ protocol: 'openai', model: 'spare-model' });
-  }
-  await call();
-  expect(decisionUpstreams[1].requests.filter(row => row.method === 'POST')).toEqual([
-    expect.objectContaining({ path: '/v1/decisions', authorization: 'Bearer second-key', model: 'spare-model' }),
-  ]);
-  expect(decisionUpstreams[0].requests.filter(row => row.method === 'POST')).toHaveLength(1);
-  await page.reload();
-  await openModules(page);
-  await openDecision(page);
-  await expect(dialog(page).getByLabel('Default service', { exact: true })).toHaveValue('second');
-  await expect(dialog(page).getByLabel('Decision model', { exact: true })).toHaveValue('spare-model');
-});
+for (const protocol of [2, 3]) {
+  test(`U06 API${protocol} Decision 面板保存所选服务和模型后真实请求切换上游`, async ({ page, context, panelDevice, moduleEmpFactory, moduleRelease, decisionUpstreams }) => {
+    const {emp, module} = protocol === 2
+      ? {emp:await moduleEmpFactory(decisionOptions(decisionUpstreams)), module:moduleRelease.modules.get('decision')}
+      : await panelDevice('decision', protocol, decisionOptions(decisionUpstreams));
+    await emp.login(page);
+    await openModules(page);
+    if (protocol === 2) await changeModule(page, 'decision', 'Decision API', 'install');
+    await expectModule(emp, module, { installed: true, enabled: true });
+    const { api_key: key } = await emp.json('/api/decisions/connection');
+    expect(key).toEqual(expect.any(String));
+    const call = async () => {
+      const response = await fetch(emp.baseURL + '/v1/decisions', { method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+        body: JSON.stringify({ state: 'U06 fixture', questions: {} }),
+      });
+      expect(response.status, await response.clone().text()).toBe(200);
+      expect(await response.json()).toMatchObject({ status: 'completed' });
+    };
+    await call();
+    expect(decisionUpstreams[0].requests.filter(row => row.method === 'POST')).toEqual([
+      expect.objectContaining({ path: '/v1/decisions', authorization: 'Bearer first-key', model: 'fixture-model' }),
+    ]);
+    expect(decisionUpstreams[1].requests.filter(row => row.method === 'POST')).toEqual([]);
+    await openDecision(page);
+    await dialog(page).getByLabel('Default service', { exact: true }).selectOption({ label: 'Second API' });
+    await expect(dialog(page).getByLabel('Decision model', { exact: true })).toBeEnabled();
+    await dialog(page).getByLabel('Decision model', { exact: true }).selectOption('spare-model');
+    await dialog(page).getByRole('button', {name:'Add service', exact:true}).click();
+    await back(page);
+    await expect(dialog(page).getByLabel('Default service', {exact:true})).toHaveValue('second');
+    await expect(dialog(page).getByLabel('Decision model', {exact:true})).toHaveValue('spare-model');
+    await dialog(page).locator('[data-decision-gateway]').click();
+    await expect(dialog(page).locator('#decision_local_key')).toHaveValue(key);
+    await back(page);
+    await expect(dialog(page).getByLabel('Decision model', {exact:true})).toHaveValue('spare-model');
+    await changeOtherSetting(context, emp);
+    await dialog(page).getByRole('button', { name: 'Save', exact: true }).click();
+    if (protocol === 2) {
+      await expect(dialog(page).locator('#modal_status')).toContainText('Configuration changed elsewhere');
+      await dialog(page).getByRole('button', { name: 'Save', exact: true }).click();
+    }
+    await expect(dialog(page).getByRole('heading', { name: 'Modules', exact: true })).toBeVisible();
+    for (const config of [await emp.config(), await emp.storedConfig()]) {
+      expect(config.auto_review_fallback).toBe(false);
+      expect(config.decision_provider).toBe('second');
+      expect(config.providers.find(row => row.id === 'second').decision_api)
+        .toEqual({ protocol: 'openai', model: 'spare-model' });
+    }
+    await call();
+    expect(decisionUpstreams[1].requests.filter(row => row.method === 'POST')).toEqual([
+      expect.objectContaining({ path: '/v1/decisions', authorization: 'Bearer second-key', model: 'spare-model' }),
+    ]);
+    expect(decisionUpstreams[0].requests.filter(row => row.method === 'POST')).toHaveLength(1);
+    await page.reload();
+    await openModules(page);
+    await openDecision(page);
+    await expect(dialog(page).getByLabel('Default service', { exact: true })).toHaveValue('second');
+    await expect(dialog(page).getByLabel('Decision model', { exact: true })).toHaveValue('spare-model');
+  });
+}
 
 async function retireDecisionInOtherTab({ page, context, moduleEmpFactory, moduleRelease, decisionUpstreams }, action, beforeRetire = () => {}) {
   const emp = await moduleEmpFactory(decisionOptions(decisionUpstreams));
@@ -1425,4 +1444,269 @@ test('S11cdfix API3 drops a successful identity response arriving after authenti
   const polls = teamRequests(page, 'list_members');
   await page.clock.runFor(10000);
   expect(polls).toHaveLength(0);
+});
+
+const back = page => dialog(page).getByRole('button', {name:'Back to previous dialog', exact:true}).click();
+const savePanel = page => dialog(page).getByRole('button', {name:'Save', exact:true}).click();
+
+async function secondTab(context, emp) {
+  const tab = await context.newPage();
+  await tab.goto(emp.baseURL);
+  await expect(tab.locator('#emp_version')).not.toBeEmpty();
+  return tab;
+}
+
+async function openRouting(page) {
+  await page.locator('button[onclick="openSettings()"]').click();
+  await dialog(page).locator('[data-settings-category=native]').click();
+  await dialog(page).locator('[data-ui-action=routing-settings]').click();
+  await expect(dialog(page).locator('#routing_review')).toBeVisible();
+}
+
+async function changeOtherSetting(context, emp) {
+  const tab = await secondTab(context, emp);
+  try {
+    await openRouting(tab);
+    await dialog(tab).locator('#routing_review').click();
+    await savePanel(tab);
+    await expect.poll(async () => (await emp.storedConfig()).auto_review_fallback).toBe(false);
+  } finally { await tab.close(); }
+}
+
+async function openSettingsPanel(page, name) {
+  await openModules(page);
+  await dialog(page).getByRole('button', {name:'Configure ' + name, exact:true}).click();
+}
+
+const aggregateOptions = upstreams => ({config:{
+  ...decisionOptions(upstreams).config,
+  models:['first','second'].map(id => ({id:id + '/fixture-model', provider:id, upstream_id:'fixture-model', context_window:64000, enabled:true}))
+}});
+
+test('S11c2 routing reopens after a conflict and keeps the first tab’s fallback', async ({page, context, empFactory}) => {
+  const emp = await empFactory({catalog:[{slug:'gpt-fixture', display_name:'Fixture GPT', context_window:64000, visibility:'list', supported_in_api:true}]});
+  await emp.login(page);
+  const other = await secondTab(context, emp);
+  await openRouting(page);
+  await openRouting(other);
+  const review = tab => dialog(tab).locator('#routing_review');
+  const model = dialog(other).locator('#routing_memory_model');
+  await review(page).click();
+  await savePanel(page);
+  await expect.poll(async () => (await emp.storedConfig()).auto_review_fallback).toBe(false);
+  await model.selectOption('gpt-fixture');
+  await savePanel(other);
+  await expect(dialog(other).locator('#modal_status')).toContainText('Configuration changed elsewhere');
+  await expect(review(other)).toHaveAttribute('aria-checked', 'false');
+  await model.selectOption('gpt-fixture');
+  await savePanel(other);
+  await expect.poll(() => emp.storedConfig()).toMatchObject({memory_model:'gpt-fixture', auto_review_fallback:false});
+});
+
+test('S11c2 routing reports the rejected write and the subsequent refresh failure', async ({page, context, emp}) => {
+  await emp.login(page);
+  await openRouting(page);
+  await changeOtherSetting(context, emp);
+  await page.route('**/api/config', route => route.request().method() === 'GET'
+    ? route.fulfill({status:503, json:{error:{message:'Fixture refresh unavailable'}}}) : route.fallback());
+  await savePanel(page);
+  await expect(dialog(page).locator('#modal_status')).toContainText('The write was rejected. Refresh failed: Fixture refresh unavailable');
+  expect((await emp.storedConfig()).auto_review_fallback).toBe(false);
+});
+
+test('S11c2 API2 Aggregate keeps a delete bound to its group after a conflict', async ({page, context, panelDevice, decisionUpstreams}) => {
+  const options = aggregateOptions(decisionUpstreams);
+  options.config.model_groups = ['A','B','C'].map(name => ({
+    id:'auto/' + name, name, policy:'priority', sources:['first/fixture-model','second/fixture-model']
+  }));
+  const {emp} = await panelDevice('aggregate', 2, options);
+  await emp.login(page);
+  const other = await secondTab(context, emp);
+  await openSettingsPanel(page, 'Aggregate Routing');
+  await openSettingsPanel(other, 'Aggregate Routing');
+  const remove = (tab, name) => dialog(tab).getByRole('button', {name:new RegExp('^Remove .*' + name + '$')});
+  await expect(remove(other, 'B')).toBeVisible();
+  await remove(page, 'A').click();
+  await expect(remove(page, 'A')).toHaveCount(0);
+  await remove(other, 'B').click();
+  await expect(dialog(other).locator('#modal_status')).toContainText('Configuration changed elsewhere');
+  await expect(remove(other, 'A')).toHaveCount(0);
+  await remove(other, 'B').click();
+  await expect(remove(other, 'B')).toHaveCount(0);
+  expect((await emp.storedConfig()).model_groups.map(group => group.id)).toEqual(['auto/C']);
+});
+
+test('S11c2 a late same-revision snapshot cannot restore the previous Native sign-in', async ({page, emp, responseGates}) => {
+  await emp.login(page);
+  await page.route('**/api/accounts', route => route.abort());
+  const stale = await responseGates('/api/config');
+  await page.evaluate(() => { window.staleNativeRefresh = refreshConfiguration(); });
+  const {response} = await stale.arrived;
+  const before = await response.json();
+  expect(before.native_account.auth_mode).toBe('missing');
+  await page.getByRole('button', {name:'Change sign-in method', exact:true}).click();
+  await dialog(page).getByRole('button', {name:/^OpenAI API Key/}).click();
+  await dialog(page).locator('#native_api_key').fill('sk-fixture-native-sign-in');
+  await dialog(page).getByRole('button', {name:'Change sign-in method', exact:true}).click();
+  await expect(dialog(page)).toHaveCount(0);
+  expect((await emp.config()).revision).toBe(before.revision);
+  stale.release();
+  await page.evaluate(async () => { await window.staleNativeRefresh; });
+  await page.getByRole('button', {name:'Change sign-in method', exact:true}).click();
+  await expect(dialog(page)).toContainText('Codex currently uses an API key.');
+});
+
+for (const protocol of [2, 3]) {
+  test(`U06 API${protocol} Gateway creates, rotates and revokes working device keys`, async ({page, context, panelDevice, decisionUpstreams}) => {
+    const legacyKey = 'legacy-fixture-gateway-key';
+    const {emp} = await panelDevice('gateway', protocol, {...aggregateOptions(decisionUpstreams), async prepareModules(directory) {
+      await writeFile(join(directory, '../gateway-clients.json'), JSON.stringify([{
+        id:'legacy', name:'Legacy device', created_at:1, digest:createHash('sha256').update(legacyKey).digest('hex')
+      }]), {mode:0o600});
+    }});
+    const call = key => fetch(emp.baseURL + '/v1/responses', {
+      method:'POST',
+      headers:{Authorization:'Bearer ' + key, 'Content-Type':'application/json'},
+      body:JSON.stringify({model:'first/fixture-model', input:'U06 device request', stream:false})
+    });
+    await emp.login(page);
+    await openSettingsPanel(page, 'Device Gateway');
+    await dialog(page).getByRole('button', {name:'Device connections', exact:true}).click();
+    await changeOtherSetting(context, emp);
+    await dialog(page).getByRole('button', {name:'Add device key', exact:true}).click();
+    await dialog(page).locator('#gateway_client_name').fill('U06 desktop');
+    await dialog(page).getByRole('button', {name:'Create key', exact:true}).click();
+    await expect(dialog(page).locator('#gateway_created_key')).not.toBeEmpty();
+    const key = await dialog(page).locator('#gateway_created_key').inputValue();
+    expect((await call(key)).status).toBe(200);
+    await back(page);
+    const row = name => dialog(page).locator('.setting-row').filter({hasText:name});
+    expect((await call(legacyKey)).status).toBe(200);
+    await row('Legacy device').getByRole('button', {name:'View key', exact:true}).click();
+    await dialog(page).getByRole('button', {name:'Regenerate key', exact:true}).click();
+    await expect(dialog(page).locator('#gateway_created_key')).not.toBeEmpty();
+    const rotated = await dialog(page).locator('#gateway_created_key').inputValue();
+    const countCalls = () => decisionUpstreams[0].requests.filter(request => request.method === 'POST').length;
+    const beforeRotationCheck = countCalls();
+    expect((await call(legacyKey)).status).toBe(401);
+    expect(countCalls()).toBe(beforeRotationCheck);
+    expect((await call(rotated)).status).toBe(200);
+    await back(page);
+    await row('U06 desktop').getByRole('button', {name:'Revoke device key', exact:true}).click();
+    const revoked = page.waitForResponse(response => new URL(response.url()).pathname === '/api/gateway/clients'
+      && response.request().method() === 'DELETE');
+    await dialog(page).getByRole('button', {name:'Remove', exact:true}).click();
+    expect((await revoked).status()).toBe(200);
+    const beforeRevocationCheck = countCalls();
+    expect((await call(key)).status).toBe(401);
+    expect(countCalls()).toBe(beforeRevocationCheck);
+    expect((await call(rotated)).status).toBe(200);
+    await expect(dialog(page)).toHaveAccessibleName('Device connections');
+    await expect(row('U06 desktop')).toHaveCount(0);
+    expect((await emp.storedConfig()).auto_review_fallback).toBe(false);
+  });
+
+  test(`U06 API${protocol} Aggregate creates, edits and deletes a group using its source order`, async ({page, context, panelDevice, decisionUpstreams}) => {
+    const {emp} = await panelDevice('aggregate', protocol, aggregateOptions(decisionUpstreams));
+    await emp.login(page);
+    await openSettingsPanel(page, 'Aggregate Routing');
+    const add = dialog(page).locator('[data-aggregate-add]');
+    const edit = dialog(page).locator('[data-aggregate-edit]');
+    const sources = dialog(page).locator('[data-aggregate-source]');
+    const order = () => sources.evaluateAll(rows => rows.map(row => row.dataset.aggregateSource));
+    await add.click();
+    await expect(sources).toHaveCount(2);
+    const original = await order();
+    await sources.first().locator('[data-source-down]').click();
+    const reversed = [...original].reverse();
+    await savePanel(page);
+    await expect(edit).toHaveCount(1);
+    expect((await emp.storedConfig()).model_groups[0].sources).toEqual(reversed);
+    await edit.click();
+    expect(await order()).toEqual(reversed);
+    await changeOtherSetting(context, emp);
+    await dialog(page).locator('#aggregate_prefix').fill('u06');
+    await savePanel(page);
+    if (protocol === 2) {
+      await expect(dialog(page).locator('#modal_status')).toContainText('Configuration changed elsewhere');
+      await edit.click();
+      expect(await order()).toEqual(reversed);
+      await dialog(page).locator('#aggregate_prefix').fill('u06');
+      await savePanel(page);
+    }
+    await expect(edit).toHaveCount(1);
+    expect(await emp.storedConfig()).toMatchObject({auto_review_fallback:false, model_groups:[{name_prefix:'u06', sources:reversed}]});
+    await dialog(page).locator('[data-aggregate-remove]').click();
+    await expect(edit).toHaveCount(0);
+    expect((await emp.storedConfig()).model_groups).toEqual([]);
+  });
+
+  for (const [id, title, path, method] of [
+    ['gateway', 'Device Gateway', '/api/gateway', 'GET'],
+    ['decision', 'Decision API', '/api/decisions/models', 'POST'],
+    ['aggregate', 'Aggregate Routing', '/api/config', 'GET'],
+  ]) {
+    test(`U06 API${protocol} ${title} close and replacement cancel the old panel read`, async ({page, panelDevice, decisionUpstreams, responseGates}) => {
+      const {emp} = await panelDevice(id, protocol, aggregateOptions(decisionUpstreams));
+      await emp.login(page);
+      await openModules(page);
+      const held = await responseGates(path, method);
+      const configure = () => dialog(page).getByRole('button', {name:'Configure ' + title, exact:true}).click();
+      await configure();
+      await held.arrived;
+      await back(page);
+      expect((await held.cancelled).errorText).toMatch(/ABORTED|CANCELLED/i);
+      held.release();
+      await expect(dialog(page)).toHaveAccessibleName('Modules');
+      await configure();
+      const control = dialog(page).locator({
+        gateway:'#gateway_key', decision:'#decision_provider', aggregate:'[data-aggregate-add]'
+      }[id]);
+      await expect(control).toBeVisible();
+      await back(page);
+
+      const replaced = await responseGates(path, method);
+      await configure();
+      await replaced.arrived;
+      const owner = await dialog(page).locator('emp-module-panel').elementHandle();
+      await page.route(url => url.pathname === '/api/modules', async route => {
+        if (route.request().method() !== 'GET') return route.fallback();
+        const response = await route.fetch();
+        const status = await response.json();
+        status.modules.find(row => row.id === id).ui.panel.generation++;
+        await route.fulfill({response, json:status});
+      });
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      expect((await replaced.cancelled).errorText).toMatch(/ABORTED|CANCELLED/i);
+      replaced.release();
+      expect(await owner.evaluate(node => node.isConnected)).toBe(false);
+      await expect(control).toBeVisible();
+    });
+  }
+}
+
+test('S11c2 a late complete snapshot preserves both confirmed Decision services', async ({page, panelDevice, decisionUpstreams, responseGates}) => {
+  const {emp} = await panelDevice('decision', 3, decisionOptions(decisionUpstreams));
+  await emp.login(page);
+  await page.route('**/api/accounts', route => route.abort());
+  const stale = await responseGates('/api/config');
+  await page.evaluate(() => { window.staleDecisionRefresh = refreshConfiguration(); });
+  await stale.arrived;
+  await page.route('**/api/config', route => route.request().method() === 'GET'
+    ? route.fulfill({status:503, json:{error:{message:'Fixture calibration unavailable'}}}) : route.fallback());
+  await openModules(page);
+  for (const service of ['first','second']) {
+    await openDecision(page);
+    await dialog(page).locator('#decision_provider').selectOption(service);
+    await expect(dialog(page).locator('#decision_model')).toBeEnabled();
+    await dialog(page).locator('#decision_model').selectOption('spare-model');
+    await savePanel(page);
+    await expect(dialog(page)).toHaveAccessibleName('Modules');
+  }
+  const preferences = snapshot => snapshot.providers.map(provider => provider.decision_api.model);
+  expect(preferences(await emp.storedConfig())).toEqual(['spare-model','spare-model']);
+  stale.release();
+  const corrected = await page.evaluate(() => window.staleDecisionRefresh);
+  expect(preferences(corrected)).toEqual(['spare-model','spare-model']);
+  expect(corrected.decision_provider).toBe('second');
 });

@@ -19,6 +19,8 @@ class EmpModulePanel extends HTMLElement {
     this.attachShadow({mode:"open"}).append(style, root);
     const {context, dispose} = modulePanelContext(row, reads, current, host, id => {
       root.dispatchEvent(new CustomEvent('emp-panel-action', {detail:id}));
+    }, receipt => {
+      root.dispatchEvent(new CustomEvent('emp-panel-settings-saved', {detail:receipt}));
     });
     this.#lifecycle = {dispose};
     root.addEventListener('emp-panel-status', event => {
@@ -26,6 +28,17 @@ class EmpModulePanel extends HTMLElement {
     }, {signal:reads.signal});
     root.addEventListener('emp-panel-request-submit', () => {
       if (current()) host.submit();
+    }, {signal:reads.signal});
+    root.addEventListener('emp-panel-done', event => {
+      if (current()) host.done(event.detail);
+    }, {signal:reads.signal});
+    root.addEventListener('emp-panel-settings-select', event => {
+      if (current()) this.update(host.selectSettings(event.detail));
+    }, {signal:reads.signal});
+    root.addEventListener('emp-panel-settings-refresh', () => {
+      if (current() && row.ui.panel.requests.some(request => request.kind === 'settings.read')) {
+        void host.refreshSettings(reads.signal).catch(error => { if (current()) host.error(error); });
+      }
     }, {signal:reads.signal});
     root.addEventListener('emp-panel-view', event => {
       if (current()) host.view(event.detail, type => {
@@ -90,7 +103,7 @@ function writePanelSettings(api, row, {id, value}) {
   })});
 }
 
-function modulePanelContext(row, reads, current, host, onAction) {
+function modulePanelContext(row, reads, current, host, onAction, onSaved) {
   const panel = row.ui.panel, notices = new Set();
   let presented = false;
   const ensureCurrent = () => {
@@ -126,13 +139,16 @@ function modulePanelContext(row, reads, current, host, onAction) {
         }
         case 'settings.write': {
           const receipt = await writePanelSettings(host.api, row, payload);
-          host.settingsSaved(receipt);
+          host.settingsSaved(receipt, () => {
+            const change = receipt.decision ?? receipt.aggregate;
+            if (change && current()) onSaved?.(structuredClone(change));
+          });
           ensureCurrent();
           const {status, generation} = receipt;
           return {status, generation};
         }
         case 'navigation.open':
-          return host.navigate(payload.destination, structuredClone(payload.data), current);
+          return host.navigate(payload.destination, structuredClone(payload.data), current, reads.signal);
         case 'notification.show': {
           const actions = [], supplied = payload.actions;
           if (Array.isArray(supplied)) for (let index = 0; index < supplied.length; index++) {
@@ -216,7 +232,7 @@ function createModuleBackgrounds(host, legacy) {
   };
 }
 
-function projectPanelSettings(module, config) {
+function projectPanelSettings(module, config, selection) {
   const {catalog_models, catalog_families, providers = [], accounts = []} = config;
   const sources = [...providers, ...accounts].map(({id, name}) => ({id, name}));
   switch (module) {
@@ -225,10 +241,16 @@ function projectPanelSettings(module, config) {
         id:model.id, display_name:modelDisplayName(model.display_name || model.id),
         source_type:model.source_type, source_id:model.source_id, reasoning_levels:model.reasoning_levels
       }))};
-    case 'aggregate': return {model_groups:config.model_groups ?? [], catalog_models, catalog_families, sources};
+    case 'aggregate': return {model_groups:config.model_groups ?? [], sources,
+      catalog_models:catalog_models.map(({id, display_name, family_id, source_type, source_id}) => ({
+        id, display_name, family_id, source_type, source_id
+      })),
+      catalog_families:catalog_families.map(({id, display_name}) => ({id, display_name}))};
     case 'decision': return {decision_provider:config.decision_provider, providers:providers
       .filter(row => row.enabled !== false && row.auth_mode === 'api_key' && row.execution_backend !== 'claude_cli')
-      .map(({id, name, base_url, decision_api}) => ({id, name, base_url, decision_api}))};
+      .map(({id, name, base_url, decision_api}) => ({id, name, base_url,
+        ...(!selection || id === (selection.id ?? config.decision_provider) ? {decision_api} : {})
+      }))};
     default: return {};
   }
 }

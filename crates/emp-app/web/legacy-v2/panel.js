@@ -151,14 +151,23 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
       }
       return;
     }
-    const reads = new AbortController();
-    owner.legacyDispose = () => reads.abort();
+    let reads;
+    const resetReads = () => {
+      reads = new AbortController();
+      owner.legacyDispose = () => reads.abort();
+    };
+    resetReads();
     const factory = await load(row);
     if (!owner.isConnected || !current(row)) return;
     const active = () => owner.isConnected && current(row);
     let aeroConfig;
+    let aggregateConfig;
     if (row.id === 'aero') {
       aeroConfig = await readPanelConfiguration(reads.signal);
+      if (!active()) return;
+    }
+    if (row.id === 'aggregate') {
+      aggregateConfig = await refreshPanelSettings(reads.signal);
       if (!active()) return;
     }
     for (const type of ['click', 'input', 'change']) {
@@ -169,6 +178,7 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
     let returning = false;
     const resume = callback => (...args) => {
       if (!current(row)) return (back || closeModal)();
+      if (!owner.isConnected) resetReads();
       returning = true;
       try { return callback(...args); }
       finally { returning = false; }
@@ -191,15 +201,18 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
       return node;
     };
     const panelContext = {
-      api:(...args) => active() ? api(...args) : Promise.reject(new DOMException('Panel closed', 'AbortError')),
-      notice, getState:() => aeroConfig ?? state, cloneState, persistState, $:element, esc, tr, help:shadowHelp, modelName:modelDisplayName,
+      api:(path, options) => active() ? api(path, row.id === 'gateway' && !options?.method || path === '/api/decisions/models'
+        ? {...options, signal:reads.signal} : options) : Promise.reject(new DOMException('Panel closed', 'AbortError')),
+      notice, getState:() => aeroConfig ?? aggregateConfig ?? state, cloneState, persistState, $:element, esc, tr, help:shadowHelp, modelName:modelDisplayName,
       openModal:(...args) => {
         if (current(row) && (owner.isConnected || returning)) {
           show(owner, ...args);
           if (aeroConfig !== state && owner.updateAeroConfiguration) queueMicrotask(owner.updateAeroConfiguration);
         }
       },
-      openGateway:back => settings.openDecisionConnection(resume(back), () => owner.isConnected && current(row)),
+      openGateway:back => settings.openDecisionConnection(resume(back), active, reads.signal).catch(error => {
+        if (active()) $('modal_status').textContent = error.message;
+      }),
       addService:options => openServiceChooser({...options, back:resume(options.back), done:resume(options.done)})
     };
     if (aeroConfig) {
@@ -214,6 +227,27 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
         const receipt = await writePanelSettings(api, row, {id, value:changed ? value : null});
         applyPanelWrite(receipt, active() ? message : undefined);
         return receipt;
+      };
+    }
+    if (aggregateConfig) {
+      panelContext.cloneState = () => structuredClone(aggregateConfig);
+      panelContext.persistState = async (message, candidate) => {
+        const rendered = owner.firstElementChild;
+        const before = aggregateConfig.model_groups ?? [];
+        const byId = new Map(candidate.model_groups.map(group => [group.id, group]));
+        const groups = before.flatMap(({id}) => {
+          const group = byId.get(id);
+          byId.delete(id);
+          return group ? [group] : [];
+        });
+        await persistState(message, {...aggregateConfig, model_groups:[...groups, ...byId.values()]}, conflict => {
+          aggregateConfig = state;
+          if (active() && rendered.isConnected) {
+            panel.open(back);
+            $('modal_status').textContent = conflict;
+          }
+        });
+        aggregateConfig = state;
       };
     }
     const panel = factory(panelContext);

@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test as base, expect, fakeUpstream, freePort, isolatedEnvironment, listen } from './fixtures.mjs';
 
-const buildModules = 'cargo build --locked -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team -p emp-mod-team-api3 --bins';
+const buildModules = 'cargo build --locked -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team -p emp-mod-team-api3 -p emp-mod-decision-api3 -p emp-mod-gateway-api3 -p emp-mod-aggregate-api3 --bins';
 
 export function moduleProcesses(emp, id = '') {
   const prefix = join(emp.root, 'state', 'modules', id ? id + '-' : '');
@@ -138,6 +138,27 @@ export const test = base.extend({
       const failures = results.filter(result => result.status === 'rejected').map(result => result.reason);
       if (failures.length) throw new AggregateError(failures, 'Module fixture cleanup failed');
     }
+  },
+  panelDevice: async ({binary, moduleRelease, moduleEmpFactory}, use) => {
+    await use(async (id, protocol, options = {}) => {
+      const legacy = moduleRelease.modules.get(id);
+      const bytes = protocol === 2 ? legacy.bytes : await readFile(join(dirname(binary.path), 'empmod-' + id + '-api3'));
+      const manifest = protocol === 3
+        ? await readFile(new URL('../../crates/emp-mod-' + id + '-api3/Cargo.toml', import.meta.url), 'utf8')
+        : null;
+      const version = manifest ? manifest.match(/^version = "([^"]+)"/m)[1] : legacy.version;
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      const emp = await moduleEmpFactory({...options, async prepareModules(directory) {
+        await mkdir(directory, {recursive:true, mode:0o700});
+        await writeFile(join(directory, id + '-' + digest), bytes, {mode:0o700});
+        const artifact = {digest, version};
+        await writeFile(join(directory, 'modules.json'), JSON.stringify({
+          [id]:{enabled:true, versions:{}, ...(protocol === 2 ? {artifact} : {by_host_api:{3:{artifact}}})}
+        }), {mode:0o600});
+        await options.prepareModules?.(directory);
+      }});
+      return {emp, module:{...legacy, version, digest, hostAPI:protocol}};
+    });
   },
   teamDevice: async ({binary, moduleRelease, moduleEmpFactory}, use) => {
     await use(async (protocol, options) => {

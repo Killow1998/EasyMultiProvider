@@ -131,17 +131,22 @@ fn configuration_revisions_follow_commits_and_match_the_returned_content() {
         start.wait();
         [autostart.join().unwrap(), review.join().unwrap()]
     });
-    let (winner, loser) = replies
+    let fields = ["auto_enable_on_start", "auto_review_fallback"];
+    let winner_index = replies
         .iter()
         .position(|wire| wire.starts_with("HTTP/1.1 200"))
-        .map(|index| (&replies[index], &replies[1 - index]))
         .unwrap();
+    let loser_index = 1 - winner_index;
+    let [won, lost] = [fields[winner_index], fields[loser_index]];
+    let (winner, loser) = (&replies[winner_index], &replies[loser_index]);
     assert!(loser.starts_with("HTTP/1.1 409"), "{loser}");
     assert_eq!(
         parsed_body(loser)["error"]["code"],
         "config_revision_conflict"
     );
     let winner = parsed_body(winner);
+    assert_eq!(winner[won], !first[won].as_bool().unwrap());
+    assert_eq!(winner[lost], first[lost]);
     let revision = |config: &Value| config["revision"].as_u64().unwrap();
     assert_eq!(revision(&winner), revision(&first) + 1);
     let mut current = read("/api/config");
@@ -150,10 +155,10 @@ fn configuration_revisions_follow_commits_and_match_the_returned_content() {
     foreign["instance"] = json!("previous process");
     assert!(save(&foreign).starts_with("HTTP/1.1 409"));
     assert!(save(&json!({"accounts":[]})).starts_with("HTTP/1.1 409"));
-    for field in ["auto_enable_on_start", "auto_review_fallback"] {
+    for field in fields {
         assert_eq!(current[field], winner[field]);
-        current[field] = json!(!first[field].as_bool().unwrap());
     }
+    current[lost] = json!(!first[lost].as_bool().unwrap());
     let retried = save(&current);
     assert!(retried.starts_with("HTTP/1.1 200"), "{retried}");
     let current = read("/api/config");

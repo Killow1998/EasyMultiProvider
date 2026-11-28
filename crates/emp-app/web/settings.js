@@ -1,7 +1,7 @@
 function createSettings({getState, cloneState, persistState, openModal, api, notice, modules = null, $, esc, t, tr, quotaDisplay, help, contextHelp, openAppIcon, presentationOptions = () => '', collaborationHelp = () => ''}) {
-  async function openDecisionConnection(back, current = () => true) {
+  async function openDecisionConnection(back, current = () => true, signal) {
     if (modules?.configurable('gateway') !== false) return modules.openOptions('gateway', back);
-    const data = await api('/api/decisions/connection');
+    const data = await api('/api/decisions/connection', {signal});
     if (!current()) return;
     openModal(tr('modules.decision_api'), `<div class="setting-row routing-mode"><label for="decision_local_key">${tr('modules.decision_key')}</label><div class="input-action">
       <input id="decision_local_key" type="password" value="${esc(data.api_key)}" readonly>

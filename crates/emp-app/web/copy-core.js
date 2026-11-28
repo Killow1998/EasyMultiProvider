@@ -239,6 +239,7 @@ registerUiCopy({
   "core.failed_to_refresh_integration_status": ["集成状态刷新失败","Failed to refresh integration status"],
   "core.keep_at_least_one_model_visible_including_a_native": ["请至少保留一个可见模型（原生模型也可以）；点击账号徽章，在“模型设置”中恢复显示，或添加模型。","Keep at least one model visible, including a native model. Click the account badge to restore visibility in Model settings, or add a model."],
   "core.config_revision_conflict": ["配置已在别处更改，已刷新，请重新操作","Configuration changed elsewhere. It has been refreshed. Please try again."],
+  "core.config_revision_conflict_refresh_failed": ["配置已在别处更改，本次写入被拒绝，刷新失败：{error}","Configuration changed elsewhere. The write was rejected. Refresh failed: {error}"],
   "core.settings_saved_but_model_catalog_sync_failed": ["设置已保存，但模型目录同步失败：","Settings saved, but model catalog sync failed: "],
   "core.available_credits": ["可用余额","Available credits"],
   "core.available_resets": ["可用重置次数","Available resets"],

@@ -270,7 +270,14 @@ fn save_settings(body: Value, state: &ServerState, request_id: Option<&str>) -> 
     match result {
         Ok(saved) => JsonReply::ok_json(&saved.stamp(json!({
             "status":"ok", "generation":body["generation"], "aero_profiles":saved.config["aero_profiles"],
-            "model_groups":saved.config["model_groups"], "decision":(body["module"] == "decision").then(|| {
+            "model_groups":saved.config["model_groups"],
+            "aggregate":(body["module"] == "aggregate").then(|| {
+                let id = &body["id"];
+                let group = saved.config["model_groups"].as_array().into_iter().flatten()
+                    .find(|group| group["id"] == *id);
+                json!({"id":id, "value":group})
+            }),
+            "decision":(body["module"] == "decision").then(|| {
                 let id = &saved.config["decision_provider"];
                 let provider = saved.config["providers"].as_array().into_iter().flatten()
                     .find(|provider| provider["id"] == *id);

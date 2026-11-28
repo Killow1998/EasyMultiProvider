@@ -799,7 +799,7 @@ fn m02_decision_api3_cold_start_uses_one_worker_and_serves_the_legacy_urls() {
     let emp = ModuleEmp::spawn(&workspace, command);
     let pid = emp.active(&api3);
     emp.assert_not_running(&api2);
-    assert_no_classic_panel(&emp, &api3);
+    assert_esm_panel(&emp, &api3);
     exercise_decision_services(&emp, &routes);
     assert_eq!(emp.active(&api3), pid);
     emp.assert_not_running(&api2);
@@ -808,15 +808,60 @@ fn m02_decision_api3_cold_start_uses_one_worker_and_serves_the_legacy_urls() {
     assert_eq!(fs::read_to_string(api3_starts).unwrap(), format!("{pid}\n"));
 }
 
-fn assert_no_classic_panel(emp: &ModuleEmp, module: &BuiltModule) {
+fn assert_esm_panel(emp: &ModuleEmp, module: &BuiltModule) {
     let status = emp.status(&module.id);
-    assert!(status["ui"]["panel"].is_null(), "{status}");
-    assert!(status["ui"]["toolbar"].is_null(), "{status}");
+    let panel = &status["ui"]["panel"];
+    assert_eq!(panel["format"], "esm", "{status}");
+    assert_eq!(panel["id"], "settings");
+    assert_eq!(panel["settings"], true);
+    assert_eq!(panel["digest"], module.digest);
+    assert_eq!(panel["revision"], module.version);
+    if module.id == "aggregate" {
+        assert_eq!(status["ui"]["toolbar"]["slot"], "model-routes");
+        assert_eq!(status["ui"]["toolbar"]["id"], "catalog_aggregate_open");
+    } else {
+        assert!(status["ui"]["toolbar"].is_null(), "{status}");
+    }
     assert_eq!(status["ui"]["model_editor"], false, "{status}");
     let path = format!("/assets/module-{}.js", module.id);
-    for url in [format!("{path}?revision={}", module.digest), path] {
-        let panel = emp.get(&url);
-        assert_eq!(panel.status, 404, "{url}: {}", panel.text());
+    let asset = panel["url"].as_str().unwrap();
+    let expected = format!(
+        "{path}?digest={}&panel=settings&revision={}",
+        module.digest, module.version
+    );
+    assert_eq!(asset, expected);
+    let response = emp.get(asset);
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(
+        response.header("Content-Type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(response.header("Cache-Control"), Some("no-store"));
+    let source = match module.id.as_str() {
+        "gateway" => include_str!("../../../emp-mod-gateway-api3/web/panel.js"),
+        "decision" => include_str!("../../../emp-mod-decision-api3/web/panel.js"),
+        "aggregate" => include_str!("../../../emp-mod-aggregate-api3/web/panel.js"),
+        _ => unreachable!(),
+    };
+    assert_eq!(response.body, source.as_bytes());
+    assert_eq!(
+        http(
+            emp.port,
+            "GET",
+            asset,
+            &[("Origin", "http://foreign.invalid")],
+            b""
+        )
+        .status,
+        404
+    );
+    for url in [
+        format!("{path}?revision={}", module.digest),
+        path,
+        asset.replace(&format!("revision={}", module.version), "revision=old"),
+    ] {
+        let response = emp.get(&url);
+        assert_eq!(response.status, 404, "{url}: {}", response.text());
     }
 }
 
@@ -1070,7 +1115,7 @@ fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
         }
 
         if v3 {
-            assert_no_classic_panel(&emp, module);
+            assert_esm_panel(&emp, module);
         } else {
             let panel = emp.get(&format!(
                 "/assets/module-gateway.js?revision={}",
@@ -1446,7 +1491,7 @@ fn m02_aggregate_api2_and_api3_enforce_the_same_routing_contract() {
         let module = api3.as_ref().map_or(&api2, |(module, _)| module);
         let pid = emp.active(module);
         if use_api3 {
-            assert_no_classic_panel(&emp, module);
+            assert_esm_panel(&emp, module);
         } else {
             let panel = emp.get(&format!(
                 "/assets/module-aggregate.js?revision={}",

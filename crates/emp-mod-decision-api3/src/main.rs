@@ -1,6 +1,7 @@
 use emp_modules::{
     decision_plan::{DISCOVERY_PLAN, DiscoveryRequest, PLAN, Plan, PlanRequest},
     handshake::{INITIALIZE, Initialize, Initialized},
+    manifest::panel::{Panel, PanelRequest},
     manifest::{ApiRequirement, Contribution, ModuleManifest, PanelRead, READ_PANEL},
     peer::{ErrorCode, Handlers, Peer, ResponseError, Side},
 };
@@ -8,8 +9,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, BufReader};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PANEL_ENTRY: &str = "decision-settings.js";
-const PANEL_SOURCE: &str = include_str!("../../emp-mod-decision/web/decision-settings.js");
+const PANEL_ENTRY: &str = "panel.js";
+const PANEL_SOURCE: &str = include_str!("../web/panel.js");
 const API: ApiRequirement = ApiRequirement {
     major: 3,
     min_minor: 0,
@@ -26,7 +27,21 @@ fn main() -> io::Result<()> {
                 id: "decision".into(),
                 module_version: VERSION.into(),
                 host_api: API,
-                contributions: vec![Contribution::DecisionPlan {}],
+                contributions: vec![
+                    Contribution::DecisionPlan {},
+                    Contribution::EsmPanel(Panel::settings(
+                        PANEL_ENTRY,
+                        VERSION,
+                        vec![
+                            PanelRequest::SettingsRead,
+                            PanelRequest::SettingsWrite,
+                            PanelRequest::ManagementRead {
+                                operation: "decision.models".into(),
+                            },
+                            PanelRequest::NavigationOpen,
+                        ],
+                    )),
+                ],
             },
             data_port: None,
         })

@@ -67,6 +67,21 @@ pub enum PanelRequest {
 }
 
 impl Panel {
+    pub fn settings(entry: &str, revision: &str, requests: Vec<PanelRequest>) -> Self {
+        Self {
+            kind: PanelKind::Panel,
+            id: "settings".into(),
+            entry: entry.into(),
+            revision: revision.into(),
+            format: PanelFormat::Esm,
+            uses: PanelUses {
+                settings: true,
+                ..PanelUses::default()
+            },
+            requests,
+        }
+    }
+
     pub(crate) fn valid(&self) -> bool {
         let uses = self.uses;
         super::valid_route_id(&self.id)

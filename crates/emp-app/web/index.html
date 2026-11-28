@@ -143,21 +143,25 @@
 <script src="/assets/usage-report.js"></script>
 <script src="/assets/diagnostics.js"></script><script src="/assets/service-errors.js"></script><script src="/assets/request-errors.js"></script><script src="/assets/interactions.js"></script><script src="/assets/motion.js"></script><script src="/assets/usage-data.js"></script><script src="/assets/session-bills.js"></script><script src="/assets/statistics.js"></script>
 <script>
-let state = null, configurationProjection = 0;
+let state = null, configurationProjection = 0, configurationRequest = 0, snapshotOrder = 0;
 const previousInstances = new Set();
 const configurationSections = new Map();
 const accountQuotas = new Map();
 function sectionRevision(section) {
   return configurationSections.get(section)?.revision ?? state.revision;
 }
-function applyConfiguration(snapshot, sections, render = true) {
+function applyConfiguration(snapshot, sections, render = true, order = ++configurationRequest) {
   const {instance, revision} = snapshot;
   if (sections) {
     if (state?.instance !== instance) return false;
-    const accepted = Object.entries(sections).filter(([section]) => revision >= sectionRevision(section));
+    const accepted = Object.entries(sections).filter(([section]) => {
+      const current = configurationSections.get(section);
+      return revision > sectionRevision(section) || revision === sectionRevision(section)
+        && order >= (current?.order ?? snapshotOrder);
+    });
     if (!accepted.length) return false;
     for (const [section, apply] of accepted) {
-      configurationSections.set(section, {revision, apply});
+      configurationSections.set(section, {revision, order, apply});
       state = apply(state);
     }
   } else {
@@ -166,10 +170,11 @@ function applyConfiguration(snapshot, sections, render = true) {
       if (state) previousInstances.add(state.instance);
       configurationSections.clear();
       accountQuotas.clear();
-    } else if (state && revision < state.revision) return false;
+    } else if (revision < state.revision || revision === state.revision && order < snapshotOrder) return false;
     state = snapshot;
+    snapshotOrder = order;
     for (const [section, receipt] of configurationSections) {
-      if (receipt.revision <= revision) configurationSections.delete(section);
+      if (receipt.revision < revision || receipt.revision === revision && receipt.order <= order) configurationSections.delete(section);
       else state = receipt.apply(state);
     }
   }
@@ -184,7 +189,8 @@ function applyConfiguration(snapshot, sections, render = true) {
   return true;
 }
 async function refreshConfiguration(read = () => api('/api/config'), render = true) {
-  applyConfiguration(await read(), null, render);
+  const order = ++configurationRequest;
+  applyConfiguration(await read(), null, render, order);
   return state;
 }
 let integrationInfo = null;
@@ -213,8 +219,8 @@ const contextHelp = createContextHelp({getState:() => state, tr});
 const catalogDisplay=createCatalogDisplay({getState:()=>state,$,tr,t,esc,api,notice,cloneState,persistState,refreshConfiguration,syncSavedCatalog,openModal,closeModal,activityIndicatorHtml,updateActivityDots,
   editModuleModel:(id, family) => moduleSettings.editModel(id, family)});
 const {render:renderCatalogDisplay,openEditor:openCatalogDisplayEditor,toggleContext:toggleCatalogContext,toggleSearch:toggleCatalogSearch,searchKeydown:catalogSearchKeydown,presentationName,modelName:modelDisplayName,serviceName:serviceDisplayName}=catalogDisplay;
-const routingSettings = createRoutingSettings({api, getState:() => state, cloneState, persistState, openModal, closeModal, $, esc, tr});
-const ultraSettings = createUltraSettings({getState:() => state, cloneState, persistState, openModal, closeModal, $, esc, tr, help:shadowHelp});
+const routingSettings = createRoutingSettings({api, getState:() => state, persistState, openModal, closeModal, $, esc, tr});
+const ultraSettings = createUltraSettings({getState:() => state, persistState, openModal, closeModal, $, esc, tr, help:shadowHelp});
 const nativeLogin = createNativeLogin({getState:selectableServiceState,onImported:refreshImportedAccounts});
 const tutorialGuide = createTutorials({openModal,$,tr,esc,api,getLanguage:() => language});
 const moduleSettings = createModuleSettings({api,openModal,notice,$,esc,tr,icon:uiIcon,getLanguage:() => language,onChange:renderModuleEntries,
@@ -225,7 +231,7 @@ const legacyPanels = createLegacyModulePanels({current:currentPanelRow, show:sho
   rememberNotices:entries => notifications.remember(entries)});
 const moduleBackgrounds = createModuleBackgrounds({
   api, managementWritten:moduleManagementWritten, props:moduleProps, present:presentModule,
-  readSettings:readPanelConfiguration, settingsSaved:applyPanelWrite,
+  readSettings:readPanelConfiguration, settingsSaved:(receipt, confirmed) => applyPanelWrite(receipt, undefined, confirmed),
   rememberNotices:entries => notifications.remember(entries), showNotice:(...args) => notifications.show(...args),
   withdrawNotice:id => notifications.withdraw(id)
 }, legacyPanels);
@@ -692,13 +698,18 @@ function syncSavedCatalog() {
   });
   return catalogSync;
 }
-async function persistState(message, candidate = state) {
+async function persistState(message, candidate = state, rebuild) {
   try {
     await refreshConfiguration(() => api('/api/config', {method:'POST', body:JSON.stringify(candidate)}));
   } catch (error) {
     if (error.payload?.error?.code !== 'config_revision_conflict') throw error;
-    await refreshConfiguration();
-    throw new Error(tr('core.config_revision_conflict'), {cause:error});
+    try { await refreshConfiguration(); }
+    catch (refreshError) {
+      throw new Error(tr('core.config_revision_conflict_refresh_failed', {error:refreshError.message}), {cause:error});
+    }
+    const message = tr('core.config_revision_conflict');
+    rebuild?.(message);
+    throw new Error(message, {cause:error});
   }
   if (message) notice(message);
   void syncSavedCatalog();
@@ -983,6 +994,7 @@ async function refreshQuotaState() {
   if (quotaStateBusy || !state || document.visibilityState === 'hidden') return false;
   quotaStateBusy = true;
   try {
+    const order = ++configurationRequest;
     const snapshot = await api('/api/accounts');
     if (snapshot.instance !== state.instance) {
       if (!previousInstances.has(snapshot.instance)) await refreshConfiguration();
@@ -991,7 +1003,7 @@ async function refreshQuotaState() {
     const previous = state;
     const {claude_quota, provider_quotas, memory_routing_status, native_account, accounts} = snapshot;
     const apply = current => ({...current, claude_quota, provider_quotas, memory_routing_status, native_account, accounts});
-    if (!applyConfiguration(snapshot, {accounts:apply}, false)) return false;
+    if (!applyConfiguration(snapshot, {accounts:apply}, false, order)) return false;
     const next = [state.native_account, ...state.accounts].filter(Boolean);
     const previousById = new Map([previous.native_account, ...previous.accounts].filter(Boolean).map(account => [account.id, account]));
     const values = ({claude_quota, provider_quotas, native_account, accounts}) => JSON.stringify([claude_quota, provider_quotas, native_account, accounts]);
@@ -1216,6 +1228,13 @@ async function testModelAudio(id) {
 }
 
 let modulePanel;
+function refreshPanelSettings(signal) {
+  return refreshConfiguration(async () => {
+    const snapshot = await api('/api/config', {signal});
+    signal.throwIfAborted();
+    return snapshot;
+  });
+}
 async function readPanelConfiguration(signal) {
   signal.throwIfAborted();
   const {promise, resolve, reject} = Promise.withResolvers();
@@ -1226,20 +1245,24 @@ async function readPanelConfiguration(signal) {
   });
   return promise;
 }
-function applyPanelWrite(receipt, message) {
+function applyPanelWrite(receipt, message, confirmed) {
   const {aero_profiles, model_groups, decision} = receipt;
-  const sections = {
-    aero: current => ({...current, aero_profiles}),
-    aggregate: current => ({...current, model_groups})
-  };
+  const sections = {};
+  if (aero_profiles !== undefined) sections.aero = current => ({...current, aero_profiles});
+  if (model_groups !== undefined) sections.aggregate = current => ({...current, model_groups});
   if (decision) {
-    sections.decision = current => ({
-      ...current, decision_provider:decision.id,
+    sections.decision_provider = current => ({...current, decision_provider:decision.id});
+    if (decision.id) sections['decision_api:' + decision.id] = current => ({
+      ...current,
       providers:current.providers.map(provider => provider.id === decision.id
         ? {...provider, decision_api:decision.value} : provider)
     });
   }
-  applyConfiguration(receipt, sections);
+  if (applyConfiguration(receipt, sections, false)) {
+    const section = decision ? (decision.id ? 'decision_api:' + decision.id : 'decision_provider') : 'aggregate';
+    if (sectionRevision(section) === receipt.revision) confirmed?.();
+    fill();
+  }
   if (message) notice(message);
   void refreshConfiguration().then(syncSavedCatalog).catch(panelRefreshFailed);
 }
@@ -1281,7 +1304,7 @@ function syncModulePanel() {
 }
 function panelProps(row) {
   return {...moduleProps(), configurationRevision:configurationProjection, settings:row.ui.panel.requests.some(request => request.kind === 'settings.read')
-    ? structuredClone(projectPanelSettings(row.id, state)) : undefined};
+    ? structuredClone(projectPanelSettings(row.id, state, modulePanel?.selection)) : undefined};
 }
 async function openModulePanel(row, use, back, {draft, serviceId, ...data} = {}) {
   if (!panelAvailable(row, use)) throw new Error(tr('modules.module_unavailable'));
@@ -1299,6 +1322,11 @@ async function openModulePanel(row, use, back, {draft, serviceId, ...data} = {})
       api, back, error, legacy:legacyPanels, current:currentPanelRow,
       status:text => { $('modal_status').textContent = text; },
       submit:() => $('modal_submit').click(),
+      done(message) { if (message) notice(message); (back || closeModal)(); },
+      selectSettings(id) {
+        modulePanel.selection = {id};
+        return panelProps(row);
+      },
       view(view, emit) {
         owner.toggleAttribute('data-wide', Boolean(view.wide));
         $('modal_help').hidden = !view.help;
@@ -1312,17 +1340,18 @@ async function openModulePanel(row, use, back, {draft, serviceId, ...data} = {})
         $('modal_back').onclick = modalNavigation.back;
         $('modal_close').hidden = Boolean(modalNavigation.back);
       },
-      navigate(destination, options, current) {
+      navigate(destination, options, current, signal) {
         const returnToPanel = serviceId => reopen({...data, draft:options?.draft, serviceId});
         switch (destination) {
           case 'services.add': return openServiceChooser({back:returnToPanel, done:returnToPanel, presets:options?.presets});
-          case 'decision.connection': return settings.openDecisionConnection(returnToPanel, current);
+          case 'decision.connection': return settings.openDecisionConnection(returnToPanel, current, signal);
           case 'module.settings': return moduleSettings.openOptions(options.module, returnToPanel);
           default: throw new TypeError('Unsupported panel destination');
         }
       },
-      settingsSaved:applyPanelWrite,
+      settingsSaved:(receipt, confirmed) => applyPanelWrite(receipt, undefined, confirmed),
       readSettings:readPanelConfiguration,
+      refreshSettings:refreshPanelSettings,
       managementWritten:moduleManagementWritten,
       showNotice:(...args) => notifications.show(...args),
       withdrawNotice:id => notifications.withdraw(id)
