@@ -103,7 +103,7 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
   async function details(id, navigation = {}) {
     const config = draftFor(() => details(id, navigation));
     const provider = config.snapshot.providers.find(item => item.id === id);
-    if (!provider) return;
+    if (!provider) return false;
     open(id, 'provider', 'details', `<div class="service-detail-actions"></div>${balances.details(id)}<div id="service_usage">${tr("services.loading_usage")}</div>`, '', null, navigation);
     detailsDraft = config;
     const box = $('service_usage');

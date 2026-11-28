@@ -56,7 +56,7 @@ function openClaudeCpaForm(existing = {}, serviceContext = null, navigation = {}
   serviceContext ||= existing.id ? {id:existing.id, kind:'provider', active:'edit'} : null;
   const editing = Boolean(existing.id);
   const identity = editing ? {} : defaultClaudeProviderIdentity('cpa');
-  const config = draftFor(() => openClaudeCpaForm(reloadProvider(existing.id), serviceContext, navigation));
+  const config = draftFor(reopenProvider(existing, openClaudeCpaForm, serviceContext, navigation));
   const switchingFromLocal = existing.auth_mode === 'claude_login';
   const switchButton = editing ? `<button type="button" class="secondary" data-ui-action="claude-change-connection" data-id="${esc(existing.id)}">${tr("services.change_connection_method")}</button>` : '';
   const quotaHelp = `<button type="button" class="shadow-help" data-cpa-quota-help data-shadow-help="" data-shadow-help-template="cpa_quota_help" aria-label="${esc(tr('services.cpa_quota_integration'))}" aria-haspopup="dialog" aria-expanded="false" aria-controls="shadow_feedback">?</button><template id="cpa_quota_help"><div class="collaboration-comparison"><strong>${tr('services.cpa_quota_integration')}</strong>${tr('services.cpa_quota_api_help').split('\n\n').map(text=>`<p>${esc(text)}</p>`).join('')}<a href="https://github.com/Killow1998/EasyMultiProvider/blob/main/docs/usage-accounting.md#cpa-operator-integration" target="_blank" rel="noopener">${tr('services.cpa_quota_api_docs')}</a></div></template>`;
@@ -83,7 +83,7 @@ function openClaudeCpaForm(existing = {}, serviceContext = null, navigation = {}
 function openLocalClaudeSubscriptionForm(existing = {}, serviceContext = null, navigation = {}) {
   serviceContext ||= existing.id ? {id:existing.id, kind:'provider', active:'edit'} : null;
   const editing = Boolean(existing.id);
-  const config = draftFor(() => openLocalClaudeSubscriptionForm(reloadProvider(existing.id), serviceContext, navigation));
+  const config = draftFor(reopenProvider(existing, openLocalClaudeSubscriptionForm, serviceContext, navigation));
   const identity = editing ? {} : defaultClaudeProviderIdentity('local');
   const protocol = ['auto', 'anthropic_messages'].includes(existing.protocol) ? existing.protocol : 'anthropic_messages';
   const switchButton = editing ? `<button type="button" class="secondary" data-ui-action="claude-change-connection" data-id="${esc(existing.id)}">${tr("services.change_connection_method")}</button>` : '';
@@ -123,7 +123,7 @@ function chooseOfficialProvider(key, serviceContext = null, navigation = {}) {
 function openVertexProvider(existing = {}, serviceContext = null, navigation = {}) {
   const editing = Boolean(existing.id);
   serviceContext ||= editing ? {id:existing.id, kind:'provider', active:'edit'} : null;
-  const config = draftFor(() => openVertexProvider(reloadProvider(existing.id), serviceContext, navigation));
+  const config = draftFor(reopenProvider(existing, openVertexProvider, serviceContext, navigation));
   let defaultName = 'Vertex AI';
   for (let suffix = 2; !editing && providerNameTaken(defaultName); suffix++) defaultName = `Vertex AI ${suffix}`;
   const body = `<div class="grid">
@@ -187,7 +187,7 @@ function openVertexProvider(existing = {}, serviceContext = null, navigation = {
 function openCustomProviderForm(existing, serviceContext = null, navigation = {}) {
   existing = existing || {};
   if (existing.execution_backend === 'claude_cli') return editClaudeProvider(existing, serviceContext, navigation);
-  const config = draftFor(() => openCustomProviderForm(reloadProvider(existing.id), serviceContext, navigation));
+  const config = draftFor(reopenProvider(existing, openCustomProviderForm, serviceContext, navigation));
   const forwardAuthOption = existing.auth_mode === 'forward' ? `<option value="forward">Forward Codex auth</option>` : '';
   openModal(existing.id ? tr("services.edit_custom_provider") : tr("services.add_custom_provider"), `<div class="grid"><div><label>${tr("services.name")}</label><input id="modal_provider_name" value="${esc(existing.name || '')}" placeholder="${tr("services.for_example_work_service")}"></div><div class="wide"><label>${tr("common.base_url")}</label><input id="modal_provider_base" value="${esc(existing.base_url || '')}" placeholder="https://api.example.com"></div><div><label>${tr("reports.protocol")}</label><select id="modal_provider_protocol"></select></div><div><label>${tr("services.authentication")}</label><select id="modal_provider_auth"><option value="api_key">Bearer API Key</option><option value="anthropic_api_key">Anthropic API Key</option>${forwardAuthOption}</select></div><div class="wide">${apiKeyField('modal_provider_key', existing.api_key_set)}</div></div>`, tr("services.save_service"), async () => {
     const id = existing.id || 'service-'+randomId().slice(0,8); const base = $('modal_provider_base').value.trim(); if (!base) throw new Error(tr("services.base_url_is_required")); const keyValue = $('modal_provider_key').value.trim();
@@ -198,13 +198,15 @@ function openCustomProviderForm(existing, serviceContext = null, navigation = {}
   const protocol = $('modal_provider_protocol'); protocol.innerHTML = providerProtocolOptions(); protocol.value = existing.protocol || 'auto';
   if (existing.auth_mode) $('modal_provider_auth').value = existing.auth_mode;
 }
-const reloadProvider = id => getState().providers.find(provider => provider.id === id) ?? {};
+const reopenProvider = (existing, open, serviceContext, navigation) =>
+  existing.id ? () => editProvider(existing.id, navigation) : () => open({}, serviceContext, navigation);
 function editProvider(id, navigation = {}) {
-  const provider = (getState().providers || []).find(p => p.id === id); if (!provider) return;
+  const provider = (getState().providers || []).find(p => p.id === id); if (!provider) return false;
   const context = {id, kind:'provider', active:'edit'};
   if (provider.vertex) openVertexProvider(provider, context, navigation);
   else if (provider.execution_backend === 'claude_cli') editClaudeProvider(provider, context, navigation);
   else openCustomProviderForm(provider, context, navigation);
+  return true;
 }
 async function saveAndClose(config, provider, done) {
   const owner=$('modal_body').firstElementChild;

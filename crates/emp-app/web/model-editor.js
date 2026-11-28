@@ -1,5 +1,5 @@
 function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, closeModal, notice, help, contextHelp,
-  upstreamErrorText, testModelAudio, testModelVision, movePresentation, format}) {
+  upstreamErrorText, testModelAudio, testModelVision, movePresentation, format, reopen = null}) {
   const {visionStatus, modalityLabel, compactContext, usableContext} = format;
   const COMMON_MODALITIES = ['text','image'];
   let metadataController = null;
@@ -29,7 +29,7 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
     if (await testModelVision(editingModelId) && $('model_editor') === root) { const box = document.querySelector('[data-modality][value="image"]'); if (box) box.checked = true; modalVisionStatus = 'supported'; modalModalitiesEdited = true; }
   }
   function openManualModelModal(modelId = '', preferredProviderId = '', navigation = {}) {
-    const config = draftFor(() => openManualModelModal(modelId, preferredProviderId, navigation), getState());
+    const config = draftFor(reopen || (() => openManualModelModal(modelId, preferredProviderId, navigation)), getState());
     const existing = (config.snapshot.models || []).find(m => m.id === modelId) || {};
     const selectedProviderId = existing.provider || preferredProviderId || (getState().providers || [])[0]?.id || '';
     const selectedProvider = (getState().providers || []).find(provider => provider.id === selectedProviderId);

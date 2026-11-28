@@ -67,7 +67,7 @@ function createAccountDetails({getState, $, tr, esc, api, services, serviceUsage
     const config = draftFor(() => openAccountDetails(id, navigation));
     const {native_account, accounts} = config.snapshot;
     const account = native_account?.id === id ? native_account : accounts.find(account => account.id === id);
-    if (!account) return;
+    if (!account) return false;
     services.open(id, 'account', 'details', renderInfo(account), '', null, navigation);
     current = {id, node:$('account_usage'), config, navigation};
     await showUsage();

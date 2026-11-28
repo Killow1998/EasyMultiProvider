@@ -120,7 +120,7 @@ function createSubscriptionSettings({draftFor,$,tr,esc,api,services,closeModal,n
     if(refresh&&result)$('modal_status').textContent=tr("models.model_list_refreshed");
   }
   function open(id,navigation={}){
-    const config=draftFor(()=>open(id,navigation)),state=config.snapshot,account=state.native_account?.id===id?state.native_account:(state.accounts||[]).find(a=>a.id===id);if(!account)return;
+    const config=draftFor(()=>open(id,navigation)),state=config.snapshot,account=state.native_account?.id===id?state.native_account:(state.accounts||[]).find(a=>a.id===id);if(!account)return false;
     if(account.duplicate&&account.duplicate_of==='当前 Codex 登录')return notice(tr("models.adjust_model_visibility_from_the_native_account"),true);
     const native=account.native===true;
     const candidate={config,account,native,models:native?(state.subscription_models||[]):[],hidden:new Set(account.hidden_models||[]),windows:{...(account.model_context_windows||{})},syncModels:new Set(),controller:new AbortController()};

@@ -1865,3 +1865,76 @@ test('S11c2fix the import configuration read is ordered after the directory refr
   await importing;
   expect(await page.evaluate(() => state.catalog_families.find(row => row.id === 'gpt-fixture').default_display_name)).toBe('Imported directory');
 });
+
+test('S11c2fix2 a Claude service conflict reopens the form for its current connection', async ({page, context, empFactory}) => {
+  const emp = await empFactory({config:{providers:[{id:'claude-local', name:'Local Claude', execution_backend:'claude_cli',
+    auth_mode:'claude_login', protocol:'anthropic_messages', base_url:''}]}});
+  await emp.login(page);
+  const other = await secondTab(context, emp);
+  await other.evaluate(() => editProvider('claude-local', {}));
+  await expect(dialog(other).locator('#modal_local_claude_name')).toBeVisible();
+  await page.evaluate(() => {
+    const config = draftFor(), candidate = config.copy();
+    Object.assign(candidate.providers[0], {auth_mode:'api_key', base_url:'http://127.0.0.1:9', api_key:'fixture-cpa-key'});
+    return config.save('', candidate);
+  });
+  await dialog(other).locator('#modal_local_claude_name').fill('Renamed elsewhere');
+  await dialog(other).getByRole('button', {name:'Save service', exact:true}).click();
+  await expect(dialog(other).locator('#modal_status')).toContainText('Configuration changed elsewhere');
+  await expect(dialog(other).locator('#modal_cpa_name')).toBeVisible();
+  await expect(dialog(other).locator('#modal_local_claude_name')).toHaveCount(0);
+  expect((await emp.storedConfig()).providers[0]).toMatchObject({auth_mode:'api_key', base_url:'http://127.0.0.1:9/v1'});
+});
+
+test('S11c2fix2 a conflict on a removed account closes its details and reports the removal', async ({page, context, empFactory}) => {
+  const emp = await empFactory({config:{accounts:[{id:'gone', name:'Gone account', prefix:'gone'}]}});
+  await emp.login(page);
+  const other = await secondTab(context, emp);
+  await other.evaluate(() => { void openAccountDetails('gone', {}); });
+  await expect(other.locator('#account_alias')).toBeVisible();
+  await page.evaluate(() => {
+    const config = draftFor(), candidate = config.copy();
+    candidate.accounts = [];
+    return config.save('', candidate);
+  });
+  await other.locator('#account_alias').fill('New alias');
+  await other.locator('#account_alias_save').click();
+  await expect(other.getByText('The item being edited was removed')).toBeVisible();
+  await expect(other.locator('#account_alias')).toHaveCount(0);
+  expect((await emp.storedConfig()).accounts).toEqual([]);
+});
+
+test('S11c2fix2 a model editor conflict keeps the service locked to the managed service', async ({page, context, empFactory}) => {
+  const provider = id => ({id, name:id === 'first' ? 'First API' : 'Second API', base_url:'http://127.0.0.1:9/v1',
+    protocol:'responses', auth_mode:'api_key', api_key:id + '-key'});
+  const emp = await empFactory({config:{providers:[provider('first'), provider('second')],
+    models:[{id:'first/fixture-model', provider:'first', upstream_id:'fixture-model'}]}});
+  await emp.login(page);
+  const other = await secondTab(context, emp);
+  await page.evaluate(() => { void providerModelSettings.open('first'); });
+  const row = dialog(page).locator('[data-managed-model="fixture-model"]');
+  await row.locator('[data-manager-action=edit]').click();
+  await expect(dialog(page).locator('#modal_model_provider')).toBeDisabled();
+  await other.evaluate(() => {
+    const config = draftFor(), candidate = config.copy();
+    candidate.auto_enable_on_start = !candidate.auto_enable_on_start;
+    return config.save('', candidate);
+  });
+  await dialog(page).getByRole('button', {name:'Save model', exact:true}).click();
+  await expect(dialog(page).locator('#modal_status')).toContainText('Configuration changed elsewhere');
+  await expect(dialog(page).locator('#modal_model_provider')).toBeDisabled();
+  await expect(dialog(page).locator('#modal_model_provider')).toHaveValue('first');
+});
+
+test('S11c2fix2 API3 Decision clears the model when the user switches protocol', async ({page, panelDevice, decisionUpstreams}) => {
+  const {emp} = await panelDevice('decision', 3, decisionOptions(decisionUpstreams));
+  await emp.login(page);
+  await openModules(page);
+  await openDecision(page);
+  const model = dialog(page).getByLabel('Decision model', {exact:true});
+  await expect(model).toHaveValue('fixture-model');
+  await dialog(page).locator('#decision_api').selectOption('openrouter');
+  await expect(model).toBeEnabled();
+  await expect(model).toHaveValue('');
+  await expect(dialog(page).locator('#decision_custom_row')).toBeHidden();
+});

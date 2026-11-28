@@ -81,7 +81,7 @@ function createProviderModelManager({getState,draftFor,$,tr,esc,api,openModal,no
       const draft={...selected,id:route,provider:id};
       const existing=state.models.some(item=>item.id===route);
       return {...state,models:existing?state.models.map(item=>item.id===route?draft:item):[...state.models,draft]};
-    },closeModal:back});
+    },closeModal:back,reopen:()=>edit(view,model)});
     instance.open(route,id,{back});editor=instance;
     $('modal_model_provider').disabled=true;
   }

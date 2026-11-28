@@ -721,8 +721,10 @@ function draftFor(rebuild, source = state) {
         }
         const conflict = tr('core.config_revision_conflict');
         if (visible() && reopen) {
-          reopen();
-          $('modal_status').textContent = conflict;
+          if (await reopen() === false) {
+            closeModal();
+            notice(tr('core.config_object_removed'), true);
+          } else $('modal_status').textContent = conflict;
         }
         throw new Error(conflict, {cause:error});
       }

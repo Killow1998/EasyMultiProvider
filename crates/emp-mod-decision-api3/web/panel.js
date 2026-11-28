@@ -100,7 +100,7 @@ export function mount(root, context) {
       emit('settings-select', selectedDraft);
     };
     element('decision_api').onchange = () => {
-      edit({protocol:element('decision_api').value});
+      edit({protocol:element('decision_api').value, model:''});
       emit('status', '');
       void fill();
     };
