@@ -87,3 +87,19 @@ impl super::super::CatalogState {
         true
     }
 }
+
+#[test]
+fn a_poisoned_publication_lock_is_an_error_not_a_newer_catalog() {
+    let state = CatalogRefreshState::default();
+    let ticket = state.begin_catalog_publication().unwrap();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _guard = state.publication.lock().unwrap();
+                panic!("poison the publication lock");
+            })
+            .join()
+            .unwrap_err();
+    });
+    assert!(state.publication_slot(ticket).is_err());
+}

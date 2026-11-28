@@ -1247,7 +1247,12 @@ const EXPIRY: i64 = 4_102_444_800;
 /// Shared grant expiring at `EXPIRY`; with `arm` set, the next Team
 /// projection answers from the pre-expiry clock and then crosses `EXPIRY`.
 #[cfg(unix)]
-fn expiry_server(arm: Arc<AtomicBool>) -> (TempDir, ServerHandle, impl Sized) {
+/// `arm` moves the catalog clock to the grant expiry during the next Team
+/// projection and then runs `armed` there.
+fn expiry_server(
+    arm: Arc<AtomicBool>,
+    armed: fn(&crate::app::ServerState),
+) -> (TempDir, ServerHandle, impl Sized) {
     const AGGREGATE: &str = EXPIRY_GROUP;
     const INACTIVE: &str = "team-2234567890abcdef1234567890abcdef";
     const INACTIVE_MODEL: &str = "inactive/demo";
@@ -1295,6 +1300,7 @@ fn expiry_server(arm: Arc<AtomicBool>) -> (TempDir, ServerHandle, impl Sized) {
                 .catalog_clock
                 .lock()
                 .unwrap() = Some(EXPIRY as f64);
+            armed(&hook_state);
         }
         Ok(claim(json!({"hide":hide,"add":[]})))
     });
@@ -1320,7 +1326,7 @@ fn expiry_server(arm: Arc<AtomicBool>) -> (TempDir, ServerHandle, impl Sized) {
 fn refresh_reprojects_when_a_grant_expires_during_projection() {
     use crate::services::catalog;
     let arm = Arc::new(AtomicBool::new(false));
-    let (_root, server, modules) = expiry_server(Arc::clone(&arm));
+    let (_root, server, modules) = expiry_server(Arc::clone(&arm), |_| {});
     arm.store(true, Ordering::Release);
     let (path, count) = catalog::refresh_catalog(&server.state).unwrap();
     assert!(!arm.load(Ordering::Acquire));
@@ -1333,12 +1339,39 @@ fn refresh_reprojects_when_a_grant_expires_during_projection() {
     drop(modules);
 }
 
+/// A newer publication reached disk while this projection crossed the
+/// expiry: the older refresh reports the landed catalog and does not
+/// project again.
+#[cfg(unix)]
+#[test]
+fn superseded_refresh_reports_the_landed_catalog_across_expiry() {
+    use crate::services::catalog;
+    let arm = Arc::new(AtomicBool::new(false));
+    let (_root, server, modules) = expiry_server(
+        Arc::clone(&arm),
+        catalog::forget_pending_catalog_publication,
+    );
+    let before = published_catalog(&server);
+    assert!(
+        contains(&before["models"], "slug", EXPIRY_GROUP),
+        "{before}"
+    );
+    arm.store(true, Ordering::Release);
+    let (path, count) = catalog::refresh_catalog(&server.state).unwrap();
+    assert!(!arm.load(Ordering::Acquire));
+    let after: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(after, before, "the superseded refresh must not publish");
+    assert_eq!(count, after["models"].as_array().unwrap().len());
+    server.shutdown().unwrap();
+    drop(modules);
+}
+
 #[cfg(unix)]
 #[test]
 fn shared_expiry_republishes_aggregate_and_aero_without_a_write() {
     use crate::services::catalog;
     const AGGREGATE: &str = EXPIRY_GROUP;
-    let (_root, server, modules) = expiry_server(Arc::new(AtomicBool::new(false)));
+    let (_root, server, modules) = expiry_server(Arc::new(AtomicBool::new(false)), |_| {});
     let state = server.state.clone();
     let before = published_catalog(&server);
     let previous = state.catalog.backend_routes().unwrap();

@@ -20,6 +20,10 @@ pub(super) struct CatalogRefreshState {
 #[derive(Clone, Copy)]
 pub(super) struct CatalogTicket(u64);
 
+/// The publication or queue lock was poisoned; nothing was published.
+#[derive(Debug)]
+pub(super) struct SlotPoisoned;
+
 pub(super) struct PublicationSlot<'a> {
     state: &'a CatalogRefreshState,
     ticket: CatalogTicket,
@@ -174,16 +178,23 @@ impl CatalogRefreshState {
     }
 
     /// Serializes the compare-and-write of the generated catalog. Returns
-    /// `None` when a publication with a newer ticket already reached disk, so
-    /// this one must not overwrite it.
-    pub(super) fn publication_slot(&self, ticket: CatalogTicket) -> Option<PublicationSlot<'_>> {
-        let guard = self.publication.lock().ok()?;
-        let done = self.queue.lock().ok()?.publication_done;
-        (done < ticket.0).then_some(PublicationSlot {
+    /// `Ok(None)` only when a publication with a newer ticket already reached
+    /// disk, so this one must not overwrite it; a poisoned lock is `Err`.
+    pub(super) fn publication_slot(
+        &self,
+        ticket: CatalogTicket,
+    ) -> Result<Option<PublicationSlot<'_>>, SlotPoisoned> {
+        let guard = self.publication.lock().map_err(|_| SlotPoisoned)?;
+        let done = self
+            .queue
+            .lock()
+            .map_err(|_| SlotPoisoned)?
+            .publication_done;
+        Ok((done < ticket.0).then_some(PublicationSlot {
             state: self,
             ticket,
             _guard: guard,
-        })
+        }))
     }
 
     pub(super) fn due(

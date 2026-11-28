@@ -180,7 +180,8 @@ impl<'a> CatalogPublication<'a> {
         config: &Arc<Value>,
         selection: Option<(&mut ConfigurationEdit<'_>, &Value, &Value)>,
     ) -> Result<Committed, DiscoveryError> {
-        let Some(slot) = self.refresh.publication_slot(self.ticket) else {
+        let slot = self.refresh.publication_slot(self.ticket);
+        let Some(slot) = slot.map_err(|_| DiscoveryError::Unavailable)? else {
             return Ok(Committed::Superseded);
         };
         if routes.expired(self.state) {
