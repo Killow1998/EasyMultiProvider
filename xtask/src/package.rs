@@ -4,7 +4,11 @@ use crate::{
 use emp_modules::Module;
 use emp_modules::{
     handshake::{INITIALIZE, Initialize, Initialized},
-    manifest::{ApiRequirement, Contribution, HOST_API_V3, HookPhase, SettingsSection},
+    manifest::{
+        ApiRequirement, Contribution, HOST_API_V3, HookPhase, PanelRead, READ_PANEL,
+        SettingsSection,
+        panel::{Panel, PanelFormat, PanelKind, PanelRequest, PanelUses, ToolbarSlot},
+    },
     peer::{Handlers, Peer, Side},
 };
 use emp_updater::worker::{MACOS_BUNDLE_BINARY, MACOS_LEGACY_BINARY};
@@ -296,6 +300,7 @@ fn probe_aero_api3(executable: &Path) -> Result {
         manifest,
         data_port,
     } = serde_json::from_value(reply).map_err(|cause| error(&cause))?;
+    let entry = "panel.js";
     let expected = [
         Contribution::InferenceBackend {
             id: Module::Aero.id().into(),
@@ -310,6 +315,24 @@ fn probe_aero_api3(executable: &Path) -> Result {
         Contribution::SettingsSection {
             section: SettingsSection::AeroProfiles,
         },
+        Contribution::EsmPanel(Panel {
+            kind: PanelKind::Panel,
+            id: "settings".into(),
+            entry: entry.into(),
+            revision: "1".into(),
+            format: PanelFormat::Esm,
+            uses: PanelUses {
+                settings: true,
+                toolbar: Some(ToolbarSlot::ModelRoutes),
+                catalog_edit: true,
+                background: false,
+            },
+            requests: vec![
+                PanelRequest::SettingsRead,
+                PanelRequest::SettingsWrite,
+                PanelRequest::NotificationShow,
+            ],
+        }),
     ];
     let source = include_str!("../../modules/aero/worker_api3.py");
     let version = crate::check::modules::version(source, "VERSION")
@@ -328,6 +351,22 @@ fn probe_aero_api3(executable: &Path) -> Result {
         || manifest.validate(HOST_API_V3).is_err()
     {
         return Err(error(&"invalid Aero API3 package manifest"));
+    }
+    let panel: String = serde_json::from_value(
+        handle
+            .call(
+                READ_PANEL,
+                serde_json::to_value(PanelRead {
+                    entry: entry.into(),
+                })
+                .map_err(|cause| error(&cause))?,
+                Duration::from_secs(5),
+            )
+            .map_err(|cause| error(&cause))?,
+    )
+    .map_err(|cause| error(&cause))?;
+    if panel != include_str!("../../modules/aero/web-api3/panel.js").replace("\r\n", "\n") {
+        return Err(error(&"invalid Aero API3 package panel resource"));
     }
     let port = data_port.ok_or_else(|| error(&"missing Aero API3 data port"))?;
     TcpStream::connect_timeout(

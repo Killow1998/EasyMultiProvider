@@ -2,6 +2,8 @@ use super::*;
 use emp_updater::release::module_version;
 use std::collections::BTreeMap;
 
+const AERO_BUILD: &str = include_str!("../../../modules/aero/build.py");
+
 pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
     let base = match git(root, &["merge-base", "HEAD", "origin/main"]) {
         Ok(output) => output,
@@ -45,13 +47,15 @@ pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
         }
         if module == "modules/aero" {
             let file = parts[2];
-            if !matches!(file, "worker_api3.py" | "peer.py") {
+            let api3_entry = version(AERO_BUILD, "API3_ENTRY").expect("Aero API3 entry");
+            let api3_web = version(AERO_BUILD, "API3_WEB").expect("Aero API3 assets");
+            if file != api3_entry && file != api3_web {
                 modules
                     .entry((module.clone(), "worker.py", "VERSION"))
                     .or_insert_with(|| path.clone());
             }
             modules
-                .entry((module, "worker_api3.py", "VERSION"))
+                .entry((module, api3_entry, "VERSION"))
                 .or_insert(path);
         } else {
             modules
@@ -98,7 +102,7 @@ fn without_lints(manifest: &str) -> Vec<&str> {
 }
 
 pub(crate) fn version<'a>(contents: &'a str, key: &str) -> Option<&'a str> {
-    let mut package = key == "VERSION";
+    let mut package = key != "version";
     for line in contents.lines().map(str::trim) {
         if let Some(section) = line.strip_prefix('[') {
             package = section == "package]";
@@ -170,6 +174,50 @@ mod tests {
                 assert!(errors[0].contains("改源码必须同时升版本"));
             }
         }
+    }
+
+    #[test]
+    fn aero_peer_changes_require_both_package_versions() {
+        let fixture = emp_test_support::fixture_dir().unwrap();
+        let root = fixture.path();
+        let aero = root.join("modules/aero");
+        fs::create_dir_all(&aero).unwrap();
+        let write_version = |entry, version| {
+            fs::write(aero.join(entry), format!("VERSION = \"{version}\"\n")).unwrap();
+        };
+        write_version("worker.py", "0.10.12-beta");
+        write_version("worker_api3.py", "0.10.13-beta");
+        fs::write(aero.join("peer.py"), "import io\n").unwrap();
+        git(root, &["init"]).unwrap();
+        git(root, &["add", "."]).unwrap();
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "baseline",
+            ],
+        )
+        .unwrap();
+        git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+
+        fs::write(aero.join("peer.py"), "import socket\n").unwrap();
+        write_version("worker_api3.py", "0.10.14-beta");
+        let mut errors = Vec::new();
+        check(root, &mut errors).unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("[module-version] modules/aero/peer.py:"));
+        assert!(errors[0].contains("modules/aero/worker.py"));
+        write_version("worker.py", "0.10.13-beta");
+        errors.clear();
+        check(root, &mut errors).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

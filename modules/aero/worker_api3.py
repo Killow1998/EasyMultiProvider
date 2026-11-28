@@ -6,9 +6,10 @@ from pathlib import Path
 from gateway import create_server
 from peer import Peer, RpcError
 from profiles import project, settings_normalize
-from worker import panel
+from settings import ROOT
 
-VERSION = "0.10.13-beta"
+VERSION = "0.10.14-beta"
+PANEL_ENTRY = "panel.js"
 
 
 class Runtime:
@@ -52,6 +53,19 @@ class Runtime:
                         {"type": "catalog"},
                         {"type": "hook", "phase": "project_catalog"},
                         {"type": "settings_section", "section": "aero_profiles"},
+                        {
+                            "type": "panel",
+                            "id": "settings",
+                            "entry": PANEL_ENTRY,
+                            "revision": "1",
+                            "format": "esm",
+                            "uses": {"settings": True, "catalog_edit": True, "toolbar": "model-routes"},
+                            "requests": [
+                                {"kind": "settings.read"},
+                                {"kind": "settings.write"},
+                                {"kind": "notification.show"},
+                            ],
+                        },
                     ],
                 },
                 "data_port": port,
@@ -80,9 +94,9 @@ class Runtime:
 
 
 def read_panel(params, _cancelled, _peer):
-    if params["entry"] != "aero-settings.js":
+    if params["entry"] != PANEL_ENTRY:
         raise RpcError(404, "Aero panel unavailable")
-    return panel()
+    return (ROOT / "web" / PANEL_ENTRY).read_text(encoding="utf-8")
 
 
 def main():

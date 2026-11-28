@@ -51,7 +51,7 @@ class EmpModulePanel extends HTMLElement {
         cleanup();
         instance.dispose();
       }};
-      this.#lifecycle.update(this.#props);
+      this.#lifecycle.update({...props, ...this.#props});
     } catch (error) {
       if (current()) host.error(error);
     }
@@ -81,6 +81,13 @@ function modulePanelKey(row) {
 
 function importModulePanel({ui:{panel}}) {
   return import(`${panel.url}&generation=${panel.generation}`);
+}
+
+function writePanelSettings(api, row, {id, value}) {
+  const panel = row.ui.panel;
+  return api('/api/modules/settings', {method:'POST', body:JSON.stringify({
+    module:row.id, panel:panel.id, generation:panel.generation, id, value
+  })});
 }
 
 function modulePanelContext(row, reads, current, host, onAction) {
@@ -118,11 +125,8 @@ function modulePanelContext(row, reads, current, host, onAction) {
           return projectPanelSettings(row.id, state);
         }
         case 'settings.write': {
-          const {id, value} = payload;
-          const receipt = await host.api('/api/modules/settings', {method:'POST', body:JSON.stringify({
-            module:row.id, panel:panel.id, generation:panel.generation, id, value
-          })});
-          await host.settingsSaved();
+          const receipt = await writePanelSettings(host.api, row, payload);
+          void host.settingsSaved();
           ensureCurrent();
           return receipt;
         }
@@ -207,7 +211,11 @@ function projectPanelSettings(module, config) {
   const {catalog_models, catalog_families, providers = [], accounts = []} = config;
   const sources = [...providers, ...accounts].map(({id, name}) => ({id, name}));
   switch (module) {
-    case 'aero': return {aero_profiles:config.aero_profiles ?? [], catalog_models, sources};
+    case 'aero': return {aero_profiles:config.aero_profiles ?? [], sources,
+      catalog_models:catalog_models.filter(model => model.source_type !== 'aero').map(model => ({
+        id:model.id, display_name:modelDisplayName(model.display_name || model.id),
+        source_type:model.source_type, source_id:model.source_id, reasoning_levels:model.reasoning_levels
+      }))};
     case 'aggregate': return {model_groups:config.model_groups ?? [], catalog_models, catalog_families, sources};
     case 'decision': return {decision_provider:config.decision_provider, providers:providers
       .filter(row => row.enabled !== false && row.auth_mode === 'api_key' && row.execution_backend !== 'claude_cli')

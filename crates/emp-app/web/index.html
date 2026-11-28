@@ -372,11 +372,18 @@ function moduleCommitted(ui, action) {
     .catch(error => notice(error.message, true));
 }
 function moduleAccountsChanged() {
-  return Promise.all([moduleSettings.refresh(), refreshImportedAccounts()]);
+  return Promise.all([moduleSettings.refresh(), refreshImportedAccounts()]).catch(panelRefreshFailed);
 }
 async function moduleManagementWritten(row, request, value) {
-  await moduleBackgrounds.written(row, request.operation, value);
-  if (request.refresh_accounts) await moduleAccountsChanged();
+  try {
+    await moduleBackgrounds.written(row, request.operation, value);
+  } catch (error) {
+    panelRefreshFailed(error);
+  }
+  if (request.refresh_accounts) void moduleAccountsChanged();
+}
+function panelRefreshFailed(error) {
+  notice(tr("core.refresh_failed") + ': ' + error.message, true);
 }
 function presentModule({logo, tutorials}) {
   setLogoWord(logo);
@@ -1112,13 +1119,13 @@ async function testModelAudio(id) {
 
 let modulePanel, panelConfigurationRefresh = Promise.resolve();
 function refreshPanelConfiguration() {
-  const refresh = panelConfigurationRefresh.then(async () => {
+  panelConfigurationRefresh = panelConfigurationRefresh.then(async () => {
     state = await api('/api/config');
     fill();
     void syncSavedCatalog();
-  });
-  panelConfigurationRefresh = refresh.catch(() => {});
-  return refresh;
+    return state;
+  }).catch(panelRefreshFailed);
+  return panelConfigurationRefresh;
 }
 function legacyPanelElement(id) {
   return id === 'modal_body' && modulePanel?.row.ui.panel.format === 'api2' ? modulePanel.owner : $(id);
@@ -1151,14 +1158,14 @@ function syncModulePanel() {
   if (!currentPanelRow(row)) {
     void openModulePanel(next, use, back, data);
   } else if (row.ui.panel.format === 'esm') {
-    owner.update(panelProps(row, data));
+    owner.update(panelProps(row));
   }
 }
-function panelProps(row, data) {
-  return {...data, ...moduleProps(), settings:row.ui.panel.requests.some(request => request.kind === 'settings.read')
+function panelProps(row) {
+  return {...moduleProps(), settings:row.ui.panel.requests.some(request => request.kind === 'settings.read')
     ? structuredClone(projectPanelSettings(row.id, state)) : undefined};
 }
-async function openModulePanel(row, use, back, data = {}) {
+async function openModulePanel(row, use, back, {draft, serviceId, ...data} = {}) {
   if (!panelAvailable(row, use)) throw new Error(tr('modules.module_unavailable'));
   disposeModulePanel();
   const owner = document.createElement('emp-module-panel');
@@ -1170,7 +1177,7 @@ async function openModulePanel(row, use, back, data = {}) {
   openModal(title, '', '', null, null, {back, reopen}, owner);
   const error = cause => { if (modulePanel?.owner === owner) $('modal_status').textContent = cause.message; };
   try {
-    await owner.open(row, row.ui.panel.format === 'esm' ? panelProps(row, data) : data, {
+    await owner.open(row, row.ui.panel.format === 'esm' ? {...panelProps(row), ...data, draft, serviceId} : data, {
       api, back, error, legacy:legacyPanels, current:currentPanelRow,
       status:text => { $('modal_status').textContent = text; },
       submit:() => $('modal_submit').click(),

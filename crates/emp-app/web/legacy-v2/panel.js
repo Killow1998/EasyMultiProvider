@@ -79,7 +79,7 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
             session.panel.dispose();
             present({});
           }
-          if (legacyTeamAccountWrites.has(operation)) await accountsChanged();
+          if (legacyTeamAccountWrites.has(operation)) void accountsChanged();
           if (deliver()) {
             if (operation === 'list_members') {
               const now = Date.now();
@@ -134,9 +134,16 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
       }
       return;
     }
+    const reads = new AbortController();
+    owner.legacyDispose = () => reads.abort();
     const factory = await load(row);
     if (!owner.isConnected || !current(row)) return;
     const active = () => owner.isConnected && current(row);
+    let aeroConfig;
+    if (row.id === 'aero') {
+      aeroConfig = await api('/api/config', {signal:reads.signal});
+      if (!active()) return;
+    }
     for (const type of ['click', 'input', 'change']) {
       owner.addEventListener(type, event => {
         if (!active()) event.stopImmediatePropagation();
@@ -168,13 +175,29 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
     };
     const panelContext = {
       api:(...args) => active() ? api(...args) : Promise.reject(new DOMException('Panel closed', 'AbortError')),
-      notice, getState:() => state, cloneState, persistState, $:element, esc, tr, help:shadowHelp, modelName:modelDisplayName,
+      notice, getState:() => aeroConfig ?? state, cloneState, persistState, $:element, esc, tr, help:shadowHelp, modelName:modelDisplayName,
       openModal:(...args) => {
         if (current(row) && (owner.isConnected || returning)) show(owner, ...args);
       },
       openGateway:back => settings.openDecisionConnection(resume(back), () => owner.isConnected && current(row)),
       addService:options => openServiceChooser({...options, back:resume(options.back), done:resume(options.done)})
     };
+    if (aeroConfig) {
+      panelContext.cloneState = () => structuredClone(aeroConfig);
+      panelContext.persistState = async (message, candidate) => {
+        const previous = aeroConfig.aero_profiles, next = candidate.aero_profiles;
+        const changed = next.find(profile =>
+          JSON.stringify(profile) !== JSON.stringify(previous.find(before => before.id === profile.id)));
+        const {id, ...value} = changed ?? previous.find(profile => !next.some(after => after.id === profile.id)) ?? {};
+        if (!id) { notice(message); return; }
+        reads.signal.throwIfAborted();
+        await writePanelSettings(api, row, {id, value:changed ? value : null});
+        const refreshed = await refreshPanelConfiguration();
+        if (!active()) return;
+        aeroConfig = refreshed ?? candidate;
+        notice(message);
+      };
+    }
     const panel = factory(panelContext);
     if (modelId !== undefined) panel.editProfile(modelId);
     else return panel.open(back);

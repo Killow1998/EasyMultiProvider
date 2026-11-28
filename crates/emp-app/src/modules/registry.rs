@@ -517,6 +517,12 @@ impl ModuleRegistry {
         (!*disconnected).then(commit)
     }
 
+    pub(crate) fn legacy_aero_panel(&self, generation: u64) -> bool {
+        let slot = self.official(Module::Aero).lock().expect("module runtime");
+        slot.generation == generation
+            && matches!(&slot.runtime, Some(Runtime::V2(worker)) if worker.is_running())
+    }
+
     pub(crate) fn official(&self, module: Module) -> &Mutex<Slot> {
         &self.official[&module]
     }

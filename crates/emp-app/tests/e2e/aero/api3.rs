@@ -404,19 +404,76 @@ fn packaged_settings_and_catalog_agree_with_api2() {
         assert_eq!(new.json()["id"], name);
     }
 
-    let classic = old.get("/assets/module-aero.js");
+    let classic_status = old.status("aero");
+    let classic_panel = &classic_status["ui"]["panel"];
+    assert_eq!(classic_panel["format"], "api2");
+    let classic = old.get(classic_panel["url"].as_str().unwrap());
     assert_eq!(classic.status, 200, "{}", classic.text());
-    assert!(classic.text().contains(include_str!(
-        "../../../../../modules/aero/web/aero-settings.js"
-    )));
+    assert_eq!(
+        classic.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    let classic_source = classic.text();
+    for text in [
+        include_str!("../../../../../modules/aero/web/aero-settings.js"),
+        include_str!("../../../../../modules/aero/web/copy-aero.js"),
+        "window.createAeroSettings=createAeroSettings;",
+    ] {
+        assert!(
+            classic_source.contains(&text.replace("\r\n", "\n")),
+            "{text}"
+        );
+    }
+    let stylesheet: String = serde_json::from_str(
+        classic_source
+            .lines()
+            .find_map(|line| line.strip_prefix("style.textContent="))
+            .and_then(|line| line.strip_suffix(';'))
+            .unwrap(),
+    )
+    .unwrap();
+    let (before, after) = include_str!("../../../../../modules/aero/web/aero.css")
+        .split_once("/assets/aero.svg")
+        .unwrap();
+    assert!(stylesheet.starts_with(&format!("{before}data:image/svg+xml,%3Csvg")));
+    assert!(stylesheet.ends_with(&after.replace("\r\n", "\n")));
+
     let status = new.status("aero");
-    assert!(status["ui"]["panel"].is_null(), "{status}");
-    assert!(status["ui"]["toolbar"].is_null(), "{status}");
-    assert_eq!(status["ui"]["model_editor"], false, "{status}");
-    let revision = status["active_revision"].as_str().unwrap();
+    let panel = &status["ui"]["panel"];
+    assert_eq!(panel["format"], "esm", "{status}");
+    assert_eq!(panel["settings"], true, "{status}");
+    assert_eq!(status["ui"]["toolbar"]["slot"], "model-routes", "{status}");
+    assert_eq!(status["ui"]["model_editor"], true, "{status}");
+    let digest = status["active_revision"].as_str().unwrap();
+    let revision = panel["revision"].as_str().unwrap();
+    let url = panel["url"].as_str().unwrap();
+    assert_eq!(
+        url,
+        format!("/assets/module-aero.js?digest={digest}&panel=settings&revision={revision}")
+    );
+    let esm = new.get(url);
+    assert_eq!(esm.status, 200, "{}", esm.text());
+    assert_eq!(
+        esm.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(esm.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        esm.text(),
+        include_str!("../../../../../modules/aero/web-api3/panel.js").replace("\r\n", "\n")
+    );
+    let foreign = crate::support::http::http(
+        new.port,
+        "GET",
+        url,
+        &[("Origin", "http://localhost:1")],
+        b"",
+    );
+    assert_eq!(foreign.status, 404);
     for path in [
         "/assets/module-aero.js".into(),
-        format!("/assets/module-aero.js?revision={revision}"),
+        format!("/assets/module-aero.js?revision={digest}"),
+        url.replace(&format!("revision={revision}"), "revision=old"),
     ] {
         let panel = new.get(&path);
         assert_eq!(panel.status, 404, "{path}: {}", panel.text());

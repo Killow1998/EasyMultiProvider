@@ -10,7 +10,7 @@ import { test as base, expect, fakeUpstream, freePort, isolatedEnvironment, list
 
 const buildModules = 'cargo build --locked -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team -p emp-mod-team-api3 --bins';
 
-function moduleProcesses(emp, id = '') {
+export function moduleProcesses(emp, id = '') {
   const prefix = join(emp.root, 'state', 'modules', id ? id + '-' : '');
   return execFileSync('ps', ['-A', '-ww', '-o', 'pid=', '-o', 'args='], { encoding: 'utf8' })
     .trim().split('\n').map(line => {

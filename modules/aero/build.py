@@ -14,10 +14,14 @@ from pathlib import Path
 from worker import VERSION as API2_VERSION
 from worker_api3 import VERSION as API3_VERSION
 
+API3_ENTRY = "worker_api3.py"
+API3_WEB = "web-api3"
+
 
 def build(output, host_api):
     root = Path(__file__).resolve().parent
-    entry = "worker_api3.py" if host_api == 3 else "worker.py"
+    entry = API3_ENTRY if host_api == 3 else "worker.py"
+    web = API3_WEB if host_api == 3 else "web"
     version = API3_VERSION if host_api == 3 else API2_VERSION
     operating_system = {"linux": "linux", "darwin": "macos", "win32": "windows"}[
         sys.platform
@@ -67,7 +71,7 @@ def build(output, host_api):
                 "--specpath",
                 str(scratch),
                 "--add-data",
-                str(root / "web") + ":web",
+                str(root / web) + ":web",
                 "--add-data",
                 str(licenses) + ":licenses",
                 str(root / entry),

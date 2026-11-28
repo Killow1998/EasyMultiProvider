@@ -54,8 +54,9 @@ export function mount(root, context) {
     update(props) {
       settings = props.settings;
       root.dataset.defaultProvider = settings?.decision_provider;
-      draft.dataset.addedService = props.serviceId ?? '';
+      if (props.serviceId) draft.dataset.addedService = props.serviceId;
       if (props.draft) draft.value = props.draft.model;
+      record('update');
     },
     dispose() { clearInterval(timer); record('dispose'); }
   };

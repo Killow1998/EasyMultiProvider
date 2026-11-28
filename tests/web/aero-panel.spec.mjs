@@ -1,0 +1,168 @@
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test, expect, moduleProcesses } from './modules-fixture.mjs';
+import { dialog, field, serviceCard } from './ui.mjs';
+
+const packages = {2:process.env.EMP_E2E_AERO_PACKAGE, 3:process.env.EMP_E2E_AERO_API3_PACKAGE};
+const modelIds = ['first', 'second'].map(id => id + '/' + id + '-model');
+const seedId = 'aero/seed-pair';
+const pairingName = page => dialog(page).getByLabel('Pairing name', {exact:true});
+const aeroEntry = page => page.locator('#aero_open');
+const addPairing = page => dialog(page).getByRole('button', {name:'Add pairing', exact:true});
+
+async function startAero(protocol, page, empFactory) {
+  const worker = protocol === 2 ? 'worker.py' : 'worker_api3.py';
+  const source = await readFile(new URL('../../modules/aero/' + worker, import.meta.url), 'utf8');
+  const version = source.match(/^VERSION = "([^"]+)"/m)[1];
+  const bytes = await readFile(packages[protocol]);
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const emp = await empFactory({
+    config:{
+      providers:['first', 'second'].map(id => ({id, name:id + ' API', base_url:'http://127.0.0.1:9/v1',
+        protocol:'responses', auth_mode:'api_key', api_key:'fixture-' + id + '-key'})),
+      models:modelIds.map(id => ({id, provider:id.split('/')[0], upstream_id:id.split('/')[1],
+        context_window:64000, enabled:true})),
+      aero_profiles:[{id:seedId, name:'Seed pair', planner:{model:modelIds[0]}, executor:{model:modelIds[1]}}]
+    },
+    async prepareModules(directory) {
+      await mkdir(directory, {recursive:true, mode:0o700});
+      await writeFile(join(directory, 'aero-' + digest), bytes, {mode:0o700});
+      const artifact = {version, digest};
+      await writeFile(join(directory, 'modules.json'), JSON.stringify({
+        aero:{enabled:true, versions:{}, ...(protocol === 2 ? {artifact} : {by_host_api:{3:{artifact}}})}
+      }), {mode:0o600});
+    }
+  });
+  await emp.login(page);
+  await expect.poll(async () => (await emp.json('/api/modules')).modules.find(row => row.id === 'aero'))
+    .toMatchObject({active:true, enabled:true, installed_version:version, active_version:version, active_revision:digest});
+  const executable = join(emp.root, 'state', 'modules', 'aero-' + digest);
+  await expect.poll(() => moduleProcesses(emp, 'aero').map(row => row.command)).toContain(executable);
+  return emp;
+}
+
+function catalogPair(page, name) {
+  return page.locator('#catalog_display_models .display-row').filter({hasText:'aero · ' + name});
+}
+
+for (const protocol of [2, 3]) {
+  test.describe(`U06 API${protocol} Aero`, () => {
+    test.skip(!packages[protocol], `Set the API${protocol} Aero package path from the module packager`);
+
+    test('creates, edits by stable directory ID, and removes pairings without replacing another tab’s service', async ({page, context, empFactory, responseGates}) => {
+      const emp = await startAero(protocol, page, empFactory);
+      await page.locator('#modules_open').click();
+      await dialog(page).getByRole('button', {name:'Configure Lead & Execute', exact:true}).click();
+      await addPairing(page).click();
+      await pairingName(page).fill('New pair');
+
+      const other = await context.newPage();
+      await other.goto(emp.baseURL);
+      const second = serviceCard(other, 'second API');
+      await second.getByRole('button', {name:/^second API · API · Model:/}).click();
+      await dialog(other).getByRole('button', {name:'Connection settings', exact:true}).click();
+      await field(other, 'Name', '#modal_provider_name').fill('Saved in another tab');
+      await dialog(other).getByRole('button', {name:'Save service', exact:true}).click();
+      await expect(serviceCard(other, 'Saved in another tab')).toBeVisible();
+      await other.close();
+
+      const write = await responseGates('/api/modules/settings', 'POST');
+      await dialog(page).getByRole('button', {name:'Save', exact:true}).click();
+      const {request, response} = await write.arrived;
+      expect(response.status(), await response.text()).toBe(200);
+      const {id, value, ...authority} = request.postDataJSON();
+      expect(authority).toEqual({module:'aero', panel:'settings', generation:expect.any(Number)});
+      expect(id).toMatch(/^aero\//);
+      expect(Object.keys(value).filter(key => key !== 'id').sort()).toEqual(['executor', 'name', 'planner']);
+      expect(value.name).toBe('New pair');
+      expect((await emp.storedConfig()).providers.find(provider => provider.id === 'second').name).toBe('Saved in another tab');
+      write.release();
+      await write.finished;
+      await expect(dialog(page).getByRole('button', {name:'Edit pairing New pair'})).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(dialog(page)).toHaveAccessibleName('Modules');
+      await page.keyboard.press('Escape');
+
+      const added = catalogPair(page, 'New pair');
+      await expect(added).toBeVisible();
+      await added.getByRole('button', {name:'Edit model display'}).click();
+      await expect(pairingName(page)).toHaveValue('New pair');
+      await pairingName(page).fill('Renamed pair');
+      await dialog(page).getByRole('button', {name:'Save', exact:true}).click();
+      await expect(dialog(page).getByRole('button', {name:'Edit pairing Renamed pair'})).toBeVisible();
+      await expect(added).toHaveCount(0);
+      const saved = (await emp.storedConfig()).aero_profiles;
+      expect(saved.map(({id, name}) => ({id, name}))).toEqual([
+        {id:seedId, name:'Seed pair'}, {id, name:'Renamed pair'}
+      ]);
+      await expect(catalogPair(page, 'Renamed pair')).toBeVisible();
+
+      await dialog(page).getByRole('button', {name:'Remove Renamed pair', exact:true}).click();
+      await dialog(page).getByRole('button', {name:'Remove', exact:true}).click();
+      await expect(dialog(page).getByRole('button', {name:'Edit pairing Seed pair'})).toBeVisible();
+      await expect(catalogPair(page, 'Renamed pair')).toHaveCount(0);
+      expect((await emp.storedConfig()).aero_profiles.map(profile => profile.id)).toEqual([seedId]);
+    });
+
+    for (const leave of ['close', 'replace']) {
+      test(`cancels a panel settings read on ${leave} and keeps the new editor`, async ({page, empFactory, responseGates}) => {
+        const emp = await startAero(protocol, page, empFactory);
+        const read = await responseGates('/api/config');
+        await aeroEntry(page).click();
+        expect((await read.arrived).response.status()).toBe(200);
+        if (leave === 'close') {
+          await page.keyboard.press('Escape');
+        } else {
+          await emp.json('/api/modules', {action:'disable', id:'aero'});
+          await expect(aeroEntry(page)).toHaveCount(0);
+        }
+        await expect(dialog(page)).toBeHidden();
+        read.release();
+        const failure = await Promise.race([read.cancelled, read.finished.then(() => undefined)]);
+        expect(failure?.errorText).toMatch(/ABORTED|CANCELLED/i);
+
+        if (leave === 'replace') await emp.json('/api/modules', {action:'enable', id:'aero'});
+        await page.evaluate(() => {
+          const original = Response.prototype.text;
+          let captured, delivered, release;
+          const held = new Promise(resolve => { release = resolve; });
+          window.aeroRead = {captured:new Promise(resolve => { captured = resolve; }),
+            delivered:new Promise(resolve => { delivered = resolve; }), release};
+          Response.prototype.text = async function () {
+            if (new URL(this.url).pathname !== '/api/config') return original.call(this);
+            Response.prototype.text = original;
+            const content = await original.call(this);
+            const owner = document.querySelector('emp-module-panel');
+            window.aeroRead.oldRoot = owner.shadowRoot?.lastElementChild ?? owner;
+            captured(this.status);
+            await held;
+            requestAnimationFrame(delivered);
+            const config = JSON.parse(content);
+            config.aero_profiles[0].name = 'Stale pairing from retired window';
+            return JSON.stringify(config);
+          };
+        });
+        await aeroEntry(page).click();
+        expect(await page.evaluate(() => window.aeroRead.captured)).toBe(200);
+        if (leave === 'close') {
+          await page.keyboard.press('Escape');
+        } else {
+          await emp.json('/api/modules', {action:'disable', id:'aero'});
+          await expect(aeroEntry(page)).toHaveCount(0);
+          await emp.json('/api/modules', {action:'enable', id:'aero'});
+        }
+        await aeroEntry(page).click();
+        await addPairing(page).click();
+        await pairingName(page).fill('Keep this newer draft');
+        const oldContents = await page.evaluate(async () => {
+          window.aeroRead.release();
+          await window.aeroRead.delivered;
+          return window.aeroRead.oldRoot.textContent;
+        });
+        expect(oldContents).not.toContain('Stale pairing from retired window');
+        await expect(pairingName(page)).toHaveValue('Keep this newer draft');
+      });
+    }
+  });
+}

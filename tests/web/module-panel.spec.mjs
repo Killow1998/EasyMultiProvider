@@ -310,6 +310,72 @@ test.describe('Decision panel navigation and ESM status entries', () => {
     await expect(dialog(page)).toHaveAccessibleName('Modules');
     await expect(dialog(page).getByRole('button', {name:'Configure Decision API'})).toBeDisabled();
   });
+
+  test('returning to the tab does not restore the navigation draft a second time', async ({page, context, emp}) => {
+    await emp.login(page);
+    await openPanel(page);
+    await draft(page).fill('Before choosing a service');
+    await page.evaluate(() => window.panelFixture.navigate());
+    await dialog(page).getByRole('button', {name:'Back to previous dialog'}).click();
+    await expect(draft(page)).toHaveValue('Before choosing a service');
+    await draft(page).fill('Continued after returning');
+    const updates = () => page.evaluate(() => window.panelFixtureLog.filter(([, event]) => event === 'update').length);
+    const before = await updates();
+    const other = await context.newPage();
+    await other.bringToFront();
+    await page.bringToFront();
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await expect.poll(updates).toBeGreaterThan(before);
+    await expect(draft(page)).toHaveValue('Continued after returning');
+    await other.close();
+  });
+});
+
+test.describe('write receipts and configuration refresh', () => {
+  const operations = ['sync', 'logout', 'handover'].map(operation => 'team.' + operation);
+  test.use({empOptions:panelOptions({requests:[
+    ...settingsRequests, ...operations.map(operation => ({kind:'management.write', operation}))
+  ]})});
+
+  for (const operation of ['settings.write', ...operations]) {
+    test(`${operation} returns its receipt even when refreshing configuration fails`, async ({page, emp}) => {
+      await emp.login(page);
+      await openPanel(page);
+      await draft(page).fill('committed-before-refresh');
+      const settings = operation === 'settings.write';
+      const expected = {status:'ok', fixture:operation};
+      if (!settings) {
+        await page.route('**/api/' + operation.replace('.', '/'), route => route.fulfill({json:expected}), {times:1});
+      }
+      let release, started;
+      const hold = new Promise(resolve => { release = resolve; });
+      const refreshing = new Promise(resolve => { started = resolve; });
+      await page.route('**/api/config', async route => {
+        if (route.request().method() !== 'GET') return route.fallback();
+        started();
+        await hold;
+        await route.fulfill({status:503, json:{error:{message:'Fixture configuration unavailable'}}});
+      });
+      await page.evaluate(([operation, settings]) => {
+        const write = settings ? window.panelFixture.write() : window.panelFixture.request('management.write', {operation});
+        void write.then(value => { window.panelReceipt = value; });
+      }, [operation, settings]);
+      const received = () => page.evaluate(() => window.panelReceipt);
+      try {
+        await refreshing;
+        if (settings) {
+          const app = await emp.storedConfig();
+          expect(app.providers.find(row => row.id === 'second').decision_api.model).toBe('committed-before-refresh');
+          const {modules} = await emp.json('/api/modules');
+          await expect.poll(received).toEqual({status:'ok', generation:modules.find(row => row.id === 'decision').ui.panel.generation});
+        } else {
+          await expect.poll(received).toEqual(expected);
+        }
+      } finally { release(); }
+      await expect(page.locator('#status')).toContainText('Refresh failed: Fixture configuration unavailable');
+      await expect(dialog(page).locator('#modal_status')).toBeEmpty();
+    });
+  }
 });
 
 test('panel submit waits for its write, including after a view update, and displays failures', async ({page, emp, responseGates}) => {
