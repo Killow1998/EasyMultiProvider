@@ -143,16 +143,42 @@
 <script src="/assets/usage-report.js"></script>
 <script src="/assets/diagnostics.js"></script><script src="/assets/service-errors.js"></script><script src="/assets/request-errors.js"></script><script src="/assets/interactions.js"></script><script src="/assets/motion.js"></script><script src="/assets/usage-data.js"></script><script src="/assets/session-bills.js"></script><script src="/assets/statistics.js"></script>
 <script>
-let state = null, fullRevision, configurationProjection = 0;
+let state = null, configurationProjection = 0;
 const previousInstances = new Set();
-function applyConfiguration(snapshot, patch, render = true) {
+const configurationSections = new Map();
+const accountQuotas = new Map();
+function sectionRevision(section) {
+  return configurationSections.get(section)?.revision ?? state.revision;
+}
+function applyConfiguration(snapshot, sections, render = true) {
   const {instance, revision} = snapshot;
-  if (state?.instance !== instance) {
-    if (patch || previousInstances.has(instance)) return false;
-    if (state) previousInstances.add(state.instance);
-  } else if (state && (revision < state.revision || !patch && revision === fullRevision)) return false;
-  state = patch ? {...state, ...patch, instance, revision} : snapshot;
-  if (!patch) fullRevision = revision;
+  if (sections) {
+    if (state?.instance !== instance) return false;
+    const accepted = Object.entries(sections).filter(([section]) => revision >= sectionRevision(section));
+    if (!accepted.length) return false;
+    for (const [section, apply] of accepted) {
+      configurationSections.set(section, {revision, apply});
+      state = apply(state);
+    }
+  } else {
+    if (state?.instance !== instance) {
+      if (previousInstances.has(instance)) return false;
+      if (state) previousInstances.add(state.instance);
+      configurationSections.clear();
+      accountQuotas.clear();
+    } else if (state && revision < state.revision) return false;
+    state = snapshot;
+    for (const [section, receipt] of configurationSections) {
+      if (receipt.revision <= revision) configurationSections.delete(section);
+      else state = receipt.apply(state);
+    }
+  }
+  if (!sections || Object.hasOwn(sections, 'accounts')) {
+    for (const [id, result] of accountQuotas) {
+      if (result.revision <= sectionRevision('accounts')) accountQuotas.delete(id);
+      else mergeAccountQuota(id, result.account);
+    }
+  }
   configurationProjection++;
   if (render) fill();
   return true;
@@ -184,7 +210,7 @@ const managementEvents = createManagementEvents({management,isRunning:()=>!manag
   onConnect:()=>{void moduleSettings.refresh().catch(() => {});},onDisconnect:clearActivityConfidence});
 const quotaDisplay = createQuotaDisplay({read:storedPreference, save:savePreference});
 const contextHelp = createContextHelp({getState:() => state, tr});
-const catalogDisplay=createCatalogDisplay({getState:()=>state,$,tr,t,esc,api,notice,cloneState,persistState,syncSavedCatalog,openModal,closeModal,activityIndicatorHtml,updateActivityDots,
+const catalogDisplay=createCatalogDisplay({getState:()=>state,$,tr,t,esc,api,notice,cloneState,persistState,refreshConfiguration,syncSavedCatalog,openModal,closeModal,activityIndicatorHtml,updateActivityDots,
   editModuleModel:(id, family) => moduleSettings.editModel(id, family)});
 const {render:renderCatalogDisplay,openEditor:openCatalogDisplayEditor,toggleContext:toggleCatalogContext,toggleSearch:toggleCatalogSearch,searchKeydown:catalogSearchKeydown,presentationName,modelName:modelDisplayName,serviceName:serviceDisplayName}=catalogDisplay;
 const routingSettings = createRoutingSettings({api, getState:() => state, cloneState, persistState, openModal, closeModal, $, esc, tr});
@@ -245,7 +271,10 @@ async function syncLanguage() {
   if(languageSaveBusy || !state || state.language===language)return;
   languageSaveBusy=true;
   try {
-    while(state.language!==language){const chosen=language;await api('/api/language',{method:'POST',body:JSON.stringify({language:chosen})});state.language=chosen;}
+    while (state.language !== language) {
+      await api('/api/language', {method:'POST', body:JSON.stringify({language})});
+      await refreshConfiguration();
+    }
   } catch(error){notice(tr("core.could_not_save_error_language")+error.message,true);}
   finally{languageSaveBusy=false;}
 }
@@ -664,7 +693,13 @@ function syncSavedCatalog() {
   return catalogSync;
 }
 async function persistState(message, candidate = state) {
-  await refreshConfiguration(() => api('/api/config', {method:'POST', body:JSON.stringify(candidate)}));
+  try {
+    await refreshConfiguration(() => api('/api/config', {method:'POST', body:JSON.stringify(candidate)}));
+  } catch (error) {
+    if (error.payload?.error?.code !== 'config_revision_conflict') throw error;
+    await refreshConfiguration();
+    throw new Error(tr('core.config_revision_conflict'), {cause:error});
+  }
   if (message) notice(message);
   void syncSavedCatalog();
 }
@@ -953,12 +988,14 @@ async function refreshQuotaState() {
       if (!previousInstances.has(snapshot.instance)) await refreshConfiguration();
       return false;
     }
-    if (snapshot.revision < state.revision) return false;
-    const previous = [...(state.native_account ? [state.native_account] : []), ...(state.accounts || [])];
-    const next = [...(snapshot.native_account ? [snapshot.native_account] : []), ...(snapshot.accounts || [])];
-    const previousById = new Map(previous.map(account => [account.id, account]));
-    const claudeChanged = JSON.stringify([state.claude_quota,state.provider_quotas]) !== JSON.stringify([snapshot.claude_quota,snapshot.provider_quotas]);
-    let changed = claudeChanged || JSON.stringify({native_account:state.native_account || null,accounts:state.accounts || []}) !== JSON.stringify({native_account:snapshot.native_account || null,accounts:snapshot.accounts || []});
+    const previous = state;
+    const {claude_quota, provider_quotas, memory_routing_status, native_account, accounts} = snapshot;
+    const apply = current => ({...current, claude_quota, provider_quotas, memory_routing_status, native_account, accounts});
+    if (!applyConfiguration(snapshot, {accounts:apply}, false)) return false;
+    const next = [state.native_account, ...state.accounts].filter(Boolean);
+    const previousById = new Map([previous.native_account, ...previous.accounts].filter(Boolean).map(account => [account.id, account]));
+    const values = ({claude_quota, provider_quotas, native_account, accounts}) => JSON.stringify([claude_quota, provider_quotas, native_account, accounts]);
+    let changed = values(previous) !== values(state);
     // Background samples update the numbers quietly; only a refresh the user clicked animates.
     for (const account of next) if (accountQuotaSignature(previousById.get(account.id)) !== accountQuotaSignature(account)) delete refreshErrors[account.id];
     if (snapshot.refresh_errors) {
@@ -967,8 +1004,6 @@ async function refreshQuotaState() {
       for (const [id,code] of Object.entries(snapshot.refresh_errors)) refreshErrors[id] = quotaErrorText({payload:{error:{code}},message:tr("core.quota_query_failed")},id);
       changed = changed || before !== JSON.stringify(refreshErrors);
     }
-    const {claude_quota, provider_quotas, memory_routing_status, native_account, accounts} = snapshot;
-    applyConfiguration(snapshot, {claude_quota, provider_quotas, memory_routing_status, native_account, accounts}, false);
     routingSettings.refresh();
     void accountDetails.sync();
     if (changed) renderServices();
@@ -1088,7 +1123,45 @@ function quotaErrorText(error, id) {
   };
   return messages[code] || error.message;
 }
-async function refreshAccount(id, announce = true) { if (refreshingAccounts.has(id)) return false; const before = state.native_account?.id === id ? state.native_account : state.accounts.find(a => a.id === id); const previousQuota = accountQuotaSignature(before); refreshingAccounts.add(id); delete refreshErrors[id]; renderServices(); try { const result = await api('/api/accounts/' + encodeURIComponent(id) + '/quota', {method:'POST', body:'{}'}); if (previousQuota !== accountQuotaSignature(result.account)) quotaAnimationAccounts.add(id); if (state.native_account?.id === id) state.native_account = result.account; else { const index = state.accounts.findIndex(a => a.id === id); if (index >= 0) state.accounts[index] = result.account; } if (announce) notice(tr("core.account_quota_refreshed")); return true; } catch (error) { const message = quotaErrorText(error, id); refreshErrors[id] = message; if (error.payload?.error?.code === 'quota_auth_required' && state.native_account?.id !== id) { const account = state.accounts.find(a => a.id === id); if (account) account.credential_status = 'invalid'; } if (announce) notice(tr("core.refresh_failed") + ': ' + message, true); return false; } finally { refreshingAccounts.delete(id); renderServices(); } }
+function mergeAccountQuota(id, {quota, credential_status}) {
+  const update = account => ({...account, quota, credential_status});
+  if (state.native_account?.id === id) state = {...state, native_account:update(state.native_account)};
+  else state = {...state, accounts:state.accounts.map(account => account.id === id ? update(account) : account)};
+}
+function applyAccountQuota(id, result) {
+  if (result.instance !== state.instance || result.revision < sectionRevision('accounts')
+      || result.revision < accountQuotas.get(id)?.revision) return false;
+  accountQuotas.set(id, result);
+  mergeAccountQuota(id, result.account);
+  return true;
+}
+async function refreshAccount(id, announce = true) {
+  if (refreshingAccounts.has(id)) return false;
+  const before = state.native_account?.id === id ? state.native_account : state.accounts.find(account => account.id === id);
+  refreshingAccounts.add(id);
+  delete refreshErrors[id];
+  renderServices();
+  try {
+    const result = await api('/api/accounts/' + encodeURIComponent(id) + '/quota', {method:'POST', body:'{}'});
+    if (applyAccountQuota(id, result) && accountQuotaSignature(before) !== accountQuotaSignature(result.account)) {
+      quotaAnimationAccounts.add(id);
+    }
+    if (announce) notice(tr("core.account_quota_refreshed"));
+    return true;
+  } catch (error) {
+    const message = quotaErrorText(error, id);
+    refreshErrors[id] = message;
+    if (error.payload?.error?.code === 'quota_auth_required' && state.native_account?.id !== id) {
+      const account = state.accounts.find(account => account.id === id);
+      if (account) account.credential_status = 'invalid';
+    }
+    if (announce) notice(tr("core.refresh_failed") + ': ' + message, true);
+    return false;
+  } finally {
+    refreshingAccounts.delete(id);
+    renderServices();
+  }
+}
 async function refreshAllAccounts() {
   const accounts = services.accounts().filter(account=>account.credential_set);
   // Local Claude providers share the same OS login, so query that subscription once.
@@ -1155,13 +1228,18 @@ async function readPanelConfiguration(signal) {
 }
 function applyPanelWrite(receipt, message) {
   const {aero_profiles, model_groups, decision} = receipt;
-  const patch = {aero_profiles, model_groups};
+  const sections = {
+    aero: current => ({...current, aero_profiles}),
+    aggregate: current => ({...current, model_groups})
+  };
   if (decision) {
-    patch.decision_provider = decision.id;
-    patch.providers = state.providers.map(provider => provider.id === decision.id
-      ? {...provider, decision_api:decision.value} : provider);
+    sections.decision = current => ({
+      ...current, decision_provider:decision.id,
+      providers:current.providers.map(provider => provider.id === decision.id
+        ? {...provider, decision_api:decision.value} : provider)
+    });
   }
-  applyConfiguration(receipt, patch);
+  applyConfiguration(receipt, sections);
   if (message) notice(message);
   void refreshConfiguration().then(syncSavedCatalog).catch(panelRefreshFailed);
 }

@@ -10,7 +10,7 @@ function usableContext(model) {
 }
 function canonicalDisplayName(value) { return String(value || '').replace(/^\[\s*(?:\d+(?:\.\d+)?(?:K|M)?|\?)\]\s+/, '').replace(/\s+\[\s*(?:\d+(?:\.\d+)?(?:K|M)?|\?)\]$/, ''); }
 
-function createCatalogDisplay({getState, $, tr, t, esc, api, notice, cloneState, persistState, syncSavedCatalog, openModal, closeModal, activityIndicatorHtml, updateActivityDots, editModuleModel = () => false}) {
+function createCatalogDisplay({getState, $, tr, t, esc, api, notice, cloneState, persistState, refreshConfiguration, syncSavedCatalog, openModal, closeModal, activityIndicatorHtml, updateActivityDots, editModuleModel = () => false}) {
   function familyPresentationFor(family) {
     const state = getState();
     const fallback = state.catalog_families.find(item => item.id === family)?.presentation;
@@ -115,6 +115,7 @@ function createCatalogDisplay({getState, $, tr, t, esc, api, notice, cloneState,
     try {
       const saved = await api('/api/catalog/context-preference', {method:'POST', body:JSON.stringify({catalog_show_context:next})});
       getState().catalog_show_context = saved.catalog_show_context;
+      await refreshConfiguration().catch(error => notice(error.message, true));
       renderCatalogDisplay();
 
       notice(tr("core.context_label_preference_saved"));

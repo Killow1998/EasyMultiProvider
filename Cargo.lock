@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "emp-mod-team-api3"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axum",
  "emp-files",

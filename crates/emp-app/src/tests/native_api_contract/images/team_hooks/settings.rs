@@ -16,7 +16,7 @@ fn admitted_settings_save_cannot_commit_after_generation_revocation() {
 
 #[test]
 fn admitted_settings_save_cannot_overwrite_a_concurrent_configuration() {
-    concurrent_settings_save(Some("aero.settings_changed"), |server, _| {
+    concurrent_settings_save(Some("config_revision_conflict"), |server, _| {
         let body = json!({"language":"zh-CN"});
         let wire = post(
             server,
@@ -80,10 +80,10 @@ fn concurrent_settings_save(
         },
     );
     let config = &server.state.backend.configuration;
-    let body = json!({"aero_profiles":[{
+    let body = config.versioned().unwrap().stamp(json!({"aero_profiles":[{
         "id":"aero/late","name":"late","route_names":[],
         "planner":{"model":"gpt-6.1-sol"},"executor":{"model":"gpt-6.1-sol"},
-    }]});
+    }]}));
     let address = server.local_addr();
     let request = crate::server::http::tests::json_request(
         address.port(),
@@ -202,11 +202,15 @@ fn catalog_projection_can_finish_during_configuration_save() {
         "catalog response during online configuration save",
     );
     waiting.recv_timeout(deadline.remaining()).unwrap();
+    let snapshot = state.backend.configuration.versioned().unwrap();
+    let patch = snapshot.stamp(
+        json!({"aero_profiles":[{"id":"aero/late","name":"late","route_names":[],
+            "planner":{"model":"gpt-6.1-sol"},"executor":{"model":"gpt-6.1-sol"}}]}),
+    );
     let mut save = open_post_stream(
         &server,
         "/api/config",
-        br#"{"aero_profiles":[{"id":"aero/late","name":"late","route_names":[],
-            "planner":{"model":"gpt-6.1-sol"},"executor":{"model":"gpt-6.1-sol"}}]}"#,
+        &serde_json::to_vec(&patch).unwrap(),
         &[&session],
     );
     committing.recv_timeout(deadline.remaining()).unwrap();

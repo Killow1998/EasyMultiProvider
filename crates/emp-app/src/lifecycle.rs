@@ -138,12 +138,6 @@ fn run_started_server(
     };
     let mut restore = shutdown::RestoreBeforeExit::new(Arc::clone(&server.state));
     let prepared = (|| {
-        server
-            .state
-            .backend
-            .configuration
-            .set_listener(server.local_addr.ip(), server.local_addr.port())
-            .map_err(|_| AppError::ServerStopped)?;
         crate::services::catalog::refresh_backend_routes(&server.state);
         server.reconcile_startup();
         crate::services::usage::workers(&server.state, &mut server.workers)?;

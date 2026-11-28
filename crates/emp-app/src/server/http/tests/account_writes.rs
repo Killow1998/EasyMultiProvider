@@ -245,7 +245,9 @@ fn account_writes_persist_configuration_and_credentials() {
         }
         assert_eq!(fixture.post(IMPORT, b"{}", 400).await["error"]["message"], "auth_json is required");
         assert_eq!(fixture.post(IMPORT, br#"{"auth_json":true}"#, 400).await["error"]["message"], "auth_json must be a JSON object");
-        fixture.post(CONFIG, br#"{"accounts":[{"id":"absent","prefix":"absent","auth_file":"unmanaged"}]}"#, 400).await;
+        let mut invalid_config = fixture.read(CONFIG).await;
+        invalid_config["accounts"] = json!([{"id":"absent","prefix":"absent","auth_file":"unmanaged"}]);
+        fixture.post(CONFIG, invalid_config.to_string().as_bytes(), 400).await;
         assert_eq!(fixture.post(MODELS, b"{}", 400).await["error"]["message"], "Subscription account is unavailable");
         for path in [QUOTA, RESET] {
             let missing = fixture.post(path, b"{}", 503).await;
@@ -286,7 +288,9 @@ fn account_writes_persist_configuration_and_credentials() {
         assert_eq!(commits.get(), 1, "account catalog commits");
         crate::services::catalog::assert_subscription_refresh_receipt(&fixture.flushed_journal().await);
         assert_eq!(models["models"][0]["id"], "persisted-model");
+        let current = fixture.read(CONFIG).await;
         let config = json!({
+            "instance": current["instance"], "revision": current["revision"],
             "codex_base_url": format!("http://{}/v1", upstream.local_addr().unwrap()),
             "accounts":[{"id":"demo","prefix":"demo","name":"Edited","hidden_models":["hidden"],
                          "model_context_windows":{"persisted-model":8192}}],
@@ -312,6 +316,10 @@ fn account_writes_persist_configuration_and_credentials() {
             if path == RESET {
                 assert_eq!(reply["outcome"], "reset");
                 assert!(reply["refresh_error"].is_null());
+            } else {
+                let current = fixture.read(CONFIG).await;
+                assert_eq!(reply["instance"], current["instance"]);
+                assert_eq!(reply["revision"], current["revision"]);
             }
         }
 

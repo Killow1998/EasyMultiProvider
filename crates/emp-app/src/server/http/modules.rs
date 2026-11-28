@@ -196,7 +196,7 @@ impl FromRequest<Arc<ServerState>> for JsonBody<ModuleAction> {
 }
 
 fn save_settings(body: Value, state: &ServerState, request_id: Option<&str>) -> JsonReply {
-    let result = settings::update(request_id, state, |current| {
+    let result = settings::update(request_id, state, false, |current| {
         let invalid = || ChangeError::Invalid("invalid_module_settings".into());
         let module = Module::deserialize(&body["module"]).map_err(|_| invalid())?;
         let inactive = || ChangeError::Conflict("module_generation_inactive".into());
@@ -222,7 +222,7 @@ fn save_settings(body: Value, state: &ServerState, request_id: Option<&str>) -> 
         }
         let id = body["id"].as_str().ok_or_else(invalid)?;
         let value = body.get("value").ok_or_else(invalid)?;
-        let mut input = current.clone();
+        let mut input = (*current.config).clone();
         let section = match module {
             Module::Aero => "aero_profiles",
             Module::Aggregate => "model_groups",
@@ -270,7 +270,12 @@ fn save_settings(body: Value, state: &ServerState, request_id: Option<&str>) -> 
     match result {
         Ok(saved) => JsonReply::ok_json(&saved.stamp(json!({
             "status":"ok", "generation":body["generation"], "aero_profiles":saved.config["aero_profiles"],
-            "model_groups":saved.config["model_groups"], "decision":(body["module"] == "decision").then(|| json!({"id":saved.config["decision_provider"],"value":body["value"]}))
+            "model_groups":saved.config["model_groups"], "decision":(body["module"] == "decision").then(|| {
+                let id = &saved.config["decision_provider"];
+                let provider = saved.config["providers"].as_array().into_iter().flatten()
+                    .find(|provider| provider["id"] == *id);
+                json!({"id":id, "value":provider.map(|provider| &provider["decision_api"])})
+            })
         }))),
         Err(ChangeError::Invalid(message)) => JsonReply::error(400, &message, None),
         Err(ChangeError::Conflict(message)) => JsonReply::error(409, &message, None),

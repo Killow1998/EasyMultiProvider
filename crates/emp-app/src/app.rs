@@ -214,6 +214,8 @@ impl BackendState {
                 gateway_key.len(),
             )),
         )?;
+        config["host"] = Value::String(local_addr.ip().to_string());
+        config["port"] = Value::from(local_addr.port());
         let management_events = Arc::clone(&modules.registry.management_events);
         let backend = Self {
             history_summaries: Default::default(),

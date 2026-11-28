@@ -14,10 +14,13 @@ use emp_state::{
 };
 use serde_json::Value;
 
+pub(crate) const REVISION_CONFLICT: &str = "config_revision_conflict";
+
 pub(crate) fn update(
     request_id: Option<&str>,
     state: &ServerState,
-    incoming: impl FnOnce(&Value) -> Result<(Value, Option<u64>), ChangeError>,
+    revision_required: bool,
+    incoming: impl FnOnce(&ConfigurationSnapshot) -> Result<(Value, Option<u64>), ChangeError>,
 ) -> Result<ConfigurationSnapshot, ChangeError> {
     crate::services::observation::operation::observe(
         &state.backend.diagnostics,
@@ -38,7 +41,7 @@ pub(crate) fn update(
             let mut operation = Some(lock_operation()?);
             let current = edit()?;
             let active = registry.get(AERO_ID);
-            let (mut ordinary, legacy_aero_generation) = incoming(&current)?;
+            let (mut ordinary, legacy_aero_generation) = incoming(&current.current.0)?;
             let active = active.filter(|_| legacy_aero_generation.is_none());
             let normalize = active.as_ref().and_then(|module| {
                 let section = module.settings?;
@@ -59,7 +62,7 @@ pub(crate) fn update(
                 .map_err(ChangeError::invalid)?;
 
             let policy = crate::modules::legacy_policy(state);
-            let before = current.clone();
+            let before = current.published().clone();
             let normalizing = normalize.is_some();
             let generation = normalize
                 .as_ref()
@@ -94,7 +97,10 @@ pub(crate) fn update(
                     (current, validate())
                 };
             state.lifecycle.test_hooks.before_configuration_commit();
-            if *current != before {
+            if revision_required && !std::sync::Arc::ptr_eq(current.published(), &before) {
+                return Err(ChangeError::Conflict(REVISION_CONFLICT.into()));
+            }
+            if *current != *before {
                 return Err(generation.map_or(ChangeError::Unavailable, |_| {
                     ChangeError::Conflict("aero.settings_changed".into())
                 }));

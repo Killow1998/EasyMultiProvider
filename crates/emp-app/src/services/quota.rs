@@ -8,9 +8,9 @@ pub(crate) use sampler::{run as run_sampler, sample_quotas_once};
 use crate::app::ServerState;
 use crate::services::accounts::AccountCredentials;
 use crate::services::accounts::account_allows_refresh;
-use crate::services::accounts::account_public_snapshot;
 use crate::services::accounts::native_account_snapshot;
 use crate::services::accounts::native_auth_document;
+use crate::services::accounts::project_public_accounts;
 use crate::services::accounts::{
     notify_quota_update, quota_owner_key, quota_refresh_cancellation, quota_refresh_locks,
 };
@@ -25,6 +25,7 @@ use emp_codex::quota::run_quota_query_persisting;
 use emp_codex::quota::run_quota_reset;
 use emp_codex::quota::run_quota_reset_persisting;
 use emp_codex::quota_history::{QuotaHistoryError, QuotaHistoryStore};
+use emp_state::ConfigurationSnapshot;
 use emp_state::same_account_auth;
 use serde_json::Value;
 use std::path::Path;
@@ -209,40 +210,39 @@ mod refresh_window {
 use refresh_window::RefreshWindow;
 
 enum QuotaSnapshot {
-    Public(Value),
-    Configuration(Value),
+    Public(Value, ConfigurationSnapshot),
+    Configuration(ConfigurationSnapshot),
 }
 
 impl QuotaSnapshot {
     fn imported(state: &ServerState, account: &str) -> Result<Self, QuotaError> {
+        let snapshot = state
+            .backend
+            .configuration
+            .versioned()
+            .map_err(|()| QuotaError::new("Codex account quota check failed", "quota_error"))?;
         crate::modules::legacy_policy(state).quota_snapshot(
+            || Ok(Self::Configuration(snapshot.clone())),
             || {
-                state
-                    .backend
-                    .configuration
-                    .snapshot()
-                    .map(Self::Configuration)
-                    .map_err(|()| {
-                        QuotaError::new("Codex account quota check failed", "quota_error")
-                    })
-            },
-            || {
-                account_public_snapshot(state, account)
-                    .map(Self::Public)
-                    .ok_or_else(|| {
-                        QuotaError::new("account changed during quota refresh", "quota_error")
-                    })
+                let (account, snapshot) =
+                    Self::Configuration(snapshot.clone()).public(state, account)?;
+                Ok(Self::Public(account, snapshot))
             },
         )
     }
 
-    fn public(self, state: &ServerState, id: &str) -> Result<Value, QuotaError> {
+    fn public(
+        self,
+        state: &ServerState,
+        id: &str,
+    ) -> Result<(Value, ConfigurationSnapshot), QuotaError> {
         match self {
-            Self::Public(account) => Ok(account),
-            Self::Configuration(mut config) => {
-                crate::services::accounts::project_public_accounts(state, &mut config)
+            Self::Public(account, snapshot) => Ok((account, snapshot)),
+            Self::Configuration(snapshot) => {
+                project_public_accounts(state, &mut (*snapshot.config).clone())
                     .into_iter()
                     .find(|account| account["id"] == id)
+                    .map(|account| (account, snapshot))
                     .ok_or_else(|| {
                         QuotaError::new("account changed during quota refresh", "quota_error")
                     })
@@ -529,13 +529,13 @@ fn refresh_locked_account_inner(
     let config = state
         .backend
         .configuration
-        .read()
-        .map_err(|_| QuotaError::new("Codex account quota check failed", "quota_error"))?
-        .clone();
+        .versioned()
+        .map_err(|_| QuotaError::new("Codex account quota check failed", "quota_error"))?;
     record_quota_snapshot(state, account_id, &quota);
-    Ok(QuotaSnapshot::Public(native_account_snapshot(
-        state, &config,
-    )))
+    Ok(QuotaSnapshot::Public(
+        native_account_snapshot(state, &config.config),
+        config,
+    ))
 }
 
 fn refresh_locked_account(
@@ -705,6 +705,7 @@ pub(crate) fn refresh_account_serialized(
     })
     .ok_or_else(|| QuotaError::new("Codex account quota check failed", "quota_error"))??
     .public(state, account_id)
+    .map(|(account, _)| account)
 }
 
 #[derive(Clone, Default)]

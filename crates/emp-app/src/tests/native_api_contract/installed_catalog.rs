@@ -137,7 +137,8 @@ fn online_catalog(localhost_only: bool, originator: &str, check_refresh: bool, s
         "{model}"
     );
     {
-        let mut config = server.state.backend.configuration.snapshot().unwrap();
+        let snapshot = server.state.backend.configuration.versioned().unwrap();
+        let mut config = snapshot.stamp((*snapshot.config).clone());
         let mut added = config["models"][0].clone();
         added["id"] = json!("demo/new-model");
         added["upstream_id"] = json!("new-upstream");

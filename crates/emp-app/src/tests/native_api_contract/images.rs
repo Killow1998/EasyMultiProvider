@@ -547,7 +547,8 @@ fn image_tools_keep_the_native_account_for_native_turns() {
 fn image_26_api_routes_without_a_codex_turn_and_preserves_options() {
     let upstream = ImageUpstream::start(200);
     let (_directory, server) = image_server(&upstream.base_url());
-    let mut config = server.state.backend.configuration.read().unwrap().clone();
+    let snapshot = server.state.backend.configuration.versioned().unwrap();
+    let mut config = snapshot.stamp((*snapshot.config).clone());
     config["providers"] = json!([
         {"id":"image-api", "name":"Images", "protocol":"responses", "auth_mode":"api_key",
          "base_url":upstream.base_url(), "api_key":"image-api-fixture", "enabled":true}]);

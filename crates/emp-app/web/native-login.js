@@ -119,12 +119,16 @@ function createNativeLogin({getState,onImported}) {
       }
       box.querySelector('[data-login-cancel]')?.addEventListener('click',()=>run(owner,'cancel'));
       if(completed){
-        if(owner.importing)await onImported();
-        else {await refreshConfiguration();if(remove)remove.hidden=state.native_account?.auth_mode!=='local_key';}
-        if(active(owner)&&owner.request===request){
-          owner.done?.(owner.importing?result.account_id:'@native');
-          void api(endpoint+'status',{method:'POST',body:JSON.stringify({attempt_id:result.attempt_id,confirm:true})}).catch(()=>{});
+        if (owner.importing) {
+          await owner.done?.(result.account_id);
+          void onImported().catch(panelRefreshFailed);
+        } else {
+          await refreshConfiguration();
+          if (!active(owner) || owner.request !== request) return;
+          if (remove) remove.hidden = state.native_account?.auth_mode !== 'local_key';
+          await owner.done?.('@native');
         }
+        void api(endpoint+'status',{method:'POST',body:JSON.stringify({attempt_id:result.attempt_id,confirm:true})}).catch(()=>{});
       }
     } catch(error){if(active(owner)&&owner.request===request){
       if(operation==='status'&&owner.attemptId&&!error.status)timer=setTimeout(()=>run(owner,'status'),1000);

@@ -74,8 +74,8 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
   const profiles = createTeamProfiles({action,renderView,element,escapeHtml,tr,scope,number,tokens,roleName,roleBadge,date,compact,compactSpend,planTag,failure,subscriptionHead});
   const summaryCell = (label, value) => `<div><dt>${tr(label)}</dt><dd>${value}</dd></div>`;
 
-  async function load() {
-    current = await read('status');
+  function load(status) {
+    current = status;
     open();
   }
 

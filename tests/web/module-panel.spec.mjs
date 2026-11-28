@@ -87,7 +87,7 @@ for (const leave of ['back', 'other tab']) {
     await page.clock.install();
     await openPanel(page);
     await expect(dialog(page)).toHaveAccessibleName(title('one'));
-    const gate = await responseGates('/api/config');
+    const gate = await responseGates('/api/config', 'GET', page, {...await emp.config(), emp_version:'config-after-abort'});
     await dialog(page).getByRole('button', {name:'Read panel settings'}).click();
     expect((await gate.arrived).response.status()).toBe(200);
     if (leave === 'back') {
@@ -102,9 +102,13 @@ for (const leave of ['back', 'other tab']) {
       await controller.close();
     }
     await expect(dialog(page)).toHaveAccessibleName('Modules');
-    gate.release();
-    await record(page, 'one', 'AbortError');
+    try {
+      await record(page, 'one', 'AbortError');
+    } finally {
+      gate.release();
+    }
     await gate.finished;
+    await expect(page.locator('#emp_version')).toHaveText('vconfig-after-abort');
     await record(page, 'one', 'dispose');
     const before = await page.evaluate(() => window.panelFixtureLog.filter(([, event]) => ['ping','tick'].includes(event)));
     await page.evaluate(() => window.dispatchEvent(new Event('panel-fixture-ping')));
@@ -385,6 +389,21 @@ test.describe('write receipts and configuration refresh', () => {
       await expect(dialog(page).locator('#modal_status')).toBeEmpty();
     });
   }
+});
+
+test('S11efix Decision receipts apply the normalized saved model', async ({page, emp, responseGates}) => {
+  await emp.login(page);
+  await openPanel(page);
+  await draft(page).fill(' model-a ');
+  const saved = await responseGates('/api/modules/settings', 'POST');
+  await dialog(page).getByRole('button', {name:'Save panel settings'}).click();
+  const {response} = await saved.arrived;
+  await page.route('**/api/config', route => route.fulfill({status:503, json:{error:{message:'Config unavailable'}}}), {times:1});
+  saved.release();
+  expect(response.status()).toBe(200);
+  expect((await emp.storedConfig()).providers.find(provider => provider.id === 'second').decision_api.model).toBe('model-a');
+  expect((await response.json()).decision.value.model).toBe('model-a');
+  await expect.poll(() => page.evaluate(() => state.providers.find(provider => provider.id === 'second').decision_api.model)).toBe('model-a');
 });
 
 test('panel submit waits for its write, including after a view update, and displays failures', async ({page, emp, responseGates}) => {

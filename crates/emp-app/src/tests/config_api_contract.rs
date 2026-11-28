@@ -34,13 +34,15 @@ fn settings_save_rejects_invalid_state_and_preserves_credentials_across_restart(
     restored["native_model_context_windows"] = json!({});
     let cases = [valid, excessive, invalid_type, private_file, restored];
     let mut actual = Vec::new();
-    for (index, incoming) in cases.iter().enumerate() {
+    for (index, mut incoming) in cases.into_iter().enumerate() {
+        let current = parsed_body(&request(&server, "/api/config", &[&cookie]));
+        incoming["revision"] = current["revision"].clone();
         let before =
             std::fs::read(&server.state.backend.configuration.config_path).expect("before");
         let wire = post(
             &server,
             "/api/config",
-            &serde_json::to_vec(incoming).expect("request JSON"),
+            &serde_json::to_vec(&incoming).expect("request JSON"),
             &[&cookie],
         );
         let status: u16 = wire
@@ -76,10 +78,11 @@ fn settings_save_rejects_invalid_state_and_preserves_credentials_across_restart(
         ),
         "synthetic-test-key"
     );
+    let port = server.local_addr().port();
     server.shutdown().expect("shutdown");
     let restarted = ServerHandle::start_with_config_options(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
-        0,
+        port,
         &root.join("config.json"),
         "codex",
         root.join("codex/auth.json"),
@@ -106,40 +109,78 @@ fn configuration_revisions_follow_commits_and_match_the_returned_content() {
     let (_directory, server) = test_server();
     let session = session_header(&server);
     let read = |path| parsed_body(&request(&server, path, &[&session]));
+    let save = |body: &Value| {
+        post(
+            &server,
+            "/api/config",
+            &serde_json::to_vec(body).unwrap(),
+            &[&session],
+        )
+    };
     let first = read("/api/config");
     let start = std::sync::Barrier::new(3);
-    let save = |enabled| {
+    let concurrent = |field| {
         let mut body = first.clone();
-        body["auto_enable_on_start"] = json!(enabled);
-        let body = serde_json::to_vec(&body).unwrap();
+        body[field] = json!(!first[field].as_bool().unwrap());
         start.wait();
-        let wire = post(&server, "/api/config", &body, &[&session]);
-        assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
-        let saved = parsed_body(&wire);
-        assert_eq!(saved["auto_enable_on_start"], enabled);
-        saved
+        save(&body)
     };
-    let saves = std::thread::scope(|scope| {
-        let enabled = scope.spawn(|| save(true));
-        let disabled = scope.spawn(|| save(false));
+    let replies = std::thread::scope(|scope| {
+        let autostart = scope.spawn(|| concurrent("auto_enable_on_start"));
+        let review = scope.spawn(|| concurrent("auto_review_fallback"));
         start.wait();
-        [enabled.join().unwrap(), disabled.join().unwrap()]
+        [autostart.join().unwrap(), review.join().unwrap()]
     });
-    let revision = |config: &Value| config["revision"].as_u64().unwrap();
-    let mut saves = saves;
-    saves.sort_by_key(revision);
-    assert_eq!(revision(&saves[0]), revision(&first) + 1);
-    assert_eq!(revision(&saves[1]), revision(&first) + 2);
-    let current = read("/api/config");
+    let (winner, loser) = replies
+        .iter()
+        .position(|wire| wire.starts_with("HTTP/1.1 200"))
+        .map(|index| (&replies[index], &replies[1 - index]))
+        .unwrap();
+    assert!(loser.starts_with("HTTP/1.1 409"), "{loser}");
     assert_eq!(
-        current["auto_enable_on_start"],
-        saves[1]["auto_enable_on_start"]
+        parsed_body(loser)["error"]["code"],
+        "config_revision_conflict"
     );
-    for snapshot in [&saves[0], &saves[1], &current, &read("/api/accounts")] {
+    let winner = parsed_body(winner);
+    let revision = |config: &Value| config["revision"].as_u64().unwrap();
+    assert_eq!(revision(&winner), revision(&first) + 1);
+    let mut current = read("/api/config");
+    assert_eq!(revision(&current), revision(&winner));
+    let mut foreign = current.clone();
+    foreign["instance"] = json!("previous process");
+    assert!(save(&foreign).starts_with("HTTP/1.1 409"));
+    assert!(save(&json!({"accounts":[]})).starts_with("HTTP/1.1 409"));
+    for field in ["auto_enable_on_start", "auto_review_fallback"] {
+        assert_eq!(current[field], winner[field]);
+        current[field] = json!(!first[field].as_bool().unwrap());
+    }
+    let retried = save(&current);
+    assert!(retried.starts_with("HTTP/1.1 200"), "{retried}");
+    let current = read("/api/config");
+    assert_eq!(current["auto_enable_on_start"], false);
+    assert_eq!(current["auto_review_fallback"], false);
+    assert_eq!(revision(&current), revision(&first) + 2);
+    for snapshot in [&winner, &current, &read("/api/accounts")] {
         assert_eq!(snapshot["instance"], first["instance"]);
     }
-    assert_eq!(revision(&current), revision(&saves[1]));
     assert_eq!(revision(&read("/api/accounts")), revision(&current));
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn first_configuration_snapshot_reports_the_bound_listener() {
+    let directory = emp_test_support::fixture_dir().unwrap();
+    let path = canonical_root(&directory).join("config.json");
+    std::fs::write(&path, br#"{"host":"127.0.0.1","port":4581}"#).unwrap();
+    let server =
+        ServerHandle::start_with_config(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &path).unwrap();
+    let session = session_header(&server);
+    let snapshot = parsed_body(&request(&server, "/api/config", &[&session]));
+    assert_eq!(snapshot["host"], server.local_addr().ip().to_string());
+    assert_eq!(snapshot["port"], server.local_addr().port());
+    assert_eq!(snapshot["revision"], 0);
+    let stored: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(stored["port"], 4581);
     server.shutdown().unwrap();
 }
 

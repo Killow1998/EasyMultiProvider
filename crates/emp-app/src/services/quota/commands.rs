@@ -114,7 +114,7 @@ fn execute_inner(
     let refreshed = refreshed.and_then(|snapshot| snapshot.public(state, account));
     if let Some(outcome) = outcome {
         let (account_snapshot, refresh_error) = match refreshed {
-            Ok(snapshot) => (snapshot, Value::Null),
+            Ok((account, _)) => (account, Value::Null),
             Err(error) => (
                 Value::Null,
                 serde_json::json!({"code":error.code(), "message": error.to_string()}),
@@ -127,9 +127,9 @@ fn execute_inner(
             "refresh_error": refresh_error,
         }));
     }
-    let snapshot = refreshed.map_err(CommandError::Refresh)?;
+    let (account, snapshot) = refreshed.map_err(CommandError::Refresh)?;
     receipt.check("quota_refreshed", Some(true));
-    Ok(serde_json::json!({"account":snapshot}))
+    Ok(snapshot.stamp(serde_json::json!({"account":account})))
 }
 
 fn consume_reset(

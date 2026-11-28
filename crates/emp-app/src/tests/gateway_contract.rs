@@ -372,7 +372,7 @@ fn decision_settings_persist_and_route_native_payloads_with_per_service_defaults
     );
     assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
     assert!(!saved.contains("key-openai"));
-    let mut invalid = candidate.clone();
+    let mut invalid = crate::tests::catalog_api_contract::parsed_body(&saved);
     invalid["providers"][0]["decision_api"]["protocol"] = json!("chat");
     assert!(
         post(

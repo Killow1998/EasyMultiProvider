@@ -136,15 +136,6 @@ impl ConfigurationState {
         self.read().map(|config| config.published().clone())
     }
 
-    /// CLI listener overrides describe this process; startup does not save them.
-    pub(crate) fn set_listener(&self, host: std::net::IpAddr, port: u16) -> Result<(), ()> {
-        let mut current = self.config.lock().map_err(|_| ())?;
-        let config = Arc::make_mut(&mut current.config);
-        config["host"] = Value::String(host.to_string());
-        config["port"] = Value::from(port);
-        Ok(())
-    }
-
     pub(crate) fn edit(&self) -> Result<ConfigurationEdit<'_>, ()> {
         Ok(ConfigurationEdit {
             current: self.read()?,

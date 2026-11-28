@@ -920,6 +920,7 @@ fn exercise_decision_services(emp: &Emp, routes: &Routes) {
     let persisted = report(emp, "/api/config");
     assert_eq!(persisted["decision_provider"], "second");
     assert_eq!(persisted["providers"][1]["decision_api"], preference);
+    let mut config = persisted;
     config["decision_provider"] = json!("first");
     config["providers"][1]["decision_api"]["protocol"] = json!("invalid");
     let rejected = emp.post("/api/config", &config);

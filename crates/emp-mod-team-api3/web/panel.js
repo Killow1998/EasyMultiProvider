@@ -112,7 +112,10 @@ export function mount(root, context) {
       refreshView();
     }
   });
-  const approvals = {read, update:workspace.approvals, removeApproval:workspace.removeApproval, revoke:workspace.revokeApprovals};
+  const initialize = status => {
+    if (!view && !context.signal.aborted) workspace.load(status);
+  };
+  const approvals = {read, initialize, update:workspace.approvals, removeApproval:workspace.removeApproval, revoke:workspace.revokeApprovals};
   root.addEventListener('emp-panel-submit', event => {
     event.detail.waitUntil(submit());
   }, {signal:context.signal});
@@ -127,7 +130,7 @@ export function mount(root, context) {
       if (started) return;
       started = true;
       generation.attach(approvals);
-      void workspace.load().catch(error => {
+      void read('status').then(initialize).catch(error => {
         if (error.name !== 'AbortError') status.textContent = error.message;
       });
     },
@@ -259,6 +262,7 @@ export function startBackground(context, initialProps) {
     current = status;
     statusKnown = true;
     if (status.joined) pendingAccount = undefined;
+    front?.initialize(status);
     void context.request('presentation.update', {
       logo:current.joined ? 'EMPT' : 'EMP',
       tutorials:current.joined ? workspaceLessons : []

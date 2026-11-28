@@ -1190,7 +1190,77 @@ test('S11e an accounts response from before logout cannot restore the old subscr
   await expect(serviceCard(page, account.name)).toHaveCount(0);
 });
 
-test('S11e a dropped device receipt is retried before the window confirms it', async ({page, emp}) => {
+test('S11efix a stale tab refreshes on conflict and can save without losing the first tab’s change', async ({page, context, emp}) => {
+  await emp.login(page);
+  const other = await context.newPage();
+  await other.goto(emp.baseURL);
+  await expect(other.locator('#emp_version')).not.toBeEmpty();
+  const save = (tab, field, value) => tab.evaluate(([field, value]) =>
+    persistState('', {...cloneState(), [field]:value}), [field, value]);
+  await save(page, 'auto_enable_on_start', true);
+  const rejected = other.waitForResponse(response => new URL(response.url()).pathname === '/api/config'
+    && response.request().method() === 'POST');
+  await expect(save(other, 'auto_review_fallback', false)).rejects.toThrow('Configuration changed elsewhere');
+  expect((await rejected).status()).toBe(409);
+  expect(await other.evaluate(() => state.auto_enable_on_start)).toBe(true);
+  expect((await emp.storedConfig()).auto_review_fallback).toBe(true);
+  await save(other, 'auto_review_fallback', false);
+  expect(await emp.storedConfig()).toMatchObject({auto_enable_on_start:true, auto_review_fallback:false});
+});
+
+test('S11efix a late quota receipt cannot restore the name from before a rename', async ({page, empFactory}) => {
+  const emp = await empFactory({config:{accounts:[{id:'renamed', name:'Original name', prefix:'renamed'}]}});
+  await emp.login(page);
+  await page.route('**/api/accounts', route => route.abort());
+  const config = await emp.config();
+  const receipt = {instance:config.instance, revision:config.revision, account:{...config.accounts[0], quota:{updated_at:1}}};
+  let arrive, release;
+  const requested = new Promise(resolve => { arrive = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/accounts/renamed/quota', async route => {
+    arrive();
+    await held;
+    await route.fulfill({json:receipt});
+  }, {times:1});
+  await page.evaluate(() => { window.quotaReceipt = refreshAccount('renamed'); });
+  await requested;
+  try {
+    await page.evaluate(() => {
+      const candidate = cloneState();
+      candidate.accounts[0].name = 'Confirmed new name';
+      return persistState('', candidate);
+    });
+    await expect(serviceCard(page, 'Confirmed new name')).toBeVisible();
+  } finally { release(); }
+  expect(await page.evaluate(() => window.quotaReceipt)).toBe(true);
+  await expect(serviceCard(page, 'Confirmed new name')).toBeVisible();
+  expect(await page.evaluate(() => state.accounts[0].quota?.updated_at)).not.toBe(1);
+  await page.route('**/api/accounts/renamed/quota', route => route.fulfill({
+    json:{...receipt, revision:receipt.revision+1, account:{...receipt.account, quota:{updated_at:2}}}
+  }), {times:1});
+  expect(await page.evaluate(() => refreshAccount('renamed'))).toBe(true);
+  await expect(serviceCard(page, 'Confirmed new name')).toBeVisible();
+  expect(await page.evaluate(() => state.accounts[0].quota.updated_at)).toBe(2);
+});
+
+test('S11efix a Native credential change appears in a GET at the same revision', async ({page, emp}) => {
+  await emp.login(page);
+  await page.route('**/api/accounts', route => route.abort());
+  const before = await page.evaluate(() => refreshConfiguration());
+  expect(before.native_account.auth_mode).toBe('missing');
+  await page.getByRole('button', {name:'Change sign-in method', exact:true}).click();
+  await dialog(page).getByRole('button', {name:/^OpenAI API Key/}).click();
+  await dialog(page).locator('#native_api_key').fill('sk-fixture-native-sign-in');
+  await dialog(page).getByRole('button', {name:'Change sign-in method', exact:true}).click();
+  await expect(dialog(page)).toHaveCount(0);
+  const after = await emp.config();
+  expect(after.revision).toBe(before.revision);
+  expect(after.native_account.auth_mode).toBe('api_key');
+  await page.getByRole('button', {name:'Change sign-in method', exact:true}).click();
+  await expect(dialog(page)).toContainText('Codex currently uses an API key.');
+});
+
+test('S11efix a retried device receipt reaches the parent even when configuration refresh fails', async ({page, emp}) => {
   await page.clock.install();
   await emp.login(page);
   await page.clock.pauseAt(new Date(Date.now() + 1000));
@@ -1215,11 +1285,15 @@ test('S11e a dropped device receipt is retried before the window confirms it', a
   await expect(dialog(page).getByText('TEST-CODE')).toBeVisible();
   await page.clock.runFor(1000);
   await expect(dialog(page).locator('#modal_status')).toContainText('Failed to fetch');
+  await page.route('**/api/config', route => route.fulfill({
+    status:503, json:{error:{message:'Imported account configuration unavailable'}}
+  }), {times:1});
   const confirmation = page.waitForRequest(request => new URL(request.url()).pathname.endsWith('/login/status')
     && request.postDataJSON().confirm);
   await page.clock.runFor(1000);
   await expect(dialog(page).locator('#selected_account')).toHaveText('confirmed-account');
   expect((await confirmation).postDataJSON()).toEqual({attempt_id, confirm:true});
+  await expect(page.locator('#status')).toContainText('Refresh failed: Imported account configuration unavailable');
   expect(claims).toBe(2);
 });
 
@@ -1247,6 +1321,30 @@ test('S11e API3 Team first mount shares the pending background identity', async 
   } finally { releaseForeground(); }
   await expect(dialog(page).getByRole('button', {name:'Manage', exact:true})).toBeVisible();
   expect(requests.filter(request => request.method() === 'GET')).toHaveLength(1);
+});
+
+test('S11efix API3 Team initializes the open panel after its shared identity read fails', async ({page, teamDevice, teamServer}) => {
+  await teamReviewDevice(page, teamDevice, teamServer, 3);
+  await signInTeam(page, teamServer, 'manager');
+  let arrive, release;
+  const requested = new Promise(resolve => { arrive = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/team/status', async route => {
+    arrive();
+    await held;
+    await route.fulfill({status:503, json:{error:{message:'First identity unavailable'}}});
+  }, {times:1});
+  await page.reload();
+  await requested;
+  try {
+    await openModules(page);
+    await teamGear(page).click();
+    await expect(page.locator('emp-module-panel link').first()).toBeAttached();
+  } finally { release(); }
+  await expect(dialog(page).locator('#modal_status')).toContainText('First identity unavailable');
+  await page.clock.runFor(60000);
+  await expect(dialog(page).getByRole('button', {name:'Manage', exact:true})).toBeVisible();
+  await expect(dialog(page).locator('#modal_status')).toBeEmpty();
 });
 
 test('S11cdfix API2 cancels old budget reads when a closed window’s sync loses authentication', async ({page, teamDevice, teamServer,responseGates}) => {

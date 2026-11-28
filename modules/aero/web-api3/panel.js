@@ -161,6 +161,10 @@ export function mount(root, context) {
     const first = !settings;
     const changed = JSON.stringify(settings) !== JSON.stringify(next);
     settings = next;
+    if (editor?.existing && !settings.aero_profiles.some(profile => profile.id === editor.id)) {
+      editor = undefined;
+      emit('emp-panel-status', '');
+    }
     if (first) {
       emit('emp-panel-status', '');
       const profile = settings.aero_profiles.find(profile => profile.id === modelId);

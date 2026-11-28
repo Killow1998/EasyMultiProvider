@@ -169,11 +169,12 @@ for (const protocol of [2, 3]) {
 
 test.describe('S11cdfix Aero configuration ordering and receipts', () => {
   for (const protocol of [2, 3]) {
-    test(`API${protocol} removes a committed pairing while refresh is pending and reports refresh failure`, async ({page, empFactory}) => {
+    test(`API${protocol} removes a committed pairing while refresh is pending and reports refresh failure`, async ({page, empFactory, responseGates}) => {
       test.skip(!packages[protocol], 'Set the Aero package path from the module packager');
       const emp = await startAero(protocol, page, empFactory);
       await aeroEntry(page).click();
       await dialog(page).getByRole('button', {name:'Remove Seed pair', exact:true}).click();
+      const deletion = await responseGates('/api/modules/settings', 'POST');
       let release, reached;
       const pending = new Promise(resolve => { release = resolve; });
       const refreshing = new Promise(resolve => { reached = resolve; });
@@ -184,6 +185,19 @@ test.describe('S11cdfix Aero configuration ordering and receipts', () => {
         await route.fulfill({status:503, json:{error:{message:'Pairing projection unavailable'}}});
       }, {times:1});
       await dialog(page).getByRole('button', {name:'Remove', exact:true}).click();
+      const committed = await deletion.arrived;
+      expect(committed.response.status()).toBe(200);
+      const removed = await committed.response.json();
+      expect((await emp.request('/api/catalog/context-preference', {catalog_show_context:false})).status).toBe(200);
+      const accounts = await emp.json('/api/accounts');
+      expect(accounts.revision).toBeGreaterThan(removed.revision);
+      await expect.poll(() => page.evaluate(() => !quotaStateBusy)).toBe(true);
+      const accountsRead = await responseGates('/api/accounts');
+      const refresh = page.evaluate(() => refreshQuotaState());
+      expect((await accountsRead.arrived).response.status()).toBe(200);
+      accountsRead.release();
+      await refresh;
+      deletion.release();
       try {
         await refreshing;
         await expect(addPairing(page)).toBeVisible();
@@ -199,8 +213,11 @@ test.describe('S11cdfix Aero configuration ordering and receipts', () => {
       const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/config'
         && response.request().method() === 'POST');
       await autostart.click();
-      expect((await saved).status()).toBe(200);
-      expect((await emp.storedConfig()).aero_profiles).toEqual([]);
+      expect((await saved).status()).toBe(409);
+      await expect(dialog(page).locator('#modal_status')).toContainText('Configuration changed elsewhere');
+      const config = await emp.storedConfig();
+      expect(config.aero_profiles).toEqual([]);
+      expect(config.auto_enable_on_start).toBe(false);
     });
   }
 
@@ -268,10 +285,10 @@ test('S11e API2 redraws edit buttons against the calibrated pairing order', asyn
   const [first] = config.aero_profiles;
   const second = {...first, id:'aero/pair-b', name:'Pair B'};
   const third = {...first, id:'aero/pair-c', name:'Pair C'};
-  expect((await emp.request('/api/config', {...config, aero_profiles:[first, second, third]})).status).toBe(200);
+  await emp.json('/api/config', {...config, aero_profiles:[first, second, third]});
   await aeroEntry(page).click();
   await expect(dialog(page).getByRole('button', {name:'Edit pairing Seed pair'})).toBeVisible();
-  expect((await emp.request('/api/config', {...config, aero_profiles:[second, third]})).status).toBe(200);
+  expect((await emp.request('/api/config', {...await emp.config(), aero_profiles:[second, third]})).status).toBe(200);
   await dialog(page).getByRole('button', {name:'Edit pairing Pair B'}).click();
   await pairingName(page).fill('Pair B renamed');
   const read = await responseGates('/api/config');
@@ -301,6 +318,36 @@ test('S11e API3 deletion invalidates the reopened editor for that ID', async ({p
   await dialog(page).getByRole('button', {name:'Edit pairing Seed pair'}).click();
   await expect(pairingName(page)).toHaveValue('Seed pair');
   deletion.release();
+  await expect(addPairing(page)).toBeVisible();
+  await expect(dialog(page).getByRole('button', {name:'Save', exact:true})).toHaveCount(0);
+  expect((await emp.storedConfig()).aero_profiles).toEqual([]);
+});
+
+test('S11efix API3 deletes a pairing being edited in a replacement panel', async ({page, empFactory}) => {
+  test.skip(!packages[3], 'Set the API3 Aero package path from the module packager');
+  const emp = await startAero(3, page, empFactory);
+  await aeroEntry(page).click();
+  await dialog(page).getByRole('button', {name:'Remove Seed pair', exact:true}).click();
+  let release, arrived;
+  const held = new Promise(resolve => { release = resolve; });
+  const requested = new Promise(resolve => { arrived = resolve; });
+  await page.route('**/api/modules/settings', async route => {
+    arrived();
+    await held;
+    await route.continue();
+  }, {times:1});
+  const deletion = page.waitForResponse(response => new URL(response.url()).pathname === '/api/modules/settings');
+  await dialog(page).getByRole('button', {name:'Remove', exact:true}).click();
+  await requested;
+  try {
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    await expect(dialog(page)).toHaveCount(0);
+    await aeroEntry(page).click();
+    await dialog(page).getByRole('button', {name:'Edit pairing Seed pair'}).click();
+    await expect(pairingName(page)).toHaveValue('Seed pair');
+  } finally { release(); }
+  expect((await deletion).status()).toBe(200);
   await expect(addPairing(page)).toBeVisible();
   await expect(dialog(page).getByRole('button', {name:'Save', exact:true})).toHaveCount(0);
   expect((await emp.storedConfig()).aero_profiles).toEqual([]);

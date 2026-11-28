@@ -28,6 +28,11 @@ impl ConfigurationSnapshot {
         self.revision += 1;
     }
 
+    pub fn matches(&self, payload: &Value) -> bool {
+        payload["instance"].as_str() == Some(&self.instance)
+            && payload["revision"].as_u64() == Some(self.revision)
+    }
+
     pub fn stamp(&self, mut payload: Value) -> Value {
         payload["instance"] = json!(&*self.instance);
         payload["revision"] = json!(self.revision);
