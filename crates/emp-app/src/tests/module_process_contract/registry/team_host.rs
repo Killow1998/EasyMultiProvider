@@ -25,7 +25,10 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::oneshot;
 
@@ -46,8 +49,11 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
     let ready = Mutex::new(ready);
     let mut handlers = Handlers::default();
     handlers.register("module.initialize", move |params, _, peer| {
+        let initialize: Initialize = serde_json::from_value(params).unwrap();
+        if std::env::var_os("EMP_TEST_PROBE_STATE").is_some() {
+            let _ = fs::write(initialize.state_dir.join("probe-write"), b"probe");
+        }
         if std::env::var_os(super::super::SIDEBAND).is_some() {
-            let initialize: Initialize = serde_json::from_value(params).unwrap();
             let mut side = emp_test_support::Deadline::after(emp_test_support::test_timeout(std::time::Duration::from_secs(5)))
                 .io(super::super::sideband());
             writeln!(side, "{} {}", initialize.callback_port.unwrap(), initialize.core_bearer).unwrap();
@@ -90,11 +96,23 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
         Ok(Value::Null)
     });
     handlers.register(DRAIN, |_, _, _| Ok(Value::Null));
-    handlers.register(USAGE_READY, move |params, _, _| {
+    handlers.register(USAGE_READY, move |params, _, peer| {
+        if std::env::var_os("EMP_TEST_USAGE_VPS").is_some() {
+            report_fixture_usage(peer);
+        }
         notice.send(params).unwrap();
         Ok(Value::Null)
     });
-    handlers.register(READY, move |_, _, _| {
+    let notified = Arc::new(AtomicBool::new(false));
+    let inspecting = notified.clone();
+    handlers.register(READY, move |params, _, _| {
+        if params == "inspect" {
+            let sent = inspecting.load(Ordering::Acquire);
+            if sent {
+                ready.lock().unwrap().recv_timeout(budget()).unwrap();
+            }
+            return Ok(json!(sent));
+        }
         Ok(ready.lock().unwrap().recv_timeout(budget()).unwrap())
     });
     handlers.register(CANCEL_HOST_CALL, |id, _, peer| {
@@ -113,11 +131,281 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
             },
         )
     });
+    Peer::connect_observing_frames(
+        Side::Module,
+        BufReader::new(io::stdin()),
+        output,
+        handlers,
+        move |message, _| {
+            if serde_json::to_value(message).unwrap()["method"] == USAGE_READY {
+                notified.store(true, Ordering::Release);
+            }
+        },
+    )
+    .unwrap()
+    .wait()
+    .unwrap();
+    drop(endpoint);
+}
+
+fn report_fixture_usage(peer: &PeerHandle) {
+    let lease = peer
+        .call(BEGIN_OPERATION, json!({"callback":"usage"}), budget())
+        .unwrap();
+    let call = |method, params| {
+        peer.call(method, json!({"lease":lease,"params":params}), budget())
+            .unwrap()
+    };
+    let profile = call(STATE_READ, Value::Null);
+    let scope = &profile["scope_ref"];
+    let pending = call(USAGE_PENDING, json!({"scope_ref":scope}));
+    let deadline = emp_test_support::Deadline::after(emp_test_support::test_timeout(
+        std::time::Duration::from_secs(5),
+    ));
+    let address = std::env::var("EMP_TEST_USAGE_VPS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut stream = deadline.io(deadline.connect(address).unwrap());
+    let payload = pending.to_string();
+    write!(stream, "POST /workspace/v1/report HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"));
+    let ids: Vec<_> = pending["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| &event["id"])
+        .collect();
+    call(USAGE_ACK, json!({"scope_ref":scope,"event_ids":ids}));
+}
+
+pub(in crate::tests::module_process_contract) fn aero_activation_child(output: File) {
+    let mut handlers = Handlers::default();
+    handlers.register("module.initialize", |_, _, _| {
+        if std::env::var_os("EMP_TEST_AERO_HANDSHAKE_FAIL").is_some() {
+            let deadline = emp_test_support::Deadline::after(emp_test_support::test_timeout(
+                std::time::Duration::from_secs(5),
+            ));
+            let mut gate = deadline.io(super::super::sideband());
+            gate.read_exact(&mut [0]).unwrap();
+            return Err(ResponseError { code: 500, message: "fixture handshake failed".into(), data: None });
+        }
+        Ok(json!({
+            "manifest":{"id":"aero","module_version":"3.1.0","host_api":{"major":3,"min_minor":0},"contributions":[]},
+            "data_port": 1
+        }))
+    });
+    handlers.register(emp_modules::handshake::AERO_ACTIVATE, |_, _, _| {
+        let deadline = emp_test_support::Deadline::after(emp_test_support::test_timeout(
+            std::time::Duration::from_secs(5),
+        ));
+        let mut gate = deadline.io(super::super::sideband());
+        gate.read_exact(&mut [0]).unwrap();
+        Err(ResponseError {
+            code: 500,
+            message: "fixture activation failed".into(),
+            data: None,
+        })
+    });
     Peer::connect(Side::Module, BufReader::new(io::stdin()), output, handlers)
         .unwrap()
         .wait()
         .unwrap();
-    drop(endpoint);
+}
+
+#[test]
+fn failed_update_recovery_does_not_release_team_usage_or_acknowledge_events() {
+    use crate::{services::modules::Startup, tests::OneShotUpstream};
+    use tokio::io::AsyncWriteExt;
+
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    install_with_activation_gate(root, None);
+    let directory = root.join("state/modules");
+    let path = directory.join("modules.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let vps = OneShotUpstream::serve(1, |stream| {
+        let _ =
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    let team = &mut saved["team"]["by_host_api"]["3"]["artifact"];
+    let script =
+        fs::read_to_string(directory.join(format!("team-{}", team["digest"].as_str().unwrap())))
+            .unwrap();
+    let script = script.replace(
+        "EMP_TEST_API3_HANDSHAKE",
+        &format!(
+            "EMP_TEST_USAGE_VPS={} EMP_TEST_API3_HANDSHAKE",
+            vps.base_url()
+                .trim_start_matches("http://")
+                .trim_end_matches("/v1"),
+        ),
+    );
+    let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
+    emp_test_support::write_executable(&directory.join(format!("team-{digest}")), &script);
+    team["digest"] = json!(digest);
+    saved["team"]["enabled"] = json!(false);
+    fs::write(&path, saved.to_string()).unwrap();
+
+    let aero_gate = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    aero_gate.set_nonblocking(true).unwrap();
+    let address = aero_gate.local_addr().unwrap();
+    let binary = std::env::current_exe().unwrap();
+    let binary = binary.to_str().unwrap().replace('\'', "'\\''");
+    let script = format!(
+        "#!/bin/sh\n{}={address} EMP_TEST_AERO_HANDSHAKE_FAIL=1 EMP_TEST_API3_HANDSHAKE=aero-activation exec '{binary}' --exact tests::module_process_contract::module_fixture --nocapture 3>&1 1>&2\n",
+        super::super::SIDEBAND,
+    );
+    let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
+    emp_test_support::write_executable(&directory.join(format!("aero-{digest}")), &script);
+    let fallback = "b".repeat(64);
+    saved["aero"] = json!({"enabled":true,"versions":{},
+        "artifact":{"digest":fallback,"version":"2.0.0"},
+        "by_host_api":{"3":{"artifact":{"digest":digest,"version":"3.1.0"}}}});
+    saved["team"]["enabled"] = json!(true);
+    with_runtime_fixture(dir, async |server, _| {
+        let backend = &server.state.backend;
+        let scope = format!("{WORKSPACE}:{MEMBER}:{DEVICE}");
+        let event = queue(server, &scope, "pending-at-startup");
+        *backend.modules.registry.saved.lock().unwrap() = serde_json::from_value(saved).unwrap();
+        let aero_gate = tokio::net::TcpListener::from_std(aero_gate).unwrap();
+        let modules = backend.modules.clone();
+        let recovering =
+            tokio::task::spawn_blocking(move || modules.recover(Startup::PreparedUpdate));
+        let (mut gate, _) = tokio::time::timeout(budget(), aero_gate.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let peer = active(server).connection.clone();
+        let notified =
+            tokio::task::spawn_blocking(move || peer.call(READY, json!("inspect"), budget()))
+                .await
+                .unwrap();
+        gate.write_all(b"f").await.unwrap();
+        let error = recovering.await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "module_not_installed");
+        assert_eq!(notified.unwrap(), false);
+        assert!(vps.observed.try_recv().is_err());
+        let pending = backend.usage.ledger.team_events(&scope).unwrap();
+        assert_eq!(
+            pending.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            [event]
+        );
+    });
+}
+
+#[test]
+fn overlapping_team_and_aero_activation_failures_restore_original_install_bytes() {
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    let listen = || {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    };
+    let team = listen();
+    let aero = listen();
+    let team_address = team.local_addr().unwrap();
+    let aero_address = aero.local_addr().unwrap();
+    install_with_activation_gate(root, Some(team_address));
+    let directory = root.join("state/modules");
+    let path = directory.join("modules.json");
+    let binary = std::env::current_exe().unwrap();
+    let binary = binary.to_str().unwrap().replace('\'', "'\\''");
+    let script = format!(
+        "#!/bin/sh\n{}={aero_address} EMP_TEST_API3_HANDSHAKE=aero-activation exec '{binary}' --exact tests::module_process_contract::module_fixture --nocapture 3>&1 1>&2\n",
+        super::super::SIDEBAND,
+    );
+    let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
+    emp_test_support::write_executable(&directory.join(format!("aero-{digest}")), &script);
+    let mut installs: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    installs["aero"] = json!({"enabled":false,"versions":{},"by_host_api":{"3":{
+        "artifact":{"digest":digest,"version":"3.1.0"}
+    }}});
+    installs["team"]["unmodeled"] = json!("preserve original bytes");
+    let original = serde_json::to_vec_pretty(&installs).unwrap();
+    fs::write(&path, &original).unwrap();
+
+    with_runtime_fixture(dir, async |server, _| {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let team = tokio::net::TcpListener::from_std(team).unwrap();
+        let aero = tokio::net::TcpListener::from_std(aero).unwrap();
+        let (team_committed, team_activating) = oneshot::channel();
+        let (team_reverted, team_failed) = oneshot::channel();
+        let enable_team = async {
+            let attempt = async {
+                let (candidate, _) = tokio::time::timeout(budget(), team.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut candidate = tokio::io::BufReader::new(candidate);
+                let mut credentials = String::new();
+                tokio::time::timeout(budget(), candidate.read_line(&mut credentials))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                candidate.get_mut().write_all(b"x").await.unwrap();
+                let (candidate, _) = tokio::time::timeout(budget(), team.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                team_committed.send(candidate).unwrap();
+            };
+            let (result, ()) = tokio::join!(change_module(server, "team", "enable", 409), attempt);
+            assert_eq!(result["error"]["code"], "incompatible_module");
+            team_reverted.send(()).unwrap();
+        };
+        let enable_aero = async {
+            let mut team_gate = observed(team_activating).await;
+            let release = async {
+                let (mut aero_gate, _) = tokio::time::timeout(budget(), aero.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                team_gate.write_all(b"f").await.unwrap();
+                observed(team_failed).await;
+                let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                assert_eq!(saved["team"]["enabled"], false);
+                assert_eq!(saved["aero"]["enabled"], true);
+                aero_gate.write_all(b"f").await.unwrap();
+            };
+            let (result, ()) = tokio::join!(change_module(server, "aero", "enable", 409), release);
+            assert_eq!(result["error"]["code"], "incompatible_module");
+        };
+        tokio::join!(enable_team, enable_aero);
+        assert_eq!(fs::read(path).unwrap(), original);
+    });
+}
+
+#[test]
+fn a_probe_cannot_write_to_an_existing_state_directory() {
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    install_with_activation_gate(root, None);
+    let directory = root.join("state/modules");
+    let settings = directory.join("modules.json");
+    let mut installs: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    let artifact = &mut installs["team"]["by_host_api"]["3"]["artifact"];
+    let script = fs::read_to_string(
+        directory.join(format!("team-{}", artifact["digest"].as_str().unwrap())),
+    )
+    .unwrap();
+    let script = script.replace(
+        "EMP_TEST_API3_HANDSHAKE",
+        "EMP_TEST_PROBE_STATE=1 EMP_TEST_API3_HANDSHAKE",
+    );
+    let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
+    emp_test_support::write_executable(&directory.join(format!("team-{digest}")), &script);
+    artifact["digest"] = json!(digest);
+    fs::write(settings, installs.to_string()).unwrap();
+    let state_dir = directory.join("api3/team");
+    fs::create_dir_all(&state_dir).unwrap();
+    with_runtime_fixture(dir, async |server, _| {
+        assert!(server.state.backend.modules.registry.get("team").is_some());
+        assert!(!state_dir.join("probe-write").exists());
+    });
 }
 
 #[test]

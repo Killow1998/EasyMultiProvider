@@ -510,6 +510,9 @@ impl Claim<'_> {
     ) -> Result<Arc<ActiveModule>, &'static str> {
         let registry = self.registry;
         if let Some(module) = self.module {
+            if active.id.as_ref() != module.id() {
+                return Err("incompatible_module");
+            }
             if let Some(error) = registry.load_error {
                 return Err(error);
             }

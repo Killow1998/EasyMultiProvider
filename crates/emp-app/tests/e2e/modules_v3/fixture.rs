@@ -277,7 +277,9 @@ fn child_process() {
         write!(output, "Content-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
         output.flush().unwrap();
         if id == "aero" {
-            let activation = read_control(&mut input).unwrap();
+            let Some(activation) = read_control(&mut input) else {
+                return;
+            };
             assert_eq!(activation["method"], AERO_ACTIVATE);
             write_control(&mut output, &activation["id"], Value::Null);
         }

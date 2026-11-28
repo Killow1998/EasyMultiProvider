@@ -1,4 +1,4 @@
-use crate::modules::legacy_runtime;
+use crate::modules::{legacy_runtime, registry::Protocol};
 use emp_modules::Module;
 use emp_updater::{manager::UpdateManager, release::module_version as module_version_rank};
 use serde::{Deserialize, Serialize};
@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -35,6 +36,13 @@ pub(super) struct Artifacts {
 pub(crate) struct Artifact {
     pub(crate) digest: String,
     pub(crate) version: String,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Candidate<'a> {
+    pub(super) protocol: Protocol,
+    pub(super) digest: &'a str,
+    pub(super) version: &'a str,
 }
 
 impl Install {
@@ -81,36 +89,56 @@ impl Install {
             .or_else(|| self.versions.get(crate::VERSION).map(String::as_str))
     }
 
-    pub(super) fn start_candidates(&self) -> [Option<&str>; 2] {
-        [
-            self.selected_digest(),
-            self.previous
-                .as_ref()
-                .map(|artifact| artifact.digest.as_str()),
-        ]
-    }
-
     pub(crate) fn has_v3(&self) -> bool {
-        self.v3_candidates()
-            .into_iter()
-            .any(|artifact| artifact.is_some())
+        !self.candidates(true, false, false).is_empty()
     }
 
-    pub(super) fn v3_artifact(&self) -> Option<&Artifact> {
-        self.v3_candidates()[0]
-    }
-
-    pub(super) fn v3_candidates(&self) -> [Option<&Artifact>; 2] {
-        self.by_host_api.get("3").map_or([None, None], |artifacts| {
-            [artifacts.artifact.as_ref(), artifacts.previous.as_ref()]
-        })
+    pub(super) fn candidates(
+        &self,
+        api3: bool,
+        api2: bool,
+        previous_api2: bool,
+    ) -> Vec<Candidate<'_>> {
+        let mut candidates = Vec::<Candidate<'_>>::new();
+        let mut add = |protocol, digest, version| {
+            if !candidates
+                .iter()
+                .any(|candidate| candidate.digest == digest)
+            {
+                candidates.push(Candidate {
+                    protocol,
+                    digest,
+                    version,
+                });
+            }
+        };
+        if api3 && let Some(artifacts) = self.by_host_api.get("3") {
+            for artifact in [&artifacts.artifact, &artifacts.previous]
+                .into_iter()
+                .flatten()
+            {
+                add(Protocol::V3, &artifact.digest, &artifact.version);
+            }
+        }
+        if api2 {
+            if let Some(digest) = self.selected_digest() {
+                add(
+                    Protocol::V2,
+                    digest,
+                    self.selected_version().unwrap_or(crate::VERSION),
+                );
+            }
+            if previous_api2 && let Some(artifact) = &self.previous {
+                add(Protocol::V2, &artifact.digest, &artifact.version);
+            }
+        }
+        candidates
     }
 
     fn retains(&self, digest: &str) -> bool {
-        self.start_candidates()
-            .into_iter()
-            .flatten()
-            .any(|candidate| candidate == digest)
+        self.candidates(false, true, true)
+            .iter()
+            .any(|candidate| candidate.digest == digest)
             || self.versions.values().any(|value| value == digest)
             || self.by_host_api.values().any(|artifacts| {
                 [&artifacts.artifact, &artifacts.previous]
@@ -120,6 +148,9 @@ impl Install {
             })
     }
 }
+
+const BUNDLED_ARTIFACTS: &[(Module, &[u8], &str)] =
+    include!(concat!(env!("OUT_DIR"), "/module-transition.rs"));
 
 pub(crate) type Installs = BTreeMap<Module, Install>;
 
@@ -141,46 +172,43 @@ impl Packages {
     }
 
     pub(super) fn v3_state_dir(&self, id: &str) -> Result<PathBuf, &'static str> {
-        let directory = self.root.join("api3").join(id);
-        let aero = id == Module::Aero.id();
-        for path in directory.ancestors().take(3).skip(if aero { 2 } else { 0 }) {
-            if let Ok(metadata) = path.symlink_metadata() {
-                #[cfg(windows)]
+        let directory = if id == Module::Aero.id() {
+            self.root
+                .ancestors()
+                .nth(2)
+                .ok_or("module_directory_unavailable")?
+                .join("aero")
+        } else {
+            self.root.join("api3").join(id)
+        };
+        for path in directory
+            .ancestors()
+            .take(if id == Module::Aero.id() { 1 } else { 2 })
+            .chain(std::iter::once(self.root.as_path()))
+        {
+            match path.symlink_metadata() {
+                Ok(metadata) if metadata.is_dir() =>
                 {
-                    use std::os::windows::fs::MetadataExt;
-                    if metadata.file_attributes() & 0x400 != 0 {
+                    #[cfg(windows)]
+                    if std::os::windows::fs::MetadataExt::file_attributes(&metadata) & 0x400 != 0 {
                         return Err("module_directory_unavailable");
                     }
                 }
-                if !metadata.is_dir() {
-                    return Err("module_directory_unavailable");
-                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                _ => return Err("module_directory_unavailable"),
             }
-        }
-        if aero {
-            return self
-                .root
-                .ancestors()
-                .nth(2)
-                .map(|config| config.join("aero"))
-                .ok_or("module_directory_unavailable");
         }
         Ok(directory)
     }
 
-    pub(super) fn activate_state_dir(&self, id: &str, path: &Path) -> Result<(), &'static str> {
-        let relative = if id == Module::Aero.id() {
-            PathBuf::new()
-        } else {
-            Path::new("api3").join(id)
-        };
-        emp_state::filesystem::create_private_subdirectories(&self.root, &relative)
+    pub(super) fn activate_state_dir(&self, path: &Path) -> Result<(), &'static str> {
+        let relative = path.strip_prefix(&self.root).unwrap_or(Path::new(""));
+        emp_state::filesystem::create_private_subdirectories(&self.root, relative)
             .and_then(|directory| {
-                if directory == path {
-                    Ok(())
-                } else {
-                    emp_state::filesystem::create_private_directory(path)
+                if directory != path {
+                    emp_state::filesystem::create_private_directory(path)?;
                 }
+                Ok(())
             })
             .map_err(|_| "module_directory_unavailable")
     }
@@ -201,10 +229,8 @@ impl Packages {
         has_gateway_devices: Option<bool>,
         saved: &mut Installs,
     ) -> Result<(), String> {
-        let payload: &[(Module, &[u8], &str)] =
-            include!(concat!(env!("OUT_DIR"), "/module-transition.rs"));
-        if payload.len() != 3
-            || payload
+        if BUNDLED_ARTIFACTS.len() != 3
+            || BUNDLED_ARTIFACTS
                 .iter()
                 .any(|&(_, bytes, digest)| format!("{:x}", Sha256::digest(bytes)) != digest)
         {
@@ -212,10 +238,7 @@ impl Packages {
         }
         emp_state::filesystem::create_private_directory(&self.root)
             .map_err(|_| "module_directory_unavailable")?;
-        for &(module, bytes, digest) in payload {
-            if saved.get(&module).is_some_and(Install::has_v3) {
-                continue;
-            }
+        for &(module, _, _) in BUNDLED_ARTIFACTS {
             let configured = match module {
                 Module::Decision => {
                     config["decision_provider"]
@@ -233,31 +256,42 @@ impl Packages {
                     .is_some_and(|groups| !groups.is_empty()),
                 Module::Team | Module::Aero => false,
             };
-            if !configured && !saved.get(&module).is_some_and(|install| install.enabled) {
-                continue;
+            if configured && !saved.get(&module).is_some_and(Install::has_v3) {
+                saved.entry(module).or_default().enabled = true;
             }
-            let path = self.root.join(Self::filename(module.id(), digest));
-            if self.verified_path(module.id(), digest).is_err() {
-                emp_state::filesystem::atomic_write_private_state(&path, bytes)
-                    .map_err(|_| "module_directory_unavailable")?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
-                        .map_err(|_| "module_directory_unavailable")?;
-                }
-            }
-            let install = saved.entry(module).or_default();
-            install.enabled = true;
-            install
-                .versions
-                .insert(crate::VERSION.into(), digest.into());
-            install.artifact = Some(Artifact {
-                digest: digest.into(),
-                version: module.version().into(),
-            });
         }
         Ok(())
+    }
+
+    pub(super) fn bundled_fallback(
+        &self,
+        module: Module,
+        install: &Install,
+    ) -> Result<Option<Install>, &'static str> {
+        let Some(&(_, bytes, digest)) = BUNDLED_ARTIFACTS.iter().find(|&&(id, _, _)| id == module)
+        else {
+            return Ok(None);
+        };
+        if self.verified_path(module.id(), digest).is_err() {
+            let path = self.root.join(Self::filename(module.id(), digest));
+            emp_state::filesystem::atomic_write_private_state(&path, bytes)
+                .map_err(|_| "module_directory_unavailable")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                    .map_err(|_| "module_directory_unavailable")?;
+            }
+        }
+        let mut install = install.clone();
+        install
+            .versions
+            .insert(crate::VERSION.into(), digest.into());
+        install.artifact = Some(Artifact {
+            digest: digest.into(),
+            version: module.version().into(),
+        });
+        Ok(Some(install))
     }
 
     pub(super) fn remove_unused(

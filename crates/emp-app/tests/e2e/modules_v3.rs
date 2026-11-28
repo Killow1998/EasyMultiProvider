@@ -242,6 +242,10 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
     release.configure(503, "text/plain", "unavailable");
     let emp = start(&workspace, &side, None, Some(&release));
     let wait = deadline();
+    let mut probe = Observation::next(&side, &wait);
+    let probe_dir = std::path::Path::new(probe.value["initialize"]["state_dir"].as_str().unwrap());
+    assert_ne!(probe_dir, workspace.root.join("aero"));
+    assert_eq!(probe.read(&wait), None);
     let mut first = Observation::next(&side, &wait);
     let initialize = &first.value["initialize"];
     assert_ne!(initialize["callback_port"], emp.port);
@@ -293,7 +297,13 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
     assert_eq!(emp.get(&format!("{RUNTIME}/aero/probe")).status, 404);
     change(&emp, "aero", "update", 409);
     change(&emp, "aero", "enable", 200);
-    let _next = Observation::next(&side, &deadline());
+    let mut next_probe = Observation::next(&side, &deadline());
+    assert_eq!(next_probe.read(&deadline()), None);
+    let next_active = Observation::next(&side, &deadline());
+    assert_eq!(
+        next_active.value["initialize"]["state_dir"],
+        json!(workspace.root.join("aero"))
+    );
     assert_eq!(emp.get(&format!("{RUNTIME}/aero/probe")).text(), "API3");
     assert!(!workspace.root.join("v2-aero.starts").exists());
     let saved: Value = serde_json::from_slice(

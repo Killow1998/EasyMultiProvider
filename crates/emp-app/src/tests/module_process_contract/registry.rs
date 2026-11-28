@@ -1051,6 +1051,107 @@ fn cold_start_uses_api3_previous_then_api2_without_rewriting_the_installation() 
 }
 
 #[test]
+fn api3_previous_is_available_after_disable_in_both_startup_modes() {
+    use std::fs;
+
+    for current_is_bad in [false, true] {
+        let dir = fixture_dir().unwrap();
+        let settings = seed_installed_api3(dir.path());
+        let mut installs: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        let api3 = &mut installs["gateway"]["by_host_api"]["3"];
+        api3["previous"] = api3["artifact"].take();
+        if current_is_bad {
+            api3["artifact"] = json!({"digest":"a".repeat(64),"version":"3.2.0"});
+        }
+        let digest = api3["previous"]["digest"].as_str().unwrap().to_owned();
+        installs["gateway"]["enabled"] = json!(true);
+        fs::write(&settings, installs.to_string()).unwrap();
+        with_runtime_fixture(dir, async |server, root| {
+            let check = |status: &Value| {
+                let gateway = row(status, "gateway");
+                assert_eq!(gateway["installed_version"], "3.1.0");
+                assert_eq!(gateway["active_revision"], digest);
+            };
+            check(&json!({"modules":server.state.backend.modules.status()}));
+            change_module(server, "gateway", "disable", 200).await;
+            check(&change_module(server, "gateway", "enable", 200).await);
+            change_module(server, "gateway", "disable", 200).await;
+            let modules = server.state.backend.modules.clone();
+            *modules.registry.saved.lock().unwrap() = serde_json::from_value(installs).unwrap();
+            tokio::task::spawn_blocking(move || {
+                modules.recover(crate::services::modules::Startup::PreparedUpdate)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(root.join("state/modules/api3.pid").exists());
+            check(&json!({"modules":server.state.backend.modules.status()}));
+        });
+    }
+}
+
+#[test]
+fn duplicate_api3_digest_is_probed_once_before_api2() {
+    use emp_modules::Module;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    let api2 = install_worker_fixture(
+        root,
+        Module::Gateway,
+        "fallback",
+        "while read -r line; do :; done",
+    );
+    let directory = root.join("state/modules");
+    let attempts = directory.join("attempts");
+    let script = format!(
+        "#!/bin/sh\nprintf x >> '{}'\nprintf 'invalid handshake\\n'\n",
+        attempts.display()
+    );
+    let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
+    emp_test_support::write_executable(&directory.join(format!("gateway-{digest}")), &script);
+    let artifact = json!({"digest":digest,"version":"3.1.0"});
+    fs::write(
+        directory.join("modules.json"),
+        json!({"gateway":{"enabled":true,"versions":{},
+        "artifact":{"digest":api2,"version":"2.0.0"},
+        "by_host_api":{"3":{"artifact":artifact,"previous":artifact}}}})
+        .to_string(),
+    )
+    .unwrap();
+    with_runtime_fixture(dir, async |server, _| {
+        assert_eq!(fs::read(attempts).unwrap(), b"x");
+        let rows = json!({"modules":server.state.backend.modules.status()});
+        assert_eq!(row(&rows, "gateway")["active_revision"], api2);
+    });
+}
+
+#[test]
+fn a_state_directory_access_error_prevents_the_probe_from_starting() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = fixture_dir().unwrap();
+    let settings = seed_installed_api3(dir.path());
+    let parent = settings.with_file_name("api3");
+    let state = parent.join("gateway");
+    fs::create_dir_all(&state).unwrap();
+    with_runtime_fixture(dir, async |server, _| {
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = state.symlink_metadata();
+        let result = change_module(server, "gateway", "enable", 409).await;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            denied.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(result["error"]["code"], "module_directory_unavailable");
+        assert!(!settings.with_file_name("api3.pid").exists());
+    });
+}
+
+#[test]
 fn uninstall_with_failed_artifact_cleanup_succeeds_and_records_the_error() {
     use emp_modules::Module;
     use std::fs;
@@ -1814,7 +1915,15 @@ fn failed_installs_keep_the_old_worker_serving_and_success_publishes_once() {
             .as_u64()
             .unwrap();
         let catalog_generation = modules.registry.catalog_generation();
-        let broken_ready: String = script.split_inclusive('\n').take(3).collect();
+        let readiness = root.join("readiness");
+        let broken_ready = script.replacen(
+            "read -r line\n",
+            &format!(
+                "read -r line\nif test -e '{0}'; then printf 'activation\\n' >> '{0}'; exit 1; fi\nprintf 'download\\n' > '{0}'\n",
+                readiness.display()
+            ),
+            1,
+        );
         for (mode, candidate) in [
             ("handshake", "#!/bin/sh\nprintf 'invalid handshake\\n'\n"),
             ("readiness", broken_ready.as_str()),
@@ -1867,6 +1976,9 @@ fn failed_installs_keep_the_old_worker_serving_and_success_publishes_once() {
                 let error = result.expect_err(mode);
                 if mode.ends_with("_save") {
                     assert_eq!(error, "module_directory_unavailable");
+                }
+                if mode == "readiness" {
+                    assert_eq!(fs::read(&readiness).unwrap(), b"download\nactivation\n");
                 }
                 assert_eq!(fs::read(&path).unwrap(), original);
                 assert_eq!(decision["active_revision"], old);
