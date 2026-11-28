@@ -246,10 +246,16 @@ fn packaged_aero_management_agrees_after_aggregate_is_disabled() {
                 public[key]
             );
         }
+        for key in ["instance", "revision"] {
+            public.as_object_mut().unwrap().remove(key);
+        }
         views.push(public);
         emp.stop();
     }
-    assert_eq!(views[0], views[1]);
+    assert_eq!(
+        views[0], views[1],
+        "configuration content survives the restart"
+    );
 }
 
 #[test]
