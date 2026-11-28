@@ -976,6 +976,116 @@ fn api3_install_save_leaves_other_module_lookups_open() {
 }
 
 #[test]
+fn cold_start_uses_api3_previous_then_api2_without_rewriting_the_installation() {
+    use crate::modules::registry::Protocol;
+    use emp_modules::Module;
+    use std::fs;
+
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    let legacy = install_worker_fixture(
+        root,
+        Module::Gateway,
+        "API2 panel",
+        "while read -r line; do :; done",
+    );
+    let settings = seed_installed_api3(root);
+    let mut saved: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    let gateway = &mut saved["gateway"];
+    let previous = gateway["by_host_api"]["3"]["artifact"].clone();
+    gateway["by_host_api"]["3"] = json!({
+        "artifact":{"digest":"a".repeat(64),"version":"3.2.0"}, "previous": previous
+    });
+    gateway["artifact"] = json!({"digest":legacy,"version":"2.0.0"});
+    gateway["enabled"] = json!(true);
+    let original = saved.to_string();
+    fs::write(&settings, &original).unwrap();
+    let start = || {
+        ServerHandle::start_for_test(
+            [127, 0, 0, 1].into(),
+            &root.join("config.json"),
+            root.join("auth.json"),
+        )
+        .unwrap()
+    };
+    let server = start();
+    let modules = &server.state.backend.modules;
+    assert!(modules.registry.running(Module::Gateway).protocol == Some(Protocol::V3));
+    let status = |server: &ServerHandle| {
+        server
+            .state
+            .backend
+            .modules
+            .status()
+            .into_iter()
+            .find(|row| row["id"] == "gateway")
+            .unwrap()
+    };
+    let digest = previous["digest"].as_str().unwrap();
+    assert_eq!(status(&server)["active_revision"], digest);
+    assert_eq!(status(&server)["error"], "module_update_rolled_back");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+    server.shutdown().unwrap();
+
+    fs::write(
+        settings.with_file_name(format!("gateway-{digest}")),
+        b"corrupt",
+    )
+    .unwrap();
+    let server = start();
+    assert!(
+        server
+            .state
+            .backend
+            .modules
+            .registry
+            .running(Module::Gateway)
+            .protocol
+            == Some(Protocol::V2)
+    );
+    let fallback = status(&server);
+    assert_eq!(fallback["active_revision"], legacy);
+    assert_eq!(fallback["ui"]["panel"]["format"], "api2");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn uninstall_with_failed_artifact_cleanup_succeeds_and_records_the_error() {
+    use emp_modules::Module;
+    use std::fs;
+
+    let dir = fixture_dir().unwrap();
+    let digest = install_worker_fixture(
+        dir.path(),
+        Module::Decision,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    with_runtime_fixture(dir, async |server, root| {
+        change_module(server, "decision", "disable", 200).await;
+        let modules = root.join("state/modules");
+        let stale = modules.join(format!("decision-{digest}"));
+        fs::remove_file(&stale).unwrap();
+        fs::create_dir(&stale).unwrap();
+        let (logged, event) = oneshot::channel();
+        server.state.backend.diagnostics.journal.gate_next_event(
+            "module_artifact_cleanup_failed",
+            move || {
+                logged.send(()).unwrap();
+            },
+        );
+        let result = change_module(server, "decision", "uninstall", 200).await;
+        observed(event).await;
+        assert!(row(&result, "decision")["installed_version"].is_null());
+        let saved: Value =
+            serde_json::from_slice(&fs::read(modules.join("modules.json")).unwrap()).unwrap();
+        assert!(saved.get("decision").is_none());
+        assert!(stale.is_dir());
+    });
+}
+
+#[test]
 fn api3_delayed_exit_notice_does_not_revoke_new_generation() {
     let dir = fixture_dir().unwrap();
     seed_installed_api3(dir.path());
@@ -1202,7 +1312,15 @@ fn team_uninstall_keeps_the_api2_reservation_until_cleanup_finishes() {
             let saved: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
             let cleaned = !profile.exists();
             let result = registry.publish_for_test(manifest, 1, &process, port, key_len);
+            let rejected = backend.modules.change(
+                Module::Team,
+                crate::services::modules::Action::Enable,
+                None,
+                &server.state.lifecycle.updates().manager,
+                |_| unreachable!(),
+            );
             resume.send(()).unwrap();
+            assert_eq!(rejected.unwrap_err(), "module_busy");
             assert!(saved.get("team").is_none());
             assert!(
                 cleaned,
@@ -1279,16 +1397,17 @@ fn prepared_update_validates_gateway_artifact_even_with_corrupt_credentials() {
     let vault = emp_state::VaultStore::from_sources(None, &state.join("master.key")).unwrap();
     fs::write(&clients, b"{invalid gateway credentials").unwrap();
     fs::remove_file(modules.join(format!("gateway-{digest}"))).unwrap();
-    let opened = Modules::open(modules).activate(
-        Startup::PreparedUpdate,
-        &json!({}),
-        crate::modules::GatewayClientsHandle::open(clients, &vault),
-        None,
-    );
+    let opened = Modules::open(modules)
+        .activate(
+            Startup::PreparedUpdate,
+            &json!({}),
+            crate::modules::GatewayClientsHandle::open(clients, &vault),
+            None,
+        )
+        .and_then(|modules| modules.recover(Startup::PreparedUpdate));
     assert_eq!(
         opened
-            .err()
-            .expect("invalid selected Gateway artifact")
+            .expect_err("invalid selected Gateway artifact")
             .to_string(),
         "module_not_installed"
     );
@@ -1500,8 +1619,6 @@ fn busy_aero_update_releases_status_reads_before_candidate_exit() {
         };
         let status = json_body(&assert_wire(address, &status_request(server), false, 200).await);
         assert_eq!(row(&status, "aero")["active_revision"], old);
-        let (reached, attempt) = oneshot::channel();
-        *modules.registry.probes.changes_contended.lock().unwrap() = Some(reached);
         let changing = modules.clone();
         let second = tokio::task::spawn_blocking(move || {
             changing.change(
@@ -1512,20 +1629,23 @@ fn busy_aero_update_releases_status_reads_before_candidate_exit() {
                 |_| Ok(()),
             )
         });
-        let blocked = observed(attempt).await;
-        assert!(
-            !rejected.is_finished(),
-            "status waited for the rejected Aero worker"
-        );
+        let decision = tokio::time::timeout(budget(), second).await;
+        let candidate_waiting = !rejected.is_finished();
         exit.write_all(b"exit\n").unwrap();
         assert_eq!(rejected.await.unwrap().unwrap_err(), "module_busy");
-        assert_eq!(second.await.unwrap().unwrap_err(), "module_not_installed");
+        assert_eq!(
+            decision
+                .expect("Decision management waited for the Aero process")
+                .unwrap()
+                .unwrap_err(),
+            "module_not_installed",
+        );
+        assert!(
+            candidate_waiting,
+            "status waited for the rejected Aero worker"
+        );
         finish_request.send(()).unwrap();
         in_flight.await.unwrap();
-        assert!(
-            blocked,
-            "the second management change did not wait for candidate exit"
-        );
     });
 }
 
@@ -1575,19 +1695,29 @@ fn aero_update_release(root: &Path, handler: &str) -> (OneShotUpstream, String) 
     let staging = root.join("candidate");
     let new = install_worker_fixture(&staging, Module::Aero, "new panel", handler);
     let artifact = fs::read(staging.join("state/modules").join(format!("aero-{new}"))).unwrap();
+    module_update_release(Module::Aero, artifact)
+}
+
+fn module_update_release(
+    module: emp_modules::Module,
+    artifact: Vec<u8>,
+) -> (OneShotUpstream, String) {
+    use sha2::{Digest, Sha256};
+
     let (endpoint, base) = std::sync::mpsc::channel();
-    let digest = new.clone();
+    let digest = format!("{:x}", Sha256::digest(&artifact));
+    let release_digest = digest.clone();
     let mut base = Some(base);
     let mut count = 0;
     let upstream = OneShotUpstream::serve(2, move |stream| {
         let (kind, body) = if count == 0 {
             let base: String = base.take().unwrap().recv().unwrap();
-            let tag = format!("emp-mod-aero-api2-v{}", Module::Aero.version());
-            let asset = Module::Aero.asset();
+            let tag = format!("emp-mod-{}-api2-v{}", module.id(), module.version());
+            let asset = module.asset();
             (
                 "application/json",
                 json!([{"tag_name":tag,"draft":false,"prerelease":true,
-                "assets":[{"name":asset,"size":artifact.len(),"digest":format!("sha256:{digest}"),
+                "assets":[{"name":asset,"size":artifact.len(),"digest":format!("sha256:{release_digest}"),
                     "browser_download_url":format!("{base}/releases/download/{tag}/{asset}")}]}])
                 .to_string()
                 .into_bytes(),
@@ -1600,7 +1730,151 @@ fn aero_update_release(root: &Path, handler: &str) -> (OneShotUpstream, String) 
         stream.write_all(&body).unwrap();
     });
     endpoint.send(upstream.base_url()).unwrap();
-    (upstream, new)
+    (upstream, digest)
+}
+
+#[test]
+fn failed_installs_keep_the_old_worker_serving_and_success_publishes_once() {
+    use crate::services::modules::Action;
+    use emp_modules::Module;
+    use std::{fs, sync::atomic::Ordering};
+
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    let artifact = |root: &Path, module: Module, label: &str| {
+        let headers = if label == "new" {
+            json!(["long_context"])
+        } else {
+            json!([])
+        };
+        let reply = json!({"value":{"Ok":{"provider":"fixture","protocol":"openai",
+            "model":"explicit","headers":headers}}});
+        install_worker_fixture(
+            root,
+            module,
+            label,
+            &format!("while read -r line; do printf '%s\\n' '{reply}'; done"),
+        )
+    };
+    let other = artifact(root, Module::Gateway, "unrelated");
+    let path = root.join("state/modules/modules.json");
+    let gateway: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let old = artifact(root, Module::Decision, "old");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["gateway"] = gateway["gateway"].clone();
+    let original = serde_json::to_vec_pretty(&saved).unwrap();
+    fs::write(&path, &original).unwrap();
+    let staging = root.join("candidate");
+    let new = artifact(&staging, Module::Decision, "new");
+    let script = fs::read_to_string(staging.join(format!("state/modules/decision-{new}"))).unwrap();
+    let upstream = OneShotUpstream::start_repeated_wire(
+        200,
+        "application/json",
+        None,
+        5,
+        vec![b"{}".to_vec()],
+    );
+    fs::write(
+        root.join("config.json"),
+        json!({
+            "auto_enable_on_start":false,"decision_provider":"fixture",
+            "providers":[{"id":"fixture","base_url":upstream.base_url(),
+                "auth_mode":"api_key","api_key":"fixture","protocol":"responses"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    with_runtime_fixture(dir, async |server, root| {
+        let modules = &server.state.backend.modules;
+        let probes = &modules.registry.probes;
+        let pid = std::process::id();
+        let query = |expected: &'static str| {
+            let address = server.local_addr();
+            let session = format!("X-EMP-Session: {}", server.session_token());
+            let wire = json_request(
+                address.port(),
+                "/v1/decisions",
+                &[&session, "TypeSafe-Danger-Zone-Long-Context: 1"],
+                br#"{"model":"fixture/test","state":{"task":"fixture"},"questions":{}}"#,
+            );
+            let upstream = &upstream;
+            async move {
+                assert_wire(address, &wire, false, 200).await;
+                let (_, headers, _) = upstream.observed();
+                assert_eq!(
+                    headers
+                        .get("typesafe-danger-zone-long-context")
+                        .map(String::as_str),
+                    (expected == "new").then_some("1"),
+                );
+            }
+        };
+        let status = || json!({"modules":modules.status()});
+        let generation = row(&status(), "decision")["ui"]["panel"]["generation"]
+            .as_u64()
+            .unwrap();
+        let catalog_generation = modules.registry.catalog_generation();
+        let broken_ready: String = script.split_inclusive('\n').take(3).collect();
+        for (mode, candidate) in [
+            ("handshake", "#!/bin/sh\nprintf 'invalid handshake\\n'\n"),
+            ("readiness", broken_ready.as_str()),
+            ("before_save", script.as_str()),
+            ("after_save", script.as_str()),
+            ("success", script.as_str()),
+        ] {
+            let (release, _) =
+                module_update_release(Module::Decision, candidate.as_bytes().to_vec());
+            let updater = test_updater(root, &release);
+            if mode == "before_save" {
+                *probes.before_install_save.lock().unwrap() = Some(Box::new({
+                    let path = path.clone();
+                    move || {
+                        let parked = path.with_extension("parked");
+                        fs::rename(&path, &parked).unwrap();
+                        std::os::unix::fs::symlink(&parked, &path).unwrap();
+                    }
+                }));
+                *probes.after_install_save.lock().unwrap() = Some(Box::new({
+                    let path = path.clone();
+                    move || {
+                        fs::remove_file(&path).unwrap();
+                        fs::rename(path.with_extension("parked"), &path).unwrap();
+                    }
+                }));
+            }
+            if mode == "after_save" {
+                probes.fail_after_install_save.store(true, Ordering::SeqCst);
+            }
+            let changing = modules.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                changing.change(Module::Decision, Action::Update, None, &updater, |_| Ok(()))
+            })
+            .await
+            .unwrap();
+            let current = status();
+            let decision = row(&current, "decision");
+            assert_eq!(std::process::id(), pid);
+            assert_eq!(row(&current, "gateway")["active_revision"], other);
+            if mode == "success" {
+                result.unwrap();
+                assert_eq!(decision["active_revision"], new);
+                assert_eq!(
+                    decision["ui"]["panel"]["generation"],
+                    catalog_generation + 1
+                );
+                query("new").await;
+            } else {
+                let error = result.expect_err(mode);
+                if mode.ends_with("_save") {
+                    assert_eq!(error, "module_directory_unavailable");
+                }
+                assert_eq!(fs::read(&path).unwrap(), original);
+                assert_eq!(decision["active_revision"], old);
+                assert_eq!(decision["ui"]["panel"]["generation"], generation);
+                query("old").await;
+            }
+        }
+    });
 }
 
 #[test]

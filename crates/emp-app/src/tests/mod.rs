@@ -915,11 +915,11 @@ impl crate::modules::registry::ModuleRegistry {
         port: u16,
         key_len: usize,
     ) -> Result<(), String> {
+        let claim = self.claim(manifest.id())?;
         let active = crate::modules::registry::ActiveModule::from_manifest(
             manifest, generation, process, port, key_len,
         )?;
-        self.configure_v3(active, |_, _| Ok(()))?
-            .ok_or("module_stopped")?;
+        claim.publish_v3(active, None, |_| process.authorize_callbacks())?;
         Ok(())
     }
 }

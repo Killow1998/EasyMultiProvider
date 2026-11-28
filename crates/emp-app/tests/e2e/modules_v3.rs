@@ -325,6 +325,12 @@ fn m01_api3_rejected_current_uses_api2_and_keeps_device_credentials() {
             .unwrap();
         }
         let previous = v3(&workspace, "gateway", "valid");
+        let previous_path = workspace.root.join(format!(
+            "state/modules/gateway-{}",
+            previous["digest"].as_str().unwrap(),
+        ));
+        let previous_bytes = fs::read(&previous_path).unwrap();
+        fs::write(&previous_path, b"corrupt previous artifact").unwrap();
         api3["version"] = json!("3.2.0");
         let mut installs = json!({"gateway":install(Some(&api2),Some(&api3))});
         installs["gateway"]["by_host_api"]["3"]["previous"] = previous.clone();
@@ -392,6 +398,7 @@ fn m01_api3_rejected_current_uses_api2_and_keeps_device_credentials() {
             serde_json::from_slice(&fs::read(dir.join("modules.json")).unwrap()).unwrap();
         assert_eq!(saved, installs);
 
+        fs::write(previous_path, previous_bytes).unwrap();
         installs["gateway"]["by_host_api"]["3"]["artifact"] = previous;
         save(&workspace, &installs);
         emp.stop();

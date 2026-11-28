@@ -11,7 +11,8 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use emp_modules::{
-    peer::{CallError, Handlers, Peer, PeerHandle, Side},
+    handshake::Initialize,
+    peer::{CallError, Handlers, Peer, PeerHandle, ResponseError, Side},
     team_host::{
         ACTIVATE, BEGIN_OPERATION, COMMAND_ROUTE, CREDENTIALS_APPLY, CREDENTIALS_EXPORT, DRAIN,
         NATIVE_SHARE, NOTICES_ROUTE, STATE_READ, STATE_SAVE, STATUS_ROUTE, SharePayload,
@@ -22,7 +23,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, BufReader},
+    io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -44,7 +45,14 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
     let (notice, ready) = std::sync::mpsc::channel();
     let ready = Mutex::new(ready);
     let mut handlers = Handlers::default();
-    handlers.register("module.initialize", move |_, _, peer| {
+    handlers.register("module.initialize", move |params, _, peer| {
+        if std::env::var_os(super::super::SIDEBAND).is_some() {
+            let initialize: Initialize = serde_json::from_value(params).unwrap();
+            let mut side = emp_test_support::Deadline::after(emp_test_support::test_timeout(std::time::Duration::from_secs(5)))
+                .io(super::super::sideband());
+            writeln!(side, "{} {}", initialize.callback_port.unwrap(), initialize.core_bearer).unwrap();
+            side.read_exact(&mut [0]).unwrap();
+        }
         assert!(matches!(
             peer.call(STATE_READ, Value::Null, budget()),
             Err(CallError::Remote(error)) if error.message == "module_generation_inactive"
@@ -63,6 +71,22 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
             peer.call(STATE_SAVE, Value::Null, budget()),
             Err(CallError::Remote(error)) if error.message == "module_generation_inactive"
         ));
+        if std::env::var_os(super::super::SIDEBAND).is_some() {
+            let mut response = [0];
+            emp_test_support::Deadline::after(emp_test_support::test_timeout(
+                std::time::Duration::from_secs(5),
+            ))
+            .io(super::super::sideband())
+            .read_exact(&mut response)
+            .unwrap();
+            if response == [b'f'] {
+                return Err(ResponseError {
+                    code: 500,
+                    message: "fixture activation failed".into(),
+                    data: None,
+                });
+            }
+        }
         Ok(Value::Null)
     });
     handlers.register(DRAIN, |_, _, _| Ok(Value::Null));
@@ -96,18 +120,124 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
     drop(endpoint);
 }
 
+#[test]
+fn failed_team_activation_rolls_back_only_its_installation() {
+    use crate::server::http::tests::{assert_wire, json_request};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    for (concurrent, succeeds) in [(false, false), (true, false), (true, true)] {
+        let dir = fixture_dir().unwrap();
+        let root = dir.path();
+        let path = super::seed_installed_api3(root);
+        let gateway: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        install_with_activation_gate(root, Some(listener.local_addr().unwrap()));
+        let directory = root.join("state/modules");
+        let state_dir = directory.join("api3/team");
+        let mut installs: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        installs["gateway"] = gateway["gateway"].clone();
+        let original = serde_json::to_vec_pretty(&installs).unwrap();
+        fs::write(&path, &original).unwrap();
+        with_runtime_fixture(dir, async |server, root| {
+            let probes = &server.state.backend.modules.registry.probes;
+            let (probing, commit) = pause(&probes.before_install_save);
+            let profile = fs::read(root.join(PROFILE)).unwrap();
+            let activation =
+                change_module(server, "team", "enable", if succeeds { 200 } else { 409 });
+            let inspect = async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (candidate, _) = tokio::time::timeout(budget(), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut candidate = tokio::io::BufReader::new(candidate);
+                let mut credentials = String::new();
+                tokio::time::timeout(budget(), candidate.read_line(&mut credentials))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (port, bearer) = credentials.trim().split_once(' ').unwrap();
+                let port: u16 = port.parse().unwrap();
+                let header = format!("Authorization: Bearer {bearer}");
+                let wire = json_request(port, "/v1/responses", &[&header], b"{}");
+                assert_wire(
+                    (std::net::Ipv4Addr::LOCALHOST, port).into(),
+                    &wire,
+                    false,
+                    401,
+                )
+                .await;
+                let created_during_initialize = state_dir.exists();
+                candidate.get_mut().write_all(b"x").await.unwrap();
+                observed(probing).await;
+                let created_during_probe = state_dir.exists();
+                commit.send(()).unwrap();
+                let (mut candidate, _) = tokio::time::timeout(budget(), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!created_during_initialize);
+                assert!(!created_during_probe);
+                assert!(state_dir.is_dir());
+                let committed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                assert_eq!(committed["team"]["enabled"], true);
+                let rejected = change_module(server, "team", "uninstall", 409).await;
+                assert_eq!(rejected["error"]["code"], "module_busy");
+                assert_eq!(fs::read(root.join(PROFILE)).unwrap(), profile);
+                assert!(server.state.backend.modules.registry.get("team").is_none());
+                if concurrent {
+                    change_module(server, "gateway", "enable", 200).await;
+                    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                    assert_eq!(saved["team"]["enabled"], true);
+                    assert_eq!(saved["gateway"]["enabled"], true);
+                }
+                candidate
+                    .write_all(if succeeds { b"r" } else { b"f" })
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(activation, inspect);
+            if !succeeds {
+                assert_eq!(result["error"]["code"], "incompatible_module");
+            }
+            let saved = fs::read(&path).unwrap();
+            if concurrent {
+                let saved: Value = serde_json::from_slice(&saved).unwrap();
+                installs["gateway"]["enabled"] = json!(true);
+                installs["team"]["enabled"] = json!(succeeds);
+                assert_eq!(saved, installs);
+            } else {
+                assert_eq!(saved, original);
+            }
+            assert_eq!(
+                server.state.backend.modules.registry.get("team").is_some(),
+                succeeds
+            );
+            assert_eq!(fs::read(root.join(PROFILE)).unwrap(), profile);
+        });
+    }
+}
+
 fn install(root: &Path) {
+    install_with_activation_gate(root, None);
+}
+
+fn install_with_activation_gate(root: &Path, gate: Option<std::net::SocketAddr>) {
     let directory = root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
     let binary = std::env::current_exe().unwrap();
     let binary = binary.to_str().unwrap().replace('\'', "'\\''");
+    let gate_env = gate
+        .map(|gate| format!("{}={gate} ", super::super::SIDEBAND))
+        .unwrap_or_default();
     let script = format!(
-        "#!/bin/sh\nEMP_TEST_API3_HANDSHAKE=team-host exec '{binary}' --exact tests::module_process_contract::module_fixture --nocapture 3>&1 1>&2\n",
+        "#!/bin/sh\n{gate_env}EMP_TEST_API3_HANDSHAKE=team-host exec '{binary}' --exact tests::module_process_contract::module_fixture --nocapture 3>&1 1>&2\n",
     );
     let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
     emp_test_support::write_executable(&directory.join(format!("team-{digest}")), &script);
     fs::write(directory.join("modules.json"), json!({
-        "team":{"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":{"digest":digest,"version":"3.1.0"}}}}
+        "team":{"enabled":gate.is_none(),"versions":{},"by_host_api":{"3":{"artifact":{"digest":digest,"version":"3.1.0"}}}}
     }).to_string()).unwrap();
     let vault = emp_state::VaultStore::from_sources(None, &root.join("state/master.key")).unwrap();
     let profile = json!({
@@ -1206,18 +1336,12 @@ fn disable_after_disconnect_waits_for_the_admitted_host_write() {
         let gateway_enable = change_module(server, "gateway", "enable", 200);
         let verify = async {
             observed(saving_gateway).await;
-            let (entered, changing) = oneshot::channel();
-            *probes.changes_contended.lock().unwrap() = Some(entered);
+            let (waiting, contended) = oneshot::channel();
+            *probes.changes_contended.lock().unwrap() = Some(waiting);
             let disable = change_module(server, "team", "disable", 200);
             tokio::pin!(disable);
+            release_gateway.send(()).unwrap();
             let finish_write = async {
-                assert!(
-                    observed(changing).await,
-                    "Gateway must still hold the module change lock"
-                );
-                let (waiting, contended) = oneshot::channel();
-                *probes.changes_contended.lock().unwrap() = Some(waiting);
-                release_gateway.send(()).unwrap();
                 assert!(
                     observed(contended).await,
                     "disable must wait for the admitted host write"

@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Default, Deserialize, Serialize)]
 pub(crate) struct Install {
     versions: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -23,7 +23,7 @@ pub(crate) struct Install {
     pub(crate) enabled: bool,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub(super) struct Artifacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) artifact: Option<Artifact>,
@@ -31,7 +31,7 @@ pub(super) struct Artifacts {
     pub(super) previous: Option<Artifact>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub(crate) struct Artifact {
     pub(crate) digest: String,
     pub(crate) version: String,
@@ -91,11 +91,19 @@ impl Install {
     }
 
     pub(crate) fn has_v3(&self) -> bool {
-        self.v3_artifact().is_some()
+        self.v3_candidates()
+            .into_iter()
+            .any(|artifact| artifact.is_some())
     }
 
     pub(super) fn v3_artifact(&self) -> Option<&Artifact> {
-        self.by_host_api.get("3")?.artifact.as_ref()
+        self.v3_candidates()[0]
+    }
+
+    pub(super) fn v3_candidates(&self) -> [Option<&Artifact>; 2] {
+        self.by_host_api.get("3").map_or([None, None], |artifacts| {
+            [artifacts.artifact.as_ref(), artifacts.previous.as_ref()]
+        })
     }
 
     fn retains(&self, digest: &str) -> bool {
@@ -133,22 +141,48 @@ impl Packages {
     }
 
     pub(super) fn v3_state_dir(&self, id: &str) -> Result<PathBuf, &'static str> {
+        let directory = self.root.join("api3").join(id);
+        let aero = id == Module::Aero.id();
+        for path in directory.ancestors().take(3).skip(if aero { 2 } else { 0 }) {
+            if let Ok(metadata) = path.symlink_metadata() {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if metadata.file_attributes() & 0x400 != 0 {
+                        return Err("module_directory_unavailable");
+                    }
+                }
+                if !metadata.is_dir() {
+                    return Err("module_directory_unavailable");
+                }
+            }
+        }
+        if aero {
+            return self
+                .root
+                .ancestors()
+                .nth(2)
+                .map(|config| config.join("aero"))
+                .ok_or("module_directory_unavailable");
+        }
+        Ok(directory)
+    }
+
+    pub(super) fn activate_state_dir(&self, id: &str, path: &Path) -> Result<(), &'static str> {
         let relative = if id == Module::Aero.id() {
             PathBuf::new()
         } else {
             Path::new("api3").join(id)
         };
-        let directory = emp_state::filesystem::create_private_subdirectories(&self.root, &relative)
-            .map_err(|_| "module_directory_unavailable")?;
-        if id == Module::Aero.id() {
-            let config = self
-                .root
-                .ancestors()
-                .nth(2)
-                .ok_or("module_directory_unavailable")?;
-            return Ok(config.join("aero"));
-        }
-        Ok(directory)
+        emp_state::filesystem::create_private_subdirectories(&self.root, &relative)
+            .and_then(|directory| {
+                if directory == path {
+                    Ok(())
+                } else {
+                    emp_state::filesystem::create_private_directory(path)
+                }
+            })
+            .map_err(|_| "module_directory_unavailable")
     }
 
     pub(super) fn load(&self) -> Result<Option<Installs>, &'static str> {

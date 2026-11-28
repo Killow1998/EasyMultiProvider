@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -40,6 +40,8 @@ pub struct ModuleRegistry {
     catalog_generation: Arc<AtomicU64>,
     pub(crate) management_events: Arc<ManagementEvents>,
     official: BTreeMap<Module, Arc<Mutex<Slot>>>,
+    changes: [Mutex<()>; Module::ALL.len()],
+    aero_handoff: Mutex<()>,
     pub(crate) saved: Mutex<Installs>,
     pub(crate) load_error: Option<&'static str>,
     pub(crate) callbacks: OnceLock<CallbackHost>,
@@ -69,6 +71,8 @@ impl Default for ModuleRegistry {
             catalog_generation,
             management_events,
             official,
+            changes: Default::default(),
+            aero_handoff: Mutex::default(),
             saved: Mutex::default(),
             load_error: None,
             callbacks: OnceLock::new(),
@@ -165,6 +169,10 @@ impl Slot {
         Ok(false)
     }
 
+    pub(crate) fn take_v2(&mut self) -> Option<Runtime> {
+        self.runtime.take()
+    }
+
     pub(crate) fn configure_v2(
         &mut self,
         module: Module,
@@ -172,6 +180,34 @@ impl Slot {
         rolled_back_from: Option<String>,
     ) -> Option<Runtime> {
         self.transition(module.id(), next.map(Runtime::V2), None, rolled_back_from)
+    }
+
+    fn publish_v3(
+        &mut self,
+        mut active: ActiveModule,
+        rolled_back_from: Option<String>,
+        prepare: impl FnOnce(&mut ActiveModule),
+    ) -> Result<Arc<ActiveModule>, &'static str> {
+        if self.protocol == Some(Protocol::V2) || self.runtime.is_some() {
+            return Err("module_busy");
+        }
+        let disconnected = active.disconnected.clone();
+        let closed = disconnected.borrow();
+        if *closed {
+            return Err("module_stopped");
+        }
+        prepare(&mut active);
+        let active = Arc::new(active);
+        if active.id.as_ref() == super::host::TEAM {
+            active.team_client.bind(&active);
+        }
+        self.transition(
+            &active.id,
+            Some(Runtime::V3(active.clone())),
+            None,
+            rolled_back_from,
+        );
+        Ok(active)
     }
 
     fn transition(
@@ -452,56 +488,72 @@ fn official_module(id: &str) -> Option<Module> {
     Module::ALL.into_iter().find(|module| module.id() == id)
 }
 
-impl ModuleRegistry {
-    pub(crate) fn configure_v3(
+pub(crate) struct Claim<'a> {
+    registry: &'a ModuleRegistry,
+    module: Option<Module>,
+    _owner: Option<MutexGuard<'a, ()>>,
+}
+
+impl Claim<'_> {
+    pub(crate) fn slot(&self) -> MutexGuard<'_, Slot> {
+        self.registry
+            .official(self.module.expect("official module"))
+            .lock()
+            .expect("module runtime")
+    }
+
+    pub(crate) fn publish_v3(
         &self,
-        mut active: ActiveModule,
-        commit: impl FnOnce(Option<&mut Installs>, &mut ActiveModule) -> Result<(), &'static str>,
-    ) -> Result<Option<Arc<ActiveModule>>, &'static str> {
-        let id = active.id.clone();
-        let official = official_module(&id);
-        let configure = |slot: &mut Slot, saved: Option<&mut Installs>| {
-            if slot.protocol == Some(Protocol::V2)
-                || slot.runtime.is_some()
-                || saved.as_ref().zip(official).is_some_and(|(saved, module)| {
-                    saved.get(&module).is_some_and(|install| !install.has_v3())
-                })
-            {
-                return Err("module_busy");
-            }
-            let disconnected = active.disconnected.clone();
-            let closed = disconnected.borrow();
-            if *closed {
-                return Ok(None);
-            }
-            commit(saved, &mut active)?;
-            let active = Arc::new(active);
-            if id.as_ref() == super::host::TEAM {
-                active.team_client.bind(&active);
-            }
-            slot.transition(&id, Some(Runtime::V3(active.clone())), None, None);
-            Ok(Some(active))
-        };
-        if let Some(module) = official {
-            if let Some(error) = self.load_error {
+        active: ActiveModule,
+        rolled_back_from: Option<String>,
+        prepare: impl FnOnce(&mut ActiveModule),
+    ) -> Result<Arc<ActiveModule>, &'static str> {
+        let registry = self.registry;
+        if let Some(module) = self.module {
+            if let Some(error) = registry.load_error {
                 return Err(error);
             }
-            let mut saved = self.saved.lock().expect("module settings");
-            let mut slot = self.official(module).lock().expect("module runtime");
-            configure(&mut slot, Some(&mut saved))
+            let saved = registry.installs();
+            if saved.get(&module).is_some_and(|install| !install.has_v3()) {
+                return Err("module_busy");
+            }
+            self.slot().publish_v3(active, rolled_back_from, prepare)
         } else {
-            self.probes.publish(&self.slots, &id, |slots| {
-                let mut slot = Slot::new(&self.catalog_generation, &self.management_events);
+            let id = active.id.clone();
+            registry.probes.publish(&registry.slots, &id, |slots| {
                 if slots.contains_key(&id) {
                     return Err("module_busy");
                 }
-                let result = configure(&mut slot, None)?;
-                if result.is_some() {
-                    slots.insert(id.clone(), Arc::new(Mutex::new(slot)));
-                }
-                Ok(result)
+                let mut slot = Slot::new(&registry.catalog_generation, &registry.management_events);
+                let active = slot.publish_v3(active, rolled_back_from, prepare)?;
+                slots.insert(id.clone(), Arc::new(Mutex::new(slot)));
+                Ok(active)
             })
         }
+    }
+}
+
+impl ModuleRegistry {
+    pub(crate) fn claim(&self, id: &str) -> Result<Claim<'_>, &'static str> {
+        let module = official_module(id);
+        let owner = module
+            .map(|module| self.changes[module as usize].try_lock())
+            .transpose()
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => "module_busy",
+                std::sync::TryLockError::Poisoned(_) => "module_unavailable",
+            })?;
+        Ok(Claim {
+            registry: self,
+            module,
+            _owner: owner,
+        })
+    }
+
+    pub(crate) fn claim_all(&self) -> [MutexGuard<'_, ()>; Module::ALL.len()] {
+        self.changes
+            .each_ref()
+            .map(|change| change.lock().expect("module change"))
     }
 
     pub(crate) fn with_aero_generation<T>(
@@ -522,13 +574,23 @@ impl ModuleRegistry {
         (!*disconnected).then(commit)
     }
 
-    pub(crate) fn official(&self, module: Module) -> &Mutex<Slot> {
+    fn official(&self, module: Module) -> &Mutex<Slot> {
         &self.official[&module]
     }
 
-    pub(crate) fn official_snapshot(&self) -> [Status; Module::ALL.len()] {
+    pub(crate) fn installs(&self) -> MutexGuard<'_, Installs> {
+        self.saved.lock().expect("module settings")
+    }
+
+    pub(crate) fn aero_handoff(&self) -> MutexGuard<'_, ()> {
+        self.probes.read_slot(&self.aero_handoff, Module::Aero.id())
+    }
+
+    pub(crate) fn official_snapshot(&self) -> (Installs, [Status; Module::ALL.len()]) {
+        let _handoff = self.aero_handoff();
+        let saved = self.installs();
         let _slots = self.slots.lock().expect("module registry");
-        Module::ALL.map(|module| {
+        let running = Module::ALL.map(|module| {
             let mut slot = self.official(module).lock().expect("module runtime");
             slot.refresh(module);
             Status {
@@ -545,11 +607,13 @@ impl ModuleRegistry {
                 rolled_back_from: slot.rolled_back_from.clone(),
                 draining: slot.draining(),
             }
-        })
+        });
+        (saved.clone(), running)
     }
 
     pub(crate) fn running(&self, module: Module) -> Selection {
-        let mut slot = self.probes.read_slot(self.official(module), module.id());
+        let _handoff = (module == Module::Aero).then(|| self.aero_handoff());
+        let mut slot = self.official(module).lock().expect("module runtime");
         slot.refresh(module);
         slot.selection()
     }
@@ -562,8 +626,6 @@ impl ModuleRegistry {
             .transition(module.id(), None, error, None)
     }
 
-    /// Blocks while the same ID is mid-handoff (a swap holds its slot until the old process
-    /// exits); async callers go through `run_blocking`.
     pub fn get(&self, id: &str) -> Option<Arc<ActiveModule>> {
         let slot = self.slots.lock().expect("module registry").get(id)?.clone();
         slot.lock().expect("module runtime").dispatching().cloned()
@@ -591,7 +653,7 @@ impl ModuleRegistry {
     }
 
     pub(crate) fn hooks(&self) -> (Vec<Arc<ActiveModule>>, Selection) {
-        let _saved = self.saved.lock().expect("module settings");
+        let _saved = self.installs();
         let slots = self.slots.lock().expect("module registry");
         let mut team = None;
         let modules = slots
@@ -616,7 +678,7 @@ impl ModuleRegistry {
 
     pub fn revoke(&self, id: &str, generation: u64) {
         let official = official_module(id);
-        let saved = official.map(|_| self.saved.lock().expect("module settings"));
+        let saved = official.map(|_| self.installs());
         let retired = self.probes.publish(&self.slots, id, |slots| {
             let mut slot = slots.get(id)?.lock().expect("module runtime");
             if !matches!(&slot.runtime, Some(Runtime::V3(active)) if active.generation == generation)

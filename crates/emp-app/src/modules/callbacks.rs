@@ -104,25 +104,10 @@ impl CallbackHost {
         }
     }
 
-    pub(crate) fn register(
-        &self,
-        bearer: &str,
-        disconnected: watch::Receiver<bool>,
-    ) -> GenerationCallbacks {
-        let bearer: Arc<str> = bearer.into();
-        self.generations
-            .lock()
-            .expect("callback generations")
-            .insert(
-                bearer.clone(),
-                Generation {
-                    disconnected,
-                    operations: BTreeMap::new(),
-                },
-            );
+    pub(super) fn prepare(&self, bearer: &str) -> GenerationCallbacks {
         GenerationCallbacks {
             generations: self.generations.clone(),
-            bearer,
+            bearer: bearer.into(),
             claude_cli: false,
         }
     }
@@ -173,6 +158,19 @@ impl CallbackHost {
 }
 
 impl GenerationCallbacks {
+    pub(super) fn register(&self, disconnected: watch::Receiver<bool>) {
+        self.generations
+            .lock()
+            .expect("callback generations")
+            .insert(
+                self.bearer.clone(),
+                Generation {
+                    disconnected,
+                    operations: BTreeMap::new(),
+                },
+            );
+    }
+
     pub(crate) fn issue(
         &self,
         identity: CallerDelegation,

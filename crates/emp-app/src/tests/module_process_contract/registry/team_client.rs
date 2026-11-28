@@ -185,16 +185,23 @@ fn install_candidate(root: &Path, dual: bool, mode: &str) {
     let settings = directory.join("modules.json");
     let mut installs = if dual {
         let marker = root.join("api2-started");
-        super::install_worker_fixture(
+        let api2 = super::install_worker_fixture(
             root,
             super::TEAM_MODULE,
             "panel",
-            &format!(
-                "touch '{}'; while read -r line; do :; done",
-                marker.display()
-            ),
+            "while read -r line; do :; done",
         );
-        serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap()
+        let script = fs::read_to_string(directory.join(format!("team-{api2}"))).unwrap();
+        let script = script.replacen(
+            "#!/bin/sh\n",
+            &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+            1,
+        );
+        let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
+        emp_test_support::write_executable(&directory.join(format!("team-{digest}")), &script);
+        let mut installs: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        installs["team"]["artifact"]["digest"] = json!(digest);
+        installs
     } else {
         json!({"team":{"enabled":true,"versions":{}}})
     };

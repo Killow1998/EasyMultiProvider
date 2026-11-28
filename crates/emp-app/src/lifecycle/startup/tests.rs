@@ -17,6 +17,43 @@ impl ServerHandle {
 }
 
 #[test]
+fn prepared_api2_startup_reports_the_missing_artifact_before_a_port_conflict() {
+    let fixture = emp_test_support::fixture_dir().unwrap();
+    let root = fixture.path();
+    let state = root.join("state");
+    let modules = state.join("modules");
+    std::fs::create_dir_all(&modules).unwrap();
+    let config_path = root.join("config.json");
+    let settings = serde_json::json!({
+        "decision":{"enabled":true,"versions":{},"artifact":{"digest":"0".repeat(64),"version":"2.0.0"}}
+    });
+    std::fs::write(modules.join("modules.json"), settings.to_string()).unwrap();
+    let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = occupied.local_addr().unwrap();
+    let owner = Arc::new(ServiceOwner::acquire(&state).unwrap());
+    let result = ServerHandle::start_recorded(
+        StartupContext {
+            host: address.ip(),
+            port: address.port(),
+            config_path: &config_path,
+            codex_binary: "missing-test-codex",
+            native_auth_path: root.join("codex/auth.json"),
+            open_browser: false,
+            markers: UpdateStartupMarkers::default(),
+            http_client_override: None,
+            admission: ConnectionAdmissionConfig::default(),
+            enable_catalog_refresh_worker: false,
+            external_key: false,
+            official_models: emp_state::official_registry::bundled_snapshot,
+        },
+        Arc::new(Diagnostics::new(&state)),
+        owner,
+        |_| Ok(Startup::PreparedUpdate),
+    );
+    assert_eq!(result.err().unwrap().to_string(), "module_not_installed");
+}
+
+#[test]
 fn first_journal_part_starts_with_buffered_events_in_order() {
     let directory = emp_test_support::fixture_dir().unwrap();
     let root = directory.path().canonicalize().unwrap();

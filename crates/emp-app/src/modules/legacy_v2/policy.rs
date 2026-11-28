@@ -707,18 +707,18 @@ impl<'state> LegacyPolicy<'state> {
         let state = self.0;
         let backend = &state.backend;
         let module = super::module_by_id(id);
-        let change = || {
-            backend
-                .modules
-                .change(module, action, revision, updater, |save| {
-                    self.purge_team_for_uninstall(save)
-                })
-        };
-        if module == Module::Team {
-            self.change_with_legacy_team(change)
-        } else {
-            change()
+        backend
+            .modules
+            .change(module, action, revision, updater, |save| {
+                self.purge_team_for_uninstall(save)
+            })?;
+        if module == Module::Team && action == Action::Uninstall {
+            let _ = crate::services::configuration::after_commit(
+                state,
+                crate::services::configuration::CommittedChange::Team,
+            );
         }
+        Ok(())
     }
 
     pub(crate) fn completion_recorded(&self, event: &Value) {

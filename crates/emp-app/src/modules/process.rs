@@ -267,8 +267,7 @@ impl ModuleProcess {
         let generation = Arc::new(Generation {
             tree,
             disconnected: signal,
-            callbacks: callbacks
-                .map(|host| host.register(&initialize.core_bearer, disconnected.clone())),
+            callbacks: callbacks.map(|host| host.prepare(&initialize.core_bearer)),
         });
         let peer = match connect(Side::Host, BufReader::new(reader), writer, handlers) {
             Ok(peer) => peer,
@@ -344,6 +343,12 @@ impl ModuleProcess {
 
     pub(crate) fn disconnected(&self) -> watch::Receiver<bool> {
         self.generation.disconnected.subscribe()
+    }
+
+    pub(crate) fn authorize_callbacks(&self) {
+        if let Some(callbacks) = &self.generation.callbacks {
+            callbacks.register(self.disconnected());
+        }
     }
 
     pub async fn stop(mut self) -> io::Result<ExitStatus> {

@@ -1,8 +1,5 @@
 use super::LegacyPolicy;
-use crate::services::{
-    configuration::{CommittedChange, after_commit},
-    modules::SaveUninstall,
-};
+use crate::services::modules::SaveUninstall;
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -13,10 +10,10 @@ pub(in crate::modules::legacy_v2) struct TeamTransition {
 }
 
 impl LegacyPolicy<'_> {
-    pub(super) fn change_with_legacy_team(
+    pub(crate) fn change_with_legacy_team<T>(
         &self,
-        change: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
+        change: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
         let transition = &self.0.backend.team.transition;
         let _operation = transition
             .operations
@@ -26,12 +23,12 @@ impl LegacyPolicy<'_> {
             .background
             .lock()
             .map_err(|_| "module_unavailable")?;
-        change()?;
+        let result = change()?;
         if !self.team_active() {
             self.stop_legacy_discovery();
         }
         transition.events.notify_one();
-        Ok(())
+        Ok(result)
     }
 
     pub(super) fn purge_team_for_uninstall(&self, save: SaveUninstall<'_>) -> Result<(), String> {
@@ -41,9 +38,6 @@ impl LegacyPolicy<'_> {
             .team
             .profile()
             .purge_local(&state.backend.configuration, Some(save))
-            .map_err(|error| error.1)?;
-        self.stop_legacy_discovery();
-        let _ = after_commit(state, CommittedChange::Team);
-        Ok(())
+            .map_err(|error| error.1)
     }
 }

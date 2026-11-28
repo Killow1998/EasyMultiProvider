@@ -178,8 +178,9 @@ pub(in crate::tests) fn install_contract(
         .backend
         .modules
         .registry
-        .configure_v3(active, |_, _| Ok(()))
+        .claim(active.id.as_ref())
         .unwrap()
+        .publish_v3(active, None, |_| process.authorize_callbacks())
         .unwrap();
     process
 }

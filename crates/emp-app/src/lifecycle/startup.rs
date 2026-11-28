@@ -5,6 +5,7 @@ use crate::error::AppError;
 use crate::http::auth::{BOOTSTRAP_LIFETIME_SECONDS, BootstrapToken, SessionStore};
 use crate::server::transport::HttpListener;
 use crate::services::connection_admission::{ConnectionAdmission, ConnectionAdmissionConfig};
+use crate::services::modules::{Modules, Startup};
 use crate::services::observation::diagnostics::Diagnostics;
 use crate::util::system_now;
 use base64::Engine as _;
@@ -269,15 +270,30 @@ impl ServerHandle {
             ..context
         };
         let enable_catalog_refresh_worker = context.enable_catalog_refresh_worker;
-        let (mut handle, listener, callbacks) =
-            Self::start_recorded(context, Arc::clone(&diagnostics), Arc::clone(&owner))
-                .inspect_err(|error| {
-                    diagnostics.journal.close_with_event_blocking(
-                        "warning",
-                        "startup_failure",
-                        &startup_error_fields(error),
-                    );
-                })?;
+        let (mut handle, listener, callbacks) = Self::start_recorded(
+            context,
+            Arc::clone(&diagnostics),
+            Arc::clone(&owner),
+            |markers| {
+                Ok(match &markers.ready_path {
+                    None => Startup::Normal,
+                    Some(marker)
+                        if emp_updater::worker::validate_startup_marker(crate::VERSION, marker)
+                            .map_err(std::io::Error::other)? =>
+                    {
+                        Startup::PreparedUpdate
+                    }
+                    Some(_) => Startup::BundledUpdate,
+                })
+            },
+        )
+        .inspect_err(|error| {
+            diagnostics.journal.close_with_event_blocking(
+                "warning",
+                "startup_failure",
+                &startup_error_fields(error),
+            );
+        })?;
         let started = listener
             .start(callbacks, Arc::clone(&handle.state))
             .map_err(AppError::Io)
@@ -302,6 +318,7 @@ impl ServerHandle {
         context: StartupContext<'_>,
         diagnostics: Arc<Diagnostics>,
         service_owner: Arc<ServiceOwner>,
+        startup: impl FnOnce(&UpdateStartupMarkers) -> Result<Startup, AppError>,
     ) -> Result<(Self, HttpListener, HttpListener), AppError> {
         let StartupContext {
             host,
@@ -321,19 +338,11 @@ impl ServerHandle {
         let session_path = web_session_path(config_path)?;
         let session =
             load_or_create_web_session(&session_path, now).map_err(AppError::WebSession)?;
-        use crate::services::modules::Startup;
-        let update = match &markers.ready_path {
-            None => Startup::Normal,
-            Some(marker) => {
-                if emp_updater::worker::validate_startup_marker(crate::VERSION, marker)
-                    .map_err(std::io::Error::other)?
-                {
-                    Startup::PreparedUpdate
-                } else {
-                    Startup::BundledUpdate
-                }
-            }
-        };
+        let update = startup(&markers)?;
+        if update != Startup::Normal {
+            let root = config_path.with_file_name("state").join("modules");
+            Modules::open(root).validate_required(update)?;
+        }
         let (backend, listener, callbacks, local_addr) = BackendState::open(
             config_path,
             codex_binary,
@@ -390,7 +399,7 @@ impl ServerHandle {
         });
         let registry = &state.backend.modules.registry;
         assert!(registry.host_state.set(Arc::downgrade(&state)).is_ok());
-        state.backend.modules.bind_team(&state, update)?;
+        state.backend.modules.recover(update)?;
         let journal = &state.backend.diagnostics.journal;
         journal.event(
             "info",
