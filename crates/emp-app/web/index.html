@@ -1426,7 +1426,7 @@ function runDynamicUiAction(element) {
   const id = element.dataset.id || '';
   switch (element.dataset.uiAction) {
     case 'activity-details': callReports.openActivity(element); return true;
-    case 'catalog-display-editor': openCatalogDisplayEditor(id); return true;
+    case 'catalog-display-editor': openCatalogDisplayEditor(id, element.dataset.sourceType); return true;
     case 'quota-display':
       quotaDisplay.set(element.dataset.mode);
       renderServices();

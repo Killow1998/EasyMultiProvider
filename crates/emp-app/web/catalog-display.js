@@ -163,12 +163,13 @@ function createCatalogDisplay({getState, $, tr, t, esc, api, notice, cloneState,
       const sources = [...new Set(routes.flatMap(catalogSourceLabels))].join(' · ');
       const subtitle = aggregate ? `${tr('aggregate.source_pool')} · ${sources}` : sources || modelDisplayName(model.id);
       const content = `<div class="catalog-route-title">${activityIndicatorHtml('models', '', displayName, aggregate ? [route] : routes.map(item => item.id))}<strong>${esc(displayName)}</strong></div><code>${esc(subtitle)}</code>`;
-      return `<div class="display-row"><div class="route">${content}</div><button type="button" class="secondary" data-ui-action="catalog-display-editor" data-id="${esc(model.id)}" aria-label="${esc(tr("core.edit_model_display"))}">›</button></div>`;
+      return `<div class="display-row"><div class="route">${content}</div><button type="button" class="secondary" data-ui-action="catalog-display-editor" data-id="${esc(model.id)}" data-source-type="${esc(routes[0]?.source_type || '')}" aria-label="${esc(tr("core.edit_model_display"))}">›</button></div>`;
     }).join('');
     updateActivityDots();
   }
-  function openCatalogDisplayEditor(family) {
-    const group = getState().catalog_families.find(item => item.id === family); if (!group) return;
+  function openCatalogDisplayEditor(family, sourceType) {
+    const records = getState().catalog_families.filter(item => item.id === family);
+    const group = records.find(item => item.routes[0]?.source_type === sourceType) || records[0]; if (!group) return;
     if (editModuleModel(group.routes[0]?.source_type, family)) return;
     const presentation = familyPresentationFor(family);
     const routes = [...new Set(group.routes.flatMap(catalogSourceLabels))].join(' · ');

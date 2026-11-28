@@ -73,9 +73,10 @@ pub fn model_views(
 /// unavailable (runtime access checks deny them). `full` is rendered from every
 /// configured source in `config`; rows, routes and families already in
 /// `public` keep the visible render, and only families gaining a restored row
-/// are rebuilt from their final members. A family ID may carry several visible
-/// records (Aero appends its own); a rebuilt family takes each route from any
-/// of them, other families keep every record.
+/// are rebuilt from their final members. Visible family records keep their
+/// order; a family ID may carry several (Aero appends its own). A rebuilt
+/// family replaces its first record, takes each route from any of them, and
+/// families with no visible record follow in `full` order.
 pub fn keep_listed_sources(config: &Value, full: &Value, public: &mut Value) {
     let source = |row: &Value| matches!(text(row, "source_type"), "provider" | "account");
     let shown = array(public, "catalog_models");
@@ -85,23 +86,8 @@ pub fn keep_listed_sources(config: &Value, full: &Value, public: &mut Value) {
         .map(|row| family_id(row).to_owned())
         .collect();
     let models = merge_rows(array(full, "catalog_models"), shown, source);
-    let full_families = array(full, "catalog_families");
     let shown_families = array(public, "catalog_families");
-    let records = |id: &str| -> Vec<&Value> {
-        let named = |family: &&Value| text(family, "id") == id;
-        shown_families.iter().filter(named).collect()
-    };
-    let mut families = Vec::new();
-    let mut seen = BTreeSet::new();
-    for family in full_families {
-        let id = text(family, "id");
-        if !seen.insert(id) {
-            continue;
-        }
-        if !restored.contains(id) {
-            families.extend(records(id).into_iter().cloned());
-            continue;
-        }
+    let rebuild = |id: &str, fallback: &Value| {
         let members: Vec<Value> = models
             .iter()
             .filter(|row| family_id(row) == id)
@@ -110,24 +96,35 @@ pub fn keep_listed_sources(config: &Value, full: &Value, public: &mut Value) {
         let mut rebuilt = catalog_families(config, &members)
             .into_iter()
             .next()
-            .unwrap_or_else(|| family.clone());
+            .unwrap_or_else(|| fallback.clone());
         for route in rebuilt["routes"].as_array_mut().into_iter().flatten() {
-            let shown = records(id)
-                .into_iter()
+            let shown = shown_families
+                .iter()
+                .filter(|record| text(record, "id") == id)
                 .flat_map(|record| array(record, "routes"))
                 .find(|old| old["id"] == route["id"] && old["source_type"] == route["source_type"]);
             if let Some(shown) = shown {
                 *route = shown.clone();
             }
         }
-        families.push(rebuilt);
+        rebuilt
+    };
+    let mut families = Vec::new();
+    let mut rebuilt = BTreeSet::new();
+    for record in shown_families {
+        let id = text(record, "id");
+        if !restored.contains(id) {
+            families.push(record.clone());
+        } else if rebuilt.insert(id) {
+            families.push(rebuild(id, record));
+        }
     }
-    families.extend(
-        shown_families
-            .iter()
-            .filter(|family| !seen.contains(text(family, "id")))
-            .cloned(),
-    );
+    for family in array(full, "catalog_families") {
+        let id = text(family, "id");
+        if restored.contains(id) && rebuilt.insert(id) {
+            families.push(rebuild(id, family));
+        }
+    }
     public["catalog_models"] = json!(models);
     public["catalog_families"] = json!(families);
 }
@@ -445,7 +442,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn listed_sources_keep_every_visible_record_of_unrestored_families() {
+    fn listed_sources_keep_every_visible_record_of_unrestored_families_in_order() {
         let config = json!({"providers":[],"accounts":[]});
         let models = [
             json!({"id":"spare/x","source_type":"provider","source_id":"spare","family_id":"x",
@@ -455,11 +452,11 @@ mod tests {
         let full = json!({"catalog_models":models, "catalog_families":normal});
         let aero =
             json!({"id":"x","routes":[{"id":"aero/x","source_type":"aero","sources":["spare/x"]}]});
-        let mut shown = normal.clone();
-        shown.push(aero.clone());
+        let other = json!({"id":"y","routes":[{"id":"spare/y","source_type":"provider"}]});
+        let shown = [normal[0].clone(), other.clone(), aero.clone()];
         let mut public = json!({"catalog_models":models, "catalog_families":shown});
         keep_listed_sources(&config, &full, &mut public);
-        assert_eq!(public["catalog_families"], json!([normal[0], aero]));
+        assert_eq!(public["catalog_families"], json!(shown));
     }
 
     #[test]

@@ -1347,21 +1347,26 @@ fn refresh_reprojects_when_a_grant_expires_during_projection() {
 fn superseded_refresh_reports_the_landed_catalog_across_expiry() {
     use crate::services::catalog;
     let arm = Arc::new(AtomicBool::new(false));
-    let (_root, server, modules) = expiry_server(
-        Arc::clone(&arm),
-        catalog::forget_pending_catalog_publication,
-    );
+    let (_root, server, modules) = expiry_server(Arc::clone(&arm), catalog::land_newer_catalog);
     let before = published_catalog(&server);
     assert!(
         contains(&before["models"], "slug", EXPIRY_GROUP),
         "{before}"
     );
+    assert_ne!(before["models"].as_array().unwrap().len(), 1);
     arm.store(true, Ordering::Release);
     let (path, count) = catalog::refresh_catalog(&server.state).unwrap();
     assert!(!arm.load(Ordering::Acquire));
-    let after: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert_eq!(after, before, "the superseded refresh must not publish");
-    assert_eq!(count, after["models"].as_array().unwrap().len());
+    let after = std::fs::read_to_string(path).unwrap();
+    assert_eq!(
+        after,
+        catalog::NEWER_CATALOG,
+        "the superseded refresh must not publish"
+    );
+    assert_eq!(
+        count, 1,
+        "the superseded refresh reports the landed catalog"
+    );
     server.shutdown().unwrap();
     drop(modules);
 }

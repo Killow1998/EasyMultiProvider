@@ -295,6 +295,24 @@ pub(crate) fn forget_pending_catalog_publication(state: &crate::app::ServerState
         .succeeded(None);
 }
 
+/// Land a newer one-model catalog through the publication queue, as a
+/// concurrent refresh finishing first would.
+pub(crate) fn land_newer_catalog(state: &crate::app::ServerState) {
+    let refresh = &state.catalog.refresh;
+    let ticket = refresh.begin_catalog_publication().expect("catalog queue");
+    let slot = refresh
+        .publication_slot(ticket)
+        .expect("publication lock")
+        .expect("no newer publication");
+    std::fs::write(
+        crate::services::catalog::generated_catalog_path(state),
+        NEWER_CATALOG,
+    )
+    .unwrap();
+    slot.succeeded(None);
+}
+pub(crate) const NEWER_CATALOG: &str = r#"{"models":[{"slug":"newer/only"}]}"#;
+
 #[test]
 fn an_older_publication_never_overwrites_a_newer_one() {
     let refresh = super::refresh_state::CatalogRefreshState::default();

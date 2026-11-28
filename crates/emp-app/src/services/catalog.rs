@@ -12,8 +12,8 @@ mod sources;
 mod validation;
 #[cfg(all(test, unix))]
 pub(crate) use accounts::tests::{
-    assert_subscription_refresh_receipt, forget_pending_catalog_publication,
-    publish_pending_for_test,
+    NEWER_CATALOG, assert_subscription_refresh_receipt, forget_pending_catalog_publication,
+    land_newer_catalog, publish_pending_for_test,
 };
 pub(crate) use accounts::{
     CatalogRefreshError, CatalogState, account_source_changed, refresh_backend_routes,
