@@ -841,7 +841,9 @@ test('S11bfix 07 API3 completes the weekly budget change after leaving members',
   first.release();
   await first.finished;
   const second = await saved;
-  expect(second.request().postDataJSON()).toEqual({action:'mode',mode:'weekly_usd'});
+  const {scope, ...change} = second.request().postDataJSON();
+  expect(change).toEqual({action:'mode',mode:'weekly_usd'});
+  expect(scope).toEqual(request.postDataJSON().scope);
   expect(second.status()).toBe(200);
   expect((await emp.json('/api/team/list_members', {})).budget_mode).toBe('weekly_usd');
   await expect(dialog(page).getByRole('tab', {name:'Activity log'})).toHaveAttribute('aria-selected','true');
@@ -893,7 +895,8 @@ test('S11bfix 04 device login ignores a prior completion and returns the current
   let started = 0;
   await page.route('**/api/accounts/login/*', route => {
     if (new URL(route.request().url()).pathname.endsWith('/start')) {
-      completed = {status:'completed', account_id:`receipt-${++started}`};
+      completed = {status:'completed', account_id:`receipt-${++started}`, attempt_id:`attempt-${started}`};
+      return route.fulfill({json:{...completed, started:true}});
     }
     return route.fulfill({json:completed});
   });
@@ -919,3 +922,206 @@ test('S11bfix 04 device login ignores a prior completion and returns the current
   expect(await signIn('Second account')).toBe('receipt-2');
   expect(firstId).toBe('receipt-1');
 });
+
+test('S11d 01 host creates its own module notice buttons', async ({page, emp}) => {
+  await emp.login(page);
+  await page.evaluate(async () => {
+    const row = {ui:{panel:{requests:[{kind:'notification.show'}]}}};
+    const host = {showNotice:createNotifications({$,tr,getLanguage:() => document.documentElement.lang}).show};
+    const {context} = modulePanelContext(row, new AbortController(), () => true, host, id => { window.noticeAction = id; });
+    const actions = [{id:'continue', label:'Continue', primary:true}];
+    actions.map = () => {
+      window.moduleMapCalled = true;
+      return [{...actions[0], attributes:{'data-ui-action':'setting-toggle','data-id':'auto_enable_on_start'}}];
+    };
+    await context.request('notification.show', {message:'Notice actions', persist:true, actions});
+  });
+  const button = page.locator('#notification').getByRole('button', {name:'Continue'});
+  const attributes = await button.evaluate(node => node.getAttributeNames());
+  await button.click();
+  await browserTurn(page);
+  expect(attributes).not.toContain('data-ui-action');
+  expect(await page.evaluate(() => [window.moduleMapCalled ?? false, window.noticeAction])).toEqual([false, 'continue']);
+  expect((await emp.storedConfig()).auto_enable_on_start).toBe(false);
+});
+
+test('S11d 02 changing workspace cannot complete a weekly budget write in the new workspace', async ({page, teamDevice, teamServer, otherTeamServer, responseGates}) => {
+  const emp = await teamReviewDevice(page, teamDevice, teamServer, 3);
+  const overview = await responseGates('/api/team/overview', 'POST');
+  await signInTeam(page, teamServer, 'manager');
+  expect((await overview.arrived).response.status()).toBe(200);
+  await dialog(page).getByRole('button', {name:'Manage', exact:true}).click();
+  overview.release();
+  const mode = dialog(page).getByLabel('Budget period', {exact:true});
+  await expect(mode).toHaveValue('daily_usd');
+  const reset = await responseGates('/api/team/weekly_budget', 'POST');
+  await mode.selectOption('weekly_usd');
+  const first = await reset.arrived;
+  expect(first.request.postDataJSON().action).toBe('initialize');
+  expect(first.response.status()).toBe(200);
+  await dialog(page).getByRole('tab', {name:'Activity log'}).click();
+
+  await emp.json('/api/team/logout', {});
+  const current = await emp.json('/api/team/login', {base:otherTeamServer.url, name:'manager', password:otherTeamServer.password});
+  expect(current.base).toBe(otherTeamServer.url);
+  await emp.json('/api/team/weekly_budget', {action:'initialize',timezone:'UTC'});
+  const secondResponse = page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/weekly_budget'
+    && response.request().postDataJSON().action === 'mode');
+  reset.release();
+  const second = await secondResponse;
+  expect((await emp.json('/api/team/list_members', {})).budget_mode).toBe('daily_usd');
+  expect(second.status()).toBe(409);
+  expect(second.request().postDataJSON().scope).toEqual(first.request.postDataJSON().scope);
+});
+
+for (const operation of ['list_members', 'member_access']) {
+  test(`S11d 03 API3 clears closed-window approvals on ${operation} authentication loss`, async ({page, teamDevice, teamServer}) => {
+    await teamReviewDevice(page, teamDevice, teamServer, 3);
+    await signInTeam(page, teamServer, 'manager');
+    await page.keyboard.press('Escape');
+    await addPendingMember(teamServer);
+    await page.clock.runFor(1500);
+    await expect(approvalButtons(page)).toHaveCount(1);
+    await page.route(`**/api/team/${operation}`, route => route.fulfill({
+      status:401, json:{error:{code:'workspace_authentication_required', message:'Team sign-in required'}}
+    }));
+    const rejected = teamResponse(page, operation);
+    if (operation === 'list_members') await page.clock.runFor(10000);
+    else await approvalButtons(page).click();
+    expect((await rejected).status()).toBe(401);
+    await expect(approvalButtons(page)).toHaveCount(0);
+    await expect(page.getByRole('heading', {name:'EMP', exact:true})).toBeVisible();
+    const polls = teamRequests(page, 'list_members');
+    await page.clock.runFor(10000);
+    expect(polls).toHaveLength(0);
+    await page.evaluate(() => tutorialGuide.open());
+    await expect(page.locator('[data-tutorial="team_approve"]')).toHaveCount(0);
+  });
+}
+
+test('S11d 04 each device login receipt returns to its own account chooser', async ({page, context, emp}) => {
+  const other = await context.newPage();
+  let result = {status:'idle'};
+  let started = 0;
+  await context.route('**/api/accounts/login/*', route => {
+    if (new URL(route.request().url()).pathname.endsWith('/start')) {
+      started++;
+      result = started !== 2 ? {status:'pending', attempt_id:`attempt-${started}`, user_code:'TEST-CODE',
+        verification_url:'https://example.invalid/device', expires_at:1800000000}
+        : {status:'completed', attempt_id:'attempt-2', account_id:'second-account'};
+      return route.fulfill({json:{...result, started:true}});
+    }
+    return route.fulfill({json:result});
+  });
+  for (const tab of [page, other]) await tab.clock.install();
+  await emp.login(page);
+  async function chooseAccount(tab) {
+    await tab.evaluate(() => openServiceChooser({done:id => {
+      openModal('Selected account', '<output id="selected_account"></output>');
+      document.getElementById('selected_account').textContent = id;
+    }}));
+    await dialog(tab).getByRole('button', {name:/Device-code sign-in/}).click();
+  }
+  const signIn = tab => dialog(tab).getByRole('button', {name:'Sign in to a subscription', exact:true});
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await chooseAccount(page);
+  await dialog(page).getByLabel('Name', {exact:true}).fill('First account');
+  await signIn(page).click();
+  await expect(dialog(page).getByText('TEST-CODE')).toBeVisible();
+  await other.goto(emp.baseURL);
+  await other.clock.pauseAt(new Date(Date.now() + 1000));
+  await chooseAccount(other);
+  await expect(dialog(other).getByText('TEST-CODE')).toBeVisible();
+  result = {status:'completed', attempt_id:'attempt-1', account_id:'first-account'};
+  await other.clock.runFor(1000);
+  await expect(signIn(other)).toBeEnabled();
+  await expect(dialog(other).locator('#native_login_progress')).toBeEmpty();
+  await expect(dialog(other).locator('#selected_account')).toHaveCount(0);
+  await page.clock.runFor(1000);
+  await expect(dialog(page).locator('#selected_account')).toHaveText('first-account');
+  await dialog(other).getByLabel('Name', {exact:true}).fill('Second account');
+  await signIn(other).click();
+  await expect(dialog(other).locator('#selected_account')).toHaveText('second-account');
+
+  await chooseAccount(page);
+  await dialog(page).getByLabel('Name', {exact:true}).fill('Third account');
+  await signIn(page).click();
+  await expect(dialog(page).getByText('TEST-CODE')).toBeVisible();
+  await chooseAccount(other);
+  const resume = dialog(other).getByRole('button', {name:'Continue waiting', exact:true});
+  await resume.click();
+  await expect(resume).toHaveCount(0);
+  result = {status:'completed', attempt_id:'attempt-3', account_id:'third-account'};
+  await other.clock.runFor(1000);
+  await expect(dialog(other).locator('#selected_account')).toHaveText('third-account');
+});
+
+test('S11d 05 an approval receipt removes the matching controls from a reopened members list', async ({page, teamDevice, teamServer, responseGates}) => {
+  const emp = await teamReviewDevice(page, teamDevice, teamServer, 3);
+  await signInTeam(page, teamServer, 'manager');
+  await addPendingMember(teamServer);
+  const before = await emp.json('/api/team/list_members', {});
+  await dialog(page).getByRole('button', {name:'Manage', exact:true}).click();
+  const row = dialog(page).getByRole('row').filter({hasText:'Review member'});
+  const approve = row.getByRole('button', {name:'Approve', exact:true});
+  const decline = row.getByRole('button', {name:'Decline', exact:true});
+  const writes = teamRequests(page, 'member_access');
+  const receipt = await responseGates('/api/team/member_access', 'POST');
+  await approve.click();
+  expect((await receipt.arrived).response.status()).toBe(200);
+  await dialog(page).getByRole('tab', {name:'Activity log'}).click();
+  const stale = await responseGates('/api/team/list_members', 'POST', page, before);
+  await dialog(page).getByRole('tab', {name:'Manage members'}).click();
+  expect((await stale.arrived).response.status()).toBe(200);
+  stale.release();
+  await expect(approve).toBeEnabled();
+  receipt.release();
+  await expect(approve).toHaveCount(0);
+  await expect(decline).toHaveCount(0);
+  expect(writes).toHaveLength(1);
+});
+
+test('S11d 06 API2 sign-out cancels budget history from the signed-out identity', async ({page, teamDevice, teamServer, responseGates}) => {
+  await teamReviewDevice(page, teamDevice, teamServer, 2);
+  await signInTeam(page, teamServer, 'manager');
+  const notice = {id:'signed-out-budget',at:1800000000,kind:'daily_usd',used:90e9,limit:100e9,reached:false};
+  const history = await responseGates('/api/team/notices', 'GET', page, [notice]);
+  await page.clock.runFor(60000);
+  expect((await history.arrived).response.status()).toBe(200);
+  await dialog(page).getByRole('button', {name:'Sign out', exact:true}).click();
+  const logout = teamResponse(page, 'logout');
+  await dialog(page).getByRole('button', {name:'Sign out', exact:true}).click();
+  expect((await logout).status()).toBe(200);
+  await expect(dialog(page).getByRole('button', {name:'Sign in', exact:true})).toBeVisible();
+  history.release();
+  const cancelled = await Promise.race([history.cancelled, history.finished.then(() => null)]);
+  await page.keyboard.press('Escape');
+  await dialog(page).getByRole('button', {name:'Close', exact:true}).click();
+  await page.locator('#notification_mailbox').click();
+  await expect(page.locator('#notification_history')).not.toContainText('Approaching the daily team budget. $10.00 remaining.');
+  expect(cancelled).toMatchObject({errorText:'net::ERR_ABORTED'});
+});
+
+for (const protocol of [2, 3]) {
+  test(`S11d 07 API${protocol} retries a failed first identity read on the minute refresh`, async ({page, teamDevice, teamServer}) => {
+    await teamReviewDevice(page, teamDevice, teamServer, protocol);
+    await signInTeam(page, teamServer, 'manager');
+    await addPendingMember(teamServer);
+    await page.route('**/api/team/status', route => route.fulfill({
+      status:503, json:{error:{message:'Temporary identity read failure'}}
+    }), {times:1});
+    const first = teamResponse(page, 'status');
+    await page.reload();
+    const rejected = await first;
+    expect(rejected.status()).toBe(503);
+    await rejected.finished();
+    await browserTurn(page);
+    await expect(approvalButtons(page)).toHaveCount(0);
+    const budget = teamResponse(page, 'notices');
+    await page.clock.runFor(60000);
+    expect((await budget).status()).toBe(200);
+    await expect(page.getByRole('heading', {name:'EMPT', exact:true})).toBeVisible();
+    await page.clock.runFor(1500);
+    await expect(approvalButtons(page)).toHaveCount(1);
+  });
+}

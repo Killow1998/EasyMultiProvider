@@ -13,6 +13,7 @@ use emp_modules::{
     },
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 fn invalid() -> Failure {
@@ -42,6 +43,25 @@ fn session_status(mut session: Session) -> Value {
         .expect("validated identity")
         .remove("native_usage");
     json!({"joined":true,"base":session.base,"identity":session.identity})
+}
+
+fn budget_scope(session: &Session) -> Value {
+    let identity = (
+        &session.base,
+        &session.identity["member"]["id"],
+        &session.token,
+    );
+    let bytes = serde_json::to_vec(&identity).expect("serializable session");
+    json!({"workspace":session.workspace(),"session":format!("{:x}", Sha256::digest(bytes))})
+}
+
+fn weekly_budget_body(session: &Session, mut body: Value) -> Result<Value, Failure> {
+    if let Some(scope) = body.as_object_mut().and_then(|data| data.remove("scope"))
+        && scope != budget_scope(session)
+    {
+        return Err(failure(409, "workspace_profile_revision_conflict"));
+    }
+    Ok(body)
 }
 
 impl Client {
@@ -237,7 +257,7 @@ impl Client {
                 Ok(reply)
             }
             "list_members" => {
-                let reply = request(Operation::ListMembers, None)?;
+                let mut reply = request(Operation::ListMembers, None)?;
                 if !reply["members"].as_array().is_some_and(|members| {
                     members
                         .iter()
@@ -245,6 +265,7 @@ impl Client {
                 }) {
                     return Err(invalid_reply());
                 }
+                reply["budget_scope"] = budget_scope(&session);
                 Ok(reply)
             }
             "audit" => {
@@ -259,7 +280,10 @@ impl Client {
                     "reject_member" => (Operation::RejectMember, Some(body)),
                     "remove_member" => (Operation::RemoveMember, Some(body)),
                     "budget" => (Operation::Budget, Some(body)),
-                    "weekly_budget" => (Operation::WeeklyBudget, Some(body)),
+                    "weekly_budget" => (
+                        Operation::WeeklyBudget,
+                        Some(weekly_budget_body(&session, body)?),
+                    ),
                     "review_service" => (Operation::ReviewService, Some(body)),
                     "remove_service" => (Operation::RemoveService, Some(body)),
                     "member_tiers" => (Operation::MemberTiers, Some(body)),
@@ -471,4 +495,35 @@ fn validate_audit(reply: &Value) -> Result<(), Failure> {
         }))
     .then_some(())
     .ok_or_else(invalid_reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weekly_budget_rejects_a_different_workspace_or_login() {
+        let session = |workspace: &str, member: &str, token: &str| Session {
+            base: "https://workspace.example".into(),
+            token: token.into(),
+            identity: json!({"workspace":{"id":workspace},"member":{"id":member}}),
+            revision: String::new(),
+        };
+        let first = session("workspace-a", "manager", "original");
+        let change = json!({"action":"mode","mode":"weekly_usd","scope":budget_scope(&first)});
+        assert_eq!(
+            weekly_budget_body(&first, change.clone()),
+            Ok(json!({"action":"mode","mode":"weekly_usd"}))
+        );
+        for current in [
+            session("workspace-b", "manager", "original"),
+            session("workspace-a", "other", "original"),
+            session("workspace-a", "manager", "new-login"),
+        ] {
+            assert_eq!(
+                weekly_budget_body(&current, change.clone()),
+                Err(failure(409, "workspace_profile_revision_conflict"))
+            );
+        }
+    }
 }

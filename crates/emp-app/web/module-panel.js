@@ -133,12 +133,15 @@ function modulePanelContext(row, reads, current, host, onAction) {
         case 'navigation.open':
           return host.navigate(payload.destination, structuredClone(payload.data), current);
         case 'notification.show': {
+          const actions = [], supplied = payload.actions;
+          if (Array.isArray(supplied)) for (let index = 0; index < supplied.length; index++) {
+            const {id, label, primary} = supplied[index] ?? {};
+            if (typeof id === 'string' && typeof label === 'string') {
+              actions.push({id, label, primary:primary === true, run:() => { if (current()) onAction(id); }});
+            }
+          }
           const id = host.showNotice(payload.message, payload.error, {
-            persist:payload.persist, group:payload.group,
-            actions:payload.actions?.map(({id, label, primary}) => ({
-              id, label, primary,
-              run:() => { if (current()) onAction(id); }
-            }))
+            persist:payload.persist, group:payload.group, actions
           });
           notices.add(id);
           return id;
@@ -197,7 +200,12 @@ function createModuleBackgrounds(host, legacy) {
   }
   return {
     sync,
-    refresh:() => { for (const {instance} of active.values()) instance?.refresh(host.props()); },
+    refresh() {
+      for (const {instance} of active.values()) {
+        instance?.refreshStatus?.();
+        instance?.refresh(host.props());
+      }
+    },
     written(row, operation, value) {
       const owner = active.get(row.id);
       if (owner?.key === modulePanelKey(row)) {

@@ -53,6 +53,7 @@ registerUiCopy({
   'login.mode_subscription':['当前 Codex 已登录订阅账号。','Codex is signed in to a subscription.'],
   'login.mode_unavailable':['无法读取当前 Codex 登录信息。','The current Codex login could not be read.'],
   'login.sign_in':['登录订阅账号','Sign in to a subscription'],
+  'login.continue_waiting':['继续等待','Continue waiting'],
   'login.remove_key':['取消本地 Key','Remove local key'],
   'login.remove_confirm':['取消本地 Key 并恢复原生连接？EMP 会继续运行；请在完成后重启 Codex Runtime。','Remove the local key and restore the native connection? EMP will keep running. Restart Codex Runtime afterward.'],
   'login.removed':['本地 Key 已取消，原生连接已恢复。请重启 Codex Runtime。','Local key removed and native connection restored. Restart Codex Runtime.'],

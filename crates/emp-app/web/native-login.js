@@ -57,7 +57,7 @@ function createNativeLogin({getState,onImported}) {
     openModal(tr('login.subscription'),`<div id="native_login">${description}${methods}<div class="form-actions"><button type="button" data-native-login-start>${tr('login.sign_in')}</button>${!importing&&mode==='local_key'?`<button type="button" class="danger" data-native-key-remove>${tr('login.remove_key')}</button>`:''}</div><div id="native_login_progress" role="status" aria-live="polite"></div></div>`,'',null,null,{back});
     const owner={node:$('native_login'),done};view=owner;
     function selectDestination() {
-      owner.importing=$('device_login_target').querySelector(':checked').value==='other';owner.signature=null;owner.loginStarted=false;
+      owner.importing=$('device_login_target').querySelector(':checked').value==='other';owner.signature=null;owner.attemptId=null;
       $('device_account_fields').hidden=!owner.importing;
       const remove=owner.node.querySelector('[data-native-key-remove]');if(remove)remove.hidden=owner.importing;
       {const hint=$('device_login_help'),text=tr(owner.importing?'login.other_help':'login.native_help');hint.dataset.shadowHelp=text;hint.setAttribute('aria-label',text);}
@@ -89,19 +89,20 @@ function createNativeLogin({getState,onImported}) {
       const result=await api((owner.importing?'/api/accounts/login/':'/api/native/login/')+operation,{method:'POST',body:JSON.stringify(operation==='start'?{method:method.querySelector(':checked').value,...(owner.importing?{name:name.value.trim()}:{})}:{})});
       if(!active(owner)||owner.request!==request)return;
       const pending=['starting','pending'].includes(result.status);
-      const completed=result.status==='completed'&&(operation==='start'||owner.loginStarted);
-      owner.loginStarted=pending;
+      if(operation==='start'&&result.started)owner.attemptId=result.attempt_id;
+      const owned=result.attempt_id!=null&&owner.attemptId===result.attempt_id;
+      const completed=result.status==='completed'&&owned;
       button.disabled=pending;destination.disabled=pending;
       method.disabled=pending;
       if(remove)remove.disabled=pending;
       if(name)name.disabled=pending;
       if(pending)timer=setTimeout(()=>run(owner,'status'),1000);
-      if(result.status==='completed'&&!completed)return;
-      const signature=JSON.stringify([result.status,result.user_code,result.verification_url,result.code]);
+      const signature=JSON.stringify([result.status,result.attempt_id,owned,result.user_code,result.verification_url,result.code]);
       if(owner.signature===signature)return;
       owner.signature=signature;
       const box=$('native_login_progress');
       box.replaceChildren();
+      if(result.status==='completed'&&!completed)return;
       if(result.status==='pending') {
         box.innerHTML=`${result.method==='browser'?`<p>${tr('login.browser_help')}</p>`:`<p>${tr('login.enter_code')}</p><p><strong class="device-code">${esc(result.user_code)}</strong> <button type="button" class="secondary" data-login-copy aria-label="${esc(tr('login.copy_code'))}">${uiIcon('copy')}</button></p>`}<p><a target="_blank" rel="noopener noreferrer" href="${esc(result.verification_url)}">${tr('login.open_page')}</a></p><p class="muted">${tr('login.expires',{time:new Date(result.expires_at*1000).toLocaleTimeString()})}</p><button type="button" class="secondary" data-login-cancel>${tr('login.cancel')}</button>`;
         box.querySelector('[data-login-copy]')?.addEventListener('click',()=>navigator.clipboard.writeText(result.user_code).catch(error=>notice(error.message,true)));
@@ -109,6 +110,12 @@ function createNativeLogin({getState,onImported}) {
         box.innerHTML=`<p>${tr('login.starting')}</p><button type="button" class="secondary" data-login-cancel>${tr('login.cancel')}</button>`;
       } else if(result.status==='failed') box.textContent=tr('login.'+result.code);
       else if(result.status!=='idle') box.textContent=tr('login.'+(result.status==='completed'?(owner.importing?'import_completed':result.integration_updated===false?'credential_integration_failed':'completed'):result.status));
+      if(pending&&!owned){
+        const resume=document.createElement('button');
+        resume.type='button';resume.className='secondary';resume.textContent=tr('login.continue_waiting');
+        resume.onclick=()=>{owner.attemptId=result.attempt_id;void run(owner,'status');};
+        box.append(resume);
+      }
       box.querySelector('[data-login-cancel]')?.addEventListener('click',()=>run(owner,'cancel'));
       if(completed){
         if(owner.importing)await onImported();

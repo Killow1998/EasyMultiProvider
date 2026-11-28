@@ -172,7 +172,11 @@ export const test = base.extend({
     }
     finally { await second.stop(); }
   },
-  teamServer: async ({ moduleRelease, upstream }, use, testInfo) => {
+  teamServer: teamServerFixture,
+  otherTeamServer: teamServerFixture,
+});
+
+async function teamServerFixture({moduleRelease, upstream}, use, testInfo) {
     const root = await mkdtemp(join(tmpdir(), 'emp-web-team-'));
     const environment = isolatedEnvironment(root);
     await mkdir(environment.HOME, { mode: 0o700 });
@@ -242,7 +246,6 @@ export const test = base.extend({
         }
       } finally { await rm(root, { recursive: true, force: true }); }
     }
-  },
-});
+}
 
 export { expect };

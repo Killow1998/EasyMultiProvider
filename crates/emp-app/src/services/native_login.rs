@@ -12,7 +12,7 @@ pub(super) mod retained;
 pub(crate) use retained::Selection as RetainedSelection;
 
 #[derive(Default)]
-pub(crate) struct LoginSession(Mutex<LoginState>);
+pub(crate) struct LoginSession(Mutex<(Option<String>, LoginState)>);
 #[derive(Default)]
 enum LoginState {
     #[default]
@@ -99,7 +99,8 @@ pub(crate) fn execute(
     } else {
         &state.backend.native_login
     };
-    let mut login = session.0.lock().map_err(|_| "login_busy")?;
+    let (attempt_id, login) = &mut *session.0.lock().map_err(|_| "login_busy")?;
+    let mut started = false;
     match operation.command {
         LoginCommand::UseCredentials(_) | LoginCommand::UseLocalKey(_)
             if matches!(*login, LoginState::Pending(_)) =>
@@ -108,15 +109,18 @@ pub(crate) fn execute(
         }
         LoginCommand::UseCredentials(source) => {
             let result = credentials::switch(state, source?)?;
+            *attempt_id = None;
             *login = LoginState::Idle;
             return Ok(result);
         }
         LoginCommand::UseLocalKey(action) => {
             let result = credentials::use_local_key(state, action?)?;
+            *attempt_id = None;
             *login = LoginState::Idle;
             return Ok(result);
         }
         LoginCommand::Start(start) if !matches!(*login, LoginState::Pending(_)) => {
+            let id = crate::util::random_hex(16).map_err(|_| "login_engine_start_failed")?;
             let LoginStart {
                 method,
                 account_name,
@@ -144,6 +148,8 @@ pub(crate) fn execute(
                 );
                 code
             })?;
+            *attempt_id = Some(id);
+            started = true;
             *login = LoginState::Pending(Pending {
                 helper,
                 expected,
@@ -201,13 +207,20 @@ pub(crate) fn execute(
             };
         }
     }
-    Ok(match &*login {
+    let mut receipt = match &*login {
         LoginState::Idle => json!({"status":"idle"}),
         LoginState::Pending(pending) => pending.helper.snapshot(),
         LoginState::Completed(value) => value.clone(),
         LoginState::Failed(code) => json!({"status":"failed","code":code}),
         LoginState::Cancelled => json!({"status":"cancelled"}),
-    })
+    };
+    if let Some(id) = attempt_id {
+        receipt["attempt_id"] = json!(id);
+    }
+    if started {
+        receipt["started"] = json!(true);
+    }
+    Ok(receipt)
 }
 
 impl LoginStart {
@@ -312,11 +325,17 @@ mod tests {
             ))
             .unwrap();
         assert!(emp_state::same_account_auth(&retained, &original));
-        execute(
+        let started = execute(
             &server.state,
             LoginOperation::parse("start", &json!({"name":"EMP login"}), importing),
         )
         .unwrap();
+        assert_eq!(started["started"], true);
+        assert!(
+            started["attempt_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
         let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
         loop {
             let status = execute(
@@ -324,6 +343,7 @@ mod tests {
                 LoginOperation::parse("status", &json!({}), importing),
             )
             .unwrap();
+            assert_eq!(status["attempt_id"], started["attempt_id"]);
             if status["status"] == "completed" {
                 deadline.accept((), "device login completion").unwrap();
                 assert_eq!(status["restart_required"], !importing);

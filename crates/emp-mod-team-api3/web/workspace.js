@@ -742,8 +742,9 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
           const mode = modePicker.value;
           modePicker.disabled = true;
           try {
-            if (mode === 'weekly_usd' && !list.weekly_reset) await weeklyResetDefault(writeForGeneration);
-            await writeForGeneration('weekly_budget',{action:'mode',mode});
+            const save = (command, data) => writeForGeneration(command, {...data,scope:list.budget_scope});
+            if (mode === 'weekly_usd' && !list.weekly_reset) await weeklyResetDefault(save);
+            await save('weekly_budget',{action:'mode',mode});
             if (panel.isConnected) reopen();
           } catch (error) {
             modePicker.value = list.budget_mode;
@@ -1076,7 +1077,9 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
     stopInvite();
   }
 
-  return {load, stopView, approvals:options => membersView?.(options), dispose() {
+  return {load, stopView, approvals:options => membersView?.(options), removeApproval(id) {
+    element('team_manage')?.querySelector(`[data-team-member="${CSS.escape(id)}"] .team-pending-actions`)?.remove();
+  }, dispose() {
     stopView();
     membersView = null;
   }};

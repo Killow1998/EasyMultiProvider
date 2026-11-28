@@ -1,6 +1,6 @@
 [package]
 name = "emp-mod-team-api3"
-version = "0.1.2"
+version = "0.1.3"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -20,5 +20,6 @@ emp-transport = { path = "../emp-transport" }
 if-addrs = "=0.15.0"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10.9"
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 url = "2.5.7"

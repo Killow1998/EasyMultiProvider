@@ -40,7 +40,8 @@ function management(context, kind, name, data, signal) {
 
 let background, pendingAccount;
 
-const identityLost = error => error.status === 401 || error.payload?.error?.code === 'workspace_authentication_required';
+const identityLost = error => !error.session && (error.status === 401 || error.payload?.error?.code === 'workspace_authentication_required');
+const membership = ({base, identity}) => JSON.stringify([base, identity?.workspace.id, identity?.member.id]);
 
 export function mount(root, context) {
   const generation = background;
@@ -65,14 +66,10 @@ export function mount(root, context) {
   };
   const read = async (name, data, signal = reads.signal) => {
     const statusRead = name === 'status' || name === 'refresh_status';
-    try {
-      const value = await management(context, 'management.read', name, data, signal);
-      if (statusRead) generation.setStatus(value);
-      return value;
-    } catch (error) {
-      if (statusRead && !signal.aborted && !context.signal.aborted && identityLost(error)) generation.setStatus({joined:false});
-      throw error;
-    }
+    const request = management(context, 'management.read', name, data, signal);
+    const value = await (statusRead || name === 'list_members' ? generation.checkIdentity(request, signal) : request);
+    if (statusRead) generation.setStatus(value);
+    return value;
   };
   const write = async (name, data) => {
     const signal = reads.signal;
@@ -109,7 +106,7 @@ export function mount(root, context) {
       refreshView();
     }
   });
-  const approvals = {read, update:workspace.approvals};
+  const approvals = {read, update:workspace.approvals, removeApproval:workspace.removeApproval};
   root.addEventListener('emp-panel-submit', event => {
     event.detail.waitUntil(submit());
   }, {signal:context.signal});
@@ -138,6 +135,7 @@ export function mount(root, context) {
 
 export function startBackground(context, initialProps) {
   let current = {joined:false}, front, timer, polling, statusRead, statusKnown = false;
+  let session = 0;
   const tr = translator(initialProps);
   const approvals = new Map(), resolved = new Map();
   const read = (name, data, signal) => management(context, 'management.read', name, data, signal);
@@ -145,6 +143,17 @@ export function startBackground(context, initialProps) {
   const notify = (kind, data) => context.request('notification.' + kind, data);
   const canApprove = () => current.joined && ['team_admin','vps_admin'].includes(current.identity?.member?.role);
   const recentlyAnswered = id => Date.now() - (resolved.get(id) || 0) < 30000;
+  async function checkIdentity(request, signal = context.signal) {
+    const requestedIn = session;
+    try {
+      return await request;
+    } catch (error) {
+      if (!context.signal.aborted && !signal.aborted && requestedIn === session && identityLost(error)) {
+        setStatus({joined:false});
+      }
+      throw error;
+    }
+  }
   function withdraw(memberId) {
     const approval = approvals.get(memberId);
     approvals.delete(memberId);
@@ -152,12 +161,14 @@ export function startBackground(context, initialProps) {
   }
   function answered(memberId) {
     resolved.set(memberId, Date.now());
+    front?.removeApproval(memberId);
     withdraw(memberId);
   }
   async function approveMember(id, approve) {
     const data = approve ? {id, role:'member', publish:false, sync:true, enabled:true} : {id};
-    await write(approve ? 'member_access' : 'reject_member', data);
-    answered(id);
+    const requestedIn = session;
+    await checkIdentity(write(approve ? 'member_access' : 'reject_member', data));
+    if (requestedIn === session) answered(id);
   }
   function reschedule() {
     clearTimeout(timer);
@@ -176,7 +187,8 @@ export function startBackground(context, initialProps) {
     if (signal.aborted) return;
     try {
       if (!document.hidden) {
-        const {members} = await (front?.read || read)('list_members', {}, signal);
+        const {members} = await (front ? front.read('list_members', {}, signal)
+          : checkIdentity(read('list_members', {}, signal), signal));
         if (signal.aborted) return;
         const waiting = members.filter(member => member.pending && member.can_manage !== false && !recentlyAnswered(member.id));
         for (const id of resolved.keys()) if (!recentlyAnswered(id)) resolved.delete(id);
@@ -228,7 +240,8 @@ export function startBackground(context, initialProps) {
       await notify('show',{message:teamFailure(tr,error), error:true}).catch(() => {});
     }
   }
-  function setStatus(status) {
+  function setStatus(status, sessionChanged = false) {
+    if (sessionChanged || membership(status) !== membership(current)) session++;
     current = status;
     statusKnown = true;
     if (status.joined) pendingAccount = undefined;
@@ -240,11 +253,9 @@ export function startBackground(context, initialProps) {
   }
   function refreshStatus() {
     if (statusKnown || statusRead) return;
-    statusRead = read('status').then(status => {
+    statusRead = checkIdentity(read('status')).then(status => {
       if (!statusKnown) setStatus(status);
-    }).catch(error => {
-      if (!statusKnown && !context.signal.aborted && identityLost(error)) setStatus({joined:false});
-    }).finally(() => { statusRead = undefined; });
+    }).catch(() => {}).finally(() => { statusRead = undefined; });
   }
   async function refresh(props) {
     try {
@@ -261,11 +272,11 @@ export function startBackground(context, initialProps) {
   background = {
     attach(owner) { front = owner; reschedule(); },
     detach(owner) { if (front === owner) { front = null; reschedule(); } },
-    approveMember, recentlyAnswered, setStatus, write, refreshStatus,
+    approveMember, recentlyAnswered, checkIdentity, setStatus, write, refreshStatus,
     action:action => void decide(action),
     refresh,
     written(operation, value) {
-      if (['team.login','team.logout','team.handover'].includes(operation)) setStatus(value);
+      if (['team.login','team.logout','team.handover'].includes(operation)) setStatus(value, true);
     },
     dispose() { clearTimeout(timer); polling?.abort(); pendingAccount = background = undefined; }
   };

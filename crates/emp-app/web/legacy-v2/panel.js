@@ -40,11 +40,12 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
   function startBackground(row) {
     const session = workspace = {
       key:modulePanelKey(row), reads:new AbortController(), backgroundReads:new AbortController(),
-      resetReads() { this.reads.abort(); this.reads = new AbortController(); }
+      resetReads() { this.reads.abort(); this.reads = new AbortController(); },
+      resetBudgetReads() { this.backgroundReads.abort(); this.backgroundReads = new AbortController(); }
     };
     const live = () => workspace === session && current(row);
     const answered = new Map();
-    const refreshStatus = () => {
+    const refreshStatus = session.refreshStatus = () => {
       if (session.statusKnown || session.statusRead) return;
       session.statusRead = session.panel.refresh().catch(() => {}).finally(() => { session.statusRead = null; });
     };
@@ -72,9 +73,13 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
         const signal = session.reads.signal, owner = session.owner;
         const deliver = () => live() && (read ? !signal.aborted : approval || session.owner === owner);
         api(path, read ? {...options, signal} : options).then(async value => {
-          if (operation === 'status' && deliver()) session.statusKnown = true;
+          if (operation === 'status' && deliver()) {
+            session.statusKnown = true;
+            if (!value.joined) session.resetBudgetReads();
+          }
           if (approval && live()) answered.set(JSON.parse(options.body).id, Date.now() + 30000);
           if (live() && (operation === 'logout' || operation === 'handover')) {
+            session.resetBudgetReads();
             session.resetReads();
             session.panel.dispose();
             present({});
@@ -93,7 +98,12 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
             session.resetReads();
             void session.panel.refresh().catch(() => {});
           }
-        }).catch(error => { if (deliver() || operation === 'status') reject(error); });
+        }).catch(error => {
+          if (deliver() && !error.session && (error.status === 401 || error.payload?.error?.code === 'workspace_authentication_required')) {
+            session.resetBudgetReads();
+          }
+          if (deliver() || operation === 'status') reject(error);
+        });
       });
       session.panel = factory({api:ownedApi, openModal:(...args) => {
         if (live() && session.owner?.isConnected) {
@@ -125,7 +135,7 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
         session.resetReads();
         session.panel.stopInvite();
         if (session.statusKnown) session.panel.watch();
-        else refreshStatus();
+        else session.refreshStatus();
       };
       await session.panel.refresh();
       if (owner.isConnected && current(row)) {

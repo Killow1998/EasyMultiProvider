@@ -68,12 +68,15 @@ function createNotifications({$, tr, getLanguage}) {
   const top = () => stickies.at(-1) || null;
   const showingSticky = () => stickies.some(item => item.id === currentId);
   const STACK_LIMIT = 3;
+  const actionAttributes = ['data-lan-copy','data-lan-decline','data-lan-approve','data-island-member-approve','data-island-member-decline'];
   const actionButtons = item => (item.actions || []).map(action => {
     const button = document.createElement('button');
     button.type = 'button'; button.textContent = action.label;
     button.className = action.primary ? 'notification-action primary' : 'notification-action';
     if (action.id !== undefined) button.dataset.notificationAction = action.id;
-    for (const [name,value] of Object.entries(action.attributes || {})) button.setAttribute(name, value);
+    if (action.attributes) for (const name of actionAttributes) {
+      if (Object.hasOwn(action.attributes, name)) button.setAttribute(name, action.attributes[name]);
+    }
     button.onclick = () => {
       if (item.persist ? stickies.includes(item) : currentId === item.id) action.run?.();
     };
