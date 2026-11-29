@@ -463,8 +463,8 @@ pub(crate) fn refresh_subscription(
                 source.generation,
                 Instant::now(),
             );
-            let published = receipt.step("publish_catalog", || publish_after_commit(state));
-            receipt.check("catalog_published", Some(matches!(published, Ok(Some(_)))));
+            let published = receipt.step("publish_catalog", || retry_catalog_publication(state));
+            receipt.check("catalog_published", Some(published.is_ok()));
             Ok(
                 json!({"models":emp_codex::management_views::subscription_model_options(&persisted, false)}),
             )

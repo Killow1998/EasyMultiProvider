@@ -69,9 +69,11 @@ pub(crate) fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Re
         let adopted = with_local_auth(state, |_, image_mcp| {
             let dynamic = native_subscription_headers(&state.backend.codex.auth_path).is_some();
             migrate = is_previous_loopback_url(previous_base, base_url)
-                || dynamic
-                    && (previous_catalog.present
-                        || previous_sideband.value.as_deref() != Some(base_url));
+                || if dynamic {
+                    previous_catalog.present || previous_sideband.value.as_deref() != Some(base_url)
+                } else {
+                    !previous_catalog.present
+                };
             let unavailable = |_| EnableError::Unavailable(409);
             if migrate {
                 let restored = manager.restore().map_err(unavailable)?;
@@ -80,14 +82,18 @@ pub(crate) fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Re
                 }
             }
             if migrate || image_mcp.is_some() || lease.fields[IMAGE_MCP_FIELD].applied.present {
-                let catalog = (!dynamic)
-                    .then_some(previous_catalog.value.as_deref())
-                    .flatten();
+                let catalog = (!dynamic).then(|| {
+                    previous_catalog
+                        .value
+                        .as_deref()
+                        .unwrap_or(&catalog.to_string_lossy())
+                        .to_owned()
+                });
                 let sideband = (dynamic
                     || is_previous_loopback_url(previous_sideband.value.as_deref(), base_url))
                 .then_some(base_url);
                 manager
-                    .enable_with_options(base_url, catalog, true, sideband, image_mcp)
+                    .enable_with_options(base_url, catalog.as_deref(), true, sideband, image_mcp)
                     .map_err(unavailable)
             } else {
                 Ok(result.clone())

@@ -1566,6 +1566,12 @@ fn subscription_refresh_returns_saved_models_while_publication_retries() {
         }),
         "{events:?}"
     );
+    assert!(
+        events.iter().any(|event| {
+            event["event"] == "catalog_publication" && event["fields"]["success"] == false
+        }),
+        "the attempted publication keeps its own journal event: {events:?}"
+    );
 
     let state = server.state.clone();
     let worker_state = state.clone();

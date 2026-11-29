@@ -99,13 +99,16 @@ pub(crate) fn with_local_auth(
 ) -> Result<IntegrationResult, EnableError> {
     use emp_codex::configuration::local_auth;
     let auth_path = &state.backend.codex.auth_path;
+    let signed_out = local_auth::read(auth_path)
+        .map_err(|_| EnableError::Unavailable(409))?
+        .is_none();
     let created = local_auth::ensure(auth_path, &state.backend.gateway_key)
         .map_err(|_| EnableError::Unavailable(409))?;
     let result = local_auth::read(auth_path)
         .map_err(|_| EnableError::Unavailable(409))
         .and_then(|auth| auth.ok_or(EnableError::Unavailable(409)))
         .and_then(|auth| apply(created, image_mcp_config(state, &auth)?.as_ref()));
-    if created && !result.as_ref().is_ok_and(|result| result.ok()) {
+    if created && signed_out && !result.as_ref().is_ok_and(|result| result.ok()) {
         local_auth::restore(auth_path).map_err(|_| EnableError::Unavailable(409))?;
     }
     result

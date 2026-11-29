@@ -154,15 +154,62 @@ fn loopback_upgrade_preserves_foreign_listener_and_external_edits() {
 
 #[test]
 fn startup_recovers_missing_local_auth_with_the_managed_image_mcp() {
-    startup_recovers_managed_image_mcp(false);
+    startup_recovers_managed_image_mcp(false, false);
 }
 
 #[test]
 fn startup_upgrades_legacy_local_auth_with_the_managed_image_mcp() {
-    startup_recovers_managed_image_mcp(true);
+    startup_recovers_managed_image_mcp(true, false);
 }
 
-fn startup_recovers_managed_image_mcp(legacy: bool) {
+#[test]
+fn startup_moves_a_subscription_lease_to_the_static_catalog_after_recreating_local_auth() {
+    startup_recovers_managed_image_mcp(false, true);
+}
+
+#[test]
+fn failed_takeover_keeps_an_upgraded_legacy_local_auth() {
+    use crate::services::integration::enable::{EnableError, with_local_auth};
+    use emp_codex::configuration::local_auth;
+    let directory = emp_test_support::fixture_dir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let config = root.join("config.json");
+    std::fs::write(&config, br#"{"auto_enable_on_start":false}"#).unwrap();
+    let codex = root.join("codex");
+    std::fs::create_dir(&codex).unwrap();
+    let auth = codex.join("auth.json");
+    let server = ServerHandle::start_with_config_options(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        0,
+        &config,
+        "missing-test-codex",
+        auth.clone(),
+    )
+    .unwrap();
+    let key = server.state.backend.gateway_key.clone();
+    emp_state::atomic_write_private_state(
+        &auth,
+        &serde_json::to_vec(&serde_json::json!({
+            "OPENAI_API_KEY":key,"emp_local_connection":true
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let failed = with_local_auth(&server.state, |created, _| {
+        assert!(created, "legacy file is upgraded in place");
+        Err(EnableError::Unavailable(409))
+    });
+    assert!(failed.is_err());
+    let kept = local_auth::read(&auth)
+        .unwrap()
+        .expect("upgraded credential kept");
+    assert_eq!(kept["auth_mode"], "apikey");
+    assert_eq!(kept["OPENAI_API_KEY"], key.as_str());
+    server.shutdown().unwrap();
+}
+
+fn startup_recovers_managed_image_mcp(legacy: bool, subscription_lease: bool) {
     use emp_codex::configuration::{IMAGE_MCP_FIELD, ImageMcpConfig, local_auth};
     let directory = emp_test_support::fixture_dir().unwrap();
     let root = directory.path().canonicalize().unwrap();
@@ -194,7 +241,13 @@ fn startup_recovers_managed_image_mcp(legacy: bool) {
     };
     assert!(
         manager
-            .enable_with_options(&state.base_url, catalog.to_str(), true, None, Some(&images),)
+            .enable_with_options(
+                &state.base_url,
+                (!subscription_lease).then(|| catalog.to_str().unwrap()),
+                true,
+                subscription_lease.then_some(state.base_url.as_str()),
+                Some(&images),
+            )
             .unwrap()
             .ok()
     );
