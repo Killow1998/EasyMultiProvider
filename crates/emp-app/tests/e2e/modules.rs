@@ -1,5 +1,3 @@
-#[cfg(target_os = "linux")]
-use crate::support::modules::poll_until;
 use crate::support::modules::{BuiltModule, Fault, IDS, ModuleEmp, ModuleRelease, eventually};
 use crate::support::{
     Emp, NATIVE_TOKEN, Response, Upstream, UpstreamRequest, Workspace, http, write_file,
@@ -14,7 +12,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
 #[cfg(target_os = "linux")]
-use std::{path::Path, thread, time::Instant};
+use std::{path::Path, process::Command, thread};
 
 const OLD_DEVICE_KEY: &str = "old-device-key";
 
@@ -453,6 +451,36 @@ fn m01_k2_normal_start_requires_install_and_restores_installed_modules_with_or_w
 }
 
 #[cfg(target_os = "linux")]
+fn spawn_bundled_upgrade(
+    workspace: &Workspace,
+    command: Command,
+    job: &Path,
+    version: &str,
+    nonce: &str,
+) -> ModuleEmp {
+    thread::scope(|scope| {
+        let (emp, receipt) = ModuleEmp::spawn_with(workspace, command, || {
+            let deadline = Deadline::after(UPDATE_READY_WAIT.into());
+            scope.spawn(move || {
+                let ready = job.join("ready.json");
+                let expected = json!({"version":version,"nonce":nonce});
+                eventually(
+                    &deadline,
+                    "candidate Core did not acknowledge the update",
+                    || {
+                        let value: Value = serde_json::from_slice(&fs::read(&ready).ok()?).ok()?;
+                        (value == expected).then_some(())
+                    },
+                );
+                fs::write(job.join("success"), []).unwrap();
+            })
+        });
+        receipt.join().expect("confirm candidate Core startup");
+        emp
+    })
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs embedded transition payloads and current and next Team builds; run cargo xtask module-e2e"]
 fn m01_k2_bundled_update_restores_configured_or_enabled_modules() {
@@ -500,9 +528,20 @@ fn m01_k2_bundled_update_restores_configured_or_enabled_modules() {
         json!({"enabled":enabled, "versions":{"0.14.2":"0".repeat(64)},
             "previous":{"version":"0.14.1", "digest":"1".repeat(64)}})
     };
-    let cases = cases
+    let decision = &modules[0];
+    let enable_without_package_change = (
+        &["decision_api"][..],
+        &["decision"][..],
+        json!({"decision":{"enabled":false,"versions":{(version):decision.digest},
+            "artifact":{"digest":decision.digest,"version":decision.version}}}),
+        false,
+        TeamStart::Absent,
+    );
+    let configured_cases = cases
         .iter()
-        .map(|&(settings, expected)| (settings, expected, json!({}), false, TeamStart::Absent))
+        .map(|&(settings, expected)| (settings, expected, json!({}), false, TeamStart::Absent));
+    let cases = std::iter::once(enable_without_package_change)
+        .chain(configured_cases)
         .chain([
             (
                 &["aggregate"][..],
@@ -580,27 +619,7 @@ fn m01_k2_bundled_update_restores_configured_or_enabled_modules() {
         let mut command = workspace.command_for(&executable);
         command.args(&args).env("EMP_UPDATE_READY", &ready);
         release.configure_command(&mut command);
-        let expected_receipt = json!({"version":version,"nonce":nonce});
-        let receipt_context = "candidate Core did not acknowledge the update";
-        let emp = thread::scope(|scope| {
-            let (emp, receipt) = ModuleEmp::spawn_with(&workspace, command, || {
-                let started_at = Instant::now();
-                scope.spawn(move || {
-                    let deadline = Deadline::starting_at(started_at, UPDATE_READY_WAIT.into());
-                    let observed_at = poll_until(&deadline, receipt_context, || {
-                        let receipt: Value =
-                            serde_json::from_slice(&fs::read(&ready).ok()?).ok()?;
-                        (receipt == expected_receipt).then(Instant::now)
-                    });
-                    assert!(
-                        observed_at.duration_since(started_at) < UPDATE_READY_WAIT.get(),
-                        "{receipt_context}"
-                    );
-                })
-            });
-            receipt.join().expect(receipt_context);
-            emp
-        });
+        let emp = spawn_bundled_upgrade(&workspace, command, &job, version, &nonce);
 
         let registry_bytes = fs::read(&registry_path).unwrap();
         let registry: Value = serde_json::from_slice(&registry_bytes).unwrap();
@@ -1779,12 +1798,7 @@ fn bundled_upgrade_preserves_every_legacy_field_in_a_dual_gateway_record() {
     let ready = job.join("ready.json");
     let mut command = workspace.command_for(&executable);
     command.args(&args).env("EMP_UPDATE_READY", &ready);
-    let emp = ModuleEmp::spawn(&workspace, command);
-    let receipt = Deadline::after(UPDATE_READY_WAIT.into());
-    poll_until(&receipt, "dual Gateway packaged update receipt", || {
-        let value: Value = serde_json::from_slice(&fs::read(&ready).ok()?).ok()?;
-        (value == json!({"version":version,"nonce":nonce})).then_some(())
-    });
+    let emp = spawn_bundled_upgrade(&workspace, command, &job, version, nonce);
     emp.active(&selected);
     let after = fs::read_to_string(&path).unwrap();
     for field in ["artifact", "previous", "versions", "module_versions"] {

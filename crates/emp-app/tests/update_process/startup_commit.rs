@@ -547,3 +547,69 @@ fn original_v0143_plan_waits_for_success_before_saving_bundled_gateway() {
         200
     );
 }
+
+#[test]
+#[ignore = "requires a Core build with EMP_TRANSITION_MANIFEST"]
+fn legacy_plan_persists_empty_install_table_after_success() {
+    let workspace = Workspace::new();
+    workspace.write_config(json!({}));
+    let fixture = UpdateFixture::new(workspace);
+    let settings = fixture.modules.join("modules.json");
+    let _core = fixture.start_candidate();
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+    fixture.validated_ready(&deadline);
+    assert!(!settings.exists());
+    fs::write(fixture.job.join("success"), []).unwrap();
+    eventually(&deadline, "confirmed update cleans up its job", || {
+        (!fixture.job.exists()).then_some(())
+    });
+    assert_eq!(
+        fs::read_to_string(settings).expect("saved empty install table"),
+        "{}"
+    );
+}
+
+#[test]
+fn planned_update_recovers_unlisted_gateway_from_api2_after_success() {
+    let workspace = Workspace::new();
+    workspace.write_config(json!({}));
+    write_file(
+        &workspace.root.join("state/gateway-clients.json"),
+        &json!([{"id":"device","name":"Fixture device","created_at":1.0,
+            "digest":format!("{:x}", Sha256::digest(DEVICE_KEY))}])
+        .to_string(),
+    );
+    let mut fixture = UpdateFixture::new(workspace);
+    let gateway = fixture.stage("gateway", false);
+    fixture.required.clear();
+    fixture.stage("aggregate", false);
+    let settings = fixture.modules.join("modules.json");
+    let before = json!({"gateway":{"enabled":true,"versions":{},"artifact":gateway,
+        "by_host_api":{"3":{"artifact":{"version":"3.0.0","digest":"0".repeat(64)}}}}});
+    write_file(&settings, &before.to_string());
+    let _core = fixture.start_candidate();
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+    fixture.validated_ready(&deadline);
+    let session = fixture.session();
+    let clients = || {
+        request(
+            fixture.port,
+            "GET",
+            "/api/gateway/clients",
+            Some(&session),
+            None,
+        )
+    };
+    assert_eq!(status(&clients()), 404);
+    assert_eq!(fs::read_to_string(&settings).unwrap(), before.to_string());
+    fs::write(fixture.job.join("success"), []).unwrap();
+    let response = eventually(
+        &deadline,
+        "unlisted Gateway publishes after success",
+        || {
+            let response = clients();
+            (status(&response) == 200).then_some(response)
+        },
+    );
+    assert_eq!(body_json(&response)["clients"][0]["id"], "device");
+}

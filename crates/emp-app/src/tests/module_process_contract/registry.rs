@@ -1194,7 +1194,11 @@ fn api3_previous_is_available_after_disable_in_both_startup_modes() {
             let modules = server.state.backend.modules.clone();
             *modules.registry.saved.lock().unwrap() = serde_json::from_value(installs).unwrap();
             tokio::task::spawn_blocking(move || {
-                modules.recover(crate::services::modules::Startup::PreparedUpdate)
+                modules.recover_startup(
+                    crate::services::modules::Startup::PreparedUpdate,
+                    None,
+                    || Ok(()),
+                )
             })
             .await
             .unwrap()
@@ -1835,7 +1839,7 @@ fn prepared_update_validates_gateway_artifact_even_with_corrupt_credentials() {
                 None,
             )
         })
-        .and_then(|modules| modules.recover(Startup::PreparedUpdate));
+        .and_then(|modules| modules.recover_startup(Startup::PreparedUpdate, None, || Ok(())));
     assert_eq!(
         opened
             .expect_err("invalid selected Gateway artifact")
@@ -1879,7 +1883,7 @@ fn prepared_update_checks_required_gateway_handshake_before_private_state() {
         .unwrap();
     assert_eq!(
         opened
-            .recover(Startup::PreparedUpdate)
+            .recover_startup(Startup::PreparedUpdate, None, || Ok(()))
             .unwrap_err()
             .to_string(),
         "invalid_module_handshake"
@@ -1914,7 +1918,7 @@ fn prepared_update_propagates_aero_database_io_failure() {
             None,
         )
         .unwrap();
-    let recovered = modules.recover(Startup::PreparedUpdate);
+    let recovered = modules.recover_startup(Startup::PreparedUpdate, None, || Ok(()));
     assert_eq!(
         recovered.unwrap_err().to_string(),
         "aero_runtime_unavailable"
@@ -1968,7 +1972,7 @@ fn prepared_update_propagates_api3_aero_storage_failure() {
         .unwrap();
     assert_eq!(
         modules
-            .recover(Startup::PreparedUpdate)
+            .recover_startup(Startup::PreparedUpdate, None, || Ok(()))
             .unwrap_err()
             .to_string(),
         "aero_runtime_unavailable"
@@ -2064,7 +2068,7 @@ fn prepared_update_rejects_team_history_io_failure() {
             let modules = &server.state.backend.modules;
             assert_eq!(
                 modules
-                    .recover(Startup::PreparedUpdate)
+                    .recover_startup(Startup::PreparedUpdate, None, || Ok(()))
                     .unwrap_err()
                     .to_string(),
                 "module_start_failed"

@@ -279,23 +279,35 @@ fn update_in(
     let token = session["token"]
         .as_str()
         .ok_or("updated session is unavailable")?;
-    let (status, result) = http(port, "GET", "/api/modules", &[("X-EMP-Session", token)])?;
-    let result: serde_json::Value = serde_json::from_slice(&result).map_err(|e| e.to_string())?;
-    if status != 200
-        || !result["modules"].as_array().is_some_and(|modules| {
-            let active = modules.iter().filter(|row| row["active"] == true);
-            active.clone().count() == installs.len()
-                && installs.iter().all(|(id, install)| {
-                    active.clone().any(|row| {
-                        row["id"] == id.as_str()
-                            && row["active_revision"] == install["artifact"]["digest"]
+    loop {
+        let (status, result) = http(port, "GET", "/api/modules", &[("X-EMP-Session", token)])?;
+        let result: serde_json::Value =
+            serde_json::from_slice(&result).map_err(|e| e.to_string())?;
+        if status == 200
+            && result["modules"].as_array().is_some_and(|modules| {
+                let active = modules.iter().filter(|row| row["active"] == true);
+                active.clone().count() == installs.len()
+                    && installs.iter().all(|(id, install)| {
+                        active.clone().any(|row| {
+                            row["id"] == id.as_str()
+                                && row["active_revision"] == install["artifact"]["digest"]
+                        })
                     })
-                })
-        })
-    {
-        return Err(format!(
-            "updated EMP did not start all packaged modules: {result}"
-        ));
+            })
+        {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "updated EMP did not start all packaged modules: {result}"
+            ));
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "模组状态通过管理接口报告，沿用健康检查的轮询间隔和期限"
+        )]
+        std::thread::sleep(remaining.min(Duration::from_millis(200)));
     }
     if sha256_file(&installed)? != original {
         return Err("installed binary differs from the packaged binary".to_owned());

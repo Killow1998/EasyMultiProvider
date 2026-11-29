@@ -314,8 +314,9 @@ fn failed_update_recovery_does_not_release_team_usage_or_acknowledge_events() {
         *backend.modules.registry.saved.lock().unwrap() = serde_json::from_value(saved).unwrap();
         let aero_gate = tokio::net::TcpListener::from_std(aero_gate).unwrap();
         let modules = backend.modules.clone();
-        let recovering =
-            tokio::task::spawn_blocking(move || modules.recover(Startup::PreparedUpdate));
+        let recovering = tokio::task::spawn_blocking(move || {
+            modules.recover_startup(Startup::PreparedUpdate, None, || Ok(()))
+        });
         let (mut gate, _) = tokio::time::timeout(budget(), aero_gate.accept())
             .await
             .unwrap()

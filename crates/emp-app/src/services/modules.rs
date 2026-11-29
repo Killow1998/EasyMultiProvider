@@ -958,7 +958,7 @@ impl<'a> Probe<'a> {
                 }
                 let path = match packages.verified_path(id, digest) {
                     Ok(path) => path,
-                    Err(error) if deferred || offered.is_some() => {
+                    Err(error) if offered.is_some() => {
                         return Err(StartError::Candidate(error));
                     }
                     Err(error) => {
@@ -1011,7 +1011,7 @@ impl<'a> Probe<'a> {
                         if !deferred {
                             packages.reject_v3(id, &artifact.version, digest);
                         }
-                        if deferred || offered.is_some() {
+                        if offered.is_some() {
                             return Err(StartError::Candidate(error));
                         }
                         candidate_error.get_or_insert(error);
@@ -1120,7 +1120,15 @@ impl<'a> Probe<'a> {
         let aero_preflight =
             self.module == Module::Aero && replacing && next.is_some() && current.is_some();
         if aero_preflight || deferred && next.is_some() {
-            self.check_private_state(true)?;
+            match self.check_private_state(true) {
+                Err(StartError::PrivateState(code)) if deferred && !planned => {
+                    return self.deploy(updated, startup, false, false, pending, move |probe| {
+                        probe.modules.mark_unavailable(probe.module, code);
+                        Ok(())
+                    });
+                }
+                result => result?,
+            }
         }
         self.deploy(updated, startup, replacing, false, pending, move |probe| {
             if let Some(worker) = &next {
@@ -1150,7 +1158,8 @@ impl Modules {
     ) -> Result<bool, AppError> {
         self.recovered.store(false, Ordering::Release);
         let mut requested = Vec::new();
-        if let Some(plan) = receipt.and_then(|receipt| receipt.plan.module_preparation.as_ref()) {
+        let plan = receipt.and_then(|receipt| receipt.plan.module_preparation.as_ref());
+        if let Some(plan) = plan {
             for item in &plan.required {
                 let id = &item.id;
                 let module = Module::ALL.into_iter().find(|module| module.id() == id);
@@ -1163,37 +1172,43 @@ impl Modules {
                 };
                 requested.push((module, Some((item.host_api == 3, artifact))));
             }
-        } else {
-            requested.extend(Module::ALL.map(|module| (module, None)));
         }
+        requested.extend(Module::ALL.into_iter().filter_map(|module| {
+            plan.is_none_or(|plan| {
+                !plan.required.iter().any(|item| item.id == module.id())
+                    && !plan.pending_restore.iter().any(|id| id == module.id())
+            })
+            .then_some((module, None))
+        }));
         let mut pending = Vec::new();
-        let mut changed = self.save_on_recovery;
+        let mut changed = self.save_on_recovery && startup != Startup::PlannedUpdate;
         for (module, offer) in requested {
             let id = module.id();
+            let required = offer.is_some();
+            let startup = if startup == Startup::PlannedUpdate && !required {
+                Startup::Normal
+            } else {
+                startup
+            };
             let probe = self
                 .probe(module)
                 .map_err(|error| io::Error::other(format!("{id}: {error}")))?;
             let mut install = probe.original.clone().unwrap_or_default();
-            install.enabled |= offer.is_some();
+            install.enabled |= required;
             if !install.enabled {
                 continue;
             }
-            let optional = receipt.is_none()
-                || startup == Startup::BundledUpdate
-                    && !install.has_v3()
-                    && install.selected_digest().is_none()
-                    && matches!(module, Module::Team | Module::Aero);
             let mut deployment = None;
             let deferred = receipt.map(|_| &mut deployment);
             match probe.run(Some(install), Some(startup), offer, deferred) {
                 Ok(()) => {}
-                Err(StartError::Candidate(code) | StartError::PrivateState(code)) if optional => {
+                Err(StartError::Candidate(code) | StartError::PrivateState(code)) if !required => {
                     self.registry.clear(module, Some(code));
                 }
                 Err(StartError::Storage(code)) if startup == Startup::Normal => {
                     self.registry.clear(module, Some(code));
                 }
-                Err(error) if receipt.is_some() => {
+                Err(error) if required => {
                     return Err(io::Error::other(format!("{id}: {}", error.into_io())).into());
                 }
                 Err(error) => return Err(error.into_io().into()),
@@ -1224,9 +1239,11 @@ impl Modules {
                     continue;
                 }
                 self.mark_unavailable(probe.module, error.code());
+            } else if changed {
+                changed = self.registry.installs().get(&probe.module) == probe.original.as_ref();
             }
         }
-        self.finish_recovery(Startup::Normal, false)?;
+        self.finish_recovery(Startup::Normal, changed)?;
         Ok(true)
     }
 
@@ -1683,7 +1700,7 @@ mod team_operations {
                 Ok(gateway_fixture(fixture.path())),
                 Some(host),
             )
-            .and_then(|modules| modules.recover(Startup::Normal));
+            .and_then(|modules| modules.recover_startup(Startup::Normal, None, || Ok(())));
         assert!(
             matches!(result, Err(super::AppError::Io(error)) if error.kind() == ErrorKind::InvalidInput)
         );
@@ -1707,7 +1724,9 @@ mod team_operations {
         let modules = Modules::open(root.to_owned())
             .activate(Startup::Normal, &json!({}), Ok(gateway_fixture(root)), None)
             .unwrap();
-        modules.recover(Startup::Normal).unwrap();
+        modules
+            .recover_startup(Startup::Normal, None, || Ok(()))
+            .unwrap();
         assert!(modules.registry.running(Module::Team).runtime.is_some());
         assert!(modules.registry.get("team").is_none());
         assert!(modules.registry.hooks().0.is_empty());
@@ -1732,7 +1751,9 @@ mod team_operations {
         let modules = Modules::open(root.to_owned())
             .activate(Startup::Normal, &json!({}), Ok(gateway_fixture(root)), None)
             .unwrap();
-        modules.recover(Startup::Normal).unwrap();
+        modules
+            .recover_startup(Startup::Normal, None, || Ok(()))
+            .unwrap();
         let updater = UpdateManager::with_endpoints(
             root.join("EMP"),
             Vec::new(),
