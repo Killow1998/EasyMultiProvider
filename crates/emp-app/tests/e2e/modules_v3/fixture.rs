@@ -229,11 +229,12 @@ fn child_process() {
     let control = std::env::var(CONTROL).unwrap().parse().unwrap();
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let mut ready = Socket::connect(control).await.unwrap();
+        let mut ready = if id == "aero" { None } else { Some(Socket::connect(control).await.unwrap()) };
         let aggregate = mode.starts_with("aggregate-");
         let decision = mode.starts_with("decision-");
         let gateway = mode.starts_with("gateway-");
-        let history_backend = mode == "history-backend";
+        let gated_drain = mode == "history-drain-gate";
+        let history_backend = mode == "history-backend" || gated_drain;
         let mut manifest = json!({
             "id":if mode == "wrong-id" { "wrong-id" } else { &id },
             "module_version":VERSION,"host_api":{"major":3,"min_minor":0},
@@ -273,7 +274,7 @@ fn child_process() {
             "manifest":manifest,"data_port":(!aggregate && !decision && !gateway && mode != "control-only").then(|| listener.local_addr().unwrap().port())
         }}).to_string();
         let mut started = json!({"pid":std::process::id(),"initialize":initialize});
-        if id != "aero" {
+        if let Some(ready) = &mut ready {
             ready.write_all(format!("{started}\n").as_bytes()).await.unwrap();
         }
         write!(output, "Content-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
@@ -287,9 +288,12 @@ fn child_process() {
             };
             assert_eq!(activation["method"], AERO_ACTIVATE);
             started["state_dir"] = activation["params"].clone();
-            ready.write_all(format!("{started}\n").as_bytes()).await.unwrap();
+            let mut activated = Socket::connect(control).await.unwrap();
+            activated.write_all(format!("{started}\n").as_bytes()).await.unwrap();
+            ready = Some(activated);
             write_control(&mut output, &activation["id"], Value::Null);
         }
+        let mut ready = ready.unwrap();
         if aggregate || decision || matches!(mode.as_str(), "gateway-gated-http" | "gateway-gated-ws") {
             serve_plans(&mut input, &mut output, &mode, &mut ready).await;
             return;
@@ -316,6 +320,18 @@ fn child_process() {
                     return;
                 }
                 while let Some(request) = read_control(&mut input) {
+                    if request["id"].is_null() {
+                        continue;
+                    }
+                    if gated_drain && request["method"] == AERO_DRAIN {
+                        let deadline = Deadline::after(test_timeout(Duration::from_secs(50)));
+                        let mut gate = deadline.io(deadline.connect(control).unwrap());
+                        writeln!(gate, "{}", json!({"draining":std::process::id()})).unwrap();
+                        gate.read_exact(&mut [0]).unwrap();
+                        write_control(&mut output, &request["id"], json!(true));
+                        gate.write_all(b"d").unwrap();
+                        continue;
+                    }
                     assert_eq!(request["method"], HookPhase::ProjectCatalog.method());
                     write_control(&mut output, &request["id"], json!({"status":"claimed","value":{
                         "hide":[],

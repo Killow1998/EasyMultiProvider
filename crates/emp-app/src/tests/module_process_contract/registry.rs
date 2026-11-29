@@ -2617,6 +2617,60 @@ fn native_fixture_route(base: &str) -> emp_domain::ResolvedRoute {
 }
 
 #[test]
+fn native_team_budget_keeps_its_owner_when_a_new_request_arrives_during_drain() {
+    for api3 in [false, true] {
+        let vps = OneShotUpstream::serve(1, |stream| {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        });
+        let dir = native_budget_fixture(&vps);
+        if api3 {
+            team_client::install(dir.path(), false);
+        }
+        with_runtime_fixture(dir, async |server, root| {
+            if !api3 {
+                crate::modules::legacy_policy(&server.state).isolate_team_for_test();
+                change_module(server, "team", "enable", 200).await;
+            }
+            let state = &server.state;
+            let claim = state.backend.modules.registry.claim("team").unwrap();
+            let _drain = claim.pause().unwrap();
+            let policy = crate::modules::legacy_policy(state);
+            let hooks = policy.call_hooks(None, None);
+            let context = crate::modules::AccessContext::default().with_hooks(&hooks);
+            let auth =
+                serde_json::from_slice(&std::fs::read(root.join("auth.json")).unwrap()).unwrap();
+            let route = native_fixture_route("http://127.0.0.1:1/v1");
+            let denied = if api3 {
+                policy
+                    .check_outbound(
+                        &route,
+                        crate::modules::AccessOperation::Responses,
+                        Some(emp_state::accounts::account_auth_identity(&auth)),
+                        None,
+                        context,
+                    )
+                    .await
+                    .unwrap_err()
+            } else {
+                policy
+                    .check_route(&route, None, true, &context.budget_owner(state))
+                    .unwrap_err()
+                    .public_error(state)
+            };
+            assert_eq!(
+                denied.body["error"]["code"],
+                if api3 {
+                    "workspace_permission_required"
+                } else {
+                    "workspace_budget_unavailable"
+                }
+            );
+        });
+    }
+}
+
+#[test]
 fn implicit_native_usage_reaches_the_api2_outbox_after_team_stops() {
     let workspace = OneShotUpstream::start(json!({"day":1,"used":2,"limit":10}));
     let upstream = OneShotUpstream::start(json!({
@@ -2724,14 +2778,14 @@ fn generation_timeout_restores_admission_until_a_new_drain() {
     use std::{sync::Arc, time::Instant};
     let admission = Arc::<Admission>::default();
     let old = admission.acquire().unwrap();
-    let drain = admission.pause();
+    let drain = admission.pause(None);
     assert!(admission.acquire().is_none());
     assert_eq!(drain.wait(Instant::now()), Err("module_busy"));
     drop(drain);
     let resumed = admission.acquire().unwrap();
     drop(old);
     let again = admission.acquire().unwrap();
-    let drain = admission.pause();
+    let drain = admission.pause(None);
     drop(resumed);
     assert_eq!(drain.wait(Instant::now()), Err("module_busy"));
     drop(again);

@@ -59,6 +59,9 @@ pub(crate) fn refresh_backend_routes(state: &ServerState) -> Option<Arc<BackendR
         return None;
     }
     let generation = registry.catalog_generation();
+    if !registry.catalog_projection_current(generation) {
+        return None;
+    }
     let previous = state.catalog.backend_routes();
     let config = state.backend.configuration.published().ok()?;
     let (_, routes) = server_catalog_with_routes(state, &config);
@@ -70,7 +73,8 @@ pub(crate) fn refresh_backend_routes(state: &ServerState) -> Option<Arc<BackendR
     let current = state.backend.configuration.read().ok()?;
     let mut cached = state.catalog.routes.lock().ok()?;
     let live = registry.catalog_generation();
-    let built_is_current = generation == live && !built.routes.expired(state);
+    let built_is_current =
+        registry.catalog_projection_current(generation) && !built.routes.expired(state);
     if built_is_current
         && Arc::ptr_eq(current.published(), &config)
         && cached.as_ref().is_none_or(|published| {
@@ -164,11 +168,16 @@ pub(super) struct CatalogPublication<'a> {
 impl<'a> CatalogPublication<'a> {
     pub(super) fn begin(state: &'a ServerState) -> Option<Self> {
         let refresh = &state.catalog.refresh;
+        let registry = &state.backend.modules.registry;
+        let generation = registry.catalog_generation();
+        if !registry.catalog_projection_current(generation) {
+            return None;
+        }
         Some(Self {
             state,
             refresh,
             ticket: refresh.begin_catalog_publication()?,
-            generation: state.backend.modules.registry.catalog_generation(),
+            generation,
         })
     }
 
@@ -184,6 +193,15 @@ impl<'a> CatalogPublication<'a> {
         let Some(slot) = slot.map_err(|_| DiscoveryError::Unavailable)? else {
             return Ok(Committed::Superseded);
         };
+        if !self
+            .state
+            .backend
+            .modules
+            .registry
+            .catalog_projection_current(self.generation)
+        {
+            return Err(DiscoveryError::Unavailable);
+        }
         if routes.expired(self.state) {
             request_refresh(self.state, false);
             return Ok(Committed::Expired);

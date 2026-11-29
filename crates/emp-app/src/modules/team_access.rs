@@ -163,7 +163,7 @@ pub(super) fn hidden_route(
 }
 
 pub(super) fn active(state: &ServerState) -> bool {
-    active_module(state).is_some()
+    state.backend.modules.registry.team_projects_accounts()
 }
 
 pub(super) fn active_module(state: &ServerState) -> Option<Arc<super::registry::ActiveModule>> {

@@ -94,6 +94,7 @@ impl V3Host {
         &self,
         probe: &Probe<'_>,
         digest: &str,
+        recorded_api3: bool,
     ) -> Result<PreparedV3<'_>, StartError> {
         let modules = probe.modules;
         let registry = &modules.registry;
@@ -102,10 +103,13 @@ impl V3Host {
             .packages
             .verified_path(id, digest)
             .map_err(StartError::Candidate)?;
-        let state_dir = modules
-            .packages
-            .v3_state_dir(id)
-            .map_err(StartError::Storage)?;
+        let state_dir = || {
+            modules
+                .packages
+                .v3_state_dir(id)
+                .map_err(StartError::Storage)
+        };
+        let recorded_state_dir = recorded_api3.then(state_dir).transpose()?;
         let team_client = Arc::default();
         let handlers = host::handlers(registry, id, &team_client).map_err(StartError::Host)?;
         let (process, manifest) = self
@@ -162,6 +166,13 @@ impl V3Host {
         let Some(mut active) = active else {
             let _ = self.runtime.block_on(process.retire(id));
             return Err(StartError::Candidate("incompatible_module"));
+        };
+        let state_dir = match recorded_state_dir.map_or_else(state_dir, Ok) {
+            Ok(directory) => directory,
+            Err(error) => {
+                let _ = self.runtime.block_on(process.retire(id));
+                return Err(error);
+            }
         };
         active.team_client = team_client;
         Ok(PreparedV3 {

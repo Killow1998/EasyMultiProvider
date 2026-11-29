@@ -150,24 +150,16 @@ enum V2Instance {
     Fixture(TestModuleHandler),
 }
 
-/// A captured API2 module that does not keep its process alive; a call snapshot holds this
-/// so that disabling the module stops the worker even while the call is still streaming.
 #[derive(Clone)]
-pub(crate) struct V2Ref(V2Weak);
-
-#[derive(Clone)]
-enum V2Weak {
-    Worker(Weak<ActiveWorker>),
-    Fixture(TestModuleHandler),
-}
+pub(crate) struct V2Ref(Weak<ActiveWorker>);
 
 impl V2Ref {
-    /// The captured worker if it is still running; `None` once the module was stopped.
+    pub(super) fn capture(slot: crate::modules::registry::Selection) -> Option<Self> {
+        Some(Self(Arc::downgrade(slot.runtime.as_ref()?.v2()?)))
+    }
+
     pub(in crate::modules) fn upgrade(&self) -> Option<V2Handle> {
-        Some(V2Handle(match &self.0 {
-            V2Weak::Worker(worker) => V2Handle::admit(worker.upgrade()?)?.0,
-            V2Weak::Fixture(run) => V2Instance::Fixture(*run),
-        }))
+        V2Handle::admit(self.0.upgrade()?)
     }
 }
 
@@ -178,13 +170,6 @@ impl V2Handle {
             worker,
             _lease: lease,
         }))
-    }
-
-    pub(in crate::modules) fn downgrade(&self) -> V2Ref {
-        V2Ref(match &self.0 {
-            V2Instance::Worker { worker, .. } => V2Weak::Worker(Arc::downgrade(worker)),
-            V2Instance::Fixture(run) => V2Weak::Fixture(*run),
-        })
     }
 
     pub(super) fn worker(&self) -> Option<&Arc<ActiveWorker>> {
@@ -313,9 +298,6 @@ mod tests {
 }
 
 pub(in crate::modules) fn team_worker(state: &crate::app::ServerState) -> Option<V2Ref> {
-    state
-        .backend
-        .modules
-        .v2(emp_modules::Module::Team)
-        .map(|worker| worker.downgrade())
+    let modules = &state.backend.modules;
+    V2Ref::capture(modules.registry.running(Module::Team))
 }

@@ -1,6 +1,7 @@
 use crate::services::observation::diagnostics::Diagnostics;
 use emp_modules::manifest::HookPhase;
 use emp_modules::peer::{CallError, RequestCanceller};
+use emp_modules::team_host::CallbackScope;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
@@ -198,8 +199,27 @@ impl HookOperation {
             module.hooks.contains(&phase)
                 && collect.is_none_or(|settings| module.settings.is_some() == settings)
         }) {
-            let _lease = module.admission.acquire().ok_or(())?;
-            let params = json!({"operation_id":self.id, "caller_id":caller, "input":input(module)});
+            let lease = module.admission.acquire().ok_or(())?;
+            let inherited = if module.id.as_ref() == super::host::TEAM {
+                let scope = match phase {
+                    HookPhase::CheckAccess => Some(CallbackScope::Usage),
+                    HookPhase::ProjectAccounts | HookPhase::ProjectCatalog => {
+                        Some(CallbackScope::Read)
+                    }
+                    _ => None,
+                };
+                scope
+                    .map(|scope| module.team_client.inherit(scope, lease.clone()))
+                    .transpose()
+                    .map_err(|_| ())?
+            } else {
+                None
+            };
+            let mut params =
+                json!({"operation_id":self.id, "caller_id":caller, "input":input(module)});
+            if let Some(inherited) = &inherited {
+                params["host_lease"] = json!(inherited.key);
+            }
             let result = if phase == HookPhase::CallFinished {
                 module
                     .connection

@@ -89,12 +89,19 @@ pub(super) fn profile(peer: &Host<'_>) -> Result<Profile, ResponseError> {
 
 pub(super) struct Host<'a> {
     peer: &'a PeerHandle,
-    lease: Option<String>,
+    lease: Option<std::borrow::Cow<'a, str>>,
 }
 
 impl<'a> Host<'a> {
     pub(super) fn unleased(peer: &'a PeerHandle) -> Self {
-        Self { peer, lease: None }
+        Self::inherit(peer, None)
+    }
+
+    pub(super) fn inherit(peer: &'a PeerHandle, lease: Option<&'a str>) -> Self {
+        Self {
+            peer,
+            lease: lease.map(std::borrow::Cow::Borrowed),
+        }
     }
 
     pub(super) fn begin(
@@ -102,14 +109,18 @@ impl<'a> Host<'a> {
         claim: OperationClaim,
     ) -> Result<Self, ResponseError> {
         let mut host = Self::unleased(peer);
-        host.lease = Some(self::host(&host, BEGIN_OPERATION, claim)?);
+        host.lease = Some(std::borrow::Cow::Owned(self::host(
+            &host,
+            BEGIN_OPERATION,
+            claim,
+        )?));
         Ok(host)
     }
 }
 
 impl Drop for Host<'_> {
     fn drop(&mut self) {
-        if let Some(lease) = self.lease.take() {
+        if let Some(std::borrow::Cow::Owned(lease)) = self.lease.take() {
             let _ = self.peer.notify(END_OPERATION, json!(lease));
         }
     }
@@ -123,7 +134,7 @@ pub(super) fn host<T: DeserializeOwned>(
     let params = json!(params);
     let params = match &peer.lease {
         Some(lease) => json!(LeasedCall {
-            lease: lease.clone(),
+            lease: lease.to_string(),
             params
         }),
         None => params,

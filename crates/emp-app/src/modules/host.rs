@@ -98,7 +98,13 @@ impl TeamHost {
         match method {
             BEGIN_OPERATION => {
                 check_cancel()?;
-                return self.client.begin(decode(params)?).map(encode);
+                let claim = decode(params)?;
+                if matches!(claim, emp_modules::team_host::OperationClaim::Callback(_))
+                    && !state.backend.modules.team_recovered()
+                {
+                    return Err(inactive());
+                }
+                return self.client.begin(claim).map(encode);
             }
             END_OPERATION => {
                 self.client.end(decode::<String>(params)?.as_str());
@@ -113,6 +119,11 @@ impl TeamHost {
             (None, params)
         };
         let (active, _lease) = self.client.admit(lease.as_deref(), method)?;
+        if matches!(method, USAGE_TAIL | USAGE_PENDING | USAGE_ACK)
+            && !state.backend.modules.team_recovered()
+        {
+            return Err(inactive());
+        }
         let _change = (!matches!(method, STATE_READ | DISPLAY_NOTICE))
             .then(|| state.backend.modules.team_host_change())
             .transpose()

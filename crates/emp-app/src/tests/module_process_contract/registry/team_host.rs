@@ -40,7 +40,7 @@ const OTHER: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const PROFILE: &str = "state/team-profile.json";
 const HOST_CALL: &str = "test.host_call";
 const CANCEL_HOST_CALL: &str = "test.cancel_host_call";
-const READY: &str = "test.ready";
+pub(super) const READY: &str = "test.ready";
 
 pub(in crate::tests::module_process_contract) fn child(output: File) {
     let endpoint = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -100,9 +100,11 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
     });
     handlers.register(DRAIN, |_, _, _| Ok(Value::Null));
     handlers.register(USAGE_READY, move |params, _, peer| {
-        if std::env::var_os("EMP_TEST_USAGE_VPS").is_some() {
-            report_fixture_usage(peer);
-        }
+        let params = if std::env::var_os("EMP_TEST_USAGE_VPS").is_some() {
+            json!(report_fixture_usage(peer))
+        } else {
+            params
+        };
         notice.send(params).unwrap();
         Ok(Value::Null)
     });
@@ -151,10 +153,14 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
     drop(endpoint);
 }
 
-fn report_fixture_usage(peer: &PeerHandle) {
-    let lease = peer
-        .call(BEGIN_OPERATION, json!({"callback":"usage"}), budget())
-        .unwrap();
+fn report_fixture_usage(peer: &PeerHandle) -> bool {
+    let lease = match peer.call(BEGIN_OPERATION, json!({"callback":"usage"}), budget()) {
+        Ok(lease) => lease,
+        Err(CallError::Remote(error)) if error.message == "module_generation_inactive" => {
+            return false;
+        }
+        Err(error) => panic!("report admission: {error:?}"),
+    };
     let call = |method, params| {
         peer.call(method, json!({"lease":lease,"params":params}), budget())
             .unwrap()
@@ -182,6 +188,8 @@ fn report_fixture_usage(peer: &PeerHandle) {
         .map(|event| &event["id"])
         .collect();
     call(USAGE_ACK, json!({"scope_ref":scope,"event_ids":ids}));
+    peer.notify(END_OPERATION, lease).unwrap();
+    true
 }
 
 pub(in crate::tests::module_process_contract) fn aero_activation_child(output: File) {

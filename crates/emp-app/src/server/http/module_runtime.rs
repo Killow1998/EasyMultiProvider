@@ -10,7 +10,11 @@ use super::{
 use crate::{
     app::ServerState,
     http::request::{module_runtime_target, request_body_timeout},
-    modules::{identity::CallerDelegation, process::DataEndpoint, registry::HttpRoute},
+    modules::{
+        identity::CallerDelegation,
+        process::DataEndpoint,
+        registry::{Admission, HttpRoute},
+    },
     server::{
         connection::{ConnectionContext, ForwardCancellation, wait_for_read_close},
         head::RawRequestHead,
@@ -185,7 +189,7 @@ async fn dispatch(
         route,
         &connection,
         length,
-        identity,
+        (identity, &module.admission),
     )
     .await;
     if result.is_err()
@@ -208,7 +212,7 @@ async fn forward(
     route: &HttpRoute,
     public: &ConnectionContext,
     length: usize,
-    identity: CallerDelegation,
+    (identity, admission): (CallerDelegation, &Arc<Admission>),
 ) -> Result<Response, EntryError> {
     let raw = super::raw_head(request.extensions())?.clone();
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port.get()));
@@ -238,7 +242,7 @@ async fn forward(
         .headers
         .insert(header::AUTHORIZATION, endpoint.authorization);
     parts.headers.insert(ROUTE_ID_HEADER, route.id.clone());
-    if let Some(callbacks) = &endpoint.callbacks
+    let lease = if let Some(callbacks) = &endpoint.callbacks
         && let Some(lease) = public.aero_call_lease()
     {
         let operation = callbacks
@@ -256,7 +260,10 @@ async fn forward(
         header.set_sensitive(true);
         parts.headers.insert(OPERATION_HEADER, header);
         *forwarding.operation.lock().expect("module operation") = Some(operation);
-    }
+        None
+    } else {
+        Some(admission.acquire().ok_or(UNAVAILABLE)?)
+    };
     if let Some(request_id) = public.request_id() {
         parts.headers.insert(
             "x-emp-request-id",
@@ -427,6 +434,7 @@ async fn forward(
     insert_security_headers(&mut parts.headers);
     progress.send_replace(Some(Instant::now() + timeouts.stream_idle));
     let body = Body::new(body).into_data_stream().map(move |chunk| {
+        let _lease = &lease;
         progress.send_replace(Some(Instant::now() + timeouts.stream_idle));
         chunk
     });

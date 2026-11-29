@@ -531,6 +531,103 @@ fn finish((mut stream, mut observed): (SseClient, Observation), wait: &Deadline)
     stream.expect_eof(wait).unwrap();
 }
 
+#[test]
+fn updating_api3_aero_times_out_and_ignores_the_old_drain_reply() {
+    use crate::support::{
+        http::http_before,
+        modules::{BuiltModule, ModuleRelease},
+    };
+    use emp_test_support::test_timeout;
+    use std::time::Duration;
+
+    let upstream = Upstream::start();
+    let workspace = Workspace::with_routes(&upstream);
+    let old = v3(&workspace, "aero", "history-drain-gate");
+    let candidate = v3(&workspace, "aero", "valid");
+    let directory = workspace.root.join("state/modules");
+    let candidate = BuiltModule::from_api3_binary(
+        &directory.join(format!("aero-{}", candidate["digest"].as_str().unwrap())),
+        "aero",
+        "3.1.0",
+    );
+    let release = ModuleRelease::start(&[candidate]);
+    save(&workspace, &json!({"aero":install(None, Some(&old))}));
+    let path = directory.join("modules.json");
+    let original = fs::read(&path).unwrap();
+    let side = sideband();
+    let mut command = workspace.command();
+    command.args(workspace.serve_arguments());
+    configure_side(&mut command, &side);
+    release.configure_command(&mut command);
+    let emp = Emp::spawn(command);
+    let initial = Observation::next(&side, &deadline());
+    let open_stream = |wait: &Deadline| {
+        let socket = wait.connect(([127, 0, 0, 1], emp.port).into()).unwrap();
+        write!(wait.io(&socket), "GET {RUNTIME}/aero/stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: {}\r\nConnection: close\r\n\r\n", emp.port, public_key(&workspace)).unwrap();
+        read_stream(socket, &side, wait)
+    };
+    let old_stream = open_stream(&deadline());
+    std::thread::scope(|scope| {
+        let wait = Deadline::after(test_timeout(Duration::from_secs(50)));
+        let running = &emp;
+        let update = scope.spawn(move || {
+            http_before(
+                running.port,
+                "POST",
+                MODS,
+                &[
+                    ("X-EMP-Session", &running.session),
+                    ("Content-Type", "application/json"),
+                ],
+                br#"{"id":"aero","action":"update"}"#,
+                &wait,
+            )
+        });
+        eventually(&deadline(), "old Aero closed admission", || {
+            (status(&emp, "aero")["draining"] == true).then_some(())
+        });
+        finish(old_stream, &deadline());
+        let mut late = Observation::next(&side, &wait);
+        assert_eq!(late.value["draining"], initial.value["pid"]);
+        let response = update.join().unwrap();
+        assert_eq!(response.status, 409, "{}", response.text());
+        assert_eq!(response.json()["error"]["code"], "module_busy");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(status(&emp, "aero")["active_revision"], old["digest"]);
+        late.send(b'r', &wait);
+        assert_eq!(late.read(&wait), Some(b'd'));
+        let wait = deadline();
+        finish(open_stream(&wait), &wait);
+    });
+    emp.stop();
+}
+
+#[test]
+fn api2_release_install_ignores_an_unusable_api3_state_directory() {
+    use crate::support::modules::{BuiltModule, ModuleRelease};
+    let upstream = Upstream::start();
+    let workspace = Workspace::with_routes(&upstream);
+    let artifact = v2(&workspace, "gateway", false);
+    let root = workspace.root.join("state/modules");
+    let state = root.join("api3/gateway");
+    fs::create_dir(root.join("api3")).unwrap();
+    fs::write(&state, "occupied").unwrap();
+    let module = BuiltModule::from_binary(
+        &root.join(format!("gateway-{}", artifact["digest"].as_str().unwrap())),
+        "gateway",
+    );
+    let release = ModuleRelease::start(&[module]);
+    let emp = release.start_emp(&workspace);
+    let response = emp.post(MODS, &json!({"id":"gateway","action":"install"}));
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(
+        status(&emp, "gateway")["active_revision"],
+        artifact["digest"]
+    );
+    assert_eq!(fs::read(state).unwrap(), b"occupied");
+    emp.stop();
+}
+
 fn callback_frames() -> (String, Option<String>) {
     let first = json!({"type":"response.output_text.delta","item_id":"msg-m01",
         "output_index":0,"content_index":0,"delta":"callback first"});

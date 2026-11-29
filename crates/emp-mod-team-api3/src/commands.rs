@@ -74,14 +74,12 @@ impl Client {
         })
     }
 
-    pub(super) fn notice_history(&self, peer: &Host<'_>) -> Value {
-        versioned(peer)
-            .ok()
-            .and_then(|view| session(&view).ok())
-            .map_or_else(
-                || json!([]),
-                |session| self.notices().expect("activated notices").history(&session),
-            )
+    pub(super) fn notice_history(&self, peer: &Host<'_>) -> Result<Value, Failure> {
+        let view = versioned(peer).map_err(host_failure)?;
+        Ok(session(&view).ok().map_or_else(
+            || json!([]),
+            |session| self.notices().expect("activated notices").history(&session),
+        ))
     }
 
     pub(super) fn command(

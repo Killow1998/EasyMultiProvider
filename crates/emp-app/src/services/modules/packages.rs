@@ -1,4 +1,4 @@
-use crate::modules::{legacy_runtime, registry::Protocol};
+use crate::modules::legacy_runtime;
 use emp_modules::Module;
 use emp_updater::{manager::UpdateManager, release::module_version as module_version_rank};
 use serde::{Deserialize, Serialize};
@@ -36,14 +36,6 @@ pub(super) struct Artifacts {
 pub(crate) struct Artifact {
     pub(crate) digest: String,
     pub(crate) version: String,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Candidate<'a> {
-    pub(super) protocol: Protocol,
-    pub(super) digest: &'a str,
-    pub(super) version: &'a str,
-    pub(super) previous: bool,
 }
 
 impl Install {
@@ -102,57 +94,29 @@ impl Install {
     }
 
     pub(crate) fn has_v3(&self) -> bool {
-        !self.candidates(true, false, false).is_empty()
+        self.v3_candidates().next().is_some()
     }
 
-    pub(super) fn candidates(
-        &self,
-        api3: bool,
-        api2: bool,
-        previous_api2: bool,
-    ) -> Vec<Candidate<'_>> {
-        let mut candidates = Vec::<Candidate<'_>>::new();
-        let mut add = |protocol, digest, version, previous| {
-            if !candidates
+    pub(super) fn v3_candidates(&self) -> impl Iterator<Item = &Artifact> {
+        self.by_host_api.get("3").into_iter().flat_map(|slot| {
+            slot.artifact
                 .iter()
-                .any(|candidate| candidate.digest == digest)
-            {
-                candidates.push(Candidate {
-                    protocol,
-                    digest,
-                    version,
-                    previous,
-                });
-            }
-        };
-        if api3 && let Some(artifacts) = self.by_host_api.get("3") {
-            for (artifact, previous) in [(&artifacts.artifact, false), (&artifacts.previous, true)]
-            {
-                if let Some(artifact) = artifact {
-                    add(Protocol::V3, &artifact.digest, &artifact.version, previous);
-                }
-            }
-        }
-        if api2 {
-            if let Some(digest) = self.selected_digest() {
-                add(
-                    Protocol::V2,
-                    digest,
-                    self.selected_version().unwrap_or(crate::VERSION),
-                    false,
-                );
-            }
-            if previous_api2 && let Some(artifact) = &self.previous {
-                add(Protocol::V2, &artifact.digest, &artifact.version, true);
-            }
-        }
-        candidates
+                .chain(slot.previous.iter().filter(|previous| {
+                    slot.artifact
+                        .as_ref()
+                        .is_none_or(|current| current.digest != previous.digest)
+                }))
+        })
     }
 
     fn retains(&self, digest: &str) -> bool {
-        self.candidates(false, true, true)
-            .iter()
-            .any(|candidate| candidate.digest == digest)
+        self.artifact
+            .as_ref()
+            .is_some_and(|artifact| artifact.digest == digest)
+            || self
+                .previous
+                .as_ref()
+                .is_some_and(|artifact| artifact.digest == digest)
             || self.versions.values().any(|value| value == digest)
             || self.by_host_api.values().any(|artifacts| {
                 [&artifacts.artifact, &artifacts.previous]

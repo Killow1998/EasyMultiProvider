@@ -67,11 +67,15 @@ async fn request(State(state): State<Management>, request: Request) -> Response 
             .client
             .enter()
             .ok_or_else(|| failure(404, "module_disabled"))?;
+        let read = || {
+            Host::inherit(
+                &state.peer,
+                (!operation.is_empty()).then_some(operation.as_str()),
+            )
+        };
         match (method, route.as_deref()) {
-            (Method::GET, Some(STATUS_ROUTE)) => state.client.status(&Host::unleased(&state.peer)),
-            (Method::GET, Some(NOTICES_ROUTE)) => {
-                Ok(state.client.notice_history(&Host::unleased(&state.peer)))
-            }
+            (Method::GET, Some(STATUS_ROUTE)) => state.client.status(&read()),
+            (Method::GET, Some(NOTICES_ROUTE)) => state.client.notice_history(&read()),
             (Method::POST, Some(COMMAND_ROUTE)) => {
                 let ManagementCommand { command, body } = serde_json::from_slice(&bytes)
                     .map_err(|_| failure(400, "invalid_workspace_request"))?;

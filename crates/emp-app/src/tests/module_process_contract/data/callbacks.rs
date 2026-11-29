@@ -834,6 +834,38 @@ async fn inference_parent(
 }
 
 #[test]
+fn draining_aero_cannot_publish_a_catalog_without_its_routes() {
+    run(2, async |server, root, _, _, _| {
+        let (mut command, _) = super::fixture_with_sideband("data").await;
+        command
+            .env(CATALOG_CALLS, root.join("catalog-calls"))
+            .env(super::AERO_CATALOG_MODEL, "aero/fixture");
+        let process = publish(server, root, 1, command).await;
+        let state = server.state.clone();
+        tokio::task::spawn_blocking(move || {
+            use crate::services::catalog::{refresh_backend_routes, refresh_catalog};
+
+            let (path, _) = refresh_catalog(&state).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let routes = refresh_backend_routes(&state).unwrap();
+            let registry = &state.backend.modules.registry;
+            let claim = registry.claim("aero").unwrap();
+            let drain = claim.pause().unwrap();
+            assert!(!routes.is_current(&state));
+            assert!(refresh_catalog(&state).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let generation = registry.catalog_generation();
+            drop(drain);
+            assert_ne!(registry.catalog_generation(), generation);
+            assert!(refresh_backend_routes(&state).unwrap().is_current(&state));
+        })
+        .await
+        .unwrap();
+        process.stop().await.unwrap();
+    });
+}
+
+#[test]
 fn a_catalog_snapshot_is_current_only_for_its_published_configuration() {
     run(2, async |server, root, _, _, _| {
         let (process, _, count) = start_inference(server, root, true).await;

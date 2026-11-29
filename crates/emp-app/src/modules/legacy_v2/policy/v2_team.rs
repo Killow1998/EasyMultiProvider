@@ -19,6 +19,14 @@ pub(super) fn open_legacy_team(
 }
 
 impl LegacyPolicy<'_> {
+    pub(crate) fn reload_budget_notices(&self) {
+        self.0
+            .backend
+            .team
+            .legacy_team_state
+            .reload_budget_notices();
+    }
+
     pub(super) fn check_legacy_route(
         &self,
         route: &ResolvedRoute,

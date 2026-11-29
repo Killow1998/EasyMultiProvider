@@ -42,6 +42,17 @@ struct Admissions {
 }
 
 impl TeamClient {
+    pub(super) fn inherit(
+        &self,
+        scope: CallbackScope,
+        permit: Arc<GenerationLease>,
+    ) -> Result<Inherited<'_>> {
+        let key = crate::util::random_hex(32).map_err(|_| Failure::unavailable())?;
+        self.admissions()
+            .callbacks
+            .insert(key.clone(), (scope, permit));
+        Ok(Inherited { client: self, key })
+    }
     fn admissions(&self) -> std::sync::MutexGuard<'_, Admissions> {
         self.admissions.lock().expect("Team generation admissions")
     }
@@ -98,6 +109,17 @@ impl TeamClient {
 
     pub(super) fn end(&self, key: &str) {
         self.admissions().callbacks.remove(key);
+    }
+}
+
+pub(super) struct Inherited<'a> {
+    client: &'a TeamClient,
+    pub(super) key: String,
+}
+
+impl Drop for Inherited<'_> {
+    fn drop(&mut self) {
+        self.client.end(&self.key);
     }
 }
 
@@ -250,14 +272,6 @@ pub(in crate::modules) fn request(
     if !dispatching(active) {
         return EntryError::MODULE_DISABLED.reply();
     }
-    let _notice_lease = if path == "/api/team/notices" {
-        let Some(lease) = active.admission.acquire() else {
-            return EntryError::MODULE_DISABLED.reply();
-        };
-        Some(lease)
-    } else {
-        None
-    };
     let endpoint = active.data_endpoint.as_ref().expect("Team data endpoint");
     let (method, route, target) = match (path, &body) {
         ("/api/team/notices", None) => (HttpMethod::Get, NOTICES_ROUTE, "/notices"),
@@ -275,6 +289,18 @@ pub(in crate::modules) fn request(
         ),
         (ROUTE_ID_HEADER.into(), route.into()),
     ]);
+    let _read = if method == HttpMethod::Get {
+        let Some(lease) = active.admission.acquire() else {
+            return EntryError::MODULE_DISABLED.reply();
+        };
+        let Ok(read) = active.team_client.inherit(CallbackScope::Read, lease) else {
+            return EntryError::internal().reply();
+        };
+        headers.insert(OPERATION_HEADER.into(), read.key.clone());
+        Some(read)
+    } else {
+        None
+    };
     let (operation, body) = if let Some(body) = body {
         let command = path.strip_prefix("/api/team/").expect("Team command path");
         let Ok(key) = crate::util::random_hex(32) else {

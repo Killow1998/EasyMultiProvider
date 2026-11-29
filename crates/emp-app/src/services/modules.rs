@@ -13,7 +13,7 @@ use emp_modules::Module;
 use emp_state::FileTransaction;
 use emp_updater::{manager::UpdateManager, release::module_version as module_version_rank};
 pub(crate) use packages::{Artifact, Installs};
-use packages::{Candidate, Install, Packages};
+use packages::{Install, Packages};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -138,21 +138,27 @@ impl Modules {
                 let enabled = current.is_some_and(|install| install.enabled);
                 let artifact = runtime.artifact.as_ref();
                 let selected = current.and_then(|install| {
-                    install
-                        .candidates(
-                            runtime.protocol != Some(Protocol::V2) && self.v3.is_some(),
-                            runtime.protocol != Some(Protocol::V3),
-                            false,
-                        )
-                        .first()
-                        .copied()
+                    if runtime.protocol != Some(Protocol::V2)
+                        && self.v3.is_some()
+                        && let Some(candidate) = install.v3_candidates().next()
+                    {
+                        return Some((candidate.digest.as_str(), candidate.version.as_str()));
+                    }
+                    (runtime.protocol != Some(Protocol::V3))
+                        .then(|| {
+                            Some((
+                                install.selected_digest()?,
+                                install.selected_version().unwrap_or(crate::VERSION),
+                            ))
+                        })
+                        .flatten()
                 });
                 let installed_version = artifact
                     .map(|artifact| artifact.version.as_str())
-                    .or_else(|| selected.map(|candidate| candidate.version))
+                    .or_else(|| selected.map(|(_, version)| version))
                     .or_else(|| current.and_then(|install| install.version(None)));
                 let pending = selected
-                    .map(|candidate| candidate.digest)
+                    .map(|(digest, _)| digest)
                     .filter(|digest| artifact.is_some_and(|artifact| *digest != artifact.digest));
                 if module == Module::Aero {
                     self.registry.probes.before_aero_status();
@@ -249,15 +255,16 @@ impl Modules {
         })
     }
 
-    /// Team may report and acknowledge local usage only after the whole cold-start recovery,
-    /// including the install-table save, succeeded.
-    pub(crate) fn team_legacy_background(&self) -> bool {
+    pub(crate) fn team_recovered(&self) -> bool {
         self.recovered.load(Ordering::Acquire)
-            && self.registry.running(Module::Team).protocol != Some(Protocol::V3)
+    }
+
+    pub(crate) fn team_legacy_background(&self) -> bool {
+        self.team_recovered() && self.registry.running(Module::Team).protocol != Some(Protocol::V3)
     }
 
     pub(crate) fn team_usage_ready(&self) {
-        if self.recovered.load(Ordering::Acquire)
+        if self.team_recovered()
             && let Some(team) = self.registry.get(host::TEAM)
         {
             host::usage_ready(&team);
@@ -426,44 +433,34 @@ impl Probe<'_> {
             .save_install(|| modules.packages.save(saved))
     }
 
-    fn apply(
-        &self,
-        saved: &mut Installs,
-        updated: Option<Install>,
-    ) -> Result<FileTransaction, &'static str> {
-        let mut files = FileTransaction::new();
-        let merged = self.merge(saved, updated);
-        if let Err(error) = self.write(&merged, &mut files) {
-            files
-                .rollback()
-                .map_err(|_| "module_install_rollback_failed")?;
-            return Err(error);
-        }
-        *saved = merged;
-        Ok(files)
-    }
-
-    fn activate<T>(
+    fn activate(
         &self,
         updated: Option<Install>,
-        activate: impl FnOnce() -> Result<T, StartError>,
-    ) -> Result<T, StartError> {
+        activate: impl FnOnce() -> Result<(), StartError>,
+    ) -> Result<(), StartError> {
         let modules = self.modules;
         let error = |error| StartError::Host(std::io::Error::other(error));
         {
             let mut saved = modules.registry.installs();
             let mut pending = modules.pending_installs.lock().unwrap();
-            let original = pending.is_none().then(|| saved.clone());
-            let mut files = self.apply(&mut saved, updated).map_err(error)?;
-            if let Some(original) = original {
+            let merged = self.merge(&saved, updated);
+            let mut files = FileTransaction::new();
+            if let Err(write_error) = self.write(&merged, &mut files) {
+                files
+                    .rollback()
+                    .map_err(|_| error("module_install_rollback_failed"))?;
+                return Err(error(write_error));
+            }
+            let original = std::mem::replace(&mut *saved, merged);
+            if let Some(baseline) = &mut *pending {
+                baseline.pending += 1;
+                files.commit();
+            } else {
                 *pending = Some(InstallBaseline {
                     installs: original,
                     files,
                     pending: 1,
                 });
-            } else {
-                pending.as_mut().unwrap().pending += 1;
-                files.commit();
             }
         }
         let result = activate();
@@ -501,18 +498,17 @@ impl Probe<'_> {
 
     fn start_v2(
         &self,
-        candidates: &[Candidate<'_>],
+        install: &Install,
+        previous: bool,
     ) -> Result<(Arc<crate::modules::ActiveWorker>, Option<String>), &'static str> {
-        let api2 = |previous| {
-            candidates
-                .iter()
-                .find(|candidate| {
-                    candidate.protocol == Protocol::V2 && candidate.previous == previous
-                })
-                .map(|candidate| candidate.digest)
-        };
+        let selected = install.selected_digest();
+        let previous = install
+            .previous
+            .as_ref()
+            .map(|artifact| artifact.digest.as_str())
+            .filter(|digest| previous && Some(*digest) != selected);
         legacy_runtime(self.module.id()).start_installed(
-            [api2(false), api2(true)],
+            [selected, previous],
             self.current.runtime.as_ref().and_then(Runtime::v2),
             |digest| {
                 self.modules
@@ -522,7 +518,7 @@ impl Probe<'_> {
         )
     }
 
-    fn drain(&self) -> Result<Option<crate::modules::registry::Drain>, &'static str> {
+    fn drain(&self) -> Result<Option<crate::modules::registry::Drain<'_>>, &'static str> {
         let Some(drain) = self.owner.pause() else {
             return Ok(None);
         };
@@ -606,28 +602,28 @@ impl Probe<'_> {
         let mut candidate_error = None;
         if let Some(host) = &modules.v3 {
             let recorded = enabled
+                .into_iter()
                 .filter(|_| {
                     downloaded.is_none()
                         && (startup.is_some() || self.current.protocol != Some(Protocol::V2))
                 })
-                .map_or_else(Vec::new, |install| install.candidates(true, false, false));
+                .flat_map(Install::v3_candidates);
             let offered = downloaded
                 .as_ref()
                 .filter(|artifact| artifact.version.is_empty());
-            let selected = offered
-                .map(|artifact| artifact.digest.as_str())
-                .or_else(|| recorded.first().map(|candidate| candidate.digest));
-            for digest in offered
+            let mut digests = offered
                 .into_iter()
                 .map(|artifact| artifact.digest.as_str())
-                .chain(recorded.iter().map(|candidate| candidate.digest))
-            {
+                .chain(recorded.map(|artifact| artifact.digest.as_str()))
+                .peekable();
+            let selected = digests.peek().copied();
+            for digest in digests {
                 if serving.is_some_and(|artifact| artifact.digest == digest)
                     && matches!(self.current.runtime.as_ref(), Some(Runtime::V3(active)) if !*active.disconnected.borrow() && team_client::dispatching(active))
                 {
                     return Ok(false);
                 }
-                let candidate = match host.prepare(self, digest) {
+                let candidate = match host.prepare(self, digest, offered.is_none()) {
                     Ok(candidate) => candidate,
                     Err(StartError::Candidate(error)) => {
                         candidate_error.get_or_insert(error);
@@ -639,9 +635,9 @@ impl Probe<'_> {
                 if let Some(staged) = offered {
                     let install = next.as_mut().unwrap();
                     let minimum = install
-                        .candidates(true, false, false)
-                        .first()
-                        .map(|c| c.version);
+                        .v3_candidates()
+                        .next()
+                        .map(|artifact| artifact.version.as_str());
                     let Some(artifact) = staged
                         .clone()
                         .verified_version(candidate.artifact.version.clone(), minimum)
@@ -709,14 +705,10 @@ impl Probe<'_> {
             Some(Startup::Normal) => false,
             _ => true,
         });
-        let candidates = enabled.map_or_else(Vec::new, |install| {
-            install.candidates(
-                false,
-                true,
-                check_previous && (startup.is_none() || !required),
-            )
+        let previous = check_previous && (startup.is_none() || !required);
+        let recorded_api2 = enabled.is_some_and(|install| {
+            install.selected_digest().is_some() || previous && install.previous.is_some()
         });
-        let recorded_api2 = candidates.iter().any(|c| c.protocol == Protocol::V2);
         let bundled = if startup == Some(Startup::BundledUpdate)
             && let Some(install) = enabled
             && !(install.has_v3() && recorded_api2)
@@ -728,11 +720,8 @@ impl Probe<'_> {
         } else {
             None
         };
-        let candidates = bundled
-            .as_ref()
-            .map_or(candidates, |install| install.candidates(false, true, false));
-        let (next, rollback) = if enabled.is_some() {
-            match self.start_v2(&candidates) {
+        let (next, rollback) = if let Some(install) = bundled.as_ref().or(enabled) {
+            match self.start_v2(install, previous && bundled.is_none()) {
                 Ok((worker, rollback)) => (Some(worker), rollback),
                 Err(error) => {
                     let error = if recorded_api2 {
@@ -775,6 +764,17 @@ impl Probe<'_> {
             {
                 old.retire();
             }
+            if self.module == Module::Team
+                && next.is_some()
+                && self.current.protocol == Some(Protocol::V3)
+                && let Some(state) = modules
+                    .registry
+                    .host_state
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+            {
+                legacy_policy(&state).reload_budget_notices();
+            }
             self.owner.slot().configure_v2(self.module, next, rollback);
             Ok(())
         })?;
@@ -791,9 +791,10 @@ impl Modules {
             if let Some(install) = probe.original.as_ref().filter(|install| install.enabled) {
                 match probe.run(Some(install.clone()), Some(startup), None) {
                     Ok(promoted) => changed |= promoted,
-                    Err(StartError::Candidate(error) | StartError::Storage(error))
-                        if startup == Startup::Normal =>
-                    {
+                    Err(StartError::Candidate(error)) => {
+                        self.registry.clear(module, Some(error));
+                    }
+                    Err(StartError::Storage(error)) if startup == Startup::Normal => {
                         self.registry.clear(module, Some(error));
                     }
                     Err(error) => return Err(error.into_io().into()),

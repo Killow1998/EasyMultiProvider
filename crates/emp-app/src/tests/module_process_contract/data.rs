@@ -44,6 +44,7 @@ const PREFIX: &str = "/api/module-runtime/data";
 const LEADER_EXIT_GATE: &str = "EMP_TEST_API3_DATA_LEADER_EXIT_GATE";
 const CATALOG_CALLS: &str = "EMP_TEST_API3_DATA_CATALOG_CALLS";
 const CATALOG_RACE_MODEL: &str = "EMP_TEST_API3_DATA_CATALOG_RACE_MODEL";
+const AERO_CATALOG_MODEL: &str = "EMP_TEST_API3_DATA_AERO_CATALOG_MODEL";
 const MANIFEST: &str = r#"{
     "id":"data","module_version":"1.0.0","host_api":{"major":3,"min_minor":0},
     "contributions":[
@@ -104,7 +105,8 @@ pub(super) fn child(mut output: File) {
             let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
             let catalog_calls = std::env::var_os(CATALOG_CALLS);
             let race_model = std::env::var(CATALOG_RACE_MODEL).ok();
-            let owner = if race_model.is_some() { "aero" } else { "data" };
+            let model = race_model.clone().or_else(|| std::env::var(AERO_CATALOG_MODEL).ok());
+            let owner = if model.is_some() { "aero" } else { "data" };
             manifest["id"] = owner.into();
             if catalog_calls.is_some() {
                 use serde_json::json;
@@ -138,7 +140,7 @@ pub(super) fn child(mut output: File) {
                         (request, sideband())
                     });
                     let projection = json!({"status":"claimed","value":{
-                        "hide":[],"add":[{"id":race_model.as_deref().unwrap_or("fixture/inference"),
+                        "hide":[],"add":[{"id":model.as_deref().unwrap_or("fixture/inference"),
                         "owner":owner,"model":{"display_name":"Fixture backend"},"family_id":"fixture",
                         "source_ids":["demo/model"],"backend_route_id":"fixture"}]}}).to_string();
                     loop {
@@ -577,6 +579,37 @@ async fn finish_sse(mut client: BufReader<TcpStream>, mut side: BufReader<TcpStr
     let mut tail = Vec::new();
     client.read_to_end(&mut tail).await.unwrap();
     assert_eq!(tail, b"0\r\n\r\n");
+}
+
+#[test]
+fn data_get_holds_its_generation_through_stream_end_or_disconnect() {
+    with_registry_server(async |server, root| {
+        let (process, side) = start(server, root, 1).await;
+        let active = server.state.backend.modules.registry.get("data").unwrap();
+        for disconnect in [false, true] {
+            let (client, mut held) = start_sse(server, &side, "/sse").await;
+            let drain = active.admission.pause(None);
+            assert_eq!(drain.wait(Instant::now()), Err("module_busy"));
+            drop(drain);
+            if disconnect {
+                drop(client);
+                timeout(budget(), held.read_u8()).await.unwrap().unwrap();
+            } else {
+                finish_sse(client, held).await;
+            }
+            let active = active.clone();
+            tokio::task::spawn_blocking(move || {
+                active
+                    .admission
+                    .pause(None)
+                    .wait(Instant::now() + budget())
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        }
+        process.stop().await.unwrap();
+    });
 }
 
 #[test]

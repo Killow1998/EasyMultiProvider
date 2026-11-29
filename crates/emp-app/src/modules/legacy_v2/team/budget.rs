@@ -69,6 +69,9 @@ impl LegacyPolicy<'_> {
     fn check_budget(&self, worker: &V2Handle, owner: &BudgetOwner) -> Result<(), RequestDenied> {
         let state = self.0;
         let team = &state.backend.team.legacy_team_state;
+        if !state.backend.modules.team_recovered() {
+            return Err(RequestDenied::BudgetUnavailable);
+        }
         let unavailable = |Failure(status, _)| {
             if owner.deadline_elapsed() {
                 RequestDenied::Deadline

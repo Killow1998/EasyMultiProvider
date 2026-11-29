@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 pub struct HookInput<T> {
     pub operation_id: Option<String>,
     pub caller_id: Option<String>,
+    pub host_lease: Option<String>,
     pub input: T,
 }
 

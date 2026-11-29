@@ -746,9 +746,7 @@ impl<'state> LegacyPolicy<'state> {
                 id,
                 deadline,
             ),
-            legacy_team: modules
-                .v2_in(Module::Team, team)
-                .map(|worker| worker.downgrade()),
+            legacy_team: super::runtime::V2Ref::capture(team),
         }
     }
 

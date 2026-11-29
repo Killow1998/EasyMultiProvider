@@ -54,9 +54,15 @@ impl Admission {
         self.state.lock().unwrap().0
     }
 
-    pub(crate) fn pause(self: &Arc<Self>) -> Drain {
+    pub(crate) fn pause<'a>(self: &Arc<Self>, catalog: Option<&'a ModuleRegistry>) -> Drain<'a> {
         self.state.lock().unwrap().0 = true;
-        Drain(Some(self.clone()))
+        if let Some(registry) = catalog {
+            registry.invalidate_catalog();
+        }
+        Drain {
+            gate: Some(self.clone()),
+            catalog,
+        }
     }
 }
 
@@ -72,11 +78,14 @@ impl Drop for GenerationLease {
     }
 }
 
-pub(crate) struct Drain(Option<Arc<Admission>>);
+pub(crate) struct Drain<'a> {
+    gate: Option<Arc<Admission>>,
+    catalog: Option<&'a ModuleRegistry>,
+}
 
-impl Drain {
+impl Drain<'_> {
     pub(crate) fn wait(&self, deadline: Instant) -> Result<(), &'static str> {
-        let gate = self.0.as_ref().unwrap();
+        let gate = self.gate.as_ref().unwrap();
         let (state, _) = gate
             .idle
             .wait_timeout_while(
@@ -93,14 +102,20 @@ impl Drain {
     }
 
     pub(crate) fn finish(mut self) {
-        self.0.take();
+        self.gate.take();
     }
 }
 
-impl Drop for Drain {
+impl Drop for Drain<'_> {
     fn drop(&mut self) {
-        if let Some(gate) = &self.0 {
-            gate.state.lock().unwrap().0 = false;
+        let Some(gate) = &self.gate else { return };
+        gate.state.lock().unwrap().0 = false;
+        if let Some(registry) = self.catalog {
+            if let Some(state) = registry.host_state.get().and_then(Weak::upgrade) {
+                crate::services::catalog::request_publication(&state);
+            } else {
+                registry.invalidate_catalog();
+            }
         }
     }
 }
@@ -181,8 +196,13 @@ impl Slot {
     }
 
     fn dispatching(&self) -> Option<&Arc<ActiveModule>> {
+        self.v3()
+            .filter(|module| super::team_client::dispatching(module))
+    }
+
+    fn v3(&self) -> Option<&Arc<ActiveModule>> {
         match &self.runtime {
-            Some(Runtime::V3(module)) if super::team_client::dispatching(module) => Some(module),
+            Some(Runtime::V3(module)) => Some(module),
             _ => None,
         }
     }
@@ -199,6 +219,17 @@ impl Slot {
         self.runtime
             .as_ref()
             .is_some_and(|runtime| runtime.admission().draining())
+    }
+
+    fn projects_catalog(&self, module: Module) -> bool {
+        match &self.runtime {
+            Some(Runtime::V2(_)) => matches!(module, Module::Aero | Module::Team),
+            Some(Runtime::V3(active)) => {
+                active.hooks.contains(&HookPhase::ProjectAccounts)
+                    || active.hooks.contains(&HookPhase::ProjectCatalog)
+            }
+            None => false,
+        }
     }
 
     fn refresh(&mut self, module: Module) {
@@ -548,7 +579,7 @@ pub(crate) struct Claim<'a> {
     _owner: Option<MutexGuard<'a, ()>>,
 }
 
-impl Claim<'_> {
+impl<'a> Claim<'a> {
     pub(crate) fn slot(&self) -> MutexGuard<'_, Slot> {
         self.registry
             .official(self.module.expect("official module"))
@@ -556,13 +587,17 @@ impl Claim<'_> {
             .expect("module runtime")
     }
 
-    pub(crate) fn pause(&self) -> Option<Drain> {
+    pub(crate) fn pause(&self) -> Option<Drain<'a>> {
         let slot = self.slot();
-        slot.runtime
+        let gate = slot
+            .runtime
             .as_ref()
             .map(Runtime::admission)
-            .or(slot.retired_team.as_ref())
-            .map(Admission::pause)
+            .or(slot.retired_team.as_ref())?;
+        let catalog = slot
+            .projects_catalog(self.module.unwrap())
+            .then_some(self.registry);
+        Some(gate.pause(catalog))
     }
 
     pub(crate) fn publish_v3(
@@ -698,8 +733,23 @@ impl ModuleRegistry {
         slot.lock().expect("module runtime").dispatching().cloned()
     }
 
+    pub(super) fn team_projects_accounts(&self) -> bool {
+        self.official(Module::Team)
+            .lock()
+            .expect("module runtime")
+            .v3()
+            .is_some_and(|team| team.hooks.contains(&HookPhase::ProjectAccounts))
+    }
+
     pub(crate) fn catalog_generation(&self) -> u64 {
         self.catalog_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn catalog_projection_current(&self, generation: u64) -> bool {
+        !self.official.iter().any(|(&module, slot)| {
+            let slot = slot.lock().expect("module runtime");
+            slot.projects_catalog(module) && slot.draining()
+        }) && generation == self.catalog_generation()
     }
 
     pub(crate) fn invalidate_catalog(&self) {
@@ -732,7 +782,10 @@ impl ModuleRegistry {
                     team = Some(slot.selection());
                 }
                 let module = slot
-                    .dispatching()
+                    .v3()
+                    .filter(|module| {
+                        id.as_ref() == super::host::TEAM || super::team_client::dispatching(module)
+                    })
                     .filter(|module| !module.hooks.is_empty())?
                     .clone();
                 drop(slot);

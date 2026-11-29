@@ -36,6 +36,10 @@ impl Notices {
         }
     }
 
+    pub(super) fn reload(&self) {
+        *self.history.lock().expect("Team budget notices") = read_budget_notices(&self.path);
+    }
+
     pub(super) fn history(&self, session: &Session) -> Value {
         let Ok(history) = self.history.lock() else {
             return json!([]);

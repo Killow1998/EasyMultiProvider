@@ -24,6 +24,7 @@ pub struct ManagementClaim {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum CallbackScope {
+    Read,
     /// Usage backfill and foreground access checks.
     Usage,
     /// Identity and budget polling.
@@ -34,6 +35,7 @@ impl CallbackScope {
     #[must_use]
     pub fn allows(self, method: &str) -> bool {
         let allowed: &[&str] = match self {
+            Self::Read => &[STATE_READ],
             Self::Usage => &[
                 STATE_READ,
                 STATE_CLEAR,

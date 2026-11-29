@@ -116,13 +116,17 @@ pub fn run(
         )))
     });
     handlers.register(HookPhase::ProjectAccounts.method(), |params, _, peer| {
-        let HookInput::<AccountsSnapshot> { input, .. } = decode(params)?;
-        let profile = workspace::profile(&workspace::Host::unleased(peer))?;
+        let HookInput::<AccountsSnapshot> {
+            input, host_lease, ..
+        } = decode(params)?;
+        let profile = workspace::profile(&workspace::Host::inherit(peer, host_lease.as_deref()))?;
         Ok(json!({"status":"claimed", "value":rules::project(&profile, input)}))
     });
     handlers.register(HookPhase::ProjectCatalog.method(), |params, _, peer| {
-        let HookInput::<CatalogSnapshot> { input, .. } = decode(params)?;
-        let profile = workspace::profile(&workspace::Host::unleased(peer))?;
+        let HookInput::<CatalogSnapshot> {
+            input, host_lease, ..
+        } = decode(params)?;
+        let profile = workspace::profile(&workspace::Host::inherit(peer, host_lease.as_deref()))?;
         Ok(json!({"status":"claimed", "value":rules::project_catalog(&profile, input)}))
     });
     handlers.register(
@@ -131,13 +135,19 @@ pub fn run(
             let _permit = workspace
                 .enter()
                 .ok_or_else(|| error(ErrorCode::InternalError, "Team is not active"))?;
-            let HookInput::<AccessFacts> { input, .. } = decode(params)?;
-            let stream = workspace::Host::begin(
-                peer,
-                emp_modules::team_host::OperationClaim::Callback(
-                    emp_modules::team_host::CallbackScope::Usage,
-                ),
-            )?;
+            let HookInput::<AccessFacts> {
+                input, host_lease, ..
+            } = decode(params)?;
+            let stream = if host_lease.is_some() {
+                workspace::Host::inherit(peer, host_lease.as_deref())
+            } else {
+                workspace::Host::begin(
+                    peer,
+                    emp_modules::team_host::OperationClaim::Callback(
+                        emp_modules::team_host::CallbackScope::Usage,
+                    ),
+                )?
+            };
             let peer = &stream;
             let profile = workspace::profile(peer)?;
             let decision = rules::access(&profile, &input, |check, session| match check {

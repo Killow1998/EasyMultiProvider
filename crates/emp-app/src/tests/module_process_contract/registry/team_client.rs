@@ -180,6 +180,10 @@ pub(super) fn install(root: &Path, dual: bool) {
 }
 
 fn install_candidate(root: &Path, dual: bool, mode: &str) {
+    install_candidate_with_env(root, dual, mode, "");
+}
+
+fn install_candidate_with_env(root: &Path, dual: bool, mode: &str, env: &str) {
     let directory = root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
     let settings = directory.join("modules.json");
@@ -209,7 +213,7 @@ fn install_candidate(root: &Path, dual: bool, mode: &str) {
     let executable = executable.to_str().unwrap().replace('\'', "'\\''");
     let marker = root.join("api3-pids");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$$\" >> '{}'\nEMP_TEST_API3_HANDSHAKE={mode} exec '{executable}' --exact tests::module_process_contract::module_fixture --nocapture 3>&1 1>&2\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" >> '{}'\n{env} EMP_TEST_API3_HANDSHAKE={mode} exec '{executable}' --exact tests::module_process_contract::module_fixture --nocapture 3>&1 1>&2\n",
         marker.display(),
     );
     let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
@@ -1413,6 +1417,61 @@ fn api3_notice_is_displayed_once_when_core_receipt_is_lost() {
 }
 
 #[test]
+fn admitted_team_hook_can_read_its_profile_after_drain_starts() {
+    fixture(true, false, async |server, _, _, _| {
+        let state = server.state.clone();
+        tokio::task::spawn_blocking(move || {
+            let hooks = crate::modules::legacy_policy(&state).call_hooks(None, None);
+            let claim = state.backend.modules.registry.claim("team").unwrap();
+            let mut drain = None;
+            let projection = hooks
+                .operation
+                .unwrap()
+                .dispatch(
+                    HookPhase::ProjectAccounts,
+                    || {
+                        drain = Some(claim.pause().unwrap());
+                        json!({"accounts":{}})
+                    },
+                    |_, projection: Value| Ok(Some(projection)),
+                )
+                .expect("the admitted hook can read during drain");
+            assert!(projection.is_some());
+            drain.unwrap().wait(std::time::Instant::now()).unwrap();
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn api2_fallback_reads_notices_written_by_the_old_api3_generation() {
+    fixture(true, true, async |server, root, workspace, _| {
+        exhaust_budget(workspace);
+        assert_eq!(
+            check_access(server, true).await["error"]["code"],
+            "workspace_budget_reached"
+        );
+        let api3 = get(server, "notices", 200).await;
+        assert_eq!(api3.as_array().unwrap().len(), 1);
+        change_module(server, "team", "disable", 200).await;
+        let modules = root.join("state/modules");
+        let saved: Value =
+            serde_json::from_slice(&fs::read(modules.join("modules.json")).unwrap()).unwrap();
+        let digest = saved["team"]["by_host_api"]["3"]["artifact"]["digest"]
+            .as_str()
+            .unwrap();
+        fs::rename(
+            modules.join(format!("team-{digest}")),
+            modules.join("disabled-api3"),
+        )
+        .unwrap();
+        change_module(server, "team", "enable", 200).await;
+        assert_eq!(get(server, "notices", 200).await[0]["id"], api3[0]["id"]);
+    });
+}
+
+#[test]
 fn api3_started_management_keeps_its_generation_until_commit() {
     fixture(true, false, async |server, root, workspace, base| {
         let profile = root.join("state/team-profile.json");
@@ -1472,16 +1531,16 @@ fn cold_start_save_failure_keeps_both_team_reporters_parked() {
         fixture_with_install(
             true,
             Arc::default(),
-            |root, _| {
+            |root, base| {
                 if api3 {
-                    install_candidate(root, false, "team-api3");
-                } else {
-                    super::install_worker_fixture(
+                    install_candidate_with_env(
                         root,
-                        super::TEAM_MODULE,
-                        "panel",
-                        "while read -r line; do :; done",
+                        false,
+                        "team-host",
+                        &format!("EMP_TEST_USAGE_VPS={}", base.trim_start_matches("http://")),
                     );
+                } else {
+                    install_reporting_api2(root, base);
                 }
                 super::obstruct_install_save(root);
                 UsageState::new(&root.join("state"), Arc::default()).ledger.record_completion(
@@ -1519,29 +1578,46 @@ fn cold_start_save_failure_keeps_both_team_reporters_parked() {
                 let pending = outbox(server, SCOPE);
                 assert_eq!(pending.len(), 1);
                 if api3 {
-                    let report = workspace.gate("report");
-                    crate::modules::host::usage_ready(&active(server));
-                    let report = observed(report).await;
-                    assert_eq!(report.body["events"][0]["id"], pending[0].0);
-                    report.reply.send(Reply::Default).ok().unwrap();
+                    let team = active(server);
+                    crate::modules::host::usage_ready(&team);
+                    let result = tokio::task::spawn_blocking(move || {
+                        team.connection
+                            .call(super::team_host::READY, Value::Null, budget())
+                            .unwrap()
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        result, false,
+                        "the mod's own wakeup must not obtain a reporter"
+                    );
+                } else {
+                    let state = server.state.clone();
+                    let denied = tokio::task::spawn_blocking(move || {
+                        let owner = crate::modules::AccessContext::default().budget_owner(&state);
+                        crate::modules::legacy_policy(&state)
+                            .subscription_budget(&format!("team-{SHARE}"), &owner, || None)
+                            .unwrap_err()
+                            .public_error(&state)
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(denied.body["error"]["code"], "workspace_budget_unavailable");
                 }
+                assert!(workspace.requests.lock().unwrap().is_empty());
+                assert_eq!(outbox(server, SCOPE), pending);
             },
         );
     }
 }
 
-#[test]
-fn api2_frontend_budget_leases_the_writer_through_its_ack() {
-    fixture_with_install(
-        true,
-        Arc::default(),
-        |root, base| {
-            let budget = json!({"value":{"url":format!("{base}/workspace/v1/budget-status"),
+fn install_reporting_api2(root: &Path, base: &str) {
+    let budget = json!({"value":{"url":format!("{base}/workspace/v1/budget-status"),
                 "method":"get","announcement_origin":null},"error":null});
-            let report = json!({"url":format!("{base}/workspace/v1/report"),
+    let report = json!({"url":format!("{base}/workspace/v1/report"),
                 "method":"post","announcement_origin":null});
-            let handler = format!(
-                r#"
+    let handler = format!(
+        r#"
                 while read -r line; do
                     case "$line" in
                         *'"action":"report"'*)
@@ -1552,9 +1628,16 @@ fn api2_frontend_budget_leases_the_writer_through_its_ack() {
                     esac
                 done
             "#
-            );
-            super::install_worker_fixture(root, super::TEAM_MODULE, "panel", &handler);
-        },
+    );
+    super::install_worker_fixture(root, super::TEAM_MODULE, "panel", &handler);
+}
+
+#[test]
+fn api2_frontend_budget_leases_the_writer_through_its_ack() {
+    fixture_with_install(
+        true,
+        Arc::default(),
+        install_reporting_api2,
         async |server, root, workspace, _| {
             crate::modules::legacy_policy(&server.state).isolate_team_for_test();
             queue(server, SCOPE, "queued-for-frontend-budget");
