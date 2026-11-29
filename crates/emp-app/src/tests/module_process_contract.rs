@@ -18,6 +18,7 @@ use std::{
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 
 mod data;
+mod diagnostics;
 mod hooks;
 mod registry;
 
@@ -72,6 +73,10 @@ fn module_fixture() {
         return;
     }
     let mut output = OpenOptions::new().write(true).open("/dev/fd/3").unwrap();
+    if let Some(close) = mode.strip_prefix("diagnostics-") {
+        diagnostics::child(output, close);
+        return;
+    }
     if mode.starts_with("escape-") {
         let mut descendant = Command::new("sh")
             .args(["-c", r#"exec "$@" 4>&1 1>&2"#, "sh"])
@@ -433,7 +438,7 @@ async fn duplicate_keys_in_the_handshake_manifest_disconnect() {
             )
         },
         || {},
-        None,
+        (None, None),
     );
     let (outcome, ()) = tokio::join!(start, async {
         let _report = accept_sideband(&listener).await;
@@ -562,7 +567,7 @@ async fn stop_waits_for_each_io_thread_after_interrupting_detached_pipes() {
                 )
             },
             || {},
-            None,
+            (None, None),
         )
         .await
         .unwrap();
@@ -654,7 +659,7 @@ async fn a_final_response_is_drained_after_exit_even_with_a_detached_descendant(
         move || {
             pipes_closed.send(()).unwrap();
         },
-        None,
+        (None, None),
     )
     .await
     .unwrap();

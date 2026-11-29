@@ -1577,19 +1577,68 @@ fn prepared_update_validates_gateway_artifact_even_with_corrupt_credentials() {
     let vault = emp_state::VaultStore::from_sources(None, &state.join("master.key")).unwrap();
     fs::write(&clients, b"{invalid gateway credentials").unwrap();
     fs::remove_file(modules.join(format!("gateway-{digest}"))).unwrap();
-    let opened = Modules::open(modules)
-        .activate(
-            Startup::PreparedUpdate,
-            &json!({}),
-            crate::modules::GatewayClientsHandle::open(clients, &vault),
-            None,
-        )
+    let pending = Modules::open(modules);
+    let opened = pending
+        .validate_required(Startup::PreparedUpdate)
+        .and_then(|()| {
+            pending.activate(
+                Startup::PreparedUpdate,
+                &json!({}),
+                crate::modules::GatewayClientsHandle::open(clients, &vault),
+                None,
+            )
+        })
         .and_then(|modules| modules.recover(Startup::PreparedUpdate));
     assert_eq!(
         opened
             .expect_err("invalid selected Gateway artifact")
             .to_string(),
         "module_not_installed"
+    );
+}
+
+#[test]
+fn damaged_gateway_ciphertext_requires_a_decryptable_second_credential() {
+    use crate::{error::AppError, startup_recovery::open_vault};
+    use emp_state::{FilesystemError, VaultStore};
+    use std::fs;
+
+    let dir = fixture_dir().unwrap();
+    let state = dir.path().join("state");
+    emp_state::filesystem::create_private_directory(&state).unwrap();
+    let vault = VaultStore::from_sources(None, &state.join("master.key")).unwrap();
+    let credential = state.join("providers-key");
+    vault
+        .write_encrypted_text(&credential, "fixture credential")
+        .unwrap();
+    let mut config = json!({"providers":[{"api_key_file": credential}]});
+    let mut damaged = emp_state::vault::VAULT_MAGIC.to_vec();
+    damaged.extend_from_slice(b"broken");
+    fs::write(state.join("gateway-clients.json"), &damaged).unwrap();
+    assert!(open_vault(&config, &state, false).is_ok());
+    config["providers"][0]["api_key_file"] = json!(state.join("missing.enc"));
+    assert!(matches!(
+        open_vault(&config, &state, false),
+        Err(AppError::Filesystem(
+            FilesystemError::CredentialDecryptFailed
+        ))
+    ));
+    config["providers"] = json!([]);
+    assert!(matches!(
+        open_vault(&config, &state, false),
+        Err(AppError::Filesystem(
+            FilesystemError::CredentialDecryptFailed
+        ))
+    ));
+    fs::remove_file(state.join("master.key")).unwrap();
+    assert!(matches!(
+        open_vault(&config, &state, false),
+        Err(AppError::CredentialKeyMissing)
+    ));
+    assert!(!state.join("master.key").exists());
+    assert_eq!(
+        fs::read(state.join("gateway-clients.json")).unwrap(),
+        damaged
     );
 }
 

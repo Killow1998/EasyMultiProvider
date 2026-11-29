@@ -129,7 +129,7 @@ async fn check_disconnect(server: &ServerHandle, root: &Path) {
             Peer::connect(side, reader, writer, handlers)
         },
         || {},
-        None,
+        (None, None),
     )
     .await
     .unwrap();

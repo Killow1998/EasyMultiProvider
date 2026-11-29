@@ -7,7 +7,7 @@ use axum::http::HeaderValue;
 use emp_modules::{
     handshake::{AERO_ID, INITIALIZE, Initialize, Initialized},
     manifest::{Contribution, HOST_API_V3, ManifestError, ModuleManifest},
-    peer::{CallError, Handlers, Peer, PeerHandle, Side},
+    peer::{CallError, Handlers, Peer, PeerHandle, ProcessDiagnostics, Side},
 };
 use std::{
     fmt, io,
@@ -31,6 +31,7 @@ pub struct ModuleProcess {
     pub(crate) data_endpoint: Option<DataEndpoint>,
     generation: Arc<Generation>,
     exit: oneshot::Receiver<io::Result<ExitStatus>>,
+    pub(crate) diagnostics: Option<ProcessDiagnostics>,
 }
 
 struct Generation {
@@ -177,9 +178,31 @@ impl ModuleProcess {
             timeout,
             Peer::connect,
             || {},
-            callbacks,
+            (callbacks, None),
         )
         .await
+    }
+
+    pub(crate) async fn start_observed(
+        command: Command,
+        state_dir: &Path,
+        handlers: Handlers,
+        timeout: Duration,
+        callbacks: Option<&CallbackHost>,
+        diagnostics: ProcessDiagnostics,
+    ) -> Result<(Self, ValidatedManifest), StartError> {
+        let observed = diagnostics.clone();
+        Self::start_with_connector(
+            command,
+            state_dir,
+            handlers,
+            timeout,
+            move |side, reader, writer, handlers| observed.connect(side, reader, writer, handlers),
+            || {},
+            (callbacks, Some(diagnostics.clone())),
+        )
+        .await
+        .inspect_err(|_| diagnostics.identified(None))
     }
 
     pub(crate) async fn start_with_connector(
@@ -189,7 +212,7 @@ impl ModuleProcess {
         timeout: Duration,
         connect: impl FnOnce(Side, BufReader<Reader>, Writer, Handlers) -> io::Result<Peer>,
         process_exited: impl FnOnce() + Send + 'static,
-        callbacks: Option<&CallbackHost>,
+        (callbacks, diagnostics): (Option<&CallbackHost>, Option<ProcessDiagnostics>),
     ) -> Result<(Self, ValidatedManifest), StartError> {
         let initialize = Initialize {
             host_api: HOST_API_V3,
@@ -209,6 +232,26 @@ impl ModuleProcess {
         })?;
         let (module_stdin, writer) = io::pipe().map_err(StartError::Host)?;
         let (reader, module_stdout) = io::pipe().map_err(StartError::Host)?;
+        command.stderr(Stdio::null());
+        #[cfg(unix)]
+        let (close_stderr, stderr_reader) = diagnostics
+            .as_ref()
+            .map(|log| -> io::Result<_> {
+                let (reader, stderr) = io::pipe()?;
+                let (reader, _, close) = interruptible(reader, writer.try_clone()?)?;
+                let stderr_reader = log.capture_reader(reader)?;
+                command.stderr(stderr);
+                Ok((close, stderr_reader))
+            })
+            .transpose()
+            .map_err(StartError::Host)?
+            .unzip();
+        #[cfg(windows)]
+        let stderr_reader = diagnostics
+            .as_ref()
+            .map(|log| log.capture(&mut command))
+            .transpose()
+            .map_err(StartError::Host)?;
         #[cfg(unix)]
         let (reader, writer, close_pipes) =
             interruptible(reader, writer).map_err(StartError::Host)?;
@@ -217,10 +260,7 @@ impl ModuleProcess {
             #[cfg(windows)]
             windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
         );
-        command
-            .stdin(module_stdin)
-            .stdout(module_stdout)
-            .stderr(Stdio::null());
+        command.stdin(module_stdin).stdout(module_stdout);
         let (monitor, start_monitor) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
         thread::Builder::new()
             .name("emp-module-monitor".into())
@@ -264,7 +304,10 @@ impl ModuleProcess {
             Ok(tree) => tree,
             Err(error) => {
                 let _ = child.kill();
-                let _ = child.wait();
+                let status = child.wait();
+                if let Some(log) = &diagnostics {
+                    log.exited(&status);
+                }
                 return Err(StartError::Host(error));
             }
         };
@@ -281,7 +324,10 @@ impl ModuleProcess {
             Ok(peer) => peer,
             Err(error) => {
                 generation.invalidate();
-                let _ = generation.tree.wait(&mut child);
+                let status = generation.tree.wait(&mut child);
+                if let Some(log) = &diagnostics {
+                    log.exited(&status);
+                }
                 return Err(StartError::Host(error));
             }
         };
@@ -289,6 +335,7 @@ impl ModuleProcess {
         let on_disconnect = generation.clone();
         connection.on_disconnect(move || on_disconnect.invalidate());
         let monitored = generation.clone();
+        let monitored_diagnostics = diagnostics.clone();
         let (finished, exit) = oneshot::channel();
         monitor
             .send(Box::new(move || {
@@ -296,9 +343,16 @@ impl ModuleProcess {
                     .tree
                     .wait_with_group_stop(&mut child, || monitored.invalidate());
                 #[cfg(unix)]
-                drop(close_pipes);
+                drop((close_pipes, close_stderr));
                 process_exited();
-                let _ = finished.send(peer.join().and(status));
+                let joined = peer.join();
+                if let Some(stderr_reader) = stderr_reader {
+                    let _ = stderr_reader.join();
+                }
+                if let Some(log) = &monitored_diagnostics {
+                    log.exited(&status);
+                }
+                let _ = finished.send(joined.and(status));
             }))
             .expect("module monitor is waiting for the child");
         let mut process = Self {
@@ -306,6 +360,7 @@ impl ModuleProcess {
             data_endpoint: None,
             generation,
             exit,
+            diagnostics,
         };
         let connection = process.connection();
         let result = tokio::task::spawn_blocking(move || {
@@ -322,6 +377,14 @@ impl ModuleProcess {
         .await
         .map_err(|error| StartError::Host(io::Error::other(error)))
         .and_then(|result| result);
+        if let Some(log) = &process.diagnostics {
+            log.identified(
+                result
+                    .as_ref()
+                    .ok()
+                    .map(|(manifest, _)| manifest.module_version.as_str()),
+            );
+        }
         match result {
             Ok((manifest, data_port)) => {
                 process.data_endpoint = data_port.map(|port| DataEndpoint {
@@ -339,7 +402,7 @@ impl ModuleProcess {
                 Ok((process, manifest))
             }
             Err(error) => {
-                let _ = process.stop().await;
+                let _ = process.retire("", "handshake_failed").await;
                 Err(error)
             }
         }
@@ -368,7 +431,10 @@ impl ModuleProcess {
         (&mut self.exit).await.map_err(io::Error::other)?
     }
 
-    pub(crate) async fn retire(mut self, id: &str) -> io::Result<ExitStatus> {
+    pub(crate) async fn retire(mut self, id: &str, reason: &'static str) -> io::Result<ExitStatus> {
+        if let Some(log) = &self.diagnostics {
+            log.retiring(reason);
+        }
         if id == AERO_ID {
             self.connection.close_output();
             if let Ok(result) = tokio::time::timeout(Duration::from_secs(5), &mut self.exit).await {

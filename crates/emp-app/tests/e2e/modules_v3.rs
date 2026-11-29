@@ -417,6 +417,87 @@ fn m01_api3_rejected_current_uses_api2_and_keeps_device_credentials() {
 }
 
 #[test]
+fn private_gateway_and_team_damage_preserves_files_and_other_inference() {
+    let upstream = Upstream::start();
+    let workspace = Workspace::with_routes(&upstream);
+    let state = workspace.root.join("state");
+    emp_state::filesystem::create_private_directory(&state).unwrap();
+    let vault = emp_state::VaultStore::from_sources(None, &state.join("master.key")).unwrap();
+    let key = state.join("secrets/responses.key.enc");
+    vault.write_encrypted_text(&key, PROVIDER_KEY).unwrap();
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
+    let provider = config["providers"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["id"] == "responses")
+        .unwrap();
+    provider.as_object_mut().unwrap().remove("api_key");
+    provider["api_key_file"] = json!(key);
+    provider["decision_api"] = json!({"protocol":"openai","model":"m01-decision-model"});
+    config["decision_provider"] = json!("responses");
+    workspace.write_config(config);
+    let gateway = v2(&workspace, "gateway", false);
+    let team = v2(&workspace, "team", false);
+    let decision = v2(&workspace, "decision", false);
+    save(
+        &workspace,
+        &json!({"gateway":install(Some(&gateway),None),"team":install(Some(&team),None),
+                "decision":install(Some(&decision),None)}),
+    );
+    let gateway_path = state.join("gateway-clients.json");
+    let team_path = state.join("team-profile.json");
+    let mut damaged = emp_state::vault::VAULT_MAGIC.to_vec();
+    damaged.extend_from_slice(b"damaged-fixture");
+    fs::write(&gateway_path, &damaged).unwrap();
+    vault
+        .write_encrypted_json(&team_path, &json!({"imported":false}))
+        .unwrap();
+    let team_bytes = fs::read(&team_path).unwrap();
+    let side = sideband();
+    let emp = start(&workspace, &side, None, None);
+    for (id, error) in [
+        ("gateway", "invalid_gateway_clients"),
+        ("team", "workspace_local_storage_unavailable"),
+    ] {
+        let status = status(&emp, id);
+        assert_eq!(status["active"], false, "{status}");
+        assert_eq!(status["error"], error);
+    }
+    assert_eq!(
+        emp.post("/api/gateway/clients", &json!({"name":"should be refused"}))
+            .status,
+        404
+    );
+    upstream.reply_json(&json!({"decision":"independent route"}));
+    let response = emp.codex(
+        "POST",
+        "/v1/decisions",
+        Some(&json!({"input":"usable route"})),
+    );
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(response.json()["decision"], "independent route");
+    let forwarded = upstream.next_forwarded();
+    assert_eq!(forwarded.path, "/v1/systemone");
+    assert_eq!(
+        forwarded.headers["authorization"],
+        format!("Bearer {PROVIDER_KEY}")
+    );
+    emp.stop();
+    assert_eq!(fs::read(&gateway_path).unwrap(), damaged);
+    assert_eq!(fs::read(&team_path).unwrap(), team_bytes);
+    fs::remove_file(gateway_path).unwrap();
+    fs::remove_file(team_path).unwrap();
+    let restarted = start(&workspace, &side, None, None);
+    for id in ["gateway", "team"] {
+        let status = status(&restarted, id);
+        assert_eq!(status["active"], true, "{status}");
+    }
+    restarted.stop();
+}
+
+#[test]
 fn m01_api2_versions_drive_status_and_release_offers_only_for_ids_without_v3_records() {
     let workspace = Workspace::new();
     let gateway = v3(&workspace, "gateway", "valid");

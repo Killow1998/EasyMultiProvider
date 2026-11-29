@@ -406,6 +406,55 @@ async fn login(server: &ServerHandle, base: &str, name: &str) {
     );
 }
 
+#[test]
+fn team_invite_result_and_login_credentials_stay_out_of_the_core_journal() {
+    const INVITE: &str = "invite-only-for-s12d-fixture";
+    const PASSWORD: &str = "password-only-for-s12d-fixture";
+    const TOKEN: &str = "token-only-for-s12d-fixture";
+    fixture(false, false, async |server, root, workspace, base| {
+        let login = workspace.gate("login");
+        let (signed_in, ()) = tokio::join!(
+            post(
+                server,
+                "login",
+                json!({"base":base,"name":"fixture-user","password":PASSWORD}),
+                200
+            ),
+            async {
+                let request = observed(login).await;
+                assert_eq!(request.body["password"], PASSWORD);
+                let mut response = identity();
+                response["token"] = json!(TOKEN);
+                assert!(
+                    request
+                        .reply
+                        .send(Reply::Json(StatusCode::OK, response))
+                        .is_ok()
+                );
+            }
+        );
+        assert_eq!(signed_in["joined"], true);
+        let issue = workspace.gate("join-code");
+        let (invited, ()) = tokio::join!(post(server, "issue_invite", json!({}), 200), async {
+            let request = observed(issue).await;
+            assert_eq!(request.token.as_deref(), Some(TOKEN));
+            assert!(
+                request
+                    .reply
+                    .send(Reply::Json(StatusCode::OK, json!({"code":INVITE})))
+                    .is_ok()
+            );
+        });
+        assert_eq!(invited["code"], INVITE);
+        super::change_module(server, "team", "disable", 200).await;
+        let journal = crate::tests::internal_events_contract::flushed_journal(root, &server.state);
+        let journal = serde_json::to_string(&journal).unwrap();
+        for value in [INVITE, PASSWORD, TOKEN, "Content-Length:"] {
+            assert!(!journal.contains(value));
+        }
+    });
+}
+
 async fn check_access(server: &ServerHandle, shared: bool) -> Value {
     budget_request(active(server).connection.clone(), shared).await
 }

@@ -332,17 +332,16 @@ impl Peer {
         writer: impl Write + Send + 'static,
         handlers: Handlers,
     ) -> io::Result<Self> {
-        Self::connect_inner(side, reader, writer, handlers, |_| {}, || {}, |_, _| {})
+        Self::connect_inner(side, reader, writer, handlers, |_| {}, |_| {}, |_, _| {})
     }
 
-    #[cfg(feature = "test-support")]
-    pub fn connect_observed(
+    pub fn connect_with_exit(
         side: Side,
         reader: impl BufRead + Send + 'static,
         writer: impl Write + Send + 'static,
         handlers: Handlers,
         reader_exiting: impl FnOnce(Option<io::ErrorKind>) + Send + 'static,
-        writer_exiting: impl FnOnce() + Send + 'static,
+        writer_exiting: impl FnOnce(Option<io::ErrorKind>) + Send + 'static,
     ) -> io::Result<Self> {
         Self::connect_inner(
             side,
@@ -356,6 +355,20 @@ impl Peer {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn connect_observed(
+        side: Side,
+        reader: impl BufRead + Send + 'static,
+        writer: impl Write + Send + 'static,
+        handlers: Handlers,
+        reader_exiting: impl FnOnce(Option<io::ErrorKind>) + Send + 'static,
+        writer_exiting: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::connect_with_exit(side, reader, writer, handlers, reader_exiting, |_| {
+            writer_exiting()
+        })
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn connect_observing_frames(
         side: Side,
         reader: impl BufRead + Send + 'static,
@@ -363,7 +376,7 @@ impl Peer {
         handlers: Handlers,
         observe: impl FnMut(&Message, &PeerHandle) + Send + 'static,
     ) -> io::Result<Self> {
-        Self::connect_inner(side, reader, writer, handlers, |_| {}, || {}, observe)
+        Self::connect_inner(side, reader, writer, handlers, |_| {}, |_| {}, observe)
     }
 
     fn connect_inner(
@@ -372,7 +385,7 @@ impl Peer {
         mut writer: impl Write + Send + 'static,
         handlers: Handlers,
         reader_exiting: impl FnOnce(Option<io::ErrorKind>) + Send + 'static,
-        writer_exiting: impl FnOnce() + Send + 'static,
+        writer_exiting: impl FnOnce(Option<io::ErrorKind>) + Send + 'static,
         observe: impl FnMut(&Message, &PeerHandle) + Send + 'static,
     ) -> io::Result<Self> {
         let (send, frames) = mpsc::channel();
@@ -393,8 +406,7 @@ impl Peer {
         let writer = thread::Builder::new()
             .name("emp-peer-writer".into())
             .spawn(move || {
-                output.write_loop(&mut writer, frames);
-                writer_exiting();
+                writer_exiting(output.write_loop(&mut writer, frames));
             })?;
         let input = handle.clone();
         let reader = thread::Builder::new()
@@ -596,7 +608,11 @@ impl PeerHandle {
         }
     }
 
-    fn write_loop(&self, writer: &mut impl Write, frames: mpsc::Receiver<Outgoing>) {
+    fn write_loop(
+        &self,
+        writer: &mut impl Write,
+        frames: mpsc::Receiver<Outgoing>,
+    ) -> Option<io::ErrorKind> {
         for message in frames {
             let (reply, frame) = match message {
                 Outgoing::Request(reply, frame) => (Some(reply), frame),
@@ -619,15 +635,17 @@ impl PeerHandle {
                 reply.written(result.is_ok());
             }
             if let Err(error) = result {
+                let kind = error.kind();
                 let mut state = self.connection.lock().unwrap();
                 if let Some(connection) = state.as_mut() {
                     connection.writer.take();
                     connection.pending.retain(|_, reply| !reply.settle_unsent());
                     connection.signal_closed(Err(error));
                 }
-                break;
+                return Some(kind);
             }
         }
+        None
     }
 
     fn read_loop(
@@ -923,3 +941,5 @@ fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<Message>> {
         .map(Some)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "cannot read peer frame"))
 }
+mod diagnostics;
+pub use diagnostics::ProcessDiagnostics;

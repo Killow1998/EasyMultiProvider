@@ -1,11 +1,8 @@
-use emp_modules::{
-    Command, Module,
-    legacy_v2::{HOST_API, Hello, PROTOCOL, Reply},
-};
-use serde_json::Value;
+use super::{Command, HOST_API, Hello, Module, PROTOCOL, Reply};
+use crate::peer::ProcessDiagnostics;
+use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    path::Path,
+    io::{self, BufRead, BufReader, Read, Write},
     process::{Child, Command as Process, Stdio},
     sync::{
         Arc, Mutex,
@@ -16,35 +13,42 @@ use std::{
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) type ChildHandle = Arc<Mutex<Option<Child>>>;
+pub type ChildHandle = Arc<Mutex<Option<Child>>>;
 
-pub(super) struct Worker {
+pub struct Worker {
     module: Module,
-    pub(super) module_version: String,
-    pub(super) panel: String,
-    pub(super) child: ChildHandle,
+    pub module_version: String,
+    pub panel: String,
+    pub child: ChildHandle,
     commands: Option<SyncSender<Vec<u8>>>,
     replies: Receiver<Vec<u8>>,
+    diagnostics: Option<ProcessDiagnostics>,
 }
 
 impl Worker {
-    pub(super) fn open(path: &Path, module: Module) -> Result<Self, &'static str> {
-        let mut process = Process::new(path);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            process.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        }
-        let mut child = process
+    pub fn open(
+        mut process: Process,
+        module: Module,
+        diagnostics: Option<ProcessDiagnostics>,
+        activating: bool,
+    ) -> Result<Self, &'static str> {
+        process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| "module_start_failed")?;
+            .stderr(Stdio::null());
+        if let Some(log) = &diagnostics {
+            drop(
+                log.capture(&mut process)
+                    .map_err(|_| "module_start_failed")?,
+            );
+        }
+        let mut child = process.spawn().map_err(|_| "module_start_failed")?;
+        drop(process);
         let mut writer = child.stdin.take().expect("piped stdin");
         let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
         let (sender, replies) = mpsc::sync_channel(1);
         let (commands, input) = mpsc::sync_channel::<Vec<u8>>(1);
+        let control = diagnostics.clone();
         let mut worker = Self {
             module,
             module_version: String::new(),
@@ -52,26 +56,33 @@ impl Worker {
             child: Arc::new(Mutex::new(Some(child))),
             commands: Some(commands),
             replies,
+            diagnostics,
         };
         std::thread::Builder::new()
             .name(format!("empmod-{}", module.id()))
             .spawn(move || {
-                loop {
+                let reason = loop {
                     let mut line = Vec::new();
-                    if reader
+                    match reader
                         .by_ref()
                         .take(MAX_FRAME_BYTES as u64)
                         .read_until(b'\n', &mut line)
-                        .is_err()
-                        || line.last() != Some(&b'\n')
-                        || sender.send(line).is_err()
                     {
-                        break;
+                        Ok(0) => break "eof",
+                        Ok(_) if line.last() == Some(&b'\n') => {}
+                        Ok(_) => break "invalid_frame",
+                        Err(_) => break "read_failed",
                     }
-                    let Ok(message) = input.recv() else { break };
+                    if sender.send(line).is_err() {
+                        return;
+                    }
+                    let Ok(message) = input.recv() else { return };
                     if writer.write_all(&message).is_err() {
-                        break;
+                        break "write_failed";
                     }
+                };
+                if let Some(log) = control {
+                    log.event("module_control_closed", json!({"reason":reason}));
                 }
             })
             .map_err(|_| "module_start_failed")?;
@@ -79,7 +90,8 @@ impl Worker {
             .replies
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "module_start_failed")?;
-        let hello: Hello = serde_json::from_slice(&line).map_err(|_| "invalid_module_handshake")?;
+        let hello: Hello = serde_json::from_slice(&line)
+            .map_err(|_| worker.bad_frame("invalid_module_handshake"))?;
         if hello.module != module || hello.protocol != PROTOCOL || hello.host_api != Some(HOST_API)
         {
             return Err("incompatible_module");
@@ -88,6 +100,12 @@ impl Worker {
             .module_version
             .filter(|version| !version.is_empty())
             .ok_or("invalid_module_handshake")?;
+        if let Some(log) = &worker.diagnostics {
+            log.identified(Some(&worker.module_version));
+            if activating {
+                log.phase("activating");
+            }
+        }
         let panel = worker
             .call(&Command::ReadPanel)?
             .map_err(|_| "invalid_module_panel")?;
@@ -98,10 +116,7 @@ impl Worker {
         Ok(worker)
     }
 
-    pub(super) fn call(
-        &mut self,
-        command: &Command,
-    ) -> Result<Result<Value, String>, &'static str> {
+    pub fn call(&mut self, command: &Command) -> Result<Result<Value, String>, &'static str> {
         let mut message = serde_json::to_vec(command).map_err(|_| "invalid_module_command")?;
         if message.len() >= MAX_FRAME_BYTES {
             return Ok(Err("invalid_module_command".into()));
@@ -116,24 +131,35 @@ impl Worker {
             .replies
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "module_unresponsive")?;
-        let reply: Reply = serde_json::from_slice(&line).map_err(|_| "invalid_module_reply")?;
+        let reply: Reply =
+            serde_json::from_slice(&line).map_err(|_| self.bad_frame("invalid_module_reply"))?;
         Ok(match reply.error {
             Some(error) => Err(error),
             None => Ok(reply.value),
         })
     }
-}
+    fn bad_frame(&self, error: &'static str) -> &'static str {
+        if let Some(log) = &self.diagnostics {
+            log.event("module_control_closed", json!({"reason":"invalid_frame"}));
+        }
+        error
+    }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.commands.take();
-        let mut child = self
+    pub fn retire(&mut self, reason: &'static str, handoff: bool) -> io::Result<()> {
+        let Some(mut child) = self
             .child
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()
-            .expect("module child");
-        if self.module == Module::Aero {
+        else {
+            return Ok(());
+        };
+        if let Some(log) = &self.diagnostics {
+            log.identified(None);
+            log.retiring(reason);
+        }
+        self.commands.take();
+        if self.module == Module::Aero && !handoff {
             let until = std::time::Instant::now() + Duration::from_secs(5);
             while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until {
                 #[expect(
@@ -143,7 +169,19 @@ impl Drop for Worker {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        if !handoff {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        if let Some(log) = &self.diagnostics {
+            log.exited(&status);
+        }
+        status.map(drop)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.retire("worker_dropped", false);
     }
 }

@@ -7,6 +7,7 @@ use crate::modules::{
 };
 use emp_modules::{
     handshake::{ACTIVATE_STATE, AERO_ACTIVATE, AERO_DRAIN, AERO_ID},
+    peer::{CallError, ProcessDiagnostics},
     team_host::WRITER_PROBE,
 };
 use std::{
@@ -28,6 +29,7 @@ pub(crate) struct V3Host {
     callback_port: NonZeroU16,
     key_len: usize,
     generation: AtomicU64,
+    diagnostics: Arc<crate::services::observation::diagnostics::Diagnostics>,
 }
 
 pub(super) enum StartError {
@@ -35,6 +37,7 @@ pub(super) enum StartError {
     /// The module's own state location is unusable: no other candidate is tried, a normal cold
     /// start leaves only this module unavailable.
     Storage(&'static str),
+    PrivateState(&'static str),
     Host(io::Error),
 }
 
@@ -44,6 +47,7 @@ impl V3Host {
         public_port: u16,
         callback_port: NonZeroU16,
         key_len: usize,
+        diagnostics: Arc<crate::services::observation::diagnostics::Diagnostics>,
     ) -> Self {
         Self {
             runtime,
@@ -51,7 +55,19 @@ impl V3Host {
             callback_port,
             key_len,
             generation: AtomicU64::new(0),
+            diagnostics,
         }
+    }
+
+    pub(super) fn launch(&self, id: &'static str) -> (u64, ProcessDiagnostics) {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
+        let diagnostics = self.diagnostics.clone();
+        (
+            generation,
+            ProcessDiagnostics::new(id, generation, move |event, fields| {
+                diagnostics.journal.event("warning", event, fields);
+            }),
+        )
     }
 
     pub(super) fn callbacks(&self) -> CallbackHost {
@@ -66,7 +82,9 @@ impl StartError {
 
     pub(super) fn into_io(self) -> io::Error {
         match self {
-            Self::Candidate(error) | Self::Storage(error) => io::Error::other(error),
+            Self::Candidate(error) | Self::Storage(error) | Self::PrivateState(error) => {
+                io::Error::other(error)
+            }
             Self::Host(error) => error,
         }
     }
@@ -84,7 +102,10 @@ pub(super) struct PreparedV3<'a> {
 impl Drop for PreparedV3<'_> {
     fn drop(&mut self) {
         if let Some(process) = self.process.take() {
-            let _ = self.host.runtime.block_on(process.retire(self.id));
+            let _ = self
+                .host
+                .runtime
+                .block_on(process.retire(self.id, "candidate_rejected"));
         }
     }
 }
@@ -112,21 +133,22 @@ impl V3Host {
         let recorded_state_dir = recorded_api3.then(state_dir).transpose()?;
         let team_client = Arc::default();
         let handlers = host::handlers(registry, id, &team_client).map_err(StartError::Host)?;
+        let (generation, diagnostics) = self.launch(id);
         let (process, manifest) = self
             .runtime
-            .block_on(ModuleProcess::start(
+            .block_on(ModuleProcess::start_observed(
                 Command::new(&path),
                 &path.join("state"),
                 handlers,
                 Duration::from_secs(5),
                 registry.callbacks.get(),
+                diagnostics,
             ))
             .map_err(|error| match error {
                 ProcessStartError::Host(error) => StartError::Host(error),
                 _ => StartError::Candidate("incompatible_module"),
             })?;
         let version = manifest.module_version.clone();
-        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
         let active = (manifest.id() == id)
             .then(|| {
                 ActiveModule::from_manifest(
@@ -164,13 +186,17 @@ impl V3Host {
                 _ => true,
             });
         let Some(mut active) = active else {
-            let _ = self.runtime.block_on(process.retire(id));
+            let _ = self
+                .runtime
+                .block_on(process.retire(id, "candidate_rejected"));
             return Err(StartError::Candidate("incompatible_module"));
         };
         let state_dir = match recorded_state_dir.map_or_else(state_dir, Ok) {
             Ok(directory) => directory,
             Err(error) => {
-                let _ = self.runtime.block_on(process.retire(id));
+                let _ = self
+                    .runtime
+                    .block_on(process.retire(id, "state_unavailable"));
                 return Err(error);
             }
         };
@@ -200,6 +226,15 @@ impl PreparedV3<'_> {
         let packages = &probe.modules.packages;
         let deadline = Duration::from_secs(5);
         let incompatible = |_| StartError::Candidate("incompatible_module");
+        let diagnostics = self
+            .process
+            .as_ref()
+            .unwrap()
+            .diagnostics
+            .as_ref()
+            .unwrap()
+            .clone();
+        diagnostics.phase("activating");
         packages
             .activate_state_dir(&self.state_dir)
             .map_err(StartError::Storage)?;
@@ -213,7 +248,14 @@ impl PreparedV3<'_> {
             active
                 .connection
                 .call(method, serde_json::json!(self.state_dir), deadline)
-                .map_err(incompatible)?;
+                .map_err(|error| match error {
+                    CallError::Remote(error)
+                        if id == AERO_ID && matches!(error.code, -32010 | -32011) =>
+                    {
+                        StartError::PrivateState("aero_runtime_unavailable")
+                    }
+                    _ => incompatible(error),
+                })?;
         }
         if id == host::TEAM {
             let state = registry
@@ -230,6 +272,7 @@ impl PreparedV3<'_> {
             .publish_v3(active, rolled_back_from, |active| {
                 let process = process.take().unwrap();
                 process.authorize_callbacks();
+                diagnostics.phase("active");
                 active.attach(artifact, process);
             })
             .map_err(|error| match error {

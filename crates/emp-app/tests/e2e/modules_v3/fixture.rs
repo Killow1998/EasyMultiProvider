@@ -510,6 +510,11 @@ async fn serve_plans(
                         if !is_probe && mode == "decision-disconnect" {
                             return;
                         }
+                        if !is_probe && mode == "decision-bad-frame" {
+                            output.write_all(b"Content-Length: 1\r\n\r\n{").unwrap();
+                            output.flush().unwrap();
+                            return;
+                        }
                         let endpoint = if !is_probe && mode == "decision-origin" {
                             params["default_service"]["access"]["api_key"]["base"]
                                 .as_str()

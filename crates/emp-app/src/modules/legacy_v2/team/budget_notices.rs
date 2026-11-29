@@ -3,7 +3,7 @@ use crate::modules::team::{read_budget_notices, write_budget_notices};
 use emp_modules::team::{BudgetKind, BudgetNotice, BudgetOccurrence, BudgetStatus, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Mutex};
+use std::{io, path::PathBuf, sync::Mutex};
 
 #[derive(Deserialize, Serialize)]
 struct Notice {
@@ -24,7 +24,7 @@ struct Notice {
 
 pub(super) struct Notices {
     path: PathBuf,
-    history: Mutex<Vec<Notice>>,
+    history: Mutex<io::Result<Vec<Notice>>>,
 }
 
 impl Notices {
@@ -36,18 +36,18 @@ impl Notices {
         }
     }
 
-    pub(super) fn reload(&self) -> std::io::Result<()> {
-        let history = match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-        };
-        *self.history.lock().expect("Team budget notices") = history;
+    pub(super) fn available(&self) -> bool {
+        self.history.lock().is_ok_and(|history| history.is_ok())
+    }
+
+    pub(super) fn reload(&self) -> io::Result<()> {
+        *self.history.lock().expect("Team budget notices") = Ok(read_budget_notices(&self.path)?);
         Ok(())
     }
 
     pub(super) fn history(&self, session: &Session) -> Value {
-        let Ok(history) = self.history.lock() else {
+        let history = self.history.lock().ok();
+        let Some(history) = history.as_ref().and_then(|history| history.as_ref().ok()) else {
             return json!([]);
         };
         json!(history.iter().filter(|entry| entry.belongs_to(session)).map(|entry| json!({
@@ -63,7 +63,8 @@ impl Notices {
         status: BudgetStatus,
         plan: impl FnOnce(Request) -> Result<Option<BudgetNotice>>,
     ) -> Option<(String, String)> {
-        let mut history = self.history.lock().ok()?;
+        let mut loaded = self.history.lock().ok()?;
+        let history = loaded.as_mut().ok()?;
         let kind = status.kind;
         let previous = history
             .iter()

@@ -18,6 +18,9 @@ use std::{
     sync::{Mutex, mpsc},
 };
 
+#[cfg(unix)]
+mod handoff;
+
 pub(super) fn package() -> PathBuf {
     std::env::var_os("EMP_E2E_AERO_API3_PACKAGE")
         .expect("API3 Aero package from module-e2e")

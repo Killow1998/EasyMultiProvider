@@ -1,16 +1,21 @@
-use super::{
-    aero::Endpoint,
-    worker::{ChildHandle, Worker},
-};
+use super::aero::Endpoint;
 use crate::{
     modules::registry::{Admission, GenerationLease, Runtime},
     services::modules::{Artifact, Modules},
 };
-use emp_modules::{Command, Module, legacy_v2::HOST_API};
+use emp_modules::{
+    Command, Module,
+    legacy_v2::{
+        HOST_API,
+        host::{ChildHandle, Worker},
+    },
+    peer::ProcessDiagnostics,
+};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
+    process::Command as Process,
     sync::{Arc, Mutex, Weak},
 };
 
@@ -19,13 +24,26 @@ pub(crate) struct ActiveWorker {
     pub(crate) admission: Arc<Admission>,
     process: Mutex<Option<Worker>>,
     child: ChildHandle,
+    diagnostics: Option<ProcessDiagnostics>,
     pub(super) aero: Mutex<Option<Endpoint>>,
 }
 
 impl ActiveWorker {
-    pub(crate) fn retire(&self) {
-        let process = self.process.lock().unwrap().take();
-        drop(process);
+    pub(crate) fn retire(&self, reason: &'static str, handoff: bool) -> std::io::Result<()> {
+        let worker = self.process.lock().unwrap().take();
+        worker.map_or(Ok(()), |mut worker| worker.retire(reason, handoff))
+    }
+
+    pub(crate) fn published(&self) {
+        if let Some(log) = &self.diagnostics {
+            log.phase("active");
+        }
+    }
+
+    pub(crate) fn retiring(&self, reason: &'static str) {
+        if let Some(log) = &self.diagnostics {
+            log.retiring(reason);
+        }
     }
 
     pub(super) fn call(&self, command: &Command) -> Result<Value, String> {
@@ -78,8 +96,40 @@ pub(crate) fn legacy_runtime(id: &str) -> LegacyRuntime {
 }
 
 impl LegacyRuntime {
-    fn start(&self, path: &Path, digest: &str) -> Result<Arc<ActiveWorker>, &'static str> {
-        let worker = Worker::open(path, self.0)?;
+    pub(crate) fn validate_aero_state(&self, directory: &Path) -> std::io::Result<()> {
+        use std::{fs, io};
+        let path = directory.join("sessions.sqlite3");
+        match fs::metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        let mut uri = url::Url::from_file_path(std::path::absolute(path)?)
+            .map_err(|()| io::Error::from(io::ErrorKind::InvalidInput))?;
+        uri.set_query(Some("immutable=1"));
+        let db = rusqlite::Connection::open_with_flags(
+            uri.as_str(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(io::Error::other)?;
+        db.pragma_query_value(None, "schema_version", |_| Ok(()))
+            .map_err(|error| {
+                let kind = match error.sqlite_error_code() {
+                    Some(
+                        rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase,
+                    ) => io::ErrorKind::InvalidData,
+                    _ => io::ErrorKind::Other,
+                };
+                io::Error::new(kind, error)
+            })
+    }
+
+    fn start(
+        &self,
+        path: &Path,
+        digest: &str,
+        diagnostics: Option<ProcessDiagnostics>,
+    ) -> Result<Arc<ActiveWorker>, &'static str> {
+        let worker = Worker::open(Self::command(path), self.0, diagnostics.clone(), true)?;
         Ok(Arc::new(ActiveWorker {
             admission: Arc::default(),
             artifact: Artifact {
@@ -88,6 +138,7 @@ impl LegacyRuntime {
             },
             child: worker.child.clone(),
             process: Mutex::new(Some(worker)),
+            diagnostics,
             aero: Mutex::new(None),
         }))
     }
@@ -97,10 +148,11 @@ impl LegacyRuntime {
         [selected, previous]: [Option<&str>; 2],
         current: Option<&Arc<ActiveWorker>>,
         verified_path: impl Fn(&str) -> Result<PathBuf, &'static str>,
+        diagnostics: impl Fn() -> Option<ProcessDiagnostics>,
     ) -> Result<(Arc<ActiveWorker>, Option<String>), &'static str> {
         let start = |digest: &str| match current {
             Some(worker) if worker.artifact.digest == digest => Ok(Arc::clone(worker)),
-            _ => self.start(&verified_path(digest)?, digest),
+            _ => self.start(&verified_path(digest)?, digest, diagnostics()),
         };
         let error = match selected.ok_or("incompatible_module").and_then(start) {
             Ok(worker) => return Ok((worker, None)),
@@ -116,8 +168,27 @@ impl LegacyRuntime {
         format!("emp-mod-{}-api{}-v", self.0.id(), HOST_API)
     }
 
-    pub(crate) fn probe_version(&self, path: &Path) -> Result<String, &'static str> {
-        Ok(Worker::open(path, self.0)?.module_version.clone())
+    fn command(path: &Path) -> Process {
+        let command = Process::new(path);
+        #[cfg(windows)]
+        let command = {
+            use std::os::windows::process::CommandExt;
+            let mut command = command;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            command
+        };
+        command
+    }
+
+    pub(crate) fn probe_version(
+        &self,
+        path: &Path,
+        diagnostics: Option<ProcessDiagnostics>,
+    ) -> Result<String, &'static str> {
+        let mut worker = Worker::open(Self::command(path), self.0, diagnostics, false)?;
+        let version = worker.module_version.clone();
+        let _ = worker.retire("probe_complete", false);
+        Ok(version)
     }
 }
 

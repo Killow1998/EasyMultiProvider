@@ -217,6 +217,17 @@ class EmpBackend:
             connection.close()
 
 
+def configure_worker_diagnostics():
+    logging.raiseExceptions = False
+    sys.excepthook = lambda kind, *_: print(f"Aero worker failed: {kind.__name__}", file=sys.stderr)
+    threading.excepthook = lambda error: sys.excepthook(error.exc_type, None, None)
+
+
+class StoreUnavailable(Exception):
+    def __init__(self, error):
+        self.corrupt = type(error) is sqlite3.DatabaseError
+
+
 class Store:
     def __init__(self, directory, deferred=False):
         self.path = directory / "sessions.sqlite3"
@@ -224,10 +235,18 @@ class Store:
         self.lock = threading.RLock()
         self.locks = {}
         if deferred:
-            if self.path.exists():
+            try:
+                self.path.stat()
+            except FileNotFoundError:
+                return
+            except OSError as error:
+                raise StoreUnavailable(error) from error
+            try:
                 uri = self.path.absolute().as_uri() + "?immutable=1"
                 with closing(sqlite3.connect(uri, uri=True)) as db:
                     db.execute("PRAGMA schema_version").fetchone()
+            except sqlite3.Error as error:
+                raise StoreUnavailable(error) from error
         else:
             self.open()
 
@@ -275,6 +294,9 @@ class Store:
 class GatewayServer(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = True
+
+    def handle_error(self, _request, _client_address):
+        print("Aero HTTP handler failed", file=sys.stderr)
 
     def __init__(self, address, handler, endpoint=None):
         self.stop_event = threading.Event()

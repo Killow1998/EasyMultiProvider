@@ -334,13 +334,12 @@ impl Packages {
         module: Module,
         version: &str,
         updater: &UpdateManager,
-        minimum: Option<&str>,
-        expected_revision: Option<&str>,
+        diagnostics: Option<emp_modules::peer::ProcessDiagnostics>,
     ) -> Result<Option<Artifact>, String> {
-        let artifact = self.stage(module, version, updater, expected_revision)?;
+        let artifact = self.stage(module, version, updater, None)?;
         let path = self.verified_path(module.id(), &artifact.digest)?;
-        let reported = legacy_runtime(module.id()).probe_version(&path)?;
-        artifact.verified_version(reported, minimum)
+        let reported = legacy_runtime(module.id()).probe_version(&path, diagnostics)?;
+        artifact.verified_version(reported, None)
     }
 
     pub(super) fn stage(

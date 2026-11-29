@@ -98,6 +98,7 @@ impl Failure {
 
 pub(super) struct Profile {
     path: PathBuf,
+    pub(super) load_error: Option<FilesystemError>,
     pub(super) desktop_notices: DesktopNotices,
     pub(super) store: Mutex<Option<Store>>,
     pub(super) configured_shares: std::collections::BTreeSet<String>,
@@ -112,24 +113,18 @@ impl Profile {
             .filter(|entry| entry["workspace_shared"] == true)
             .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
             .collect();
-        let damaged_store = || Store {
-            recovery_required: true,
-            ..Store::default()
-        };
-        let mut store: Option<Store> = match path.symlink_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Store {
+        let loaded = match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Store {
                 recovery_required: !configured_shares.is_empty(),
                 ..Store::default()
             }),
-            _ => match vault.read_encrypted_json(&path) {
-                Ok(raw) => Some(serde_json::from_value(raw).unwrap_or_else(|_| damaged_store())),
-                Err(
-                    FilesystemError::UnsupportedCredentialFormat
-                    | FilesystemError::CredentialDecryptFailed
-                    | FilesystemError::InvalidJson,
-                ) => Some(damaged_store()),
-                Err(_) => None,
-            },
+            _ => vault.read_encrypted_json(&path).and_then(|raw| {
+                serde_json::from_value(raw).map_err(|_| FilesystemError::InvalidJson)
+            }),
+        };
+        let (mut store, mut load_error) = match loaded {
+            Ok(store) => (Some(store), None),
+            Err(error) => (None, Some(error)),
         };
         if let Some(store) = &mut store
             && store.device.is_empty()
@@ -138,8 +133,8 @@ impl Profile {
         {
             store.device = device;
         }
-        if let Some(store) = &mut store
-            && store.session.as_ref().is_some_and(|session| {
+        if let Some(loaded) = &store
+            && loaded.session.as_ref().is_some_and(|session| {
                 [
                     &session.identity["workspace"]["id"],
                     &session.identity["member"]["id"],
@@ -148,8 +143,8 @@ impl Profile {
                 .any(|id| !id.as_str().is_some_and(valid_identifier))
             })
         {
-            store.session = None;
-            store.recovery_required = true;
+            store = None;
+            load_error = Some(FilesystemError::InvalidJson);
         }
         if let Some(store) = &mut store {
             for account in config["accounts"].as_array().expect("normalized accounts") {
@@ -166,6 +161,7 @@ impl Profile {
         Self {
             desktop_notices: Default::default(),
             path,
+            load_error,
             store: Mutex::new(store),
             configured_shares,
         }
@@ -184,6 +180,9 @@ impl Profile {
         vault: &VaultStore,
         store: &Store,
     ) -> std::result::Result<(), emp_state::FilesystemError> {
+        if let Some(error) = self.load_error {
+            return Err(error);
+        }
         self.persist_device(&store.device)?;
         vault.write_encrypted_json(
             &self.path,
@@ -474,11 +473,12 @@ pub(super) fn valid_identifier(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-pub(super) fn read_budget_notices<T: DeserializeOwned>(path: &Path) -> Vec<T> {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+pub(super) fn read_budget_notices<T: DeserializeOwned>(path: &Path) -> std::io::Result<Vec<T>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn write_budget_notices<T: Serialize>(

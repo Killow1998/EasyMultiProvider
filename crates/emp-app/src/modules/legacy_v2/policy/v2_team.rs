@@ -19,6 +19,10 @@ pub(super) fn open_legacy_team(
 }
 
 impl LegacyPolicy<'_> {
+    pub(crate) fn team_state_available(&self) -> bool {
+        self.0.backend.team.legacy_team_state.available()
+    }
+
     pub(crate) fn reload_budget_notices(&self) -> std::io::Result<()> {
         self.0
             .backend

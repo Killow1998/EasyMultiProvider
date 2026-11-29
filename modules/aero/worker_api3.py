@@ -3,12 +3,12 @@ import socket
 import threading
 from pathlib import Path
 
-from gateway import create_server
+from gateway import StoreUnavailable, configure_worker_diagnostics, create_server
 from peer import Peer, RpcError
 from profiles import project, settings_normalize
 from settings import ROOT
 
-VERSION = "0.10.19-beta"
+VERSION = "0.10.20-beta"
 PANEL_ENTRY = "panel.js"
 
 
@@ -77,10 +77,13 @@ class Runtime:
             if self.closed or cancelled.is_set() or self.endpoint is None or self.server is not None:
                 raise RpcError(-32602, "Aero cannot activate")
             directory = self.state_dir if state_dir is None else Path(state_dir)
-            self.server, self.store = create_server(
-                None, directory, token=self.token, endpoint=self.endpoint, callback=self.callback,
-                deferred=True,
-            )
+            try:
+                self.server, self.store = create_server(
+                    None, directory, token=self.token, endpoint=self.endpoint, callback=self.callback,
+                    deferred=True,
+                )
+            except StoreUnavailable as error:
+                raise RpcError(-32010 if error.corrupt else -32011, "Aero state unavailable") from error
             self.endpoint = None
             self.thread = threading.Thread(target=self.server.serve_forever)
             self.thread.start()
@@ -110,6 +113,7 @@ def read_panel(params, _cancelled, _peer):
 
 
 def main():
+    configure_worker_diagnostics()
     runtime = Runtime()
     peer = Peer({
         "module.initialize": runtime.initialize,

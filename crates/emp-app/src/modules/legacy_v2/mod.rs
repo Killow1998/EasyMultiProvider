@@ -7,7 +7,6 @@ mod runtime;
 mod team;
 mod ui;
 mod url;
-mod worker;
 
 pub(super) use runtime::{V2Handle, V2Ref, team_worker};
 pub(super) use ui::factory as panel_factory;

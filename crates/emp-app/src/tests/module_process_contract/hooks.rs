@@ -287,7 +287,7 @@ impl Fixture {
                 })
             },
             move || registry.revoke(&module, generation),
-            None,
+            (None, None),
         )
         .await
         .unwrap();

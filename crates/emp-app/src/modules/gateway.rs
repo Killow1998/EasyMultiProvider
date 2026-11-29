@@ -9,6 +9,7 @@ use emp_modules::{
     gateway_plan::{self, Candidate, CreatePlan, PLAN, RemovePlan, ReplacePlan, Reply, Request},
     peer::{CallError, PeerHandle},
 };
+use emp_state::FilesystemError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -129,7 +130,7 @@ impl GatewayClientHooks {
 
 pub(crate) struct GatewayClientsHandle {
     path: PathBuf,
-    load_error: Option<&'static str>,
+    load_error: Option<FilesystemError>,
     clients: Mutex<Arc<Vec<Client>>>,
     writes: Mutex<()>,
     hooks: GatewayClientHooks,
@@ -137,7 +138,7 @@ pub(crate) struct GatewayClientsHandle {
 
 impl GatewayClientsHandle {
     pub(crate) fn load_error(&self) -> Option<&'static str> {
-        self.load_error
+        self.load_error.map(|_| "invalid_gateway_clients")
     }
 
     pub(crate) fn open(
@@ -164,9 +165,11 @@ impl GatewayClientsHandle {
 
         let (clients, load_error) = match load(&path, vault) {
             Ok(clients) => (clients, None),
-            Err(crate::error::AppError::Filesystem(emp_state::FilesystemError::InvalidJson)) => {
-                (Vec::new(), Some("invalid_gateway_clients"))
-            }
+            Err(crate::error::AppError::Filesystem(
+                error @ (FilesystemError::InvalidJson
+                | FilesystemError::CredentialDecryptFailed
+                | FilesystemError::CredentialFileTooLarge),
+            )) => (Vec::new(), Some(error)),
             Err(error) => return Err(error),
         };
         let has_devices = load_error.is_none().then_some(!clients.is_empty());
@@ -331,6 +334,9 @@ impl GatewayClientsHandle {
         vault: &emp_state::VaultStore,
         plan: impl FnOnce(&[Client]) -> io::Result<(Vec<Client>, T)>,
     ) -> io::Result<T> {
+        if let Some(error) = self.load_error() {
+            return Err(io::Error::other(error));
+        }
         let _write = self
             .writes
             .lock()
@@ -398,10 +404,7 @@ fn call<T: DeserializeOwned>(planner: &Planner, request: Request) -> io::Result<
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        error::AppError,
-        startup_recovery::{open_vault, recoverable},
-    };
+    use crate::{error::AppError, startup_recovery::open_vault};
     use emp_state::{FilesystemError, VaultStore, filesystem::create_private_directory};
     use serde_json::json;
     use std::fs;
@@ -444,10 +447,8 @@ mod tests {
                 FilesystemError::CredentialDecryptFailed
             ))
         ));
-        let error = super::super::GatewayClientsHandle::open(path.clone(), &wrong)
-            .err()
-            .unwrap();
-        assert!(recoverable(&error));
+        let (isolated, _) = super::super::GatewayClientsHandle::open(path.clone(), &wrong).unwrap();
+        assert_eq!(isolated.load_error(), Some("invalid_gateway_clients"));
         let (restored, _) = super::super::GatewayClientsHandle::open(path, &vault).unwrap();
         assert_eq!(
             serde_json::to_value(restored.list()).unwrap()[0]["api_key"],

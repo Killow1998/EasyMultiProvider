@@ -213,6 +213,7 @@ impl BackendState {
                     .try_into()
                     .expect("bound callback port"),
                 gateway_key.len(),
+                diagnostics.clone(),
             )),
         )?;
         config["host"] = Value::String(local_addr.ip().to_string());

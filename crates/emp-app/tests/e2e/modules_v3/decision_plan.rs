@@ -392,6 +392,7 @@ fn invalid_and_closed_decision_plan_replies_have_distinct_errors() {
             "invalid_module_reply",
         ),
         (Some("decision-disconnect"), "second", "module_unresponsive"),
+        (Some("decision-bad-frame"), "second", "module_unresponsive"),
         (None, "exit", "module_unresponsive"),
     ] {
         let first = Upstream::start();

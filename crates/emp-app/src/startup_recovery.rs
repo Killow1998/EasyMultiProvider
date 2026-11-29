@@ -7,7 +7,10 @@ use crate::error::AppError;
 pub(crate) use crate::server::recovery::run;
 use emp_state::{FilesystemError, VaultStore};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 pub(crate) fn external_key() -> bool {
     [
@@ -41,11 +44,15 @@ pub(crate) fn open_vault(
     state_root: &Path,
     external: bool,
 ) -> Result<VaultStore, AppError> {
-    let mut paths = credential_paths(config);
+    let paths = credential_paths(config);
     let clients = state_root.join("gateway-clients.json");
-    if std::fs::read(&clients).is_ok_and(|raw| raw.starts_with(emp_state::vault::VAULT_MAGIC)) {
-        paths.push(clients);
-    }
+    let encrypted = |path: &Path| {
+        let mut magic = [0; emp_state::vault::VAULT_MAGIC.len()];
+        std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut magic))
+            .is_ok_and(|()| magic == emp_state::vault::VAULT_MAGIC)
+    };
+    let encrypted_clients = encrypted(&clients);
     let key = state_root.join("master.key");
     let inline_key = external
         && std::env::var_os(emp_state::filesystem::MASTER_KEY_ENV)
@@ -60,7 +67,9 @@ pub(crate) fn open_vault(
         key.clone()
     };
     if !inline_key
-        && !paths.is_empty()
+        && (!paths.is_empty()
+            || encrypted_clients
+            || encrypted(&state_root.join("team-profile.json")))
         && !emp_state::config::resolve_user_path(&source).try_exists()?
     {
         return Err(AppError::CredentialKeyMissing);
@@ -70,15 +79,21 @@ pub(crate) fn open_vault(
     } else {
         VaultStore::from_sources(None, &key)?
     };
-    if !paths.is_empty()
-        && paths.iter().all(|path| {
-            matches!(
-                vault.read_encrypted_bytes(path),
-                Err(FilesystemError::CredentialDecryptFailed)
-            )
-        })
-    {
+    let mut mismatch = false;
+    let verified = paths
+        .iter()
+        .any(|path| match vault.read_encrypted_bytes(path) {
+            Ok(_) => true,
+            Err(error) => {
+                mismatch |= error == FilesystemError::CredentialDecryptFailed;
+                false
+            }
+        });
+    if !verified && mismatch {
         return Err(FilesystemError::CredentialDecryptFailed.into());
+    }
+    if !verified && encrypted_clients {
+        vault.read_encrypted_bytes(&clients)?;
     }
     Ok(vault)
 }
