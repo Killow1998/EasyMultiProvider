@@ -2,7 +2,9 @@ use super::aero;
 use crate::modules::TeamRequestDenied as RequestDenied;
 use crate::modules::{
     AccessContext, AccessFacts, AccessOperation, BudgetOwner, CallHooks, TeamDelegation,
-    UsageAttachment, catalog_hook, hooks::HookOperation, host, team_access as team_hooks,
+    UsageAttachment, catalog_hook,
+    hooks::{CancelOnDrop, HookOperation},
+    host, team_access as team_hooks,
 };
 use crate::server::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::services::catalog::CatalogSources;
@@ -66,8 +68,9 @@ impl<'state> LegacyPolicy<'state> {
         config: &Value,
         request: &Map<String, Value>,
         context: AccessContext<'_, '_>,
+        catalog: Option<&Value>,
     ) -> Option<Result<ResolvedRoute, RouteResolutionError>> {
-        super::super::aggregate::resolve(self.0, config, request, context)
+        super::super::aggregate::resolve(self.0, config, request, context, catalog)
     }
 
     pub(crate) fn check_route(
@@ -185,7 +188,12 @@ impl<'state> LegacyPolicy<'state> {
             return;
         }
         if context.team_owns_budget(self.0) {
-            team_hooks::project_accounts(self.0, config, context.captured_hooks(self.0));
+            team_hooks::project_accounts(
+                self.0,
+                config,
+                context.captured_hooks(self.0),
+                context.deadline,
+            );
         } else {
             self.project_legacy_credentials(config);
         }
@@ -199,7 +207,13 @@ impl<'state> LegacyPolicy<'state> {
     ) -> Option<RequestDenied> {
         (matches!(error, RouteResolutionError::ProviderUnavailable(_))
             && team_hooks::hidden_route(config, resolve))
-        .then_some(RequestDenied::ShareUnavailable)
+        .then_some(
+            if config[team_hooks::PERMISSIONS][team_hooks::PROJECTION_INCOMPLETE] == true {
+                RequestDenied::ModuleUnavailable
+            } else {
+                RequestDenied::ShareUnavailable
+            },
+        )
     }
 
     pub(crate) fn account_permissions(&self, config: &Value, accounts: &mut Value) {
@@ -208,6 +222,12 @@ impl<'state> LegacyPolicy<'state> {
         } else {
             self.legacy_account_permissions(accounts);
         }
+    }
+
+    pub(crate) fn unavailable_projection(&self, config: &Value, id: &str) -> bool {
+        config[team_hooks::PERMISSIONS][team_hooks::PROJECTION_INCOMPLETE] == true
+            && find_account(config, id)
+                .is_some_and(|account| account[team_hooks::HIDDEN_ROUTE] == true)
     }
 
     pub(crate) fn public_configuration_permissions(&self, config: &Value, public: &mut Value) {
@@ -226,7 +246,7 @@ impl<'state> LegacyPolicy<'state> {
         if config.get(team_hooks::PERMISSIONS).is_some() {
             read(config)
         } else if team_hooks::active(self.0) {
-            team_hooks::project_accounts(self.0, config, self.call_hooks(None, None));
+            team_hooks::project_accounts(self.0, config, self.call_hooks(None, None), None);
             read(config)
         } else {
             let credentials = read(config);
@@ -303,38 +323,79 @@ impl<'state> LegacyPolicy<'state> {
             .transport
             .runtime
             .block_on(self.refresh_target_until(id, AccessContext::default()))
+            .ok()
     }
 
     pub(crate) async fn refresh_target_until(
         &self,
         id: &str,
-        context: AccessContext<'_, '_>,
-    ) -> Option<RefreshTarget> {
-        let config = self.0.backend.configuration.snapshot().ok()?;
-        let Some(projection) =
-            self.account_projection_with(&config, context.captured_hooks(self.0))
-        else {
-            return Some(RefreshTarget {
-                replacement: self.replacement_account(id),
-                projection: None,
-                authorized: Ok(()),
-            });
+        mut context: AccessContext<'_, '_>,
+    ) -> Result<RefreshTarget, NativeHttpError> {
+        let unavailable = || NativeHttpError::router(503, "Codex account quota check failed");
+        let config = self
+            .0
+            .backend
+            .configuration
+            .snapshot()
+            .map_err(|_| unavailable())?;
+        let hooks = context.captured_hooks(self.0);
+        let deadline = context.deadline;
+        let cancel = context.cancel.take();
+        let mut stop = CancelOnDrop(hooks.operation.clone());
+        let wait = async {
+            if hooks.projection_generation().is_none() {
+                return Ok(RefreshTarget {
+                    replacement: self.replacement_account(id),
+                    projection: None,
+                    authorized: Ok(()),
+                });
+            }
+            let state = self.0.shared().ok_or_else(unavailable)?;
+            let captured = hooks.clone();
+            let projection = tokio::task::spawn_blocking(move || {
+                legacy_policy(&state).account_projection_with(&config, captured, deadline)
+            })
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(unavailable)?;
+            let config = &projection.effective;
+            let account = find_account(config, id).unwrap_or(&Value::Null);
+            let replacement = account["_emp_shared_source"].as_str().map(str::to_owned);
+            let authorized = if self.unavailable_projection(config, id) {
+                Err(RequestDenied::ModuleUnavailable.public_error(self.0))
+            } else if self.projected_share_denied(config, account) {
+                Err(RequestDenied::ShareUnavailable.public_error(self.0))
+            } else {
+                let facts =
+                    team_hooks::account_facts(self.0, AccessOperation::Refresh, id, account, None);
+                self.check_access(facts, context.with_hooks(&hooks))
+                    .await
+                    .map(|_| ())
+            };
+            Ok(RefreshTarget {
+                replacement,
+                projection: Some(projection),
+                authorized,
+            })
         };
-        let config = &projection.effective;
-        let account = find_account(config, id).unwrap_or(&Value::Null);
-        let replacement = account["_emp_shared_source"].as_str().map(str::to_owned);
-        let authorized = if self.projected_share_denied(config, account) {
-            Err(RequestDenied::ShareUnavailable.public_error(self.0))
-        } else {
-            let facts =
-                team_hooks::account_facts(self.0, AccessOperation::Refresh, id, account, None);
-            self.check_access(facts, context).await.map(|_| ())
-        };
-        Some(RefreshTarget {
-            replacement,
-            projection: Some(projection),
-            authorized,
+        match UpstreamCancel::race(cancel, async {
+            match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline.into(), wait).await,
+                None => Ok(wait.await),
+            }
         })
+        .await
+        {
+            DisconnectRace::Ready(Ok(target))
+                if deadline.is_none_or(|deadline| std::time::Instant::now() < deadline) =>
+            {
+                stop.0 = None;
+                target
+            }
+            DisconnectRace::Ready(_) => Err(RequestDenied::Deadline.public_error(self.0)),
+            _ => Err(NativeHttpError::router(499, "client disconnected")),
+        }
     }
 
     fn projected_share_denied(&self, config: &Value, account: &Value) -> bool {
@@ -346,20 +407,21 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     pub(crate) fn account_projection(&self, config: &Value) -> Option<ProjectedAccounts> {
-        self.account_projection_with(config, self.call_hooks(None, None))
+        self.account_projection_with(config, self.call_hooks(None, None), None)
     }
 
     fn account_projection_with(
         &self,
         config: &Value,
         hooks: CallHooks,
+        deadline: Option<std::time::Instant>,
     ) -> Option<ProjectedAccounts> {
         let version = (
             hooks.projection_generation()?,
             self.0.backend.team.profile().revision(),
         );
         let mut effective = config.clone();
-        team_hooks::project_accounts(self.0, &mut effective, hooks);
+        team_hooks::project_accounts(self.0, &mut effective, hooks, deadline);
         Some(ProjectedAccounts {
             config: config.clone(),
             effective,
@@ -386,6 +448,10 @@ impl<'state> LegacyPolicy<'state> {
             self.projection_generation()?,
             self.0.backend.team.profile().revision(),
         ))
+    }
+
+    pub(crate) fn authorization_revision(&self) -> Option<String> {
+        self.0.backend.team.profile().revision()
     }
 
     pub(crate) fn projection_generation(&self) -> Option<u64> {
@@ -424,9 +490,18 @@ impl<'state> LegacyPolicy<'state> {
         &self,
         config: &Value,
         started_at: f64,
+        request: Option<(&CallHooks, Option<std::time::Instant>)>,
     ) -> (Value, catalog_hook::CatalogDelta) {
         let expires_at = self.catalog_expiry(config, started_at);
-        let operation = self.capture_catalog();
+        let operation = request.map_or_else(
+            || self.capture_catalog(),
+            |(hooks, _)| {
+                hooks
+                    .operation
+                    .clone()
+                    .filter(|operation| operation.has_phase(ProjectCatalog))
+            },
+        );
         let mut visible = self.visible_sources(config, operation.as_deref());
         let mut sources = CatalogSources::load(self.0, &mut visible);
         let (mut catalog, mut delta) = self.project_catalog(
@@ -435,8 +510,12 @@ impl<'state> LegacyPolicy<'state> {
             &mut sources,
             operation.as_deref(),
             None,
+            request.and_then(|(_, deadline)| deadline),
         );
         delta.expires_at = expires_at;
+        delta.incomplete |= visible[team_hooks::PERMISSIONS]
+            .get(team_hooks::PROJECTION_INCOMPLETE)
+            .is_some();
         delta.apply(&mut catalog);
         (catalog, delta)
     }
@@ -465,6 +544,7 @@ impl<'state> LegacyPolicy<'state> {
         sources: &mut CatalogSources,
         operation: Option<&HookOperation>,
         management: Option<&Value>,
+        deadline: Option<std::time::Instant>,
     ) -> (Value, catalog_hook::CatalogDelta) {
         let build = |sources: &CatalogSources,
                      visible: &Value,
@@ -494,6 +574,7 @@ impl<'state> LegacyPolicy<'state> {
                 );
                 build(sources, &*visible, None)
             },
+            deadline,
         );
         (rebuilt.unwrap_or(catalog), delta)
     }
@@ -560,6 +641,7 @@ impl<'state> LegacyPolicy<'state> {
                 sources,
                 Some(operation),
                 (!projected).then_some(&public["catalog_models"]),
+                None,
             )
         });
         if projected {
@@ -738,8 +820,10 @@ impl<'state> LegacyPolicy<'state> {
         deadline: Option<std::time::Instant>,
     ) -> CallHooks {
         let modules = &self.0.backend.modules;
+        let catalog_generation = modules.registry.catalog_generation();
         let (hooks, team) = modules.registry.hooks();
         CallHooks {
+            catalog_generation,
             operation: HookOperation::from_snapshot(
                 hooks,
                 &self.0.backend.diagnostics,
@@ -852,7 +936,12 @@ impl SubscriptionScan<'_> {
     ) -> bool {
         self.owner.api3
             && config.get(team_hooks::PERMISSIONS).is_none()
-            && team_hooks::project_accounts(self.state, config, context.captured_hooks(self.state))
+            && team_hooks::project_accounts(
+                self.state,
+                config,
+                context.captured_hooks(self.state),
+                context.deadline,
+            )
     }
 
     pub(crate) fn search_budget(

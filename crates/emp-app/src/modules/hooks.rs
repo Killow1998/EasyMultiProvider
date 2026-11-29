@@ -10,6 +10,16 @@ use std::{
 
 use super::registry::ActiveModule;
 
+pub(super) struct CancelOnDrop(pub(super) Option<Arc<HookOperation>>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(operation) = &self.0 {
+            operation.cancel();
+        }
+    }
+}
+
 pub(crate) struct HookOperation {
     modules: Vec<Arc<ActiveModule>>,
     id: Option<String>,
@@ -167,19 +177,20 @@ impl HookOperation {
 
     pub(super) fn collect<T: DeserializeOwned>(
         &self,
-        phase: HookPhase,
         settings: bool,
+        deadline: Option<Instant>,
         input: impl FnMut(&ActiveModule) -> Value,
         mut accept: impl FnMut(&ActiveModule, T) -> Result<(), ()>,
-    ) {
-        let _ = self.dispatch_hooks::<T, ()>(
-            phase,
+    ) -> Result<(), Failure> {
+        self.dispatch_hooks::<T, ()>(
+            HookPhase::ProjectCatalog,
             input,
             |module, value| accept(module, value).map(|()| None),
-            (None, self.caller.get().map(String::as_str)),
+            (deadline, self.caller.get().map(String::as_str)),
             Some(settings),
             false,
-        );
+        )
+        .map(|_| ())
     }
 
     fn dispatch_hooks<T: DeserializeOwned, R>(
@@ -194,6 +205,7 @@ impl HookOperation {
         let deadline = self.deadline.into_iter().chain(deadline).min();
         let local = Instant::now() + phase.local_budget();
         let deadline = Some(deadline.map_or(local, |deadline| deadline.min(local)));
+        let mut incomplete = None;
         for module in self.modules.iter().filter(|module| {
             module.hooks.contains(&phase)
                 && collect.is_none_or(|settings| module.settings.is_some() == settings)
@@ -203,7 +215,14 @@ impl HookOperation {
             let lease = match module.admission.acquire() {
                 Some(lease) => lease,
                 None if check_team && skip_unavailable_team => continue,
-                None if check_team => return Err(Failure::Unavailable),
+                None if check_team
+                    || matches!(
+                        phase,
+                        HookPhase::ProjectAccounts | HookPhase::ProjectCatalog
+                    ) =>
+                {
+                    return Err(Failure::Unavailable);
+                }
                 None => return Err(Failure::Exited),
             };
             let operation = match (team, phase) {
@@ -282,11 +301,18 @@ impl HookOperation {
             if check_team && reason == Failure::Unavailable && skip_unavailable_team {
                 continue;
             }
-            if collect.is_none()
-                && matches!(phase, HookPhase::ResolveRoute | HookPhase::CheckAccess)
-            {
+            if matches!(
+                phase,
+                HookPhase::ResolveRoute | HookPhase::CheckAccess | HookPhase::ProjectAccounts
+            ) {
                 return Err(reason);
             }
+            incomplete = Some(reason);
+        }
+        if collect.is_some()
+            && let Some(reason) = incomplete
+        {
+            return Err(reason);
         }
         Ok(None)
     }

@@ -5,6 +5,7 @@ use serde_json::Value;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RequestDenied {
+    ModuleUnavailable,
     ShareUnavailable,
     Fast,
     Ultrafast,
@@ -20,6 +21,12 @@ impl RequestDenied {
         state: &ServerState,
     ) -> emp_router::native_http::NativeHttpError {
         let (status, code, chinese, english) = match self {
+            Self::ModuleUnavailable => (
+                503,
+                "module_unavailable",
+                "This EMP module is not active",
+                "This EMP module is not active",
+            ),
             Self::Deadline => {
                 return emp_router::native_http::NativeHttpError::router(
                     504,

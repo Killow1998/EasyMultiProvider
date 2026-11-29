@@ -92,7 +92,10 @@ impl ImageRoutes {
                 NativeHttpError::router(503, "image routing configuration is unavailable")
             })?
             .clone();
-        let scan = crate::modules::legacy_policy(state).subscription_scan(&context);
+        let hooks = context.captured_hooks(state);
+        let context = context.with_hooks(&hooks);
+        let policy = crate::modules::legacy_policy(state);
+        let scan = policy.subscription_scan(&context);
         scan.project_accounts(&mut config, &context);
         if let Some(provider_id) = incoming
             .get("X-EMP-Provider")
@@ -199,6 +202,11 @@ impl ImageRoutes {
                 model: selected,
                 provider,
             } => {
+                if policy.unavailable_projection(&config, &provider) {
+                    return Err(
+                        crate::modules::TeamRequestDenied::ModuleUnavailable.public_error(state)
+                    );
+                }
                 let prepared = scan
                     .image_follow(config, json!({"model":selected}), context)
                     .map_err(|_| {

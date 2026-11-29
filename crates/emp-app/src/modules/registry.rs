@@ -120,13 +120,13 @@ impl Drop for Drain<'_> {
     }
 }
 
-type Slots = BTreeMap<Arc<str>, Arc<Mutex<Slot>>>;
+type Slots = BTreeMap<Arc<str>, Arc<Mutex<ModuleSlot>>>;
 
 pub struct ModuleRegistry {
     slots: Mutex<Slots>,
     catalog_generation: Arc<AtomicU64>,
     pub(crate) management_events: Arc<ManagementEvents>,
-    official: BTreeMap<Module, Arc<Mutex<Slot>>>,
+    official: BTreeMap<Module, Arc<Mutex<ModuleSlot>>>,
     changes: [Mutex<()>; Module::ALL.len()],
     pub(crate) saved: Mutex<Installs>,
     pub(crate) load_error: Option<&'static str>,
@@ -141,7 +141,7 @@ impl Default for ModuleRegistry {
         let catalog_generation = Arc::new(AtomicU64::new(0));
         let management_events = Arc::new(ManagementEvents::default());
         let new_slot = || {
-            Arc::new(Mutex::new(Slot::new(
+            Arc::new(Mutex::new(ModuleSlot::new(
                 &catalog_generation,
                 &management_events,
             )))
@@ -175,11 +175,11 @@ pub(crate) enum Protocol {
 }
 
 #[derive(Default)]
-pub(crate) struct Slot {
+struct ModuleSlot {
     catalog_generation: Arc<AtomicU64>,
     management_events: Arc<ManagementEvents>,
     generation: u64,
-    pub(crate) protocol: Option<Protocol>,
+    protocol: Option<Protocol>,
     runtime: Option<Runtime>,
     error: Option<&'static str>,
     rolled_back_from: Option<String>,
@@ -191,7 +191,7 @@ struct RetiredTeam {
     operations: Option<(u64, Arc<super::team_client::TeamClient>)>,
 }
 
-impl Slot {
+impl ModuleSlot {
     fn new(catalog_generation: &Arc<AtomicU64>, management_events: &Arc<ManagementEvents>) -> Self {
         Self {
             catalog_generation: catalog_generation.clone(),
@@ -244,15 +244,6 @@ impl Slot {
         {
             self.transition(module.id(), None, Some("module_stopped"), None);
         }
-    }
-
-    pub(crate) fn configure_v2(
-        &mut self,
-        module: Module,
-        next: Option<Arc<ActiveWorker>>,
-        rolled_back_from: Option<String>,
-    ) -> Option<Runtime> {
-        self.transition(module.id(), next.map(Runtime::V2), None, rolled_back_from)
     }
 
     fn publish_v3(
@@ -593,20 +584,34 @@ fn official_module(id: &str) -> Option<Module> {
 
 pub(crate) struct Claim<'a> {
     registry: &'a ModuleRegistry,
+    id: Box<str>,
     module: Option<Module>,
     _owner: Option<MutexGuard<'a, ()>>,
 }
 
 impl<'a> Claim<'a> {
-    pub(crate) fn slot(&self) -> MutexGuard<'_, Slot> {
+    fn writable_slot(&self) -> MutexGuard<'_, ModuleSlot> {
         self.registry
             .official(self.module.expect("official module"))
             .lock()
             .expect("module runtime")
     }
 
+    pub(crate) fn select_protocol(&self, protocol: Protocol) {
+        self.writable_slot().protocol = Some(protocol);
+    }
+
+    pub(crate) fn configure_v2(
+        &self,
+        next: Option<Arc<ActiveWorker>>,
+        rolled_back_from: Option<String>,
+    ) {
+        self.writable_slot()
+            .transition(&self.id, next.map(Runtime::V2), None, rolled_back_from);
+    }
+
     pub(crate) fn pause(&self) -> Option<Drain<'a>> {
-        let slot = self.slot();
+        let slot = self.writable_slot();
         let gate = slot
             .runtime
             .as_ref()
@@ -631,15 +636,15 @@ impl<'a> Claim<'a> {
         prepare: impl FnOnce(&mut ActiveModule),
     ) -> Result<Arc<ActiveModule>, &'static str> {
         let registry = self.registry;
+        if active.id.as_ref() != self.id.as_ref() {
+            return Err("incompatible_module");
+        }
         if let Some(module) = self.module {
-            if active.id.as_ref() != module.id() {
-                return Err("incompatible_module");
-            }
             if let Some(error) = registry.load_error {
                 return Err(error);
             }
             let saved = registry.installs();
-            let mut slot = self.slot();
+            let mut slot = self.writable_slot();
             if saved
                 .get(&module)
                 .map_or(slot.protocol == Some(Protocol::V2), |install| {
@@ -655,7 +660,8 @@ impl<'a> Claim<'a> {
                 if slots.contains_key(&id) {
                     return Err("module_busy");
                 }
-                let mut slot = Slot::new(&registry.catalog_generation, &registry.management_events);
+                let mut slot =
+                    ModuleSlot::new(&registry.catalog_generation, &registry.management_events);
                 let active = slot.publish_v3(active, rolled_back_from, prepare)?;
                 slots.insert(id.clone(), Arc::new(Mutex::new(slot)));
                 Ok(active)
@@ -676,6 +682,7 @@ impl ModuleRegistry {
             })?;
         Ok(Claim {
             registry: self,
+            id: id.into(),
             module,
             _owner: owner,
         })
@@ -706,7 +713,7 @@ impl ModuleRegistry {
         (!*disconnected).then(commit)
     }
 
-    fn official(&self, module: Module) -> &Mutex<Slot> {
+    fn official(&self, module: Module) -> &Mutex<ModuleSlot> {
         &self.official[&module]
     }
 

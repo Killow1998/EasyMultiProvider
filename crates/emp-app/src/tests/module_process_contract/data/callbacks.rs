@@ -884,6 +884,76 @@ fn draining_aero_cannot_publish_a_catalog_without_its_routes() {
 }
 
 #[test]
+fn an_api2_team_drain_keeps_the_published_aero_route_callable() {
+    use crate::tests::module_process_contract::registry::{
+        seed_api2_team_report, start_api2_team_report,
+    };
+    run_with(
+        2,
+        false,
+        |root, config| {
+            let base = config["codex_base_url"].as_str().unwrap();
+            seed_api2_team_report(root.path(), &format!("{base}/report"));
+            None
+        },
+        async |server, root, upstream, auth, _| {
+            let state = &server.state;
+            let scope = start_api2_team_report(server).await;
+            let (process, side, calls) = start_inference(server, root, true).await;
+            let mut report = accept_sideband(upstream).await;
+            let head = read_head(&mut report).await.unwrap();
+            assert!(head.starts_with(b"POST /v1/report HTTP/1.1"), "{head:?}");
+            let claim = state.backend.modules.registry.claim("team").unwrap();
+            let drain = claim.pause().unwrap();
+            assert_eq!(drain.wait(std::time::Instant::now()), Err("module_busy"));
+            let wire = json_request(
+                server.local_addr().port(),
+                RESPONSES,
+                &[auth],
+                br#"{"model":"fixture/inference","input":"fixture","stream":true}"#,
+            );
+            let mut client = send(server, &wire).await;
+            let mut backend = tokio::select! {
+                backend = accept_sideband(&side) => backend,
+                reply = read_head(&mut client) => panic!("Aero route returned before reaching its backend: {reply:?}"),
+            };
+            let head = read_head(&mut backend).await.unwrap();
+            assert_eq!(fields(&head, OPERATION_HEADER).len(), 1);
+            backend.write_all(PARENT_COMPLETE).await.unwrap();
+            assert_status(&read_head(&mut client).await.unwrap(), 200);
+            assert_eq!(std::fs::read(calls).unwrap(), b"p");
+            let completed = oneshot::channel();
+            *state.lifecycle.test_hooks.team_background.lock().unwrap() = Some(completed.0);
+            let receipt = br#"{"inserted":1,"budget":{"day":1,"used":2,"limit":10}}"#;
+            report
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        receipt.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            report.write_all(receipt).await.unwrap();
+            assert!(timeout(budget(), completed.1).await.unwrap().unwrap());
+            assert!(
+                state
+                    .backend
+                    .usage
+                    .ledger
+                    .team_events(&scope)
+                    .unwrap()
+                    .is_empty()
+            );
+            drain.wait(std::time::Instant::now()).unwrap();
+            drop(drain);
+            process.stop().await.unwrap();
+        },
+    );
+}
+
+#[test]
 fn a_catalog_snapshot_is_current_only_for_its_published_configuration() {
     run(2, async |server, root, _, _, _| {
         let (process, _, count) = start_inference(server, root, true).await;

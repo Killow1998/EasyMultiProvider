@@ -48,7 +48,22 @@ pub(crate) fn response_catalog_etag_and_routes(
     let Ok(config) = state.backend.configuration.snapshot() else {
         return (None, Default::default());
     };
+    let registry = &state.backend.modules.registry;
+    let generation = registry.catalog_generation();
     let (catalog, routes) = server_catalog_with_routes(state, &config);
+    if routes.incomplete || !registry.catalog_projection_current(generation) {
+        return state
+            .catalog
+            .backend_routes()
+            .filter(|index| index.valid(state))
+            .map_or((None, Default::default()), |index| {
+                let mut routes = index.routes.clone();
+                routes.retain_current_backends(state);
+                let catalog =
+                    emp_codex::merged_catalog::client_catalog(&index.config, index.catalog.clone());
+                (emp_state::catalog_etag(&catalog).ok(), routes)
+            });
+    }
     let shared_catalog = emp_codex::merged_catalog::client_catalog(&config, catalog);
     (emp_state::catalog_etag(&shared_catalog).ok(), routes)
 }
@@ -89,8 +104,11 @@ pub(crate) fn server_catalog_with_routes(
     state: &ServerState,
     config: &Value,
 ) -> (Value, crate::modules::catalog_hook::CatalogDelta) {
-    crate::modules::legacy_policy(state)
-        .execution_catalog(config, state.lifecycle.test_hooks.catalog_now())
+    crate::modules::legacy_policy(state).execution_catalog(
+        config,
+        state.lifecycle.test_hooks.catalog_now(),
+        None,
+    )
 }
 
 pub(crate) fn public_configuration(state: &ServerState, config: &Value) -> Value {

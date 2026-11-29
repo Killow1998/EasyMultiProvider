@@ -43,6 +43,10 @@ pub(crate) struct ServerState {
 }
 
 impl ServerState {
+    pub(crate) fn shared(&self) -> Option<Arc<Self>> {
+        self.backend.modules.registry.host_state.get()?.upgrade()
+    }
+
     pub(crate) fn reopen_url(&self) -> Result<String, AppError> {
         let token = BootstrapToken {
             token: crate::util::random_hex(emp_state::WEB_SESSION_TOKEN_BYTES)?,

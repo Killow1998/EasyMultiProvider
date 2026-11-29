@@ -210,6 +210,147 @@ fn allow() -> Value {
     claim(json!({"decision":"allow","usage_attachment":null}))
 }
 
+#[test]
+fn account_projection_obeys_the_parent_deadline() {
+    let (root, server) = image_server("http://127.0.0.1:1");
+    let (sent, events) = mpsc::channel();
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        json!("block"),
+        allow(),
+        move |event| {
+            sent.send(event).unwrap();
+            Ok(Value::Null)
+        },
+    );
+    let state = &server.state;
+    let started = std::time::Instant::now();
+    let deadline = std::time::Instant::now() + test_timeout(Duration::from_secs(1)).duration();
+    let policy = crate::modules::legacy_policy(state);
+    let hooks = policy.call_hooks(None, None);
+    let result = state.backend.transport.runtime.block_on(
+        policy.refresh_target_until(
+            "selected",
+            crate::modules::AccessContext::default()
+                .with_hooks(&hooks)
+                .with_deadline(Some(deadline)),
+        ),
+    );
+    let elapsed = started.elapsed();
+    let budget = test_timeout(Duration::from_secs(5)).duration();
+    assert_eq!(
+        events.recv_timeout(budget).unwrap()["method"],
+        HookPhase::ProjectAccounts.method()
+    );
+    assert_eq!(
+        events.recv_timeout(budget).unwrap()["frame"][0],
+        "$/cancelRequest"
+    );
+    team.connection()
+        .call("module.release", Value::Null, budget)
+        .unwrap();
+    assert_eq!(
+        result
+            .err()
+            .expect("projection exceeded the request deadline")
+            .status,
+        504
+    );
+    assert!(
+        elapsed < HookPhase::ProjectAccounts.local_budget(),
+        "{elapsed:?}"
+    );
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+#[test]
+fn refresh_cancellation_preserves_an_admitted_team_ack() {
+    let (root, server) =
+        image_server_with("http://127.0.0.1:1", "missing-test-codex", |root, _| {
+            seed_profile(root, json!([]), json!({}));
+        });
+    let event = "cancelled-refresh";
+    let scope = format!("{WORKSPACE}:{MEMBER}:{DEVICE}");
+    let state = &server.state;
+    let ledger = &state.backend.usage.ledger;
+    ledger
+        .record_completion(
+            &json!({"route":"responses","attempts":1,"request_id":event,"observation_id":event,
+            "upstream_model":"demo/model","team_usage":{"scope":scope,"share":SHARE}}),
+            2.0,
+            1.0,
+            2.0,
+        )
+        .unwrap();
+    let (cancelled, received_cancel) = mpsc::channel();
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        claim(json!({"credentials":{},"permissions":{}})),
+        json!({"ack_refresh":event}),
+        move |event| {
+            if event["frame"][0] == "$/cancelRequest" {
+                cancelled.send(()).unwrap();
+            }
+            Ok(allow())
+        },
+    );
+    let (writing, began) = tokio::sync::oneshot::channel();
+    let (release, pending) = mpsc::channel();
+    let budget = test_timeout(Duration::from_secs(5)).duration();
+    *state
+        .backend
+        .modules
+        .registry
+        .probes
+        .before_team_host_write
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        writing.send(()).unwrap();
+        pending.recv_timeout(budget).unwrap();
+    }));
+    state.backend.transport.runtime.block_on(async {
+        let (mut sender, receiver) = tokio::sync::oneshot::channel();
+        let mut cancel = crate::server::disconnect::UpstreamCancel::Response(&mut sender);
+        let headers = Default::default();
+        let policy = crate::modules::legacy_policy(state);
+        let refresh = policy.refresh_target_until(
+            "selected",
+            crate::modules::AccessContext::new(&headers, Some(&mut cancel)),
+        );
+        tokio::pin!(refresh);
+        tokio::select! {
+            writing = tokio::time::timeout(budget, began) => writing.unwrap().unwrap(),
+            _ = &mut refresh => panic!("refresh finished before the ACK entered Core"),
+        }
+        drop(receiver);
+        assert_eq!(
+            tokio::time::timeout(budget, refresh)
+                .await
+                .unwrap()
+                .err()
+                .expect("client disconnected")
+                .status,
+            499
+        );
+    });
+    received_cancel.recv_timeout(budget).unwrap();
+    let claim = state.backend.modules.registry.claim("team").unwrap();
+    let drain = claim.pause().unwrap();
+    assert_eq!(drain.wait(std::time::Instant::now()), Err("module_busy"));
+    release.send(()).unwrap();
+    drain.wait(std::time::Instant::now() + budget).unwrap();
+    assert!(ledger.team_events(&scope).unwrap().is_empty());
+    drop(drain);
+    drop(claim);
+    server.shutdown().unwrap();
+    drop(team);
+}
+
 fn deny() -> Value {
     claim(
         json!({"decision":"deny","error":{"status":403,"code":"workspace_fast_forbidden","message":"Your team administrator has not enabled Fast for you."}}),

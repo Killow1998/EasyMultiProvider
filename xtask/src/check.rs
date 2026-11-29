@@ -43,6 +43,7 @@ const RULES: &[&str] = &[
     "domain-purity",
     "legacy-team-boundary",
     "legacy-v2-imports",
+    "module-lifecycle-entry",
     "module-panel-boundary",
     "module-path-extension",
     "module-paths",

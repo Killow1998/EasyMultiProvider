@@ -177,6 +177,19 @@ impl SourceRules<'_> {
         for index in 0..tokens.len() {
             match &tokens[index..] {
                 [Group(group), ..] => self.check_tokens(group.stream()),
+                [Ident(name), ..]
+                    if matches!(
+                        name.unraw().to_string().as_str(),
+                        "writable_slot" | "ModuleSlot"
+                    ) && self.path.starts_with("crates/emp-app/")
+                        && self.path != "crates/emp-app/src/modules/registry.rs" =>
+                {
+                    self.report(
+                        "[module-lifecycle-entry]",
+                        name.span(),
+                        "通过模组状态机的入口更新槽位",
+                    );
+                }
                 [Ident(name), Group(args), ..]
                     if name.unraw() == "cfg_attr"
                         && args.delimiter() == Delimiter::Parenthesis
@@ -375,6 +388,19 @@ fn resolve(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_writable_module_slot_cannot_escape_the_state_machine() {
+        let source = "fn replace() {\n    claim.writable_slot().protocol = None;\n}";
+        let mut errors = Vec::new();
+        let registry = "crates/emp-app/src/modules/registry.rs";
+        assert!(check_source(registry, source, &mut errors));
+        assert!(errors.is_empty(), "{errors:?}");
+        let service = "crates/emp-app/src/services/modules.rs";
+        assert!(check_source(service, source, &mut errors));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with(&format!("[module-lifecycle-entry] {service}:2:")));
+    }
 
     fn diagnostics(root: &Path, crate_dir: &Path, entry: &Path, tracked: &[&str]) -> Vec<String> {
         let mut errors = Vec::new();

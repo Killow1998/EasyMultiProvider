@@ -2512,16 +2512,15 @@ fn api3_login_returns_committed_session_while_catalog_contribution_times_out() {
 
         let state = server.state.clone();
         let publication = tokio::task::spawn_blocking(move || {
-            crate::services::catalog::publish_pending_for_test(&state).unwrap();
+            crate::services::catalog::publish_pending_for_test(&state)
         });
         observed(observing).await;
-        publication.await.unwrap();
+        assert!(publication.await.unwrap().is_err());
         contributor
             .connection()
             .call("module.release", Value::Null, budget())
             .unwrap();
-        let catalog: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert!(catalog["models"].is_array(), "{catalog}");
+        assert_eq!(fs::read(path).unwrap(), br#"{"unpublished":true}"#);
         let events = crate::tests::internal_events_contract::flushed_journal(root, &server.state);
         assert!(
             events

@@ -1,24 +1,22 @@
 use super::{hooks::HookOperation, host::TEAM, legacy_v2::aero, planner};
 use crate::app::ServerState;
 use emp_codex::{management_views::api_visible, merged_catalog::CatalogOrigin};
-use emp_modules::manifest::{
-    HookPhase::ProjectCatalog,
-    catalog::{
-        CatalogAddition, CatalogEntry, CatalogInput, CatalogProjection, CatalogSnapshot,
-        CatalogSource, ManagedRoute,
-    },
+use emp_modules::manifest::catalog::{
+    CatalogAddition, CatalogEntry, CatalogInput, CatalogProjection, CatalogSnapshot, CatalogSource,
+    ManagedRoute,
 };
 use emp_state::config::{client_catalog, resolve_client_model};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CatalogDelta {
     hidden: BTreeSet<String>,
-    added: Vec<CatalogAddition>,
+    added: Arc<[CatalogAddition]>,
     ordinary: usize,
     pub(crate) expires_at: Option<i64>,
+    pub(crate) incomplete: bool,
     routes: BTreeMap<String, usize>,
     backends: BTreeMap<Arc<str>, (Arc<super::registry::ActiveModule>, Option<Value>)>,
 }
@@ -48,6 +46,15 @@ impl CatalogDelta {
     ) -> Option<(&super::registry::ActiveModule, Option<&Value>)> {
         let (module, settings) = self.backends.get(owner)?;
         Some((module, settings.as_ref()))
+    }
+
+    pub(crate) fn retain_current_backends(&mut self, state: &ServerState) {
+        let registry = &state.backend.modules.registry;
+        self.backends.retain(|id, (module, _)| {
+            registry
+                .get(id)
+                .is_some_and(|current| Arc::ptr_eq(module, &current))
+        });
     }
 
     fn additions(&self) -> impl Iterator<Item = &CatalogAddition> {
@@ -140,6 +147,7 @@ pub(super) fn project(
     initial: (&Value, &BTreeMap<String, CatalogOrigin>),
     (permissions, management, team_projection): (&Value, Option<&Value>, bool),
     mut rebuild: impl FnMut(&BTreeSet<String>) -> Value,
+    deadline: Option<std::time::Instant>,
 ) -> (Option<Value>, CatalogDelta) {
     let (catalog, origins) = initial;
     let models = catalog["models"].as_array().expect("catalog models");
@@ -201,6 +209,7 @@ pub(super) fn project(
         .filter_map(|(model, client)| Some((model["slug"].as_str()?, client["slug"].as_str()?)))
         .collect();
     let mut delta = CatalogDelta::default();
+    let mut catalog_additions = Vec::new();
     let mut team_accepted = false;
     let mut rebuilt = None;
     for settings in [false, true] {
@@ -223,11 +232,11 @@ pub(super) fn project(
                     }));
             }
             rebuilt = (!delta.hidden.is_empty()).then(|| rebuild(&delta.hidden));
-            delta.ordinary = delta.added.len();
+            delta.ordinary = catalog_additions.len();
         }
-        operation.collect(
-            ProjectCatalog,
+        delta.incomplete |= operation.collect(
             settings,
+            deadline,
             |module| {
                 json!(CatalogInput {
                     snapshot: snapshot.clone(),
@@ -290,7 +299,7 @@ pub(super) fn project(
                         );
                     }
                     if !reserved.is_empty() {
-                        let index = delta.added.len() + additions.len();
+                        let index = catalog_additions.len() + additions.len();
                         names.extend(reserved.into_iter().map(|name| (name, index)));
                         additions.push(entry);
                     }
@@ -300,7 +309,7 @@ pub(super) fn project(
                 }
                 delta.hidden.extend(hide.into_iter().map(str::to_owned));
                 delta.routes.extend(names);
-                delta.added.extend(additions);
+                catalog_additions.extend(additions);
                 if !module.backends.is_empty() {
                     delta.backends.insert(module.id.clone(), (
                         operation.generation(owner).expect("projecting module").clone(),
@@ -309,9 +318,10 @@ pub(super) fn project(
                 }
                 Ok(())
             },
-        );
+        ).is_err();
     }
     if management.is_some() {
+        delta.added = catalog_additions.into();
         return (rebuilt, delta);
     }
     let sources = rebuilt.as_ref().unwrap_or(catalog)["models"]
@@ -321,7 +331,7 @@ pub(super) fn project(
         let slug = &ids.get(id)?.0["slug"];
         sources.iter().find(|model| model["slug"] == *slug)
     };
-    for entry in &mut delta.added {
+    for entry in &mut catalog_additions {
         let model = entry.model.take();
         if entry.source_ids.iter().any(|id| source(id).is_none()) {
             entry.management = None;
@@ -349,6 +359,7 @@ pub(super) fn project(
             }
         }
     }
+    delta.added = catalog_additions.into();
     (rebuilt, delta)
 }
 

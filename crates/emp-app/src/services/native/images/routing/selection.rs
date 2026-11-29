@@ -84,6 +84,10 @@ pub(super) fn account_route(
             RouteSource::ImplicitNative,
         )
     } else {
+        let policy = crate::modules::legacy_policy(state);
+        if policy.unavailable_projection(config, id) {
+            return Err(crate::modules::TeamRequestDenied::ModuleUnavailable.public_error(state));
+        }
         let account = config["accounts"]
             .as_array()
             .into_iter()
@@ -96,7 +100,7 @@ pub(super) fn account_route(
                     "The configured image account is disabled, removed or unavailable",
                 )
             })?;
-        crate::modules::legacy_policy(state)
+        policy
             .subscription_scan(context)
             .image_candidate(id, Some(account))?;
         if !image_supported(account.get("quota")) {

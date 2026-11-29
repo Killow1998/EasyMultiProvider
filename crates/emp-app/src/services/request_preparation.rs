@@ -75,6 +75,15 @@ pub(crate) fn prepare_with_config(
     let model = request["model"].as_str().expect("validated model");
     let modules = crate::modules::legacy_policy(state);
     let hooks = context.captured_hooks(state);
+    let catalog = model
+        .starts_with("auto/")
+        .then(|| state.catalog.backend_routes())
+        .flatten()
+        .filter(|index| {
+            index.generation == hooks.catalog_generation
+                && *index.config == config
+                && index.is_current(state)
+        });
     let context = context.reborrow().with_hooks(&hooks);
     modules.project_credentials(&mut config, &context);
     hydrate_provider_keys(&mut config, &state.backend.configuration.vault);
@@ -104,7 +113,12 @@ pub(crate) fn prepare_with_config(
             crate::services::catalog::subscription_model(state, config, slug, account)
         })
     };
-    let selected = modules.select_source(&config, request, context);
+    let selected = modules.select_source(
+        &config,
+        request,
+        context,
+        catalog.as_ref().map(|index| &index.catalog),
+    );
     if budget_owner.deadline_elapsed() {
         return Err(RequestPreparationError::TeamAccess(
             crate::modules::TeamRequestDenied::Deadline,

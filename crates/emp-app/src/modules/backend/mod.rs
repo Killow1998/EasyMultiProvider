@@ -65,19 +65,35 @@ pub(crate) fn relay_http<'a>(
     compact: bool,
 ) -> Option<InferenceOutcome> {
     let model = body["model"].as_str()?;
-    let current = || {
-        state
-            .catalog
-            .backend_routes()
-            .filter(|routes| routes.is_current(state))
+    let previous = state.catalog.backend_routes();
+    let snapshot = previous
+        .as_ref()
+        .filter(|routes| routes.is_current(state))
+        .cloned()
+        .or_else(|| crate::services::catalog::refresh_backend_routes(state));
+    let Some(snapshot) = snapshot else {
+        let previous = previous?;
+        let config = state.backend.configuration.published().ok()?;
+        return (Arc::ptr_eq(&previous.config, &config)
+            && lookup_backend(&previous.routes, model, compact).is_some())
+        .then(|| unavailable_reply().into());
     };
-    let snapshot = current().or_else(|| crate::services::catalog::refresh_backend_routes(state))?;
     let target = lookup_backend(&snapshot.routes, model, compact)?;
     if request
         .source
         .is_some_and(|source| source.delegation.is_some())
     {
         return Some(crate::api::responses::recursive_callback());
+    }
+    let (module, _) = snapshot.routes.backend(target.owner)?;
+    if !state
+        .backend
+        .modules
+        .registry
+        .get(target.owner)
+        .is_some_and(|current| std::ptr::eq(module, current.as_ref()))
+    {
+        return Some(unavailable_reply().into());
     }
     let mut monitor = match downstream.disconnect() {
         Ok(monitor) => monitor,

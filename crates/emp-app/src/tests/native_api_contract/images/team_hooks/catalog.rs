@@ -310,6 +310,7 @@ fn assert_failed_team_catalog_projection(project_available: bool) {
         config["accounts"][1]["workspace_shared"] = json!(true);
         contributions.push(json!({"type":"hook","phase":"project_accounts"}));
     }
+    let published = published_catalog(&server);
     let team = install_contract(
         &server,
         root.path(),
@@ -347,7 +348,12 @@ fn assert_failed_team_catalog_projection(project_available: bool) {
         "/api/config",
         &[&session_header(&server)],
     ));
-    let published = published_catalog(&server);
+    assert!(crate::services::catalog::refresh_catalog(&server.state).is_err());
+    let path = crate::services::catalog::generated_catalog_path(&server.state);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap(),
+        published
+    );
     for (models, key, ordinary) in [
         (&plain["data"], "id", ALIAS),
         (&public["catalog_models"], "id", MODEL),
@@ -1066,7 +1072,7 @@ fn projected_routes_case(api3: bool, stages: std::ops::RangeInclusive<usize>) ->
         let mut context = crate::modules::AccessContext::default();
         context.incoming = Some(&headers);
         let route = crate::modules::legacy_policy(&server.state)
-            .select_source(&config, body.as_object().unwrap(), context)
+            .select_source(&config, body.as_object().unwrap(), context, None)
             .unwrap();
         let planned = candidates
             .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
@@ -1133,36 +1139,149 @@ fn review_aero(server: &ServerHandle, root: &Path) -> ModuleProcess {
     )
 }
 
+#[cfg(unix)]
 #[test]
-fn team_timeout_keeps_local_aero_and_history() {
+fn projection_timeout_keeps_the_published_catalog_until_the_worker_retries() {
+    use crate::services::catalog;
     let (root, server) =
         image_server_with("http://127.0.0.1:1", "missing-test-codex", |_, config| {
             configure(config);
             review_pair(config, MODEL);
         });
-    let team = catalog_contract(&server, root.path(), json!("block"), |_| Ok(Value::Null));
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let current = Arc::clone(&mode);
+    let (entered, blocked) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = std::sync::Mutex::new(resume);
+    let budget = test_timeout(Duration::from_secs(10)).duration();
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), move |_| {
+        let mode = current.load(Ordering::Acquire);
+        if mode == 1 {
+            entered.send(()).unwrap();
+            resume.lock().unwrap().recv_timeout(budget).unwrap();
+        }
+        let add = if mode == 0 {
+            vec![addition(CONTRIBUTED, "team")]
+        } else {
+            Vec::new()
+        };
+        Ok(claim(json!({"hide":[],"add":add})))
+    });
     let aero = review_aero(&server, root.path());
-    let release = || {
-        team.connection()
-            .call(
-                "module.release",
-                Value::Null,
-                test_timeout(Duration::from_secs(5)).duration(),
-            )
-            .unwrap()
-    };
-    let models = plain_catalog(&server);
-    release();
-    let published = published_catalog(&server);
-    release();
-    let routes = server.state.catalog.backend_routes().unwrap();
-    assert!(contains(&models["data"], "id", REVIEW_PAIR), "{models}");
-    assert!(contains(&published["models"], "slug", REVIEW_PAIR));
-    assert!(routes.is_current(&server.state));
-    assert_eq!(routes.routes.resolve(REVIEW_PAIR), Some(REVIEW_PAIR));
-    assert_eq!(routes.routes.resolve(REVIEW_HISTORY), Some(REVIEW_PAIR));
+    let state = server.state.clone();
+    let (path, _) = catalog::refresh_catalog(&state).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let before_view: Value = serde_json::from_slice(&before).unwrap();
+    assert!(contains(&before_view["models"], "slug", REVIEW_PAIR));
+    assert!(contains(&before_view["models"], "slug", CONTRIBUTED));
+    let previous = state.catalog.backend_routes().unwrap();
+
+    mode.store(1, Ordering::Release);
+    let attempt = Observation::spawn({
+        let state = state.clone();
+        move |probe| {
+            probe.observe(|_| catalog::refresh_catalog(&state));
+        }
+    });
+    let done = attempt.begin(
+        Deadline::after(test_timeout(Duration::from_secs(10))),
+        "incomplete projection",
+    );
+    blocked.recv_timeout(budget).unwrap();
+    assert!(done.wait().unwrap().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(Arc::ptr_eq(
+        &previous,
+        &state.catalog.backend_routes().unwrap()
+    ));
+    assert_eq!(previous.routes.resolve(REVIEW_HISTORY), Some(REVIEW_PAIR));
+    mode.store(2, Ordering::Release);
+    release.send(()).unwrap();
+
+    catalog::request_refresh(&state, false);
+    let worker_state = state.clone();
+    let worker = Observation::spawn(move |probe| {
+        let request = probe.next_request().unwrap();
+        *worker_state
+            .lifecycle
+            .test_hooks
+            .before_catalog_wait
+            .lock()
+            .unwrap() = Some(Box::new(move || request.complete(())));
+        catalog::run_refresh_worker(&worker_state);
+    });
+    let idle = worker.begin(
+        Deadline::after(test_timeout(Duration::from_secs(10))),
+        "catalog worker retry",
+    );
+    let result = idle.wait();
+    state.request_shutdown();
+    catalog::stop_refresh_worker(&state);
+    drop(worker);
+    result.unwrap();
+    let after: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(!contains(&after["models"], "slug", CONTRIBUTED));
+    assert!(contains(&after["models"], "slug", REVIEW_PAIR));
+    assert!(!Arc::ptr_eq(
+        &previous,
+        &state.catalog.backend_routes().unwrap()
+    ));
     server.shutdown().unwrap();
     drop((team, aero));
+}
+
+#[test]
+fn aggregate_uses_the_catalog_from_the_captured_generation() {
+    let group = "auto/fixture";
+    let (root, server) = image_server_with(
+        "http://127.0.0.1:1",
+        "missing-test-codex",
+        |_, config| {
+            configure(config);
+            config["model_groups"] = json!([{"id":group,"name":"Fixture","policy":"priority","sources":[MODEL,"gpt-6.1-sol"]}]);
+        },
+    );
+    let request_id = "aggregate-catalog-reuse";
+    let (projected, calls) = mpsc::channel();
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), move |request| {
+        if request["params"]["operation_id"] == request_id {
+            projected.send(()).unwrap();
+        }
+        Ok(claim(json!({"hide":[],"add":[]})))
+    });
+    let aggregate = install_contract(
+        &server,
+        root.path(),
+        "aggregate",
+        1,
+        json!([{"type":"aggregate_plan"}]),
+        json!({(emp_modules::aggregate_plan::PLAN):"host_reply"}),
+        |request| {
+            Ok(
+                json!({"Ok":{"candidate_ids":[request["params"]["candidates"][0]["id"]],"rotate":false}}),
+            )
+        },
+    );
+    let state = &server.state;
+    published_catalog(&server);
+    let index = state.catalog.backend_routes().unwrap();
+    assert!(index.is_current(state));
+    assert!(contains(&index.catalog["models"], "slug", group));
+    let headers = BTreeMap::from([
+        ("session-id".into(), "same-generation".into()),
+        ("X-EMP-Request-ID".into(), request_id.into()),
+    ]);
+    let prepared = crate::services::request_preparation::prepare_request(
+        state,
+        json!({"model":group,"input":[]}),
+        crate::services::request_preparation::RequestOperation::Responses,
+        crate::modules::AccessContext::new(&headers, None),
+    )
+    .unwrap();
+    assert_eq!(prepared.route.model.value()["_emp_aggregate_source"], MODEL);
+    assert!(calls.try_recv().is_err());
+    server.shutdown().unwrap();
+    drop((team, aggregate));
 }
 
 #[test]

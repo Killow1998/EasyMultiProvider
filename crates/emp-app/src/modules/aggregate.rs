@@ -43,6 +43,7 @@ pub(super) fn resolve(
     config: &Value,
     body: &serde_json::Map<String, Value>,
     mut context: super::AccessContext<'_, '_>,
+    catalog: Option<&Value>,
 ) -> Option<Result<ResolvedRoute, RouteResolutionError>> {
     let empty = BTreeMap::new();
     let incoming = context.incoming.unwrap_or(&empty);
@@ -226,7 +227,23 @@ pub(super) fn resolve(
         let mut model = route.model.value().clone();
         model.insert("_emp_aggregate_source".into(), json!(source));
         model.insert("_emp_aggregate_owner".into(), json!(owner));
-        if let Some(entry) = catalog::server_catalog(state, config)["models"]
+        let fallback;
+        let catalog = match catalog {
+            Some(catalog) => catalog,
+            None => {
+                let policy = legacy_policy(state);
+                let hooks = context.captured_hooks(state);
+                fallback = policy
+                    .execution_catalog(
+                        config,
+                        state.lifecycle.test_hooks.catalog_now(),
+                        Some((&hooks, context.deadline)),
+                    )
+                    .0;
+                &fallback
+            }
+        };
+        if let Some(entry) = catalog["models"]
             .as_array()
             .into_iter()
             .flatten()

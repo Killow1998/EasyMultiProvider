@@ -1,4 +1,8 @@
-use super::{hooks::HookOperation, host::TEAM, planner, team};
+use super::{
+    hooks::{CancelOnDrop, Failure, HookOperation},
+    host::TEAM,
+    planner, team,
+};
 use crate::app::ServerState;
 use emp_domain::{ResolvedRoute, RouteSource};
 use emp_modules::{
@@ -15,6 +19,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(crate) struct CallHooks {
     pub(crate) operation: Option<Arc<HookOperation>>,
+    pub(crate) catalog_generation: u64,
     pub(super) legacy_team: Option<super::legacy_v2::V2Ref>,
 }
 
@@ -133,8 +138,9 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
 }
 
 pub(super) const PERMISSIONS: &str = "_emp_team_permissions";
+pub(super) const PROJECTION_INCOMPLETE: &str = "_projection_incomplete";
 const PROJECTED: &str = "_emp_team_projected";
-const HIDDEN_ROUTE: &str = "_emp_team_hidden_route";
+pub(super) const HIDDEN_ROUTE: &str = "_emp_team_hidden_route";
 
 pub(super) fn hidden_route(
     config: &Value,
@@ -174,7 +180,12 @@ pub(super) fn active_module(state: &ServerState) -> Option<Arc<super::registry::
         .filter(|module| module.hooks.contains(&HookPhase::ProjectAccounts))
 }
 
-pub(super) fn project_accounts(state: &ServerState, config: &mut Value, hooks: CallHooks) -> bool {
+pub(super) fn project_accounts(
+    state: &ServerState,
+    config: &mut Value,
+    hooks: CallHooks,
+    deadline: Option<Instant>,
+) -> bool {
     let accounts = config["accounts"]
         .as_array_mut()
         .expect("normalized accounts");
@@ -210,49 +221,49 @@ pub(super) fn project_accounts(state: &ServerState, config: &mut Value, hooks: C
             emp_state::config::is_team_service_id(id) && account["workspace_shared"] == true
         })
     };
-    let (permissions, sources) = hooks
-        .operation
-        .and_then(|hooks| {
-            hooks
-                .dispatch(
-                    HookPhase::ProjectAccounts,
-                    || json!(snapshot()),
-                    |module, reply: Value| {
-                        if module.id.as_ref() != TEAM {
-                            return Ok(None);
-                        }
-                        let projection: AccountProjection =
-                            planner::decode(reply).map_err(|_| ())?;
-                        if projection.permissions.keys().any(|id| shared(id).is_none()) {
-                            return Err(());
-                        }
-                        let mut sources = BTreeMap::new();
-                        for (id, source) in projection.credentials {
-                            if find(&id).is_none_or(|account| account["workspace_shared"] == true) {
-                                return Err(());
-                            }
-                            let account = shared(&source)
-                                .filter(|account| {
-                                    account["enabled"] != false
-                                        && account["credential_status"] != "invalid"
-                                        && account["auth_file"]
-                                            .as_str()
-                                            .is_some_and(|path| !path.is_empty())
-                                        && projection
-                                            .permissions
-                                            .get(&source)
-                                            .is_some_and(|p| p.available)
-                                })
-                                .ok_or(())?;
-                            sources.insert(id, account.clone());
-                        }
-                        Ok(Some((projection.permissions, sources)))
-                    },
-                )
-                .ok()
-                .flatten()
-        })
-        .unwrap_or_default();
+    let projection = hooks.operation.map_or(Ok(None), |hooks| {
+        hooks.dispatch_until(
+            HookPhase::ProjectAccounts,
+            || json!(snapshot()),
+            |module, reply: Value| {
+                if module.id.as_ref() != TEAM {
+                    return Ok(None);
+                }
+                let projection: AccountProjection = planner::decode(reply).map_err(|_| ())?;
+                if projection.permissions.keys().any(|id| shared(id).is_none()) {
+                    return Err(());
+                }
+                let mut sources = BTreeMap::new();
+                for (id, source) in projection.credentials {
+                    if find(&id).is_none_or(|account| account["workspace_shared"] == true) {
+                        return Err(());
+                    }
+                    let account = shared(&source)
+                        .filter(|account| {
+                            account["enabled"] != false
+                                && account["credential_status"] != "invalid"
+                                && account["auth_file"]
+                                    .as_str()
+                                    .is_some_and(|path| !path.is_empty())
+                                && projection
+                                    .permissions
+                                    .get(&source)
+                                    .is_some_and(|p| p.available)
+                        })
+                        .ok_or(())?;
+                    sources.insert(id, account.clone());
+                }
+                Ok(Some((projection.permissions, sources)))
+            },
+            (deadline, None),
+            false,
+        )
+    });
+    let incomplete = projection
+        .as_ref()
+        .err()
+        .map(|reason| *reason == Failure::Unavailable);
+    let (permissions, sources) = projection.ok().flatten().unwrap_or_default();
     let mut denied = false;
     for account in accounts {
         let id = account["id"].as_str().expect("normalized id");
@@ -277,6 +288,9 @@ pub(super) fn project_accounts(state: &ServerState, config: &mut Value, hooks: C
         account[PROJECTED] = true.into();
     }
     config[PERMISSIONS] = json!(permissions);
+    if let Some(unavailable) = incomplete {
+        config[PERMISSIONS][PROJECTION_INCOMPLETE] = json!(unavailable);
+    }
     denied
 }
 
@@ -395,11 +409,6 @@ pub(super) async fn access_decision(
         )
         || (team && requires_team_budget(state, &facts));
     let forbidden = || super::TeamRequestDenied::ShareUnavailable.public_error(state);
-    let module_unavailable = || {
-        let mut error = NativeHttpError::router(503, "This EMP module is not active");
-        error.body["error"]["code"] = "module_unavailable".into();
-        error
-    };
     let Some(hooks) = captured
         .operation
         .filter(|hooks| hooks.has_phase(HookPhase::CheckAccess))
@@ -414,15 +423,7 @@ pub(super) async fn access_decision(
         .and_then(|headers| headers.get("x-emp-caller-id"))
         .cloned();
     facts.caller = caller.clone();
-    struct Cancel(Option<Arc<HookOperation>>);
-    impl Drop for Cancel {
-        fn drop(&mut self) {
-            if let Some(hooks) = &self.0 {
-                hooks.cancel();
-            }
-        }
-    }
-    let mut cancel = Cancel(Some(hooks.clone()));
+    let mut cancel = CancelOnDrop(Some(hooks.clone()));
     let deadline = context.deadline;
     let expected_scope = state
         .backend
@@ -468,7 +469,9 @@ pub(super) async fn access_decision(
     let decision = result
         .map_err(|_| unavailable())?
         .map_err(|reason| match reason {
-            super::hooks::Failure::Unavailable if team_required => module_unavailable(),
+            Failure::Unavailable if team_required => {
+                super::TeamRequestDenied::ModuleUnavailable.public_error(state)
+            }
             super::hooks::Failure::InactiveTeam => forbidden(),
             _ => unavailable(),
         })?;

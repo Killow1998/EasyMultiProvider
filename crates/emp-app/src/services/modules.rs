@@ -679,9 +679,7 @@ impl Probe<'_> {
                         .and_then(Install::selected_digest)
                         .filter(|digest| *digest != artifact.digest)
                         .map(str::to_owned);
-                    self.owner
-                        .slot()
-                        .configure_v2(self.module, Some(worker), rollback);
+                    self.owner.configure_v2(Some(worker), rollback);
                 }
                 Err(error) => {
                     let error = match error {
@@ -824,7 +822,7 @@ impl Probe<'_> {
                             self.check_private_state(false)?;
                             candidate.publish(self, rollback)
                         } else {
-                            self.owner.slot().protocol = Some(Protocol::V3);
+                            self.owner.select_protocol(Protocol::V3);
                             Ok(())
                         }
                     },
@@ -937,7 +935,7 @@ impl Probe<'_> {
         self.deploy(updated, startup, replacing, false, || {
             if let Some(worker) = &next {
                 if startup.is_some() && self.module == Module::Gateway {
-                    self.owner.slot().protocol = Some(Protocol::V2);
+                    self.owner.select_protocol(Protocol::V2);
                 }
                 if !aero_preflight {
                     self.check_private_state(true)?;
@@ -947,7 +945,7 @@ impl Probe<'_> {
                 }
                 worker.published();
             }
-            self.owner.slot().configure_v2(self.module, next, rollback);
+            self.owner.configure_v2(next, rollback);
             Ok(())
         })?;
         Ok(changed)

@@ -2612,6 +2612,39 @@ fn seed_disabled_team(root: &Path) {
     seed_disabled_team_with(root, "while read -r line; do :; done");
 }
 
+pub(super) fn seed_api2_team_report(root: &Path, endpoint: &str) {
+    let plan = json!({
+        "value":{"endpoint":{"url":endpoint,"method":"post","announcement_origin":null},
+            "report":{"events":[{"id":"old-team-report","share":"fixture","model":"demo/model","finished_at":2}]}},
+        "error":null,
+    });
+    seed_disabled_team_with(
+        root,
+        &format!(
+            r#"while read -r line; do
+case "$line" in
+    *'"action":"report"'*) printf '%s\n' '{plan}' ;;
+    *) printf '%s\n' '{{"value":null,"error":"not_supported"}}' ;;
+esac
+done"#
+        ),
+    );
+}
+
+pub(super) async fn start_api2_team_report(server: &ServerHandle) -> String {
+    let scope = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:fixture";
+    server.state.backend.usage.ledger.record_completion(
+        &json!({"route":"responses","attempts":1,"request_id":"old-team-report","observation_id":"old-team-report",
+            "upstream_model":"demo/model","team_usage":{"scope":scope,"share":"fixture"}}),
+        2.0, 1.0, 2.0,
+    ).unwrap();
+    change_module(server, "team", "enable", 200).await;
+    let selection = server.state.backend.modules.registry.running(TEAM_MODULE);
+    assert!(selection.runtime.unwrap().v2().is_some());
+    crate::modules::legacy_policy(&server.state).completion_recorded(&json!({"team_usage":{}}));
+    scope.to_owned()
+}
+
 fn seed_disabled_team_with(root: &Path, handler: &str) {
     use std::fs;
 
@@ -3232,6 +3265,49 @@ fn personal_native_access_continues_to_other_hooks_while_team_drains() {
         assert_eq!(denied.status, 429);
         assert_eq!(denied.body["error"]["code"], "personal_hook_checked");
         process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn fixed_image_accounts_keep_team_drain_distinct_from_denied_permission() {
+    let dir = fixture_dir().unwrap();
+    team_client::install(dir.path(), false);
+    seed_scan_profile(dir.path());
+    with_runtime_fixture(dir, async |server, root| {
+        let image = OneShotUpstream::start(json!({"created":1,"data":[{"b64_json":"ZmFrZQ=="}]}));
+        seed_scan_accounts(
+            server,
+            root,
+            &image.base_url(),
+            ["personal", SHARED_ACCOUNTS[1]],
+        );
+        let state = &server.state;
+        let claim = state.backend.modules.registry.claim("team").unwrap();
+        let _drain = claim.pause().unwrap();
+        let session = format!("X-EMP-Session: {}", server.session_token());
+        for (account, status) in [(SHARED_ACCOUNTS[1], 503), ("personal", 200)] {
+            state.backend.configuration.test_config().lock().unwrap()["image_routing"] =
+                json!({"mode":"account","account_id":account});
+            state.backend.transport.image_routes.remember(
+                &native_fixture_route(&image.base_url()),
+                &json!({"client_metadata":{"x-codex-turn-metadata":json!({"turn_id":account}).to_string()}}),
+                &Default::default(),
+            );
+            let turn = format!("x-codex-image-turn-id: {account}");
+            let wire = json_request(
+                server.local_addr().port(),
+                "/v1/images/generations",
+                &[&session, &turn],
+                br#"{"model":"gpt-image-2","prompt":"fixture"}"#,
+            );
+            let reply = assert_wire(server.local_addr(), &wire, false, status).await;
+            if status == 503 {
+                assert_eq!(json_body(&reply)["error"]["code"], "module_unavailable");
+            } else {
+                assert_eq!(json_body(&reply)["data"][0]["b64_json"], "ZmFrZQ==");
+            }
+        }
+        assert_eq!(image.observed().1["authorization"], "Bearer token-0");
     });
 }
 

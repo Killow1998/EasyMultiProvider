@@ -746,14 +746,7 @@ pub(super) async fn refresh_for_retry(
 ) -> Result<(), emp_router::native_http::NativeHttpError> {
     use emp_router::native_http::NativeHttpError;
 
-    let state = state
-        .backend
-        .modules
-        .registry
-        .host_state
-        .get()
-        .and_then(std::sync::Weak::upgrade)
-        .expect("request has a live host");
+    let state = state.shared().expect("request has a live host");
     let unavailable = || NativeHttpError::router(503, "Codex account quota check failed");
     let hooks = context.captured_hooks(&state);
     let generation = hooks.projection_generation();
@@ -767,8 +760,7 @@ pub(super) async fn refresh_for_retry(
         let team = crate::modules::legacy_policy(&state);
         let target = team
             .refresh_target_until(account_id, context.reborrow().with_hooks(&hooks))
-            .await
-            .ok_or_else(unavailable)?;
+            .await?;
         state.lifecycle.test_hooks.quota_target_checked();
         let state = Arc::clone(&state);
         let refresh = refresh.clone();

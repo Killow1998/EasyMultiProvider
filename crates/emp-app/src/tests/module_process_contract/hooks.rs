@@ -73,6 +73,30 @@ pub(super) fn child(output: File) {
             if behavior == "host_reply" {
                 return Ok(host_reply);
             }
+            if let Some(event_id) = behavior["ack_refresh"].as_str() {
+                use emp_modules::team_host::*;
+                let call = |method, params| peer.call(method, params, budget()).unwrap();
+                let key = params["host_lease"].as_str().unwrap();
+                let id = call(
+                    BEGIN_OPERATION,
+                    json!(OperationClaim::Inherited(key.into())),
+                );
+                let view = call(
+                    STATE_READ,
+                    json!({"lease":id["operation_id"],"params":null}),
+                );
+                call(
+                    USAGE_ACK,
+                    json!({"lease":id["operation_id"],"params":{
+                        "scope_ref":view["scope_ref"],"event_ids":[event_id]
+                    }}),
+                );
+                call(
+                    COMPLETE_OPERATION,
+                    json!({"id":id,"result":{"kind":"hook"}}),
+                );
+                return Ok(host_reply);
+            }
             if behavior == "catalog_state" {
                 peer.call(emp_modules::team_host::STATE_READ, Value::Null, budget())
                     .unwrap();
