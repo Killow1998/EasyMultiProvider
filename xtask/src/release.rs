@@ -247,19 +247,37 @@ fn merge_matrix(tag: &str, matrix: &Path, output: &Path, release: &ReleaseAssets
     if files.contains_key(MODULE_COMPAT) {
         return Err(format!("unexpected matrix asset: {MODULE_COMPAT}"));
     }
-    fs::create_dir(output).map_err(|error| format!("{}: {error}", output.display()))?;
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staging = tempfile::Builder::new()
+        .prefix(".emp-release-")
+        .tempdir_in(parent)
+        .map_err(|error| format!("{}: {error}", parent.display()))?;
+    let staged = staging.path().join("assets");
+    fs::create_dir(&staged).map_err(|error| format!("{}: {error}", staged.display()))?;
     for (name, path) in files {
-        crate::copy(&path, &output.join(name))?;
+        crate::copy(&path, &staged.join(name))?;
     }
     write_json(
-        &output.join(MODULE_COMPAT),
+        &staged.join(MODULE_COMPAT),
         &Compatibility {
             schema: 1,
             release_tag: tag.into(),
             core_host_apis: release.core.then_some(CORE_HOST_APIS),
             assets,
         },
-    )
+    )?;
+    validate_assets(tag, &staged, release)
+        .map_err(|error| format!("release validation failed: {error}"))?;
+    if output.exists() {
+        return Err(format!(
+            "{}: output directory already exists",
+            output.display()
+        ));
+    }
+    fs::rename(&staged, output).map_err(|error| format!("{}: {error}", output.display()))
 }
 
 pub fn validate_command(args: &[String]) -> Result {
@@ -283,9 +301,10 @@ pub fn validate_command(args: &[String]) -> Result {
     let release = ReleaseAssets::for_tag(&project_root(), &tag, VERSION)?;
     if let Some(matrix) = matrix {
         merge_matrix(&tag, &matrix, &artifacts, &release)?;
+    } else {
+        validate_assets(&tag, &artifacts, &release)
+            .map_err(|error| format!("release validation failed: {error}"))?;
     }
-    validate_assets(&tag, &artifacts, &release)
-        .map_err(|error| format!("release validation failed: {error}"))?;
     if let Some(manifest) = manifest {
         let lines: String = release
             .public_files()
@@ -596,6 +615,46 @@ mod tests {
                 .contains("duplicate release asset")
         );
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn matrix_can_retry_to_the_same_output_after_a_checksum_failure() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let matrix = directory.path().join("matrix");
+        let platform = matrix.join("native");
+        fs::create_dir_all(&platform).unwrap();
+        let tag = format!(
+            "emp-mod-team-api3-v{}",
+            api3_version(&project_root(), Module::Team).unwrap()
+        );
+        let release = ReleaseAssets::for_tag(&project_root(), &tag, VERSION).unwrap();
+        for probe in complete_set(&platform, &release) {
+            probe.write(&platform).unwrap();
+        }
+        let output = directory.path().join("output");
+        let args = [
+            "--tag".into(),
+            tag,
+            "--matrix".into(),
+            matrix.to_str().unwrap().into(),
+            "--artifacts".into(),
+            output.to_str().unwrap().into(),
+        ];
+        let name = "EMP-mod-team-api3-windows-x86_64.exe";
+        let asset = platform.join(name);
+        let original = fs::read(&asset).unwrap();
+        fs::write(&asset, "tampered").unwrap();
+        assert!(
+            validate_command(&args)
+                .unwrap_err()
+                .contains(&format!("checksum mismatch: {name}"))
+        );
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        fs::write(&asset, &original).unwrap();
+        validate_command(&args).unwrap();
+        assert_eq!(fs::read(output.join(name)).unwrap(), original);
     }
 
     #[test]

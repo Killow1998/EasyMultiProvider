@@ -233,20 +233,32 @@ pub fn run_module(args: &[String]) -> Result {
         }
         _ => return Err(usage()),
     };
-    if id == "aero" {
-        return build_aero(&output, api3).map(drop);
-    }
-    let module = emp_modules::Module::STANDARD
+    let module = Module::ALL
         .into_iter()
         .find(|module| module.id() == id)
         .ok_or_else(usage)?;
-    fs::create_dir_all(&output).map_err(|error| format!("create {}: {error}", output.display()))?;
-    let asset = build_modules(&project_root(), &output, &[module], None, api3)?.remove(0);
+    let root = project_root();
+    let asset = if module == Module::Aero {
+        build_aero(&output, api3)?
+    } else {
+        fs::create_dir_all(&output)
+            .map_err(|error| format!("create {}: {error}", output.display()))?;
+        build_modules(&root, &output, &[module], None, api3)?.remove(0)
+    };
     if api3 {
-        return Ok(());
+        let asset = crate::physical(&asset)?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "asset": asset,
+                "checksum": asset.with_added_extension("sha256"),
+                "version": crate::release::api3_version(&root, module)?,
+            }),
+        );
+    } else if module != Module::Aero {
+        let checksum = write_checksum(&asset)?;
+        println!("{}\n{}", asset.display(), checksum.display());
     }
-    let checksum = write_checksum(&asset)?;
-    println!("{}\n{}", asset.display(), checksum.display());
     Ok(())
 }
 
@@ -254,10 +266,12 @@ pub(crate) fn build_aero(output: &Path, api3: bool) -> Result<PathBuf> {
     if !api3 {
         return build_aero_binary(output, false);
     }
-    let staging = crate::temporary_directory("emp-aero-package-")?;
-    let binary = build_aero_binary(staging.path(), true)?;
-    let manifest = probe_aero_api3(Command::new(crate::physical(&binary)?), &binary)?;
-    write_api3(&binary, output, Module::Aero, manifest)
+    package_api3(
+        output,
+        Module::Aero,
+        |stage| build_aero_binary(stage, true),
+        |binary| probe_aero_api3(Command::new(crate::physical(binary)?), binary),
+    )
 }
 
 fn build_aero_binary(output: &Path, api3: bool) -> Result<PathBuf> {
@@ -270,7 +284,9 @@ fn build_aero_binary(output: &Path, api3: bool) -> Result<PathBuf> {
         .arg("--output")
         .arg(output);
     if api3 {
-        build.args(["--host-api", "3"]);
+        build
+            .args(["--host-api", "3"])
+            .stdout(Stdio::from(io::stderr()));
     }
     run_command(&mut build)?;
     Ok(output.join(Module::Aero.asset()))
@@ -630,6 +646,9 @@ fn build_modules(
         }
     }
     append_package_path_remaps(&mut command, root)?;
+    if api3 {
+        command.stdout(Stdio::from(io::stderr()));
+    }
     run_command(&mut command)?;
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map_or_else(|| root.join("target"), |path| root.join(path))
@@ -645,14 +664,25 @@ fn build_modules(
             if api3 {
                 let crate_root = root.join(format!("crates/emp-mod-{}{suffix}", module.id()));
                 let version = crate::release::api3_version(root, *module)?;
-                let manifest = probe_rust_api3(
+                return package_api3(
+                    artifacts,
                     *module,
-                    &crate_root,
-                    &version,
-                    Command::new(&binary),
-                    &binary,
-                )?;
-                return write_api3(&binary, artifacts, *module, manifest);
+                    |stage| {
+                        let staged = stage.join(module.asset());
+                        copy(&binary, &staged)?;
+                        make_executable(&staged)?;
+                        Ok(staged)
+                    },
+                    |staged| {
+                        probe_rust_api3(
+                            *module,
+                            &crate_root,
+                            &version,
+                            Command::new(staged),
+                            staged,
+                        )
+                    },
+                );
             } else {
                 let handshake = Command::new(&binary)
                     .stdin(Stdio::null())
@@ -1336,28 +1366,30 @@ fn write_checksum_with_digest(path: &Path, digest: &str) -> Result<PathBuf> {
         .file_name()
         .ok_or("artifact has no file name")?
         .to_string_lossy();
-    let checksum = path.with_file_name(format!("{name}.sha256"));
+    let checksum = path.with_added_extension("sha256");
     fs::write(&checksum, format!("{digest}  {name}\n")).map_err(|error| error.to_string())?;
     Ok(checksum)
 }
 
-fn write_api3(
-    binary: &Path,
+fn package_api3(
     output: &Path,
     module: Module,
-    manifest: ModuleManifest,
+    prepare: impl FnOnce(&Path) -> Result<PathBuf>,
+    probe: impl FnOnce(&Path) -> Result<ModuleManifest>,
 ) -> Result<PathBuf> {
+    let staging = crate::temporary_directory("emp-api3-package-")?;
+    let binary = prepare(staging.path())?;
+    let manifest = probe(&binary)?;
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let name = crate::release::api3_asset(module, os, arch);
     let asset = output.join(&name);
+    let probe = crate::release::ModuleAsset::from_probe(&binary, name, os, arch, manifest)?;
     fs::create_dir_all(output).map_err(|error| format!("{}: {error}", output.display()))?;
-    copy(binary, &asset)?;
+    copy(&binary, &asset)?;
     make_executable(&asset)?;
-    let probe = crate::release::ModuleAsset::from_probe(&asset, name, os, arch, manifest)?;
-    let checksum = write_checksum_with_digest(&asset, &probe.sha256)?;
+    write_checksum_with_digest(&asset, &probe.sha256)?;
     probe.write(output)?;
-    println!("{}\n{}", asset.display(), checksum.display());
     Ok(asset)
 }
 
