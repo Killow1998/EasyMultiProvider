@@ -1,8 +1,10 @@
 use super::*;
 use crate::release::{
-    ModuleCompatibility, ModuleDownload, ModuleOffer, ModuleQuery, ModuleRelease, api3_asset,
-    api3_channel, compatible_asset, module_assets, module_version,
+    Compatibility, MODULE_COMPAT, ModuleCompatibility, ModuleDownload, ModuleOffer, ModuleQuery,
+    ModuleRelease, Release, api3_asset, api3_channel, compatible_asset, module_assets,
+    module_version, select_asset,
 };
+use crate::worker::{MAX_PLAN_BYTES, Plan, ProcessIdentity};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
@@ -209,31 +211,10 @@ impl UpdateManager {
                     {
                         return Ok(true);
                     }
-                    if manifest.size > MAX_RELEASE_BYTES as u64 {
-                        return Ok(false);
-                    }
-                    let response = self.get(
-                        &manifest.url,
-                        "application/octet-stream",
-                        Duration::from_secs(25),
-                        "check_failed",
-                        None,
-                    )?;
-                    if response.status() == reqwest::StatusCode::NOT_FOUND {
-                        return Ok(false);
-                    }
-                    if !response.status().is_success() {
-                        return Err(UpdateError("check_failed"));
-                    }
-                    let mut bytes = Vec::new();
-                    response
-                        .take(manifest.size + 1)
-                        .read_to_end(&mut bytes)
-                        .map_err(|_| UpdateError("check_failed"))?;
-                    Ok(bytes.len() as u64 == manifest.size
-                        && format!("{:x}", Sha256::digest(&bytes)) == manifest.digest
-                        && compatible_asset(&bytes, release)
-                            .is_some_and(|asset| compatible(index, &asset)))
+                    Ok(self
+                        .compatibility_bytes(&manifest)?
+                        .and_then(|bytes| compatible_asset(&bytes, release))
+                        .is_some_and(|asset| compatible(index, &asset)))
                 },
             )?;
             if !has_next {
@@ -248,12 +229,100 @@ impl UpdateManager {
         Ok(best)
     }
 
-    pub fn download_matching_module(
+    fn compatibility_bytes(&self, asset: &Asset) -> Result<Option<Vec<u8>>> {
+        if asset.size > MAX_RELEASE_BYTES as u64 {
+            return Ok(None);
+        }
+        let response = self.get(
+            &asset.url,
+            "application/octet-stream",
+            Duration::from_secs(25),
+            "check_failed",
+            None,
+        )?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(UpdateError("check_failed"));
+        }
+        let mut bytes = Vec::new();
+        response
+            .take(asset.size + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| UpdateError("check_failed"))?;
+        Ok((bytes.len() as u64 == asset.size
+            && format!("{:x}", Sha256::digest(&bytes)) == asset.digest)
+            .then_some(bytes))
+    }
+
+    pub fn module_preparation_error(&self, reason: &str) -> UpdateError {
+        self.stage("prepare_modules");
+        if let Ok(mut diagnostic) = self.0.diagnostic.lock() {
+            diagnostic.reason = Some(reason.into());
+        }
+        UpdateError("module_update_failed")
+    }
+
+    pub fn core_release(&self, version: &str) -> Result<CoreRelease> {
+        let release = self.release_tag(version)?;
+        let asset = select_asset(&release, MODULE_COMPAT, &self.0.endpoints)?;
+        let manifest = self
+            .compatibility_bytes(&asset)?
+            .ok_or(UpdateError("invalid_release"))?;
+        Ok(CoreRelease { release, manifest })
+    }
+
+    pub fn core_module<T, H>(
+        &self,
+        target: &CoreRelease,
+        manifest: &Compatibility<T, H>,
+        id: &str,
+        api2_asset: Option<&str>,
+        api3: impl Fn(&ModuleCompatibility<T>) -> bool,
+    ) -> Result<Option<(bool, ModuleRelease)>> {
+        use std::env::consts::{ARCH, OS};
+        let mut records = manifest
+            .assets
+            .iter()
+            .filter(|asset| asset.id == id && asset.os == OS && asset.arch == ARCH);
+        let record = records.next();
+        if records.next().is_some() || record.is_some_and(|record| !api3(record)) {
+            return Err(UpdateError("incompatible_module"));
+        }
+        let api3_name = api3_asset(id, OS, ARCH);
+        let Some(name) = record.map(|_| api3_name.as_str()).or(api2_asset) else {
+            return Ok(None);
+        };
+        let asset = select_asset(&target.release, name, &self.0.endpoints)?;
+        let release = ModuleRelease {
+            asset,
+            version: record.map_or_else(String::new, |record| record.module_version.clone()),
+            notes: String::new(),
+        };
+        if record.is_some_and(|record| !record.matches(&release)) {
+            return Err(UpdateError("invalid_release"));
+        }
+        Ok(Some((record.is_some(), release)))
+    }
+
+    pub fn download_core_module(&self, release: &ModuleRelease, path: &Path) -> Result<()> {
+        download_package(self, &release.asset, path, |_| {})
+    }
+
+    fn download_matching_module(
         &self,
         version: &str,
         asset_name: &str,
         destination: &Path,
     ) -> Result<String> {
+        let release = self.release_tag(version)?;
+        let asset = select_asset(&release, asset_name, &self.0.endpoints)?;
+        download_package(self, &asset, destination, |_| {})?;
+        Ok(asset.digest)
+    }
+
+    fn release_tag(&self, version: &str) -> Result<Release> {
         let tag = format!("v{version}");
         let list = self
             .0
@@ -280,10 +349,7 @@ impl UpdateManager {
         if bytes.len() > MAX_RELEASE_BYTES {
             return Err(UpdateError("invalid_release"));
         }
-        let asset =
-            super::super::release::exact_asset(&bytes, asset_name, &tag, &self.0.endpoints)?;
-        download_package(self, &asset, destination, |_| {})?;
-        Ok(asset.digest)
+        Release::exact(&bytes, &tag)
     }
 
     pub fn start(&self, operation: &str) -> Result<Snapshot> {
@@ -393,6 +459,15 @@ impl UpdateManager {
     }
 
     fn install_job(&self, asset: &Asset, target: &Path, relative: &str, job: &Path) -> Result<()> {
+        let prepared = if let Some(prepare) = &self.0.prepare_modules {
+            self.stage("prepare_modules");
+            let release = self
+                .core_release(&asset.version)
+                .map_err(|error| self.module_preparation_error(error.0))?;
+            Some(prepare(self, &release)?)
+        } else {
+            None
+        };
         let package = job.join(&asset.name);
         download_package(self, asset, &package, |progress| {
             self.set("downloading", "", Some(asset.version.clone()), progress);
@@ -415,8 +490,6 @@ impl UpdateManager {
             |_| {},
         )?;
 
-        (self.0.prepare_modules)(self, &asset.version)?;
-
         let worker = job.join(if cfg!(windows) {
             "worker.exe"
         } else {
@@ -428,22 +501,28 @@ impl UpdateManager {
         let pid = std::process::id();
         let birth = created(pid).ok_or(UpdateError("worker_failed"))?;
         let update_nonce = nonce()?;
-        let plan = json!({
-            "target": target,
-            "candidate": candidate,
-            "relative_binary": relative,
-            "parents": [{"pid": pid, "created": birth}],
-            "args": self.0.restart_args,
-            "version": asset.version,
-            "nonce": update_nonce,
-            "modules_prepared": true,
-        });
+        let plan = Plan {
+            target: target.to_owned(),
+            candidate,
+            relative_binary: relative.into(),
+            parents: vec![ProcessIdentity {
+                pid,
+                created: birth,
+            }],
+            args: self.0.restart_args.clone(),
+            version: asset.version.clone(),
+            nonce: update_nonce,
+            modules_prepared: true,
+            module_preparation: prepared
+                .as_ref()
+                .map(|prepared| prepared.plan.as_ref().clone()),
+        };
         self.stage("write_plan");
-        emp_files::atomic_write_private_state(
-            &job.join("plan.json"),
-            &serde_json::to_vec(&plan).map_err(|_| UpdateError("update_failed"))?,
-        )
-        .map_err(|error| {
+        let plan = serde_json::to_vec(&plan).map_err(|_| UpdateError("update_failed"))?;
+        if plan.len() > MAX_PLAN_BYTES {
+            return Err(UpdateError("invalid_update_plan"));
+        }
+        emp_files::atomic_write_private_state(&job.join("plan.json"), &plan).map_err(|error| {
             if let Ok(mut diagnostic) = self.0.diagnostic.lock() {
                 diagnostic.reason = Some(format!("{error:?}"));
             }
@@ -492,7 +571,11 @@ impl UpdateManager {
         }
         self.set("installing", "", Some(asset.version.clone()), 100);
         self.stage("shutdown_previous");
-        if let Err(error) = (self.0.handoff)() {
+        let handed_off = match prepared {
+            Some(prepared) => (prepared.handoff)(self.0.handoff.as_ref()),
+            None => (self.0.handoff)(),
+        };
+        if let Err(error) = handed_off {
             worker_process.stop();
             return Err(error);
         }

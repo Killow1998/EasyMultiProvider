@@ -121,14 +121,14 @@ impl Drop for PreparedV3<'_> {
 impl V3Host {
     pub(super) fn prepare(
         &self,
-        probe: &Probe<'_>,
+        modules: &super::Modules,
+        module: super::Module,
         artifact: &Artifact,
         path: PathBuf,
         recorded_api3: bool,
     ) -> Result<PreparedV3<'_>, StartError> {
-        let modules = probe.modules;
         let registry = &modules.registry;
-        let id = probe.module.id();
+        let id = module.id();
         let state_dir = || {
             modules
                 .packages

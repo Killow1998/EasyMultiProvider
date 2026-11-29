@@ -1,7 +1,7 @@
 //! Detached replacement worker. Failed startup restores the exact previous installation.
 use super::{Result, UpdateError, created, spawn};
 use emp_domain::FixedWait;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,13 +10,28 @@ use std::time::{Duration, Instant};
 pub const MACOS_BUNDLE_BINARY: &str = "Contents/MacOS/EMP";
 pub const MACOS_LEGACY_BINARY: &str = "Contents/Resources/EMP";
 pub const UPDATE_READY_WAIT: FixedWait = FixedWait::new(Duration::from_secs(60));
+pub(super) const MAX_PLAN_BYTES: usize = 1024 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ModulePreparation {
+    pub required: Vec<PreparedModule>,
+    pub pending_restore: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PreparedModule {
+    pub id: String,
+    pub host_api: u16,
+    pub version: String,
+    pub digest: String,
+}
+
+#[derive(Deserialize, Serialize)]
 pub struct ProcessIdentity {
     pub pid: u32,
     pub created: f64,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Plan {
     pub target: PathBuf,
     pub candidate: PathBuf,
@@ -27,12 +42,60 @@ pub struct Plan {
     pub nonce: String,
     #[serde(default)]
     pub modules_prepared: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module_preparation: Option<ModulePreparation>,
 }
 fn load(path: &Path) -> Result<Plan> {
-    if path.is_symlink() || fs::metadata(path)?.len() > 1024 * 1024 {
+    if path.is_symlink() || fs::metadata(path)?.len() > MAX_PLAN_BYTES as u64 {
         return Err(UpdateError("invalid_update_plan"));
     }
     serde_json::from_slice(&fs::read(path)?).map_err(|_| UpdateError("invalid_update_plan"))
+}
+
+pub fn module_preparations(executable: &Path, modules: &Path) -> Vec<ModulePreparation> {
+    let Ok((target, _)) = installation_target(executable) else {
+        return Vec::new();
+    };
+    let Ok(jobs) = fs::read_dir(target.parent().unwrap_or(&target)) else {
+        return Vec::new();
+    };
+    jobs.flatten()
+        .filter_map(|entry| {
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".emp-update-")
+                || !entry.file_type().ok()?.is_dir()
+            {
+                return None;
+            }
+            let job = entry.path();
+            let status =
+                emp_files::read_file_limited(&job.join("worker-status.json"), 4096).ok()?;
+            let status: serde_json::Value = serde_json::from_slice(&status).ok()?;
+            if !matches!(
+                status["phase"].as_str(),
+                Some(
+                    "waiting_for_exit"
+                        | "replacing"
+                        | "starting"
+                        | "waiting_for_startup"
+                        | "complete"
+                )
+            ) || (created(status["pid"].as_u64()?.try_into().ok()?).is_none()
+                && !job.join("success").is_file())
+            {
+                return None;
+            }
+            let plan = load(&job.join("plan.json")).ok()?;
+            let config = plan.args.windows(2).find(|pair| pair[0] == "--config")?;
+            let root = Path::new(&config[1]).parent()?.join("state/modules");
+            if plan.target != target || root.canonicalize().ok()? != modules.canonicalize().ok()? {
+                return None;
+            }
+            plan.module_preparation
+        })
+        .collect()
 }
 pub fn installation_target(executable: &Path) -> Result<(PathBuf, String)> {
     if executable.is_symlink() {
@@ -324,14 +387,113 @@ mod windows_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
-    use super::run;
-    use crate::process::created;
-    use emp_test_support::write_executable;
+    use super::*;
+
+    fn test_installation(root: &Path) -> (PathBuf, PathBuf, String) {
+        let executable = if cfg!(target_os = "macos") {
+            root.join("EMP.app").join(MACOS_BUNDLE_BINARY)
+        } else {
+            root.join(format!("EMP{}", std::env::consts::EXE_SUFFIX))
+        };
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"EMP").unwrap();
+        let (target, relative) = installation_target(&executable).unwrap();
+        (executable, target, relative)
+    }
+
+    #[derive(Deserialize)]
+    struct V0143Plan {
+        target: PathBuf,
+        candidate: PathBuf,
+        relative_binary: String,
+        parents: Vec<ProcessIdentity>,
+        args: Vec<String>,
+        version: String,
+        nonce: String,
+    }
 
     #[test]
+    fn new_preparation_is_optional_for_both_worker_generations() {
+        let root = emp_test_support::fixture_dir().unwrap();
+        let (executable, target, relative) = test_installation(root.path());
+        let job = root.path().join(".emp-update-compat");
+        fs::create_dir(&job).unwrap();
+        let plan_path = job.join("plan.json");
+        let marker = job.join("ready.json");
+        let candidate = job.join("candidate");
+        let legacy_plan = json!({
+            "target":target, "candidate":candidate, "relative_binary":relative,
+            "parents":[{"pid":42,"created":1.5}], "args":["serve"], "version":"1.0.0", "nonce":"n",
+        });
+        fs::write(&plan_path, serde_json::to_vec(&legacy_plan).unwrap()).unwrap();
+        let mut plan = load(&plan_path).unwrap();
+        assert!(!plan.modules_prepared);
+        assert!(plan.module_preparation.is_none());
+        assert!(
+            !startup_plan("1.0.0", &marker, &executable)
+                .unwrap()
+                .1
+                .modules_prepared
+        );
+
+        plan.modules_prepared = true;
+        plan.module_preparation = Some(ModulePreparation {
+            required: vec![PreparedModule {
+                id: "gateway".into(),
+                host_api: 3,
+                version: "3.1.0".into(),
+                digest: "a".repeat(64),
+            }],
+            pending_restore: vec!["decision".into()],
+        });
+        let bytes = serde_json::to_vec(&plan).unwrap();
+        fs::write(&plan_path, &bytes).unwrap();
+        let legacy: V0143Plan = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(legacy.target, target);
+        assert_eq!(legacy.candidate, candidate);
+        assert_eq!(legacy.relative_binary, relative);
+        assert_eq!(legacy.parents[0].pid, 42);
+        assert_eq!(legacy.parents[0].created, 1.5);
+        assert_eq!(legacy.args, ["serve"]);
+        assert_eq!(legacy.version, "1.0.0");
+        assert_eq!(legacy.nonce, "n");
+        let new = load(&plan_path).unwrap();
+        assert!(new.modules_prepared);
+        let prepared = new.module_preparation.unwrap();
+        assert_eq!(prepared.required[0].id, "gateway");
+        assert_eq!(prepared.required[0].host_api, 3);
+        assert_eq!(prepared.required[0].version, "3.1.0");
+        assert_eq!(prepared.required[0].digest, "a".repeat(64));
+        assert_eq!(prepared.pending_restore, ["decision"]);
+    }
+
+    #[test]
+    fn worker_rollback_releases_the_job_candidates() {
+        let root = emp_test_support::fixture_dir().unwrap();
+        let (executable, target, relative) = test_installation(root.path());
+        let job = root.path().join(".emp-update-rollback");
+        let modules = root.path().join("state/modules");
+        fs::create_dir(&job).unwrap();
+        fs::create_dir_all(&modules).unwrap();
+        write(&job.join("plan.json"), &json!({
+            "target":target, "candidate":job.join("candidate"), "relative_binary":relative,
+            "parents":[], "args":["--config",root.path().join("config.json")], "version":"1.0.0", "nonce":"n",
+            "module_preparation":{"required":[{"id":"gateway","host_api":3,"version":"3.1.0","digest":"a".repeat(64)}],"pending_restore":[]}
+        })).unwrap();
+
+        phase(&job, "waiting_for_startup");
+        let pending = module_preparations(&executable, &modules);
+        assert_eq!(pending[0].required[0].digest, "a".repeat(64));
+        phase(&job, "restarting_previous");
+        assert!(module_preparations(&executable, &modules).is_empty());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
     fn stale_birth_time_for_a_live_pid_does_not_block_replacement() {
+        use emp_test_support::write_executable;
+
         let root = emp_test_support::fixture_dir().unwrap();
         let target = root.path().join("EMP");
         std::fs::write(&target, b"old executable").unwrap();

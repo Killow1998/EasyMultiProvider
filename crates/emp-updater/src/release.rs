@@ -1,5 +1,6 @@
 use super::{Result, UpdateError};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 pub const REPOSITORY_URL: &str = "https://github.com/Killow1998/EasyMultiProvider";
 pub const RELEASE_API_URL: &str =
@@ -66,7 +67,7 @@ pub(crate) struct Asset {
 }
 
 #[derive(Deserialize)]
-struct Release {
+pub(super) struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
@@ -143,18 +144,15 @@ pub(crate) fn latest_asset(
     select_asset(&release, desired_name, endpoints).map(Some)
 }
 
-pub(super) fn exact_asset(
-    raw: &[u8],
-    desired_name: &str,
-    tag: &str,
-    endpoints: &UpdateEndpoints,
-) -> Result<Asset> {
-    let release: Release =
-        serde_json::from_slice(raw).map_err(|_| UpdateError("invalid_release"))?;
-    if release.tag_name != tag || release.draft || release.prerelease {
-        return Err(UpdateError("invalid_release"));
+impl Release {
+    pub(super) fn exact(raw: &[u8], tag: &str) -> Result<Self> {
+        let release: Self =
+            serde_json::from_slice(raw).map_err(|_| UpdateError("invalid_release"))?;
+        if release.tag_name != tag || release.draft || release.prerelease {
+            return Err(UpdateError("invalid_release"));
+        }
+        Ok(release)
     }
-    select_asset(&release, desired_name, endpoints)
 }
 
 type ModuleVersion = (u64, u64, u64, bool, u64);
@@ -203,13 +201,17 @@ impl ModuleRelease {
     pub fn revision(&self) -> String {
         format!("{}:{}", self.asset.version, self.asset.digest)
     }
+
+    pub fn digest(&self) -> &str {
+        &self.asset.digest
+    }
 }
 
 #[derive(Deserialize)]
 pub struct ModuleCompatibility<T> {
     pub id: String,
     pub host_api: T,
-    pub capabilities: std::collections::BTreeMap<String, u16>,
+    pub capabilities: BTreeMap<String, u16>,
     pub module_version: String,
     name: String,
     size: u64,
@@ -218,30 +220,55 @@ pub struct ModuleCompatibility<T> {
     pub arch: String,
 }
 
+#[derive(Deserialize)]
+pub struct Compatibility<T, H> {
+    schema: u8,
+    release_tag: String,
+    pub core_host_apis: Option<Vec<H>>,
+    pub core_required_capabilities: Option<BTreeMap<String, BTreeMap<String, u16>>>,
+    pub assets: Vec<ModuleCompatibility<T>>,
+}
+
+impl<T: serde::de::DeserializeOwned, H: serde::de::DeserializeOwned> Compatibility<T, H> {
+    fn parse(raw: &[u8], tag: &str) -> Option<Self> {
+        let manifest: Self = serde_json::from_slice(raw).ok()?;
+        (manifest.schema == 1 && manifest.release_tag == tag).then_some(manifest)
+    }
+}
+
+pub struct CoreRelease {
+    pub(super) release: Release,
+    pub(super) manifest: Vec<u8>,
+}
+
+impl CoreRelease {
+    pub fn compatibility<T: serde::de::DeserializeOwned, H: serde::de::DeserializeOwned>(
+        &self,
+    ) -> Result<Compatibility<T, H>> {
+        Compatibility::parse(&self.manifest, &self.release.tag_name)
+            .ok_or(UpdateError("invalid_release"))
+    }
+}
+
+impl<T> ModuleCompatibility<T> {
+    pub fn matches(&self, release: &ModuleRelease) -> bool {
+        self.name == release.asset.name
+            && self.module_version == release.version
+            && self.size == release.asset.size
+            && self.sha256 == release.asset.digest
+    }
+}
+
 pub(super) fn compatible_asset<T: serde::de::DeserializeOwned>(
     raw: &[u8],
     release: &ModuleRelease,
 ) -> Option<ModuleCompatibility<T>> {
-    #[derive(Deserialize)]
-    struct Manifest<T> {
-        schema: u8,
-        release_tag: String,
-        assets: Vec<ModuleCompatibility<T>>,
-    }
-    let manifest: Manifest<T> = serde_json::from_slice(raw).ok()?;
-    if manifest.schema != 1 || manifest.release_tag != release.asset.version {
-        return None;
-    }
-    let mut assets = manifest
+    let mut assets = Compatibility::<T, serde::de::IgnoredAny>::parse(raw, &release.asset.version)?
         .assets
         .into_iter()
         .filter(|asset| asset.name == release.asset.name);
     let asset = assets.next()?;
-    (assets.next().is_none()
-        && asset.module_version == release.version
-        && asset.size == release.asset.size
-        && asset.sha256 == release.asset.digest)
-        .then_some(asset)
+    (assets.next().is_none() && asset.matches(release)).then_some(asset)
 }
 
 pub(super) fn module_assets(
@@ -319,7 +346,7 @@ pub(super) fn limit_release_notes(body: &str) -> String {
     body.chars().take(65536).collect()
 }
 
-fn select_asset(
+pub(super) fn select_asset(
     release: &Release,
     desired_name: &str,
     endpoints: &UpdateEndpoints,

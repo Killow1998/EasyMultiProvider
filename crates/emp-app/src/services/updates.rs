@@ -97,8 +97,8 @@ impl UpdateState {
                 .with_observer(move |event, fields| {
                     diagnostics.journal.event("info", event, fields)
                 })
-                .with_module_preparation(move |updater, version| {
-                    modules.prepare_update(updater, version)
+                .with_module_preparation(move |updater, release| {
+                    modules.prepare_update(updater, release)
                 }),
         )
         .expect("release update client configuration is valid");

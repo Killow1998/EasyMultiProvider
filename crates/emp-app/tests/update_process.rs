@@ -256,6 +256,7 @@ fn release_server(package: Vec<u8>) -> (String, FakeReleaseServer) {
 struct FakeReleaseServer {
     ready: mpsc::Sender<()>,
     worker: thread::JoinHandle<()>,
+    core_requests: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl FakeReleaseServer {
@@ -275,6 +276,9 @@ enum FakeReleaseMode {
     ReleaseError,
     PackageError,
     TemporaryPackageError,
+    MissingModule,
+    IncompatibleModule,
+    PreparedModule,
 }
 
 impl FakeReleaseMode {
@@ -284,7 +288,11 @@ impl FakeReleaseMode {
                 budget.with_product_wait(NETWORK_RETRY_BACKOFF.iter().sum())
             }
             Self::TemporaryPackageError => budget.with_product_wait(NETWORK_RETRY_BACKOFF[0]),
-            Self::Valid | Self::InvalidJson => budget,
+            Self::Valid
+            | Self::InvalidJson
+            | Self::MissingModule
+            | Self::IncompatibleModule
+            | Self::PreparedModule => budget,
         }
     }
 
@@ -296,6 +304,13 @@ impl FakeReleaseMode {
         self.with_retry_backoff(test_timeout(Duration::from_secs(margin)))
     }
 }
+
+const PREPARED_WORKER: &[u8] = br#"#!/bin/sh
+printf '%s\n' '{"module":"decision","version":"fixture","module_version":"1.0.0","protocol":1,"host_api":2}'
+read -r line
+printf '%s\n' '{"value":"fixture panel","error":null}'
+while read -r line; do :; done
+"#;
 
 fn release_server_with_mode(
     package: Vec<u8>,
@@ -313,13 +328,44 @@ fn release_server_with_mode(
     };
     let version = candidate_version();
     let asset_url = format!("{base}/releases/download/v{version}/{name}");
+    let manifest_name = emp_updater::release::MODULE_COMPAT;
+    let manifest = serde_json::json!({
+        "schema":1, "release_tag":format!("v{version}"), "assets":[],
+        "core_host_apis":[{"major":2,"minor":0},{"major":3,"minor":0}]
+    })
+    .to_string();
+    let module = format!("EMP-mod-decision-linux-{}", std::env::consts::ARCH);
+    let module_worker: &[u8] = if matches!(mode, FakeReleaseMode::PreparedModule) {
+        PREPARED_WORKER
+    } else {
+        b"#!/bin/sh\nprintf 'invalid handshake\\n'\n"
+    };
+    let fixture_asset = |name: &str, bytes: &[u8]| {
+        serde_json::json!({
+            "name":name, "digest":format!("sha256:{:x}", Sha256::digest(bytes)), "size":bytes.len(),
+            "browser_download_url":format!("{base}/releases/download/v{version}/{name}"),
+        })
+    };
+    let mut assets = vec![
+        serde_json::json!({"name":name,"digest":format!("sha256:{digest}"),"size":package.len(),"browser_download_url":asset_url}),
+        fixture_asset(manifest_name, manifest.as_bytes()),
+    ];
+    if matches!(
+        mode,
+        FakeReleaseMode::IncompatibleModule | FakeReleaseMode::PreparedModule
+    ) {
+        assets.push(fixture_asset(&module, module_worker));
+    }
     let metadata = serde_json::json!({
-        "tag_name":format!("v{version}"), "draft":false, "prerelease":false,
-        "assets":[{"name":name,"digest":format!("sha256:{digest}"),"size":package.len(),"browser_download_url":asset_url}]
-    }).to_string().into_bytes();
+        "tag_name":format!("v{version}"), "draft":false, "prerelease":false, "assets":assets
+    })
+    .to_string()
+    .into_bytes();
     let api_redirect = format!("{base}/api/latest");
     let artifact_redirect = format!("{base}/assets/{name}");
     let (ready, started) = mpsc::channel();
+    let core_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_core = Arc::clone(&core_requests);
     let worker = thread::spawn(move || {
         if started.recv().is_err() {
             return;
@@ -327,7 +373,11 @@ fn release_server_with_mode(
         let margin = match mode {
             FakeReleaseMode::ReleaseError | FakeReleaseMode::PackageError => 13,
             FakeReleaseMode::TemporaryPackageError => 19,
-            FakeReleaseMode::Valid | FakeReleaseMode::InvalidJson => 20,
+            FakeReleaseMode::Valid
+            | FakeReleaseMode::InvalidJson
+            | FakeReleaseMode::MissingModule
+            | FakeReleaseMode::IncompatibleModule
+            | FakeReleaseMode::PreparedModule => 20,
         };
         let fixture_budget = mode.with_retry_backoff(test_timeout(Duration::from_secs(margin)));
         let deadline = Deadline::after(fixture_budget);
@@ -335,9 +385,12 @@ fn release_server_with_mode(
         let expected_requests = match mode {
             FakeReleaseMode::InvalidJson => 2,
             FakeReleaseMode::ReleaseError => 8,
-            FakeReleaseMode::Valid => 4,
-            FakeReleaseMode::PackageError => 10,
-            FakeReleaseMode::TemporaryPackageError => 6,
+            FakeReleaseMode::Valid => 6,
+            FakeReleaseMode::PackageError => 12,
+            FakeReleaseMode::TemporaryPackageError => 8,
+            FakeReleaseMode::MissingModule => 4,
+            FakeReleaseMode::IncompatibleModule => 5,
+            FakeReleaseMode::PreparedModule => 7,
         };
         while handled < expected_requests && !deadline.is_expired() {
             let (stream, _) = match accept_blocking(&listener) {
@@ -373,7 +426,7 @@ fn release_server_with_mode(
             let path = line.split_whitespace().nth(1).unwrap();
             if path == "/latest" {
                 write!(stream, "HTTP/1.1 302 Found\r\nLocation: {api_redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-            } else if path == "/api/latest" {
+            } else if path == "/api/latest" || path == format!("/latest/tags/v{version}") {
                 match mode {
                     FakeReleaseMode::InvalidJson => {
                         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{bad json").unwrap();
@@ -383,16 +436,25 @@ fn release_server_with_mode(
                     }
                     FakeReleaseMode::Valid
                     | FakeReleaseMode::PackageError
-                    | FakeReleaseMode::TemporaryPackageError => {
+                    | FakeReleaseMode::TemporaryPackageError
+                    | FakeReleaseMode::MissingModule
+                    | FakeReleaseMode::IncompatibleModule
+                    | FakeReleaseMode::PreparedModule => {
                         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", metadata.len()).unwrap();
                         stream.write_all(&metadata).unwrap();
                     }
                 }
+            } else if path == format!("/releases/download/v{version}/{manifest_name}") {
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}", manifest.len()).unwrap();
+            } else if path == format!("/releases/download/v{version}/{module}") {
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", module_worker.len()).unwrap();
+                stream.write_all(module_worker).unwrap();
             } else if path == format!("/releases/download/v{version}/{name}") {
+                observed_core.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 write!(stream, "HTTP/1.1 302 Found\r\nLocation: {artifact_redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
             } else if path == format!("/assets/{name}") {
                 if matches!(mode, FakeReleaseMode::PackageError)
-                    || (matches!(mode, FakeReleaseMode::TemporaryPackageError) && handled == 3)
+                    || (matches!(mode, FakeReleaseMode::TemporaryPackageError) && handled == 5)
                 {
                     stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                 } else {
@@ -436,7 +498,14 @@ fn release_server_with_mode(
             }
         }
     });
-    (base, FakeReleaseServer { ready, worker })
+    (
+        base,
+        FakeReleaseServer {
+            ready,
+            worker,
+            core_requests,
+        },
+    )
 }
 
 fn start_emp(
@@ -959,21 +1028,21 @@ fn fake_release_http_install_replaces_running_process_and_preserves_config() {
         thread::sleep(Duration::from_millis(25));
     };
     let success_deadline = Deadline::after(test_timeout(Duration::from_secs(20)));
-    loop {
+    let job = loop {
         let installation = emp.executable.parent().expect("installation directory");
-        let success_marker_exists = std::fs::read_dir(installation)
+        let success = std::fs::read_dir(installation)
             .expect("read installation jobs")
             .filter_map(Result::ok)
-            .any(|entry| {
+            .find(|entry| {
                 entry
                     .file_name()
                     .to_string_lossy()
                     .starts_with(".emp-update-")
                     && entry.path().join("success").is_file()
             });
-        if success_marker_exists {
+        if let Some(success) = success {
             success_deadline.accept((), "candidate readiness").unwrap();
-            break;
+            break success.path();
         }
         assert!(
             !success_deadline.is_expired(),
@@ -984,7 +1053,14 @@ fn fake_release_http_install_replaces_running_process_and_preserves_config() {
             reason = "更新成功通过文件标记报告，以固定间隔轮询"
         )]
         thread::sleep(Duration::from_millis(20));
-    }
+    };
+    let plan: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(job.join("plan.json")).unwrap()).unwrap();
+    assert_eq!(plan["modules_prepared"], true);
+    assert_eq!(
+        plan["module_preparation"],
+        serde_json::json!({"required":[],"pending_restore":[]})
+    );
     assert!(
         Command::new("kill")
             .args(["-TERM", &candidate_pid.to_string()])
@@ -1239,10 +1315,62 @@ fn malicious_symlink_package_is_rejected_before_replacement() {
 }
 
 #[test]
+fn required_module_missing_makes_no_core_package_request() {
+    assert_required_module_failure(FakeReleaseMode::MissingModule, "decision: package_missing");
+}
+
+#[test]
+fn required_module_incompatible_makes_no_core_package_request() {
+    assert_required_module_failure(
+        FakeReleaseMode::IncompatibleModule,
+        "decision: invalid_module_handshake",
+    );
+}
+
+fn assert_required_module_failure(mode: FakeReleaseMode, reason: &str) {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let directory = root.path().join("state/modules");
+    std::fs::create_dir_all(&directory).unwrap();
+    let record = directory.join("modules.json");
+    std::fs::write(&record, br#"{"decision":{"enabled":true,"versions":{}}}"#).unwrap();
+    let package = create_package(root.path());
+    let digest = format!("{:x}", Sha256::digest(&package));
+    let (repository, server) = release_server_with_mode(package, digest, mode);
+    let mut emp = start_authenticated_emp(root.path(), &repository, false);
+    let original = std::fs::read(&record).unwrap();
+    server.start();
+    check_for_available(&emp);
+    let deadline = update_accepted(
+        emp.port,
+        &emp.session,
+        "/api/updates/install",
+        test_timeout(Duration::from_secs(10)),
+    );
+    let snapshot = wait_for_error(emp.port, &emp.session, "module_update_failed", &deadline);
+    assert_eq!(snapshot["failure"]["reason"], reason);
+    assert_eq!(
+        server
+            .core_requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(std::fs::read(record).unwrap(), original);
+    stop_emp(&mut emp);
+    server.join().unwrap();
+}
+
+#[test]
 fn worker_ready_failure_reopens_gate_and_reports_error() {
     let temp = emp_test_support::fixture_dir().unwrap();
+    let modules = temp.path().join("state/modules");
+    std::fs::create_dir_all(&modules).unwrap();
+    let record = modules.join("modules.json");
+    let original = br#"{"decision":{"enabled":true,"versions":{}}}"#;
+    std::fs::write(&record, original).unwrap();
     let package = create_package(temp.path());
-    let (repository, server) = release_server(package);
+    let package_digest = format!("{:x}", Sha256::digest(&package));
+    let (repository, server) =
+        release_server_with_mode(package, package_digest, FakeReleaseMode::PreparedModule);
     let mut emp = start_authenticated_emp(temp.path(), &repository, true);
     server.start();
     check_for_available(&emp);
@@ -1253,6 +1381,26 @@ fn worker_ready_failure_reopens_gate_and_reports_error() {
         test_timeout(Duration::from_secs(10)),
     );
     wait_for_error(emp.port, &emp.session, "worker_failed", &deadline);
+    let digest = format!("{:x}", Sha256::digest(PREPARED_WORKER));
+    let candidate = modules.join(format!("decision-{digest}"));
+    assert_eq!(std::fs::read(&record).unwrap(), original);
+    assert_eq!(std::fs::read(&candidate).unwrap(), PREPARED_WORKER);
+    for action in ["disable", "uninstall"] {
+        let body = serde_json::json!({"id":"decision","action":action}).to_string();
+        let result = request(
+            emp.port,
+            "POST",
+            "/api/modules",
+            Some(&emp.session),
+            Some(body.as_bytes()),
+        );
+        assert_eq!(status(&result), 200, "{action}: {:?}", body_json(&result));
+    }
+    assert!(
+        !candidate.exists(),
+        "failed handoff released the downloaded candidate"
+    );
+
     let delete = request(
         emp.port,
         "DELETE",

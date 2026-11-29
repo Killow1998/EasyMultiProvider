@@ -131,6 +131,10 @@ fn update_in(
         hash_tree(&installed_target)?
     };
     let original = sha256_file(&installed)?;
+    if !fails_startup {
+        module_preflight_smoke(&installed, package, &package_name, version)?;
+        println!("update smoke passed (missing required module, zero Core downloads)");
+    }
 
     let copied_package = job.join(&package_name);
     copy(package, &copied_package)?;
@@ -336,6 +340,146 @@ fn update_in(
         }
     }
     Ok(())
+}
+
+fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version: &str) -> Result {
+    use emp_updater::{
+        UpdateError,
+        manager::{UpdateHooks, UpdateManager},
+        release::{MODULE_COMPAT, UpdateEndpoints},
+    };
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::mpsc,
+    };
+
+    let error = |error: std::io::Error| error.to_string();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(error)?;
+    let base = format!("http://{}", listener.local_addr().map_err(error)?);
+    let tag = format!("v{version}");
+    let core_path = format!("/releases/download/{tag}/{name}");
+    let manifest_path = format!("/releases/download/{tag}/{MODULE_COMPAT}");
+    let manifest = json!({
+        "schema":1, "release_tag":tag, "assets":[],
+        "core_host_apis":[{"major":2,"minor":0},{"major":3,"minor":0}]
+    })
+    .to_string();
+    let release = json!({
+        "tag_name":tag, "draft":false, "prerelease":false,
+        "assets":[
+            {"name":name,"size":fs::metadata(package).map_err(error)?.len(),
+             "digest":format!("sha256:{}", sha256_file(package)?),
+             "browser_download_url":format!("{base}{core_path}")},
+            {"name":MODULE_COMPAT,"size":manifest.len(),
+             "digest":format!("sha256:{:x}", Sha256::digest(&manifest)),
+             "browser_download_url":format!("{base}{manifest_path}")}
+        ]
+    })
+    .to_string();
+    let (events, observed) = mpsc::channel();
+    let hooks = UpdateHooks::new(|| Ok(()), || {}, || Err(UpdateError("unexpected_handoff")))
+        .with_observer(move |event, fields| {
+            if event == "update_finished" && fields["operation"] == "check"
+                || event == "update_failed"
+            {
+                let _ = events.send(fields.clone());
+            }
+        })
+        .with_module_preparation(|updater, target| {
+            let manifest = target.compatibility::<Value, Value>()?;
+            let asset = emp_modules::Module::Decision.asset();
+            let failure = updater
+                .core_module(target, &manifest, "decision", Some(&asset), |_| false)
+                .err()
+                .ok_or(UpdateError("unexpected_module_candidate"))?;
+            Err(updater.module_preparation_error(&format!("decision: {}", failure.0)))
+        });
+    let updater = UpdateManager::with_startup_hooks(
+        installed.to_owned(),
+        vec![],
+        "0.0.0",
+        UpdateEndpoints::for_source(&base, format!("{base}/latest")),
+        false,
+        hooks,
+    )
+    .map_err(|error| error.to_string())?;
+    let worker = std::thread::spawn(move || -> Result {
+        for expected in ["/latest", &format!("/latest/tags/{tag}"), &manifest_path] {
+            let (mut stream, _) = listener.accept().map_err(error)?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .map_err(error)?;
+            let mut request = String::new();
+            let mut reader = BufReader::new(&mut stream);
+            reader.read_line(&mut request).map_err(error)?;
+            let path = request.split_whitespace().nth(1);
+            if path != Some(expected) {
+                return Err(format!(
+                    "unexpected release request {path:?}, expected {expected}"
+                ));
+            }
+            loop {
+                request.clear();
+                if reader.read_line(&mut request).map_err(error)? == 0 || request == "\r\n" {
+                    break;
+                }
+            }
+            let body = if expected == manifest_path {
+                &manifest
+            } else {
+                &release
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .map_err(error)?;
+        }
+        Ok(())
+    });
+    let observe = || {
+        observed
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|error| error.to_string())
+    };
+    updater.start("check").map_err(|error| error.to_string())?;
+    if observe()?["outcome"] != "completed" || updater.snapshot().state != "available" {
+        return Err("fixture Core update was not available".into());
+    }
+    updater
+        .start("install")
+        .map_err(|error| error.to_string())?;
+    let failure = observe()?;
+    if failure["error"] != "module_update_failed"
+        || failure["reason"] != "decision: package_missing"
+    {
+        return Err(format!(
+            "missing module did not stop Core download: {failure}"
+        ));
+    }
+    worker.join().map_err(|_| "release fixture panicked")?
+}
+
+#[test]
+fn package_preflight_smoke_rejects_a_missing_module_before_downloading() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let installed = if cfg!(target_os = "macos") {
+        root.path().join("EMP.app").join(MACOS_BUNDLE_BINARY)
+    } else {
+        root.path()
+            .join(format!("EMP{}", std::env::consts::EXE_SUFFIX))
+    };
+    fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    fs::write(&installed, b"existing installation").unwrap();
+    let target = Target::current().unwrap();
+    let name = target.update_package();
+    let package = root.path().join(&name);
+    fs::write(&package, b"candidate package").unwrap();
+    module_preflight_smoke(&installed, &package, &name, "1.0.0").unwrap();
 }
 
 #[cfg(unix)]

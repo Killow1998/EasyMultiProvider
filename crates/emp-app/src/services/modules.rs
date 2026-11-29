@@ -10,9 +10,14 @@ use crate::modules::{
     team_client,
 };
 use emp_modules::{Module, peer::ProcessDiagnostics};
+use emp_modules::{
+    handshake::required_capabilities,
+    manifest::{ApiRequirement, HostApi},
+};
 use emp_state::FileTransaction;
-use emp_updater::manager::UpdateManager;
-use emp_updater::release::{ModuleDownload, ModuleQuery};
+use emp_updater::manager::{PreparedModules, UpdateManager};
+use emp_updater::release::{Compatibility, CoreRelease, ModuleDownload, ModuleQuery};
+use emp_updater::worker::{ModulePreparation, PreparedModule};
 pub(crate) use packages::{Artifact, Installs};
 use packages::{Install, Packages};
 use serde::Deserialize;
@@ -457,50 +462,204 @@ impl Modules {
     }
 
     pub(crate) fn prepare_update(
-        &self,
+        self: &Arc<Self>,
         updater: &UpdateManager,
-        version: &str,
-    ) -> emp_updater::Result<()> {
+        release: &CoreRelease,
+    ) -> emp_updater::Result<PreparedModules> {
         use emp_updater::UpdateError;
         if let Some(error) = self.registry_error() {
             return Err(UpdateError(error));
         }
+        let target = release
+            .compatibility::<ApiRequirement, HostApi>()
+            .map_err(|error| updater.module_preparation_error(error.0))?;
+        let apis = target
+            .core_host_apis
+            .as_deref()
+            .filter(|apis| !apis.is_empty())
+            .ok_or_else(|| updater.module_preparation_error("invalid_release"))?;
+        let api2 = apis.iter().any(|api| api.major == 2);
         let _changes = self.registry.claim_all();
-        let mut updated = self.registry.installs().clone();
-        if !updated.values().any(|install| install.enabled) {
-            return Ok(());
-        }
-        if updated
-            .values()
-            .any(|install| install.enabled && install.has_v3())
-        {
-            return Err(UpdateError("module_update_api3_unsupported"));
-        }
+        let original = self.registry.installs().clone();
+        let mut updated = original.clone();
+        let mut plan = ModulePreparation::default();
         for (&module, install) in updated.iter_mut().filter(|(_, install)| install.enabled) {
-            if install.artifact.as_ref().is_some_and(|artifact| {
-                self.packages
-                    .verified_path(module.id(), &artifact.digest)
-                    .is_ok()
-            }) {
+            let running = self.registry.running(module);
+            let serving = running
+                .protocol
+                .zip(running.runtime.as_ref().and_then(Runtime::artifact));
+            let candidate = self
+                .update_candidate(updater, release, &target, module, install, serving, api2)
+                .map_err(|error| {
+                    updater.module_preparation_error(&format!("{}: {error}", module.id()))
+                })?;
+            let Some((api3, artifact)) = candidate else {
+                plan.pending_restore.push(module.id().into());
                 continue;
+            };
+            plan.required.push(PreparedModule {
+                id: module.id().into(),
+                host_api: if api3 { 3 } else { 2 },
+                version: artifact.version.clone(),
+                digest: artifact.digest.clone(),
+            });
+            let previous = serving
+                .filter(|(protocol, old)| {
+                    (*protocol == Protocol::V3) == api3 && old.digest != artifact.digest
+                })
+                .map(|(_, old)| old.clone());
+            if api3 {
+                install.set_v3(artifact, previous);
+            } else if install.artifact.as_ref() != Some(&artifact) {
+                install.previous = previous.or_else(|| install.artifact.take());
+                install.artifact = Some(artifact);
             }
-            let artifact = self
-                .packages
-                .download(module, version, updater, self.diagnostics(module))
-                .map_err(|_| UpdateError("module_update_failed"))?
-                .ok_or(UpdateError("module_update_failed"))?;
-            install.previous = self
-                .registry
-                .running(module)
-                .runtime
-                .and_then(|runtime| runtime.artifact().cloned());
-            install.artifact = Some(artifact);
         }
-        self.packages
-            .save(&updated)
-            .map_err(|_| UpdateError("module_update_failed"))?;
-        *self.registry.installs() = updated;
-        Ok(())
+        let plan = Arc::new(plan);
+        *self.packages.preparing.lock().unwrap() = Arc::downgrade(&plan);
+        let modules = Arc::clone(self);
+        let updater = updater.clone();
+        let required = Arc::clone(&plan);
+        Ok(PreparedModules {
+            plan,
+            handoff: Box::new(move |handoff| {
+                let _changes = modules.registry.claim_all();
+                let mut saved = modules.registry.installs();
+                if *saved != original {
+                    return Err(updater.module_preparation_error("module_install_changed"));
+                }
+                for item in &required.required {
+                    modules
+                        .packages
+                        .verified_path(&item.id, &item.digest)
+                        .map_err(|error| {
+                            updater.module_preparation_error(&format!("{}: {error}", item.id))
+                        })?;
+                }
+                let mut files = FileTransaction::new();
+                if updated != original {
+                    files
+                        .remember(&modules.packages.settings_path())
+                        .map_err(|_| {
+                            updater.module_preparation_error("module_directory_unavailable")
+                        })?;
+                    modules
+                        .packages
+                        .save(&updated)
+                        .map_err(|error| updater.module_preparation_error(error))?;
+                }
+                handoff()?;
+                *saved = updated;
+                files.commit();
+                Ok(())
+            }),
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Core update selection needs target policy and current module state"
+    )]
+    fn update_candidate(
+        &self,
+        updater: &UpdateManager,
+        release: &CoreRelease,
+        target: &Compatibility<ApiRequirement, HostApi>,
+        module: Module,
+        install: &Install,
+        serving: Option<(Protocol, &Artifact)>,
+        api2: bool,
+    ) -> Result<Option<(bool, Artifact)>, String> {
+        let id = module.id();
+        let apis = target.core_host_apis.as_deref().unwrap_or_default();
+        let api3 = apis.iter().any(|api| api.major == 3);
+        let requirements = target
+            .core_required_capabilities
+            .as_ref()
+            .and_then(|all| all.get(id));
+        let known = api3
+            && requirements.is_none_or(|required| {
+                required
+                    .iter()
+                    .all(|(name, version)| required_capabilities(id).contains(&(name, *version)))
+            });
+        let verified = |artifact: &Artifact| self.packages.verified_path(id, &artifact.digest);
+        if let Some((protocol, artifact)) = serving
+            && (if protocol == Protocol::V2 {
+                api2
+            } else {
+                known
+            })
+            && verified(artifact).is_ok()
+        {
+            return Ok(Some((protocol == Protocol::V3, artifact.clone())));
+        }
+        let probe_v3 = |artifact: &Artifact| -> Result<Artifact, String> {
+            let host = self.v3.as_ref().ok_or("incompatible_module")?;
+            let prepared = host
+                .prepare(self, module, artifact, verified(artifact)?, false)
+                .map_err(|error| match error {
+                    StartError::Candidate(code)
+                    | StartError::Storage(code)
+                    | StartError::PrivateState(code) => code,
+                    StartError::Host(_) => "module_start_failed",
+                })?;
+            Ok(prepared.artifact.clone())
+        };
+        if known {
+            for artifact in install.v3_candidates() {
+                if let Ok(candidate) = probe_v3(artifact) {
+                    return Ok(Some((true, candidate)));
+                }
+            }
+        }
+        let probe_v2 = |artifact: Artifact| -> Result<Artifact, String> {
+            let version = legacy_runtime(id)
+                .probe_version(&verified(&artifact)?, self.diagnostics(module))?;
+            artifact
+                .verified_version(version, None)?
+                .ok_or_else(|| "incompatible_module".into())
+        };
+        if api2
+            && let Some(digest) = install.selected_digest()
+            && let Ok(artifact) = probe_v2(Artifact {
+                digest: digest.into(),
+                version: String::new(),
+            })
+        {
+            return Ok(Some((false, artifact)));
+        }
+        let compatible = self.packages.compatible();
+        let asset = updater
+            .core_module(
+                release,
+                target,
+                id,
+                api2.then(|| module.asset()).as_deref(),
+                |record| {
+                    apis.iter().any(|api| record.host_api.accepts(*api))
+                        && compatible(record)
+                        && requirements.is_none_or(|required| {
+                            required.iter().all(|(name, version)| {
+                                record.capabilities.get(name) == Some(version)
+                            })
+                        })
+                },
+            )
+            .map_err(|error| error.0)?;
+        if let Some((api3, asset)) = asset {
+            let artifact = self.packages.stage_core(module, updater, asset)?;
+            let artifact = if api3 {
+                probe_v3(&artifact)?
+            } else {
+                probe_v2(artifact)?
+            };
+            return Ok(Some((api3, artifact)));
+        }
+        if api3 && !install.has_v3() && install.selected_digest().is_some() {
+            return Ok(None);
+        }
+        Err("package_missing".into())
     }
 }
 
@@ -837,7 +996,7 @@ impl Probe<'_> {
                     }
                 };
                 let deployment = host
-                    .prepare(self, artifact, path, offered.is_none())
+                    .prepare(modules, self.module, artifact, path, offered.is_none())
                     .and_then(|candidate| {
                         let mut next = updated.clone();
                         if offered.is_some() {
@@ -1297,6 +1456,58 @@ mod team_operations {
         assert_eq!(
             Packages::new(root).v3_state_dir(Module::Aero.id()),
             Err("module_directory_unavailable")
+        );
+    }
+
+    #[test]
+    fn concurrent_cleanup_keeps_candidates_until_preparation_is_dropped() {
+        use emp_test_support::{Deadline, Observation, test_timeout};
+        use emp_updater::worker::{ModulePreparation, PreparedModule};
+        use sha2::{Digest, Sha256};
+        use std::{fs, sync::Arc, time::Duration};
+
+        let root = emp_test_support::fixture_dir().unwrap();
+        let packages = Arc::new(Packages::new(root.path().to_owned()));
+        let module = Module::Decision;
+        let bytes = b"module candidate";
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let path = root
+            .path()
+            .join(format!("decision-{digest}{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&path, bytes).unwrap();
+        let prepared = Arc::new(ModulePreparation {
+            required: vec![PreparedModule {
+                id: module.id().into(),
+                host_api: 3,
+                version: "3.1.0".into(),
+                digest: digest.clone(),
+            }],
+            pending_restore: Vec::new(),
+        });
+        *packages.preparing.lock().unwrap() = Arc::downgrade(&prepared);
+        let sweep = Observation::spawn({
+            let packages = Arc::clone(&packages);
+            move |probe| {
+                probe.observe(|_| packages.remove_unused(module, None, None));
+            }
+        });
+        sweep
+            .begin(
+                Deadline::after(test_timeout(Duration::from_secs(5))),
+                "reclaim unused candidates",
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fs::read(packages.verified_path(module.id(), &digest).unwrap()).unwrap(),
+            bytes
+        );
+        drop(prepared);
+        packages.remove_unused(module, None, None).unwrap();
+        assert_eq!(
+            packages.verified_path(module.id(), &digest),
+            Err("module_not_installed")
         );
     }
 

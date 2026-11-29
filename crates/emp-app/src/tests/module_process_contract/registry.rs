@@ -1328,38 +1328,101 @@ fn api3_delayed_exit_notice_does_not_revoke_new_generation() {
     });
 }
 
+fn core_compatibility_release(apis: &[u16]) -> OneShotUpstream {
+    use emp_updater::release::MODULE_COMPAT;
+    use sha2::{Digest, Sha256};
+
+    let tag = "v1.0.0";
+    let apis: Vec<_> = apis
+        .iter()
+        .map(|major| json!({"major":major,"minor":0}))
+        .collect();
+    let manifest =
+        json!({"schema":1,"release_tag":tag,"core_host_apis":apis,"assets":[]}).to_string();
+    let mut manifest_next = false;
+    OneShotUpstream::serve(2, move |stream| {
+        let body = if manifest_next {
+            manifest.clone()
+        } else {
+            let base = format!("http://{}/v1", stream.local_addr().unwrap());
+            json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":[{
+                "name":MODULE_COMPAT,
+                "size":manifest.len(),
+                "digest":format!("sha256:{:x}", Sha256::digest(&manifest)),
+                "browser_download_url":format!("{base}/releases/download/{tag}/{MODULE_COMPAT}"),
+            }]})
+            .to_string()
+        };
+        manifest_next = true;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    })
+}
+
 #[test]
-fn core_update_rejects_enabled_api3_before_downloading_api2() {
-    use std::fs;
+fn core_update_keeps_serving_api3_with_both_protocols_installed() {
     let dir = fixture_dir().unwrap();
     let settings = seed_installed_api3(dir.path());
-    let mut installs: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
-    installs["decision"] = json!({"enabled":true,"versions":{}});
-    fs::write(&settings, installs.to_string()).unwrap();
     with_runtime_fixture(dir, async |server, root| {
-        change_module(server, "gateway", "enable", 200).await;
-        let original = fs::read(&settings).unwrap();
+        use emp_modules::Module;
         let modules = server.state.backend.modules.clone();
-        let releases = OneShotUpstream::start_repeated_wire(403, "text/plain", None, 1, vec![]);
-        let updater = test_updater(root, &releases);
-        let error =
-            tokio::task::spawn_blocking(move || modules.prepare_update(&updater, crate::VERSION))
-                .await
-                .unwrap()
-                .unwrap_err();
-        assert_eq!(error.0, "module_update_api3_unsupported");
-        assert!(releases.observed.try_recv().is_err());
-        assert_eq!(fs::read(&settings).unwrap(), original);
+        let api2 = install_worker_fixture(
+            root,
+            Module::Gateway,
+            "panel",
+            "while read -r line; do :; done",
+        );
+        let mut installs: Value =
+            serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        installs["gateway"]["by_host_api"] = serde_json::to_value(
+            &modules.registry.installs()[&Module::Gateway],
+        )
+        .unwrap()["by_host_api"]
+            .clone();
+        *modules.registry.saved.lock().unwrap() = serde_json::from_value(installs).unwrap();
+        let current = row(
+            &change_module(server, "gateway", "enable", 200).await,
+            "gateway",
+        )["active_revision"]
+            .clone();
+        assert_ne!(current, api2);
+        let original = std::fs::read(&settings).unwrap();
+        let release = core_compatibility_release(&[2, 3]);
+        let updater = test_updater(root, &release);
+        let plan = tokio::task::spawn_blocking(move || {
+            let target = updater.core_release("1.0.0").unwrap();
+            modules.prepare_update(&updater, &target).unwrap().plan
+        })
+        .await
+        .unwrap();
+        let gateway = &plan.required[0];
+        assert_eq!(gateway.id, "gateway");
+        assert_eq!(gateway.host_api, 3);
+        assert_eq!(current, gateway.digest);
+        assert_eq!(gateway.version, "3.1.0");
+        assert_eq!(release.observed().0, "/v1/releases/tags/v1.0.0");
+        assert!(
+            release
+                .observed()
+                .0
+                .ends_with(emp_updater::release::MODULE_COMPAT)
+        );
+        assert!(release.observed.try_recv().is_err());
+        assert_eq!(std::fs::read(&settings).unwrap(), original);
     });
 }
 
 #[test]
-fn core_update_rejects_an_api3_record_even_after_falling_back_to_api2() {
+fn core_update_keeps_serving_api2_after_api3_fallback() {
     use crate::modules::registry::Protocol;
     use emp_modules::Module;
     use std::fs;
     let dir = fixture_dir().unwrap();
-    install_worker_fixture(
+    let digest = install_worker_fixture(
         dir.path(),
         Module::Decision,
         "panel",
@@ -1374,16 +1437,46 @@ fn core_update_rejects_an_api3_record_even_after_falling_back_to_api2() {
         let modules = server.state.backend.modules.clone();
         assert!(modules.registry.running(Module::Decision).protocol == Some(Protocol::V2));
         let original = fs::read(&settings).unwrap();
-        let releases = OneShotUpstream::start_repeated_wire(403, "text/plain", None, 1, vec![]);
-        let updater = test_updater(root, &releases);
-        let error =
-            tokio::task::spawn_blocking(move || modules.prepare_update(&updater, crate::VERSION))
-                .await
-                .unwrap()
-                .unwrap_err();
-        assert_eq!(error.0, "module_update_api3_unsupported");
-        assert!(releases.observed.try_recv().is_err());
+        let release = core_compatibility_release(&[2, 3]);
+        let updater = test_updater(root, &release);
+        let plan = tokio::task::spawn_blocking(move || {
+            let target = updater.core_release("1.0.0").unwrap();
+            modules.prepare_update(&updater, &target).unwrap().plan
+        })
+        .await
+        .unwrap();
+        assert_eq!(plan.required[0].id, "decision");
+        assert_eq!(plan.required[0].host_api, 2);
+        assert_eq!(plan.required[0].digest, digest);
+        release.observed();
+        release.observed();
+        assert!(release.observed.try_recv().is_err());
         assert_eq!(fs::read(&settings).unwrap(), original);
+    });
+}
+
+#[test]
+fn core_update_records_api2_only_modules_for_restoration() {
+    use emp_modules::Module;
+    let dir = fixture_dir().unwrap();
+    install_worker_fixture(
+        dir.path(),
+        Module::Decision,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    with_runtime_fixture(dir, async |server, root| {
+        let modules = server.state.backend.modules.clone();
+        let release = core_compatibility_release(&[3]);
+        let updater = test_updater(root, &release);
+        let plan = tokio::task::spawn_blocking(move || {
+            let target = updater.core_release("1.0.0").unwrap();
+            modules.prepare_update(&updater, &target).unwrap().plan
+        })
+        .await
+        .unwrap();
+        assert!(plan.required.is_empty());
+        assert_eq!(plan.pending_restore, ["decision"]);
     });
 }
 

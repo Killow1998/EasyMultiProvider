@@ -1,4 +1,3 @@
-use crate::modules::legacy_runtime;
 use emp_modules::{
     Module,
     handshake::check_required_capabilities,
@@ -7,8 +6,10 @@ use emp_modules::{
 use emp_updater::{
     manager::UpdateManager,
     release::{
-        ModuleCompatibility, ModuleDownload, ModuleQuery, module_version as module_version_rank,
+        ModuleCompatibility, ModuleDownload, ModuleQuery, ModuleRelease,
+        module_version as module_version_rank,
     },
+    worker::{ModulePreparation, module_preparations},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,7 +18,7 @@ use std::{
     fs::{self, File},
     io::ErrorKind,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, Weak},
 };
 
 #[derive(Clone, PartialEq, Default, Deserialize, Serialize)]
@@ -181,6 +182,7 @@ fn is_artifact_digest(digest: &str) -> bool {
 pub(super) struct Packages {
     root: PathBuf,
     rejected_v3: Mutex<BTreeMap<&'static str, BTreeSet<(String, String)>>>,
+    pub(super) preparing: Mutex<Weak<ModulePreparation>>,
 }
 
 impl Packages {
@@ -192,6 +194,7 @@ impl Packages {
         Self {
             root,
             rejected_v3: Mutex::default(),
+            preparing: Mutex::default(),
         }
     }
 
@@ -342,6 +345,16 @@ impl Packages {
         install: Option<&Install>,
         serving: Option<&Artifact>,
     ) -> Result<(), &'static str> {
+        let preparing = self.preparing.lock().unwrap().upgrade();
+        let jobs = std::env::current_exe()
+            .map(|executable| module_preparations(&executable, &self.root))
+            .unwrap_or_default();
+        let prepared = preparing.iter().map(std::sync::Arc::as_ref).chain(&jobs);
+        let retained: BTreeSet<_> = prepared
+            .flat_map(|plan| &plan.required)
+            .filter(|item| item.id == module.id())
+            .map(|item| item.digest.as_str())
+            .collect();
         let prefix = format!("{}-", module.id());
         let entries = fs::read_dir(&self.root).map_err(|_| "module_directory_unavailable")?;
         for entry in entries {
@@ -355,6 +368,7 @@ impl Packages {
                     is_artifact_digest(digest)
                         && serving.is_none_or(|artifact| artifact.digest != digest)
                         && !install.is_some_and(|policy| policy.retains(digest))
+                        && !retained.contains(digest)
                 })
             {
                 fs::remove_file(entry.path()).map_err(|_| "module_directory_unavailable")?;
@@ -369,25 +383,25 @@ impl Packages {
             .map_err(|_| "module_directory_unavailable")
     }
 
-    pub(super) fn download(
+    pub(super) fn stage_core(
         &self,
         module: Module,
-        version: &str,
         updater: &UpdateManager,
-        diagnostics: Option<emp_modules::peer::ProcessDiagnostics>,
-    ) -> Result<Option<Artifact>, String> {
-        let query = ModuleQuery {
-            api2: Some((
-                legacy_runtime(module.id()).release_channel(),
-                module.asset(),
-            )),
-            ..ModuleQuery::default()
-        };
-        let (_, artifact) =
-            self.stage(module, updater, &query, ModuleDownload::Install(version))?;
-        let path = self.verified_path(module.id(), &artifact.digest)?;
-        let reported = legacy_runtime(module.id()).probe_version(&path, diagnostics)?;
-        artifact.verified_version(reported, None)
+        release: ModuleRelease,
+    ) -> Result<Artifact, String> {
+        let digest = release.digest().to_owned();
+        if self.verified_path(module.id(), &digest).is_err() {
+            self.cache(module, |path| {
+                updater
+                    .download_core_module(&release, path)
+                    .map_err(|error| error.to_string())?;
+                Ok((digest.clone(), ()))
+            })?;
+        }
+        Ok(Artifact {
+            digest,
+            version: release.version,
+        })
     }
 
     pub(super) fn stage(
@@ -397,6 +411,24 @@ impl Packages {
         query: &ModuleQuery,
         action: ModuleDownload<'_>,
     ) -> Result<(bool, Artifact), String> {
+        self.cache(module, |path| {
+            let reject = |version: &str, digest: &str| self.reject_v3(module.id(), version, digest);
+            let (api3, digest, version) = updater
+                .download_module(query, action, path, self.compatible(), reject)
+                .map_err(|error| error.to_string())?;
+            let artifact = Artifact {
+                digest: digest.clone(),
+                version: version.unwrap_or_default(),
+            };
+            Ok((digest, (api3, artifact)))
+        })
+    }
+
+    fn cache<T>(
+        &self,
+        module: Module,
+        download: impl FnOnce(&Path) -> Result<(String, T), String>,
+    ) -> Result<T, String> {
         emp_state::filesystem::create_private_directory(&self.root)
             .map_err(|_| "module_directory_unavailable")?;
         let temporary =
@@ -404,10 +436,7 @@ impl Packages {
         let downloaded = temporary
             .path()
             .join(format!("module{}", std::env::consts::EXE_SUFFIX));
-        let reject = |version: &str, digest: &str| self.reject_v3(module.id(), version, digest);
-        let (api3, digest, release_version) = updater
-            .download_module(query, action, &downloaded, self.compatible(), reject)
-            .map_err(|error| error.to_string())?;
+        let (digest, result) = download(&downloaded)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -421,13 +450,7 @@ impl Packages {
             }
             fs::rename(downloaded, path).map_err(|_| "module_directory_unavailable")?;
         }
-        Ok((
-            api3,
-            Artifact {
-                digest,
-                version: release_version.unwrap_or_default(),
-            },
-        ))
+        Ok(result)
     }
 
     fn filename(id: &str, digest: &str) -> String {
