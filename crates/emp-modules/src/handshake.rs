@@ -16,7 +16,7 @@ pub const TEAM_NOTICE: &str = "team_notice";
 
 fn required_capabilities(id: &str) -> &'static [(&'static str, u16)] {
     match id {
-        "team" => &[(LIFECYCLE, 1), (TEAM_OPERATIONS, 1), (TEAM_NOTICE, 1)],
+        "team" => &[(LIFECYCLE, 1), (TEAM_OPERATIONS, 2), (TEAM_NOTICE, 1)],
         "gateway" | "decision" | "aggregate" | AERO_ID => &[(LIFECYCLE, 1)],
         _ => &[],
     }

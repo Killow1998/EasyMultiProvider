@@ -25,7 +25,7 @@ use tokio::sync::oneshot;
 
 const TEAM_MODULE: emp_modules::Module = emp_modules::Module::Team;
 
-mod team_client;
+pub(super) mod team_client;
 pub(super) mod team_host;
 
 const PREFIX: &str = "/api/module-runtime/fixture-module";
@@ -40,7 +40,7 @@ async fn start(
         "host_api": {"major": 3, "min_minor": 0}, "contributions": contributions,
     });
     if id == "team" {
-        manifest["capabilities"] = json!({"lifecycle":1,"team_operations":1,"team_notice":1});
+        manifest["capabilities"] = json!({"lifecycle":1,"team_operations":2,"team_notice":1});
     } else {
         manifest["capabilities"] = json!({"lifecycle":1});
     }

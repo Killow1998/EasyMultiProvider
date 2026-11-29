@@ -4,7 +4,7 @@ use emp_modules::{
         ApiRequirement, Contribution, HookPhase, ModuleManifest, PanelRead, READ_PANEL, RouteAuth,
         panel::{Panel, PanelFormat, PanelKind, PanelRequest, PanelUses, ToolbarSlot},
     },
-    peer::{ErrorCode, Handlers, Peer, ResponseError, Side},
+    peer::{CancellationToken, ErrorCode, Handlers, Peer, PeerHandle, ResponseError, Side},
     team_hooks::{AccessFacts, AccessOperation, AccountsSnapshot, CatalogSnapshot, HookInput},
     team_host::{
         ACTIVATE, BEGIN_OPERATION, COMPLETE_OPERATION, CallbackScope, CompletionReceipt, DRAIN,
@@ -69,7 +69,7 @@ pub fn run(
         }
         .with_capabilities(&[
             (emp_modules::handshake::LIFECYCLE, 1),
-            (emp_modules::handshake::TEAM_OPERATIONS, 1),
+            (emp_modules::handshake::TEAM_OPERATIONS, 2),
             (emp_modules::handshake::TEAM_NOTICE, 1),
         ]))
     });
@@ -128,63 +128,61 @@ pub fn run(
     });
     handlers.register(
         HookPhase::CheckAccess.method(),
-        move |params, cancel, peer| {
-            let _permit = workspace
-                .enter()
-                .ok_or_else(|| error(ErrorCode::InternalError, "Team is not active"))?;
-            let HookInput::<AccessFacts> {
-                input, host_lease, ..
-            } = decode(params)?;
-            let unleased = workspace::Host::unleased(peer);
-            let id: Option<OperationId> = host_lease
-                .map(|lease| {
-                    workspace::host(&unleased, BEGIN_OPERATION, OperationClaim::Inherited(lease))
-                })
-                .transpose()?;
-            let stream = if let Some(id) = &id {
-                workspace::Host::inherit(peer, Some(&id.operation_id))
-            } else {
-                workspace::Host::begin(peer, OperationClaim::Callback(CallbackScope::Usage))?
-            };
-            let decision = if cancel.is_cancelled() {
-                Err(error(ErrorCode::InternalError, "workspace_timeout"))
-            } else {
-                workspace::profile(&stream).map(|profile| {
-                    rules::access(&profile, &input, |check, session| match check {
-                        AccessOperation::Reset => workspace.reset(
-                            &stream,
-                            session,
-                            &input.credential_source.id,
-                            &profile,
-                            &cancel,
-                        ),
-                        AccessOperation::Migration => {
-                            workspace.migration(&stream, session, &cancel)
-                        }
-                        _ => workspace.budget(
-                            &stream,
-                            session,
-                            profile.scope_ref.as_deref(),
-                            &cancel,
-                        ),
-                    })
-                })
-            };
-            drop(stream);
-            if let Some(id) = id {
-                workspace::host::<Value>(
-                    &unleased,
-                    COMPLETE_OPERATION,
-                    CompletionReceipt {
-                        id,
-                        result: OperationResult::Hook,
-                    },
-                )?;
-            }
-            Ok(json!({"status":"claimed", "value":decision?}))
-        },
+        move |params, cancel, peer| check_access(&workspace, params, cancel, peer),
     );
     Peer::connect(Side::Module, input, output, handlers)?.wait()
+}
+
+fn check_access(
+    workspace: &workspace::Client,
+    params: Value,
+    cancel: CancellationToken,
+    peer: &PeerHandle,
+) -> Result<Value, ResponseError> {
+    let _permit = workspace
+        .enter()
+        .ok_or_else(|| error(ErrorCode::InternalError, "Team is not active"))?;
+    let HookInput::<AccessFacts> {
+        input, host_lease, ..
+    } = decode(params)?;
+    let unleased = workspace::Host::unleased(peer);
+    let id: Option<OperationId> = host_lease
+        .map(|lease| workspace::host(&unleased, BEGIN_OPERATION, OperationClaim::Inherited(lease)))
+        .transpose()?;
+    let stream = if let Some(id) = &id {
+        workspace::Host::inherit(peer, Some(&id.operation_id))
+    } else {
+        workspace::Host::begin(peer, OperationClaim::Callback(CallbackScope::Usage))?
+    };
+    let decision = if cancel.is_cancelled() {
+        Err(error(ErrorCode::InternalError, "workspace_timeout"))
+    } else {
+        workspace::profile(&stream).map(|profile| {
+            rules::access(&profile, &input, |check, session| match check {
+                AccessOperation::Reset => workspace.reset(
+                    &stream,
+                    session,
+                    &input.credential_source.id,
+                    &profile,
+                    &cancel,
+                ),
+                AccessOperation::Migration => workspace.migration(&stream, session, &cancel),
+                _ => workspace.budget(&stream, session, profile.scope_ref.as_deref(), &cancel),
+            })
+        })
+    };
+    drop(stream);
+    if let Some(id) = id {
+        workspace::host::<Value>(
+            &unleased,
+            COMPLETE_OPERATION,
+            CompletionReceipt {
+                id,
+                result: OperationResult::Hook,
+            },
+        )?;
+    }
+    Ok(json!({"status":"claimed", "value":decision?}))
 }
 
 fn panel() -> Contribution {

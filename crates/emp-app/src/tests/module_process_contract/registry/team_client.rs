@@ -13,7 +13,8 @@ use emp_modules::{
     handshake::{OPERATION_HEADER, ROUTE_ID_HEADER},
     manifest::HookPhase,
     team_host::{
-        COMMAND_ROUTE, LoginState, MANAGEMENT_ROUTES, OperationId, STATE_READ, STATE_SAVE,
+        COMMAND_ROUTE, COMPLETE_OPERATION, LoginState, MANAGEMENT_ROUTES, OperationId, STATE_READ,
+        STATE_SAVE,
     },
 };
 use serde_json::{Value, json};
@@ -21,6 +22,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fs,
+    io::{self, BufRead, Read, Write},
     net::{Ipv4Addr, TcpListener},
     path::Path,
     sync::{Arc, Mutex},
@@ -647,6 +649,88 @@ async fn cached_result(
         .unwrap()
 }
 
+pub(in crate::tests::module_process_contract) fn observe_ack(
+    input: impl BufRead + Send + 'static,
+    output: impl Write + Send + 'static,
+    sideband: std::net::TcpStream,
+) {
+    struct Control<T> {
+        io: T,
+        pending: Arc<Mutex<HashMap<String, Value>>>,
+    }
+
+    impl<T: Write> Write for Control<T> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if let Ok(frame) = serde_json::from_slice::<Value>(bytes)
+                && frame["method"] == COMPLETE_OPERATION
+                && frame["params"]["result"]["kind"] == "data"
+            {
+                self.pending.lock().unwrap().insert(
+                    frame["id"].as_str().unwrap().to_owned(),
+                    frame["params"]["id"].clone(),
+                );
+            }
+            self.io.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.io.flush()
+        }
+    }
+
+    struct Input<T> {
+        control: Control<T>,
+        sideband: std::net::TcpStream,
+    }
+
+    impl<T: Read> Read for Input<T> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.control.io.read(bytes)
+        }
+
+        fn read_exact(&mut self, bytes: &mut [u8]) -> io::Result<()> {
+            self.control.io.read_exact(bytes)?;
+            let frame: Value = serde_json::from_slice(bytes)?;
+            if let Some(id) = frame["id"].as_str()
+                && let Some(operation) = self.control.pending.lock().unwrap().remove(id)
+            {
+                writeln!(
+                    self.sideband,
+                    "{}",
+                    json!({"operation":operation,"ack":frame})
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    impl<T: BufRead> BufRead for Input<T> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            self.control.io.fill_buf()
+        }
+
+        fn consume(&mut self, bytes: usize) {
+            self.control.io.consume(bytes);
+        }
+    }
+
+    let pending = Arc::new(Mutex::new(HashMap::new()));
+    emp_mod_team_api3::run(
+        Input {
+            control: Control {
+                io: input,
+                pending: pending.clone(),
+            },
+            sideband,
+        },
+        Control {
+            io: output,
+            pending,
+        },
+    )
+    .unwrap();
+}
+
 #[test]
 fn api3_disconnected_result_releases_its_generation_for_enable() {
     fixture(true, false, async |server, _, _, _| {
@@ -684,90 +768,127 @@ fn api3_disconnected_result_releases_its_generation_for_enable() {
 
 #[test]
 fn api3_result_timeout_resumes_the_original_operation_and_frees_its_cache() {
-    fixture(true, false, async |server, _, workspace, _| {
-        let (proxy, mut transfers) = intercept_results(server).await;
-        let worker = active(server);
-        *server
-            .state
-            .backend
-            .modules
-            .registry
-            .probes
-            .team_forward_timeout
-            .lock()
-            .unwrap() = Some(budget());
-        let gate = workspace.gate("backup");
-        let command = post(server, "backup", json!({}), 503);
-        tokio::pin!(command);
-        let first_transfer = async {
-            observed(gate)
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let workspace = Arc::<Workspace>::default();
+    let heartbeat = workspace.gate("heartbeat");
+    fixture_with_install(
+        true,
+        workspace,
+        |root, _| {
+            install_candidate_with_env(
+                root,
+                false,
+                "team-api3-ack",
+                &format!("{}={address}", super::super::SIDEBAND),
+            );
+        },
+        async move |server, _, workspace, _| {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let mut acks = BufReader::new(super::super::accept_sideband(&listener).await);
+            observed(heartbeat)
                 .await
                 .reply
-                .send(Reply::Json(StatusCode::OK, json!({"backup":"fixture"})))
+                .send(Reply::Default)
                 .ok()
                 .unwrap();
-            transfers.recv().await.unwrap()
-        };
-        let (first, _blocked) = tokio::select! {
-            transfer = first_transfer => transfer,
-            _ = &mut command => panic!("backup returned before its result was requested"),
-        };
-        let cached = cached_result(&server.state, &worker, &first).await;
-        assert_eq!(cached.status(), 200);
-        let body = cached.read_all().await.unwrap();
-        let (retried, send) = tokio::time::timeout(
-            emp_test_support::test_timeout(std::time::Duration::from_secs(10)).duration(),
-            transfers.recv(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(retried, first);
-        assert_eq!(command.await["error"]["code"], "module_timeout");
-        assert_eq!(
-            server
+            let (proxy, mut transfers) = intercept_results(server).await;
+            let worker = active(server);
+            *server
                 .state
                 .backend
                 .modules
                 .registry
-                .team_operation_terminal(&OperationId {
-                    generation: worker.generation,
-                    operation_id: first.clone(),
-                }),
-            Some(Some((200, true)))
-        );
-        send.send(Response::new(Body::from(body))).ok().unwrap();
-        let state = server.state.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::tests::websocket_capacity_contract::wait_for(
-                &emp_test_support::Deadline::after(emp_test_support::test_timeout(
-                    std::time::Duration::from_secs(5),
-                )),
-                || {
-                    state
-                        .backend
-                        .transport
-                        .runtime
-                        .block_on(cached_result(&state, &worker, &first))
-                        .status()
-                        == 404
-                },
-            );
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            workspace
-                .requests
+                .probes
+                .team_forward_timeout
                 .lock()
+                .unwrap() = Some(budget());
+            let gate = workspace.gate("backup");
+            let command = post(server, "backup", json!({}), 503);
+            tokio::pin!(command);
+            let first_transfer = async {
+                observed(gate)
+                    .await
+                    .reply
+                    .send(Reply::Json(StatusCode::OK, json!({"backup":"fixture"})))
+                    .ok()
+                    .unwrap();
+                transfers.recv().await.unwrap()
+            };
+            let (first, _blocked) = tokio::select! {
+                transfer = first_transfer => transfer,
+                _ = &mut command => panic!("backup returned before its result was requested"),
+            };
+            let cached = cached_result(&server.state, &worker, &first).await;
+            assert_eq!(cached.status(), 200);
+            let body = cached.read_all().await.unwrap();
+            let (retried, send) = tokio::time::timeout(
+                emp_test_support::test_timeout(std::time::Duration::from_secs(10)).duration(),
+                transfers.recv(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(retried, first);
+            assert_eq!(command.await["error"]["code"], "module_timeout");
+            assert_eq!(
+                server
+                    .state
+                    .backend
+                    .modules
+                    .registry
+                    .team_operation_terminal(&OperationId {
+                        generation: worker.generation,
+                        operation_id: first.clone(),
+                    }),
+                Some(Some((200, true)))
+            );
+            send.send(Response::new(Body::from(body))).ok().unwrap();
+            let mut frame = String::new();
+            tokio::time::timeout(budget(), acks.read_line(&mut frame))
+                .await
                 .unwrap()
-                .iter()
-                .filter(|path| *path == "backup")
-                .count(),
-            1
-        );
-        proxy.abort();
-    });
+                .unwrap();
+            let frame: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(frame["operation"]["operation_id"], first);
+            assert_eq!(frame["operation"]["generation"], worker.generation);
+            assert_eq!(frame["ack"].get("result"), Some(&Value::Null), "{frame}");
+            assert!(frame["ack"].get("error").is_none(), "{frame}");
+            let state = server.state.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::tests::websocket_capacity_contract::wait_for(
+                    &emp_test_support::Deadline::after(emp_test_support::test_timeout(
+                        std::time::Duration::from_secs(5),
+                    )),
+                    || {
+                        state
+                            .backend
+                            .transport
+                            .runtime
+                            .block_on(cached_result(&state, &worker, &first))
+                            .status()
+                            == 404
+                    },
+                );
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                workspace
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|path| *path == "backup")
+                    .count(),
+                1
+            );
+            proxy.abort();
+        },
+    );
 }
 
 #[test]
@@ -833,38 +954,40 @@ fn api3_list_members_polling_does_not_retain_delivered_operations() {
 fn api3_oversize_cached_result_is_fetched_only_once() {
     fixture(true, false, async |server, _, workspace, _| {
         let (proxy, mut transfers) = intercept_results(server).await;
-        let gate = workspace.gate("members");
-        let command = post(server, "list_members", json!({}), 503);
-        tokio::pin!(command);
-        let prime = async {
-            let size = emp_modules::team_host::management_result_limit(false)
-                - br#"{"data":"","members":[]}"#.len();
-            observed(gate)
-                .await
-                .reply
-                .send(Reply::Json(
-                    StatusCode::OK,
-                    json!({"members":[],"data":"x".repeat(size)}),
-                ))
-                .ok()
-                .unwrap();
-            let (key, send) = tokio::time::timeout(budget(), transfers.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            let cached = cached_result(&server.state, &active(server), &key).await;
-            assert_eq!(cached.status(), 200);
-            let bytes = cached.read_all().await.unwrap();
-            assert!(bytes.len() > emp_modules::team_host::management_result_limit(false));
-            send.send(Response::new(Body::from(bytes))).ok().unwrap();
-        };
-        tokio::select! {
-            () = prime => {}
-            _ = &mut command => panic!("command finished before its cached result"),
-        }
-        tokio::select! {
-            reply = command => assert_eq!(reply["error"]["code"], "workspace_connection_failed"),
-            _ = transfers.recv() => panic!("oversize body was fetched again"),
+        let worker = active(server);
+        let size = emp_modules::team_host::management_result_limit(false)
+            - br#"{"data":"","members":[]}"#.len();
+        let members = json!({"members":[],"data":"x".repeat(size)});
+        for _ in 0..4 {
+            let gate = workspace.gate("members");
+            let command = post(server, "list_members", json!({}), 503);
+            tokio::pin!(command);
+            let prime = async {
+                observed(gate)
+                    .await
+                    .reply
+                    .send(Reply::Json(StatusCode::OK, members.clone()))
+                    .ok()
+                    .unwrap();
+                let (key, send) = tokio::time::timeout(budget(), transfers.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let cached = cached_result(&server.state, &active(server), &key).await;
+                assert_eq!(cached.status(), 200);
+                let bytes = cached.read_all().await.unwrap();
+                assert!(bytes.len() > emp_modules::team_host::management_result_limit(false));
+                send.send(Response::new(Body::from(bytes))).ok().unwrap();
+            };
+            tokio::select! {
+                () = prime => {}
+                _ = &mut command => panic!("command finished before its cached result"),
+            }
+            tokio::select! {
+                reply = command => assert_eq!(reply["error"]["code"], "workspace_connection_failed"),
+                _ = transfers.recv() => panic!("oversize body was fetched again"),
+            }
+            assert_eq!(worker.team_client.operation_count(), 0);
         }
         proxy.abort();
     });
@@ -1510,6 +1633,8 @@ fn api3_management_completes_after_the_public_caller_disconnects() {
                 })
         );
         assert_ne!(fs::read(profile).unwrap(), original);
+        drop(worker);
+        change_module(server, "team", "enable", 200).await;
     });
 }
 

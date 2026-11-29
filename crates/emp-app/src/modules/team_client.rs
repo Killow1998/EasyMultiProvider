@@ -215,13 +215,17 @@ impl Operations {
             "team_operation_completed",
             &json!({"generation":id.generation,"operation_id":key,"status":status,"via_http":via_http}),
         );
-        let ack = reply
-            .as_ref()
-            .map(drop)
-            .map_err(|code| Failure(503, (*code).into()));
-        let mut admissions = self.admissions();
-        if sender.is_none_or(|sender| sender.send(reply).is_ok()) && ack.is_ok() {
-            admissions.operations.remove(key);
+        let ack = match &reply {
+            Ok(_) => Ok(()),
+            Err(code @ ("module_timeout" | "workspace_connection_failed")) => {
+                Err(Failure(410, (*code).into()))
+            }
+            Err(code) => Err(Failure(503, (*code).into())),
+        };
+        let ended = reply == Err("workspace_connection_failed");
+        let handed_over = sender.is_none_or(|sender| sender.send(reply).is_ok());
+        if ended || (ack.is_ok() && handed_over) {
+            self.admissions().operations.remove(key);
         }
         ack
     }
@@ -383,11 +387,10 @@ impl OperationGuard<'_> {
     fn cancel(&self) -> bool {
         let mut admissions = self.client.admissions();
         admissions.callbacks.remove(&self.key);
-        if admissions
-            .operations
-            .get(&self.key)
-            .is_some_and(|operation| matches!(operation, Operation::Queued(..)))
-        {
+        if matches!(
+            admissions.operations.get(&self.key),
+            Some(Operation::Queued(..))
+        ) {
             admissions.operations.remove(&self.key);
             return true;
         }
@@ -533,4 +536,16 @@ pub(in crate::modules) fn request(
         Err(code) => JsonReply::error(503, "Workspace request could not be completed", Some(code)),
     }
     .with_header("Cache-Control", "no-store")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Operations;
+
+    impl Operations {
+        #[cfg(unix)]
+        pub(crate) fn operation_count(&self) -> usize {
+            self.admissions().operations.len()
+        }
+    }
 }

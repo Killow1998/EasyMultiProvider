@@ -66,7 +66,7 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
         ));
         let mut response = json!({
             "manifest":{"id":"team","module_version":"3.1.0","host_api":{"major":3,"min_minor":0},
-                "capabilities":{"lifecycle":1,"team_operations":1,"team_notice":1},"contributions":[
+                "capabilities":{"lifecycle":1,"team_operations":2,"team_notice":1},"contributions":[
                 {"type":"hook","phase":"project_accounts"},
                 {"type":"hook","phase":"check_access"},
                 {"type":"hook","phase":"project_catalog"},
@@ -79,7 +79,7 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
         let manifest = &mut response["manifest"];
         match std::env::var("EMP_TEST_TEAM_CONTRACT").as_deref() {
             Ok("missing") => { manifest["capabilities"].as_object_mut().unwrap().remove("team_operations"); }
-            Ok("version") => manifest["capabilities"]["team_operations"] = json!(2),
+            Ok("version") => manifest["capabilities"]["team_operations"] = json!(1),
             Ok("hook") => { manifest["contributions"].as_array_mut().unwrap().remove(1); }
             Ok("route") => { manifest["contributions"].as_array_mut().unwrap().pop(); }
             _ => {}

@@ -241,7 +241,7 @@ impl Fixture {
             "contributions": phases.iter().map(|phase| json!({"type":"hook","phase":phase})).collect::<Vec<_>>()
         });
         if id == "team" {
-            manifest["capabilities"] = json!({"lifecycle":1,"team_operations":1,"team_notice":1});
+            manifest["capabilities"] = json!({"lifecycle":1,"team_operations":2,"team_notice":1});
         } else {
             manifest["capabilities"] = json!({"lifecycle":1});
         }

@@ -124,6 +124,10 @@ fn module_fixture() {
         emp_mod_team_api3::run(BufReader::new(io::stdin()), output).unwrap();
         return;
     }
+    if mode == "team-api3-ack" {
+        registry::team_client::observe_ack(BufReader::new(io::stdin()), output, sideband());
+        return;
+    }
     if mode == "aero-activation" {
         registry::team_host::aero_activation_child(output);
         return;

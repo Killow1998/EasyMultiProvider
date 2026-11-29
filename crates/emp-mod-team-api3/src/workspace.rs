@@ -47,6 +47,11 @@ struct Reports {
 }
 
 impl Reports {
+    #[cfg(not(test))]
+    fn lock_for_check(&self) -> std::sync::MutexGuard<'_, ReportState> {
+        self.state.lock().expect("Team report state")
+    }
+
     fn begin_check(
         &self,
         peer: &Host<'_>,
@@ -54,7 +59,7 @@ impl Reports {
         cancel: &CancellationToken,
     ) -> Result<(CheckPermit<'_>, Option<String>), Denied> {
         {
-            let mut state = self.state.lock().expect("Team report state");
+            let mut state = self.lock_for_check();
             if cancel.is_cancelled() {
                 return Err(Denied::BudgetUnavailable);
             }

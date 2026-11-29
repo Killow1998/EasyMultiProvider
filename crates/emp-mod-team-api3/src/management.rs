@@ -121,14 +121,11 @@ async fn request(State(state): State<Management>, request: Request) -> Response 
                 let pending = state.complete(&id, status, result, command == "backup");
                 drop(commands);
                 drop(permit);
-                if let Ok(pending) = pending {
-                    let _ = pending.wait_until(None);
-                }
-                state
-                    .results
-                    .lock()
-                    .expect("Team command results")
-                    .remove(&id.operation_id);
+                reclaim_result(
+                    &state.results,
+                    &id.operation_id,
+                    pending.and_then(|pending| pending.wait_until(None)),
+                );
                 Ok(Value::Null)
             }
             _ => Err(failure(404, "module_disabled")),
@@ -143,6 +140,15 @@ async fn request(State(state): State<Management>, request: Request) -> Response 
             .expect("workspace response")
             .into(),
     )
+}
+
+fn reclaim_result(results: &Results, operation: &str, ack: Result<Value, CallError>) {
+    if ack.is_ok() || matches!(ack, Err(CallError::Remote(error)) if error.code == 410) {
+        results
+            .lock()
+            .expect("Team command results")
+            .remove(operation);
+    }
 }
 
 impl Management {
@@ -192,4 +198,37 @@ fn response(status: u16, body: Bytes) -> Response {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body))
         .expect("workspace response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emp_modules::peer::ResponseError;
+
+    #[test]
+    fn command_cache_is_reclaimed_only_on_success_or_expiry() {
+        let remote = |code| {
+            Err(CallError::Remote(ResponseError {
+                code,
+                message: "fixture".into(),
+                data: None,
+            }))
+        };
+        for (ack, retained) in [
+            (remote(503), true),
+            (Err(CallError::Disconnected), true),
+            (Ok(Value::Null), false),
+            (remote(410), false),
+        ] {
+            let results = Results::new(HashMap::from([(
+                "operation".into(),
+                (200, Bytes::from_static(b"{}")),
+            )]));
+            reclaim_result(&results, "operation", ack);
+            assert_eq!(
+                results.into_inner().unwrap().contains_key("operation"),
+                retained
+            );
+        }
+    }
 }

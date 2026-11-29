@@ -1,4 +1,18 @@
 use super::*;
+use std::{cell::RefCell, sync::mpsc};
+
+thread_local! {
+    static WAITING_FOR_REPORT_LOCK: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+}
+
+impl Reports {
+    pub(super) fn lock_for_check(&self) -> std::sync::MutexGuard<'_, ReportState> {
+        if let Some(waiting) = WAITING_FOR_REPORT_LOCK.take() {
+            waiting.send(()).unwrap();
+        }
+        self.state.lock().expect("Team report state")
+    }
+}
 
 #[test]
 fn weekly_budget_supersedes_daily_and_limit_is_inclusive() {
@@ -42,10 +56,7 @@ fn cancelled_check_does_not_query_tail_after_waiting_for_the_report_lock() {
         manifest::HookPhase,
         peer::{Handlers, Peer, Side},
     };
-    use std::{
-        io::BufReader,
-        sync::{atomic::AtomicUsize, mpsc},
-    };
+    use std::{io::BufReader, sync::atomic::AtomicUsize};
 
     let (host_input, module_output) = io::pipe().unwrap();
     let (module_input, host_output) = io::pipe().unwrap();
@@ -54,7 +65,25 @@ fn cancelled_check_does_not_query_tail_after_waiting_for_the_report_lock() {
     let mut handlers = Handlers::default();
     handlers.register(USAGE_TAIL, move |_, _, _| {
         tails.fetch_add(1, Ordering::Relaxed);
-        Ok(Value::Null)
+        Err(crate::error(
+            ErrorCode::InternalError,
+            "unexpected tail query",
+        ))
+    });
+    handlers.register(BEGIN_OPERATION, |_, _, _| Ok(json!("fixture")));
+    handlers.register(STATE_READ, |_, _, _| {
+        Ok(json!({
+            "revision":"fixture", "config_revision":"fixture", "device":"fixture",
+            "scope_ref":"fixture", "recovery_required":false,
+            "profile":{
+                "session":{"base":"http://127.0.0.1","token":"fixture","identity":{
+                    "workspace":{"id":"workspace"}, "member":{"id":"member","sync":true},
+                }},
+                "imported":{"shared":{"workspace":"workspace","share":"share","version":1,
+                    "available":true,"expires_at":4102444800_i64,
+                }},
+            },
+        }))
     });
     let host = Peer::connect(
         Side::Host,
@@ -64,25 +93,20 @@ fn cancelled_check_does_not_query_tail_after_waiting_for_the_report_lock() {
     )
     .unwrap();
     let client = Arc::new(Client::new().unwrap());
+    client.active.store(true, Ordering::Release);
     let (checking, entering) = mpsc::channel();
     let (cancelled, cancellation) = mpsc::channel();
     let (finished, result) = mpsc::channel();
     let mut handlers = Handlers::default();
     let check = client.clone();
     let phase = HookPhase::CheckAccess;
-    handlers.register(phase.method(), move |_, cancel, peer| {
+    handlers.register(phase.method(), move |params, cancel, peer| {
+        WAITING_FOR_REPORT_LOCK.set(Some(checking.clone()));
         let cancelled = cancelled.clone();
         cancel.on_cancel(move || cancelled.send(()).unwrap());
-        checking.send(()).unwrap();
-        finished
-            .send(
-                check
-                    .reports
-                    .begin_check(&Host::unleased(peer), "fixture", &cancel)
-                    .map(drop),
-            )
-            .unwrap();
-        Ok(Value::Null)
+        let reply = crate::check_access(&check, params, cancel, peer);
+        finished.send(reply.clone()).unwrap();
+        reply
     });
     let module = Peer::connect(
         Side::Module,
@@ -96,15 +120,23 @@ fn cancelled_check_does_not_query_tail_after_waiting_for_the_report_lock() {
     let remaining = || deadline.saturating_duration_since(Instant::now());
     let request = host
         .handle()
-        .start_request(phase.method(), Value::Null)
+        .start_request(phase.method(), json!({"input":{
+            "operation":"responses", "route_source":"implicit_native", "selected_account":"shared",
+            "credential_source":{"id":"shared","shared":true,"projected":false},
+            "model":"fixture", "english":true,
+        }}))
         .unwrap();
     entering.recv_timeout(remaining()).unwrap();
     request.canceller().cancel();
     cancellation.recv_timeout(remaining()).unwrap();
     drop(reports);
-    let result = result.recv_timeout(remaining()).unwrap();
+    let result = result.recv_timeout(remaining()).unwrap().unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 0);
-    assert_eq!(result, Err(Denied::BudgetUnavailable));
+    assert_eq!(result["value"]["decision"], "deny");
+    assert_eq!(
+        result["value"]["error"]["code"],
+        "workspace_budget_unavailable"
+    );
     drop((host, module));
 }
 
