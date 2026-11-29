@@ -1,4 +1,4 @@
-use crate::services::observation::diagnostics::Diagnostics;
+use crate::{server::http::error::EntryError, services::observation::diagnostics::Diagnostics};
 use emp_modules::manifest::HookPhase;
 use emp_modules::peer::{CallError, RequestCanceller};
 use serde::de::DeserializeOwned;
@@ -47,6 +47,7 @@ impl<T: DeserializeOwned> Reply<T> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Failure {
+    InactiveTeam,
     Unavailable,
     Timeout,
     Exited,
@@ -206,16 +207,14 @@ impl HookOperation {
                 None => return Err(Failure::Exited),
             };
             let operation = match (team, phase) {
-                (true, HookPhase::CheckAccess) => match module
-                    .team_client
-                    .queue(Some(lease.clone()), None)
-                {
-                    Ok(operation) => Some(operation),
-                    Err(_) if skip_unavailable_team && !super::team_client::dispatching(module) => {
-                        continue;
+                (true, HookPhase::CheckAccess) => {
+                    match module.team_client.queue(Some(lease.clone()), None) {
+                        Ok(operation) => Some(operation),
+                        Err(EntryError::Json(404, ..)) if skip_unavailable_team => continue,
+                        Err(EntryError::Json(404, ..)) => return Err(Failure::InactiveTeam),
+                        Err(_) => return Err(Failure::Unavailable),
                     }
-                    Err(_) => return Err(Failure::Unavailable),
-                },
+                }
                 (true, HookPhase::ProjectAccounts | HookPhase::ProjectCatalog) => Some(
                     module
                         .team_client

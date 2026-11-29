@@ -17,17 +17,20 @@ use emp_modules::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io,
     num::NonZeroU16,
     sync::{Arc, Mutex},
 };
+
+type Results = Mutex<HashMap<String, (u16, Bytes)>>;
 
 #[derive(Clone)]
 struct Management {
     client: Arc<Client>,
     peer: PeerHandle,
     bearer: String,
-    result: Arc<Mutex<Option<(String, u16, Bytes)>>>,
+    results: Arc<Results>,
 }
 
 pub(super) fn listen(
@@ -40,7 +43,7 @@ pub(super) fn listen(
         client: client.clone(),
         peer,
         bearer: format!("Bearer {bearer}"),
-        result: Arc::default(),
+        results: Arc::default(),
     });
     client.runtime.spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -70,14 +73,13 @@ async fn request(State(state): State<Management>, request: Request) -> Response 
         .to_owned();
     if method == Method::GET && route.as_deref() == Some(COMMAND_ROUTE) {
         return state
-            .result
+            .results
             .lock()
             .expect("Team command result")
-            .as_ref()
-            .filter(|(key, _, _)| *key == operation)
+            .get(&operation)
             .map_or_else(
                 || StatusCode::NOT_FOUND.into_response(),
-                |(_, status, body)| response(*status, body.clone()),
+                |(status, body)| response(*status, body.clone()),
             );
     }
     let Ok(bytes) = to_bytes(body, 16 * 1024 * 1024).await else {
@@ -153,10 +155,19 @@ impl Management {
             }
         }
         let bytes = serde_json::to_vec(&body).expect("workspace response");
-        *self.result.lock().expect("Team command result") =
-            Some((id.operation_id.clone(), status, bytes.into()));
-        let _ = send(OperationResult::Data { status }).and_then(|pending| pending.wait_until(None));
-        self.result.lock().expect("Team command result").take();
+        self.results
+            .lock()
+            .expect("Team command results")
+            .insert(id.operation_id.clone(), (status, bytes.into()));
+        if send(OperationResult::Data { status })
+            .and_then(|pending| pending.wait_until(None))
+            .is_ok()
+        {
+            self.results
+                .lock()
+                .expect("Team command results")
+                .remove(&id.operation_id);
+        }
     }
 }
 

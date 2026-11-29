@@ -39,8 +39,7 @@ pub(crate) use emp_modules::team_hooks::{AccessFacts, AccessOperation, UsageAtta
 use crate::server::disconnect::UpstreamCancel;
 use std::time::Instant;
 
-/// Set when preparation skipped the API2 budget because Team API3 owned it;
-/// the later access check then requires Team's own answer.
+/// Realtime preparation captured API3 ownership for its resolved credentials.
 #[derive(Clone, Copy, Default)]
 #[must_use]
 pub(crate) struct TeamDelegation(pub(super) bool);
@@ -371,6 +370,15 @@ fn facts(
     }
 }
 
+pub(super) fn requires_team_budget(state: &ServerState, facts: &AccessFacts) -> bool {
+    let credentials = &facts.credential_source;
+    credentials.shared
+        || credentials
+            .identity
+            .as_deref()
+            .is_some_and(|id| state.backend.team.profile().has_native_usage_grant(id))
+}
+
 pub(super) async fn access_decision(
     state: &ServerState,
     mut facts: AccessFacts,
@@ -385,32 +393,13 @@ pub(super) async fn access_decision(
             facts.operation,
             AccessOperation::Migration | AccessOperation::Reset
         )
-        || (team
-            && (facts.credential_source.shared
-                || facts
-                    .credential_source
-                    .identity
-                    .as_deref()
-                    .is_some_and(|id| state.backend.team.profile().has_native_usage_grant(id))));
+        || (team && requires_team_budget(state, &facts));
     let forbidden = || super::TeamRequestDenied::ShareUnavailable.public_error(state);
     let module_unavailable = || {
         let mut error = NativeHttpError::router(503, "This EMP module is not active");
         error.body["error"]["code"] = "module_unavailable".into();
         error
     };
-    if team_required
-        && let Some(module) = captured
-            .operation
-            .as_deref()
-            .and_then(|hooks| hooks.module(TEAM))
-        && !super::team_client::dispatching(module)
-    {
-        return Err(if module.admission.draining() {
-            module_unavailable()
-        } else {
-            forbidden()
-        });
-    }
     let Some(hooks) = captured
         .operation
         .filter(|hooks| hooks.has_phase(HookPhase::CheckAccess))
@@ -476,13 +465,13 @@ pub(super) async fn access_decision(
     })
     .await;
     cancel.0 = None;
-    let decision = result.map_err(|_| unavailable())?.map_err(|reason| {
-        if team_required && reason == super::hooks::Failure::Unavailable {
-            module_unavailable()
-        } else {
-            unavailable()
-        }
-    })?;
+    let decision = result
+        .map_err(|_| unavailable())?
+        .map_err(|reason| match reason {
+            super::hooks::Failure::Unavailable if team_required => module_unavailable(),
+            super::hooks::Failure::InactiveTeam => forbidden(),
+            _ => unavailable(),
+        })?;
     if decision.is_none() && team_required {
         return Err(forbidden());
     }

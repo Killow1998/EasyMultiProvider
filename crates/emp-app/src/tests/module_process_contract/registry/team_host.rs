@@ -225,7 +225,7 @@ pub(in crate::tests::module_process_contract) fn aero_activation_child(output: F
             return Err(ResponseError { code: 500, message: "fixture handshake failed".into(), data: None });
         }
         Ok(json!({
-            "manifest":{"id":"aero","module_version":"3.1.0","host_api":{"major":3,"min_minor":0},"contributions":[]},
+            "manifest":{"id":"aero","module_version":"3.1.0","host_api":{"major":3,"min_minor":0},"capabilities":{"lifecycle":1},"contributions":[]},
             "data_port": 1
         }))
     });

@@ -301,6 +301,9 @@ impl Client {
         scope: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<(), Denied> {
+        if cancel.is_cancelled() {
+            return Err(Denied::BudgetUnavailable);
+        }
         let scope = scope.ok_or(Denied::BudgetUnavailable)?;
         self.reports.state.lock().expect("Team report state").checks += 1;
         let check = CheckPermit(&self.reports);
@@ -370,12 +373,15 @@ impl Client {
         };
         drop(state);
         let _permit = ReportPermit(&self.reports);
+        if cancel.is_cancelled() {
+            return Err(failure(503, "workspace_timeout"));
+        }
         let receipt: ReportReceipt = self.authenticated(
             peer,
             session,
             Operation::Report,
             Some(json!({"events":events})),
-            cancel,
+            &CancellationToken::default(),
         )?;
         if receipt.inserted > events.len() {
             return Err(failure(502, "invalid_workspace_reply"));

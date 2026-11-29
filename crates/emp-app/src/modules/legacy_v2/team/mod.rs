@@ -33,30 +33,33 @@ struct ReportReceipt {
 }
 
 #[cfg(all(test, unix))]
-#[derive(Default)]
-struct TeamFixtureFlag(std::sync::atomic::AtomicBool);
+mod background_fixture {
+    #[derive(Default)]
+    pub(super) struct TeamFixtureFlag(std::sync::atomic::AtomicBool);
 
-#[cfg(all(test, unix))]
-impl TeamFixtureFlag {
-    fn enable(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    impl TeamFixtureFlag {
+        pub(super) fn enable(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        pub(super) fn enabled(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
     }
+}
+#[cfg(not(all(test, unix)))]
+mod background_fixture {
+    #[derive(Default)]
+    pub(super) struct TeamFixtureFlag;
 
-    fn enabled(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    impl TeamFixtureFlag {
+        pub(super) fn enabled(&self) -> bool {
+            false
+        }
     }
 }
 
-#[cfg(not(all(test, unix)))]
-#[derive(Default)]
-struct TeamFixtureFlag {}
-
-#[cfg(not(all(test, unix)))]
-impl TeamFixtureFlag {
-    fn enabled(&self) -> bool {
-        false
-    }
-}
+use background_fixture::TeamFixtureFlag;
 
 pub(super) struct TeamState {
     pub(super) profile: Arc<Profile>,

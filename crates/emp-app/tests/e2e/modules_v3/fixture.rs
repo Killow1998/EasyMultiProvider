@@ -191,7 +191,7 @@ fn child_process() {
         let delta = root.join("catalog-delta.json");
         let completed = root.join("call-finished.json");
         let mut notifications = Vec::new();
-        let manifest = json!({"id":id,"module_version":"3.0.0","host_api":{"major":3,"min_minor":0},
+        let manifest = json!({"id":id,"module_version":"3.0.0","host_api":{"major":3,"min_minor":0},"capabilities":{"lifecycle":1},
             "contributions":[{"type":"catalog"},{"type":"hook","phase":"project_catalog"},
                 {"type":"hook","phase":"call_finished"}]});
         write_control(&mut output, &request["id"], json!({"manifest":manifest}));
@@ -237,7 +237,7 @@ fn child_process() {
         let history_backend = mode == "history-backend" || gated_drain;
         let mut manifest = json!({
             "id":if mode == "wrong-id" { "wrong-id" } else { &id },
-            "module_version":VERSION,"host_api":{"major":3,"min_minor":0},
+            "module_version":VERSION,"host_api":{"major":3,"min_minor":0},"capabilities":{"lifecycle":1},
             "contributions":if decision && mode != "decision-undeclared" { json!([{"type":"decision_plan"}]) }
             else if aggregate && mode != "aggregate-undeclared" { json!([{"type":"aggregate_plan"}]) }
             else if gateway { json!([{"type":"gateway_plan"}]) }

@@ -281,8 +281,10 @@ impl Client {
     ) -> Result<Value, Failure> {
         let session = session(view)?;
         let identity = self.remote_identity(peer, &session, &CancellationToken::default())?;
-        let session = self.save_identity(peer, view, session, identity)?;
-        Ok(joined_status(&session.base, session.identity))
+        match self.save_identity(peer, view, session, identity)? {
+            Some(session) => Ok(joined_status(&session.base, session.identity)),
+            None => self.status(peer),
+        }
     }
 
     fn remote_identity(
@@ -302,14 +304,14 @@ impl Client {
         view: &VersionedProfile,
         mut session: Session,
         identity: Value,
-    ) -> Result<Session, Failure> {
+    ) -> Result<Option<Session>, Failure> {
         if session.identity == identity {
-            return Ok(session);
+            return Ok(None);
         }
         let mut profile = view.profile.clone();
         session.identity = identity;
         profile["session"] = json!(session);
-        let result = host::<Value>(
+        let result = host::<String>(
             peer,
             STATE_SAVE,
             SaveState {
@@ -318,10 +320,16 @@ impl Client {
             },
         );
         match result {
-            Ok(_) => Ok(session),
-            Err(error) if error.message == "workspace_shared_credentials_require_apply" => self
-                .apply(peer, view, profile["session"].clone(), Vec::new(), false)
-                .map(|_| session),
+            Ok(revision) => {
+                session.revision = revision;
+                Ok(Some(session))
+            }
+            Err(error) if error.message == "workspace_shared_credentials_require_apply" => {
+                let receipt =
+                    self.apply(peer, view, profile["session"].clone(), Vec::new(), false)?;
+                session.revision = receipt.profile_revision;
+                Ok(Some(session))
+            }
             Err(error) => Err(host_failure(error)),
         }
     }

@@ -905,29 +905,31 @@ impl PendingModules {
     }
 }
 
-pub(crate) use tests::TeamOperationProbes;
+pub(crate) use team_operations::TeamClient;
 
 #[cfg(not(test))]
-mod tests {
-    #[derive(Default)]
-    pub(crate) struct TeamOperationProbes;
-
-    impl TeamOperationProbes {
-        pub(crate) fn received(&self) {}
-        pub(crate) fn queued(&self) {}
-        pub(crate) async fn expire(&self, timeout: super::Duration) {
-            tokio::time::sleep(timeout).await;
-        }
-    }
+mod team_operations {
+    pub(crate) use crate::modules::team_client::Operations as TeamClient;
 }
 
 #[cfg(test)]
-mod tests {
+mod team_operations {
     #[cfg(unix)]
     use super::{Action, Installs, Modules, Startup, UpdateManager, legacy_runtime};
     use super::{Module, Packages, json};
+    use crate::{
+        app::ServerState,
+        modules::{
+            registry::{ActiveModule, GenerationLease},
+            team_client::{Command, OperationGuard, Operations},
+        },
+        server::http::error::EntryError,
+    };
+    use emp_modules::team_host::{CompletionReceipt, OperationClaim, OperationResult};
     #[cfg(unix)]
     use emp_updater::release::UpdateEndpoints;
+    use serde_json::Value;
+    use std::{num::NonZeroU16, ops::Deref, sync::Arc};
     use tokio::sync::oneshot;
 
     type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
@@ -935,46 +937,113 @@ mod tests {
     #[derive(Default)]
     pub(crate) struct TeamOperationProbes {
         receipt: super::Mutex<Option<Gate>>,
-        pub(crate) enqueued: super::Mutex<Option<oneshot::Sender<()>>>,
+        claim: super::Mutex<Option<Gate>>,
+        pub(crate) enqueued: super::Mutex<Option<oneshot::Sender<String>>>,
+        pub(crate) result_port: super::Mutex<Option<NonZeroU16>>,
         pub(crate) deadline: super::Mutex<Option<Gate>>,
     }
 
     impl TeamOperationProbes {
         #[cfg(unix)]
         pub(crate) fn pause(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-            let (sent, receipt) = oneshot::channel();
+            Self::pause_gate(&self.receipt)
+        }
+
+        #[cfg(unix)]
+        pub(crate) fn pause_claim(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            Self::pause_gate(&self.claim)
+        }
+
+        #[cfg(unix)]
+        fn pause_gate(
+            slot: &super::Mutex<Option<Gate>>,
+        ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (sent, reached) = oneshot::channel();
             let (release, resumed) = oneshot::channel();
-            assert!(
-                self.receipt
-                    .lock()
-                    .unwrap()
-                    .replace((sent, resumed))
-                    .is_none()
-            );
-            (receipt, release)
+            assert!(slot.lock().unwrap().replace((sent, resumed)).is_none());
+            (reached, release)
+        }
+
+        pub(crate) fn claiming(&self) {
+            Self::pass_gate(&self.claim);
         }
 
         pub(crate) fn received(&self) {
-            let gate = self.receipt.lock().unwrap().take();
+            Self::pass_gate(&self.receipt);
+        }
+
+        fn pass_gate(slot: &super::Mutex<Option<Gate>>) {
+            let gate = slot.lock().unwrap().take();
             if let Some((sent, resumed)) = gate {
                 sent.send(()).unwrap();
                 let _ = resumed.blocking_recv();
             }
         }
+    }
 
-        pub(crate) fn queued(&self) {
-            if let Some(sent) = self.enqueued.lock().unwrap().take() {
-                sent.send(()).unwrap();
+    #[derive(Default)]
+    pub(crate) struct TeamClient {
+        operations: Operations,
+        pub(crate) probes: TeamOperationProbes,
+    }
+
+    impl Deref for TeamClient {
+        type Target = Operations;
+
+        fn deref(&self) -> &Operations {
+            &self.operations
+        }
+    }
+
+    impl TeamClient {
+        pub(crate) fn queue(
+            &self,
+            parent: Option<Arc<GenerationLease>>,
+            command: Option<Command>,
+        ) -> Result<OperationGuard<'_>, EntryError> {
+            let operation = self.operations.queue(parent, command)?;
+            if let Some(sent) = self.probes.enqueued.lock().unwrap().take() {
+                sent.send(operation.key.clone()).unwrap();
             }
+            Ok(operation)
         }
 
-        pub(crate) async fn expire(&self, timeout: super::Duration) {
-            let gate = self.deadline.lock().unwrap().take();
+        pub(crate) fn begin(
+            &self,
+            claim: OperationClaim,
+        ) -> crate::modules::team_client::TeamResult<Value> {
+            if matches!(claim, OperationClaim::Inherited(_)) {
+                self.probes.claiming();
+            }
+            self.operations.begin(claim)
+        }
+
+        pub(crate) fn complete(
+            &self,
+            state: &ServerState,
+            receipt: CompletionReceipt,
+        ) -> crate::modules::team_client::TeamResult<()> {
+            if !matches!(receipt.result, OperationResult::Hook) {
+                self.probes.received();
+            }
+            self.operations.complete(state, receipt)
+        }
+
+        pub(crate) fn result_endpoint(&self, active: &ActiveModule) -> NonZeroU16 {
+            self.probes
+                .result_port
+                .lock()
+                .unwrap()
+                .unwrap_or_else(|| self.operations.result_endpoint(active))
+        }
+
+        pub(crate) async fn expire(&self, deadline: tokio::time::Instant) {
+            let gate = self.probes.deadline.lock().unwrap().take();
             if let Some((expired, expire)) = gate {
                 expire.await.unwrap();
                 expired.send(()).unwrap();
             } else {
-                tokio::time::sleep(timeout).await;
+                self.operations.expire(deadline).await;
             }
         }
     }

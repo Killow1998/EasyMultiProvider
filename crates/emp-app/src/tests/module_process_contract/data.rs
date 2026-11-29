@@ -123,7 +123,7 @@ pub(super) fn child(mut output: File) {
             write_response(
                 &mut output,
                 &initialize["id"],
-                &serde_json::to_string(&initialized).unwrap(),
+                &initialized.with_capabilities(&[(emp_modules::handshake::LIFECYCLE, 1)]).to_string(),
             );
             let close_control = Arc::new(Notify::new());
             let mut output = Some(output);

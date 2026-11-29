@@ -242,6 +242,8 @@ impl Fixture {
         });
         if id == "team" {
             manifest["capabilities"] = json!({"lifecycle":1,"team_operations":1,"team_notice":1});
+        } else {
+            manifest["capabilities"] = json!({"lifecycle":1});
         }
         let mut command = fixture("hooks");
         command.env("EMP_TEST_HOOK_MANIFEST", manifest.to_string());

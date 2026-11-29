@@ -32,7 +32,7 @@ pub(crate) fn execute(
         .transport
         .image_routes
         .resolve(state, body, context.reborrow())?;
-    let delegation = team.image_budget(&route, &context)?;
+    team.image_budget(&route, &context)?;
     let base = route
         .provider
         .value()
@@ -100,9 +100,7 @@ pub(crate) fn execute(
             for attempt in 0..2 {
                 usage.native_credentials(&route, &auth.headers, auth.identity.as_deref());
                 let mut cancel = monitor.as_deref_mut().map(UpstreamCancel::WebSocketPeer);
-                let context = AccessContext::new(&incoming, cancel.as_mut())
-                    .with_delegation(delegation)
-                    .with_hooks(&hooks);
+                let context = AccessContext::new(&incoming, cancel.as_mut()).with_hooks(&hooks);
                 usage.access_usage(state.backend.transport.runtime.block_on(
                     team.check_outbound(
                         &route,

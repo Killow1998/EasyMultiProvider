@@ -1,9 +1,11 @@
 mod transition;
+pub(crate) type TeamResult<T> = Result<T>;
 use super::{
     host::TEAM,
     registry::{ActiveModule, GenerationLease},
     team::{Failure, Result, subscriptions::PublishSelection},
 };
+pub(crate) use crate::services::modules::TeamClient;
 use crate::{
     app::ServerState,
     server::http::error::{EntryError, JsonReply},
@@ -22,15 +24,14 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 pub(crate) use transition::drain;
 
 #[derive(Default)]
-pub(crate) struct TeamClient {
+pub(crate) struct Operations {
     admissions: Mutex<Admissions>,
-    pub(crate) probes: crate::services::modules::TeamOperationProbes,
 }
 
 #[derive(Default)]
@@ -40,7 +41,7 @@ struct Admissions {
     callbacks: HashMap<String, (CallbackScope, Arc<GenerationLease>)>,
 }
 
-impl TeamClient {
+impl Operations {
     pub(super) fn inherit(&self, permit: Arc<GenerationLease>) -> Result<OperationGuard<'_>> {
         let key = self.admissions().callback(CallbackScope::Read, permit)?;
         Ok(OperationGuard { client: self, key })
@@ -58,14 +59,19 @@ impl TeamClient {
         let mut admissions = self.admissions();
         admissions.active = Weak::new();
         admissions.callbacks.clear();
-        for (id, operation) in admissions.operations.drain() {
-            if let (OperationState::Started(_), Some(command)) =
-                (operation.state, operation.command)
-            {
-                unconfirmed(&id);
-                let _ = command.reply.send(Completion::Unconfirmed);
+        admissions.operations.retain(|id, operation| {
+            match (&operation.state, operation.command.take()) {
+                (OperationState::Completed(_), _) => true,
+                (OperationState::Started(_), Some(command)) => {
+                    let _lease =
+                        std::mem::replace(&mut operation.state, OperationState::Completed(None));
+                    unconfirmed(id);
+                    let _ = command.reply.send(Err("module_unavailable"));
+                    true
+                }
+                _ => false,
             }
-        }
+        });
     }
 
     pub(super) fn admit(
@@ -97,15 +103,18 @@ impl TeamClient {
         Ok((active, permit))
     }
 
-    pub(super) fn queue(
+    pub(crate) fn queue(
         &self,
         parent: Option<Arc<GenerationLease>>,
         command: Option<Command>,
-    ) -> Result<OperationGuard<'_>> {
-        let key = crate::util::random_hex(32).map_err(|_| Failure::unavailable())?;
+    ) -> std::result::Result<OperationGuard<'_>, EntryError> {
+        let key = crate::util::random_hex(32).map_err(|_| EntryError::internal())?;
         let mut admissions = self.admissions();
-        if admissions.active()?.admission.draining() {
-            return Err(stopping());
+        let active = admissions
+            .active()
+            .map_err(|_| EntryError::MODULE_DISABLED)?;
+        if parent.is_none() && active.admission.draining() {
+            return Err(MODULE_UNAVAILABLE);
         }
         admissions.operations.insert(
             key.clone(),
@@ -114,19 +123,18 @@ impl TeamClient {
                 state: OperationState::Queued(parent),
             },
         );
-        self.probes.queued();
         Ok(OperationGuard { client: self, key })
     }
 
-    pub(super) fn begin(&self, claim: OperationClaim) -> Result<Value> {
+    pub(crate) fn begin(&self, claim: OperationClaim) -> TeamResult<Value> {
         let mut admissions = self.admissions();
         let active = admissions.active()?;
-        let permit = active.admission.acquire().ok_or_else(stopping)?;
+        let acquire = || active.admission.acquire().ok_or_else(stopping);
         let (operation_id, command) = match claim {
             OperationClaim::Management(ManagementClaim { key, command }) => (key, Some(command)),
             OperationClaim::Inherited(key) => (key, None),
             OperationClaim::Callback(scope) => {
-                return admissions.callback(scope, permit).map(|key| json!(key));
+                return admissions.callback(scope, acquire()?).map(|key| json!(key));
             }
         };
         let invalid = || Failure(503, "workspace_timeout".into());
@@ -140,7 +148,11 @@ impl TeamClient {
         if operation.command.as_ref().map(|command| &command.name) != command.as_ref() {
             return Err(invalid());
         }
-        operation.state = OperationState::Started(parent.take().unwrap_or(permit));
+        let permit = match parent.take() {
+            Some(parent) => parent,
+            None => acquire()?,
+        };
+        operation.state = OperationState::Started(permit);
         Ok(json!(OperationId {
             generation: active.generation,
             operation_id
@@ -150,64 +162,99 @@ impl TeamClient {
     pub(super) fn cancel_queued(&self) {
         self.admissions()
             .operations
-            .retain(|_, operation| operation.state.lease().is_some());
+            .retain(|_, operation| !matches!(operation.state, OperationState::Queued(None)));
     }
 
-    pub(super) fn complete(&self, state: &ServerState, receipt: CompletionReceipt) -> Result<()> {
+    pub(crate) fn complete(
+        &self,
+        state: &ServerState,
+        receipt: CompletionReceipt,
+    ) -> TeamResult<()> {
         let CompletionReceipt { id, result } = receipt;
         let key = &id.operation_id;
-        let journal = &state.backend.diagnostics.journal;
-        let data = matches!(result, OperationResult::Data { .. });
-        let fields = || json!({"generation":id.generation,"operation_id":key,"via_http":data});
-        let management = !matches!(result, OperationResult::Hook);
-        if management {
-            self.probes.received();
-        }
+        let terminal = match &result {
+            OperationResult::Hook => None,
+            OperationResult::Inline { status, .. } => Some((*status, false)),
+            OperationResult::Data { status } => Some((*status, true)),
+        };
         let invalid = || Failure(409, "module_generation_inactive".into());
-        let (active, operation) = {
+        let (active, command, _lease) = {
             let mut admissions = self.admissions();
             let active = admissions.active()?;
-            if active.generation != id.generation {
+            let operation = admissions.operations.get_mut(key).ok_or_else(invalid)?;
+            if active.generation != id.generation
+                || operation.state.lease().is_none()
+                || operation.command.is_some() != terminal.is_some()
+            {
                 return Err(invalid());
             }
-            match admissions.operations.entry(key.clone()) {
-                std::collections::hash_map::Entry::Occupied(entry)
-                    if entry.get().state.lease().is_some()
-                        && entry.get().command.is_some() == management =>
-                {
-                    (active, entry.remove())
-                }
-                _ => return Err(invalid()),
+            if terminal.is_none() {
+                admissions.operations.remove(key);
+                return Ok(());
             }
+            let lease =
+                std::mem::replace(&mut operation.state, OperationState::Completed(terminal));
+            (active, operation.command.take().unwrap(), lease)
         };
-        let Some(command) = operation.command else {
-            return Ok(());
-        };
+        let (status, via_http) = self
+            .terminal(key)
+            .flatten()
+            .expect("completed Team operation");
         let reply = match result {
             OperationResult::Hook => unreachable!(),
-            OperationResult::Inline { status, body } => (100..1000).contains(&status).then(|| {
-                (
-                    status,
-                    serde_json::to_vec(&body).expect("workspace response"),
-                )
+            OperationResult::Inline { body, .. } if (100..1000).contains(&status) => Ok((
+                status,
+                serde_json::to_vec(&body).expect("workspace response"),
+            )),
+            OperationResult::Inline { .. } => Err("module_unavailable"),
+            OperationResult::Data { .. } => state.backend.transport.runtime.block_on(async {
+                let limit = management_result_limit(command.name == "backup");
+                tokio::time::timeout_at(command.deadline.into(), async {
+                    loop {
+                        if let Some(reply) =
+                            forward(state, &active, COMMAND_ROUTE, key, None, limit)
+                                .await
+                                .filter(|(received, body)| *received == status && !body.is_empty())
+                        {
+                            break reply;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .map_err(|_| "module_timeout")
             }),
-            OperationResult::Data { status } => state
-                .backend
-                .transport
-                .runtime
-                .block_on(forward(
-                    state,
-                    &active,
-                    COMMAND_ROUTE,
-                    key,
-                    None,
-                    management_result_limit(command.name == "backup"),
-                ))
-                .filter(|(received, _)| *received == status),
         };
-        journal.event("debug", "team_operation_completed", &fields());
-        let _ = command.reply.send(Completion::Completed(reply));
-        Ok(())
+        state.backend.diagnostics.journal.event(
+            "debug",
+            "team_operation_completed",
+            &json!({"generation":id.generation,"operation_id":key,"via_http":via_http}),
+        );
+        let ack = reply
+            .as_ref()
+            .map(drop)
+            .map_err(|code| Failure(503, (*code).into()));
+        let _ = command.reply.send(reply);
+        ack
+    }
+
+    pub(crate) fn terminal(&self, key: &str) -> Option<Option<(u16, bool)>> {
+        match self.admissions().operations.get(key)?.state {
+            OperationState::Completed(terminal) => Some(terminal),
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn expire(&self, deadline: tokio::time::Instant) {
+        tokio::time::sleep_until(deadline).await;
+    }
+
+    pub(crate) fn result_endpoint(&self, active: &ActiveModule) -> std::num::NonZeroU16 {
+        active
+            .data_endpoint
+            .as_ref()
+            .expect("Team data endpoint")
+            .port
     }
 
     pub(super) fn end(&self, key: &str) {
@@ -239,34 +286,39 @@ struct Operation {
     state: OperationState,
 }
 
-pub(super) struct Command {
+pub(crate) struct Command {
     name: String,
     selection: Option<Result<PublishSelection>>,
-    reply: oneshot::Sender<Completion>,
+    deadline: Instant,
+    reply: oneshot::Sender<CommandResult>,
 }
 
 enum OperationState {
     Queued(Option<Arc<GenerationLease>>),
     Started(Arc<GenerationLease>),
+    Completed(Option<(u16, bool)>),
 }
 
 impl OperationState {
     fn lease(&self) -> Option<&Arc<GenerationLease>> {
         match self {
-            Self::Queued(_) => None,
             Self::Started(lease) => Some(lease),
+            _ => None,
         }
     }
 }
 
-pub(super) enum Completion {
-    Completed(Option<(u16, Vec<u8>)>),
-    Unconfirmed,
-}
+type CommandResult = std::result::Result<(u16, Vec<u8>), &'static str>;
+
+const MODULE_UNAVAILABLE: EntryError = EntryError::Json(
+    503,
+    "This EMP module is not active",
+    Some("module_unavailable"),
+);
 
 pub(crate) fn dispatching(active: &ActiveModule) -> bool {
-    let team_available = || active.team_client.admissions().active().is_ok();
-    !active.admission.draining() && (active.id.as_ref() != TEAM || team_available())
+    !active.admission.draining()
+        && (active.id.as_ref() != TEAM || active.team_client.admissions().active().is_ok())
 }
 
 pub(crate) fn activate(
@@ -286,7 +338,7 @@ pub(in crate::modules) fn active(state: &ServerState) -> Option<Arc<ActiveModule
         .backend
         .modules
         .registry
-        .get(TEAM)
+        .team_generation()
         .filter(|module| module.team_management)
 }
 
@@ -315,9 +367,9 @@ pub(super) fn publish_selection(
     started_command(active, key, |command| command.selection.clone()).flatten()
 }
 
-pub(super) struct OperationGuard<'a> {
-    client: &'a TeamClient,
-    pub(super) key: String,
+pub(crate) struct OperationGuard<'a> {
+    client: &'a Operations,
+    pub(crate) key: String,
 }
 
 impl OperationGuard<'_> {
@@ -327,7 +379,7 @@ impl OperationGuard<'_> {
         if admissions
             .operations
             .get(&self.key)
-            .is_some_and(|operation| operation.state.lease().is_none())
+            .is_some_and(|operation| matches!(operation.state, OperationState::Queued(_)))
         {
             admissions.operations.remove(&self.key);
             return true;
@@ -367,7 +419,12 @@ async fn forward(
         (OPERATION_HEADER.into(), key.into()),
         ("Content-Type".into(), "application/json".into()),
     ]);
-    let target = format!("http://127.0.0.1:{}{path}", endpoint.port);
+    let port = if route == COMMAND_ROUTE && body.is_none() {
+        active.team_client.result_endpoint(active)
+    } else {
+        endpoint.port
+    };
+    let target = format!("http://127.0.0.1:{port}{path}");
     let response = state
         .backend
         .transport
@@ -384,10 +441,7 @@ pub(in crate::modules) fn request(
     path: &str,
     body: Option<Value>,
 ) -> JsonReply {
-    let timeout = state.backend.modules.registry.probes.team_forward_timeout();
-    if !dispatching(active) {
-        return EntryError::MODULE_DISABLED.reply();
-    }
+    let deadline = Instant::now() + state.backend.modules.registry.probes.team_forward_timeout();
     let client = &active.team_client;
     let runtime = &state.backend.transport.runtime;
     let command = path.strip_prefix("/api/team/").expect("Team command path");
@@ -406,15 +460,17 @@ pub(in crate::modules) fn request(
             None
         };
         let (sender, received) = oneshot::channel();
-        let Ok(operation) = client.queue(
+        let operation = match client.queue(
             None,
             Some(Command {
                 name: command.into(),
                 selection,
+                deadline,
                 reply: sender,
             }),
-        ) else {
-            return EntryError::MODULE_DISABLED.reply();
+        ) {
+            Ok(operation) => operation,
+            Err(error) => return error.reply(),
         };
         let body = serde_json::to_vec(&ManagementCommand {
             command: command.into(),
@@ -423,7 +479,12 @@ pub(in crate::modules) fn request(
         .expect("workspace request");
         (operation, Some(received), COMMAND_ROUTE, Some(body))
     } else {
-        let Some(lease) = active.admission.acquire() else {
+        let lease = client
+            .admissions()
+            .active()
+            .ok()
+            .and_then(|active| active.admission.acquire());
+        let Some(lease) = lease else {
             return EntryError::MODULE_DISABLED.reply();
         };
         let Ok(read) = client.inherit(lease) else {
@@ -440,8 +501,8 @@ pub(in crate::modules) fn request(
         let transfer = async {
             tokio::select! {
                 biased;
-                response = forward(state, active, route, &operation.key, body, limit) => response,
-                () = client.probes.expire(timeout) => None,
+                response = forward(state, active, route, &operation.key, body, limit) => response.ok_or("module_unavailable"),
+                () = client.expire(deadline.into()) => Err("module_unavailable"),
             }
         };
         let Some(mut receipt) = receipt else {
@@ -457,18 +518,11 @@ pub(in crate::modules) fn request(
                 receipt.await
             }
         };
-        match result {
-            Ok(Completion::Completed(reply)) => reply,
-            _ => None,
-        }
+        result.unwrap_or(Err("module_unavailable"))
     });
     match response {
-        Some((status, body)) => JsonReply::new(status, body),
-        None => JsonReply::error(
-            503,
-            "Workspace request could not be completed",
-            Some("module_unavailable"),
-        ),
+        Ok((status, body)) => JsonReply::new(status, body),
+        Err(code) => JsonReply::error(503, "Workspace request could not be completed", Some(code)),
     }
     .with_header("Cache-Control", "no-store")
 }

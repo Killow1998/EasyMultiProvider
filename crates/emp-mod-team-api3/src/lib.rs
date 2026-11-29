@@ -146,24 +146,30 @@ pub fn run(
             } else {
                 workspace::Host::begin(peer, OperationClaim::Callback(CallbackScope::Usage))?
             };
-            let cancel = if id.is_some() {
-                Default::default()
+            let decision = if cancel.is_cancelled() {
+                Err(error(ErrorCode::InternalError, "workspace_timeout"))
             } else {
-                cancel
-            };
-            let decision = workspace::profile(&stream).map(|profile| {
-                rules::access(&profile, &input, |check, session| match check {
-                    AccessOperation::Reset => workspace.reset(
-                        &stream,
-                        session,
-                        &input.credential_source.id,
-                        &profile,
-                        &cancel,
-                    ),
-                    AccessOperation::Migration => workspace.migration(&stream, session, &cancel),
-                    _ => workspace.budget(&stream, session, profile.scope_ref.as_deref(), &cancel),
+                workspace::profile(&stream).map(|profile| {
+                    rules::access(&profile, &input, |check, session| match check {
+                        AccessOperation::Reset => workspace.reset(
+                            &stream,
+                            session,
+                            &input.credential_source.id,
+                            &profile,
+                            &cancel,
+                        ),
+                        AccessOperation::Migration => {
+                            workspace.migration(&stream, session, &cancel)
+                        }
+                        _ => workspace.budget(
+                            &stream,
+                            session,
+                            profile.scope_ref.as_deref(),
+                            &cancel,
+                        ),
+                    })
                 })
-            });
+            };
             drop(stream);
             if let Some(id) = id {
                 workspace::host::<Value>(

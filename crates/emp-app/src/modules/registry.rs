@@ -744,11 +744,16 @@ impl ModuleRegistry {
         slot.lock().expect("module runtime").dispatching().cloned()
     }
 
-    pub(super) fn team_projects_accounts(&self) -> bool {
+    pub(super) fn team_generation(&self) -> Option<Arc<ActiveModule>> {
         self.official(Module::Team)
             .lock()
             .expect("module runtime")
             .v3()
+            .cloned()
+    }
+
+    pub(super) fn team_projects_accounts(&self) -> bool {
+        self.team_generation()
             .is_some_and(|team| team.hooks.contains(&HookPhase::ProjectAccounts))
     }
 

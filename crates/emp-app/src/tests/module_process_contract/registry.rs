@@ -41,6 +41,8 @@ async fn start(
     });
     if id == "team" {
         manifest["capabilities"] = json!({"lifecycle":1,"team_operations":1,"team_notice":1});
+    } else {
+        manifest["capabilities"] = json!({"lifecycle":1});
     }
     let mut command = fixture("registry");
     command.env("EMP_TEST_API3_REGISTRY_MANIFEST", manifest.to_string());
@@ -51,6 +53,34 @@ async fn start(
 
 pub(super) fn with_registry_server(check: impl AsyncFnOnce(&ServerHandle, &Path)) {
     with_runtime_fixture(fixture_dir().unwrap(), check);
+}
+
+#[test]
+fn official_candidates_require_lifecycle_v1_in_probe() {
+    with_registry_server(async |_, root| {
+        for id in ["gateway", "decision", "aggregate", "aero"] {
+            for capabilities in [None, Some(json!({"lifecycle":2}))] {
+                let mut manifest = json!({"id":id,"module_version":"1.0.0",
+                    "host_api":{"major":3,"min_minor":0},"contributions":[]});
+                if let Some(capabilities) = capabilities {
+                    manifest["capabilities"] = capabilities;
+                }
+                let mut command = fixture("registry");
+                command.env("EMP_TEST_API3_REGISTRY_MANIFEST", manifest.to_string());
+                let result =
+                    ModuleProcess::start(command, root, Handlers::default(), budget(), None).await;
+                let Err(crate::modules::process::StartError::InvalidManifest(error)) = result
+                else {
+                    panic!("{id} reached probe without lifecycle=1");
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("module {id} requires lifecycle=1"))
+                );
+            }
+        }
+    });
 }
 
 #[test]
@@ -863,7 +893,7 @@ fn seed_installed_api3_with(root: &Path, contributions: Value) -> std::path::Pat
     let directory = root.join("state/modules");
     std::fs::create_dir_all(&directory).unwrap();
     let manifest = json!({"id":"gateway","module_version":"3.1.0",
-        "host_api":{"major":3,"min_minor":0},"contributions":contributions});
+        "host_api":{"major":3,"min_minor":0},"capabilities":{"lifecycle":1},"contributions":contributions});
     let binary = std::env::current_exe().unwrap();
     let binary = binary.to_str().unwrap().replace('\'', "'\\''");
     let script = format!(
@@ -2726,6 +2756,74 @@ fn personal_native_access_continues_to_other_hooks_while_team_drains() {
         assert_eq!(denied.status, 429);
         assert_eq!(denied.body["error"]["code"], "personal_hook_checked");
         process.stop().await.unwrap();
+    });
+}
+
+#[test]
+fn personal_images_and_realtime_reach_upstream_during_team_drain() {
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    team_client::install(root, false);
+    seed_scan_profile(root);
+    std::fs::write(
+        root.join("auth.json"),
+        r#"{"tokens":{"access_token":"native-token","account_id":"native-owner"}}"#,
+    )
+    .unwrap();
+
+    with_runtime_fixture(dir, async |server, root| {
+        let image = OneShotUpstream::start(json!({"created":1,"data":[{"b64_json":"ZmFrZQ=="}]}));
+        seed_scan_accounts(
+            server,
+            root,
+            &image.base_url(),
+            ["personal", SHARED_ACCOUNTS[1]],
+        );
+        let state = &server.state;
+        state.backend.transport.image_routes.remember(
+            &native_fixture_route(&image.base_url()),
+            &json!({"client_metadata":{"x-codex-turn-metadata":"{\"turn_id\":\"personal-drain\"}"}}),
+            &Default::default()
+        );
+        let claim = state.backend.modules.registry.claim("team").unwrap();
+        let _drain = claim.pause().unwrap();
+        let address = server.local_addr();
+        let session = format!("X-EMP-Session: {}", server.session_token());
+        let wire = json_request(
+            address.port(),
+            "/v1/images/generations",
+            &[&session, "x-codex-image-turn-id: personal-drain"],
+            br#"{"model":"gpt-image-2","prompt":"fixture"}"#,
+        );
+        let reply = assert_wire(address, &wire, false, 200).await;
+        assert_eq!(json_body(&reply)["data"][0]["b64_json"], "ZmFrZQ==");
+        let (path, headers, _) = image.observed();
+        assert!(path.ends_with("/images/generations"));
+        assert_eq!(headers["authorization"], "Bearer token-0");
+
+        let voice = OneShotUpstream::serve(1, |stream| {
+            stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Type: application/sdp\r\nLocation: /v1/live/rtc_fixture\r\nContent-Length: 5\r\nConnection: close\r\n\r\nv=0\r\n").unwrap();
+        });
+        state.backend.configuration.test_config().lock().unwrap()["codex_base_url"] =
+            json!(voice.base_url());
+        let offer = crate::tests::realtime_contract::multipart_offer();
+        let length = format!("Content-Length: {}", offer.len());
+        let wire = request(
+            address.port(),
+            "POST",
+            "/v1/live",
+            &[
+                &session,
+                &length,
+                "Content-Type: multipart/form-data; boundary=VoiceFixtureBoundary",
+            ],
+            &offer,
+        );
+        let reply = assert_wire(address, &wire, false, 201).await;
+        assert!(reply.ends_with(b"v=0\r\n"));
+        let (path, headers, _) = voice.observed();
+        assert!(path.contains("/realtime/calls"));
+        assert_eq!(headers["authorization"], "Bearer native-token");
     });
 }
 

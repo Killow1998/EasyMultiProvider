@@ -18,8 +18,17 @@ struct Case {
 
 impl Case {
     fn new(projection: Value, check: Value) -> Self {
+        Self::with_config(projection, check, |_, _| {})
+    }
+
+    fn with_config(
+        projection: Value,
+        check: Value,
+        configure: impl FnOnce(&Path, &mut Value),
+    ) -> Self {
         let upstream = ImageUpstream::start(200);
-        let (root, server) = image_server(&upstream.base_url());
+        let (root, server) =
+            image_server_with(&upstream.base_url(), "missing-test-codex", configure);
         {
             let mut config = server
                 .state
@@ -143,6 +152,8 @@ pub(in crate::tests) fn install_contract(
     });
     if id == "team" {
         manifest["capabilities"] = json!({"lifecycle":1,"team_operations":1,"team_notice":1});
+    } else {
+        manifest["capabilities"] = json!({"lifecycle":1});
     }
     command.env("EMP_TEST_HOOK_MANIFEST", manifest.to_string());
     command.env("EMP_TEST_HOOK_BEHAVIORS", behaviors.to_string());
@@ -905,7 +916,15 @@ fn native_responses_and_compact_do_not_restart_an_elapsed_route_deadline() {
 fn api3_realtime_fails_closed_when_team_leaves_after_preparation() {
     use crate::api::realtime::{RealtimeCall, prepare_call};
 
-    let case = Case::new(project(json!({"selected":SHARED})), allow());
+    let case = Case::with_config(project(json!({"selected":SHARED})), allow(), |root, _| {
+        let auth: Value =
+            serde_json::from_slice(&std::fs::read(root.join("codex/auth.json")).unwrap()).unwrap();
+        seed_profile(
+            root,
+            json!([{"share":SHARE,"account_identity":emp_state::accounts::account_auth_identity(&auth)}]),
+            json!({}),
+        );
+    });
     let state = &case.server.state;
     let call = prepare_call(
         state,

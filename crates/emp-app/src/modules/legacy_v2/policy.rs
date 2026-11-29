@@ -243,14 +243,13 @@ impl<'state> LegacyPolicy<'state> {
         &self,
         route: &ResolvedRoute,
         context: &AccessContext<'_, '_>,
-    ) -> Result<TeamDelegation, NativeHttpError> {
+    ) -> Result<(), NativeHttpError> {
         let owner = context.budget_owner(self.0);
         if owner.api3 {
-            return Ok(TeamDelegation(true));
+            return Ok(());
         }
         self.model_budget(route, &owner)
-            .map_err(|error| error.public_error(self.0))?;
-        Ok(TeamDelegation(false))
+            .map_err(|error| error.public_error(self.0))
     }
 
     pub(crate) fn prepare_realtime(
@@ -259,8 +258,7 @@ impl<'state> LegacyPolicy<'state> {
         context: &AccessContext<'_, '_>,
     ) -> Result<(AccessFacts, TeamDelegation), NativeHttpError> {
         let owner = context.budget_owner(self.0);
-        let delegated = owner.api3;
-        if !delegated {
+        if !owner.api3 {
             self.native_budget(&owner)
                 .map_err(|denial| denial.public_error(self.0))?;
         }
@@ -271,7 +269,9 @@ impl<'state> LegacyPolicy<'state> {
             &Value::Null,
             Some(emp_state::accounts::account_auth_identity(auth)),
         );
-        Ok((facts, TeamDelegation(delegated)))
+        let delegation =
+            TeamDelegation(owner.api3 && team_hooks::requires_team_budget(self.0, &facts));
+        Ok((facts, delegation))
     }
 
     pub(crate) fn shared_subscription_reset(&self, id: &str) -> bool {

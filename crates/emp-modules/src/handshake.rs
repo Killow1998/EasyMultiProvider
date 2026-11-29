@@ -17,6 +17,7 @@ pub const TEAM_NOTICE: &str = "team_notice";
 fn required_capabilities(id: &str) -> &'static [(&'static str, u16)] {
     match id {
         "team" => &[(LIFECYCLE, 1), (TEAM_OPERATIONS, 1), (TEAM_NOTICE, 1)],
+        "gateway" | "decision" | "aggregate" | AERO_ID => &[(LIFECYCLE, 1)],
         _ => &[],
     }
 }
@@ -46,10 +47,15 @@ impl Initialized {
             json!(capabilities.iter().copied().collect::<BTreeMap<_, _>>());
         initialized
     }
-}
 
-impl<'de> Deserialize<'de> for Initialized {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    pub fn from_runtime_probe(value: Value) -> Result<Self, serde_json::Error> {
+        Self::decode(value, true)
+    }
+
+    fn decode<'de, D: Deserializer<'de>>(
+        deserializer: D,
+        runtime_probe: bool,
+    ) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
@@ -71,7 +77,12 @@ impl<'de> Deserialize<'de> for Initialized {
             .map_err(de::Error::custom)?
             .unwrap_or_default();
         let manifest = ModuleManifest::from_value(manifest).map_err(de::Error::custom)?;
-        for &(name, version) in required_capabilities(&manifest.id) {
+        let required = if runtime_probe || manifest.id == "team" {
+            required_capabilities(&manifest.id)
+        } else {
+            &[]
+        };
+        for &(name, version) in required {
             if capabilities.get(name) != Some(&version) {
                 return Err(de::Error::custom(format!(
                     "module {} requires {name}={version}",
@@ -83,5 +94,11 @@ impl<'de> Deserialize<'de> for Initialized {
             manifest,
             data_port,
         })
+    }
+}
+
+impl<'de> Deserialize<'de> for Initialized {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::decode(deserializer, false)
     }
 }

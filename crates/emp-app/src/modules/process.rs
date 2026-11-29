@@ -315,7 +315,7 @@ impl ModuleProcess {
             let Initialized {
                 manifest,
                 data_port,
-            } = serde_json::from_value(value).map_err(StartError::InvalidManifest)?;
+            } = Initialized::from_runtime_probe(value).map_err(StartError::InvalidManifest)?;
             let manifest = ValidatedManifest::validate(manifest).map_err(StartError::Manifest)?;
             Ok((manifest, data_port))
         })
