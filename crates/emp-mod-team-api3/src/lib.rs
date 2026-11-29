@@ -71,18 +71,24 @@ pub fn run(
             (emp_modules::handshake::LIFECYCLE, 1),
             (emp_modules::handshake::TEAM_OPERATIONS, 2),
             (emp_modules::handshake::TEAM_NOTICE, 1),
+            (emp_modules::handshake::DIAGNOSTICS, 1),
         ]))
     });
     handlers.register(WRITER_PROBE, |_, _, _| Ok(Value::Null));
     let client = workspace.clone();
     handlers.register(ACTIVATE, move |params, _, peer| {
         let path: PathBuf = decode(params)?;
+        let notices = notices::Notices::open(path).map_err(|cause| ResponseError {
+            code: if cause.kind() == io::ErrorKind::InvalidData {
+                -32010
+            } else {
+                -32011
+            },
+            message: "Team notice history unavailable".into(),
+            data: None,
+        })?;
         client
-            .notice_path
-            .set(path)
-            .map_err(|_| error(ErrorCode::InvalidParams, "Team already activated"))?;
-        client
-            .activate(peer.clone())
+            .activate(peer.clone(), notices)
             .map_err(|cause| error(ErrorCode::InternalError, cause))?;
         Ok(Value::Null)
     });

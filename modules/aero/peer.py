@@ -16,6 +16,10 @@ class RpcError(Exception):
         self.code = code
 
 
+class FrameError(ValueError):
+    pass
+
+
 def unique_object(items):
     result = {}
     for key, value in items:
@@ -37,27 +41,33 @@ def read_frame(reader):
         if not line and remaining == MAX_FRAME_BYTES:
             return None
         if not line.endswith(b"\r\n"):
-            raise ValueError("invalid frame header")
+            raise FrameError("invalid frame header")
         remaining -= len(line)
         if line == b"\r\n":
             break
-        name, separator, value = line[:-2].decode("utf-8").partition(": ")
+        try:
+            name, separator, value = line[:-2].decode("utf-8").partition(": ")
+        except UnicodeDecodeError as error:
+            raise FrameError("invalid frame header") from error
         if not separator:
-            raise ValueError("invalid frame header")
+            raise FrameError("invalid frame header")
         if name.lower() == "content-length":
             if length is not None or not re.fullmatch(r"\+?[0-9]+", value):
-                raise ValueError("invalid Content-Length")
-            length = int(value)
+                raise FrameError("invalid Content-Length")
+            try:
+                length = int(value)
+            except ValueError as error:
+                raise FrameError("invalid frame length") from error
     if length is None or length > remaining:
-        raise ValueError("invalid frame length")
+        raise FrameError("invalid frame length")
     body = reader.read(length)
     if len(body) != length:
-        raise EOFError("truncated frame")
+        raise FrameError("truncated frame")
     message = json.loads(
         body.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=invalid_constant
     )
     if not isinstance(message, dict):
-        raise ValueError("invalid JSON-RPC message")
+        raise FrameError("invalid JSON-RPC message")
     return message
 
 

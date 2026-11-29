@@ -596,9 +596,14 @@ impl Probe<'_> {
                 && let Some(old) = self.current.runtime.as_ref().and_then(Runtime::v2)
             {
                 if aero_upgrade {
-                    old.retire("protocol_upgrade", true)
+                    retired = Some((old.artifact(), false));
+                    let status = old
+                        .retire("protocol_upgrade", true)
                         .map_err(StartError::Host)?;
-                    retired = Some(old.artifact());
+                    retired = Some((old.artifact(), true));
+                    if !status.success() {
+                        return Err(StartError::change("module_start_failed"));
+                    }
                 } else {
                     let _ = old.retire(reason, false);
                 }
@@ -616,9 +621,17 @@ impl Probe<'_> {
             })
         };
         if result.is_err()
-            && let Some(artifact) = retired
+            && let Some((artifact, exited)) = retired
         {
-            match self.open_v2([Some(&artifact.digest), None], None) {
+            let restart = if exited {
+                self.check_private_state(true).and_then(|()| {
+                    self.open_v2([Some(&artifact.digest), None], None)
+                        .map_err(StartError::Candidate)
+                })
+            } else {
+                Err(StartError::Candidate("module_stopped"))
+            };
+            match restart {
                 Ok((worker, _)) => {
                     worker.published();
                     let rollback = self
@@ -631,7 +644,15 @@ impl Probe<'_> {
                         .slot()
                         .configure_v2(self.module, Some(worker), rollback);
                 }
-                Err(error) => modules.mark_unavailable(self.module, error),
+                Err(error) => {
+                    let error = match error {
+                        StartError::PrivateState(error)
+                        | StartError::Storage(error)
+                        | StartError::Candidate(error) => error,
+                        StartError::Host(_) => "module_start_failed",
+                    };
+                    modules.mark_unavailable(self.module, error);
+                }
             }
         }
         result?;
@@ -644,6 +665,37 @@ impl Probe<'_> {
         Ok(())
     }
 
+    fn check_private_state(&self, api2: bool) -> Result<(), StartError> {
+        let modules = self.modules;
+        let error = match self.module {
+            Module::Gateway => modules.gateway_clients.load_error(),
+            Module::Team => modules
+                .registry
+                .host_state
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .filter(|state| !legacy_policy(state).team_state_available())
+                .map(|_| "workspace_local_storage_unavailable"),
+            Module::Aero if api2 => {
+                let state = modules
+                    .packages
+                    .v3_state_dir(self.module.id())
+                    .map_err(StartError::Storage)?;
+                return legacy_runtime(self.module.id())
+                    .validate_aero_state(&state)
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::InvalidData {
+                            StartError::PrivateState("aero_runtime_unavailable")
+                        } else {
+                            StartError::Storage("aero_runtime_unavailable")
+                        }
+                    });
+            }
+            _ => None,
+        };
+        error.map_or(Ok(()), |error| Err(StartError::PrivateState(error)))
+    }
+
     fn run(
         &self,
         mut updated: Option<Install>,
@@ -652,28 +704,6 @@ impl Probe<'_> {
     ) -> Result<bool, StartError> {
         let modules = self.modules;
         let enabled = updated.as_ref().filter(|install| install.enabled);
-        if let Some(install) = enabled {
-            if self.module == Module::Gateway
-                && let Some(error) = modules.gateway_clients.load_error()
-            {
-                if startup.is_some() && !install.has_v3() {
-                    self.owner.slot().protocol = Some(Protocol::V2);
-                }
-                return Err(StartError::PrivateState(error));
-            }
-            if self.module == Module::Team
-                && let Some(state) = modules
-                    .registry
-                    .host_state
-                    .get()
-                    .and_then(std::sync::Weak::upgrade)
-                && !legacy_policy(&state).team_state_available()
-            {
-                return Err(StartError::PrivateState(
-                    "workspace_local_storage_unavailable",
-                ));
-            }
-        }
         let serving = self.current.runtime.as_ref().and_then(Runtime::artifact);
         let check_previous = downloaded.is_none();
         let mut candidate_error = None;
@@ -740,6 +770,7 @@ impl Probe<'_> {
                     self.module == Module::Aero && publish,
                     || {
                         if publish {
+                            self.check_private_state(false)?;
                             candidate.publish(self, rollback)
                         } else {
                             self.owner.slot().protocol = Some(Protocol::V3);
@@ -804,15 +835,6 @@ impl Probe<'_> {
             None
         };
         let (next, rollback) = if let Some(install) = bundled.as_ref().or(enabled) {
-            if self.module == Module::Aero && self.current.runtime.is_none() {
-                let state = modules
-                    .packages
-                    .v3_state_dir(self.module.id())
-                    .map_err(StartError::Storage)?;
-                legacy_runtime(self.module.id())
-                    .validate_aero_state(&state)
-                    .map_err(|_| StartError::PrivateState("aero_runtime_unavailable"))?;
-            }
             match self.start_v2(install, previous && bundled.is_none()) {
                 Ok((worker, rollback)) => (Some(worker), rollback),
                 Err(error) => {
@@ -850,6 +872,12 @@ impl Probe<'_> {
         let replacing = !matches!((&next, self.current.runtime.as_ref().and_then(Runtime::v2)),
             (Some(next), Some(old)) if Arc::ptr_eq(next, old));
         self.deploy(updated, startup, replacing, false, || {
+            if next.is_some() {
+                if startup.is_some() && self.module == Module::Gateway {
+                    self.owner.slot().protocol = Some(Protocol::V2);
+                }
+                self.check_private_state(true)?;
+            }
             if self.module == Module::Team
                 && next.is_some()
                 && self.current.protocol == Some(Protocol::V3)

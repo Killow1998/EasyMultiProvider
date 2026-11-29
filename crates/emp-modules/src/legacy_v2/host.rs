@@ -1,9 +1,9 @@
 use super::{Command, HOST_API, Hello, Module, PROTOCOL, Reply};
-use crate::peer::ProcessDiagnostics;
+use crate::peer::{ProcessDiagnostics, StderrCapture};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
-    process::{Child, Command as Process, Stdio},
+    process::{Child, Command as Process, ExitStatus, Stdio},
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, SyncSender},
@@ -23,6 +23,7 @@ pub struct Worker {
     commands: Option<SyncSender<Vec<u8>>>,
     replies: Receiver<Vec<u8>>,
     diagnostics: Option<ProcessDiagnostics>,
+    stderr: Option<StderrCapture>,
 }
 
 impl Worker {
@@ -30,18 +31,18 @@ impl Worker {
         mut process: Process,
         module: Module,
         diagnostics: Option<ProcessDiagnostics>,
+        capture_stderr: impl FnOnce(&ProcessDiagnostics, &mut Process) -> io::Result<StderrCapture>,
         activating: bool,
     ) -> Result<Self, &'static str> {
         process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        if let Some(log) = &diagnostics {
-            drop(
-                log.capture(&mut process)
-                    .map_err(|_| "module_start_failed")?,
-            );
-        }
+        let stderr = diagnostics
+            .as_ref()
+            .map(|log| capture_stderr(log, &mut process))
+            .transpose()
+            .map_err(|_| "module_start_failed")?;
         let mut child = process.spawn().map_err(|_| "module_start_failed")?;
         drop(process);
         let mut writer = child.stdin.take().expect("piped stdin");
@@ -57,6 +58,7 @@ impl Worker {
             commands: Some(commands),
             replies,
             diagnostics,
+            stderr,
         };
         std::thread::Builder::new()
             .name(format!("empmod-{}", module.id()))
@@ -101,7 +103,7 @@ impl Worker {
             .filter(|version| !version.is_empty())
             .ok_or("invalid_module_handshake")?;
         if let Some(log) = &worker.diagnostics {
-            log.identified(Some(&worker.module_version));
+            log.identified(Some(&worker.module_version), false);
             if activating {
                 log.phase("activating");
             }
@@ -145,17 +147,17 @@ impl Worker {
         error
     }
 
-    pub fn retire(&mut self, reason: &'static str, handoff: bool) -> io::Result<()> {
+    pub fn retire(&mut self, reason: &'static str, handoff: bool) -> io::Result<ExitStatus> {
         let Some(mut child) = self
             .child
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()
         else {
-            return Ok(());
+            return Err(io::Error::other("module exit unavailable"));
         };
         if let Some(log) = &self.diagnostics {
-            log.identified(None);
+            log.identified(None, false);
             log.retiring(reason);
         }
         self.commands.take();
@@ -173,10 +175,11 @@ impl Worker {
             let _ = child.kill();
         }
         let status = child.wait();
+        drop(self.stderr.take());
         if let Some(log) = &self.diagnostics {
             log.exited(&status);
         }
-        status.map(drop)
+        status
     }
 }
 

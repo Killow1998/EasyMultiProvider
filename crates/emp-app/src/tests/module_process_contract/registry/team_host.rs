@@ -233,6 +233,13 @@ pub(in crate::tests::module_process_contract) fn aero_activation_child(output: F
         Ok(json!(true))
     });
     handlers.register(emp_modules::handshake::AERO_ACTIVATE, |_, _, _| {
+        if std::env::var_os("EMP_TEST_AERO_ACTIVATION_IO").is_some() {
+            return Err(ResponseError {
+                code: -32011,
+                message: "Aero state unavailable".into(),
+                data: None,
+            });
+        }
         let deadline = emp_test_support::Deadline::after(emp_test_support::test_timeout(
             std::time::Duration::from_secs(5),
         ));

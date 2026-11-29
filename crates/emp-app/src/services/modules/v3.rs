@@ -249,10 +249,11 @@ impl PreparedV3<'_> {
                 .connection
                 .call(method, serde_json::json!(self.state_dir), deadline)
                 .map_err(|error| match error {
-                    CallError::Remote(error)
-                        if id == AERO_ID && matches!(error.code, -32010 | -32011) =>
-                    {
+                    CallError::Remote(error) if id == AERO_ID && error.code == -32010 => {
                         StartError::PrivateState("aero_runtime_unavailable")
+                    }
+                    CallError::Remote(error) if id == AERO_ID && error.code == -32011 => {
+                        StartError::Storage("aero_runtime_unavailable")
                     }
                     _ => incompatible(error),
                 })?;
@@ -263,7 +264,15 @@ impl PreparedV3<'_> {
                 .get()
                 .and_then(std::sync::Weak::upgrade)
                 .expect("ready Team host");
-            team_client::activate(&state, &active, deadline).map_err(incompatible)?;
+            team_client::activate(&state, &active, deadline).map_err(|error| match error {
+                CallError::Remote(error) if error.code == -32010 => {
+                    StartError::PrivateState("workspace_local_storage_unavailable")
+                }
+                CallError::Remote(error) if error.code == -32011 => {
+                    StartError::Storage("workspace_local_storage_unavailable")
+                }
+                _ => incompatible(error),
+            })?;
         }
         let process = &mut self.process;
         let artifact = self.artifact.clone();

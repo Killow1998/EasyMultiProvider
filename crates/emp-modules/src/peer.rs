@@ -942,4 +942,4 @@ fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<Message>> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "cannot read peer frame"))
 }
 mod diagnostics;
-pub use diagnostics::ProcessDiagnostics;
+pub use diagnostics::{ProcessDiagnostics, StderrCapture};

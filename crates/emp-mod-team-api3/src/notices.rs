@@ -96,45 +96,41 @@ impl Notice {
 
 pub(super) struct Notices {
     path: PathBuf,
-    history: Mutex<io::Result<Vec<Notice>>>,
+    history: Mutex<Vec<Notice>>,
 }
 
 impl Notices {
-    pub(super) fn open(path: PathBuf) -> Self {
+    pub(super) fn open(path: PathBuf) -> io::Result<Self> {
         let history = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<Vec<Notice>>(&bytes).map_err(io::Error::from),
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => Err(error),
-        };
-        let notices = Self {
+        }?;
+        Ok(Self {
             path,
             history: Mutex::new(history),
-        };
-        {
-            let mut loaded = notices.history.lock().expect("Team notice history");
-            if let Ok(history) = loaded.as_mut() {
-                let displayed: Vec<_> = history.iter().map(|entry| entry.displayed).collect();
-                let keep = retained_notices(&displayed);
-                if keep.contains(&false) {
-                    let mut keep = keep.into_iter();
-                    history.retain(|_| keep.next().expect("one flag per notice"));
-                    if let Err(error) = notices.write(history) {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "Team notice history migration failed: {error:?}"
-                        );
-                    }
-                }
+        })
+    }
+
+    pub(super) fn migrate(&self) {
+        let mut history = self.history.lock().expect("Team notice history");
+        let displayed: Vec<_> = history.iter().map(|entry| entry.displayed).collect();
+        let keep = retained_notices(&displayed);
+        if keep.contains(&false) {
+            let mut keep = keep.into_iter();
+            history.retain(|_| keep.next().expect("one flag per notice"));
+            if let Err(error) = self.write(&*history) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Team notice history migration failed: {error:?}"
+                );
             }
         }
-        notices
     }
 
     pub(super) fn history(&self, session: &Session) -> Value {
-        let loaded = self.history.lock().expect("Team notice history");
-        let Ok(history) = loaded.as_ref() else {
-            return json!([]);
-        };
+        let history = self.history.lock().expect("Team notice history");
         json!(
             history
                 .iter()
@@ -195,8 +191,7 @@ impl Client {
         let Some(notices) = self.notices() else {
             return;
         };
-        let mut loaded = notices.history.lock().expect("Team notice history");
-        let Ok(history) = loaded.as_mut() else { return };
+        let history = &mut *notices.history.lock().expect("Team notice history");
         let Ok(profile) = versioned(peer) else { return };
         if profile.profile["session"]["token"] != session.token {
             return;
@@ -232,9 +227,8 @@ mod tests {
     fn delivering_a_pending_notice_keeps_only_fifty_displayed_on_disk_and_in_memory() {
         let root = std::env::temp_dir().join(format!("emp-team-notices-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
-        let notices = Notices::open(root.join("notices.json"));
-        let mut loaded = notices.history.lock().unwrap();
-        let history = loaded.as_mut().unwrap();
+        let notices = Notices::open(root.join("notices.json")).unwrap();
+        let history = &mut *notices.history.lock().unwrap();
         history.extend((0..=50).map(|day| Notice {
             workspace: "workspace".into(),
             member: "member".into(),
@@ -273,12 +267,13 @@ mod tests {
             })
             .collect();
         std::fs::write(&path, serde_json::to_vec(&records).unwrap()).unwrap();
-        let notices = Notices::open(path);
+        let notices = Notices::open(path).unwrap();
+        notices.migrate();
         let disk: Vec<Notice> =
             serde_json::from_slice(&std::fs::read(&notices.path).unwrap()).unwrap();
         std::fs::remove_dir_all(root).unwrap();
         let loaded = notices.history.lock().unwrap();
-        for records in [loaded.as_ref().unwrap(), &disk] {
+        for records in [&*loaded, &disk] {
             assert_eq!(records.len(), 50);
             assert_eq!(records[0].day, 1);
         }

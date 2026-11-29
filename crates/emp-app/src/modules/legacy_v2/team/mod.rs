@@ -71,7 +71,7 @@ pub(super) struct TeamState {
 
 impl TeamState {
     pub(crate) fn available(&self) -> bool {
-        self.profile.load_error.is_none() && self.budget_notices.available()
+        self.profile.load_error.lock().unwrap().is_none() && self.budget_notices.available()
     }
 
     pub(crate) fn reload_budget_notices(&self) -> std::io::Result<()> {

@@ -178,11 +178,12 @@ pub(super) async fn child(
 }
 
 fn run(slots: usize, check: impl AsyncFnOnce(&ServerHandle, &Path, &TcpListener, &str, &str)) {
-    run_with(slots, |_, _| None, check);
+    run_with(slots, false, |_, _| None, check);
 }
 
 fn run_with(
     slots: usize,
+    isolated_gateway: bool,
     configure: impl FnOnce(&tempfile::TempDir, &mut Value) -> Option<std::path::PathBuf>,
     check: impl AsyncFnOnce(&ServerHandle, &Path, &TcpListener, &str, &str),
 ) {
@@ -225,59 +226,76 @@ fn run_with(
         maximum: slots,
         growth: 1,
     };
-    let server = if let Some(codex) = codex {
-        ServerHandle::start_with_test_options(
-            Ipv4Addr::LOCALHOST.into(),
-            &config,
-            root.path().join("codex/auth.json"),
-            codex.to_str().unwrap(),
-            None,
-        )
-    } else {
-        ServerHandle::start_with_connection_admission_for_test(
-            Ipv4Addr::LOCALHOST.into(),
-            0,
-            &config,
-            ConnectionAdmissionConfig {
-                requests: limits,
-                websockets: limits,
-            },
-        )
-    }
-    .unwrap();
-    tokio::runtime::Builder::new_current_thread()
+    let start_server = || {
+        if let Some(codex) = &codex {
+            ServerHandle::start_with_test_options(
+                Ipv4Addr::LOCALHOST.into(),
+                &config,
+                root.path().join("codex/auth.json"),
+                codex.to_str().unwrap(),
+                None,
+            )
+        } else {
+            ServerHandle::start_with_connection_admission_for_test(
+                Ipv4Addr::LOCALHOST.into(),
+                0,
+                &config,
+                ConnectionAdmissionConfig {
+                    requests: limits,
+                    websockets: limits,
+                },
+            )
+        }
+        .unwrap()
+    };
+    let server = start_server();
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap()
-        .block_on(async {
-            let upstream = TcpListener::from_std(upstream).unwrap();
-            let address = server.local_addr();
-            let session = format!("X-EMP-Session: {}", server.session_token());
-            let wire = json_request(
-                address.port(),
-                "/api/gateway/clients",
-                &[&session],
-                br#"{"name":"Parent device"}"#,
-            );
-            let device = json_body(&assert_wire(address, &wire, false, 200).await);
-            let bearer = format!(
-                "Authorization: Bearer {}",
-                device["api_key"].as_str().unwrap()
-            );
-            settled(&server).await;
-            timeout(
-                budget(),
-                check(
-                    &server,
-                    root.path(),
-                    &upstream,
-                    &bearer,
-                    device["id"].as_str().unwrap(),
-                ),
-            )
-            .await
-            .unwrap();
-        });
+        .unwrap();
+    let device = runtime.block_on(async {
+        let address = server.local_addr();
+        let session = format!("X-EMP-Session: {}", server.session_token());
+        let wire = json_request(
+            address.port(),
+            "/api/gateway/clients",
+            &[&session],
+            br#"{"name":"Parent device"}"#,
+        );
+        let device = json_body(&assert_wire(address, &wire, false, 200).await);
+        settled(&server).await;
+        device
+    });
+    let server = if isolated_gateway {
+        server.shutdown().unwrap();
+        std::fs::write(
+            root.path().join("state/gateway-clients.json"),
+            b"invalid gateway store",
+        )
+        .unwrap();
+        start_server()
+    } else {
+        server
+    };
+    runtime.block_on(async {
+        let upstream = TcpListener::from_std(upstream).unwrap();
+        let bearer = format!(
+            "Authorization: Bearer {}",
+            device["api_key"].as_str().unwrap()
+        );
+        timeout(
+            budget(),
+            check(
+                &server,
+                root.path(),
+                &upstream,
+                &bearer,
+                device["id"].as_str().unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    });
     server.shutdown().unwrap();
 }
 
@@ -1069,6 +1087,7 @@ fn cancelled_native_callback_finishes_refresh_without_retrying() {
     let refresh_port = refresh.local_addr().unwrap().port();
     run_with(
         1,
+        false,
         |directory, config| {
             let root = crate::tests::credential_root(directory);
             config["accounts"] = json!([{
@@ -1284,9 +1303,19 @@ fn callbacks_validate_both_credentials_and_their_route_scope() {
 
 #[test]
 fn callbacks_forward_only_the_parents_forwardable_authorization() {
+    check_forwardable_authorization(false);
+}
+
+#[test]
+fn callbacks_keep_original_device_keys_private_with_a_damaged_gateway_store() {
+    check_forwardable_authorization(true);
+}
+
+fn check_forwardable_authorization(isolated_gateway: bool) {
     let body = br#"{"model":"forward/model","input":"fixture","stream":false}"#;
     run_with(
         2,
+        isolated_gateway,
         |_, config| {
             let base = config["codex_base_url"].clone();
             config["providers"].as_array_mut().unwrap().push(json!({
@@ -1297,7 +1326,7 @@ fn callbacks_forward_only_the_parents_forwardable_authorization() {
             }));
             None
         },
-        async |server, root, upstream, device, device_id| {
+        async move |server, root, upstream, device, device_id| {
             let (process, listener) = start(server, root, 1).await;
             let state = &server.state;
             let local_key = format!("Authorization: Bearer {}", state.backend.gateway_key);
@@ -1317,7 +1346,12 @@ fn callbacks_forward_only_the_parents_forwardable_authorization() {
                     Some("Bearer ordinary-parent"),
                 ),
             ];
-            for (target, auth, caller, expected) in &cases {
+            let cases = if isolated_gateway {
+                &cases[1..]
+            } else {
+                &cases[..]
+            };
+            for (target, auth, caller, expected) in cases {
                 let (target, auth, caller, expected) = (*target, auth.as_str(), *caller, *expected);
                 let (mut client, mut side, credentials) =
                     parent(server, &listener, target, auth).await;

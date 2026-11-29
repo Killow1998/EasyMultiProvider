@@ -98,7 +98,7 @@ impl Failure {
 
 pub(super) struct Profile {
     path: PathBuf,
-    pub(super) load_error: Option<FilesystemError>,
+    pub(super) load_error: Mutex<Option<FilesystemError>>,
     pub(super) desktop_notices: DesktopNotices,
     pub(super) store: Mutex<Option<Store>>,
     pub(super) configured_shares: std::collections::BTreeSet<String>,
@@ -161,7 +161,7 @@ impl Profile {
         Self {
             desktop_notices: Default::default(),
             path,
-            load_error,
+            load_error: Mutex::new(load_error),
             store: Mutex::new(store),
             configured_shares,
         }
@@ -180,7 +180,7 @@ impl Profile {
         vault: &VaultStore,
         store: &Store,
     ) -> std::result::Result<(), emp_state::FilesystemError> {
-        if let Some(error) = self.load_error {
+        if let Some(error) = *self.load_error.lock().unwrap() {
             return Err(error);
         }
         self.persist_device(&store.device)?;
@@ -277,7 +277,11 @@ impl Profile {
     ) -> Result<()> {
         let mut config = settings.edit().map_err(|_| Failure::unavailable())?;
         let mut updated = config.clone();
-        let old = self.snapshot()?;
+        let old = if finish_uninstall.is_some() && self.load_error.lock().unwrap().is_some() {
+            Store::default()
+        } else {
+            self.snapshot()?
+        };
         let paths = remove_team_entries(&settings.config_path, &mut updated, &old.imported, true)?;
         let store = Store {
             device: old.device,
@@ -297,6 +301,7 @@ impl Profile {
             Ok::<_, Failure>(())
         })?;
         *self.store.lock().map_err(|_| Failure::unavailable())? = Some(store);
+        *self.load_error.lock().unwrap() = None;
         drop(config);
         Ok(())
     }

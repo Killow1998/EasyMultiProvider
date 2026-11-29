@@ -1598,6 +1598,185 @@ fn prepared_update_validates_gateway_artifact_even_with_corrupt_credentials() {
 }
 
 #[test]
+fn prepared_update_checks_required_gateway_handshake_before_private_state() {
+    use crate::services::modules::{Modules, Startup};
+    use emp_modules::Module;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    install_worker_fixture(root, Module::Gateway, "panel", "exit 0");
+    let state = root.join("state");
+    let modules = state.join("modules");
+    let clients = state.join("gateway-clients.json");
+    let vault = emp_state::VaultStore::from_sources(None, &state.join("master.key")).unwrap();
+    fs::write(&clients, b"{invalid gateway credentials").unwrap();
+    let worker = b"#!/bin/sh\nprintf '%s\\n' 'invalid handshake'\n";
+    let digest = format!("{:x}", Sha256::digest(worker));
+    let filename = modules.join(format!("gateway-{digest}"));
+    emp_test_support::write_executable(&filename, std::str::from_utf8(worker).unwrap());
+    let settings = modules.join("modules.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    saved["gateway"]["artifact"]["digest"] = json!(digest);
+    fs::write(settings, saved.to_string()).unwrap();
+    let pending = Modules::open(modules);
+    pending.validate_required(Startup::PreparedUpdate).unwrap();
+    let opened = pending
+        .activate(
+            Startup::PreparedUpdate,
+            &json!({}),
+            crate::modules::GatewayClientsHandle::open(clients, &vault),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        opened
+            .recover(Startup::PreparedUpdate)
+            .unwrap_err()
+            .to_string(),
+        "invalid_module_handshake"
+    );
+}
+
+#[test]
+fn prepared_update_propagates_aero_database_io_failure() {
+    use crate::services::modules::{Modules, Startup};
+    use emp_modules::Module;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    install_worker_fixture(
+        root,
+        Module::Aero,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    let state = root.join("state");
+    let vault = emp_state::VaultStore::from_sources(None, &state.join("master.key")).unwrap();
+    let database = root.join("aero/sessions.sqlite3");
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, state TEXT NOT NULL)",
+            [],
+        )
+        .unwrap();
+    fs::set_permissions(&database, fs::Permissions::from_mode(0o000)).unwrap();
+    let pending = Modules::open(state.join("modules"));
+    pending.validate_required(Startup::PreparedUpdate).unwrap();
+    let modules = pending
+        .activate(
+            Startup::PreparedUpdate,
+            &json!({}),
+            crate::modules::GatewayClientsHandle::open(state.join("gateway-clients.json"), &vault),
+            None,
+        )
+        .unwrap();
+    let recovered = modules.recover(Startup::PreparedUpdate);
+    fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        recovered.unwrap_err().to_string(),
+        "aero_runtime_unavailable"
+    );
+}
+
+#[test]
+fn prepared_update_propagates_api3_aero_storage_failure() {
+    use crate::services::{
+        modules::{Modules, Startup, V3Host},
+        observation::diagnostics::Diagnostics,
+    };
+    use sha2::{Digest, Sha256};
+    use std::{fs, sync::Arc};
+
+    let dir = fixture_dir().unwrap();
+    let state = dir.path().join("state");
+    let modules = state.join("modules");
+    fs::create_dir_all(&modules).unwrap();
+    let vault = emp_state::VaultStore::from_sources(None, &state.join("master.key")).unwrap();
+    let binary = std::env::current_exe().unwrap();
+    let worker = format!(
+        "#!/bin/sh\nEMP_TEST_AERO_ACTIVATION_IO=1 {}=aero-activation exec '{}' --exact tests::module_process_contract::module_fixture --nocapture 3>&1 1>&2\n",
+        super::CHILD_MODE,
+        binary.display(),
+    );
+    let digest = format!("{:x}", Sha256::digest(worker.as_bytes()));
+    emp_test_support::write_executable(&modules.join(format!("aero-{digest}")), &worker);
+    fs::write(
+        modules.join("modules.json"),
+        json!({"aero":{"enabled":true,"versions":{},
+        "by_host_api":{"3":{"artifact":{"digest":digest,"version":"3.1.0"}}}}})
+        .to_string(),
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let host = V3Host::new(
+        runtime.handle().clone(),
+        0,
+        1.try_into().unwrap(),
+        32,
+        Arc::new(Diagnostics::new(&state)),
+    );
+    let modules = Modules::open(modules)
+        .activate(
+            Startup::PreparedUpdate,
+            &json!({}),
+            crate::modules::GatewayClientsHandle::open(state.join("gateway-clients.json"), &vault),
+            Some(host),
+        )
+        .unwrap();
+    assert_eq!(
+        modules
+            .recover(Startup::PreparedUpdate)
+            .unwrap_err()
+            .to_string(),
+        "aero_runtime_unavailable"
+    );
+}
+
+#[test]
+fn team_login_proves_the_key_when_only_gateway_ciphertext_is_damaged() {
+    let dir = fixture_dir().unwrap();
+    seed_team_profile(dir.path(), json!({}));
+    install_worker_fixture(dir.path(), emp_modules::Module::Gateway, "panel", "exit 0");
+    let clients = dir.path().join("state/gateway-clients.json");
+    let mut damaged = emp_state::vault::VAULT_MAGIC.to_vec();
+    damaged.extend_from_slice(b"broken");
+    std::fs::write(&clients, &damaged).unwrap();
+    with_runtime_fixture(dir, async |server, _| {
+        let status =
+            json_body(&assert_wire(server.local_addr(), &status_request(server), false, 200).await);
+        assert_eq!(row(&status, "gateway")["error"], "invalid_gateway_clients");
+        assert!(crate::modules::legacy_policy(&server.state).team_state_available());
+        assert_eq!(std::fs::read(clients).unwrap(), damaged);
+    });
+}
+
+#[test]
+fn explicit_team_uninstall_clears_a_damaged_profile_and_install_record() {
+    let dir = fixture_dir().unwrap();
+    install_worker_fixture(dir.path(), emp_modules::Module::Team, "panel", "exit 0");
+    let profile = dir.path().join("state/team-profile.json");
+    std::fs::write(&profile, b"invalid Team profile").unwrap();
+    with_runtime_fixture(dir, async |server, root| {
+        let disabled = change_module(server, "team", "disable", 200).await;
+        assert_eq!(row(&disabled, "team")["enabled"], false);
+        assert!(profile.exists());
+        let uninstalled = change_module(server, "team", "uninstall", 200).await;
+        assert!(row(&uninstalled, "team")["installed_version"].is_null());
+        assert!(!profile.exists());
+        let settings: Value = serde_json::from_slice(
+            &std::fs::read(root.join("state/modules/modules.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(settings.get("team").is_none());
+    });
+}
+
+#[test]
 fn damaged_gateway_ciphertext_requires_a_decryptable_second_credential() {
     use crate::{error::AppError, startup_recovery::open_vault};
     use emp_state::{FilesystemError, VaultStore};
@@ -2998,4 +3177,69 @@ fn generation_timeout_restores_admission_until_a_new_drain() {
     drain.wait(Instant::now()).unwrap();
     drain.finish();
     assert!(admission.acquire().is_none());
+}
+
+#[test]
+fn api2_stderr_reader_joins_with_an_inherited_writer_still_open() {
+    use crate::modules::process::capture_stderr;
+    use emp_modules::peer::ProcessDiagnostics;
+    use emp_modules::{Module, legacy_v2::host::Worker};
+    use std::{
+        io::{self, Read},
+        net::TcpListener,
+        process::Command,
+        sync::mpsc,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut holders = Vec::new();
+    for generation in 0..3 {
+        let (events, received) = mpsc::channel();
+        let log = ProcessDiagnostics::new("decision", generation, move |event, fields| {
+            events.send((event, fields.clone())).unwrap();
+        });
+        let binary = std::env::current_exe().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", r#"
+            "$1" --exact tests::module_process_contract::module_fixture --nocapture </dev/null >/dev/null &
+            printf '%s\n' '{"module":"decision","version":"1.0.0","module_version":"1.0.0","protocol":1,"host_api":2}'
+            read -r request
+            printf '%s\n' '{"value":"panel"}'
+            read -r request
+            printf '%s\n' 'API2 final diagnostic' >&2
+        "#, "sh"]).arg(binary)
+            .env(super::CHILD_MODE, "stderr-holder")
+            .env(super::SIDEBAND, address.to_string());
+        let mut worker =
+            Worker::open(command, Module::Decision, Some(log), capture_stderr, true).unwrap();
+        let deadline = emp_test_support::Deadline::after(test_timeout(Duration::from_secs(5)));
+        let mut socket = None;
+        crate::tests::wait_for(&deadline, || match listener.accept() {
+            Ok((accepted, _)) => {
+                socket = Some(accepted);
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+            Err(error) => panic!("{error}"),
+        });
+        let mut holder = deadline.io(socket.unwrap());
+        let mut ready = [0];
+        holder.read_exact(&mut ready).unwrap();
+        assert_eq!(ready, [b'h']);
+        assert!(worker.retire("protocol_upgrade", true).unwrap().success());
+        let records: Vec<_> = received.try_iter().collect();
+        assert!(
+            records.iter().any(|(event, fields)| {
+                *event == "module_stderr_summary" && fields["lines"].as_u64().unwrap() >= 1
+            }),
+            "stderr reader did not finish while the descendant held the pipe"
+        );
+        assert!(records.iter().all(|(event, _)| *event != "module_stderr"));
+        holders.push(holder);
+    }
+    for mut holder in holders {
+        holder.write_all(b"x").unwrap();
+    }
 }

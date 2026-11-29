@@ -18,12 +18,20 @@ const CHUNKS: usize = 64;
 pub(super) fn child(mut output: impl Write, close: &str) {
     let mut input = BufReader::new(io::stdin());
     let initialize = read_request(&mut input, "module.initialize");
-    writeln!(io::stderr(), "startup diagnostic").unwrap();
-    write_initialize(&mut output, &initialize, MANIFEST);
+    if close == "undeclared" {
+        writeln!(io::stderr(), "startup diagnostic").unwrap();
+        write_initialize(&mut output, &initialize, MANIFEST);
+        return;
+    }
+    let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    manifest["capabilities"] = json!({"diagnostics":1});
+    write_initialize(&mut output, &initialize, &manifest.to_string());
     let gate = sideband();
     let flood = std::thread::spawn(move || {
         let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
         let mut side = deadline.io(&gate);
+        side.read_exact(&mut [0]).unwrap();
+        writeln!(io::stderr(), "startup diagnostic").unwrap();
         side.read_exact(&mut [0]).unwrap();
         let chunk = [b'x'; CHUNK];
         for index in 0..CHUNKS {
@@ -54,14 +62,9 @@ fn stderr_flood_keeps_control_responsive_and_records_eof_and_bad_frames() {
         let diagnostics = server.state.backend.diagnostics.clone();
         for (generation, close, reason) in [(17, "broken", "invalid_frame"), (18, "normal", "eof")]
         {
+            let (consumed, startup) = mpsc::channel();
             let (entered, gated) = mpsc::channel();
             let (release, released) = mpsc::channel::<()>();
-            diagnostics
-                .journal
-                .gate_next_event("module_stderr", move || {
-                    entered.send(()).unwrap();
-                    let _ = released.recv();
-                });
             let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
                 .await
                 .unwrap();
@@ -70,7 +73,10 @@ fn stderr_flood_keeps_control_responsive_and_records_eof_and_bad_frames() {
             let journal = diagnostics.clone();
             let log =
                 ProcessDiagnostics::new("fixture-module", generation, move |event, fields| {
-                    journal.journal.event("warning", event, fields)
+                    journal.journal.event("warning", event, fields);
+                    if event == "module_stderr" && fields["message"] == "startup diagnostic" {
+                        consumed.send(()).unwrap();
+                    }
                 });
             let (process, _) = ModuleProcess::start_observed(
                 command,
@@ -82,13 +88,20 @@ fn stderr_flood_keeps_control_responsive_and_records_eof_and_bad_frames() {
             )
             .await
             .unwrap();
-            log.phase("active");
-            gated.recv_timeout(budget()).unwrap();
             let (mut gate, _) = tokio::time::timeout(budget(), listener.accept())
                 .await
                 .unwrap()
                 .unwrap();
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            gate.write_all(b"p").await.unwrap();
+            startup.recv_timeout(budget()).unwrap();
+            log.phase("active");
+            diagnostics
+                .journal
+                .gate_next_event("module_stderr", move || {
+                    entered.send(()).unwrap();
+                    let _ = released.recv();
+                });
             gate.write_all(b"s").await.unwrap();
             assert_eq!(
                 tokio::time::timeout(budget(), gate.read_u8())
@@ -97,6 +110,7 @@ fn stderr_flood_keeps_control_responsive_and_records_eof_and_bad_frames() {
                     .unwrap(),
                 b'r'
             );
+            gated.recv_timeout(budget()).unwrap();
             let peer = process.connection();
             assert_eq!(
                 peer.call(
@@ -144,9 +158,10 @@ fn stderr_flood_keeps_control_responsive_and_records_eof_and_bad_frames() {
             assert!(
                 records
                     .iter()
-                    .any(|event| event["event"] == "module_stderr_dropped"
-                        && event["fields"]["bytes"].as_u64().unwrap()
-                            >= ((CHUNK - 2048) * CHUNKS) as u64)
+                    .filter(|event| event["event"] == "module_stderr_dropped")
+                    .map(|event| event["fields"]["bytes"].as_u64().unwrap())
+                    .sum::<u64>()
+                    >= ((CHUNK - 2048) * CHUNKS) as u64
             );
             assert!(
                 records
@@ -168,5 +183,45 @@ fn stderr_flood_keeps_control_responsive_and_records_eof_and_bad_frames() {
                 assert!(!contents.contains(forbidden));
             }
         }
+    });
+}
+
+#[test]
+fn undeclared_api3_stderr_is_counted_without_recording_text() {
+    super::registry::with_registry_server(async |server, root| {
+        let journal = server.state.backend.diagnostics.clone();
+        let log = ProcessDiagnostics::new("fixture-module", 19, move |event, fields| {
+            journal.journal.event("warning", event, fields);
+        });
+        let (process, _) = ModuleProcess::start_observed(
+            fixture("diagnostics-undeclared"),
+            root,
+            Handlers::default(),
+            budget(),
+            None,
+            log,
+        )
+        .await
+        .unwrap();
+        process.stop().await.unwrap();
+        let events = crate::tests::internal_events_contract::flushed_journal(root, &server.state);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "module_stderr_summary"
+                    && event["fields"]["generation"] == 19
+                    && event["fields"]["lines"].as_u64().unwrap() >= 1)
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event["fields"]["generation"] != 19
+                    || event["event"] != "module_stderr")
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.to_string().contains("startup diagnostic"))
+        );
     });
 }

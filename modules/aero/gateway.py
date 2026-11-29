@@ -8,6 +8,7 @@ import secrets
 import select
 import socket
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -224,8 +225,8 @@ def configure_worker_diagnostics():
 
 
 class StoreUnavailable(Exception):
-    def __init__(self, error):
-        self.corrupt = type(error) is sqlite3.DatabaseError
+    def __init__(self, corrupt):
+        self.corrupt = corrupt
 
 
 class Store:
@@ -236,17 +237,25 @@ class Store:
         self.locks = {}
         if deferred:
             try:
-                self.path.stat()
+                metadata = self.path.stat()
             except FileNotFoundError:
                 return
             except OSError as error:
-                raise StoreUnavailable(error) from error
+                raise StoreUnavailable(False) from error
+            if not stat.S_ISREG(metadata.st_mode):
+                raise StoreUnavailable(False)
             try:
-                uri = self.path.absolute().as_uri() + "?immutable=1"
+                uri = self.path.absolute().as_uri() + "?mode=ro&immutable=1"
                 with closing(sqlite3.connect(uri, uri=True)) as db:
-                    db.execute("PRAGMA schema_version").fetchone()
+                    (columns,) = db.execute(
+                        "SELECT count(*) FROM pragma_table_info('sessions') "
+                        "WHERE name IN ('id', 'state') AND EXISTS "
+                        "(SELECT 1 FROM sqlite_master WHERE name = 'sessions' AND type = 'table')"
+                    ).fetchone()
             except sqlite3.Error as error:
-                raise StoreUnavailable(error) from error
+                raise StoreUnavailable(type(error) is sqlite3.DatabaseError) from error
+            if columns != 2:
+                raise StoreUnavailable(True)
         else:
             self.open()
 

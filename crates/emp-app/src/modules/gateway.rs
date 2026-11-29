@@ -18,6 +18,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+const DEVICE_KEY_PREFIX: &str = "emp-client-";
+const DEVICE_KEY_BYTES: usize = 32;
+
 pub(super) fn probe(peer: &PeerHandle) -> Result<(), CallError> {
     planner::probe(
         peer,
@@ -188,6 +191,12 @@ impl GatewayClientsHandle {
     /// Core-held ownership: a registered device key never leaves EMP, whatever
     /// the module answers. A poisoned table counts as holding the key.
     pub(crate) fn holds(&self, key: &str) -> bool {
+        if self.load_error.is_some() {
+            return key.strip_prefix(DEVICE_KEY_PREFIX).is_some_and(|suffix| {
+                suffix.len() == 2 * DEVICE_KEY_BYTES
+                    && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
+        }
         let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
         self.clients.lock().map_or(true, |clients| {
             clients.iter().any(|client| client.digest == digest)
@@ -284,8 +293,8 @@ impl GatewayClientsHandle {
                 updated.len() - 1
             };
             let key = format!(
-                "emp-client-{}",
-                crate::util::random_hex(32).map_err(io::Error::other)?
+                "{DEVICE_KEY_PREFIX}{}",
+                crate::util::random_hex(DEVICE_KEY_BYTES).map_err(io::Error::other)?
             );
             let client = updated
                 .get_mut(index)

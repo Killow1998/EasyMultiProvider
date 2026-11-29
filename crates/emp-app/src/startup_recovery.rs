@@ -8,9 +8,51 @@ pub(crate) use crate::server::recovery::run;
 use emp_state::{FilesystemError, VaultStore};
 use serde_json::Value;
 use std::{
-    io::Read,
+    fs::OpenOptions,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
+
+fn encrypted(path: &Path) -> io::Result<bool> {
+    use emp_state::vault::VAULT_MAGIC;
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    };
+    #[cfg(unix)]
+    let reparse = false;
+    if !metadata.is_file() || reparse {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    let mut magic = [0; VAULT_MAGIC.len()];
+    match file.read_exact(&mut magic) {
+        Ok(()) => Ok(magic == VAULT_MAGIC),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
 
 pub(crate) fn external_key() -> bool {
     [
@@ -46,13 +88,9 @@ pub(crate) fn open_vault(
 ) -> Result<VaultStore, AppError> {
     let paths = credential_paths(config);
     let clients = state_root.join("gateway-clients.json");
-    let encrypted = |path: &Path| {
-        let mut magic = [0; emp_state::vault::VAULT_MAGIC.len()];
-        std::fs::File::open(path)
-            .and_then(|mut file| file.read_exact(&mut magic))
-            .is_ok_and(|()| magic == emp_state::vault::VAULT_MAGIC)
-    };
-    let encrypted_clients = encrypted(&clients);
+    let team = state_root.join("team-profile.json");
+    let encrypted_clients = encrypted(&clients)?;
+    let encrypted_team = matches!(encrypted(&team), Ok(true));
     let key = state_root.join("master.key");
     let inline_key = external
         && std::env::var_os(emp_state::filesystem::MASTER_KEY_ENV)
@@ -67,9 +105,7 @@ pub(crate) fn open_vault(
         key.clone()
     };
     if !inline_key
-        && (!paths.is_empty()
-            || encrypted_clients
-            || encrypted(&state_root.join("team-profile.json")))
+        && (!paths.is_empty() || encrypted_clients || encrypted_team)
         && !emp_state::config::resolve_user_path(&source).try_exists()?
     {
         return Err(AppError::CredentialKeyMissing);
@@ -88,7 +124,8 @@ pub(crate) fn open_vault(
                 mismatch |= error == FilesystemError::CredentialDecryptFailed;
                 false
             }
-        });
+        })
+        || encrypted_team && vault.read_encrypted_bytes(&team).is_ok();
     if !verified && mismatch {
         return Err(FilesystemError::CredentialDecryptFailed.into());
     }

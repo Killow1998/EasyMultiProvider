@@ -2765,3 +2765,27 @@ fn api2_frontend_budget_leases_the_writer_through_its_ack() {
         },
     );
 }
+
+#[test]
+fn team_enable_rejects_history_damaged_after_core_start() {
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    install_candidate(root, false, "team-api3");
+    let installs = root.join("state/modules/modules.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&installs).unwrap()).unwrap();
+    saved["team"]["enabled"] = json!(false);
+    fs::write(&installs, saved.to_string()).unwrap();
+    let history = root.join("state/team-budget-notices.json");
+    super::with_runtime_fixture(dir, async |server, _| {
+        let damaged = b"{broken history";
+        fs::write(&history, damaged).unwrap();
+        let failed = super::change_module(server, "team", "enable", 409).await;
+        assert_eq!(
+            failed["error"]["code"],
+            "workspace_local_storage_unavailable"
+        );
+        assert!(server.state.backend.modules.registry.get("team").is_none());
+        assert_eq!(fs::read(&installs).unwrap(), saved.to_string().as_bytes());
+        assert_eq!(fs::read(&history).unwrap(), damaged);
+    });
+}

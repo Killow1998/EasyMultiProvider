@@ -57,6 +57,13 @@ fn module_fixture() {
     let Ok(mode) = std::env::var(CHILD_MODE) else {
         return;
     };
+    if mode == "stderr-holder" {
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(10)));
+        let mut gate = deadline.io(sideband());
+        gate.write_all(b"h").unwrap();
+        gate.read_exact(&mut [0]).unwrap();
+        return;
+    }
     if mode == "escaped" {
         rustix::process::setsid().unwrap();
         let socket = sideband();

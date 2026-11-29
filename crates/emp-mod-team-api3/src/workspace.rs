@@ -33,7 +33,6 @@ pub(super) struct Client {
     reports: Reports,
     pub(super) commands: Mutex<()>,
     pub(super) announcement: Mutex<Option<tokio::task::AbortHandle>>,
-    pub(super) notice_path: std::sync::OnceLock<std::path::PathBuf>,
     notices: std::sync::OnceLock<Notices>,
     active: AtomicBool,
     operations: RwLock<()>,
@@ -231,7 +230,6 @@ impl Client {
             reports: Reports::default(),
             commands: Mutex::default(),
             announcement: Mutex::default(),
-            notice_path: Default::default(),
             notices: Default::default(),
             active: AtomicBool::new(false),
             operations: RwLock::default(),
@@ -240,8 +238,7 @@ impl Client {
     }
 
     pub(super) fn notices(&self) -> Option<&Notices> {
-        let path = self.notice_path.get()?;
-        Some(self.notices.get_or_init(|| Notices::open(path.clone())))
+        self.notices.get()
     }
 
     pub(super) fn enter(&self) -> Option<RwLockReadGuard<'_, ()>> {
@@ -252,7 +249,10 @@ impl Client {
         self.active.load(Ordering::Acquire).then_some(permit)
     }
 
-    pub(super) fn activate(self: &Arc<Self>, peer: PeerHandle) -> io::Result<()> {
+    pub(super) fn activate(self: &Arc<Self>, peer: PeerHandle, notices: Notices) -> io::Result<()> {
+        self.notices
+            .set(notices)
+            .map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "Team already activated"))?;
         self.active.store(true, Ordering::Release);
         let client = self.clone();
         if let Err(error) = std::thread::Builder::new()
@@ -274,13 +274,16 @@ impl Client {
 
     fn background(&self, connection: &PeerHandle) {
         let mut next_budget = Instant::now();
+        let mut migrate_notices = true;
         self.runtime.block_on(self.ready.notified());
         loop {
             let Some(permit) = self.enter() else { return };
             if let Ok(operation) =
                 Host::begin(connection, OperationClaim::Callback(CallbackScope::Usage))
             {
-                let _ = self.notices();
+                if std::mem::take(&mut migrate_notices) {
+                    self.notices.get().expect("activated Team").migrate();
+                }
                 let peer = &operation;
                 let cancel = CancellationToken::default();
                 if let Ok(profile) = profile(peer)

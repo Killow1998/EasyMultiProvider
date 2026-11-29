@@ -7,7 +7,7 @@ use axum::http::HeaderValue;
 use emp_modules::{
     handshake::{AERO_ID, INITIALIZE, Initialize, Initialized},
     manifest::{Contribution, HOST_API_V3, ManifestError, ModuleManifest},
-    peer::{CallError, Handlers, Peer, PeerHandle, ProcessDiagnostics, Side},
+    peer::{CallError, Handlers, Peer, PeerHandle, ProcessDiagnostics, Side, StderrCapture},
 };
 use std::{
     fmt, io,
@@ -25,6 +25,98 @@ use tokio::sync::{oneshot, watch};
 use crate::process_tree::pipes::{Reader, Writer, interruptible};
 #[cfg(windows)]
 use std::io::{PipeReader as Reader, PipeWriter as Writer};
+
+pub(crate) fn capture_stderr(
+    log: &ProcessDiagnostics,
+    command: &mut Command,
+) -> io::Result<StderrCapture> {
+    let (reader, writer) = io::pipe()?;
+    command.stderr(writer);
+    #[cfg(unix)]
+    {
+        let (_, unused) = io::pipe()?;
+        let (reader, _, stop) = interruptible(reader, unused)?;
+        Ok(StderrCapture::new(
+            move || drop(stop),
+            log.capture_reader(reader)?,
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let reader = log.capture_reader(StderrPipe {
+            reader,
+            stopped,
+            drain: None,
+        })?;
+        let thread = reader.thread().clone();
+        Ok(StderrCapture::new(
+            move || {
+                stop.store(true, Ordering::Release);
+                thread.unpark();
+            },
+            reader,
+        ))
+    }
+}
+
+#[cfg(windows)]
+struct StderrPipe {
+    reader: Reader,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    drain: Option<usize>,
+}
+
+#[cfg(windows)]
+impl io::Read for StderrPipe {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        use std::{os::windows::io::AsRawHandle, ptr::null_mut, sync::atomic::Ordering};
+        use windows_sys::Win32::{Foundation::ERROR_BROKEN_PIPE, System::Pipes::PeekNamedPipe};
+        while !buffer.is_empty() {
+            let stopping = self.stopped.load(Ordering::Acquire);
+            let mut available = 0;
+            // SAFETY: The reader owns the pipe handle and available is a writable DWORD.
+            if unsafe {
+                PeekNamedPipe(
+                    self.reader.as_raw_handle(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    &mut available,
+                    null_mut(),
+                )
+            } == 0
+            {
+                let error = io::Error::last_os_error();
+                return if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                    Ok(0)
+                } else {
+                    Err(error)
+                };
+            }
+            if stopping {
+                let remaining = self.drain.get_or_insert(available as usize);
+                if *remaining == 0 {
+                    return Ok(0);
+                }
+                available = available.min(*remaining as u32);
+            }
+            let size = buffer.len().min(available as usize);
+            if size == 0 {
+                thread::park_timeout(Duration::from_millis(20));
+                continue;
+            }
+            let count = self.reader.read(&mut buffer[..size])?;
+            if let Some(remaining) = &mut self.drain {
+                *remaining -= count;
+            }
+            return Ok(count);
+        }
+        Ok(0)
+    }
+}
 
 pub struct ModuleProcess {
     connection: PeerHandle,
@@ -202,7 +294,7 @@ impl ModuleProcess {
             (callbacks, Some(diagnostics.clone())),
         )
         .await
-        .inspect_err(|_| diagnostics.identified(None))
+        .inspect_err(|_| diagnostics.identified(None, false))
     }
 
     pub(crate) async fn start_with_connector(
@@ -233,23 +325,9 @@ impl ModuleProcess {
         let (module_stdin, writer) = io::pipe().map_err(StartError::Host)?;
         let (reader, module_stdout) = io::pipe().map_err(StartError::Host)?;
         command.stderr(Stdio::null());
-        #[cfg(unix)]
-        let (close_stderr, stderr_reader) = diagnostics
-            .as_ref()
-            .map(|log| -> io::Result<_> {
-                let (reader, stderr) = io::pipe()?;
-                let (reader, _, close) = interruptible(reader, writer.try_clone()?)?;
-                let stderr_reader = log.capture_reader(reader)?;
-                command.stderr(stderr);
-                Ok((close, stderr_reader))
-            })
-            .transpose()
-            .map_err(StartError::Host)?
-            .unzip();
-        #[cfg(windows)]
         let stderr_reader = diagnostics
             .as_ref()
-            .map(|log| log.capture(&mut command))
+            .map(|log| capture_stderr(log, &mut command))
             .transpose()
             .map_err(StartError::Host)?;
         #[cfg(unix)]
@@ -343,12 +421,10 @@ impl ModuleProcess {
                     .tree
                     .wait_with_group_stop(&mut child, || monitored.invalidate());
                 #[cfg(unix)]
-                drop((close_pipes, close_stderr));
+                drop(close_pipes);
                 process_exited();
                 let joined = peer.join();
-                if let Some(stderr_reader) = stderr_reader {
-                    let _ = stderr_reader.join();
-                }
+                drop(stderr_reader);
                 if let Some(log) = &monitored_diagnostics {
                     log.exited(&status);
                 }
@@ -367,12 +443,15 @@ impl ModuleProcess {
             let value = connection
                 .call(INITIALIZE, params, timeout)
                 .map_err(StartError::Handshake)?;
-            let Initialized {
-                manifest,
-                data_port,
-            } = Initialized::from_runtime_probe(value).map_err(StartError::InvalidManifest)?;
+            let (
+                Initialized {
+                    manifest,
+                    data_port,
+                },
+                stderr_text,
+            ) = Initialized::from_runtime_probe(value).map_err(StartError::InvalidManifest)?;
             let manifest = ValidatedManifest::validate(manifest).map_err(StartError::Manifest)?;
-            Ok((manifest, data_port))
+            Ok((manifest, data_port, stderr_text))
         })
         .await
         .map_err(|error| StartError::Host(io::Error::other(error)))
@@ -382,11 +461,14 @@ impl ModuleProcess {
                 result
                     .as_ref()
                     .ok()
-                    .map(|(manifest, _)| manifest.module_version.as_str()),
+                    .map(|(manifest, _, _)| manifest.module_version.as_str()),
+                result
+                    .as_ref()
+                    .is_ok_and(|(_, _, stderr_text)| *stderr_text),
             );
         }
         match result {
-            Ok((manifest, data_port)) => {
+            Ok((manifest, data_port, _)) => {
                 process.data_endpoint = data_port.map(|port| DataEndpoint {
                     port,
                     authorization,

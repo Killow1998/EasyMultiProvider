@@ -13,6 +13,7 @@ pub const OPERATION_HEADER: &str = "x-emp-operation";
 pub const LIFECYCLE: &str = "lifecycle";
 pub const TEAM_OPERATIONS: &str = "team_operations";
 pub const TEAM_NOTICE: &str = "team_notice";
+pub const DIAGNOSTICS: &str = "diagnostics";
 
 fn required_capabilities(id: &str) -> &'static [(&'static str, u16)] {
     match id {
@@ -48,14 +49,14 @@ impl Initialized {
         initialized
     }
 
-    pub fn from_runtime_probe(value: Value) -> Result<Self, serde_json::Error> {
+    pub fn from_runtime_probe(value: Value) -> Result<(Self, bool), serde_json::Error> {
         Self::decode(value, true)
     }
 
     fn decode<'de, D: Deserializer<'de>>(
         deserializer: D,
         runtime_probe: bool,
-    ) -> Result<Self, D::Error> {
+    ) -> Result<(Self, bool), D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
@@ -90,15 +91,18 @@ impl Initialized {
                 )));
             }
         }
-        Ok(Self {
-            manifest,
-            data_port,
-        })
+        Ok((
+            Self {
+                manifest,
+                data_port,
+            },
+            capabilities.get(DIAGNOSTICS) == Some(&1),
+        ))
     }
 }
 
 impl<'de> Deserialize<'de> for Initialized {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::decode(deserializer, false)
+        Self::decode(deserializer, false).map(|(initialized, _)| initialized)
     }
 }

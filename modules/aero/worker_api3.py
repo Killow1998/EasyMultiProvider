@@ -4,7 +4,7 @@ import threading
 from pathlib import Path
 
 from gateway import StoreUnavailable, configure_worker_diagnostics, create_server
-from peer import Peer, RpcError
+from peer import FrameError, Peer, RpcError
 from profiles import project, settings_normalize
 from settings import ROOT
 
@@ -42,7 +42,7 @@ class Runtime:
                     "id": "aero",
                     "module_version": VERSION,
                     "host_api": {"major": 3, "min_minor": 0},
-                    "capabilities": {"lifecycle": 1},
+                    "capabilities": {"lifecycle": 1, "diagnostics": 1},
                     "contributions": [
                         {
                             "type": "inference_backend",
@@ -125,6 +125,8 @@ def main():
     })
     try:
         peer.run(io.BufferedReader(io.FileIO(0, "rb", closefd=False)), io.FileIO(1, "wb", closefd=False))
+    except FrameError as error:
+        raise SystemExit(str(error)) from None
     finally:
         runtime.close()
 

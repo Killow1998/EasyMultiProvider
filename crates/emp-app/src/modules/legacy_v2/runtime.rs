@@ -1,6 +1,9 @@
 use super::aero::Endpoint;
 use crate::{
-    modules::registry::{Admission, GenerationLease, Runtime},
+    modules::{
+        process::capture_stderr,
+        registry::{Admission, GenerationLease, Runtime},
+    },
     services::modules::{Artifact, Modules},
 };
 use emp_modules::{
@@ -29,9 +32,18 @@ pub(crate) struct ActiveWorker {
 }
 
 impl ActiveWorker {
-    pub(crate) fn retire(&self, reason: &'static str, handoff: bool) -> std::io::Result<()> {
-        let worker = self.process.lock().unwrap().take();
-        worker.map_or(Ok(()), |mut worker| worker.retire(reason, handoff))
+    pub(crate) fn retire(
+        &self,
+        reason: &'static str,
+        handoff: bool,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let mut worker = self
+            .process
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| std::io::Error::other("module exit unavailable"))?;
+        worker.retire(reason, handoff)
     }
 
     pub(crate) fn published(&self) {
@@ -99,28 +111,42 @@ impl LegacyRuntime {
     pub(crate) fn validate_aero_state(&self, directory: &Path) -> std::io::Result<()> {
         use std::{fs, io};
         let path = directory.join("sessions.sqlite3");
-        match fs::metadata(&path) {
+        let metadata = match fs::metadata(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             result => result?,
         };
+        if !metadata.is_file() {
+            return Err(io::Error::other("Aero database is not a file"));
+        }
         let mut uri = url::Url::from_file_path(std::path::absolute(path)?)
             .map_err(|()| io::Error::from(io::ErrorKind::InvalidInput))?;
         uri.set_query(Some("immutable=1"));
-        let db = rusqlite::Connection::open_with_flags(
+        let columns = rusqlite::Connection::open_with_flags(
             uri.as_str(),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
         )
-        .map_err(io::Error::other)?;
-        db.pragma_query_value(None, "schema_version", |_| Ok(()))
-            .map_err(|error| {
-                let kind = match error.sqlite_error_code() {
-                    Some(
-                        rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase,
-                    ) => io::ErrorKind::InvalidData,
-                    _ => io::ErrorKind::Other,
-                };
-                io::Error::new(kind, error)
-            })
+        .and_then(|db| {
+            db.query_row(
+                "SELECT count(*) FROM pragma_table_info('sessions') \
+                 WHERE name IN ('id', 'state') AND EXISTS \
+                 (SELECT 1 FROM sqlite_master WHERE name = 'sessions' AND type = 'table')",
+                [],
+                |row| row.get::<_, u32>(0),
+            )
+        })
+        .map_err(|error| {
+            let kind = match error.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) => {
+                    io::ErrorKind::InvalidData
+                }
+                _ => io::ErrorKind::Other,
+            };
+            io::Error::new(kind, error)
+        })?;
+        if columns != 2 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
     }
 
     fn start(
@@ -129,7 +155,13 @@ impl LegacyRuntime {
         digest: &str,
         diagnostics: Option<ProcessDiagnostics>,
     ) -> Result<Arc<ActiveWorker>, &'static str> {
-        let worker = Worker::open(Self::command(path), self.0, diagnostics.clone(), true)?;
+        let worker = Worker::open(
+            Self::command(path),
+            self.0,
+            diagnostics.clone(),
+            capture_stderr,
+            true,
+        )?;
         Ok(Arc::new(ActiveWorker {
             admission: Arc::default(),
             artifact: Artifact {
@@ -185,7 +217,13 @@ impl LegacyRuntime {
         path: &Path,
         diagnostics: Option<ProcessDiagnostics>,
     ) -> Result<String, &'static str> {
-        let mut worker = Worker::open(Self::command(path), self.0, diagnostics, false)?;
+        let mut worker = Worker::open(
+            Self::command(path),
+            self.0,
+            diagnostics,
+            capture_stderr,
+            false,
+        )?;
         let version = worker.module_version.clone();
         let _ = worker.retire("probe_complete", false);
         Ok(version)
