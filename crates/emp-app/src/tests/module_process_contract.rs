@@ -22,6 +22,15 @@ mod diagnostics;
 mod hooks;
 mod registry;
 
+impl crate::services::modules::Modules {
+    pub(crate) fn recover(
+        &self,
+        startup: crate::services::modules::Startup,
+    ) -> Result<(), crate::error::AppError> {
+        self.recover_startup(startup, None, || Ok(())).map(drop)
+    }
+}
+
 const CHILD_MODE: &str = "EMP_TEST_API3_HANDSHAKE";
 const SIDEBAND: &str = "EMP_TEST_API3_SIDEBAND";
 const MANIFEST: &str = r#"{"id":"fixture-module","module_version":"1.0.0","host_api":{"major":3,"min_minor":0},"contributions":[]}"#;

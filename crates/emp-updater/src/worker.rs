@@ -299,37 +299,58 @@ pub fn run(plan_path: &Path) -> Result<u8> {
     }
     Ok(1)
 }
-pub fn mark_ready(version: &str, marker: Option<PathBuf>) -> Result<()> {
-    let Some(marker) = marker.filter(|value| !value.as_os_str().is_empty()) else {
-        return Ok(());
-    };
-    mark_ready_for_executable(version, marker, &std::env::current_exe()?)
-}
-fn mark_ready_for_executable(version: &str, marker: PathBuf, executable: &Path) -> Result<()> {
-    let (job, plan) = startup_plan(version, &marker, executable)?;
-    write(
-        &job.join("ready.json"),
-        &json!({"version":version,"nonce":plan.nonce}),
-    )?;
-    std::thread::Builder::new()
-        .name("emp-update-cleanup".into())
-        .spawn(move || {
-            for _ in 0..30 {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "成功更新目录按既有两秒间隔重试清理"
-                )]
-                std::thread::sleep(Duration::from_secs(2));
-                if job.join("success").is_file() && fs::remove_dir_all(&job).is_ok() {
-                    break;
-                }
-            }
-        })?;
-    Ok(())
+pub struct StartupPlan {
+    job: PathBuf,
+    pub plan: Plan,
 }
 
-pub fn validate_startup_marker(version: &str, marker: &Path) -> Result<bool> {
-    startup_plan(version, marker, &std::env::current_exe()?).map(|(_, plan)| plan.modules_prepared)
+impl StartupPlan {
+    pub fn open(version: &str, marker: &Path) -> Result<Self> {
+        let (job, plan) = startup_plan(version, marker, &std::env::current_exe()?)?;
+        Ok(Self { job, plan })
+    }
+
+    fn write_ready(&self) -> Result<()> {
+        write(
+            &self.job.join("ready.json"),
+            &json!({"version":self.plan.version,"nonce":self.plan.nonce}),
+        )
+    }
+
+    pub fn confirm(&self) -> Result<bool> {
+        self.write_ready()?;
+        let deadline = Instant::now() + UPDATE_READY_WAIT.get();
+        let success = self.job.join("success");
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let confirmed = success.is_file();
+            if remaining.is_zero() || confirmed {
+                return Ok(confirmed);
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "兼容旧 worker 的成功回执按既有两秒间隔观察"
+            )]
+            std::thread::sleep(remaining.min(Duration::from_secs(2)));
+        }
+    }
+
+    pub fn cleanup(self) {
+        let _ = std::thread::Builder::new()
+            .name("emp-update-cleanup".into())
+            .spawn(move || {
+                for _ in 0..30 {
+                    if fs::remove_dir_all(&self.job).is_ok() {
+                        break;
+                    }
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "保留更新任务目录的两秒清理重试间隔"
+                    )]
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            });
+    }
 }
 
 fn startup_plan(version: &str, ready: &Path, executable: &Path) -> Result<(PathBuf, Plan)> {
@@ -358,7 +379,7 @@ fn startup_plan(version: &str, ready: &Path, executable: &Path) -> Result<(PathB
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::mark_ready_for_executable;
+    use super::{StartupPlan, startup_plan};
 
     #[test]
     fn ready_marker_accepts_canonical_windows_job_and_installation_paths() {
@@ -379,7 +400,8 @@ mod windows_tests {
         });
         std::fs::write(job.join("plan.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
 
-        mark_ready_for_executable("0.12.0", marker.clone(), &target).unwrap();
+        let (job, plan) = startup_plan("0.12.0", &marker, &target).unwrap();
+        StartupPlan { job, plan }.write_ready().unwrap();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&std::fs::read(marker).unwrap()).unwrap(),
             serde_json::json!({"version":"0.12.0","nonce":"test-nonce"})

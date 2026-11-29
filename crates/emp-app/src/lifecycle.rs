@@ -125,6 +125,7 @@ fn run_started_server(
     open_browser: bool,
     markers: UpdateStartupMarkers,
 ) -> Result<(), AppError> {
+    let pending = server.state.lifecycle.updates().manager.startup_pending();
     let signals = {
         let _entered = server.state.backend.transport.runtime.enter();
         signals::ExitSignals::new(Arc::clone(&server.state))
@@ -137,21 +138,21 @@ fn run_started_server(
         }
     };
     let mut restore = shutdown::RestoreBeforeExit::new(Arc::clone(&server.state));
-    let prepared = (|| {
+    if !pending {
         crate::services::catalog::refresh_backend_routes(&server.state);
         server.reconcile_startup();
-        crate::services::usage::workers(&server.state, &mut server.workers)?;
-        Ok::<(), AppError>(())
-    })();
-    if let Err(error) = prepared {
+    }
+    if !pending
+        && let Err(error) = crate::services::usage::workers(&server.state, &mut server.workers)
+    {
         server.confirm_worker_startup_failure(
             &serde_json::json!({"stage":"background_workers", "error_class":"startup_error"}),
         );
         let _ = server.shutdown_with_handoff(false, || drop(signals));
         restore.disarm();
-        return Err(error);
+        return Err(error.into());
     }
-    let result = server.state.backend.transport.runtime.block_on(async {
+    let external_exit = server.state.backend.transport.runtime.block_on(async {
         let local_addr = server.local_addr;
         println!("EMP listening on http://{local_addr}");
         println!(
@@ -173,21 +174,18 @@ fn run_started_server(
         if open_browser && initial_launch && !crate::cli::desktop::open_browser(&bootstrap_url) {
             println!("Browser did not open automatically; use the URL above.");
         }
-        emp_updater::worker::mark_ready(crate::VERSION, markers.ready_path.clone())
-            .map_err(std::io::Error::other)?;
         if !(open_browser && crate::tray::wait(Arc::clone(&server.state))) {
             server.state.wait_for_shutdown().await;
         }
-        Ok::<bool, std::io::Error>(signals.external_exit())
+        signals.external_exit()
     });
-    let handoff = matches!(result, Ok(false))
-        && server.state.lifecycle.updates().snapshot().state == "installing";
+    let handoff = pending
+        || !external_exit && server.state.lifecycle.updates().snapshot().state == "installing";
     if handoff {
         restore.disarm();
     }
     let cleanup = server.shutdown_with_handoff(handoff, || drop(signals));
     restore.disarm();
-    result?;
     cleanup
 }
 

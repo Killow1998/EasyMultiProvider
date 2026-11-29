@@ -441,6 +441,9 @@ impl UpdateManager {
     }
 
     pub fn start(&self, operation: &str) -> Result<Snapshot> {
+        if operation == "install" && self.startup_pending() {
+            return Err(UpdateError("updating"));
+        }
         let _transition = self
             .0
             .start_transition

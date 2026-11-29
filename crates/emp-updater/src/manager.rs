@@ -53,6 +53,7 @@ struct Inner {
     diagnostic_path: Option<PathBuf>,
     snapshot: Mutex<Snapshot>,
     start_transition: Mutex<()>,
+    startup_pending: std::sync::atomic::AtomicBool,
     asset: Mutex<Option<Asset>>,
     release_cache: Mutex<Option<catalog::CachedRelease>>,
     executable: PathBuf,
@@ -225,6 +226,7 @@ impl UpdateManager {
             diagnostic_path,
             snapshot: Mutex::new(initial),
             start_transition: Mutex::new(()),
+            startup_pending: Default::default(),
             asset: Mutex::new(None),
             release_cache: Mutex::new(cached_release),
             executable,
@@ -255,6 +257,22 @@ impl UpdateManager {
         client_builder
             .build()
             .map_err(|_| UpdateError("update_failed"))
+    }
+
+    pub fn startup_pending(&self) -> bool {
+        self.0
+            .startup_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set_startup_pending(&self, pending: bool) {
+        self.0
+            .startup_pending
+            .store(pending, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn startup_confirmation_timed_out(&self) {
+        (self.0.observe)("update_confirmation_timeout", &serde_json::json!({}));
     }
 
     pub fn snapshot(&self) -> Snapshot {

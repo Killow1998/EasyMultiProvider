@@ -49,7 +49,7 @@ fn prepared_api2_startup_reports_the_missing_artifact_before_a_port_conflict() {
             },
             Arc::new(Diagnostics::new(&state)),
             Arc::clone(&owner),
-            |_| Ok(Startup::PreparedUpdate),
+            Startup::PreparedUpdate,
         )
     };
     assert_eq!(start().err().unwrap().to_string(), "module_not_installed");

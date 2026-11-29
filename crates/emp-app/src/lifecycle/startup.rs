@@ -270,47 +270,57 @@ impl ServerHandle {
             ..context
         };
         let enable_catalog_refresh_worker = context.enable_catalog_refresh_worker;
-        let (mut handle, listener, callbacks) = Self::start_recorded(
-            context,
-            Arc::clone(&diagnostics),
-            Arc::clone(&owner),
-            |markers| {
-                Ok(match &markers.ready_path {
-                    None => Startup::Normal,
-                    Some(marker)
-                        if emp_updater::worker::validate_startup_marker(crate::VERSION, marker)
-                            .map_err(std::io::Error::other)? =>
-                    {
-                        Startup::PreparedUpdate
-                    }
-                    Some(_) => Startup::BundledUpdate,
-                })
-            },
-        )
-        .inspect_err(|error| {
+        let record_failure = |error: &AppError| {
             diagnostics.journal.close_with_event_blocking(
                 "warning",
                 "startup_failure",
                 &startup_error_fields(error),
             );
-        })?;
-        let started = listener
-            .start(callbacks, Arc::clone(&handle.state))
-            .map_err(AppError::Io)
-            .and_then(|listener| {
-                handle.listener = Some(listener);
-                spawn_workers(&mut handle, enable_catalog_refresh_worker)
-            });
+        };
+        let receipt = context
+            .markers
+            .ready_path
+            .as_ref()
+            .map(|path| emp_updater::worker::StartupPlan::open(crate::VERSION, path))
+            .transpose()
+            .map_err(|error| AppError::Io(std::io::Error::other(error)))
+            .inspect_err(record_failure)?;
+        let startup = match receipt.as_ref().map(|receipt| &receipt.plan) {
+            None => Startup::Normal,
+            Some(plan) if plan.module_preparation.is_some() => Startup::PlannedUpdate,
+            Some(plan) if plan.modules_prepared => Startup::PreparedUpdate,
+            Some(_) => Startup::BundledUpdate,
+        };
+        let (mut handle, listener, callbacks) =
+            Self::start_recorded(context, Arc::clone(&diagnostics), owner, startup)
+                .inspect_err(record_failure)?;
+        let modules = Arc::clone(&handle.state.backend.modules);
+        let started = (|| {
+            let listen = || {
+                handle.listener = Some(listener.start(callbacks, Arc::clone(&handle.state))?);
+                diagnostics.journal.event(
+                    "info",
+                    "service_listening",
+                    &serde_json::json!({"port": handle.local_addr.port()}),
+                );
+                Ok(())
+            };
+            let manager = &handle.state.lifecycle.updates().manager;
+            if !modules.recover_startup(startup, receipt.as_ref(), listen)? {
+                manager.startup_confirmation_timed_out();
+                return Ok(());
+            }
+            if let Some(receipt) = receipt {
+                receipt.cleanup();
+                manager.set_startup_pending(false);
+            }
+            spawn_workers(&mut handle, enable_catalog_refresh_worker)
+        })();
         if let Err(error) = started {
             handle.confirm_worker_startup_failure(&startup_error_fields(&error));
             let _ = handle.shutdown();
             return Err(error);
         }
-        diagnostics.journal.event(
-            "info",
-            "service_listening",
-            &serde_json::json!({"port": handle.local_addr.port()}),
-        );
         Ok(handle)
     }
 
@@ -318,7 +328,7 @@ impl ServerHandle {
         context: StartupContext<'_>,
         diagnostics: Arc<Diagnostics>,
         service_owner: Arc<ServiceOwner>,
-        startup: impl FnOnce(&UpdateStartupMarkers) -> Result<Startup, AppError>,
+        update: Startup,
     ) -> Result<(Self, HttpListener, HttpListener), AppError> {
         let StartupContext {
             host,
@@ -338,7 +348,6 @@ impl ServerHandle {
         let session_path = web_session_path(config_path)?;
         let session =
             load_or_create_web_session(&session_path, now).map_err(AppError::WebSession)?;
-        let update = startup(&markers)?;
         let (backend, listener, callbacks, local_addr) = BackendState::open(
             config_path,
             codex_binary,
@@ -366,6 +375,7 @@ impl ServerHandle {
                             local_addr,
                             open_browser,
                             markers.rolled_back,
+                            update != Startup::Normal,
                             move || {
                                 if let Some(control) = control.upgrade() {
                                     control.stop(crate::server::ShutdownReason::Requested);
@@ -395,7 +405,6 @@ impl ServerHandle {
         });
         let registry = &state.backend.modules.registry;
         assert!(registry.host_state.set(Arc::downgrade(&state)).is_ok());
-        state.backend.modules.recover(update)?;
         let journal = &state.backend.diagnostics.journal;
         journal.event(
             "info",

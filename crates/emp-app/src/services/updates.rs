@@ -46,6 +46,7 @@ impl UpdateState {
         address: std::net::SocketAddr,
         open_browser: bool,
         installation_rolled_back: bool,
+        startup_pending: bool,
         handoff: impl Fn() -> UpdateResult<()> + Send + Sync + 'static,
         diagnostics: Arc<Diagnostics>,
         modules: Arc<super::modules::Modules>,
@@ -112,12 +113,13 @@ impl UpdateState {
                 }),
         )
         .expect("release update client configuration is valid");
+        manager.set_startup_pending(startup_pending);
         Self { manager, gate }
     }
 
     pub(crate) fn enter(&self) -> Option<RequestPermit> {
         let mut state = self.gate.state.lock().ok()?;
-        if state.draining {
+        if state.draining || self.manager.startup_pending() {
             return None;
         }
         state.active += 1;

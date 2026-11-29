@@ -65,7 +65,8 @@ impl Drop for RestoreBeforeExit {
 
 impl ServerHandle {
     pub fn shutdown(self) -> Result<(), AppError> {
-        self.shutdown_with_handoff(false, || {})
+        let preserve_integration = self.state.lifecycle.updates().manager.startup_pending();
+        self.shutdown_with_handoff(preserve_integration, || {})
     }
 
     pub(super) fn shutdown_with_handoff(

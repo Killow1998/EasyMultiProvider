@@ -88,12 +88,17 @@ impl StartError {
         }
     }
 
+    pub(super) fn code(&self) -> &'static str {
+        match self {
+            Self::Candidate(code) | Self::Storage(code) | Self::PrivateState(code) => code,
+            Self::Host(_) => "module_start_failed",
+        }
+    }
+
     pub(super) fn into_io(self) -> io::Error {
         match self {
-            Self::Candidate(error) | Self::Storage(error) | Self::PrivateState(error) => {
-                io::Error::other(error)
-            }
             Self::Host(error) => error,
+            error => io::Error::other(error.code()),
         }
     }
 }
@@ -221,10 +226,37 @@ impl V3Host {
 }
 
 impl PreparedV3<'_> {
+    pub(super) fn check_ready(&self, probe: &Probe<'_>) -> Result<(), StartError> {
+        match self.id {
+            AERO_ID => check_aero_state(&self.state_dir),
+            host::TEAM => self.activate_team(probe, self.active.as_ref().unwrap()),
+            _ => Ok(()),
+        }
+    }
+
+    fn activate_team(&self, probe: &Probe<'_>, active: &ActiveModule) -> Result<(), StartError> {
+        let registry = &probe.modules.registry;
+        let state = registry
+            .host_state
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .expect("ready Team host");
+        team_client::activate(&state, active, Duration::from_secs(5)).map_err(|error| match error {
+            CallError::Remote(error) if error.code == -32010 => {
+                StartError::PrivateState("workspace_local_storage_unavailable")
+            }
+            CallError::Remote(error) if error.code == -32011 => {
+                StartError::Storage("workspace_local_storage_unavailable")
+            }
+            _ => StartError::Candidate("incompatible_module"),
+        })
+    }
+
     pub(super) fn publish(
         mut self,
         probe: &Probe<'_>,
         rolled_back_from: Option<String>,
+        checked: bool,
     ) -> Result<(), StartError> {
         let registry = &probe.modules.registry;
         let id = probe.module.id();
@@ -232,7 +264,7 @@ impl PreparedV3<'_> {
         let deadline = Duration::from_secs(5);
         let incompatible = |_| StartError::Candidate("incompatible_module");
         let child = self.process.as_ref().unwrap();
-        if id == AERO_ID && !child.state_check {
+        if id == AERO_ID && !checked && !child.state_check {
             check_aero_state(&self.state_dir)?;
         }
         let diagnostics = child.diagnostics.as_ref().unwrap().clone();
@@ -260,21 +292,8 @@ impl PreparedV3<'_> {
                     _ => incompatible(error),
                 })?;
         }
-        if id == host::TEAM {
-            let state = registry
-                .host_state
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-                .expect("ready Team host");
-            team_client::activate(&state, &active, deadline).map_err(|error| match error {
-                CallError::Remote(error) if error.code == -32010 => {
-                    StartError::PrivateState("workspace_local_storage_unavailable")
-                }
-                CallError::Remote(error) if error.code == -32011 => {
-                    StartError::Storage("workspace_local_storage_unavailable")
-                }
-                _ => incompatible(error),
-            })?;
+        if id == host::TEAM && !checked {
+            self.activate_team(probe, &active)?;
         }
         let process = &mut self.process;
         let artifact = self.artifact.clone();

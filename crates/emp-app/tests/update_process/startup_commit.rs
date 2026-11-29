@@ -1,0 +1,549 @@
+use super::*;
+use crate::support::{Upstream, Workspace, http, modules::eventually, write_file};
+use emp_updater::worker::UPDATE_READY_WAIT;
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf};
+
+const DEVICE_KEY: &str =
+    "emp-client-0000000000000000000000000000000000000000000000000000000000000001";
+const API2_VERSION: &str = "0.10.8-beta";
+const TEAM_VERSION: &str = "0.1.12";
+const NONCE: &str = "startup-commit-fixture";
+
+#[test]
+fn candidate_process() {
+    let Ok(mode) = std::env::var("EMP_TEST_CONFIRM_MODULE") else {
+        return;
+    };
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/fd/3")
+        .unwrap();
+    let input = BufReader::new(std::io::stdin());
+    if mode == "team" {
+        return emp_mod_team_api3::run(input, output).unwrap();
+    }
+    writeln!(
+        output,
+        "{}",
+        json!({"module":mode,"version":API2_VERSION,
+        "module_version":API2_VERSION,"protocol":1,"host_api":2})
+    )
+    .unwrap();
+    for line in input.lines() {
+        let command: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let reply = if command["command"] == "read_panel" {
+            Ok(json!("fixture panel"))
+        } else {
+            match mode.as_str() {
+                "gateway" => emp_mod_gateway::handle(serde_json::from_value(command).unwrap()),
+                "aggregate" => emp_mod_aggregate::handle(serde_json::from_value(command).unwrap()),
+                _ => panic!("unexpected fixture candidate {mode}"),
+            }
+        };
+        match reply {
+            Ok(value) => write!(output, "{}", json!({"value":value,"error":null})),
+            Err(error) => write!(output, "{}", json!({"value":null,"error":error})),
+        }
+        .unwrap();
+        writeln!(output).unwrap();
+    }
+}
+
+struct UpdateFixture {
+    workspace: Workspace,
+    target: PathBuf,
+    job: PathBuf,
+    modules: PathBuf,
+    port: u16,
+    required: Vec<Value>,
+}
+
+impl UpdateFixture {
+    fn new(workspace: Workspace) -> Self {
+        let job = workspace.root.join(".emp-update-confirmation");
+        let target = workspace.root.join("EMP");
+        let modules = workspace.root.join("state/modules");
+        fs::create_dir_all(&job).unwrap();
+        fs::create_dir_all(&modules).unwrap();
+        let binary = Path::new(env!("CARGO_BIN_EXE_EMP"));
+        if fs::hard_link(binary, job.join("candidate")).is_err() {
+            fs::copy(binary, job.join("candidate")).unwrap();
+        }
+        let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        assert_ne!(port, 4200);
+        let old = format!(
+            "#!/bin/sh\nexec {} \"$@\"\n",
+            shlex::try_quote(binary.to_str().unwrap()).unwrap()
+        );
+        emp_test_support::write_executable(&target, &old);
+        Self {
+            workspace,
+            target,
+            job,
+            modules,
+            port,
+            required: Vec::new(),
+        }
+    }
+
+    fn stage(&mut self, id: &str, break_handshake: bool) -> Value {
+        let executable = std::env::current_exe().unwrap();
+        let executable = shlex::try_quote(executable.to_str().unwrap()).unwrap();
+        let starts = self.modules.join(format!("{id}.starts"));
+        let starts = shlex::try_quote(starts.to_str().unwrap()).unwrap();
+        let work = if break_handshake {
+            "printf 'broken handshake\\n'".into()
+        } else {
+            format!(
+                "EMP_TEST_CONFIRM_MODULE={id} exec {executable} --exact startup_commit::candidate_process --nocapture 3>&1 1>&2"
+            )
+        };
+        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$$\" >> {starts}\n{work}\n");
+        let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
+        emp_test_support::write_executable(&self.modules.join(format!("{id}-{digest}")), &script);
+        let api3 = id == "team";
+        let version = if api3 { TEAM_VERSION } else { API2_VERSION };
+        self.required.push(
+            json!({"id":id,"host_api":if api3 {3} else {2},"version":version,"digest":digest}),
+        );
+        json!({"version":version,"digest":digest})
+    }
+
+    fn starts(&self, id: &str) -> Vec<u32> {
+        fs::read_to_string(self.modules.join(format!("{id}.starts")))
+            .unwrap()
+            .lines()
+            .map(|pid| pid.parse().unwrap())
+            .collect()
+    }
+
+    fn args(&self) -> Vec<String> {
+        let mut args = self.workspace.serve_arguments();
+        *args.last_mut().unwrap() = self.port.to_string();
+        args
+    }
+
+    fn write_plan(&self) -> PathBuf {
+        let path = self.job.join("plan.json");
+        let mut plan = json!({
+            "target":self.target,"candidate":self.job.join("candidate"),"relative_binary":"",
+            "parents":[],"args":self.args(),"version":env!("CARGO_PKG_VERSION"),"nonce":NONCE
+        });
+        if !self.required.is_empty() {
+            plan["modules_prepared"] = json!(true);
+            plan["module_preparation"] = json!({"required":self.required,"pending_restore":[]});
+        }
+        write_file(&path, &plan.to_string());
+        path
+    }
+
+    fn start_candidate(&self) -> ChildGuard {
+        self.write_plan();
+        fs::rename(&self.target, self.job.join("previous")).unwrap();
+        fs::rename(self.job.join("candidate"), &self.target).unwrap();
+        ChildGuard(
+            self.workspace
+                .command_for(&self.target)
+                .args(self.args())
+                .env("EMP_UPDATE_READY", self.job.join("ready.json"))
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn validated_ready(&self, deadline: &Deadline) {
+        let path = self.job.join("ready.json");
+        let ready = eventually(deadline, "worker observes ready", || fs::read(&path).ok());
+        let expected = json!({"nonce":NONCE,"version":env!("CARGO_PKG_VERSION")});
+        assert_eq!(serde_json::from_slice::<Value>(&ready).unwrap(), expected);
+        assert_eq!(ready, serde_json::to_vec(&expected).unwrap());
+        write_file(
+            &self.job.join("worker-status.json"),
+            r#"{"phase":"complete"}"#,
+        );
+    }
+
+    fn session(&self) -> String {
+        read_session(&self.workspace.config_path)
+    }
+
+    fn inference(&self, token: &str, model: &str) -> support::Response {
+        http(
+            self.port,
+            "POST",
+            "/v1/responses",
+            &[
+                ("Authorization", &format!("Bearer {token}")),
+                ("Content-Type", "application/json"),
+                ("thread-id", "startup-confirmation"),
+            ],
+            &serde_json::to_vec(
+                &json!({"model":model,"input":"startup confirmation","stream":false}),
+            )
+            .unwrap(),
+        )
+    }
+}
+
+fn read_session(config: &Path) -> String {
+    let path = emp_state::web_session_path(config).unwrap();
+    serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn second_required_candidate_failure_rolls_back_without_ready_or_install_changes() {
+    for existing in [false, true] {
+        let upstream = Upstream::start();
+        upstream.reply_json(&json!({"id":"resp_rolled_back","object":"response","status":"completed","model":"upstream-model","output":[]}));
+        let mut fixture = UpdateFixture::new(Workspace::with_routes(&upstream));
+        let settings = fixture.modules.join("modules.json");
+        let original = b" {  }\n";
+        if existing {
+            fs::write(&settings, original).unwrap();
+        }
+        fixture.stage("gateway", false);
+        fixture.stage("aggregate", true);
+        let old_config = fixture.workspace.root.join("restored/config.json");
+        fs::create_dir(old_config.parent().unwrap()).unwrap();
+        fs::copy(&fixture.workspace.config_path, &old_config).unwrap();
+        let old_core = format!(
+            "#!/bin/sh\nshift 3\nexec {} serve --config {} \"$@\"\n",
+            shlex::try_quote(env!("CARGO_BIN_EXE_EMP")).unwrap(),
+            shlex::try_quote(old_config.to_str().unwrap()).unwrap()
+        );
+        emp_test_support::write_executable(&fixture.target, &old_core);
+        let old = fs::read(&fixture.target).unwrap();
+        let plan = fixture.write_plan();
+        let mut command = fixture.workspace.command();
+        command.arg("--emp-apply-update").arg(plan);
+        let worker = emp_test_support::OwnedChild::spawn(command).unwrap();
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+        let outcome = eventually(
+            &deadline,
+            "real update worker reports a candidate outcome",
+            || {
+                ["ready.json", "rolled-back"]
+                    .into_iter()
+                    .find(|marker| fixture.job.join(marker).is_file())
+            },
+        );
+        let health = eventually(&deadline, "restored service responds to health", || {
+            try_request_before(fixture.port, "GET", "/healthz", None, None, &deadline).ok()
+        });
+        let response = fixture.inference(support::NATIVE_TOKEN, "responses/model");
+        let session = if outcome == "rolled-back" {
+            read_session(&old_config)
+        } else {
+            fixture.session()
+        };
+        let quit = request(
+            fixture.port,
+            "POST",
+            "/api/quit",
+            Some(&session),
+            Some(b"{}"),
+        );
+        assert_eq!(outcome, "rolled-back");
+        assert!(!fixture.job.join("ready.json").exists());
+        assert_eq!(fs::read(&fixture.target).unwrap(), old);
+        assert_eq!(
+            fs::read(&settings).ok().as_deref(),
+            existing.then_some(original.as_slice())
+        );
+        for id in ["gateway", "aggregate"] {
+            let starts = fixture.starts(id);
+            assert_eq!(starts.len(), 1);
+            assert!(!Path::new(&format!("/proc/{}", starts[0])).exists());
+        }
+        assert_eq!(status(&health), 200);
+        assert_eq!(response.status, 200, "{}", response.text());
+        assert_eq!(upstream.next_forwarded().path, "/v1/responses");
+        assert_eq!(status(&quit), 200);
+        drop(worker);
+    }
+}
+
+#[test]
+fn required_candidates_commit_only_after_success() {
+    let upstream = Upstream::start();
+    upstream.reply_json(&json!({"id":"resp_committed","object":"response","status":"completed","model":"upstream-model","output":[]}));
+    let relay = Upstream::start();
+    relay.reply_json(&json!({"inserted":1,"budget":{"day":1,"used":1,"limit":100}}));
+    let mut fixture = UpdateFixture::new(Workspace::with_routes(&upstream));
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(&fixture.workspace.config_path).unwrap()).unwrap();
+    config["model_groups"] = json!([{"id":"auto/probe","policy":"priority","sources":["responses/model","native/model"]}]);
+    config["auto_enable_on_start"] = json!(true);
+    fixture.workspace.write_config(config);
+    let gateway = fixture.stage("gateway", false);
+    let aggregate = fixture.stage("aggregate", false);
+    let team = fixture.stage("team", false);
+    let settings = fixture.modules.join("modules.json");
+    let original = format!(
+        " {}\n",
+        json!({"gateway":{"enabled":true,"versions":{},"artifact":gateway}})
+    );
+    fs::write(&settings, &original).unwrap();
+    write_file(
+        &fixture.workspace.root.join("state/gateway-clients.json"),
+        &json!([{
+            "id":"device","name":"Fixture device","created_at":1.0,
+            "digest":format!("{:x}", Sha256::digest(DEVICE_KEY))
+        }])
+        .to_string(),
+    );
+    let state = fixture.workspace.root.join("state");
+    let vault = VaultStore::from_sources(None, &state.join("master.key")).unwrap();
+    let workspace = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let member = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let device = "dddddddddddddddddddddddddddddddd";
+    let scope = format!("{workspace}:{member}:{device}");
+    vault
+        .write_encrypted_json(
+            &state.join("team-profile.json"),
+            &json!({
+                "session":{"base":relay.base_url().trim_end_matches("/v1"),"token":"fixture","identity":{
+                    "workspace":{"id":workspace},"member":{"id":member,"role":"team_admin"}
+                }},"imported":{}
+            }),
+        )
+        .unwrap();
+    fs::write(state.join("team-device-id"), device).unwrap();
+    let ledger = emp_storage::usage::ledger::UsageLedger::new(
+        state.join("usage.sqlite3"),
+        Arc::new(emp_storage::usage::pricing::PriceCatalog::new(
+            state.join("api_prices.json"),
+            1.0,
+        )),
+    );
+    ledger.record_completion(&json!({
+        "route":"responses","attempts":1,"request_id":"pending-report","observation_id":"pending-report",
+        "upstream_model":"demo/model","team_usage":{"scope":scope,"share":"fixture-share"}
+    }), 2.0, 1.0, 2.0).unwrap();
+    let queued = ledger.team_events(&scope).unwrap();
+    assert_eq!(queued.len(), 1);
+    let catalog = emp_state::generated_catalog_path(Some(&fixture.workspace.codex_home));
+    let before_codex = fixture.workspace.read_codex_config();
+
+    let _core = fixture.start_candidate();
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+    fixture.validated_ready(&deadline);
+    assert_eq!(http(fixture.port, "GET", "/healthz", &[], b"").status, 200);
+    let session = fixture.session();
+    let modules = || {
+        body_json(&request(
+            fixture.port,
+            "GET",
+            "/api/modules",
+            Some(&session),
+            None,
+        ))
+    };
+    let rows = modules();
+    assert!(
+        rows["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["active"] == false),
+        "{rows}"
+    );
+    assert!(matches!(
+        fixture.inference(DEVICE_KEY, "responses/model").status,
+        401 | 503
+    ));
+    assert!(matches!(
+        fixture
+            .inference(support::NATIVE_TOKEN, "auto/probe")
+            .status,
+        404 | 503
+    ));
+    assert_eq!(
+        status(&request(
+            fixture.port,
+            "POST",
+            "/api/quit",
+            Some(&session),
+            Some(b"{}")
+        )),
+        503
+    );
+    assert_eq!(
+        status(&request(
+            fixture.port,
+            "POST",
+            "/api/updates/install",
+            Some(&session),
+            Some(b"{}")
+        )),
+        409
+    );
+    let ids = ["gateway", "aggregate", "team"];
+    let starts = ids.map(|id| fixture.starts(id));
+    assert!(starts.iter().all(|pids| pids.len() == 1));
+    assert_eq!(fs::read(&settings).unwrap(), original.as_bytes());
+    assert!(!catalog.exists());
+    assert_eq!(fixture.workspace.read_codex_config(), before_codex);
+    assert_eq!(ledger.team_events(&scope).unwrap(), queued);
+    relay.assert_idle();
+    upstream.assert_idle();
+
+    let reached = &fixture.job.join("success");
+    fs::write(reached, []).unwrap();
+    let committed = eventually(&deadline, "all candidates publish after success", || {
+        let rows = modules();
+        (rows["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["active"] == true)
+            .count()
+            == 3)
+            .then_some(rows)
+    });
+    for (id, artifact) in ids.into_iter().zip([gateway, aggregate, team]) {
+        let row = committed["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(row["active_revision"], artifact["digest"], "{row}");
+        if id == "team" {
+            assert_eq!(row["ui"]["panel"]["generation"], 2, "{row}");
+        }
+    }
+    eventually(&deadline, "catalog is written after confirmation", || {
+        catalog.is_file().then_some(())
+    });
+    assert_eq!(ids.map(|id| fixture.starts(id)), starts);
+    assert_ne!(fs::read(&settings).unwrap(), original.as_bytes());
+    let report = relay.next_request();
+    assert_eq!(report.path, "/workspace/v1/report");
+    assert_eq!(report.body.unwrap()["events"][0]["id"], queued[0].1["id"]);
+    eventually(&deadline, "Team acknowledges the queued report", || {
+        ledger.team_events(&scope).unwrap().is_empty().then_some(())
+    });
+    let response = fixture.inference(DEVICE_KEY, "responses/model");
+    assert_eq!(response.status, 200, "{}", response.text());
+    let response = fixture.inference(support::NATIVE_TOKEN, "auto/probe");
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(upstream.next_forwarded().path, "/v1/responses");
+    assert_eq!(upstream.next_forwarded().path, "/v1/responses");
+    assert_eq!(
+        status(&request(
+            fixture.port,
+            "POST",
+            "/api/quit",
+            Some(&session),
+            Some(b"{}")
+        )),
+        200
+    );
+}
+
+#[test]
+fn confirmation_timeout_retires_candidate_and_keeps_previous() {
+    let workspace = Workspace::new();
+    workspace.write_config(json!({}));
+    let mut fixture = UpdateFixture::new(workspace);
+    let artifact = fixture.stage("gateway", false);
+    let settings = fixture.modules.join("modules.json");
+    let original = format!(
+        " {}\n",
+        json!({"gateway":{"enabled":true,"versions":{},"artifact":artifact}})
+    );
+    fs::write(&settings, &original).unwrap();
+    let _core = fixture.start_candidate();
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+    fixture.validated_ready(&deadline);
+    let pid = fixture.starts("gateway")[0];
+    let deadline =
+        Deadline::after(test_timeout(Duration::from_secs(10)).with_product_wait(UPDATE_READY_WAIT));
+    eventually(
+        &deadline,
+        "held candidate retires at confirmation timeout",
+        || (!Path::new(&format!("/proc/{pid}")).exists()).then_some(()),
+    );
+    let logs = fixture.workspace.root.join("state/logs");
+    eventually(&deadline, "confirmation timeout is recorded", || {
+        fs::read_dir(&logs).ok()?.flatten().find_map(|entry| {
+            fs::read_to_string(entry.path())
+                .ok()?
+                .contains(r#""event":"update_confirmation_timeout""#)
+                .then_some(())
+        })
+    });
+    assert_eq!(fs::read(settings).unwrap(), original.as_bytes());
+    assert!(fixture.job.join("previous").is_file());
+    assert!(fixture.job.join("plan.json").is_file());
+    fs::write(fixture.job.join("success"), []).unwrap();
+    assert_eq!(
+        status(&request(
+            fixture.port,
+            "POST",
+            "/api/quit",
+            Some(&fixture.session()),
+            Some(b"{}")
+        )),
+        503
+    );
+    assert_eq!(fixture.starts("gateway"), [pid]);
+    assert_eq!(http(fixture.port, "GET", "/healthz", &[], b"").status, 200);
+}
+
+#[test]
+#[ignore = "requires a Core build with EMP_TRANSITION_MANIFEST"]
+fn original_v0143_plan_waits_for_success_before_saving_bundled_gateway() {
+    let workspace = Workspace::new();
+    workspace.write_config(json!({}));
+    write_file(
+        &workspace.root.join("state/gateway-clients.json"),
+        &json!([{
+            "id":"device","name":"Fixture device","created_at":1.0,
+            "digest":format!("{:x}", Sha256::digest(DEVICE_KEY))
+        }])
+        .to_string(),
+    );
+    let fixture = UpdateFixture::new(workspace);
+    let settings = fixture.modules.join("modules.json");
+    let _core = fixture.start_candidate();
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+    fixture.validated_ready(&deadline);
+    let session = fixture.session();
+    let clients = || {
+        request(
+            fixture.port,
+            "GET",
+            "/api/gateway/clients",
+            Some(&session),
+            None,
+        )
+    };
+    assert_eq!(status(&clients()), 404);
+    assert!(!settings.exists());
+    fs::write(fixture.job.join("success"), []).unwrap();
+    let response = eventually(&deadline, "bundled Gateway publishes after success", || {
+        let response = clients();
+        (status(&response) == 200).then_some(response)
+    });
+    assert_eq!(body_json(&response)["clients"][0]["id"], "device");
+    let settings: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
+    assert!(settings["gateway"]["artifact"]["digest"].is_string());
+    assert_eq!(
+        status(&request(
+            fixture.port,
+            "POST",
+            "/api/quit",
+            Some(&session),
+            Some(b"{}")
+        )),
+        200
+    );
+}

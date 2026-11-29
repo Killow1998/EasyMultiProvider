@@ -1764,3 +1764,6 @@ fn failed_candidate_rolls_back_and_restarts_old_emp_with_visible_error() {
     }
     server.join().expect("fake rollback release completed");
 }
+
+#[path = "update_process/startup_commit.rs"]
+mod startup_commit;
