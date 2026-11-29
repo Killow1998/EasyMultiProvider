@@ -110,10 +110,9 @@ impl UpdateManager {
         let releases = self.module_releases(
             &channels,
             revision,
-            |index, release| {
+            |index, version| {
                 let (_, api3, _, _, installed) = targets[index];
-                let rank =
-                    module_version(&release.version).cmp(&installed.and_then(module_version));
+                let rank = module_version(version).cmp(&installed.and_then(module_version));
                 if updates_only {
                     rank.is_gt()
                 } else {
@@ -145,7 +144,7 @@ impl UpdateManager {
         &self,
         targets: &[(&str, &str)],
         api3_revision: Option<&str>,
-        eligible: impl Fn(usize, &ModuleRelease) -> bool,
+        eligible: impl Fn(usize, &str) -> bool,
         compatible: impl Fn(usize, &ModuleCompatibility<T>) -> bool,
     ) -> Result<Vec<Option<ModuleRelease>>> {
         let mut best: Vec<Option<ModuleRelease>> = targets.iter().map(|_| None).collect();
@@ -195,10 +194,8 @@ impl UpdateManager {
                 targets,
                 &self.0.endpoints,
                 &mut best,
+                &eligible,
                 |index, release, manifest| {
-                    if !eligible(index, release) {
-                        return Ok(false);
-                    }
                     let Some(manifest) = manifest else {
                         return Ok(true);
                     };

@@ -520,6 +520,45 @@ fn s13cfix_invalid_api3_asset_leaves_other_quotes_available() {
 }
 
 #[test]
+fn an_older_api2_release_without_a_digest_does_not_block_other_quotes() {
+    let workspace = Workspace::new();
+    let gateway = v2(&workspace, "gateway", false);
+    let decision = v2(&workspace, "decision", false);
+    save(
+        &workspace,
+        &json!({
+            "gateway":install(Some(&gateway), None),
+            "decision":install(Some(&decision), None),
+        }),
+    );
+    use std::env::consts::{ARCH, OS};
+    let release = Upstream::start();
+    let base = release.base_url();
+    let digest = "0".repeat(64);
+    release.reply_json(&json!([
+        api2_record(&base, "gateway", "2.0.0", &digest),
+        release_record(
+            &base,
+            "emp-mod-gateway-api2-v1.9.0",
+            &[(&format!("EMP-mod-gateway-{OS}-{ARCH}"), 1, None)]
+        ),
+        api2_record(&base, "decision", "2.2.0", &digest),
+    ]));
+    let side = sideband();
+    let emp = super::start(&workspace, &side, None, Some(&release));
+    let response = emp.post(MODS, &json!({"action":"check_updates"}));
+    assert_eq!(response.status, 200, "{}", response.text());
+    let updates: Vec<_> = response.json()["updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|offer| offer["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(updates, ["decision"]);
+    emp.stop();
+}
+
+#[test]
 fn s13cfix_update_without_revision_downloads_the_quoted_protocol() {
     let workspace = Workspace::new();
     let api2 = v2(&workspace, "gateway", false);

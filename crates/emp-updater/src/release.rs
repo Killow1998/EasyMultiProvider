@@ -249,6 +249,7 @@ pub(super) fn module_assets(
     targets: &[(&str, &str)],
     endpoints: &UpdateEndpoints,
     best: &mut [Option<ModuleRelease>],
+    eligible: impl Fn(usize, &str) -> bool,
     mut accept: impl FnMut(usize, &ModuleRelease, Option<Asset>) -> Result<bool>,
 ) -> Result<()> {
     let records: Vec<serde_json::Value> =
@@ -275,6 +276,7 @@ pub(super) fn module_assets(
                 let version = release.tag_name.strip_prefix(channel)?;
                 let rank = module_version(version)?;
                 (release.prerelease != rank.3
+                    && eligible(index, version)
                     && release.assets.iter().any(|asset| asset.name == name))
                 .then_some((rank, release, version))
             })
