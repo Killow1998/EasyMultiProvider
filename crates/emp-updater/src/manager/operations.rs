@@ -1,37 +1,115 @@
 use super::*;
-use crate::release::{ModuleRelease, module_assets, module_version};
+use crate::release::{
+    ModuleCompatibility, ModuleOffer, ModuleQuery, ModuleRelease, api3_asset, api3_channel,
+    compatible_asset, module_assets, module_version,
+};
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 
 impl UpdateManager {
-    pub fn download_official_module(
+    pub fn download_module<T: DeserializeOwned>(
         &self,
-        channel: &str,
+        query: &ModuleQuery,
         core_version: &str,
-        asset_name: &str,
+        revision: Option<&str>,
         destination: &Path,
-        expected_revision: Option<&str>,
-    ) -> Result<(String, Option<String>)> {
-        let release = self
-            .official_module_releases(&[(channel, asset_name)])?
+        compatible: impl Fn(&ModuleCompatibility<T>) -> bool,
+    ) -> Result<(bool, String, Option<String>)> {
+        let offer = self
+            .official_module_releases(std::slice::from_ref(query), revision, false, compatible)?
             .pop()
             .flatten();
-        if let Some(expected) = expected_revision
-            && release
+        if let Some(expected) = revision
+            && offer
                 .as_ref()
-                .is_none_or(|release| release.revision() != expected)
+                .is_none_or(|offer| offer.release.revision() != expected)
         {
             return Err(UpdateError("module_update_changed"));
         }
-        if let Some(release) = release {
+        if let Some(offer) = offer {
+            let release = offer.release;
             download_package(self, &release.asset, destination, |_| {})?;
-            return Ok((release.asset.digest, Some(release.version)));
+            return Ok((offer.api3, release.asset.digest, Some(release.version)));
         }
+        let (_, asset_name) = query
+            .api2
+            .as_ref()
+            .ok_or(UpdateError("incompatible_module"))?;
         self.download_matching_module(core_version, asset_name, destination)
-            .map(|digest| (digest, None))
+            .map(|digest| (false, digest, None))
     }
 
-    pub fn official_module_releases(
+    pub fn official_module_releases<T: DeserializeOwned>(
+        &self,
+        queries: &[ModuleQuery],
+        revision: Option<&str>,
+        updates_only: bool,
+        compatible: impl Fn(&ModuleCompatibility<T>) -> bool,
+    ) -> Result<Vec<Option<ModuleOffer>>> {
+        use std::env::consts::{ARCH, OS};
+        let targets: Vec<_> = queries
+            .iter()
+            .enumerate()
+            .flat_map(|(index, query)| {
+                let api3 = query
+                    .api3
+                    .filter(|_| {
+                        !updates_only
+                            || query.api3_version.is_some()
+                            || query.api2_version.is_some()
+                    })
+                    .map(|id| (index, true, api3_channel(id), api3_asset(id, OS, ARCH)));
+                let api2 = query
+                    .api2
+                    .iter()
+                    .filter(|_| !updates_only || query.api2_version.is_some())
+                    .map(move |(channel, asset)| (index, false, channel.clone(), asset.clone()));
+                api3.into_iter().chain(api2)
+            })
+            .filter(|(_, _, channel, _)| {
+                revision.is_none_or(|revision| revision.starts_with(channel))
+            })
+            .collect();
+        let channels: Vec<_> = targets
+            .iter()
+            .map(|(_, _, channel, name)| (channel.as_str(), name.as_str()))
+            .collect();
+        let releases = self.module_releases(&channels, revision, |index, asset| {
+            queries[targets[index].0].api3 == Some(asset.id.as_str())
+                && asset.os == OS
+                && asset.arch == ARCH
+                && compatible(asset)
+        })?;
+        let mut offers: Vec<_> = queries.iter().map(|_| None).collect();
+        for ((index, api3, _, _), release) in targets.into_iter().zip(releases) {
+            let query = &queries[index];
+            let comparable = if api3 {
+                query.api3_version.as_deref()
+            } else {
+                query.api2_version.as_deref()
+            };
+            let current = comparable.or(query.api2_version.as_deref());
+            if let Some(release) = release
+                && (!updates_only
+                    || module_version(&release.version) > comparable.and_then(module_version))
+                && (!api3
+                    || module_version(&release.version) >= comparable.and_then(module_version))
+            {
+                offers[index].get_or_insert(ModuleOffer {
+                    api3,
+                    current_version: current.unwrap_or_default().to_owned(),
+                    release,
+                });
+            }
+        }
+        Ok(offers)
+    }
+
+    fn module_releases<T: DeserializeOwned>(
         &self,
         targets: &[(&str, &str)],
+        api3_revision: Option<&str>,
+        compatible: impl Fn(usize, &ModuleCompatibility<T>) -> bool,
     ) -> Result<Vec<Option<ModuleRelease>>> {
         let mut best: Vec<Option<ModuleRelease>> = targets.iter().map(|_| None).collect();
         if best.is_empty() {
@@ -75,16 +153,46 @@ impl UpdateManager {
             if raw.len() > MAX_RELEASE_BYTES {
                 return Err(UpdateError("invalid_release"));
             }
-            let candidates = module_assets(&raw, targets, &self.0.endpoints)?;
-            for (selected, candidate) in best.iter_mut().zip(candidates) {
-                if let Some(candidate) = candidate
-                    && selected.as_ref().is_none_or(|current| {
-                        module_version(&candidate.version) > module_version(&current.version)
-                    })
-                {
-                    *selected = Some(candidate);
-                }
-            }
+            module_assets(
+                &raw,
+                targets,
+                &self.0.endpoints,
+                &mut best,
+                |index, release, manifest| {
+                    let Some(manifest) = manifest else {
+                        return Ok(true);
+                    };
+                    if api3_revision
+                        .and_then(|revision| {
+                            revision.rsplit_once(':').map(|(tag, _)| (tag, revision))
+                        })
+                        .is_some_and(|(tag, revision)| {
+                            release.asset.version == tag && release.revision() != revision
+                        })
+                    {
+                        return Ok(true);
+                    }
+                    if manifest.size > MAX_RELEASE_BYTES as u64 {
+                        return Ok(false);
+                    }
+                    let response = self.get(
+                        &manifest.url,
+                        "application/octet-stream",
+                        Duration::from_secs(25),
+                        "check_release",
+                        None,
+                    )?;
+                    if !response.status().is_success() {
+                        return Ok(false);
+                    }
+                    let mut bytes = Vec::new();
+                    response.take(manifest.size + 1).read_to_end(&mut bytes)?;
+                    Ok(bytes.len() as u64 == manifest.size
+                        && format!("{:x}", Sha256::digest(&bytes)) == manifest.digest
+                        && compatible_asset(&bytes, release)
+                            .is_some_and(|asset| compatible(index, &asset)))
+                },
+            )?;
             if !has_next {
                 break;
             }

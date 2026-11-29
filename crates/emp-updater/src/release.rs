@@ -6,6 +6,16 @@ pub const RELEASE_API_URL: &str =
     "https://api.github.com/repos/Killow1998/EasyMultiProvider/releases?per_page=100";
 pub const MAX_RELEASE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MODULE_COMPAT: &str = "EMP-module-compat-v1.json";
+
+pub fn api3_channel(id: &str) -> String {
+    format!("emp-mod-{id}-api3-v")
+}
+
+pub fn api3_asset(id: &str, os: &str, arch: &str) -> String {
+    let suffix = if os == "windows" { ".exe" } else { "" };
+    format!("EMP-mod-{id}-api3-{os}-{arch}{suffix}")
+}
 
 #[derive(Debug, Clone)]
 pub struct UpdateEndpoints {
@@ -170,43 +180,115 @@ pub struct ModuleRelease {
     pub notes: String,
 }
 
+#[derive(Default)]
+pub struct ModuleQuery {
+    pub api2: Option<(String, String)>,
+    pub api3: Option<&'static str>,
+    pub api2_version: Option<String>,
+    pub api3_version: Option<String>,
+}
+
+pub struct ModuleOffer {
+    pub api3: bool,
+    pub current_version: String,
+    pub release: ModuleRelease,
+}
+
 impl ModuleRelease {
     pub fn revision(&self) -> String {
         format!("{}:{}", self.asset.version, self.asset.digest)
     }
 }
 
+#[derive(Deserialize)]
+pub struct ModuleCompatibility<T> {
+    pub id: String,
+    pub host_api: T,
+    pub capabilities: std::collections::BTreeMap<String, u16>,
+    pub module_version: String,
+    name: String,
+    size: u64,
+    pub sha256: String,
+    pub os: String,
+    pub arch: String,
+}
+
+pub(super) fn compatible_asset<T: serde::de::DeserializeOwned>(
+    raw: &[u8],
+    release: &ModuleRelease,
+) -> Option<ModuleCompatibility<T>> {
+    #[derive(Deserialize)]
+    struct Manifest<T> {
+        schema: u8,
+        release_tag: String,
+        assets: Vec<ModuleCompatibility<T>>,
+    }
+    let manifest: Manifest<T> = serde_json::from_slice(raw).ok()?;
+    if manifest.schema != 1 || manifest.release_tag != release.asset.version {
+        return None;
+    }
+    let mut assets = manifest
+        .assets
+        .into_iter()
+        .filter(|asset| asset.name == release.asset.name);
+    let asset = assets.next()?;
+    (assets.next().is_none()
+        && asset.module_version == release.version
+        && asset.size == release.asset.size
+        && asset.sha256 == release.asset.digest)
+        .then_some(asset)
+}
+
 pub(super) fn module_assets(
     raw: &[u8],
     targets: &[(&str, &str)],
     endpoints: &UpdateEndpoints,
-) -> Result<Vec<Option<ModuleRelease>>> {
+    best: &mut [Option<ModuleRelease>],
+    mut accept: impl FnMut(usize, &ModuleRelease, Option<Asset>) -> Result<bool>,
+) -> Result<()> {
     let releases: Vec<Release> =
         serde_json::from_slice(raw).map_err(|_| UpdateError("invalid_release"))?;
-    targets
-        .iter()
-        .map(|&(channel, name)| {
-            releases
-                .iter()
-                .filter(|release| !release.draft)
-                .filter_map(|release| {
-                    let version = release.tag_name.strip_prefix(channel)?;
-                    let rank = module_version(version)?;
-                    (release.prerelease != rank.3
-                        && release.assets.iter().any(|asset| asset.name == name))
-                    .then_some((rank, release, version))
-                })
-                .max_by_key(|(rank, _, _)| *rank)
-                .map(|(_, release, version)| {
-                    Ok(ModuleRelease {
-                        asset: select_asset(release, name, endpoints)?,
-                        version: version.to_owned(),
-                        notes: limit_release_notes(release.body.as_deref().unwrap_or_default()),
-                    })
-                })
-                .transpose()
-        })
-        .collect()
+    for (index, (&(channel, name), selected)) in targets.iter().zip(best).enumerate() {
+        let api3 = channel.ends_with("-api3-v");
+        let mut candidates: Vec<_> = releases
+            .iter()
+            .filter(|release| !release.draft)
+            .filter_map(|release| {
+                let version = release.tag_name.strip_prefix(channel)?;
+                let rank = module_version(version)?;
+                (release.prerelease != rank.3
+                    && release.assets.iter().any(|asset| asset.name == name))
+                .then_some((rank, release, version))
+            })
+            .collect();
+        candidates.sort_by_key(|(rank, _, _)| *rank);
+        for (rank, release, version) in candidates.into_iter().rev() {
+            if selected
+                .as_ref()
+                .is_some_and(|current| Some(rank) <= module_version(&current.version))
+            {
+                break;
+            }
+            let candidate = ModuleRelease {
+                asset: select_asset(release, name, endpoints)?,
+                version: version.to_owned(),
+                notes: limit_release_notes(release.body.as_deref().unwrap_or_default()),
+            };
+            let compatibility = if api3 {
+                let Ok(asset) = select_asset(release, MODULE_COMPAT, endpoints) else {
+                    continue;
+                };
+                Some(asset)
+            } else {
+                None
+            };
+            if accept(index, &candidate, compatibility)? {
+                *selected = Some(candidate);
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn limit_release_notes(body: &str) -> String {

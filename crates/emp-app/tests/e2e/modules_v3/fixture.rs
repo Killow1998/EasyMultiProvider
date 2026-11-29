@@ -27,6 +27,7 @@ pub(in crate::e2e) const CONTROL: &str = "EMP_M01_CONTROL";
 const MODE: &str = "EMP_M01_MODE";
 const ID: &str = "EMP_M01_MODULE_ID";
 const VERSION: &str = "3.1.0";
+const RELEASE_VERSION: &str = "EMP_M01_RELEASE_VERSION";
 const MODULE_TEST: &str = "e2e::modules_v3::fixture::child_process";
 pub(super) const DEVICE_TOKEN: &str = "emp-client-m01";
 pub(super) const CALLBACK_BODY: &[u8] =
@@ -82,14 +83,29 @@ fn shell_argument(path: &Path) -> String {
 }
 
 pub(in crate::e2e) fn v3(workspace: &Workspace, id: &str, mode: &str) -> Value {
+    let mut artifact = v3_release(workspace, id, mode, VERSION);
+    artifact["version"] = json!("3.0.0");
+    artifact
+}
+
+pub(super) fn v3_release(workspace: &Workspace, id: &str, mode: &str, version: &str) -> Value {
     let binary = shell_argument(&std::env::current_exe().unwrap());
     let script = format!(
-        "#!/bin/sh\n{MODE}={mode} {ID}={id} exec {binary} --exact {MODULE_TEST} --nocapture 3>&1 1>&2\n"
+        "#!/bin/sh\n{MODE}={mode} {ID}={id} {RELEASE_VERSION}={version} exec {binary} --exact {MODULE_TEST} --nocapture 3>&1 1>&2\n"
     );
-    store(workspace, id, &script, "3.0.0")
+    store(workspace, id, &script, version)
 }
 
 pub(super) fn v2(workspace: &Workspace, id: &str, stopped_first: bool) -> Value {
+    v2_release(workspace, id, stopped_first, "2.0.0")
+}
+
+pub(super) fn v2_release(
+    workspace: &Workspace,
+    id: &str,
+    stopped_first: bool,
+    version: &str,
+) -> Value {
     let child = shell_argument(&workspace.root.join("failed-v3.pid"));
     let mark = shell_argument(&workspace.root.join(format!("v2-{id}.starts")));
     let guard = if stopped_first {
@@ -97,7 +113,7 @@ pub(super) fn v2(workspace: &Workspace, id: &str, stopped_first: bool) -> Value 
     } else {
         String::new()
     };
-    let hello = json!({"module":id,"version":env!("CARGO_PKG_VERSION"),"module_version":"2.0.0",
+    let hello = json!({"module":id,"version":env!("CARGO_PKG_VERSION"),"module_version":version,
         "protocol":1,"host_api":2});
     let panel = json!({"value":"export const protocol = 2;"});
     let decision = json!({"value":{"Ok":{"provider":"responses","protocol":"systemone",
@@ -119,7 +135,7 @@ printf '%s\n' '{hello}'
 {MODE}=api2-gateway exec {binary} --exact {MODULE_TEST} --nocapture 3>&1 1>&2
 "#
         );
-        return store(workspace, id, &script, "2.0.0");
+        return store(workspace, id, &script, version);
     }
     let script = format!(
         r#"#!/bin/sh
@@ -141,7 +157,7 @@ while IFS= read -r line; do
 done
 "#
     );
-    store(workspace, id, &script, "2.0.0")
+    store(workspace, id, &script, version)
 }
 
 fn store(workspace: &Workspace, id: &str, script: &str, version: &str) -> Value {
@@ -237,7 +253,8 @@ fn child_process() {
         let history_backend = mode == "history-backend" || gated_drain;
         let mut manifest = json!({
             "id":if mode == "wrong-id" { "wrong-id" } else { &id },
-            "module_version":VERSION,"host_api":{"major":3,"min_minor":0},"capabilities":{"lifecycle":1},
+            "module_version":std::env::var(RELEASE_VERSION).as_deref().unwrap_or(VERSION),
+            "host_api":{"major":3,"min_minor":0},"capabilities":if mode == "missing-capability" { json!({}) } else { json!({"lifecycle":1}) },
             "contributions":if decision && mode != "decision-undeclared" { json!([{"type":"decision_plan"}]) }
             else if aggregate && mode != "aggregate-undeclared" { json!([{"type":"aggregate_plan"}]) }
             else if gateway { json!([{"type":"gateway_plan"}]) }

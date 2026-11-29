@@ -271,7 +271,7 @@ fn aero_official_install_rejects_incomplete_contracts_at_probe() {
         if status == 200 {
             assert_eq!(state["active_revision"], candidate.digest);
         } else {
-            assert_eq!(response.json()["error"]["code"], "module_start_failed");
+            assert_eq!(response.json()["error"]["code"], "incompatible_module");
             assert_eq!(state["active"], false);
             assert!(state["installed_version"].is_null());
         }

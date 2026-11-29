@@ -7,6 +7,7 @@ use emp_modules::{
     legacy_v2::HOST_API,
     manifest::{ApiRequirement, HOST_API_V3, HostApi, ModuleManifest},
 };
+use emp_updater::release::{MODULE_COMPAT, api3_asset, api3_channel};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -42,7 +43,6 @@ const PUBLIC_ARTIFACTS: [&str; 9] = [
     "EMP.exe",
 ];
 
-const MODULE_COMPAT: &str = "EMP-module-compat-v1.json";
 const CORE_HOST_APIS: [HostApi; 2] = [
     HostApi {
         major: HOST_API as u16,
@@ -62,11 +62,6 @@ fn module_artifacts() -> impl Iterator<Item = String> {
     PLATFORMS
         .into_iter()
         .flat_map(|(os, arch)| Module::STANDARD.map(|module| module.asset_for(os, arch)))
-}
-
-pub(crate) fn api3_asset(module: Module, os: &str, arch: &str) -> String {
-    let suffix = if os == "windows" { ".exe" } else { "" };
-    format!("EMP-mod-{}-api3-{os}-{arch}{suffix}", module.id())
 }
 
 pub(crate) fn api3_version(root: &Path, module: Module) -> Result<String> {
@@ -161,7 +156,7 @@ impl ReleaseAssets {
         let core = tag == format!("v{version}");
         let mut modules = BTreeMap::new();
         for module in Module::ALL {
-            let prefix = format!("emp-mod-{}-api3-v", module.id());
+            let prefix = api3_channel(module.id());
             if core || tag.starts_with(&prefix) {
                 let version = api3_version(root, module)?;
                 if !core && tag != format!("{prefix}{version}") {
@@ -171,7 +166,7 @@ impl ReleaseAssets {
                 }
                 for (os, arch) in PLATFORMS {
                     modules.insert(
-                        api3_asset(module, os, arch),
+                        api3_asset(module.id(), os, arch),
                         (module, version.clone(), os, arch),
                     );
                 }

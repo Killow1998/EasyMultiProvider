@@ -1,5 +1,6 @@
 use super::{Emp, Workspace, http::read_message, io_timeout};
 use emp_test_support::{Deadline, OwnedChild, TestBudget, test_timeout};
+use emp_updater::release::{MODULE_COMPAT, api3_asset};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -242,6 +243,8 @@ pub enum Fault {
     None,
     Digest,
     Executable,
+    MissingCapability,
+    RequiresNewerHost,
 }
 
 struct Asset {
@@ -258,7 +261,7 @@ impl Asset {
     }
 
     fn metadata(&self, base: &str, tag: &str) -> Value {
-        let name = self.module.asset_name();
+        let name = self.release_name();
         let digest = match self.fault {
             Fault::Digest => "0".repeat(64),
             _ => format!("{:x}", Sha256::digest(self.bytes())),
@@ -266,6 +269,40 @@ impl Asset {
         json!({"name":name, "size":self.bytes().len(), "digest":format!("sha256:{digest}"),
             "browser_download_url":format!("{base}/releases/download/{tag}/{name}")})
     }
+
+    fn release_name(&self) -> String {
+        if self.module.host_api == 3 {
+            api3_asset(
+                &self.module.id,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            )
+        } else {
+            self.module.asset_name()
+        }
+    }
+}
+
+fn compatibility(tag: &str, assets: &[Asset]) -> Option<Vec<u8>> {
+    let assets: Vec<_> = assets.iter().filter(|asset| asset.module.host_api == 3).map(|asset| {
+        let module = &asset.module;
+        let mut capabilities: BTreeMap<_, _> = emp_modules::handshake::required_capabilities(&module.id)
+            .iter().copied().collect();
+        if matches!(asset.fault, Fault::MissingCapability) {
+            capabilities.remove("lifecycle");
+        }
+        json!({"id":module.id,"module_version":module.version,
+            "host_api":{"major":3,"min_minor":u16::from(matches!(asset.fault, Fault::RequiresNewerHost))},
+            "capabilities":capabilities,"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
+            "name":asset.release_name(),"size":asset.bytes().len(),
+            "sha256":format!("{:x}",Sha256::digest(asset.bytes()))})
+    }).collect();
+    (!assets.is_empty()).then(|| {
+        serde_json::to_vec(&json!({
+            "schema":1,"release_tag":tag,"assets":assets
+        }))
+        .unwrap()
+    })
 }
 
 struct Releases {
@@ -284,18 +321,21 @@ impl ModuleRelease {
     pub fn start(modules: &[BuiltModule]) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind module release");
         let port = listener.local_addr().expect("release address").port();
+        let core_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let mut entries = BTreeMap::<_, Vec<_>>::from([(core_tag.clone(), Vec::new())]);
+        for module in modules {
+            let tag = if module.host_api == 3 {
+                module.tag()
+            } else {
+                core_tag.clone()
+            };
+            entries.entry(tag).or_default().push(Asset {
+                module: module.clone(),
+                fault: Fault::None,
+            });
+        }
         let state = Arc::new(Mutex::new(Releases {
-            entries: BTreeMap::from([(
-                format!("v{}", env!("CARGO_PKG_VERSION")),
-                modules
-                    .iter()
-                    .cloned()
-                    .map(|module| Asset {
-                        module,
-                        fault: Fault::None,
-                    })
-                    .collect(),
-            )]),
+            entries,
             downloads: Vec::new(),
         }));
         let stopping = Arc::new(AtomicBool::new(false));
@@ -314,9 +354,17 @@ impl ModuleRelease {
                 let base = format!("http://127.0.0.1:{port}");
                 let mut state = shared.lock().expect("release state");
                 let metadata = |tag: &str, assets: &[Asset]| {
+                    let mut records: Vec<_> = assets
+                        .iter()
+                        .map(|asset| asset.metadata(&base, tag))
+                        .collect();
+                    if let Some(bytes) = compatibility(tag, assets) {
+                        records.push(json!({"name":MODULE_COMPAT,"size":bytes.len(),
+                            "digest":format!("sha256:{:x}",Sha256::digest(&bytes)),
+                            "browser_download_url":format!("{base}/releases/download/{tag}/{MODULE_COMPAT}")}));
+                    }
                     json!({"tag_name":tag, "draft":false, "prerelease":tag.contains("-beta"),
-                        "body":"Local real module build", "assets":assets.iter()
-                            .map(|asset| asset.metadata(&base, tag)).collect::<Vec<_>>()})
+                        "body":"Local real module build", "assets":records})
                 };
                 let core_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
                 let mut next_page = false;
@@ -342,13 +390,16 @@ impl ModuleRelease {
                         serde_json::to_vec(&metadata(tag, assets)).expect("release metadata")
                     })
                 } else if let Some(download) = path.strip_prefix("/releases/download/") {
-                    state.downloads.push(download.into());
                     download.split_once('/').and_then(|(tag, name)| {
+                        if name == MODULE_COMPAT {
+                            return compatibility(tag, state.entries.get(tag)?);
+                        }
+                        state.downloads.push(download.into());
                         state
                             .entries
                             .get(tag)?
                             .iter()
-                            .find(|asset| asset.module.asset_name() == name)
+                            .find(|asset| asset.release_name() == name)
                             .map(|asset| asset.bytes().to_vec())
                     })
                 } else {

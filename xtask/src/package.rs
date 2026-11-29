@@ -1411,7 +1411,7 @@ fn package_api3(
     let (manifest, capabilities) = probe(&binary)?;
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
-    let name = crate::release::api3_asset(module, os, arch);
+    let name = emp_updater::release::api3_asset(module.id(), os, arch);
     let probe =
         crate::release::ModuleAsset::from_probe(&binary, &name, os, arch, manifest, capabilities)?;
     publish_api3(output, &name, &probe, |asset| {
@@ -1664,7 +1664,7 @@ while header := source.readline():
         let directory = emp_test_support::fixture_dir().unwrap();
         let output = directory.path().join("output");
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let name = crate::release::api3_asset(Module::Aero, os, arch);
+        let name = emp_updater::release::api3_asset(Module::Aero.id(), os, arch);
         let receipt = output.join(format!("{name}.probe.json"));
         let build = |content: &str, version: &str| {
             let binary = directory.path().join(version);

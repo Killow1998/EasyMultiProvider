@@ -1,6 +1,7 @@
 mod aggregate_plan;
 mod decision_plan;
 pub(super) mod fixture;
+mod releases;
 
 use crate::support::http::send_request;
 use crate::support::{
@@ -498,7 +499,7 @@ fn private_gateway_and_team_damage_preserves_files_and_other_inference() {
 }
 
 #[test]
-fn m01_api2_versions_drive_status_and_release_offers_only_for_ids_without_v3_records() {
+fn m01_api2_versions_drive_release_offers_for_disabled_ids() {
     let workspace = Workspace::new();
     let gateway = v3(&workspace, "gateway", "valid");
     let aero = v3(&workspace, "aero", "valid");
@@ -556,7 +557,12 @@ fn m01_api2_versions_drive_status_and_release_offers_only_for_ids_without_v3_rec
             ["decision", "aggregate", "team", "gateway", "aero"].map(installed)
         ),
         (
-            vec![("aggregate", "0.1.0"), ("team", "1.0.0")],
+            vec![
+                ("gateway", "2.2.0"),
+                ("aggregate", "0.1.0"),
+                ("team", "1.0.0"),
+                ("aero", "2.1.0")
+            ],
             [
                 Some(Value::Null),
                 Some(json!("0.1.0")),
