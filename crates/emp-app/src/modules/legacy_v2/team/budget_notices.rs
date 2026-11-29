@@ -36,12 +36,9 @@ impl Notices {
         }
     }
 
-    pub(super) fn available(&self) -> bool {
-        self.history.lock().is_ok_and(|history| history.is_ok())
-    }
-
     pub(super) fn reload(&self) -> io::Result<()> {
-        *self.history.lock().expect("Team budget notices") = Ok(read_budget_notices(&self.path)?);
+        let mut history = self.history.lock().expect("Team budget notices");
+        *history = Ok(read_budget_notices(&self.path)?);
         Ok(())
     }
 

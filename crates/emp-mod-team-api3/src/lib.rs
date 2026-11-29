@@ -77,6 +77,10 @@ pub fn run(
     handlers.register(WRITER_PROBE, |_, _, _| Ok(Value::Null));
     let client = workspace.clone();
     handlers.register(ACTIVATE, move |params, _, peer| {
+        let already_activated = || error(ErrorCode::InvalidParams, "Team already activated");
+        if client.notices().is_some() {
+            return Err(already_activated());
+        }
         let path: PathBuf = decode(params)?;
         let notices = notices::Notices::open(path).map_err(|cause| ResponseError {
             code: if cause.kind() == io::ErrorKind::InvalidData {
@@ -87,9 +91,13 @@ pub fn run(
             message: "Team notice history unavailable".into(),
             data: None,
         })?;
-        client
-            .activate(peer.clone(), notices)
-            .map_err(|cause| error(ErrorCode::InternalError, cause))?;
+        client.activate(peer.clone(), notices).map_err(|cause| {
+            if cause.kind() == io::ErrorKind::AlreadyExists {
+                already_activated()
+            } else {
+                error(ErrorCode::InternalError, cause)
+            }
+        })?;
         Ok(Value::Null)
     });
     let client = workspace.clone();

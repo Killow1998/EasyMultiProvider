@@ -8,7 +8,7 @@ from peer import FrameError, Peer, RpcError
 from profiles import project, settings_normalize
 from settings import ROOT
 
-VERSION = "0.10.20-beta"
+VERSION = "0.10.21-beta"
 PANEL_ENTRY = "panel.js"
 
 
@@ -42,7 +42,7 @@ class Runtime:
                     "id": "aero",
                     "module_version": VERSION,
                     "host_api": {"major": 3, "min_minor": 0},
-                    "capabilities": {"lifecycle": 1, "diagnostics": 1},
+                    "capabilities": {"lifecycle": 1, "diagnostics": 1, "state_check": 1},
                     "contributions": [
                         {
                             "type": "inference_backend",

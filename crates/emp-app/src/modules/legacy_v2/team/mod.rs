@@ -70,12 +70,22 @@ pub(super) struct TeamState {
 }
 
 impl TeamState {
-    pub(crate) fn available(&self) -> bool {
-        self.profile.load_error.lock().unwrap().is_none() && self.budget_notices.available()
-    }
+    pub(crate) fn prepare(&self, api2: bool) -> std::io::Result<()> {
+        use emp_state::FilesystemError;
+        use std::io::{Error, ErrorKind};
 
-    pub(crate) fn reload_budget_notices(&self) -> std::io::Result<()> {
-        self.budget_notices.reload()
+        if let Some(error) = *self.profile.load_error.lock().unwrap() {
+            let kind = match error {
+                FilesystemError::CredentialFileUnavailable
+                | FilesystemError::ManagedFileUnavailable => ErrorKind::Other,
+                _ => ErrorKind::InvalidData,
+            };
+            return Err(Error::new(kind, error));
+        }
+        if api2 {
+            self.budget_notices.reload()?;
+        }
+        Ok(())
     }
 
     pub(super) fn open(

@@ -14,6 +14,10 @@ use std::{
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub type ChildHandle = Arc<Mutex<Option<Child>>>;
+pub trait ChildMonitor: Send {
+    fn has_exited(&self, child: &mut Child) -> io::Result<bool>;
+    fn wait(&self, child: &mut Child) -> io::Result<ExitStatus>;
+}
 
 pub struct Worker {
     module: Module,
@@ -24,6 +28,7 @@ pub struct Worker {
     replies: Receiver<Vec<u8>>,
     diagnostics: Option<ProcessDiagnostics>,
     stderr: Option<StderrCapture>,
+    monitor: Option<Box<dyn ChildMonitor>>,
 }
 
 impl Worker {
@@ -33,6 +38,7 @@ impl Worker {
         diagnostics: Option<ProcessDiagnostics>,
         capture_stderr: impl FnOnce(&ProcessDiagnostics, &mut Process) -> io::Result<StderrCapture>,
         activating: bool,
+        manage: impl FnOnce(&Child) -> io::Result<Option<Box<dyn ChildMonitor>>>,
     ) -> Result<Self, &'static str> {
         process
             .stdin(Stdio::piped())
@@ -45,6 +51,14 @@ impl Worker {
             .map_err(|_| "module_start_failed")?;
         let mut child = process.spawn().map_err(|_| "module_start_failed")?;
         drop(process);
+        let monitor = match manage(&child) {
+            Ok(wait) => wait,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("module_start_failed");
+            }
+        };
         let mut writer = child.stdin.take().expect("piped stdin");
         let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
         let (sender, replies) = mpsc::sync_channel(1);
@@ -59,6 +73,7 @@ impl Worker {
             replies,
             diagnostics,
             stderr,
+            monitor,
         };
         std::thread::Builder::new()
             .name(format!("empmod-{}", module.id()))
@@ -163,7 +178,11 @@ impl Worker {
         self.commands.take();
         if self.module == Module::Aero && !handoff {
             let until = std::time::Instant::now() + Duration::from_secs(5);
-            while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until {
+            let mut running = || match &self.monitor {
+                Some(monitor) => matches!(monitor.has_exited(&mut child), Ok(false)),
+                None => matches!(child.try_wait(), Ok(None)),
+            };
+            while std::time::Instant::now() < until && running() {
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "关闭 Aero 命令通道后按固定间隔等待其自行退出，再执行强制清理"
@@ -174,7 +193,10 @@ impl Worker {
         if !handoff {
             let _ = child.kill();
         }
-        let status = child.wait();
+        let status = match self.monitor.take() {
+            Some(monitor) => monitor.wait(&mut child),
+            None => child.wait(),
+        };
         drop(self.stderr.take());
         if let Some(log) = &self.diagnostics {
             log.exited(&status);

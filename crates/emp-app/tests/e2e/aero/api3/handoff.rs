@@ -9,11 +9,8 @@ const GATE: &str = "EMP_AERO_HANDOFF_GATE";
 const DB: &str = "EMP_AERO_HANDOFF_DB";
 const CHILD: &str = "e2e::aero::api3::handoff::child_process";
 
-fn worker(workspace: &Workspace, api3: bool, gate: SocketAddr) -> BuiltModule {
-    let path = workspace
-        .root
-        .join(if api3 { "candidate" } else { "previous" });
-    let mode = if api3 { "candidate" } else { "previous" };
+fn worker(workspace: &Workspace, mode: &str, gate: SocketAddr) -> BuiltModule {
+    let path = workspace.root.join(mode);
     let db = workspace.root.join("aero/sessions.sqlite3");
     let exe = std::env::current_exe().unwrap();
     emp_test_support::write_executable(
@@ -24,10 +21,18 @@ fn worker(workspace: &Workspace, api3: bool, gate: SocketAddr) -> BuiltModule {
             exe.display(),
         ),
     );
-    if api3 {
-        BuiltModule::from_api3_binary(&path, "aero", super::super::version(true))
-    } else {
+    if mode == "previous" {
         BuiltModule::from_binary(&path, "aero")
+    } else {
+        BuiltModule::from_api3_binary(&path, "aero", candidate_version(mode))
+    }
+}
+
+fn candidate_version(mode: &str) -> &'static str {
+    if mode == "compatible" {
+        "0.10.19-beta"
+    } else {
+        super::super::version(true)
     }
 }
 
@@ -44,7 +49,11 @@ fn child_process() {
     let deadline = Deadline::after(io_timeout());
     let gate: SocketAddrV4 = std::env::var(GATE).unwrap().parse().unwrap();
     let db = PathBuf::from(std::env::var_os(DB).unwrap());
-    let version = super::super::version(mode == "candidate");
+    let version = if mode == "previous" {
+        super::super::version(false)
+    } else {
+        candidate_version(&mode)
+    };
     if mode == "previous" {
         use std::io::BufRead;
         writeln!(
@@ -95,10 +104,15 @@ fn child_process() {
     let mut handlers = Handlers::default();
     let data = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = data.local_addr().unwrap().port();
+    let capabilities = if mode == "compatible" {
+        json!({"lifecycle":1})
+    } else {
+        json!({"lifecycle":1,"state_check":1})
+    };
     handlers.register(INITIALIZE, move |_, _, _| {
         Ok(json!({"data_port":port,"manifest":{"id":"aero",
             "module_version":version,"host_api":{"major":3,"min_minor":0},
-            "capabilities":{"lifecycle":1},"contributions":[]}}))
+            "capabilities":capabilities,"contributions":[]}}))
     });
     handlers.register(emp_modules::handshake::AERO_DRAIN, |_, _, _| {
         Ok(json!(true))
@@ -106,6 +120,16 @@ fn child_process() {
     handlers.register(
         emp_modules::handshake::AERO_ACTIVATE,
         move |params, _, _| {
+            if mode == "compatible" {
+                return Ok(Value::Null);
+            }
+            if mode == "reject" {
+                return Err(emp_modules::peer::ResponseError {
+                    code: -32603,
+                    message: "candidate activation failure".into(),
+                    data: None,
+                });
+            }
             let path = PathBuf::from(params.as_str().unwrap()).join("sessions.sqlite3");
             let committed = rusqlite::Connection::open_with_flags(
                 path,
@@ -158,13 +182,43 @@ fn aero_fallback_does_not_republish_corrupt_shared_state() {
     check_handoff(b'b');
 }
 
+#[test]
+fn aero_handoff_deadline_releases_change_and_shutdown_can_reap_the_old_process() {
+    check_handoff(b't');
+}
+
+#[test]
+fn compatible_api3_aero_leaves_a_zero_byte_database_unchanged() {
+    let workspace = Workspace::new();
+    workspace.write_config(json!({}));
+    let gate = sideband();
+    let candidate = worker(&workspace, "compatible", gate.local_addr().unwrap());
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    let artifact = candidate.stage(&directory);
+    let db = workspace.root.join("aero/sessions.sqlite3");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    fs::write(&db, []).unwrap();
+    let emp = start_with_modules(
+        &workspace,
+        &json!({"aero":{"enabled":true,"versions":{},
+        "by_host_api":{"3":{"artifact":artifact}}}}),
+    );
+    let status = emp.status("aero");
+    assert_eq!(status["active"], false);
+    assert_eq!(status["error"], "aero_runtime_unavailable");
+    assert_eq!(status["installed_version"], "0.10.19-beta");
+    emp.stop();
+    assert_eq!(fs::read(db).unwrap(), b"");
+}
+
 fn check_handoff(action: u8) {
     let workspace = Workspace::new();
     workspace.write_config(json!({}));
     let gate = sideband();
     let address = gate.local_addr().unwrap();
-    let old = worker(&workspace, false, address);
-    let candidate = worker(&workspace, true, address);
+    let old = worker(&workspace, "previous", address);
+    let candidate = worker(&workspace, "candidate", address);
     let candidate_digest = candidate.digest.clone();
     let release = ModuleRelease::start(&[candidate]);
     let directory = workspace.root.join("state/modules");
@@ -192,7 +246,7 @@ fn check_handoff(action: u8) {
     let emp = ModuleEmp::spawn(&workspace, command);
     assert_eq!(emp.status("aero")["active"], true);
     let wait = Deadline::after(io_timeout());
-    std::thread::scope(|scope| {
+    let timed_out = std::thread::scope(|scope| {
         let update =
             scope.spawn(|| emp.post("/api/modules", &json!({"id":"aero","action":"update"})));
         let mut exiting = Observation::next(&gate, &wait);
@@ -200,13 +254,15 @@ fn check_handoff(action: u8) {
         let status = emp.status("aero");
         assert_eq!(status["draining"], true, "{status}");
         assert_eq!(status["active_revision"], old.digest);
-        exiting.send(action, &wait);
-        if action != b'x' {
-            assert_eq!(exiting.read(&wait), Some(b'd'));
-            assert_eq!(
-                Observation::next(&gate, &wait).value["committed"],
-                action != b'b'
-            );
+        if action != b't' {
+            exiting.send(action, &wait);
+            if action != b'x' {
+                assert_eq!(exiting.read(&wait), Some(b'd'));
+                assert_eq!(
+                    Observation::next(&gate, &wait).value["committed"],
+                    action != b'b'
+                );
+            }
         }
         let response = update.join().unwrap();
         assert_eq!(
@@ -215,8 +271,23 @@ fn check_handoff(action: u8) {
             "{}",
             response.text()
         );
+        if action == b't' {
+            assert_eq!(response.json()["error"]["code"], "module exit unavailable");
+        }
+        (action == b't').then_some(exiting)
     });
     let status = emp.status("aero");
+    if let Some(mut old_process) = timed_out {
+        assert_eq!(status["active"], false, "{status}");
+        assert!(status["active_revision"].is_null(), "{status}");
+        assert_eq!(fs::read(directory.join("modules.json")).unwrap(), settings);
+        let retry = emp.post("/api/modules", &json!({"id":"aero","action":"enable"}));
+        assert_eq!(retry.status, 409, "{}", retry.text());
+        assert_eq!(retry.json()["error"]["code"], "module exit unavailable");
+        emp.stop();
+        assert_eq!(old_process.read(&wait), None);
+        return;
+    }
     if action == b'b' {
         assert_eq!(status["active"], false, "{status}");
         assert_eq!(status["error"], "aero_runtime_unavailable");
@@ -303,14 +374,24 @@ fn aero_corrupt_sqlite_is_unavailable_and_is_preserved() {
     fs::create_dir_all(database.parent().unwrap()).unwrap();
     for api3 in [false, true] {
         let installs = json!({"aero":aero_install(&workspace, api3)});
-        for setup in ["invalid-header", "empty-file", "missing-column"] {
+        for setup in [
+            "invalid-header",
+            "empty-file",
+            "missing-column",
+            "non-unique-id",
+        ] {
             match setup {
                 "invalid-header" => fs::write(&database, [b'x'; 256]).unwrap(),
                 "empty-file" => fs::write(&database, []).unwrap(),
                 _ => {
+                    let schema = if setup == "missing-column" {
+                        "CREATE TABLE sessions (id TEXT PRIMARY KEY)"
+                    } else {
+                        "CREATE TABLE sessions (id TEXT, state TEXT)"
+                    };
                     rusqlite::Connection::open(&database)
                         .unwrap()
-                        .execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)", [])
+                        .execute(schema, [])
                         .unwrap();
                 }
             }
@@ -335,6 +416,16 @@ fn aero_corrupt_sqlite_is_unavailable_and_is_preserved() {
 #[test]
 #[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
 fn packaged_api3_continues_a_session_committed_by_api2() {
+    packaged_handoff(false);
+}
+
+#[test]
+#[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
+fn packaged_api2_continues_the_session_after_a_candidate_fails_to_activate() {
+    packaged_handoff(true);
+}
+
+fn packaged_handoff(fail: bool) {
     let upstream = Upstream::start();
     let workspace = inference_fixture(&upstream);
     upstream.reply_response_script(&[
@@ -351,7 +442,12 @@ fn packaged_api3_continues_a_session_committed_by_api2() {
             3,
         ),
     ]);
-    let candidate = super::super::packaged_module(true);
+    let candidate = if fail {
+        let gate = sideband();
+        worker(&workspace, "reject", gate.local_addr().unwrap())
+    } else {
+        super::super::packaged_module(true)
+    };
     let release = ModuleRelease::start(&[candidate]);
     let installs = json!({"aero":aero_install(&workspace, false)});
     save_modules(&workspace, &installs);
@@ -366,8 +462,19 @@ fn packaged_api3_continues_a_session_committed_by_api2() {
         &json!({"model":"aero/Inference","input":"old turn"}),
     );
     assert_eq!(first.status, 200, "{}", first.text());
+    upstream.next_forwarded();
     let previous = first.json()["id"].clone();
-    emp.change("aero", "update");
+    if fail {
+        let response = emp.post("/api/modules", &json!({"id":"aero","action":"update"}));
+        assert_eq!(response.status, 409, "{}", response.text());
+        assert!(emp.status("aero")["active"].as_bool().unwrap());
+        assert_eq!(
+            emp.status("aero")["active_revision"],
+            installs["aero"]["artifact"]["digest"]
+        );
+    } else {
+        emp.change("aero", "update");
+    }
     let continued = post_inference(
         &emp,
         "/v1/responses",
@@ -380,6 +487,10 @@ fn packaged_api3_continues_a_session_committed_by_api2() {
         continued.json()["output"][0]["content"][0]["text"],
         "Committed history"
     );
+    let forwarded = upstream.next_forwarded().body.unwrap()["input"].to_string();
+    for marker in ["old turn", "Committed history", "next turn"] {
+        assert!(forwarded.contains(marker), "{forwarded}");
+    }
     emp.stop();
 }
 
@@ -400,6 +511,12 @@ fn packaged_api3_reports_unreadable_sqlite_as_host_io() {
         )
         .unwrap();
     fs::set_permissions(&database, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&database).is_ok() {
+        eprintln!(
+            "skipping unreadable Aero database: current identity can bypass file permissions"
+        );
+        return;
+    }
     let (mut child, reader, writer) = launch(Command::new(package()));
     let peer = Peer::connect(Side::Host, reader, writer, Handlers::default()).unwrap();
     let deadline = Deadline::after(io_timeout());

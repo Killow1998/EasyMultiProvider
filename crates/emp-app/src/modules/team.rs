@@ -118,7 +118,14 @@ impl Profile {
                 recovery_required: !configured_shares.is_empty(),
                 ..Store::default()
             }),
-            _ => vault.read_encrypted_json(&path).and_then(|raw| {
+            Err(_) => Err(FilesystemError::ManagedFileUnavailable),
+            Ok(metadata)
+                if !metadata.is_file()
+                    || emp_state::filesystem::metadata_is_link_or_reparse(&metadata) =>
+            {
+                Err(FilesystemError::ManagedFileNotRegular)
+            }
+            Ok(_) => vault.read_encrypted_json(&path).and_then(|raw| {
                 serde_json::from_value(raw).map_err(|_| FilesystemError::InvalidJson)
             }),
         };
@@ -128,8 +135,7 @@ impl Profile {
         };
         if let Some(store) = &mut store
             && store.device.is_empty()
-            && let Ok(device) = std::fs::read_to_string(path.with_file_name("team-device-id"))
-            && valid_identifier(&device)
+            && let Some(device) = read_device_id(&path)
         {
             store.device = device;
         }
@@ -278,7 +284,10 @@ impl Profile {
         let mut config = settings.edit().map_err(|_| Failure::unavailable())?;
         let mut updated = config.clone();
         let old = if finish_uninstall.is_some() && self.load_error.lock().unwrap().is_some() {
-            Store::default()
+            Store {
+                device: read_device_id(&self.path).unwrap_or_default(),
+                ..Store::default()
+            }
         } else {
             self.snapshot()?
         };
@@ -474,13 +483,20 @@ pub(super) fn can_migrate(identity: &Value) -> bool {
     )
 }
 
+fn read_device_id(profile: &Path) -> Option<String> {
+    fs::read_to_string(profile.with_file_name("team-device-id"))
+        .ok()
+        .filter(|device| valid_identifier(device))
+}
+
 pub(super) fn valid_identifier(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub(super) fn read_budget_notices<T: DeserializeOwned>(path: &Path) -> std::io::Result<Vec<T>> {
     match fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(error),
     }

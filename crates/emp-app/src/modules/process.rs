@@ -121,6 +121,7 @@ impl io::Read for StderrPipe {
 pub struct ModuleProcess {
     connection: PeerHandle,
     pub(crate) data_endpoint: Option<DataEndpoint>,
+    pub(crate) state_check: bool,
     generation: Arc<Generation>,
     exit: oneshot::Receiver<io::Result<ExitStatus>>,
     pub(crate) diagnostics: Option<ProcessDiagnostics>,
@@ -434,6 +435,7 @@ impl ModuleProcess {
         let mut process = Self {
             connection,
             data_endpoint: None,
+            state_check: false,
             generation,
             exit,
             diagnostics,
@@ -448,10 +450,10 @@ impl ModuleProcess {
                     manifest,
                     data_port,
                 },
-                stderr_text,
+                capabilities,
             ) = Initialized::from_runtime_probe(value).map_err(StartError::InvalidManifest)?;
             let manifest = ValidatedManifest::validate(manifest).map_err(StartError::Manifest)?;
-            Ok((manifest, data_port, stderr_text))
+            Ok((manifest, data_port, capabilities))
         })
         .await
         .map_err(|error| StartError::Host(io::Error::other(error)))
@@ -464,11 +466,12 @@ impl ModuleProcess {
                     .map(|(manifest, _, _)| manifest.module_version.as_str()),
                 result
                     .as_ref()
-                    .is_ok_and(|(_, _, stderr_text)| *stderr_text),
+                    .is_ok_and(|(_, _, capabilities)| capabilities.diagnostics),
             );
         }
         match result {
-            Ok((manifest, data_port, _)) => {
+            Ok((manifest, data_port, capabilities)) => {
+                process.state_check = capabilities.state_check;
                 process.data_endpoint = data_port.map(|port| DataEndpoint {
                     port,
                     authorization,

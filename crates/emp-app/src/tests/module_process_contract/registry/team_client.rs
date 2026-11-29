@@ -2789,3 +2789,57 @@ fn team_enable_rejects_history_damaged_after_core_start() {
         assert_eq!(fs::read(&history).unwrap(), damaged);
     });
 }
+
+#[test]
+fn repeat_team_activation_rejects_the_call_before_reading_the_new_path() {
+    fixture(false, false, async |server, root, _, _| {
+        let new_path = root.join("unreadable-notices");
+        fs::create_dir(&new_path).unwrap();
+        let active = active(server);
+        let reply =
+            active
+                .connection
+                .call(emp_modules::team_host::ACTIVATE, json!(new_path), budget());
+        assert!(matches!(reply,
+            Err(emp_modules::peer::CallError::Remote(error))
+                if error.code == -32602 && error.message == "Team already activated"
+        ));
+    });
+}
+
+#[test]
+fn concurrent_team_activation_reports_invalid_params_for_the_losing_call() {
+    use crate::modules::process::ModuleProcess;
+    use emp_modules::{peer::Handlers, team_host::ACTIVATE};
+
+    super::with_registry_server(async |_, root| {
+        let first = super::test_fifo(root.join("first-notices"));
+        let second = super::test_fifo(root.join("second-notices"));
+        let (process, _) = ModuleProcess::start(
+            super::fixture("team-api3"),
+            root,
+            Handlers::default(),
+            budget(),
+            None,
+        )
+        .await
+        .unwrap();
+        let peer = process.connection();
+        let winner = peer.start_request(ACTIVATE, json!(first)).unwrap();
+        let loser = peer.start_request(ACTIVATE, json!(second)).unwrap();
+        let (mut first_writer, mut second_writer) = tokio::join!(
+            super::wait_for_fifo_reader(first),
+            super::wait_for_fifo_reader(second),
+        );
+        first_writer.write_all(b"[]").unwrap();
+        drop(first_writer);
+        assert_eq!(winner.wait(budget()).unwrap(), Value::Null);
+        second_writer.write_all(b"[]").unwrap();
+        drop(second_writer);
+        assert!(matches!(loser.wait(budget()),
+            Err(emp_modules::peer::CallError::Remote(error))
+                if error.code == -32602 && error.message == "Team already activated"
+        ));
+        process.stop().await.unwrap();
+    });
+}

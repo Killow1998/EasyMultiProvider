@@ -152,11 +152,18 @@ impl GatewayClientsHandle {
             path: &std::path::Path,
             vault: &emp_state::VaultStore,
         ) -> Result<Vec<Client>, crate::error::AppError> {
-            let raw = match std::fs::read(path) {
-                Ok(raw) => raw,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(error) => return Err(error.into()),
+            use emp_state::filesystem::{OpenRegularError, open_regular};
+            use std::io::Read;
+            let mut file = match open_regular(path) {
+                Ok(Some((file, _))) => file,
+                Ok(None) => return Ok(Vec::new()),
+                Err(OpenRegularError::NotRegular) => {
+                    return Err(FilesystemError::ManagedFileNotRegular.into());
+                }
+                Err(OpenRegularError::Io(error)) => return Err(error.into()),
             };
+            let mut raw = Vec::new();
+            file.read_to_end(&mut raw)?;
             let value = if raw.starts_with(emp_state::vault::VAULT_MAGIC) {
                 vault.read_encrypted_json(path)?
             } else {
@@ -169,7 +176,8 @@ impl GatewayClientsHandle {
         let (clients, load_error) = match load(&path, vault) {
             Ok(clients) => (clients, None),
             Err(crate::error::AppError::Filesystem(
-                error @ (FilesystemError::InvalidJson
+                error @ (FilesystemError::ManagedFileNotRegular
+                | FilesystemError::InvalidJson
                 | FilesystemError::CredentialDecryptFailed
                 | FilesystemError::CredentialFileTooLarge),
             )) => (Vec::new(), Some(error)),

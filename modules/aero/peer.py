@@ -24,13 +24,13 @@ def unique_object(items):
     result = {}
     for key, value in items:
         if key in result:
-            raise ValueError("duplicate JSON key")
+            raise FrameError("duplicate JSON key")
         result[key] = value
     return result
 
 
 def invalid_constant(value):
-    raise ValueError("invalid JSON constant: " + value)
+    raise FrameError("invalid JSON constant: " + value)
 
 
 def read_frame(reader):
@@ -77,7 +77,7 @@ def encode(**message):
     )
     header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
     if len(header) + len(body) > MAX_FRAME_BYTES:
-        raise ValueError("invalid frame length")
+        raise FrameError("invalid frame length")
     return header + body
 
 
@@ -94,7 +94,7 @@ def request_id(value, prefix):
         or not re.fullmatch(prefix + r"(0|[1-9][0-9]{0,19})", value)
         or int(value[2:]) >= 2**64
     ):
-        raise ValueError("invalid request ID")
+        raise FrameError("invalid request ID")
     return value
 
 
@@ -178,13 +178,13 @@ class Peer:
         if "method" not in message:
             identifier = request_id(message["id"], "m:")
             if ("error" in message) == ("result" in message):
-                raise ValueError("invalid reply")
+                raise FrameError("invalid reply")
             error = None
             result = message.get("result")
             if "error" in message:
                 response_error = message["error"]
                 if not isinstance(response_error, dict):
-                    raise ValueError("invalid reply error")
+                    raise FrameError("invalid reply error")
                 code = response_error.get("code")
                 description = response_error.get("message")
                 if (
@@ -192,7 +192,7 @@ class Peer:
                     or not -(2**31) <= code < 2**31
                     or not isinstance(description, str)
                 ):
-                    raise ValueError("invalid reply error")
+                    raise FrameError("invalid reply error")
                 error = RpcError(code, description)
             with self.lock:
                 reply = self.pending.pop(identifier, None)
@@ -203,7 +203,7 @@ class Peer:
                         reply.set_exception(error)
             return
         if not isinstance(method, str):
-            raise ValueError("invalid method")
+            raise FrameError("invalid method")
         if method == CANCEL_REQUEST and "id" not in message:
             identifier = request_id(params["id"], "h:")
             with self.lock:
@@ -218,7 +218,7 @@ class Peer:
             if self.closed.is_set():
                 return
             if identifier in self.incoming:
-                raise ValueError("duplicate request ID")
+                raise FrameError("duplicate request ID")
             if handler is None:
                 if identifier is not None:
                     self.frames.put(encode_reply(identifier, error={"code": -32601, "message": method}))

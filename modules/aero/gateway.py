@@ -230,6 +230,9 @@ class StoreUnavailable(Exception):
 
 
 class Store:
+    LOAD = "SELECT state FROM sessions WHERE id = ?"
+    SAVE = "INSERT INTO sessions VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state"
+
     def __init__(self, directory, deferred=False):
         self.path = directory / "sessions.sqlite3"
         self.db = None
@@ -247,15 +250,14 @@ class Store:
             try:
                 uri = self.path.absolute().as_uri() + "?mode=ro&immutable=1"
                 with closing(sqlite3.connect(uri, uri=True)) as db:
-                    (columns,) = db.execute(
-                        "SELECT count(*) FROM pragma_table_info('sessions') "
-                        "WHERE name IN ('id', 'state') AND EXISTS "
-                        "(SELECT 1 FROM sqlite_master WHERE name = 'sessions' AND type = 'table')"
-                    ).fetchone()
+                    db.execute("PRAGMA schema_version").fetchone()
+                    try:
+                        db.execute("EXPLAIN " + self.LOAD, (None,))
+                        db.execute("EXPLAIN " + self.SAVE, (None, None))
+                    except sqlite3.Error as error:
+                        raise StoreUnavailable(True) from error
             except sqlite3.Error as error:
                 raise StoreUnavailable(type(error) is sqlite3.DatabaseError) from error
-            if columns != 2:
-                raise StoreUnavailable(True)
         else:
             self.open()
 
@@ -282,7 +284,7 @@ class Store:
     def get(self, key):
         with self.lock:
             row = self.open().execute(
-                "SELECT state FROM sessions WHERE id = ?", (key,)
+                self.LOAD, (key,)
             ).fetchone()
             return json.loads(row[0]) if row else None
 
@@ -290,7 +292,7 @@ class Store:
         with self.lock:
             db = self.open()
             db.execute(
-                "INSERT INTO sessions VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state",
+                self.SAVE,
                 (key, json.dumps(state, ensure_ascii=False)),
             )
             db.commit()

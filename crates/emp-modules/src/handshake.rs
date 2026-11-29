@@ -14,6 +14,7 @@ pub const LIFECYCLE: &str = "lifecycle";
 pub const TEAM_OPERATIONS: &str = "team_operations";
 pub const TEAM_NOTICE: &str = "team_notice";
 pub const DIAGNOSTICS: &str = "diagnostics";
+pub const STATE_CHECK: &str = "state_check";
 
 fn required_capabilities(id: &str) -> &'static [(&'static str, u16)] {
     match id {
@@ -40,6 +41,11 @@ pub struct Initialized {
     pub data_port: Option<NonZeroU16>,
 }
 
+pub struct RuntimeCapabilities {
+    pub diagnostics: bool,
+    pub state_check: bool,
+}
+
 impl Initialized {
     #[must_use]
     pub fn with_capabilities(self, capabilities: &[(&str, u16)]) -> Value {
@@ -49,14 +55,16 @@ impl Initialized {
         initialized
     }
 
-    pub fn from_runtime_probe(value: Value) -> Result<(Self, bool), serde_json::Error> {
+    pub fn from_runtime_probe(
+        value: Value,
+    ) -> Result<(Self, RuntimeCapabilities), serde_json::Error> {
         Self::decode(value, true)
     }
 
     fn decode<'de, D: Deserializer<'de>>(
         deserializer: D,
         runtime_probe: bool,
-    ) -> Result<(Self, bool), D::Error> {
+    ) -> Result<(Self, RuntimeCapabilities), D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
@@ -96,7 +104,10 @@ impl Initialized {
                 manifest,
                 data_port,
             },
-            capabilities.get(DIAGNOSTICS) == Some(&1),
+            RuntimeCapabilities {
+                diagnostics: capabilities.get(DIAGNOSTICS) == Some(&1),
+                state_check: capabilities.get(STATE_CHECK) == Some(&1),
+            },
         ))
     }
 }

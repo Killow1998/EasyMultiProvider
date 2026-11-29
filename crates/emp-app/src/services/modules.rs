@@ -5,7 +5,7 @@ pub(crate) use v3::V3Host;
 
 use crate::error::AppError;
 use crate::modules::{
-    GatewayClientsHandle, host, legacy_policy, legacy_runtime,
+    ActiveWorker, GatewayClientsHandle, host, legacy_policy, legacy_runtime,
     registry::{Claim, ModuleRegistry, Protocol, Runtime, Selection},
     team_client,
 };
@@ -24,6 +24,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::oneshot;
 use v3::StartError;
 
 const MODULE_UPDATE_ROLLED_BACK: &str = "module_update_rolled_back";
@@ -39,6 +40,11 @@ struct Probe<'a> {
     current: Selection,
 }
 
+type AeroExit = (
+    Arc<ActiveWorker>,
+    oneshot::Receiver<std::io::Result<std::process::ExitStatus>>,
+);
+
 pub(crate) struct Modules {
     pub(crate) registry: Arc<ModuleRegistry>,
     v3: Option<V3Host>,
@@ -49,6 +55,7 @@ pub(crate) struct Modules {
     recovered: AtomicBool,
     pending_installs: Mutex<Option<InstallBaseline>>,
     team_writes: Mutex<()>,
+    aero_exit: Mutex<Option<AeroExit>>,
 }
 
 struct InstallBaseline {
@@ -99,6 +106,9 @@ impl Modules {
 
     pub(crate) fn stop(&self) {
         let _changes = self.registry.claim_all();
+        if let Some((worker, _)) = self.aero_exit.lock().unwrap().take() {
+            worker.stop_handoff();
+        }
         if let Some(active) = self.registry.get(host::TEAM) {
             let _ = team_client::drain(&active, &self.registry.probes);
         }
@@ -252,6 +262,15 @@ impl Modules {
 
     fn probe(&self, module: Module) -> Result<Probe<'_>, &'static str> {
         let owner = self.registry.claim(module.id())?;
+        if module == Module::Aero {
+            let mut exit = self.aero_exit.lock().unwrap();
+            if let Some((_, pending)) = exit.as_mut()
+                && !matches!(pending.try_recv(), Ok(Ok(_)))
+            {
+                return Err("module exit unavailable");
+            }
+            *exit = None;
+        }
         let original = self.registry.installs().get(&module).cloned();
         Ok(Probe {
             modules: self,
@@ -595,17 +614,40 @@ impl Probe<'_> {
                 && self.module == Module::Aero
                 && let Some(old) = self.current.runtime.as_ref().and_then(Runtime::v2)
             {
-                if aero_upgrade {
-                    retired = Some((old.artifact(), false));
-                    let status = old
-                        .retire("protocol_upgrade", true)
-                        .map_err(StartError::Host)?;
-                    retired = Some((old.artifact(), true));
-                    if !status.success() {
-                        return Err(StartError::change("module_start_failed"));
+                let runtime = &modules.v3.as_ref().expect("Aero host").runtime;
+                let state = modules
+                    .registry
+                    .host_state
+                    .get()
+                    .and_then(std::sync::Weak::upgrade);
+                let mut exit = old
+                    .handoff(if aero_upgrade {
+                        "protocol_upgrade"
+                    } else {
+                        reason
+                    })
+                    .map_err(StartError::Host)?;
+                let status = runtime.block_on(async {
+                    tokio::select! {
+                        result = &mut exit => result.ok().and_then(Result::ok),
+                        () = async {
+                            if let Some(state) = state {
+                                state.wait_for_shutdown().await;
+                            } else {
+                                std::future::pending().await
+                            }
+                        } => None,
+                        () = tokio::time::sleep(Duration::from_secs(5)) => None,
                     }
-                } else {
-                    let _ = old.retire(reason, false);
+                });
+                let Some(status) = status else {
+                    *modules.aero_exit.lock().unwrap() = Some((old.clone(), exit));
+                    modules.mark_unavailable(self.module, "module_stopped");
+                    return Err(StartError::change("module exit unavailable"));
+                };
+                retired = Some(old.artifact());
+                if !status.success() {
+                    return Err(StartError::change("module_start_failed"));
                 }
             }
             publish()
@@ -622,16 +664,12 @@ impl Probe<'_> {
             published
         };
         if result.is_err()
-            && let Some((artifact, exited)) = retired
+            && let Some(artifact) = retired
         {
-            let restart = if exited {
-                self.check_private_state(true).and_then(|()| {
-                    self.open_v2([Some(&artifact.digest), None], None)
-                        .map_err(StartError::Candidate)
-                })
-            } else {
-                Err(StartError::Candidate("module_stopped"))
-            };
+            let restart = self.check_private_state(true).and_then(|()| {
+                self.open_v2([Some(&artifact.digest), None], None)
+                    .map_err(StartError::Candidate)
+            });
             match restart {
                 Ok((worker, _)) => {
                     worker.published();
@@ -666,35 +704,47 @@ impl Probe<'_> {
         Ok(())
     }
 
+    fn check_aero_state(&self, directory: &std::path::Path) -> Result<(), StartError> {
+        let unavailable = "aero_runtime_unavailable";
+        legacy_runtime(self.module.id())
+            .validate_aero_state(directory)
+            .map_err(|error| StartError::state(error, unavailable, unavailable))
+    }
+
     fn check_private_state(&self, api2: bool) -> Result<(), StartError> {
         let modules = self.modules;
-        let error = match self.module {
-            Module::Gateway => modules.gateway_clients.load_error(),
-            Module::Team => modules
-                .registry
-                .host_state
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-                .filter(|state| !legacy_policy(state).team_state_available())
-                .map(|_| "workspace_local_storage_unavailable"),
-            Module::Aero if api2 => {
-                let state = modules
+        match self.module {
+            Module::Gateway => modules
+                .gateway_clients
+                .load_error()
+                .map_or(Ok(()), |error| Err(StartError::PrivateState(error))),
+            Module::Team => {
+                if let Some(state) = modules
+                    .registry
+                    .host_state
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                {
+                    let unavailable = "workspace_local_storage_unavailable";
+                    let storage = if api2 {
+                        "module_start_failed"
+                    } else {
+                        unavailable
+                    };
+                    legacy_policy(&state)
+                        .prepare_team(api2)
+                        .map_err(|error| StartError::state(error, unavailable, storage))?;
+                }
+                Ok(())
+            }
+            Module::Aero if api2 => self.check_aero_state(
+                &modules
                     .packages
                     .v3_state_dir(self.module.id())
-                    .map_err(StartError::Storage)?;
-                return legacy_runtime(self.module.id())
-                    .validate_aero_state(&state)
-                    .map_err(|error| {
-                        if error.kind() == std::io::ErrorKind::InvalidData {
-                            StartError::PrivateState("aero_runtime_unavailable")
-                        } else {
-                            StartError::Storage("aero_runtime_unavailable")
-                        }
-                    });
-            }
-            _ => None,
-        };
-        error.map_or(Ok(()), |error| Err(StartError::PrivateState(error)))
+                    .map_err(StartError::Storage)?,
+            ),
+            _ => Ok(()),
+        }
     }
 
     fn run(
@@ -872,27 +922,29 @@ impl Probe<'_> {
         }
         let replacing = !matches!((&next, self.current.runtime.as_ref().and_then(Runtime::v2)),
             (Some(next), Some(old)) if Arc::ptr_eq(next, old));
+        let aero_preflight = self.module == Module::Aero
+            && replacing
+            && next.is_some()
+            && self
+                .current
+                .runtime
+                .as_ref()
+                .and_then(Runtime::v2)
+                .is_some();
+        if aero_preflight {
+            self.check_private_state(true)?;
+        }
         self.deploy(updated, startup, replacing, false, || {
-            if next.is_some() {
+            if let Some(worker) = &next {
                 if startup.is_some() && self.module == Module::Gateway {
                     self.owner.slot().protocol = Some(Protocol::V2);
                 }
-                self.check_private_state(true)?;
-            }
-            if self.module == Module::Team
-                && next.is_some()
-                && self.current.protocol == Some(Protocol::V3)
-                && let Some(state) = modules
-                    .registry
-                    .host_state
-                    .get()
-                    .and_then(std::sync::Weak::upgrade)
-            {
-                legacy_policy(&state)
-                    .reload_budget_notices()
-                    .map_err(|_| StartError::change("module_start_failed"))?;
-            }
-            if let Some(worker) = &next {
+                if !aero_preflight {
+                    self.check_private_state(true)?;
+                }
+                if aero_preflight && !worker.is_running() {
+                    return Err(StartError::Candidate("module_stopped"));
+                }
                 worker.published();
             }
             self.owner.slot().configure_v2(self.module, next, rollback);
@@ -1019,6 +1071,7 @@ impl PendingModules {
             pending_installs: Mutex::default(),
             v3,
             team_writes: Mutex::new(()),
+            aero_exit: Mutex::default(),
         })
     }
 }

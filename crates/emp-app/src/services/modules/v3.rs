@@ -80,6 +80,14 @@ impl StartError {
         Self::Host(io::Error::other(error))
     }
 
+    pub(super) fn state(error: io::Error, corrupt: &'static str, host_io: &'static str) -> Self {
+        if error.kind() == io::ErrorKind::InvalidData {
+            Self::PrivateState(corrupt)
+        } else {
+            Self::Storage(host_io)
+        }
+    }
+
     pub(super) fn into_io(self) -> io::Error {
         match self {
             Self::Candidate(error) | Self::Storage(error) | Self::PrivateState(error) => {
@@ -226,14 +234,11 @@ impl PreparedV3<'_> {
         let packages = &probe.modules.packages;
         let deadline = Duration::from_secs(5);
         let incompatible = |_| StartError::Candidate("incompatible_module");
-        let diagnostics = self
-            .process
-            .as_ref()
-            .unwrap()
-            .diagnostics
-            .as_ref()
-            .unwrap()
-            .clone();
+        let child = self.process.as_ref().unwrap();
+        if id == AERO_ID && !child.state_check {
+            probe.check_aero_state(&self.state_dir)?;
+        }
+        let diagnostics = child.diagnostics.as_ref().unwrap().clone();
         diagnostics.phase("activating");
         packages
             .activate_state_dir(&self.state_dir)

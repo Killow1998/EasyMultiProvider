@@ -120,15 +120,33 @@ pub fn read_file_limited(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> 
     read_to_limit(&mut file, limit)
 }
 
-/// Open without following final links/reparse points or blocking on FIFOs/devices.
-fn open_nofollow_for_read(path: &Path) -> std::io::Result<fs::File> {
+#[derive(Debug)]
+pub enum OpenRegularError {
+    NotRegular,
+    Io(std::io::Error),
+}
+
+pub fn open_regular(path: &Path) -> Result<Option<(fs::File, fs::Metadata)>, OpenRegularError> {
+    let regular =
+        |metadata: &fs::Metadata| metadata.is_file() && !metadata_is_link_or_reparse(metadata);
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !regular(&metadata) => return Err(OpenRegularError::NotRegular),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(OpenRegularError::Io(error)),
+        Ok(_) => {}
+    }
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(windows)]
     options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    options.open(path)
+    let file = options.open(path).map_err(OpenRegularError::Io)?;
+    let metadata = file.metadata().map_err(OpenRegularError::Io)?;
+    if !regular(&metadata) {
+        return Err(OpenRegularError::NotRegular);
+    }
+    Ok(Some((file, metadata)))
 }
 
 /// Create a real directory with mode 0700 on Unix or a protected current-user DACL on Windows.
@@ -418,24 +436,8 @@ impl FileTransaction {
         if self.snapshots.iter().any(|snapshot| snapshot.path == path) {
             return Ok(());
         }
-        let snapshot = match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                if metadata_is_link_or_reparse(&metadata) || !metadata.is_file() {
-                    return Err(FilesystemError::ManagedFileNotRegular);
-                }
-                let mut file = open_nofollow_for_read(&path).map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        FilesystemError::ManagedFileUnavailable
-                    } else {
-                        FilesystemError::ManagedFileNotRegular
-                    }
-                })?;
-                let metadata = file
-                    .metadata()
-                    .map_err(|_| FilesystemError::ManagedFileUnavailable)?;
-                if metadata_is_link_or_reparse(&metadata) || !metadata.is_file() {
-                    return Err(FilesystemError::ManagedFileNotRegular);
-                }
+        let snapshot = match open_regular(&path) {
+            Ok(Some((mut file, metadata))) => {
                 if metadata.len() > MAX_TRANSACTION_FILE_BYTES as u64 {
                     return Err(FilesystemError::ManagedFileTooLarge);
                 }
@@ -453,12 +455,15 @@ impl FileTransaction {
                     mode: file_mode(&metadata),
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Snapshot {
+            Ok(None) => Snapshot {
                 path,
                 data: None,
                 mode: 0o600,
             },
-            Err(_) => return Err(FilesystemError::ManagedFileUnavailable),
+            Err(OpenRegularError::NotRegular) => {
+                return Err(FilesystemError::ManagedFileNotRegular);
+            }
+            Err(OpenRegularError::Io(_)) => return Err(FilesystemError::ManagedFileUnavailable),
         };
         self.snapshots.push(snapshot);
         Ok(())
@@ -561,5 +566,36 @@ mod tests {
             );
             assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         }
+    }
+    #[test]
+    fn regular_read_distinguishes_missing_unsafe_and_io_errors() {
+        let dir = emp_test_support::fixture_dir().unwrap();
+        let root = dir.path();
+        let regular = root.join("regular");
+        fs::write(&regular, b"fixture").unwrap();
+        assert!(open_regular(&regular).unwrap().is_some());
+        assert!(open_regular(&root.join("missing")).unwrap().is_none());
+        let link = root.join("link");
+        symlink(&regular, &link).unwrap();
+        assert!(matches!(
+            open_regular(&link),
+            Err(OpenRegularError::NotRegular)
+        ));
+        let fifo = root.join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(matches!(
+            open_regular(&fifo),
+            Err(OpenRegularError::NotRegular)
+        ));
+        assert!(matches!(
+            open_regular(&regular.join("child")),
+            Err(OpenRegularError::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory
+        ));
     }
 }

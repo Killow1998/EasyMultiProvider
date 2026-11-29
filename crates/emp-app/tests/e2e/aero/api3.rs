@@ -755,6 +755,29 @@ fn packaged_api3_rejects_oversized_frame_before_reading_body() {
     );
 }
 
+#[test]
+#[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
+fn packaged_api3_preserves_fixed_diagnostics_for_duplicate_json_keys() {
+    rejects_message(
+        r#"{"jsonrpc":"2.0","id":"h:1","id":"h:2","method":"test"}"#,
+        "duplicate JSON key",
+    );
+}
+
+#[test]
+#[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
+fn packaged_api3_preserves_fixed_diagnostics_for_invalid_request_ids() {
+    rejects_message(
+        r#"{"jsonrpc":"2.0","id":"invalid","method":"test"}"#,
+        "invalid request ID",
+    );
+}
+
+fn rejects_message(body: &str, error: &str) {
+    let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+    rejects_frame(frame.as_bytes(), false, error);
+}
+
 fn peer_fixture() -> Command {
     let mut command = Command::new(std::env::var_os("EMP_AERO_PYTHON").unwrap());
     command

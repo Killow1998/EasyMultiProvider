@@ -1643,7 +1643,7 @@ fn prepared_update_checks_required_gateway_handshake_before_private_state() {
 fn prepared_update_propagates_aero_database_io_failure() {
     use crate::services::modules::{Modules, Startup};
     use emp_modules::Module;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
     let dir = fixture_dir().unwrap();
     let root = dir.path();
@@ -1656,15 +1656,7 @@ fn prepared_update_propagates_aero_database_io_failure() {
     let state = root.join("state");
     let vault = emp_state::VaultStore::from_sources(None, &state.join("master.key")).unwrap();
     let database = root.join("aero/sessions.sqlite3");
-    fs::create_dir_all(database.parent().unwrap()).unwrap();
-    rusqlite::Connection::open(&database)
-        .unwrap()
-        .execute(
-            "CREATE TABLE sessions (id TEXT PRIMARY KEY, state TEXT NOT NULL)",
-            [],
-        )
-        .unwrap();
-    fs::set_permissions(&database, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::create_dir_all(&database).unwrap();
     let pending = Modules::open(state.join("modules"));
     pending.validate_required(Startup::PreparedUpdate).unwrap();
     let modules = pending
@@ -1676,7 +1668,6 @@ fn prepared_update_propagates_aero_database_io_failure() {
         )
         .unwrap();
     let recovered = modules.recover(Startup::PreparedUpdate);
-    fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
         recovered.unwrap_err().to_string(),
         "aero_runtime_unavailable"
@@ -1738,6 +1729,132 @@ fn prepared_update_propagates_api3_aero_storage_failure() {
 }
 
 #[test]
+fn gateway_ciphertext_proves_the_key_when_the_only_provider_cannot_decrypt() {
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    let state = root.join("state");
+    let key = state.join("master.key");
+    let vault = emp_state::VaultStore::from_sources(None, &key).unwrap();
+    vault
+        .write_encrypted_json(&state.join("gateway-clients.json"), &json!([]))
+        .unwrap();
+    let wrong = emp_state::VaultStore::from_sources(None, &state.join("another.key")).unwrap();
+    let credential = state.join("secrets/fixture.key.enc");
+    std::fs::create_dir(credential.parent().unwrap()).unwrap();
+    wrong.write_encrypted_text(&credential, "fixture").unwrap();
+    std::fs::write(
+        root.join("config.json"),
+        json!({
+            "providers":[{"id":"fixture","base_url":"http://127.0.0.1:1/v1",
+                "api_key_file":credential}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    with_runtime_fixture(dir, async |server, _| {
+        assert_wire(server.local_addr(), &status_request(server), false, 200).await;
+    });
+}
+
+#[test]
+fn team_ciphertext_alone_detects_a_replaced_master_key() {
+    let dir = fixture_dir().unwrap();
+    seed_team_profile(dir.path(), json!({}));
+    let state = dir.path().join("state");
+    std::fs::remove_file(state.join("master.key")).unwrap();
+    emp_state::VaultStore::from_sources(None, &state.join("master.key")).unwrap();
+    let error = ServerHandle::start_for_test(
+        [127, 0, 0, 1].into(),
+        &dir.path().join("config.json"),
+        dir.path().join("auth.json"),
+    )
+    .err()
+    .expect("the only credential cannot prove the master key");
+    assert_eq!(crate::startup_recovery::issue(&error), "key_mismatch");
+}
+
+#[test]
+fn unreadable_team_ciphertext_prevents_creating_a_master_key() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = fixture_dir().unwrap();
+    seed_team_profile(dir.path(), json!({}));
+    let state = dir.path().join("state");
+    let profile = state.join("team-profile.json");
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&profile).is_ok() {
+        eprintln!("skipping unreadable Team profile: current identity can bypass file permissions");
+        return;
+    }
+    let key = state.join("master.key");
+    fs::remove_file(&key).unwrap();
+    assert!(matches!(
+        crate::startup_recovery::open_vault(&json!({}), &state, false),
+        Err(crate::error::AppError::CredentialKeyMissing)
+    ));
+    assert!(!key.exists());
+}
+
+#[test]
+fn prepared_update_rejects_team_history_io_failure() {
+    use crate::services::modules::Startup;
+    use std::fs;
+
+    let dir = fixture_dir().unwrap();
+    install_worker_fixture(
+        dir.path(),
+        TEAM_MODULE,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    let history = dir.path().join("state/team-budget-notices.json");
+    fs::create_dir(&history).unwrap();
+    with_runtime_fixture(dir, async |server, _| {
+        let modules = &server.state.backend.modules;
+        assert_eq!(
+            modules
+                .recover(Startup::PreparedUpdate)
+                .unwrap_err()
+                .to_string(),
+            "module_start_failed"
+        );
+        let status = row(&json!({"modules":modules.status()}), "team");
+        assert_eq!(status["active"], false);
+        assert_eq!(status["installed_version"], TEAM_MODULE.version());
+        assert!(history.is_dir());
+    });
+}
+
+#[test]
+fn api2_team_enable_rejects_history_damaged_after_core_start() {
+    let dir = fixture_dir().unwrap();
+    install_worker_fixture(
+        dir.path(),
+        TEAM_MODULE,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    let history = dir.path().join("state/team-budget-notices.json");
+    with_runtime_fixture(dir, async |server, _| {
+        change_module(server, "team", "disable", 200).await;
+        let damaged = b"{";
+        std::fs::write(&history, damaged).unwrap();
+        let reply = change_module(server, "team", "enable", 409).await;
+        assert_eq!(
+            reply["error"]["code"],
+            "workspace_local_storage_unavailable"
+        );
+        assert_eq!(std::fs::read(&history).unwrap(), damaged);
+        let status = row(
+            &json!({"modules":server.state.backend.modules.status()}),
+            "team",
+        );
+        assert_eq!(status["enabled"], false);
+        assert_eq!(status["active"], false);
+    });
+}
+
+#[test]
 fn team_login_proves_the_key_when_only_gateway_ciphertext_is_damaged() {
     let dir = fixture_dir().unwrap();
     seed_team_profile(dir.path(), json!({}));
@@ -1750,7 +1867,11 @@ fn team_login_proves_the_key_when_only_gateway_ciphertext_is_damaged() {
         let status =
             json_body(&assert_wire(server.local_addr(), &status_request(server), false, 200).await);
         assert_eq!(row(&status, "gateway")["error"], "invalid_gateway_clients");
-        assert!(crate::modules::legacy_policy(&server.state).team_state_available());
+        assert!(
+            crate::modules::legacy_policy(&server.state)
+                .prepare_team(true)
+                .is_ok()
+        );
         assert_eq!(std::fs::read(clients).unwrap(), damaged);
     });
 }
@@ -1773,6 +1894,70 @@ fn explicit_team_uninstall_clears_a_damaged_profile_and_install_record() {
         )
         .unwrap();
         assert!(settings.get("team").is_none());
+    });
+}
+
+#[test]
+fn team_reinstalled_after_uninstalling_a_corrupt_profile_logs_in_with_the_same_device() {
+    use crate::services::modules::Action;
+    use std::fs;
+
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    let device = "dddddddddddddddddddddddddddddddd";
+    let workspace = OneShotUpstream::start(json!({
+        "token":"fixture-token",
+        "workspace":{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "member":{"id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","role":"member"}
+    }));
+    install_worker_fixture(root, TEAM_MODULE, "panel", "while read -r line; do :; done");
+    fs::write(root.join("state/team-device-id"), device).unwrap();
+    fs::write(root.join("state/team-profile.json"), b"corrupt").unwrap();
+    let staging = root.join("candidate");
+    let endpoint = json!({"value":{"url":format!("{}/workspace/v1/login", workspace.base_url()),
+        "method":"post","announcement_origin":null}});
+    let identity = json!({"value":{"migration_allowed":false,"sync_allowed":false}});
+    let handler = format!(
+        r#"while read -r line; do case "$line" in *endpoint*) printf '%s\n' '{endpoint}' ;; *) printf '%s\n' '{identity}' ;; esac; done"#
+    );
+    let digest = install_worker_fixture(&staging, TEAM_MODULE, "panel", &handler);
+    let worker = fs::read(staging.join(format!("state/modules/team-{digest}"))).unwrap();
+    let (release, _) = module_update_release(TEAM_MODULE, worker);
+    let updater = test_updater(root, &release);
+    with_runtime_fixture(dir, async |server, root| {
+        crate::modules::legacy_policy(&server.state).isolate_team_for_test();
+        change_module(server, "team", "disable", 200).await;
+        change_module(server, "team", "uninstall", 200).await;
+        let modules = server.state.backend.modules.clone();
+        tokio::task::spawn_blocking(move || {
+            modules.change(TEAM_MODULE, Action::Install, None, &updater, |_| Ok(()))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let address = server.local_addr();
+        let reply = json_body(
+            &assert_wire(
+                address,
+                &json_request(
+                    address.port(),
+                    "/api/team/login",
+                    &[&format!("X-EMP-Session: {}", server.session_token())],
+                    json!({"base":workspace.base_url(),"name":"member","password":"fixture"})
+                        .to_string()
+                        .as_bytes(),
+                ),
+                false,
+                200,
+            )
+            .await,
+        );
+        assert_eq!(reply["joined"], true);
+        assert_eq!(workspace.observed().2["device"], device);
+        assert_eq!(
+            fs::read_to_string(root.join("state/team-device-id")).unwrap(),
+            device
+        );
     });
 }
 
@@ -1926,7 +2111,7 @@ fn idle_aero_update_during_status_waits_for_old_process_exit_before_publication(
     use emp_modules::Module;
     let dir = fixture_dir().unwrap();
     let root = dir.path();
-    let gate = aero_exit_gate(root);
+    let gate = test_fifo(root.join("aero-exit"));
     let old = install_worker_fixture(root, Module::Aero, "old panel", &hold_aero_exit(&gate));
     let (upstream, new) = aero_update_release(root, "while read -r line; do :; done");
     let updater = test_updater(root, &upstream);
@@ -1944,7 +2129,7 @@ fn idle_aero_update_during_status_waits_for_old_process_exit_before_publication(
             });
             let mut exit = tokio::select! {
                 result = &mut change => panic!("Aero update completed before old process exit: {result:?}"),
-                exit = wait_for_aero_exit(gate) => exit,
+                exit = wait_for_fifo_reader(gate) => exit,
             };
             let panel = request(address.port(), "GET", "/assets/module-aero.js", &[], b"");
             assert_wire(address, &panel, false, 404).await;
@@ -1959,6 +2144,70 @@ fn idle_aero_update_during_status_waits_for_old_process_exit_before_publication(
         assert_eq!(row(&before, "aero")["active_revision"], old);
         let after = json_body(&assert_wire(address, &wire, false, 200).await);
         assert_eq!(row(&after, "aero")["active_revision"], new);
+    });
+}
+
+#[test]
+fn api2_aero_update_with_storage_error_keeps_the_old_process() {
+    use crate::services::modules::Action;
+    use emp_modules::Module;
+
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    let old = install_worker_fixture(
+        root,
+        Module::Aero,
+        "old panel",
+        "while read -r line; do :; done",
+    );
+    let (release, _) = aero_update_release(root, "while read -r line; do :; done");
+    let updater = test_updater(root, &release);
+    with_runtime_fixture(dir, async |server, root| {
+        std::fs::create_dir_all(root.join("aero/sessions.sqlite3")).unwrap();
+        let modules = server.state.backend.modules.clone();
+        let change = tokio::task::spawn_blocking(move || {
+            modules.change(Module::Aero, Action::Update, None, &updater, |_| Ok(()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(change.unwrap_err(), "aero_runtime_unavailable");
+        let address = server.local_addr();
+        let status = json_body(&assert_wire(address, &status_request(server), false, 200).await);
+        assert_eq!(row(&status, "aero")["active_revision"], old);
+        let panel = request(address.port(), "GET", "/assets/module-aero.js", &[], b"");
+        assert!(
+            assert_wire(address, &panel, false, 200)
+                .await
+                .ends_with(b"old panel")
+        );
+    });
+}
+
+#[test]
+fn api2_aero_rejects_sessions_without_a_unique_id() {
+    let dir = fixture_dir().unwrap();
+    let root = dir.path();
+    install_worker_fixture(
+        root,
+        emp_modules::Module::Aero,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    let db = root.join("aero/sessions.sqlite3");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("CREATE TABLE sessions (id TEXT, state TEXT)", [])
+        .unwrap();
+    let original = std::fs::read(&db).unwrap();
+    with_runtime_fixture(dir, async |server, _| {
+        let status = row(
+            &json!({"modules":server.state.backend.modules.status()}),
+            "aero",
+        );
+        assert_eq!(status["active"], false);
+        assert_eq!(status["error"], "aero_runtime_unavailable");
+        assert_eq!(std::fs::read(db).unwrap(), original);
     });
 }
 
@@ -1986,7 +2235,7 @@ fn busy_aero_update_releases_status_reads_before_candidate_exit() {
         "old panel",
         &format!("while read -r line; do printf '%s\\n' '{started}'; done"),
     );
-    let gate = aero_exit_gate(root);
+    let gate = test_fifo(root.join("aero-exit"));
     let (release, _) = aero_update_release(root, &hold_aero_exit(&gate));
     let updater = test_updater(root, &release);
     let second_updater = test_updater(root, &release);
@@ -2013,7 +2262,7 @@ fn busy_aero_update_releases_status_reads_before_candidate_exit() {
         });
         let mut exit = tokio::select! {
             result = &mut rejected => panic!("Aero change completed before candidate exit: {result:?}"),
-            exit = wait_for_aero_exit(gate) => exit,
+            exit = wait_for_fifo_reader(gate) => exit,
         };
         let status = json_body(&assert_wire(address, &status_request(server), false, 200).await);
         assert_eq!(row(&status, "aero")["active_revision"], old);
@@ -2045,8 +2294,7 @@ fn busy_aero_update_releases_status_reads_before_candidate_exit() {
     });
 }
 
-fn aero_exit_gate(root: &Path) -> std::path::PathBuf {
-    let gate = root.join("aero-exit");
+fn test_fifo(gate: std::path::PathBuf) -> std::path::PathBuf {
     assert!(
         std::process::Command::new("mkfifo")
             .arg(&gate)
@@ -2064,7 +2312,7 @@ fn hold_aero_exit(gate: &Path) -> String {
     )
 }
 
-async fn wait_for_aero_exit(gate: std::path::PathBuf) -> std::fs::File {
+async fn wait_for_fifo_reader(gate: std::path::PathBuf) -> std::fs::File {
     use std::{fs, os::unix::fs::OpenOptionsExt};
 
     tokio::task::spawn_blocking(move || {
@@ -3212,8 +3460,15 @@ fn api2_stderr_reader_joins_with_an_inherited_writer_still_open() {
         "#, "sh"]).arg(binary)
             .env(super::CHILD_MODE, "stderr-holder")
             .env(super::SIDEBAND, address.to_string());
-        let mut worker =
-            Worker::open(command, Module::Decision, Some(log), capture_stderr, true).unwrap();
+        let mut worker = Worker::open(
+            command,
+            Module::Decision,
+            Some(log),
+            capture_stderr,
+            true,
+            |_| Ok(None),
+        )
+        .unwrap();
         let deadline = emp_test_support::Deadline::after(test_timeout(Duration::from_secs(5)));
         let mut socket = None;
         crate::tests::wait_for(&deadline, || match listener.accept() {

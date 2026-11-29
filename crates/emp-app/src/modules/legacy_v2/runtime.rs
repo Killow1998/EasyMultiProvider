@@ -4,46 +4,78 @@ use crate::{
         process::capture_stderr,
         registry::{Admission, GenerationLease, Runtime},
     },
+    process_tree::ProcessTree,
     services::modules::{Artifact, Modules},
 };
 use emp_modules::{
     Command, Module,
     legacy_v2::{
         HOST_API,
-        host::{ChildHandle, Worker},
+        host::{ChildHandle, ChildMonitor, Worker},
     },
     peer::ProcessDiagnostics,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
+    io,
     path::{Path, PathBuf},
-    process::Command as Process,
+    process::{Child, Command as Process, ExitStatus},
     sync::{Arc, Mutex, Weak},
 };
+
+struct AeroTree(Arc<ProcessTree>);
+
+impl ChildMonitor for AeroTree {
+    fn has_exited(&self, child: &mut Child) -> io::Result<bool> {
+        self.0.has_exited(child)
+    }
+
+    fn wait(&self, child: &mut Child) -> io::Result<ExitStatus> {
+        self.0.wait(child)
+    }
+}
 
 pub(crate) struct ActiveWorker {
     artifact: Artifact,
     pub(crate) admission: Arc<Admission>,
     process: Mutex<Option<Worker>>,
     child: ChildHandle,
+    aero_tree: Option<Arc<ProcessTree>>,
     diagnostics: Option<ProcessDiagnostics>,
     pub(super) aero: Mutex<Option<Endpoint>>,
 }
 
 impl ActiveWorker {
-    pub(crate) fn retire(
-        &self,
-        reason: &'static str,
-        handoff: bool,
-    ) -> std::io::Result<std::process::ExitStatus> {
+    fn retire(&self, reason: &'static str) -> io::Result<ExitStatus> {
         let mut worker = self
             .process
             .lock()
             .unwrap()
             .take()
             .ok_or_else(|| std::io::Error::other("module exit unavailable"))?;
-        worker.retire(reason, handoff)
+        worker.retire(reason, true)
+    }
+
+    pub(crate) fn handoff(
+        self: &Arc<Self>,
+        reason: &'static str,
+    ) -> io::Result<tokio::sync::oneshot::Receiver<io::Result<ExitStatus>>> {
+        let worker = self.clone();
+        let (complete, exited) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("empmod-aero-retire".into())
+            .spawn(move || {
+                let _ = complete.send(worker.retire(reason));
+            })?;
+        Ok(exited)
+    }
+
+    pub(crate) fn stop_handoff(&self) {
+        self.aero_tree
+            .as_ref()
+            .expect("Aero process tree")
+            .request_group_stop();
     }
 
     pub(crate) fn published(&self) {
@@ -86,9 +118,10 @@ impl ActiveWorker {
 
     pub(crate) fn is_running(&self) -> bool {
         self.child.lock().ok().is_some_and(|mut child| {
-            child
-                .as_mut()
-                .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+            child.as_mut().is_some_and(|child| match &self.aero_tree {
+                Some(tree) => matches!(tree.has_exited(child), Ok(false)),
+                None => matches!(child.try_wait(), Ok(None)),
+            })
         })
     }
 
@@ -121,32 +154,25 @@ impl LegacyRuntime {
         let mut uri = url::Url::from_file_path(std::path::absolute(path)?)
             .map_err(|()| io::Error::from(io::ErrorKind::InvalidInput))?;
         uri.set_query(Some("immutable=1"));
-        let columns = rusqlite::Connection::open_with_flags(
+        rusqlite::Connection::open_with_flags(
             uri.as_str(),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
         )
         .and_then(|db| {
-            db.query_row(
-                "SELECT count(*) FROM pragma_table_info('sessions') \
-                 WHERE name IN ('id', 'state') AND EXISTS \
-                 (SELECT 1 FROM sqlite_master WHERE name = 'sessions' AND type = 'table')",
-                [],
-                |row| row.get::<_, u32>(0),
-            )
+            db.prepare("SELECT state FROM sessions WHERE id = ?")?;
+            db.prepare(
+                "INSERT INTO sessions VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state",
+            )?;
+            Ok(())
         })
         .map_err(|error| {
-            let kind = match error.sqlite_error_code() {
-                Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) => {
-                    io::ErrorKind::InvalidData
-                }
+            use rusqlite::ffi::{SQLITE_CORRUPT, SQLITE_ERROR, SQLITE_NOTADB};
+            let kind = match error.sqlite_error().map(|failure| failure.extended_code & 0xff) {
+                Some(SQLITE_ERROR | SQLITE_CORRUPT | SQLITE_NOTADB) => io::ErrorKind::InvalidData,
                 _ => io::ErrorKind::Other,
             };
             io::Error::new(kind, error)
-        })?;
-        if columns != 2 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(())
+        })
     }
 
     fn start(
@@ -155,12 +181,29 @@ impl LegacyRuntime {
         digest: &str,
         diagnostics: Option<ProcessDiagnostics>,
     ) -> Result<Arc<ActiveWorker>, &'static str> {
+        let mut command = Self::command(path);
+        if self.0 == Module::Aero {
+            ProcessTree::configure(
+                &mut command,
+                #[cfg(windows)]
+                windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+            );
+        }
+        let mut aero_tree = None;
         let worker = Worker::open(
-            Self::command(path),
+            command,
             self.0,
             diagnostics.clone(),
             capture_stderr,
             true,
+            |child| {
+                if self.0 != Module::Aero {
+                    return Ok(None);
+                }
+                let tree = Arc::new(ProcessTree::attach(child)?);
+                aero_tree = Some(tree.clone());
+                Ok(Some(Box::new(AeroTree(tree))))
+            },
         )?;
         Ok(Arc::new(ActiveWorker {
             admission: Arc::default(),
@@ -169,6 +212,7 @@ impl LegacyRuntime {
                 version: worker.module_version.clone(),
             },
             child: worker.child.clone(),
+            aero_tree,
             process: Mutex::new(Some(worker)),
             diagnostics,
             aero: Mutex::new(None),
@@ -223,6 +267,7 @@ impl LegacyRuntime {
             diagnostics,
             capture_stderr,
             false,
+            |_| Ok(None),
         )?;
         let version = worker.module_version.clone();
         let _ = worker.retire("probe_complete", false);
