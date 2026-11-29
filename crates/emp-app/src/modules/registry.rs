@@ -183,7 +183,12 @@ pub(crate) struct Slot {
     runtime: Option<Runtime>,
     error: Option<&'static str>,
     rolled_back_from: Option<String>,
-    retired_team: Option<Arc<Admission>>,
+    retired_team: Option<RetiredTeam>,
+}
+
+struct RetiredTeam {
+    admission: Arc<Admission>,
+    operations: Option<(u64, Arc<super::team_client::TeamClient>)>,
 }
 
 impl Slot {
@@ -318,7 +323,15 @@ impl Slot {
                 active.team_client.revoke(|_| {});
             }
             if self.runtime.is_none() {
-                self.retired_team = Some(runtime.admission().clone());
+                self.retired_team = Some(RetiredTeam {
+                    admission: runtime.admission().clone(),
+                    operations: match runtime {
+                        Runtime::V3(active) => {
+                            Some((active.generation, active.team_client.clone()))
+                        }
+                        Runtime::V2(_) => None,
+                    },
+                });
             }
         }
         retired
@@ -598,7 +611,7 @@ impl<'a> Claim<'a> {
             .runtime
             .as_ref()
             .map(Runtime::admission)
-            .or(slot.retired_team.as_ref())?;
+            .or(slot.retired_team.as_ref().map(|team| &team.admission))?;
         let catalog = slot
             .projects_catalog(self.module.unwrap())
             .then_some(self.registry);
@@ -750,6 +763,24 @@ impl ModuleRegistry {
             .expect("module runtime")
             .v3()
             .cloned()
+    }
+
+    pub fn team_operation_terminal(
+        &self,
+        id: &emp_modules::team_host::OperationId,
+    ) -> Option<Option<(u16, bool)>> {
+        let slot = self.official(Module::Team).lock().expect("module runtime");
+        let client = match slot.v3() {
+            Some(active) if active.generation == id.generation => &active.team_client,
+            _ => {
+                let (generation, client) = slot.retired_team.as_ref()?.operations.as_ref()?;
+                if *generation != id.generation {
+                    return None;
+                }
+                client
+            }
+        };
+        client.terminal(&id.operation_id)
     }
 
     pub(super) fn team_projects_accounts(&self) -> bool {

@@ -9,7 +9,7 @@ use axum::{
 };
 use emp_modules::{
     handshake::{OPERATION_HEADER, ROUTE_ID_HEADER},
-    peer::{CallError, PeerHandle},
+    peer::{CallError, PeerHandle, PendingRequest},
     team_host::{
         BEGIN_OPERATION, COMMAND_ROUTE, COMPLETE_OPERATION, ManagementClaim, ManagementCommand,
         NOTICES_ROUTE, OperationClaim, OperationId, OperationResult, STATUS_ROUTE,
@@ -86,7 +86,7 @@ async fn request(State(state): State<Management>, request: Request) -> Response 
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let result = tokio::task::spawn_blocking(move || {
-        let _permit = state
+        let permit = state
             .client
             .enter()
             .ok_or_else(|| failure(404, "module_disabled"))?;
@@ -102,7 +102,7 @@ async fn request(State(state): State<Management>, request: Request) -> Response 
             (Method::POST, Some(COMMAND_ROUTE)) => {
                 let ManagementCommand { command, body } = serde_json::from_slice(&bytes)
                     .map_err(|_| failure(400, "invalid_workspace_request"))?;
-                let _command = state.client.commands.lock().expect("Team commands");
+                let commands = state.client.commands.lock().expect("Team commands");
                 let id: OperationId = host(
                     &Host::unleased(&state.peer),
                     BEGIN_OPERATION,
@@ -118,7 +118,17 @@ async fn request(State(state): State<Management>, request: Request) -> Response 
                     body,
                     operation.clone(),
                 ));
-                state.complete(&id, status, result, command == "backup");
+                let pending = state.complete(&id, status, result, command == "backup");
+                drop(commands);
+                drop(permit);
+                if let Ok(pending) = pending {
+                    let _ = pending.wait_until(None);
+                }
+                state
+                    .results
+                    .lock()
+                    .expect("Team command results")
+                    .remove(&id.operation_id);
                 Ok(Value::Null)
             }
             _ => Err(failure(404, "module_disabled")),
@@ -136,7 +146,13 @@ async fn request(State(state): State<Management>, request: Request) -> Response 
 }
 
 impl Management {
-    fn complete(&self, id: &OperationId, status: u16, body: Value, backup: bool) {
+    fn complete(
+        &self,
+        id: &OperationId,
+        status: u16,
+        body: Value,
+        backup: bool,
+    ) -> Result<PendingRequest, CallError> {
         let send = |result| {
             self.peer
                 .start_request(COMPLETE_OPERATION, json!({"id":id,"result":result}))
@@ -146,12 +162,8 @@ impl Management {
                 status,
                 body: body.clone(),
             }) {
-                Ok(pending) => {
-                    let _ = pending.wait_until(None);
-                    return;
-                }
                 Err(CallError::InvalidFrame) => {}
-                Err(_) => return,
+                pending => return pending,
             }
         }
         let bytes = serde_json::to_vec(&body).expect("workspace response");
@@ -159,15 +171,7 @@ impl Management {
             .lock()
             .expect("Team command results")
             .insert(id.operation_id.clone(), (status, bytes.into()));
-        if send(OperationResult::Data { status })
-            .and_then(|pending| pending.wait_until(None))
-            .is_ok()
-        {
-            self.results
-                .lock()
-                .expect("Team command results")
-                .remove(&id.operation_id);
-        }
+        send(OperationResult::Data { status })
     }
 }
 

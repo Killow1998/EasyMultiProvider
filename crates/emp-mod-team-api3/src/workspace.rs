@@ -46,6 +46,34 @@ struct Reports {
     changed: Condvar,
 }
 
+impl Reports {
+    fn begin_check(
+        &self,
+        peer: &Host<'_>,
+        scope: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(CheckPermit<'_>, Option<String>), Denied> {
+        {
+            let mut state = self.state.lock().expect("Team report state");
+            if cancel.is_cancelled() {
+                return Err(Denied::BudgetUnavailable);
+            }
+            state.checks += 1;
+        }
+        let check = CheckPermit(self);
+        let through = host(
+            peer,
+            USAGE_TAIL,
+            PendingUsage {
+                scope_ref: scope.into(),
+                through: None,
+            },
+        )
+        .map_err(|_| Denied::BudgetUnavailable)?;
+        Ok((check, through))
+    }
+}
+
 #[derive(Default)]
 struct ReportState {
     in_flight: bool,
@@ -305,17 +333,7 @@ impl Client {
             return Err(Denied::BudgetUnavailable);
         }
         let scope = scope.ok_or(Denied::BudgetUnavailable)?;
-        self.reports.state.lock().expect("Team report state").checks += 1;
-        let check = CheckPermit(&self.reports);
-        let through: Option<String> = host(
-            peer,
-            USAGE_TAIL,
-            PendingUsage {
-                scope_ref: scope.into(),
-                through: None,
-            },
-        )
-        .map_err(|_| Denied::BudgetUnavailable)?;
+        let (check, through) = self.reports.begin_check(peer, scope, cancel)?;
         if let Some(through) = through.as_deref() {
             while !cancel.is_cancelled()
                 && self

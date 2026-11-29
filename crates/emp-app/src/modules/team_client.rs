@@ -19,7 +19,7 @@ use emp_modules::{
         OperationResult, STATUS_ROUTE, management_result_limit,
     },
 };
-use emp_transport::HttpMethod;
+use emp_transport::{HttpMethod, HttpTransportError, HttpTransportErrorKind};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -59,19 +59,20 @@ impl Operations {
         let mut admissions = self.admissions();
         admissions.active = Weak::new();
         admissions.callbacks.clear();
-        admissions.operations.retain(|id, operation| {
-            match (&operation.state, operation.command.take()) {
-                (OperationState::Completed(_), _) => true,
-                (OperationState::Started(_), Some(command)) => {
-                    let _lease =
-                        std::mem::replace(&mut operation.state, OperationState::Completed(None));
+        admissions
+            .operations
+            .retain(|id, operation| match operation {
+                Operation::Completed(_) => true,
+                Operation::Started(lease, command) if command.is_some() => {
+                    let command = command.take().unwrap();
+                    let _lease = lease.clone();
+                    *operation = Operation::Completed(None);
                     unconfirmed(id);
                     let _ = command.reply.send(Err("module_unavailable"));
                     true
                 }
                 _ => false,
-            }
-        });
+            });
     }
 
     pub(super) fn admit(
@@ -87,15 +88,13 @@ impl Operations {
                 .get(key)
                 .filter(|(scope, _)| scope.allows(method))
                 .map(|(_, lease)| lease.clone())
-                .or_else(|| {
-                    let operation = admissions.operations.get(key)?;
-                    operation
-                        .state
-                        .lease()
-                        .filter(|_| {
-                            operation.command.is_some() || CallbackScope::Usage.allows(method)
-                        })
-                        .cloned()
+                .or_else(|| match admissions.operations.get(key)? {
+                    Operation::Started(lease, command)
+                        if command.is_some() || CallbackScope::Usage.allows(method) =>
+                    {
+                        Some(lease.clone())
+                    }
+                    _ => None,
                 }),
             None => active.admission.acquire(),
         }
@@ -116,13 +115,9 @@ impl Operations {
         if parent.is_none() && active.admission.draining() {
             return Err(MODULE_UNAVAILABLE);
         }
-        admissions.operations.insert(
-            key.clone(),
-            Operation {
-                command,
-                state: OperationState::Queued(parent),
-            },
-        );
+        admissions
+            .operations
+            .insert(key.clone(), Operation::Queued(parent, command));
         Ok(OperationGuard { client: self, key })
     }
 
@@ -142,17 +137,14 @@ impl Operations {
             .operations
             .get_mut(&operation_id)
             .ok_or_else(invalid)?;
-        let OperationState::Queued(parent) = &mut operation.state else {
+        let Operation::Queued(parent, queued) = operation else {
             return Err(invalid());
         };
-        if operation.command.as_ref().map(|command| &command.name) != command.as_ref() {
+        if queued.as_ref().map(|command| &command.name) != command.as_ref() {
             return Err(invalid());
         }
-        let permit = match parent.take() {
-            Some(parent) => parent,
-            None => acquire()?,
-        };
-        operation.state = OperationState::Started(permit);
+        let permit = parent.take().map_or_else(acquire, Ok)?;
+        *operation = Operation::Started(permit, queued.take());
         Ok(json!(OperationId {
             generation: active.generation,
             operation_id
@@ -162,7 +154,7 @@ impl Operations {
     pub(super) fn cancel_queued(&self) {
         self.admissions()
             .operations
-            .retain(|_, operation| !matches!(operation.state, OperationState::Queued(None)));
+            .retain(|_, operation| !matches!(operation, Operation::Queued(None, _)));
     }
 
     pub(crate) fn complete(
@@ -178,28 +170,26 @@ impl Operations {
             OperationResult::Data { status } => Some((*status, true)),
         };
         let invalid = || Failure(409, "module_generation_inactive".into());
-        let (active, command, _lease) = {
+        let (active, command, mut lease) = {
             let mut admissions = self.admissions();
             let active = admissions.active()?;
             let operation = admissions.operations.get_mut(key).ok_or_else(invalid)?;
-            if active.generation != id.generation
-                || operation.state.lease().is_none()
-                || operation.command.is_some() != terminal.is_some()
-            {
+            let Operation::Started(lease, command) = operation else {
+                return Err(invalid());
+            };
+            if active.generation != id.generation || command.is_some() != terminal.is_some() {
                 return Err(invalid());
             }
-            if terminal.is_none() {
+            let Some(command) = command.take() else {
                 admissions.operations.remove(key);
                 return Ok(());
-            }
-            let lease =
-                std::mem::replace(&mut operation.state, OperationState::Completed(terminal));
-            (active, operation.command.take().unwrap(), lease)
+            };
+            let lease = Some(lease.clone());
+            *operation = Operation::Completed(terminal);
+            (active, command, lease)
         };
-        let (status, via_http) = self
-            .terminal(key)
-            .flatten()
-            .expect("completed Team operation");
+        let (status, via_http) = terminal.unwrap();
+        let mut sender = Some(command.reply);
         let reply = match result {
             OperationResult::Hook => unreachable!(),
             OperationResult::Inline { body, .. } if (100..1000).contains(&status) => Ok((
@@ -209,38 +199,36 @@ impl Operations {
             OperationResult::Inline { .. } => Err("module_unavailable"),
             OperationResult::Data { .. } => state.backend.transport.runtime.block_on(async {
                 let limit = management_result_limit(command.name == "backup");
-                tokio::time::timeout_at(command.deadline.into(), async {
-                    loop {
-                        if let Some(reply) =
-                            forward(state, &active, COMMAND_ROUTE, key, None, limit)
-                                .await
-                                .filter(|(received, body)| *received == status && !body.is_empty())
-                        {
-                            break reply;
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                })
-                .await
-                .map_err(|_| "module_timeout")
+                let fetch = || fetch_result(state, &active, key, status, limit);
+                if let Ok(reply) = tokio::time::timeout_at(command.deadline.into(), fetch()).await {
+                    return reply;
+                }
+                let _ = sender.take().unwrap().send(Err("module_timeout"));
+                drop(lease.take());
+                tokio::time::timeout(command.timeout, fetch())
+                    .await
+                    .unwrap_or(Err("module_timeout"))
             }),
         };
         state.backend.diagnostics.journal.event(
             "debug",
             "team_operation_completed",
-            &json!({"generation":id.generation,"operation_id":key,"via_http":via_http}),
+            &json!({"generation":id.generation,"operation_id":key,"status":status,"via_http":via_http}),
         );
         let ack = reply
             .as_ref()
             .map(drop)
             .map_err(|code| Failure(503, (*code).into()));
-        let _ = command.reply.send(reply);
+        let mut admissions = self.admissions();
+        if sender.is_none_or(|sender| sender.send(reply).is_ok()) && ack.is_ok() {
+            admissions.operations.remove(key);
+        }
         ack
     }
 
     pub(crate) fn terminal(&self, key: &str) -> Option<Option<(u16, bool)>> {
-        match self.admissions().operations.get(key)?.state {
-            OperationState::Completed(terminal) => Some(terminal),
+        match self.admissions().operations.get(key)? {
+            Operation::Completed(terminal) => Some(*terminal),
             _ => None,
         }
     }
@@ -259,6 +247,37 @@ impl Operations {
 
     pub(super) fn end(&self, key: &str) {
         self.admissions().callbacks.remove(key);
+    }
+}
+
+async fn fetch_result(
+    state: &ServerState,
+    active: &ActiveModule,
+    key: &str,
+    status: u16,
+    limit: usize,
+) -> CommandResult {
+    let mut disconnected = active.disconnected.clone();
+    let fetch = async {
+        loop {
+            use HttpTransportErrorKind::*;
+            match forward(state, active, COMMAND_ROUTE, key, None, limit)
+                .await
+                .map_err(HttpTransportError::kind)
+            {
+                Ok(reply) if reply.0 == status && !reply.1.is_empty() => return Ok(reply),
+                Err(Network | ConnectTimeout | ReadTimeout) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                Err(ResponseTooLarge) => return Err("workspace_connection_failed"),
+                _ => return Err("module_unavailable"),
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = disconnected.wait_for(|closed| *closed) => Err("module_unavailable"),
+        reply = fetch => reply,
     }
 }
 
@@ -281,31 +300,18 @@ fn stopping() -> Failure {
     Failure(409, "module_generation_stopping".into())
 }
 
-struct Operation {
-    command: Option<Command>,
-    state: OperationState,
-}
-
 pub(crate) struct Command {
     name: String,
     selection: Option<Result<PublishSelection>>,
     deadline: Instant,
+    timeout: Duration,
     reply: oneshot::Sender<CommandResult>,
 }
 
-enum OperationState {
-    Queued(Option<Arc<GenerationLease>>),
-    Started(Arc<GenerationLease>),
+enum Operation {
+    Queued(Option<Arc<GenerationLease>>, Option<Command>),
+    Started(Arc<GenerationLease>, Option<Command>),
     Completed(Option<(u16, bool)>),
-}
-
-impl OperationState {
-    fn lease(&self) -> Option<&Arc<GenerationLease>> {
-        match self {
-            Self::Started(lease) => Some(lease),
-            _ => None,
-        }
-    }
 }
 
 type CommandResult = std::result::Result<(u16, Vec<u8>), &'static str>;
@@ -348,9 +354,10 @@ fn started_command<R>(
     access: impl FnOnce(&Command) -> R,
 ) -> Option<R> {
     let admissions = active.team_client.admissions();
-    let operation = admissions.operations.get(key)?;
-    operation.state.lease()?;
-    operation.command.as_ref().map(access)
+    match admissions.operations.get(key)? {
+        Operation::Started(_, Some(command)) => Some(access(command)),
+        _ => None,
+    }
 }
 
 pub(super) fn authorized(active: &ActiveModule, key: &str, commands: &[&str]) -> bool {
@@ -379,7 +386,7 @@ impl OperationGuard<'_> {
         if admissions
             .operations
             .get(&self.key)
-            .is_some_and(|operation| matches!(operation.state, OperationState::Queued(_)))
+            .is_some_and(|operation| matches!(operation, Operation::Queued(..)))
         {
             admissions.operations.remove(&self.key);
             return true;
@@ -401,7 +408,7 @@ async fn forward(
     key: &str,
     body: Option<Vec<u8>>,
     limit: usize,
-) -> Option<(u16, Vec<u8>)> {
+) -> std::result::Result<(u16, Vec<u8>), HttpTransportError> {
     let (path, _, _) = MANAGEMENT_ROUTES
         .into_iter()
         .find(|(_, _, id)| *id == route)
@@ -430,9 +437,8 @@ async fn forward(
         .transport
         .client
         .open(method, &target, headers, body, false)
-        .await
-        .ok()?;
-    Some((response.status(), response.read_limited(limit).await.ok()?))
+        .await?;
+    Ok((response.status(), response.read_limited(limit).await?))
 }
 
 pub(in crate::modules) fn request(
@@ -441,7 +447,8 @@ pub(in crate::modules) fn request(
     path: &str,
     body: Option<Value>,
 ) -> JsonReply {
-    let deadline = Instant::now() + state.backend.modules.registry.probes.team_forward_timeout();
+    let timeout = state.backend.modules.registry.probes.team_forward_timeout();
+    let deadline = Instant::now() + timeout;
     let client = &active.team_client;
     let runtime = &state.backend.transport.runtime;
     let command = path.strip_prefix("/api/team/").expect("Team command path");
@@ -466,6 +473,7 @@ pub(in crate::modules) fn request(
                 name: command.into(),
                 selection,
                 deadline,
+                timeout,
                 reply: sender,
             }),
         ) {
@@ -501,7 +509,7 @@ pub(in crate::modules) fn request(
         let transfer = async {
             tokio::select! {
                 biased;
-                response = forward(state, active, route, &operation.key, body, limit) => response.ok_or("module_unavailable"),
+                response = forward(state, active, route, &operation.key, body, limit) => response.map_err(|_| "module_unavailable"),
                 () = client.expire(deadline.into()) => Err("module_unavailable"),
             }
         };

@@ -10,8 +10,11 @@ use axum::{
     response::Response,
 };
 use emp_modules::{
+    handshake::{OPERATION_HEADER, ROUTE_ID_HEADER},
     manifest::HookPhase,
-    team_host::{LoginState, STATE_READ, STATE_SAVE},
+    team_host::{
+        COMMAND_ROUTE, LoginState, MANAGEMENT_ROUTES, OperationId, STATE_READ, STATE_SAVE,
+    },
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -165,6 +168,7 @@ async fn upstream(
             StatusCode::OK,
             json!({"backup":"x".repeat(17 * 1024 * 1024)}),
         ),
+        (_, "members") => (StatusCode::OK, json!({"members":[]})),
         (_, "heartbeat" | "logout" | "member-access" | "overview") => (StatusCode::OK, json!({})),
         _ => panic!("unexpected VPS request {path}"),
     };
@@ -551,21 +555,20 @@ fn api3_large_write_receipt_fetches_the_result_without_replaying_the_command() {
                     .unwrap();
             }
         );
+        let operation = observed(operation).await;
         assert!(
             crate::tests::flushed_journal(root, &server.state)
                 .iter()
                 .any(|record| {
                     record["event"] == "team_operation_completed"
+                        && record["fields"]["operation_id"] == operation
+                        && record["fields"]["status"] == 200
                         && record["fields"]["via_http"] == true
                 })
         );
-        let operation = observed(operation).await;
         let (_, headers, _) = proxy.observed();
         assert_eq!(headers[emp_modules::handshake::OPERATION_HEADER], operation);
-        assert_eq!(
-            worker.team_client.terminal(&operation),
-            Some(Some((200, true)))
-        );
+        assert_eq!(worker.team_client.terminal(&operation), None);
         assert_eq!(reply["data"].as_str().unwrap().len(), size);
         assert_eq!(
             workspace
@@ -577,6 +580,293 @@ fn api3_large_write_receipt_fetches_the_result_without_replaying_the_command() {
                 .count(),
             1
         );
+    });
+}
+
+async fn intercept_results(
+    server: &ServerHandle,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::mpsc::UnboundedReceiver<(String, oneshot::Sender<Response>)>,
+) {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    *active(server)
+        .team_client
+        .probes
+        .result_port
+        .lock()
+        .unwrap() = std::num::NonZeroU16::new(listener.local_addr().unwrap().port());
+    let (request, requests) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::new().fallback(move |headers: HeaderMap| {
+        let request = request.clone();
+        async move {
+            let (reply, response) = oneshot::channel();
+            let key = headers[OPERATION_HEADER].to_str().unwrap().to_owned();
+            request.send((key, reply)).unwrap();
+            response
+                .await
+                .unwrap_or_else(|_| Response::new(Body::empty()))
+        }
+    });
+    let proxy = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (proxy, requests)
+}
+
+async fn cached_result(
+    state: &crate::app::ServerState,
+    module: &crate::modules::registry::ActiveModule,
+    key: &str,
+) -> emp_transport::HttpResponse {
+    let endpoint = module.data_endpoint.as_ref().unwrap();
+    let (path, _, _) = MANAGEMENT_ROUTES
+        .into_iter()
+        .find(|(_, _, id)| *id == COMMAND_ROUTE)
+        .unwrap();
+    state
+        .backend
+        .transport
+        .client
+        .open(
+            emp_transport::HttpMethod::Get,
+            &format!("http://127.0.0.1:{}{path}", endpoint.port),
+            [
+                (
+                    "Authorization".into(),
+                    endpoint.authorization.to_str().unwrap().into(),
+                ),
+                (ROUTE_ID_HEADER.into(), COMMAND_ROUTE.into()),
+                (OPERATION_HEADER.into(), key.into()),
+            ]
+            .into(),
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+}
+
+#[test]
+fn api3_disconnected_result_releases_its_generation_for_enable() {
+    fixture(true, false, async |server, _, _, _| {
+        let (proxy, mut transfers) = intercept_results(server).await;
+        let worker = active(server);
+        let (generation, connection) = (worker.generation, worker.connection.clone());
+        drop(worker);
+        let (reply, id) = tokio::join!(post(server, "backup", json!({}), 503), async {
+            let (operation_id, _blocked) = tokio::time::timeout(budget(), transfers.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            connection.close();
+            let id = OperationId {
+                generation,
+                operation_id,
+            };
+            assert_eq!(
+                server
+                    .state
+                    .backend
+                    .modules
+                    .registry
+                    .team_operation_terminal(&id),
+                Some(Some((200, true)))
+            );
+            change_module(server, "team", "enable", 200).await;
+            id
+        });
+        assert_eq!(reply["error"]["code"], "module_unavailable");
+        assert_ne!(active(server).generation, id.generation);
+        proxy.abort();
+    });
+}
+
+#[test]
+fn api3_result_timeout_resumes_the_original_operation_and_frees_its_cache() {
+    fixture(true, false, async |server, _, workspace, _| {
+        let (proxy, mut transfers) = intercept_results(server).await;
+        let worker = active(server);
+        *server
+            .state
+            .backend
+            .modules
+            .registry
+            .probes
+            .team_forward_timeout
+            .lock()
+            .unwrap() = Some(budget());
+        let gate = workspace.gate("backup");
+        let command = post(server, "backup", json!({}), 503);
+        tokio::pin!(command);
+        let first_transfer = async {
+            observed(gate)
+                .await
+                .reply
+                .send(Reply::Json(StatusCode::OK, json!({"backup":"fixture"})))
+                .ok()
+                .unwrap();
+            transfers.recv().await.unwrap()
+        };
+        let (first, _blocked) = tokio::select! {
+            transfer = first_transfer => transfer,
+            _ = &mut command => panic!("backup returned before its result was requested"),
+        };
+        let cached = cached_result(&server.state, &worker, &first).await;
+        assert_eq!(cached.status(), 200);
+        let body = cached.read_all().await.unwrap();
+        let (retried, send) = tokio::time::timeout(
+            emp_test_support::test_timeout(std::time::Duration::from_secs(10)).duration(),
+            transfers.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(retried, first);
+        assert_eq!(command.await["error"]["code"], "module_timeout");
+        assert_eq!(
+            server
+                .state
+                .backend
+                .modules
+                .registry
+                .team_operation_terminal(&OperationId {
+                    generation: worker.generation,
+                    operation_id: first.clone(),
+                }),
+            Some(Some((200, true)))
+        );
+        send.send(Response::new(Body::from(body))).ok().unwrap();
+        let state = server.state.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::tests::websocket_capacity_contract::wait_for(
+                &emp_test_support::Deadline::after(emp_test_support::test_timeout(
+                    std::time::Duration::from_secs(5),
+                )),
+                || {
+                    state
+                        .backend
+                        .transport
+                        .runtime
+                        .block_on(cached_result(&state, &worker, &first))
+                        .status()
+                        == 404
+                },
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            workspace
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| *path == "backup")
+                .count(),
+            1
+        );
+        proxy.abort();
+    });
+}
+
+#[test]
+fn api3_blocked_result_allows_other_management_commands() {
+    fixture(true, false, async |server, _, workspace, base| {
+        let (proxy, mut transfers) = intercept_results(server).await;
+        let backup = workspace.gate("backup");
+        let (body, ()) = tokio::join!(post(server, "backup", json!({}), 200), async {
+            observed(backup)
+                .await
+                .reply
+                .send(Reply::Json(StatusCode::OK, json!({"backup":"fixture"})))
+                .ok()
+                .unwrap();
+            let (_, send) = tokio::time::timeout(budget(), transfers.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                post(
+                    server,
+                    "login",
+                    json!({"base":base,"name":"parallel","password":"fixture"}),
+                    200
+                )
+                .await["joined"],
+                true
+            );
+            post(server, "overview", json!({}), 200).await;
+            assert_eq!(
+                post(server, "list_members", json!({}), 200).await["members"],
+                json!([])
+            );
+            send.send(Response::new(Body::from(r#"{"backup":"fixture"}"#)))
+                .ok()
+                .unwrap();
+        });
+        assert_eq!(body["backup"], "fixture");
+        proxy.abort();
+    });
+}
+
+#[test]
+fn api3_list_members_polling_does_not_retain_delivered_operations() {
+    fixture(true, false, async |server, _, _, _| {
+        let worker = active(server);
+        let mut operations = Vec::new();
+        for _ in 0..1000 {
+            let operation = track_command(&worker);
+            assert_eq!(
+                post(server, "list_members", json!({}), 200).await["members"],
+                json!([])
+            );
+            operations.push(observed(operation).await);
+        }
+        for operation in operations {
+            assert_eq!(worker.team_client.terminal(&operation), None);
+        }
+    });
+}
+
+#[test]
+fn api3_oversize_cached_result_is_fetched_only_once() {
+    fixture(true, false, async |server, _, workspace, _| {
+        let (proxy, mut transfers) = intercept_results(server).await;
+        let gate = workspace.gate("members");
+        let command = post(server, "list_members", json!({}), 503);
+        tokio::pin!(command);
+        let prime = async {
+            let size = emp_modules::team_host::management_result_limit(false)
+                - br#"{"data":"","members":[]}"#.len();
+            observed(gate)
+                .await
+                .reply
+                .send(Reply::Json(
+                    StatusCode::OK,
+                    json!({"members":[],"data":"x".repeat(size)}),
+                ))
+                .ok()
+                .unwrap();
+            let (key, send) = tokio::time::timeout(budget(), transfers.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let cached = cached_result(&server.state, &active(server), &key).await;
+            assert_eq!(cached.status(), 200);
+            let bytes = cached.read_all().await.unwrap();
+            assert!(bytes.len() > emp_modules::team_host::management_result_limit(false));
+            send.send(Response::new(Body::from(bytes))).ok().unwrap();
+        };
+        tokio::select! {
+            () = prime => {}
+            _ = &mut command => panic!("command finished before its cached result"),
+        }
+        tokio::select! {
+            reply = command => assert_eq!(reply["error"]["code"], "workspace_connection_failed"),
+            _ = transfers.recv() => panic!("oversize body was fetched again"),
+        }
+        proxy.abort();
     });
 }
 
@@ -1210,9 +1500,14 @@ fn api3_management_completes_after_the_public_caller_disconnects() {
         release.send(()).unwrap();
         change_module(server, "team", "disable", 200).await;
         assert_committed_receipt(server, root, worker.generation);
-        assert_eq!(
-            worker.team_client.terminal(&operation),
-            Some(Some((200, false)))
+        assert!(
+            crate::tests::flushed_journal(root, &server.state)
+                .iter()
+                .any(|record| {
+                    record["event"] == "team_operation_completed"
+                        && record["fields"]["operation_id"] == operation
+                        && record["fields"]["status"] == 200
+                })
         );
         assert_ne!(fs::read(profile).unwrap(), original);
     });
@@ -1220,7 +1515,7 @@ fn api3_management_completes_after_the_public_caller_disconnects() {
 
 #[test]
 fn api3_business_failure_records_the_operation_status() {
-    fixture(false, false, async |server, _, workspace, base| {
+    fixture(false, false, async |server, root, workspace, base| {
         let worker = active(server);
         let operation = track_command(&worker);
         let login = workspace.gate("login");
@@ -1242,10 +1537,16 @@ fn api3_business_failure_records_the_operation_status() {
         );
         assert_eq!(reply["error"]["code"], "workspace_authentication_required");
         let operation = observed(operation).await;
-        assert_eq!(
-            worker.team_client.terminal(&operation),
-            Some(Some((401, false)))
+        assert!(
+            crate::tests::flushed_journal(root, &server.state)
+                .iter()
+                .any(|record| {
+                    record["event"] == "team_operation_completed"
+                        && record["fields"]["operation_id"] == operation
+                        && record["fields"]["status"] == 401
+                })
         );
+        assert_eq!(worker.team_client.terminal(&operation), None);
     });
 }
 
@@ -1257,6 +1558,8 @@ fn api3_generation_disconnect_marks_a_committed_command_unconfirmed() {
         let worker = active(server);
         let operation = track_command(&worker);
         let (receipt, release) = worker.team_client.probes.pause();
+        let (generation, connection) = (worker.generation, worker.connection.clone());
+        drop(worker);
         let (logged, unconfirmed) = oneshot::channel();
         let (result, committed) = tokio::join!(
             post(
@@ -1277,7 +1580,7 @@ fn api3_generation_disconnect_marks_a_committed_command_unconfirmed() {
                     });
                 let committed = fs::read(&profile).unwrap();
                 assert_ne!(original, committed);
-                worker.connection.close();
+                connection.close();
                 observed(unconfirmed).await;
                 let _ = release.send(());
                 committed
@@ -1285,8 +1588,14 @@ fn api3_generation_disconnect_marks_a_committed_command_unconfirmed() {
         );
         assert_eq!(result["error"]["code"], "module_unavailable");
         let operation = observed(operation).await;
-        assert_eq!(worker.team_client.terminal(&operation), Some(None));
+        let registry = &server.state.backend.modules.registry;
+        let id = OperationId {
+            generation,
+            operation_id: operation,
+        };
+        assert_eq!(registry.team_operation_terminal(&id), Some(None));
         change_module(server, "team", "enable", 200).await;
+        assert_eq!(registry.team_operation_terminal(&id), None);
         assert_eq!(fs::read(&profile).unwrap(), committed);
         assert_eq!(
             workspace
