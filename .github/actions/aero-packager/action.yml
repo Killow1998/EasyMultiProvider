@@ -1,0 +1,17 @@
+name: Prepare Aero packager
+description: Install the pinned PyInstaller used to build Aero release binaries
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        environment="$RUNNER_TEMP/aero-packager"
+        if [ "$RUNNER_OS" = Windows ]; then
+          python -m venv "$environment"
+          interpreter="$(cygpath -w "$environment/Scripts/python.exe")"
+        else
+          python3 -m venv "$environment"
+          interpreter="$environment/bin/python"
+        fi
+        "$interpreter" -m pip install "pyinstaller==6.22.3"
+        printf 'EMP_AERO_PYTHON=%s\n' "$interpreter" >> "$GITHUB_ENV"

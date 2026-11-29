@@ -3,8 +3,13 @@ use emp_updater::release::module_version;
 use std::collections::BTreeMap;
 
 const AERO_BUILD: &str = include_str!("../../../modules/aero/build.py");
+const API2_FREEZE: &str = "3cb480da2bb7d63bcbc45509f94f9a3ae3f78432";
 
 pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
+    check_since(root, API2_FREEZE, errors)
+}
+
+fn check_since(root: &Path, freeze: &str, errors: &mut Vec<String>) -> Result {
     let base = match git(root, &["merge-base", "HEAD", "origin/main"]) {
         Ok(output) => output,
         Err(reason) => {
@@ -14,13 +19,24 @@ pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
             return Ok(());
         }
     };
-    let base = base.trim();
+    check_at(root, base.trim(), false, errors)?;
+    check_at(root, freeze, true, errors)
+}
+
+fn check_at(root: &Path, base: &str, api2: bool, errors: &mut Vec<String>) -> Result {
     let mut changed = git_paths(root, &["diff", "--name-only", "--no-renames", "-z", base])?;
     let list_untracked = ["ls-files", "--others", "--exclude-standard", "-z"];
     changed.extend(git_paths(root, &list_untracked)?);
     let baseline = git_paths(root, &["ls-tree", "-r", "--name-only", "-z", base])?;
     let mut modules = BTreeMap::new();
     for path in changed {
+        if api2 {
+            for id in api2_shared_modules(&path) {
+                modules
+                    .entry((format!("crates/emp-mod-{id}"), "Cargo.toml", "version"))
+                    .or_insert_with(|| path.clone());
+            }
+        }
         let parts = path.split('/').collect::<Vec<_>>();
         if parts.len() < 3
             || !((parts[0] == "crates" && parts[1].starts_with("emp-mod-"))
@@ -30,6 +46,9 @@ pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
             continue;
         }
         let module = format!("{}/{}", parts[0], parts[1]);
+        if parts[0] == "crates" && parts[1].ends_with("-api3") == api2 {
+            continue;
+        }
         if path == format!("{module}/Cargo.toml") {
             let before = if baseline.contains(&path) {
                 git(root, &["show", &format!("{base}:{path}")])?
@@ -49,14 +68,10 @@ pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
             let file = parts[2];
             let api3_entry = version(AERO_BUILD, "API3_ENTRY").expect("Aero API3 entry");
             let api3_web = version(AERO_BUILD, "API3_WEB").expect("Aero API3 assets");
-            if file != api3_entry && file != api3_web {
-                modules
-                    .entry((module.clone(), "worker.py", "VERSION"))
-                    .or_insert_with(|| path.clone());
+            if !api2 || (file != api3_entry && file != api3_web) {
+                let entry = if api2 { "worker.py" } else { api3_entry };
+                modules.entry((module, entry, "VERSION")).or_insert(path);
             }
-            modules
-                .entry((module, api3_entry, "VERSION"))
-                .or_insert(path);
         } else {
             modules
                 .entry((module, "Cargo.toml", "version"))
@@ -85,6 +100,23 @@ pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
         }
     }
     Ok(())
+}
+
+fn api2_shared_modules(path: &str) -> &'static [&'static str] {
+    match path {
+        "rust-toolchain.toml" | "crates/emp-modules/Cargo.toml" => {
+            &["aggregate", "decision", "gateway", "team"]
+        }
+        path if path.starts_with("crates/emp-modules/src/legacy_v2/") => {
+            &["aggregate", "decision", "gateway", "team"]
+        }
+        "crates/emp-modules/src/aggregate_plan.rs" => &["aggregate"],
+        "crates/emp-modules/src/decision_plan.rs" => &["decision"],
+        "crates/emp-modules/src/gateway_plan.rs" => &["gateway"],
+        "crates/emp-state/Cargo.toml" => &["team"],
+        path if path.starts_with("crates/emp-state/src/") => &["team"],
+        _ => &[],
+    }
 }
 
 fn without_lints(manifest: &str) -> Vec<&str> {
@@ -189,6 +221,24 @@ mod tests {
         write_version("worker_api3.py", "0.10.13-beta");
         fs::write(aero.join("peer.py"), "import io\n").unwrap();
         git(root, &["init"]).unwrap();
+        commit_fixture(root);
+        git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+
+        fs::write(aero.join("peer.py"), "import socket\n").unwrap();
+        write_version("worker_api3.py", "0.10.14-beta");
+        let mut errors = Vec::new();
+        let baseline = git(root, &["rev-parse", "HEAD"]).unwrap();
+        check_since(root, baseline.trim(), &mut errors).unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("[module-version] modules/aero/peer.py:"));
+        assert!(errors[0].contains("modules/aero/worker.py"));
+        write_version("worker.py", "0.10.13-beta");
+        errors.clear();
+        check_since(root, baseline.trim(), &mut errors).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    fn commit_fixture(root: &Path) {
         git(root, &["add", "."]).unwrap();
         git(
             root,
@@ -201,22 +251,48 @@ mod tests {
                 "commit.gpgsign=false",
                 "commit",
                 "-m",
-                "baseline",
+                "fixture version",
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn api2_freeze_does_not_count_a_pre_freeze_aero_version_bump() {
+        let fixture = emp_test_support::fixture_dir().unwrap();
+        let root = fixture.path();
+        let aero = root.join("modules/aero");
+        fs::create_dir_all(&aero).unwrap();
+        let write = |file, contents| fs::write(aero.join(file), contents).unwrap();
+        write("worker.py", "VERSION = \"0.10.0-beta\"\n");
+        git(root, &["init"]).unwrap();
+        commit_fixture(root);
         git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
 
-        fs::write(aero.join("peer.py"), "import socket\n").unwrap();
-        write_version("worker_api3.py", "0.10.14-beta");
+        write("worker.py", "VERSION = \"0.10.12-beta\"\n");
+        write("worker_api3.py", "VERSION = \"0.10.13-beta\"\n");
+        for input in ["peer.py", "gateway.py", "build.py"] {
+            write(input, "original\n");
+        }
+        commit_fixture(root);
+        let freeze = git(root, &["rev-parse", "HEAD"]).unwrap();
+
+        write("worker_api3.py", "VERSION = \"0.10.14-beta\"\n");
         let mut errors = Vec::new();
-        check(root, &mut errors).unwrap();
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].starts_with("[module-version] modules/aero/peer.py:"));
-        assert!(errors[0].contains("modules/aero/worker.py"));
-        write_version("worker.py", "0.10.13-beta");
-        errors.clear();
-        check(root, &mut errors).unwrap();
+        check_since(root, freeze.trim(), &mut errors).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        for input in ["peer.py", "gateway.py", "build.py"] {
+            write(input, "modified\n");
+            check_since(root, freeze.trim(), &mut errors).unwrap();
+            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
+            assert!(errors[0].contains(&format!("modules/aero/{input}:")));
+            assert!(errors[0].contains("基线 Some(\"0.10.12-beta\")"));
+            write(input, "original\n");
+            errors.clear();
+        }
+        write("peer.py", "modified\n");
+        write("worker.py", "VERSION = \"0.10.13-beta\"\n");
+        check_since(root, freeze.trim(), &mut errors).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
     }
 

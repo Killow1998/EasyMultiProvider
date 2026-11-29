@@ -27,7 +27,8 @@ commands:
   check                            check architecture, module versions, tests, docs and CI
   ci <profile>|--list              run or list CI test profiles
   package [--skip-service-smoke]   build and smoke-test this platform's native package
-  package-module ID [--output DIR] build one official module and its checksum
+  package-module ID [--host-api 3] [--output DIR]
+                                   build one official module and its checksum
   module-e2e [--skip-aero]          build real modules and run ignored module journeys
   cross-check [windows|macos]      clippy the workspace for Windows and macOS from Linux
   loc BASE HEAD [--subtract-merge COMMIT]... [--prefix PATH]...
@@ -35,7 +36,7 @@ commands:
   server-bench --bin PATH [--label NAME] [--out JSON]
   server-bench --compare BASELINE.json CANDIDATE.json
   package-smoke                    run update/install smoke tests against artifacts/
-  validate-release --tag TAG --artifacts DIR [--public-manifest FILE]
+  validate-release --tag TAG --artifacts DIR [--matrix DIR] [--public-manifest FILE]
   release-notes TAG                print this version's CHANGELOG section";
 
 fn main() -> ExitCode {

@@ -5,21 +5,25 @@ on:
     inputs:
       release_tag:
         description: >-
-          Optional exact source tag (for example v0.9.8); publishes a
-          stable Release
+          Optional Core or API3 module release tag (for example v0.15.9
+          or emp-mod-team-api3-v0.1.0)
         required: false
         default: ""
         type: string
   push:
     tags:
       - "v*"
+      - "emp-mod-*-api3-v*"
 
 permissions:
   contents: read
 
 concurrency:
   group: package-${{ github.ref }}-${{ inputs.release_tag || 'build' }}
-  cancel-in-progress: ${{ inputs.release_tag == '' && !startsWith(github.ref, 'refs/tags/v') }}
+  cancel-in-progress: ${{ inputs.release_tag == '' && github.ref_type != 'tag' }}
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
 jobs:
   package:
@@ -72,22 +76,45 @@ jobs:
           printf 'TMPDIR=%s\nTMP=%s\nTEMP=%s\n' "$package_temp" "$package_temp" "$package_temp" >> "$GITHUB_ENV"
 
       - name: Build and smoke-test native package
+        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
         run: cargo +1.93.1 xtask package
 
+      - uses: ./.github/actions/aero-packager
+        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') || startsWith(env.RELEASE_TAG, 'emp-mod-aero-api3-v') }}
+
+      - name: Build and probe API3 modules
+        shell: bash
+        run: |
+          modules=(decision gateway aggregate team aero)
+          if [[ "$RELEASE_TAG" == emp-mod-* ]]; then
+            if [[ ! "$RELEASE_TAG" =~ ^emp-mod-(decision|gateway|aggregate|team|aero)-api3-v ]]; then
+              echo "Invalid API3 module tag $RELEASE_TAG" >&2
+              exit 1
+            fi
+            modules=("${BASH_REMATCH[1]}")
+          fi
+          for id in "${modules[@]}"; do
+            cargo +1.93.1 xtask package-module "$id" --host-api 3 --output artifacts
+          done
+
       - name: Verify native TLS validation and trusted roots
+        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
         run: cargo +1.93.1 xtask ci native-tls
 
       - name: Verify native memory statistics and request admission
+        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
         run: cargo +1.93.1 xtask ci native-memory
 
       - name: Verify large HTTP request admission against the native memory probe
+        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
         run: cargo +1.93.1 xtask ci large-http-admission
 
       - name: Verify native background update and rollback
+        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
         run: cargo +1.93.1 xtask package-smoke
 
       - name: Select classic console for Windows close-event tests
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && !startsWith(env.RELEASE_TAG, 'emp-mod-')
         shell: pwsh
         run: |
           # This disposable runner must expose a real console window: closing
@@ -99,19 +126,23 @@ jobs:
           }
 
       - name: Verify startup recovery and native restoration on exit
+        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
         run: cargo +1.93.1 xtask ci startup-recovery-and-exit
 
       - name: Verify tray actions preserve admitted requests and publish state
+        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
         run: cargo +1.93.1 xtask ci tray-actions
 
       - name: Verify request cancellation and socket teardown
+        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
         run: cargo +1.93.1 xtask ci disconnect
 
       - name: Verify WebSocket async I/O on native sockets (partial frames, resets, write deadlines)
+        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
         run: cargo +1.93.1 xtask ci websocket-native-io
 
       - name: Verify Windows process handoff and private state
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && !startsWith(env.RELEASE_TAG, 'emp-mod-')
         shell: pwsh
         run: cargo +1.93.1 xtask ci windows-process-handoff
 
@@ -131,7 +162,7 @@ jobs:
            github.ref == 'refs/heads/main' &&
            inputs.release_tag != '') ||
           (github.event_name == 'push' &&
-           startsWith(github.ref, 'refs/tags/v')) }}
+           github.ref_type == 'tag') }}
     needs: package
     runs-on: ubuntu-22.04
     # Maintainers configure required reviewers for this environment in the
@@ -167,18 +198,14 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: EMP-*
-          path: release-assets
-          merge-multiple: true
+          path: package-matrix
 
       - name: Validate release version, manifest, and checksums
-        env:
-          RELEASE_TAG: >-
-            ${{ github.event_name == 'workflow_dispatch' &&
-                inputs.release_tag || github.ref_name }}
         run: >-
           cargo +1.93.1 xtask validate-release
           --tag "$RELEASE_TAG"
           --artifacts release-assets
+          --matrix package-matrix
           --public-manifest public-release-assets.txt
 
       - name: Attest build provenance for release assets
@@ -189,9 +216,6 @@ jobs:
       - name: Verify an existing tag targets this build
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: >-
-            ${{ github.event_name == 'workflow_dispatch' &&
-                inputs.release_tag || github.ref_name }}
         shell: bash
         run: |
           tag_ref="repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}"
@@ -207,9 +231,6 @@ jobs:
       - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: >-
-            ${{ github.event_name == 'workflow_dispatch' &&
-                inputs.release_tag || github.ref_name }}
         shell: bash
         run: |
           mapfile -t public_assets < public-release-assets.txt
@@ -224,10 +245,15 @@ jobs:
               --repo "$GITHUB_REPOSITORY" --yes
           fi
           release_flags=(--latest)
+          if [[ "$RELEASE_TAG" == emp-mod-* ]]; then
+            release_flags=(--latest=false)
+            touch release-notes.md
+          else
+            cargo +1.93.1 xtask release-notes "$RELEASE_TAG" > release-notes.md
+          fi
           if [[ "$RELEASE_TAG" =~ (alpha|beta|rc) ]]; then
             release_flags=(--prerelease --latest=false)
           fi
-          cargo +1.93.1 xtask release-notes "$RELEASE_TAG" > release-notes.md
           gh release create "$RELEASE_TAG" "${public_assets[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \

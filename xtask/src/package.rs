@@ -5,8 +5,8 @@ use emp_modules::Module;
 use emp_modules::{
     handshake::{INITIALIZE, Initialize, Initialized},
     manifest::{
-        ApiRequirement, Contribution, HOST_API_V3, HookPhase, PanelRead, READ_PANEL,
-        SettingsSection,
+        ApiRequirement, Contribution, HOST_API_V3, HookPhase, ModuleManifest, PanelRead,
+        READ_PANEL, SettingsSection,
         panel::{Panel, PanelFormat, PanelKind, PanelRequest, PanelUses, ToolbarSlot},
     },
     peer::{Handlers, Peer, Side},
@@ -225,12 +225,10 @@ pub fn run_module(args: &[String]) -> Result {
     let (id, api3, output) = match args {
         [id] => (id, false, project_root().join("artifacts")),
         [id, flag, path] if flag == "--output" => (id, false, PathBuf::from(path)),
-        [id, flag, api] if id != "team" && flag == "--host-api" && api == "3" => {
+        [id, flag, api] if flag == "--host-api" && api == "3" => {
             (id, true, project_root().join("artifacts/3"))
         }
-        [id, flag, api, out, path]
-            if id != "team" && flag == "--host-api" && api == "3" && out == "--output" =>
-        {
+        [id, flag, api, out, path] if flag == "--host-api" && api == "3" && out == "--output" => {
             (id, true, PathBuf::from(path))
         }
         _ => return Err(usage()),
@@ -244,12 +242,25 @@ pub fn run_module(args: &[String]) -> Result {
         .ok_or_else(usage)?;
     fs::create_dir_all(&output).map_err(|error| format!("create {}: {error}", output.display()))?;
     let asset = build_modules(&project_root(), &output, &[module], None, api3)?.remove(0);
+    if api3 {
+        return Ok(());
+    }
     let checksum = write_checksum(&asset)?;
     println!("{}\n{}", asset.display(), checksum.display());
     Ok(())
 }
 
 pub(crate) fn build_aero(output: &Path, api3: bool) -> Result<PathBuf> {
+    if !api3 {
+        return build_aero_binary(output, false);
+    }
+    let staging = crate::temporary_directory("emp-aero-package-")?;
+    let binary = build_aero_binary(staging.path(), true)?;
+    let manifest = probe_aero_api3(Command::new(crate::physical(&binary)?), &binary)?;
+    write_api3(&binary, output, Module::Aero, manifest)
+}
+
+fn build_aero_binary(output: &Path, api3: bool) -> Result<PathBuf> {
     let python = std::env::var_os("EMP_AERO_PYTHON")
         .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
     let mut build = Command::new(python);
@@ -262,14 +273,10 @@ pub(crate) fn build_aero(output: &Path, api3: bool) -> Result<PathBuf> {
         build.args(["--host-api", "3"]);
     }
     run_command(&mut build)?;
-    let asset = output.join(Module::Aero.asset());
-    if api3 {
-        probe_aero_api3(Command::new(crate::physical(&asset)?), &asset)?;
-    }
-    Ok(asset)
+    Ok(output.join(Module::Aero.asset()))
 }
 
-fn probe_aero_api3(command: Command, executable: &Path) -> Result {
+fn probe_aero_api3(command: Command, executable: &Path) -> Result<ModuleManifest> {
     probe_api3(command, executable, true, |manifest| {
         let entry = "panel.js";
         let expected = [
@@ -305,9 +312,7 @@ fn probe_aero_api3(command: Command, executable: &Path) -> Result {
                 ],
             }),
         ];
-        let source = include_str!("../../modules/aero/worker_api3.py");
-        let version = crate::check::modules::version(source, "VERSION")
-            .ok_or("missing Aero API3 package version")?;
+        let version = crate::release::api3_version(&project_root(), Module::Aero)?;
         if manifest.id != Module::Aero.id()
             || manifest.module_version != version
             || manifest.host_api
@@ -323,12 +328,12 @@ fn probe_aero_api3(command: Command, executable: &Path) -> Result {
         {
             return Err("invalid Aero API3 package manifest".into());
         }
-        Ok((
+        Ok(Some((
             entry.into(),
             include_str!("../../modules/aero/web-api3/panel.js")
                 .replace("\r\n", "\n")
                 .into_bytes(),
-        ))
+        )))
     })
 }
 
@@ -379,11 +384,24 @@ fn rust_panel_contract(module: Module, version: &str) -> Result<(Contribution, P
     Ok((expected, panel))
 }
 
-fn probe_rust_api3(module: Module, crate_root: &Path, command: Command, binary: &Path) -> Result {
-    let manifest =
-        fs::read_to_string(crate_root.join("Cargo.toml")).map_err(|error| error.to_string())?;
-    let version = crate::check::modules::version(&manifest, "version")
-        .ok_or("missing API3 package version")?;
+fn probe_rust_api3(
+    module: Module,
+    crate_root: &Path,
+    version: &str,
+    command: Command,
+    binary: &Path,
+) -> Result<ModuleManifest> {
+    if module == Module::Team {
+        return probe_api3(command, binary, true, |manifest| {
+            if manifest.id != module.id()
+                || manifest.module_version != version
+                || manifest.validate_for_activation(HOST_API_V3).is_err()
+            {
+                return Err("invalid Team API3 package manifest".into());
+            }
+            Ok(None)
+        });
+    }
     let (expected, panel) = rust_panel_contract(module, version)?;
     let source =
         fs::read(crate_root.join("web").join(&panel.entry)).map_err(|error| error.to_string())?;
@@ -411,7 +429,7 @@ fn probe_rust_api3(module: Module, crate_root: &Path, command: Command, binary: 
         {
             return Err("invalid API3 package manifest".into());
         }
-        Ok((entry, source))
+        Ok(Some((entry, source)))
     })
 }
 
@@ -465,8 +483,8 @@ fn probe_api3(
     mut command: Command,
     executable: &Path,
     has_data_port: bool,
-    validate: impl FnOnce(emp_modules::manifest::ModuleManifest) -> Result<(String, Vec<u8>)>,
-) -> Result {
+    validate: impl FnOnce(&ModuleManifest) -> Result<Option<(String, Vec<u8>)>>,
+) -> Result<ModuleManifest> {
     let error = |error: &dyn std::fmt::Display| format!("{}: {error}", executable.display());
     let state = crate::temporary_directory("emp-api3-package-")?;
     let local = Mutex::default();
@@ -516,19 +534,20 @@ fn probe_api3(
         manifest,
         data_port,
     } = serde_json::from_value(reply).map_err(|cause| error(&cause))?;
-    let (entry, source) = validate(manifest).map_err(|cause| error(&cause))?;
-    let panel: String = serde_json::from_value(
-        handle
-            .call(
-                READ_PANEL,
-                serde_json::to_value(PanelRead { entry }).map_err(|cause| error(&cause))?,
-                Duration::from_secs(5),
-            )
-            .map_err(|cause| error(&cause))?,
-    )
-    .map_err(|cause| error(&cause))?;
-    if panel.as_bytes() != source {
-        return Err(error(&"invalid API3 package panel resource"));
+    if let Some((entry, source)) = validate(&manifest).map_err(|cause| error(&cause))? {
+        let panel: String = serde_json::from_value(
+            handle
+                .call(
+                    READ_PANEL,
+                    serde_json::to_value(PanelRead { entry }).map_err(|cause| error(&cause))?,
+                    Duration::from_secs(5),
+                )
+                .map_err(|cause| error(&cause))?,
+        )
+        .map_err(|cause| error(&cause))?;
+        if panel.as_bytes() != source {
+            return Err(error(&"invalid API3 package panel resource"));
+        }
     }
     if has_data_port != data_port.is_some() {
         return Err(error(&"unexpected API3 package data port"));
@@ -546,7 +565,8 @@ fn probe_api3(
         peer,
         Instant::now() + Duration::from_secs(5),
     )
-    .map_err(|cause| error(&cause))
+    .map_err(|cause| error(&cause))?;
+    Ok(manifest)
 }
 
 fn wait_for_api3_shutdown(
@@ -624,7 +644,15 @@ fn build_modules(
             ));
             if api3 {
                 let crate_root = root.join(format!("crates/emp-mod-{}{suffix}", module.id()));
-                probe_rust_api3(*module, &crate_root, Command::new(&binary), &binary)?;
+                let version = crate::release::api3_version(root, *module)?;
+                let manifest = probe_rust_api3(
+                    *module,
+                    &crate_root,
+                    &version,
+                    Command::new(&binary),
+                    &binary,
+                )?;
+                return write_api3(&binary, artifacts, *module, manifest);
             } else {
                 let handshake = Command::new(&binary)
                     .stdin(Stdio::null())
@@ -1300,17 +1328,37 @@ pub(crate) fn write_team_package(binary: &Path, directory: &Path) -> Result {
 }
 
 fn write_checksum(path: &Path) -> Result<PathBuf> {
+    write_checksum_with_digest(path, &crate::sha256_file(path)?)
+}
+
+fn write_checksum_with_digest(path: &Path, digest: &str) -> Result<PathBuf> {
     let name = path
         .file_name()
         .ok_or("artifact has no file name")?
         .to_string_lossy();
     let checksum = path.with_file_name(format!("{name}.sha256"));
-    fs::write(
-        &checksum,
-        format!("{}  {name}\n", crate::sha256_file(path)?),
-    )
-    .map_err(|error| error.to_string())?;
+    fs::write(&checksum, format!("{digest}  {name}\n")).map_err(|error| error.to_string())?;
     Ok(checksum)
+}
+
+fn write_api3(
+    binary: &Path,
+    output: &Path,
+    module: Module,
+    manifest: ModuleManifest,
+) -> Result<PathBuf> {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let name = crate::release::api3_asset(module, os, arch);
+    let asset = output.join(&name);
+    fs::create_dir_all(output).map_err(|error| format!("{}: {error}", output.display()))?;
+    copy(binary, &asset)?;
+    make_executable(&asset)?;
+    let probe = crate::release::ModuleAsset::from_probe(&asset, name, os, arch, manifest)?;
+    let checksum = write_checksum_with_digest(&asset, &probe.sha256)?;
+    probe.write(output)?;
+    println!("{}\n{}", asset.display(), checksum.display());
+    Ok(asset)
 }
 
 #[cfg(test)]
@@ -1379,7 +1427,16 @@ while header := source.readline():
             ])
             .arg(serde_json::to_string(manifest).unwrap())
             .arg(panel);
-        probe_rust_api3(Module::Decision, root, python, Path::new("probe-fixture"))
+        let source = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        let version = crate::check::modules::version(&source, "version").unwrap();
+        probe_rust_api3(
+            Module::Decision,
+            root,
+            version,
+            python,
+            Path::new("probe-fixture"),
+        )
+        .map(drop)
     }
 
     #[cfg(unix)]
