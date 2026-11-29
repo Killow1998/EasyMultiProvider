@@ -419,22 +419,36 @@ fn probe_rust_api3(module: Module, crate_root: &Path, command: Command, binary: 
 static ACTIVE_PROBE: OnceLock<Mutex<Option<OwnedProcessTree>>> = OnceLock::new();
 
 #[cfg(unix)]
-pub(crate) fn install_interrupt_handler() -> io::Result<()> {
+pub(crate) fn reclaim_probe_on_job_signals() -> io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()?;
-    let mut interrupt = {
+    let mut signals = {
         let _entered = runtime.enter();
-        signal(SignalKind::interrupt())?
+        [
+            (SignalKind::interrupt(), 130),
+            (SignalKind::terminate(), 143),
+            (SignalKind::hangup(), 129),
+        ]
+        .into_iter()
+        .map(|(kind, status)| Ok((signal(kind)?, status)))
+        .collect::<io::Result<Vec<_>>>()?
     };
     let active = ACTIVE_PROBE.get_or_init(Mutex::default);
     std::thread::Builder::new().spawn(move || {
-        runtime.block_on(interrupt.recv());
+        let status = runtime.block_on(std::future::poll_fn(|context| {
+            signals
+                .iter_mut()
+                .find_map(|(signal, status)| {
+                    signal.poll_recv(context).is_ready().then_some(*status)
+                })
+                .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+        }));
         let mut active = active.lock().unwrap();
         drop(active.take());
-        std::process::exit(130);
+        std::process::exit(status);
     })?;
     Ok(())
 }
@@ -1505,7 +1519,7 @@ while header := source.readline():
                 return;
             };
             if mode == "interrupt-probe" {
-                install_interrupt_handler().unwrap();
+                reclaim_probe_on_job_signals().unwrap();
                 probe_api3(
                     fixture_command("interrupt-child"),
                     Path::new("interrupt-fixture"),

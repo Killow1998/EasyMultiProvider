@@ -61,7 +61,7 @@ fn dispatch(args: &[String]) -> Result {
     let rest = args.get(1..).unwrap_or_default();
     #[cfg(unix)]
     if matches!(command, Some("package" | "package-module" | "module-e2e")) {
-        package::install_interrupt_handler().map_err(|error| error.to_string())?;
+        package::reclaim_probe_on_job_signals().map_err(|error| error.to_string())?;
     }
     match command {
         Some("check") => check::run(rest),
