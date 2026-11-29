@@ -4,12 +4,12 @@ use crate::{
     workspace::{Client, Failure, Host, failure, host, host_failure, versioned},
 };
 use emp_modules::{
-    peer::{CancellationToken, PeerHandle},
+    peer::CancellationToken,
     team_host::{
         CREDENTIALS_APPLY, CREDENTIALS_EXPORT, ClearSession, CommitReceipt, ExportRequest,
-        ExportResult, ExportSelection, LoginState, ManagementClaim, NATIVE_SHARE, Operation,
-        OperationClaim, ProfileUpdate, STATE_LOGIN, STATE_LOGOUT, STATE_SAVE, SaveState,
-        SharedCredentialChange, SharedCredentialsChange, SharedService, VersionedProfile,
+        ExportResult, ExportSelection, LoginState, NATIVE_SHARE, Operation, ProfileUpdate,
+        STATE_LOGIN, STATE_LOGOUT, STATE_SAVE, SaveState, SharedCredentialChange,
+        SharedCredentialsChange, SharedService, VersionedProfile, joined_status,
     },
 };
 use serde_json::{Value, json};
@@ -36,15 +36,6 @@ fn session(view: &VersionedProfile) -> Result<Session, Failure> {
     Ok(session)
 }
 
-fn session_status(mut session: Session) -> Value {
-    session
-        .identity
-        .as_object_mut()
-        .expect("validated identity")
-        .remove("native_usage");
-    json!({"joined":true,"base":session.base,"identity":session.identity})
-}
-
 fn budget_scope(session: &Session) -> Value {
     let identity = (
         &session.base,
@@ -68,7 +59,7 @@ impl Client {
     pub(super) fn status(&self, peer: &Host<'_>) -> Result<Value, Failure> {
         let profile = crate::workspace::profile(peer).map_err(host_failure)?;
         Ok(if let Some(session) = profile.session {
-            session_status(session)
+            joined_status(&session.base, session.identity)
         } else {
             json!({"joined":false,"recovery_required":profile.recovery_required || !profile.imported.is_empty()})
         })
@@ -84,21 +75,11 @@ impl Client {
 
     pub(super) fn command(
         &self,
-        connection: &PeerHandle,
+        peer: &Host<'_>,
         command: &str,
         body: Value,
         authorized_operation: String,
     ) -> Result<Value, Failure> {
-        let _command = self.commands.lock().expect("Team commands");
-        let operation = Host::begin(
-            connection,
-            OperationClaim::Management(ManagementClaim {
-                key: authorized_operation.clone(),
-                command: command.into(),
-            }),
-        )
-        .map_err(host_failure)?;
-        let peer = &operation;
         let cancel = CancellationToken::default();
         if command == "discover" {
             return self.discover();
@@ -136,7 +117,7 @@ impl Client {
                 identity,
                 revision: String::new(),
             };
-            host::<Value>(
+            let result = host(
                 peer,
                 STATE_LOGIN,
                 LoginState {
@@ -147,16 +128,13 @@ impl Client {
             )
             .map_err(host_failure)?;
             self.ready.notify_one();
-            return Ok(session_status(session));
+            return Ok(result);
         }
         let session = session(&view)?;
         let request =
             |operation, body| self.authenticated::<Value>(peer, &session, operation, body, &cancel);
         match command {
-            "status" => {
-                self.refresh_status(peer, &view)?;
-                self.status(peer)
-            }
+            "status" => self.refresh_status(peer, &view),
             "logout" | "handover" => {
                 if command == "handover" {
                     request(Operation::Handover, Some(body))?;
@@ -168,7 +146,7 @@ impl Client {
                     return Err(error);
                 }
                 let current = versioned(peer).map_err(host_failure)?;
-                host::<Value>(
+                let result = host(
                     peer,
                     STATE_LOGOUT,
                     ClearSession {
@@ -179,7 +157,7 @@ impl Client {
                 )
                 .map_err(host_failure)?;
                 self.stop_discovery();
-                self.status(peer)
+                Ok(result)
             }
             "publish" => {
                 if !body["provider"].is_null() && body["provider"] != NATIVE_SHARE {
@@ -300,10 +278,11 @@ impl Client {
         &self,
         peer: &Host<'_>,
         view: &VersionedProfile,
-    ) -> Result<(), Failure> {
+    ) -> Result<Value, Failure> {
         let session = session(view)?;
         let identity = self.remote_identity(peer, &session, &CancellationToken::default())?;
-        self.save_identity(peer, view, session, identity)
+        let session = self.save_identity(peer, view, session, identity)?;
+        Ok(joined_status(&session.base, session.identity))
     }
 
     fn remote_identity(
@@ -323,9 +302,9 @@ impl Client {
         view: &VersionedProfile,
         mut session: Session,
         identity: Value,
-    ) -> Result<(), Failure> {
+    ) -> Result<Session, Failure> {
         if session.identity == identity {
-            return Ok(());
+            return Ok(session);
         }
         let mut profile = view.profile.clone();
         session.identity = identity;
@@ -339,10 +318,10 @@ impl Client {
             },
         );
         match result {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(session),
             Err(error) if error.message == "workspace_shared_credentials_require_apply" => self
                 .apply(peer, view, profile["session"].clone(), Vec::new(), false)
-                .map(|_| ()),
+                .map(|_| session),
             Err(error) => Err(host_failure(error)),
         }
     }

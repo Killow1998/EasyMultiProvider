@@ -137,14 +137,14 @@ pub(in crate::tests) fn install_contract(
     hook: impl Fn(Value) -> Result<Value, emp_modules::peer::ResponseError> + Send + Sync + 'static,
 ) -> ModuleProcess {
     let mut command = crate::tests::module_process_contract::fixture("hooks");
-    command.env(
-        "EMP_TEST_HOOK_MANIFEST",
-        json!({
-            "id":id,"module_version":"0.1.0","host_api":{"major":3,"min_minor":0},
-            "contributions":contributions
-        })
-        .to_string(),
-    );
+    let mut manifest = json!({
+        "id":id,"module_version":"0.1.0","host_api":{"major":3,"min_minor":0},
+        "contributions":contributions
+    });
+    if id == "team" {
+        manifest["capabilities"] = json!({"lifecycle":1,"team_operations":1,"team_notice":1});
+    }
+    command.env("EMP_TEST_HOOK_MANIFEST", manifest.to_string());
     command.env("EMP_TEST_HOOK_BEHAVIORS", behaviors.to_string());
     let team_client = std::sync::Arc::default();
     let mut handlers =

@@ -8,10 +8,10 @@ use crate::{
 };
 use emp_modules::team_host::{
     ClearSession, CommitReceipt, LoginState, SaveState, SharedCredentialChange,
-    SharedCredentialsChange, SharedService, SyncCounts, VersionedProfile,
+    SharedCredentialsChange, SharedService, SyncCounts, VersionedProfile, joined_status,
 };
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -161,7 +161,7 @@ impl Profile {
         state: &ServerState,
         request: LoginState,
         device: &str,
-    ) -> Result<()> {
+    ) -> Result<Value> {
         let mut store = self.snapshot()?;
         if store.invalidated_revision.as_deref() != Some(&request.expected_revision) {
             store.check_revision(&request.expected_revision)?;
@@ -180,13 +180,14 @@ impl Profile {
         if store.device.is_empty() {
             store.device = device.into();
         }
+        let receipt = joined_status(&session.base, session.identity.clone());
         store.recovery_required = false;
         store.session = Some(session);
         store.sequence += 1;
         store.invalidated_revision = None;
         self.commit_session(state, store)?;
         catalog::request_publication(state);
-        Ok(())
+        Ok(receipt)
     }
 
     pub(in crate::modules) fn clear_session(
@@ -194,17 +195,21 @@ impl Profile {
         state: &ServerState,
         request: ClearSession,
         logout: bool,
-    ) -> Result<()> {
+    ) -> Result<Value> {
         let mut store = self.snapshot()?;
-        if store
+        if let Some(session) = store
             .session
             .as_ref()
-            .is_some_and(|session| session.token != request.token)
+            .filter(|session| session.token != request.token)
         {
-            return Ok(());
+            return Ok(if logout {
+                joined_status(&session.base, session.identity.clone())
+            } else {
+                Value::Null
+            });
         }
         if !logout && store.check_revision(&request.expected_revision).is_err() {
-            return Ok(());
+            return Ok(Value::Null);
         }
         if logout {
             store.check_revision(&request.expected_revision)?;
@@ -214,10 +219,14 @@ impl Profile {
             store.invalidated_revision = Some(request.expected_revision);
             self.commit_session(state, store)?;
         } else {
-            return Ok(());
+            return Ok(Value::Null);
         }
         catalog::request_publication(state);
-        Ok(())
+        Ok(if logout {
+            json!({"joined":false,"recovery_required":false})
+        } else {
+            Value::Null
+        })
     }
 
     fn commit_session(&self, state: &ServerState, store: Store) -> Result<()> {

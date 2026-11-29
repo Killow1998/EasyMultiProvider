@@ -140,7 +140,7 @@ impl V3Host {
             .and_then(Result::ok)
             .filter(|active| match id {
                 host::TEAM => {
-                    team_client::uses_team_routes(active)
+                    active.team_management
                         && active
                             .connection
                             .call(
@@ -221,8 +221,7 @@ impl PreparedV3<'_> {
                 .get()
                 .and_then(std::sync::Weak::upgrade)
                 .expect("ready Team host");
-            team_client::activate(&state, &active)
-                .map_err(|_| StartError::Candidate("incompatible_module"))?;
+            team_client::activate(&state, &active, deadline).map_err(incompatible)?;
         }
         let process = &mut self.process;
         let artifact = self.artifact.clone();

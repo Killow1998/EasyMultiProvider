@@ -1,12 +1,13 @@
-use super::{ActiveModule, DRAIN, Value, uses_team_routes};
+use super::{ActiveModule, DRAIN, Value};
 
 pub(crate) fn drain(
     active: &ActiveModule,
     probes: &crate::server::ModuleHooks,
 ) -> std::result::Result<(), &'static str> {
-    active.team_client.admissions().stopping = true;
+    active.admission.pause(None).finish();
+    active.team_client.cancel_queued();
     probes.team_draining();
-    if uses_team_routes(active) {
+    if active.team_management {
         match active
             .connection
             .start_request(DRAIN, Value::Null)
@@ -20,17 +21,5 @@ pub(crate) fn drain(
             Err(_) => return Err("module_unavailable"),
         }
     }
-    let client = &active.team_client;
-    drop(
-        client
-            .completed
-            .wait_while(client.admissions(), |admissions| {
-                admissions
-                    .operations
-                    .values()
-                    .any(|operation| operation.lease.is_some())
-            })
-            .expect("Team management operations"),
-    );
     probes.finish_team_drain()
 }

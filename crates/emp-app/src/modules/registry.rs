@@ -315,7 +315,7 @@ impl Slot {
             && let Some(runtime) = &retired
         {
             if let Runtime::V3(active) = runtime {
-                active.team_client.revoke();
+                active.team_client.revoke(|_| {});
             }
             if self.runtime.is_none() {
                 self.retired_team = Some(runtime.admission().clone());
@@ -415,6 +415,7 @@ pub struct ActiveModule {
     pub panels: BTreeMap<String, Panel>,
     pub(crate) routes: BTreeMap<String, BTreeMap<String, HttpRoute>>,
     pub(super) backends: BTreeMap<String, (String, String)>,
+    pub(crate) team_management: bool,
     pub(crate) team_client: Arc<super::team_client::TeamClient>,
 }
 
@@ -471,6 +472,9 @@ impl ActiveModule {
         } else {
             false
         };
+        let team_management = id == super::host::TEAM
+            && process.data_endpoint.is_some()
+            && emp_modules::team_host::supports_team_management(&contributions);
         let mut module = Self {
             id: Arc::from(id),
             generation,
@@ -487,6 +491,7 @@ impl ActiveModule {
             panels: BTreeMap::new(),
             routes: BTreeMap::new(),
             backends: BTreeMap::new(),
+            team_management,
             team_client: Default::default(),
         };
         for contribution in contributions {
@@ -597,7 +602,13 @@ impl<'a> Claim<'a> {
         let catalog = slot
             .projects_catalog(self.module.unwrap())
             .then_some(self.registry);
-        Some(gate.pause(catalog))
+        let drain = gate.pause(catalog);
+        if self.module == Some(Module::Team)
+            && let Some(team) = slot.v3()
+        {
+            team.team_client.cancel_queued();
+        }
+        Some(drain)
     }
 
     pub(crate) fn publish_v3(
@@ -798,12 +809,15 @@ impl ModuleRegistry {
 
     pub fn revoke(&self, id: &str, generation: u64) {
         let official = official_module(id);
+        let state = self.host_state.get().and_then(Weak::upgrade);
         let saved = official.map(|_| self.installs());
         let retired = self.probes.publish(&self.slots, id, |slots| {
             let mut slot = slots.get(id)?.lock().expect("module runtime");
-            if !matches!(&slot.runtime, Some(Runtime::V3(active)) if active.generation == generation)
-            {
-                return None;
+            let active = slot.v3().filter(|active| active.generation == generation)?;
+            if id == super::host::TEAM && let Some(state) = &state {
+                active.team_client.revoke(|operation_id| state.backend.diagnostics.journal.event(
+                    "warning", "team_operation_unconfirmed", &serde_json::json!({"generation": generation, "operation_id": operation_id}),
+                ));
             }
             let retired = slot.transition(id, None, official.map(|_| "module_stopped"), None);
             drop(slot);
@@ -813,11 +827,11 @@ impl ModuleRegistry {
             Some(retired)
         });
         drop(saved);
-        if retired.is_some() {
+        if retired.is_some()
+            && let Some(state) = state
+        {
             drop(retired);
-            if let Some(state) = self.host_state.get().and_then(Weak::upgrade) {
-                crate::services::catalog::refresh_backend_routes(&state);
-            }
+            crate::services::catalog::refresh_backend_routes(&state);
         }
     }
 }

@@ -496,9 +496,64 @@ fn api3_desktop_management_preserves_validation_and_commit_order() {
 
 #[test]
 fn api3_backup_uses_private_http_for_payloads_larger_than_a_control_frame() {
-    fixture(true, false, async |server, _, _, _| {
+    fixture(true, false, async |server, _, workspace, _| {
         let reply = post(server, "backup", json!({}), 200).await;
         assert_eq!(reply["backup"].as_str().unwrap().len(), 17 * 1024 * 1024);
+        let size = 96 * 1024 * 1024 - br#"{"backup":""}"#.len();
+        let gate = workspace.gate("backup");
+        let (reply, ()) = tokio::join!(post(server, "backup", json!({}), 200), async {
+            observed(gate)
+                .await
+                .reply
+                .send(Reply::Json(
+                    StatusCode::OK,
+                    json!({"backup":"x".repeat(size)}),
+                ))
+                .ok()
+                .unwrap();
+        });
+        assert_eq!(reply["backup"].as_str().unwrap().len(), size);
+    });
+}
+
+#[test]
+fn api3_large_write_receipt_fetches_the_result_without_replaying_the_command() {
+    fixture(true, false, async |server, root, workspace, _| {
+        let gate = workspace.gate("member-access");
+        let size = 16 * 1024 * 1024 - 32;
+        let (reply, ()) = tokio::join!(
+            post(server, "member_access", json!({"id":MEMBER}), 200),
+            async {
+                observed(gate)
+                    .await
+                    .reply
+                    .send(Reply::Json(
+                        StatusCode::OK,
+                        json!({"data":"x".repeat(size)}),
+                    ))
+                    .ok()
+                    .unwrap();
+            }
+        );
+        assert!(
+            crate::tests::flushed_journal(root, &server.state)
+                .iter()
+                .any(|record| {
+                    record["event"] == "team_operation_completed"
+                        && record["fields"]["via_http"] == true
+                })
+        );
+        assert_eq!(reply["data"].as_str().unwrap().len(), size);
+        assert_eq!(
+            workspace
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| *path == "member-access")
+                .count(),
+            1
+        );
     });
 }
 
@@ -774,6 +829,84 @@ fn api3_hook_only_candidate_falls_back_to_api2_at_cold_start() {
 }
 
 #[test]
+fn incompatible_team_contract_keeps_the_running_generation() {
+    for defect in ["missing", "version", "hook", "route"] {
+        fixture(false, false, async |server, root, _, _| {
+            let old = active(server);
+            let path = root.join("state/modules/modules.json");
+            let original = fs::read(&path).unwrap();
+            install_candidate_with_env(
+                root,
+                false,
+                "team-host",
+                &format!("EMP_TEST_TEAM_CONTRACT={defect}"),
+            );
+            let saved = &server.state.backend.modules.registry.saved;
+            *saved.lock().unwrap() = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let failure = change_module(server, "team", "enable", 409).await;
+            assert_eq!(failure["error"]["code"], "incompatible_module", "{defect}");
+            assert!(Arc::ptr_eq(&active(server), &old), "{defect}");
+            assert!(!*old.disconnected.borrow());
+            assert_eq!(status(server, 200).await["joined"], false);
+            fs::write(path, &original).unwrap();
+            *saved.lock().unwrap() = serde_json::from_slice(&original).unwrap();
+        });
+    }
+}
+
+#[test]
+fn cold_start_rejects_incompatible_team_contract_and_uses_recorded_fallback() {
+    for (defect, previous) in [
+        ("missing", true),
+        ("version", false),
+        ("hook", true),
+        ("route", false),
+    ] {
+        fixture_with_install(
+            false,
+            Arc::default(),
+            |root, _| {
+                let path = root.join("state/modules/modules.json");
+                install(root, false);
+                let good: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                install_candidate_with_env(
+                    root,
+                    !previous,
+                    "team-host",
+                    &format!("EMP_TEST_TEAM_CONTRACT={defect}"),
+                );
+                if previous {
+                    let mut saved: Value =
+                        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                    saved["team"]["by_host_api"]["3"]["previous"] =
+                        good["team"]["by_host_api"]["3"]["artifact"].clone();
+                    fs::write(path, saved.to_string()).unwrap();
+                }
+            },
+            async |server, root, _, _| {
+                let saved: Value = serde_json::from_slice(
+                    &fs::read(root.join("state/modules/modules.json")).unwrap(),
+                )
+                .unwrap();
+                if previous {
+                    assert_eq!(
+                        running_digest(server),
+                        saved["team"]["by_host_api"]["3"]["previous"]["digest"]
+                            .as_str()
+                            .unwrap(),
+                        "{defect}"
+                    );
+                } else {
+                    assert!(root.join("api2-started").exists(), "{defect}");
+                    assert!(server.state.backend.modules.registry.get("team").is_none());
+                }
+                assert_eq!(status(server, 200).await["joined"], false);
+            },
+        );
+    }
+}
+
+#[test]
 fn api3_login_can_replace_the_session_just_cleared_by_its_401() {
     fixture(true, false, async |server, _, workspace, base| {
         let old_budget = workspace.gate("budget-status");
@@ -886,6 +1019,188 @@ fn api3_timed_out_queued_member_write_never_reaches_vps() {
                 .unwrap()
                 .iter()
                 .any(|path| path == "member-access")
+        );
+    });
+}
+
+#[test]
+fn api3_drain_wins_against_a_queued_member_write() {
+    fixture(true, false, async |server, _, workspace, _| {
+        let gate = workspace.gate("overview");
+        tokio::join!(post(server, "overview", json!({}), 200), async {
+            let first = observed(gate).await;
+            let (queued, pending) = oneshot::channel();
+            *active(server).team_client.probes.enqueued.lock().unwrap() = Some(queued);
+            let second = post(server, "member_access", json!({"id":MEMBER}), 503);
+            tokio::pin!(second);
+            tokio::select! {
+                () = observed(pending) => {},
+                _ = &mut second => panic!("command finished before it was queued"),
+            }
+            let (started, draining) = oneshot::channel();
+            *server
+                .state
+                .backend
+                .modules
+                .registry
+                .probes
+                .team_drain_started
+                .lock()
+                .unwrap() = Some(started);
+            let disable = change_module(server, "team", "disable", 200);
+            tokio::pin!(disable);
+            tokio::select! {
+                () = observed(draining) => {},
+                _ = &mut disable => panic!("retired before the started command finished"),
+            };
+            let result = tokio::time::timeout(budget(), second).await;
+            first.reply.send(Reply::Default).ok().unwrap();
+            disable.await;
+            assert_eq!(result.unwrap()["error"]["code"], "module_unavailable");
+        });
+        assert!(
+            !workspace
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path == "member-access")
+        );
+    });
+}
+
+fn assert_committed_receipt(server: &ServerHandle, root: &Path, generation: u64) {
+    assert!(
+        crate::tests::flushed_journal(root, &server.state)
+            .iter()
+            .any(|record| {
+                record["event"] == "team_operation_completed"
+                    && record["fields"]["generation"] == generation
+                    && record["fields"]["via_http"] == false
+            })
+    );
+}
+
+#[test]
+fn api3_committed_login_returns_the_receipt_after_the_inner_deadline() {
+    fixture(false, false, async |server, root, _, base| {
+        let profile = root.join("state/team-profile.json");
+        let original = fs::read(&profile).unwrap();
+        let worker = active(server);
+        let (receipt, release) = active(server).team_client.probes.pause();
+        let (expire, expires) = oneshot::channel();
+        let (expired, elapsed) = oneshot::channel();
+        *worker.team_client.probes.deadline.lock().unwrap() = Some((expired, expires));
+        let command = post(
+            server,
+            "login",
+            json!({"base":base,"name":"committed","password":"fixture"}),
+            200,
+        );
+        let (reply, ()) = tokio::join!(command, async {
+            tokio::time::timeout(budget(), receipt)
+                .await
+                .unwrap()
+                .expect("login receipt");
+            assert_ne!(fs::read(profile).unwrap(), original);
+            expire.send(()).unwrap();
+            tokio::time::timeout(budget(), elapsed)
+                .await
+                .unwrap()
+                .expect("injected deadline");
+            release.send(()).unwrap();
+        });
+        assert_eq!(
+            reply,
+            json!({"joined":true,"base":base,"identity":identity()})
+        );
+        assert_committed_receipt(server, root, worker.generation);
+    });
+}
+
+#[test]
+fn api3_management_completes_after_the_public_caller_disconnects() {
+    use tokio::io::AsyncWriteExt;
+    fixture(false, false, async |server, root, workspace, base| {
+        let profile = root.join("state/team-profile.json");
+        let original = fs::read(&profile).unwrap();
+        let gate = workspace.gate("login");
+        let (receipt, release) = active(server).team_client.probes.pause();
+        let address = server.local_addr();
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let key = format!("X-EMP-Session: {}", server.session_token());
+        let body = json!({"base":base,"name":"disconnected","password":"fixture"}).to_string();
+        client
+            .write_all(&json_request(
+                address.port(),
+                "/api/team/login",
+                &[&key],
+                body.as_bytes(),
+            ))
+            .await
+            .unwrap();
+        let login = observed(gate).await;
+        client.set_zero_linger().unwrap();
+        drop(client);
+        login.reply.send(Reply::Default).ok().unwrap();
+        observed(receipt).await;
+        let worker = active(server);
+        let claim = server.state.backend.modules.registry.claim("team").unwrap();
+        let drain = claim.pause().unwrap();
+        assert_eq!(drain.wait(std::time::Instant::now()), Err("module_busy"));
+        drop((drain, claim));
+        release.send(()).unwrap();
+        change_module(server, "team", "disable", 200).await;
+        assert_committed_receipt(server, root, worker.generation);
+        assert_ne!(fs::read(profile).unwrap(), original);
+    });
+}
+
+#[test]
+fn api3_generation_disconnect_marks_a_committed_command_unconfirmed() {
+    fixture(false, false, async |server, root, workspace, base| {
+        let profile = root.join("state/team-profile.json");
+        let original = fs::read(&profile).unwrap();
+        let worker = active(server);
+        let (receipt, release) = active(server).team_client.probes.pause();
+        let (logged, unconfirmed) = oneshot::channel();
+        let (result, committed) = tokio::join!(
+            post(
+                server,
+                "login",
+                json!({"base":base,"name":"unconfirmed","password":"fixture"}),
+                503
+            ),
+            async {
+                observed(receipt).await;
+                server
+                    .state
+                    .backend
+                    .diagnostics
+                    .journal
+                    .gate_next_event("team_operation_unconfirmed", move || {
+                        logged.send(()).unwrap()
+                    });
+                let committed = fs::read(&profile).unwrap();
+                assert_ne!(original, committed);
+                worker.connection.close();
+                observed(unconfirmed).await;
+                let _ = release.send(());
+                committed
+            }
+        );
+        assert_eq!(result["error"]["code"], "module_unavailable");
+        change_module(server, "team", "enable", 200).await;
+        assert_eq!(fs::read(&profile).unwrap(), committed);
+        assert_eq!(
+            workspace
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| *path == "login")
+                .count(),
+            1
         );
     });
 }
@@ -1417,6 +1732,66 @@ fn api3_notice_is_displayed_once_when_core_receipt_is_lost() {
 }
 
 #[test]
+fn team_notice_v1_round_trips_its_five_fields() {
+    use emp_modules::team_host::DisplayNotice;
+    let wire = json!({"id":"notice","workspace":WORKSPACE,"member":MEMBER,"title":"Budget","message":"Limit reached"});
+    let notice: DisplayNotice = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(notice).unwrap(), wire);
+    let mut extra = wire;
+    extra["version"] = json!(1);
+    assert!(serde_json::from_value::<DisplayNotice>(extra).is_err());
+}
+
+#[test]
+fn cancelled_access_keeps_its_inherited_lease_through_usage_ack() {
+    fixture(true, false, async |server, _, workspace, _| {
+        let event = queue(server, SCOPE, "cancelled-access");
+        let report = workspace.gate("report");
+        let state = &server.state;
+        let policy = crate::modules::legacy_policy(state);
+        let hooks = policy.call_hooks(None, None);
+        let context = crate::modules::AccessContext::default().with_hooks(&hooks);
+        let id = format!("team-{SHARE}");
+        let facts = serde_json::from_value(json!({
+            "caller":null,"operation":"search","route_source":"subscription_account","selected_account":id,
+            "credential_source":{"id":id,"shared":true,"projected":false,"identity":null},
+            "model":"fixture","forwarded_tier":null,"english":true
+        })).unwrap();
+        let check = policy.check_access(facts, context);
+        tokio::pin!(check);
+        let report = tokio::select! {
+            report = observed(report) => report,
+            _ = &mut check => panic!("access check returned before the usage report"),
+        };
+        hooks.operation.as_ref().unwrap().cancel();
+        assert!(check.await.is_err());
+        let state = state.clone();
+        let (started, draining) = oneshot::channel();
+        let drain = tokio::task::spawn_blocking(move || {
+            let claim = state.backend.modules.registry.claim("team").unwrap();
+            let drain = claim.pause().unwrap();
+            assert_eq!(drain.wait(std::time::Instant::now()), Err("module_busy"));
+            started.send(()).unwrap();
+            drain.wait(std::time::Instant::now() + budget()).unwrap();
+        });
+        observed(draining).await;
+        report.reply.send(Reply::Default).ok().unwrap();
+        drain.await.unwrap();
+        assert!(outbox(server, SCOPE).is_empty());
+        assert_eq!(
+            workspace
+                .charged
+                .lock()
+                .unwrap()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            [event]
+        );
+    });
+}
+
+#[test]
 fn admitted_team_hook_can_read_its_profile_after_drain_starts() {
     fixture(true, false, async |server, _, _, _| {
         let state = server.state.clone();
@@ -1513,6 +1888,7 @@ fn api3_started_management_keeps_its_generation_until_commit() {
         let installed = fs::read(&installs).unwrap();
         let old = active(server);
         let gate = workspace.gate("login");
+        let (receipt, release) = active(server).team_client.probes.pause();
         let login = post(
             server,
             "login",
@@ -1544,9 +1920,16 @@ fn api3_started_management_keeps_its_generation_until_commit() {
             assert_eq!(fs::read(&profile).unwrap(), original);
             assert_eq!(fs::read(&installs).unwrap(), installed);
             vps.reply.send(Reply::Default).ok().unwrap();
+            tokio::select! {
+                () = observed(receipt) => {},
+                _ = &mut disable => panic!("retired Team before recording its completion receipt"),
+            };
+            assert_eq!(fs::read(&installs).unwrap(), installed);
+            release.send(()).unwrap();
             disable.await;
         };
         let (result, ()) = tokio::join!(login, change);
+        assert_committed_receipt(server, root, old.generation);
         assert_eq!(result["joined"], true);
         assert_ne!(fs::read(&profile).unwrap(), original);
         assert!(server.state.backend.modules.registry.get("team").is_none());

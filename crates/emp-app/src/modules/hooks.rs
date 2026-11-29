@@ -1,7 +1,6 @@
 use crate::services::observation::diagnostics::Diagnostics;
 use emp_modules::manifest::HookPhase;
 use emp_modules::peer::{CallError, RequestCanceller};
-use emp_modules::team_host::CallbackScope;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
@@ -46,17 +45,9 @@ impl<T: DeserializeOwned> Reply<T> {
     }
 }
 
-enum Outcome<T> {
-    Claimed(Option<T>),
-    Declined,
-    Failed {
-        module_id: Arc<str>,
-        reason: Failure,
-    },
-}
-
-#[derive(Debug)]
-enum Failure {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Failure {
+    Unavailable,
     Timeout,
     Exited,
     InvalidReply,
@@ -69,7 +60,10 @@ impl From<CallError> for Failure {
         match error {
             CallError::TimedOut => Self::Timeout,
             CallError::RequestNotSent | CallError::Disconnected => Self::Exited,
-            CallError::Remote(_) => Self::InvalidReply,
+            CallError::Remote(error) => match error.message.as_str() {
+                "module_generation_inactive" | "module_generation_stopping" => Self::Unavailable,
+                _ => Self::InvalidReply,
+            },
             CallError::InvalidFrame => Self::InvalidFrame,
             CallError::Cancelled => Self::Cancelled,
         }
@@ -140,19 +134,20 @@ impl HookOperation {
             phase,
             input,
             claim,
-            None,
-            self.caller.get().map(String::as_str),
+            (None, self.caller.get().map(String::as_str)),
+            false,
         )
+        .map_err(|_| ())
     }
 
-    pub(crate) fn dispatch_until<T: DeserializeOwned, R>(
+    pub(super) fn dispatch_until<T: DeserializeOwned, R>(
         &self,
         phase: HookPhase,
         input: impl FnOnce() -> Value,
         claim: impl FnMut(&ActiveModule, T) -> Result<Option<R>, ()>,
-        deadline: Option<Instant>,
-        caller: Option<&str>,
-    ) -> Result<Option<R>, ()> {
+        timing: (Option<Instant>, Option<&str>),
+        skip_unavailable_team: bool,
+    ) -> Result<Option<R>, Failure> {
         let mut prepare = Some(input);
         let value = std::cell::OnceCell::new();
         self.dispatch_hooks(
@@ -163,8 +158,9 @@ impl HookOperation {
                     .clone()
             },
             claim,
-            (deadline, caller),
+            timing,
             None,
+            skip_unavailable_team,
         )
     }
 
@@ -181,6 +177,7 @@ impl HookOperation {
             |module, value| accept(module, value).map(|()| None),
             (None, self.caller.get().map(String::as_str)),
             Some(settings),
+            false,
         );
     }
 
@@ -191,7 +188,8 @@ impl HookOperation {
         mut claim: impl FnMut(&ActiveModule, T) -> Result<Option<R>, ()>,
         (deadline, caller): (Option<Instant>, Option<&str>),
         collect: Option<bool>,
-    ) -> Result<Option<R>, ()> {
+        skip_unavailable_team: bool,
+    ) -> Result<Option<R>, Failure> {
         let deadline = self.deadline.into_iter().chain(deadline).min();
         let local = Instant::now() + phase.local_budget();
         let deadline = Some(deadline.map_or(local, |deadline| deadline.min(local)));
@@ -199,26 +197,37 @@ impl HookOperation {
             module.hooks.contains(&phase)
                 && collect.is_none_or(|settings| module.settings.is_some() == settings)
         }) {
-            let lease = module.admission.acquire().ok_or(())?;
-            let inherited = if module.id.as_ref() == super::host::TEAM {
-                let scope = match phase {
-                    HookPhase::CheckAccess => Some(CallbackScope::Usage),
-                    HookPhase::ProjectAccounts | HookPhase::ProjectCatalog => {
-                        Some(CallbackScope::Read)
+            let team = module.id.as_ref() == super::host::TEAM;
+            let check_team = team && phase == HookPhase::CheckAccess;
+            let lease = match module.admission.acquire() {
+                Some(lease) => lease,
+                None if check_team && skip_unavailable_team => continue,
+                None if check_team => return Err(Failure::Unavailable),
+                None => return Err(Failure::Exited),
+            };
+            let operation = match (team, phase) {
+                (true, HookPhase::CheckAccess) => match module
+                    .team_client
+                    .queue(Some(lease.clone()), None)
+                {
+                    Ok(operation) => Some(operation),
+                    Err(_) if skip_unavailable_team && !super::team_client::dispatching(module) => {
+                        continue;
                     }
-                    _ => None,
-                };
-                scope
-                    .map(|scope| module.team_client.inherit(scope, lease.clone()))
-                    .transpose()
-                    .map_err(|_| ())?
-            } else {
-                None
+                    Err(_) => return Err(Failure::Unavailable),
+                },
+                (true, HookPhase::ProjectAccounts | HookPhase::ProjectCatalog) => Some(
+                    module
+                        .team_client
+                        .inherit(lease.clone())
+                        .map_err(|_| Failure::Exited)?,
+                ),
+                _ => None,
             };
             let mut params =
                 json!({"operation_id":self.id, "caller_id":caller, "input":input(module)});
-            if let Some(inherited) = &inherited {
-                params["host_lease"] = json!(inherited.key);
+            if let Some(operation) = &operation {
+                params["host_lease"] = json!(operation.key);
             }
             let result = if phase == HookPhase::CallFinished {
                 module
@@ -254,37 +263,30 @@ impl HookOperation {
                     Reply::decode(result?).map(Some)
                 })
             };
-            let failed = |reason| Outcome::Failed {
-                module_id: module.id.clone(),
-                reason,
-            };
-            let outcome = match result {
-                Ok(None) => Outcome::Claimed(None),
-                Ok(Some(Reply::Declined)) => Outcome::Declined,
+            let reason = match result {
+                Ok(None | Some(Reply::Declined)) => continue,
                 Ok(Some(Reply::Claimed(value))) => match claim(module, value) {
-                    Ok(value) => Outcome::Claimed(value),
-                    Err(()) => failed(Failure::InvalidReply),
+                    Ok(value @ Some(_)) => return Ok(value),
+                    Ok(None) => continue,
+                    Err(()) => Failure::InvalidReply,
                 },
-                Err(reason) => failed(reason),
+                Err(reason) => reason,
             };
-            match outcome {
-                Outcome::Claimed(value @ Some(_)) => return Ok(value),
-                Outcome::Claimed(None) | Outcome::Declined => {}
-                Outcome::Failed { module_id, reason } => {
-                    self.diagnostics.journal.event(
-                        "warning",
-                        "module_hook_failed",
-                        &json!({
-                            "operation_id":self.id, "module_id":module_id.as_ref(),
-                            "phase":phase.method(), "reason":format!("{reason:?}")
-                        }),
-                    );
-                    if collect.is_none()
-                        && matches!(phase, HookPhase::ResolveRoute | HookPhase::CheckAccess)
-                    {
-                        return Err(());
-                    }
-                }
+            self.diagnostics.journal.event(
+                "warning",
+                "module_hook_failed",
+                &json!({
+                    "operation_id":self.id, "module_id":module.id.as_ref(),
+                    "phase":phase.method(), "reason":format!("{reason:?}")
+                }),
+            );
+            if check_team && reason == Failure::Unavailable && skip_unavailable_team {
+                continue;
+            }
+            if collect.is_none()
+                && matches!(phase, HookPhase::ResolveRoute | HookPhase::CheckAccess)
+            {
+                return Err(reason);
             }
         }
         Ok(None)

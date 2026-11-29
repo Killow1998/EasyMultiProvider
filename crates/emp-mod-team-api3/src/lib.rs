@@ -7,7 +7,9 @@ use emp_modules::{
     peer::{ErrorCode, Handlers, Peer, ResponseError, Side},
     team_hooks::{AccessFacts, AccessOperation, AccountsSnapshot, CatalogSnapshot, HookInput},
     team_host::{
-        ACTIVATE, COMMAND_ROUTE, DRAIN, NOTICES_ROUTE, STATUS_ROUTE, USAGE_READY, WRITER_PROBE,
+        ACTIVATE, BEGIN_OPERATION, COMPLETE_OPERATION, CallbackScope, CompletionReceipt, DRAIN,
+        MANAGEMENT_HOOKS, MANAGEMENT_ROUTES, OperationClaim, OperationId, OperationResult,
+        USAGE_READY, WRITER_PROBE,
     },
 };
 use serde::de::DeserializeOwned;
@@ -44,37 +46,32 @@ pub fn run(
         }
         let port = management::listen(candidate.clone(), peer.clone(), input.module_bearer)
             .map_err(|cause| error(ErrorCode::InternalError, cause))?;
-        Ok(json!(Initialized {
+        Ok(Initialized {
             manifest: ModuleManifest {
                 id: "team".into(),
                 module_version: env!("CARGO_PKG_VERSION").into(),
                 host_api: api,
-                contributions: [
-                    HookPhase::ProjectAccounts,
-                    HookPhase::CheckAccess,
-                    HookPhase::ProjectCatalog
-                ]
-                .into_iter()
-                .map(|phase| Contribution::Hook { phase })
-                .chain([Contribution::Catalog, panel()])
-                .chain(
-                    [
-                        (STATUS_ROUTE, "GET", "/status"),
-                        (NOTICES_ROUTE, "GET", "/notices"),
-                        (COMMAND_ROUTE, "POST", "/command"),
-                    ]
+                contributions: MANAGEMENT_HOOKS
                     .into_iter()
-                    .map(|(id, method, path)| Contribution::HttpRoute {
-                        id: id.into(),
-                        method: method.into(),
-                        path: path.into(),
-                        auth: RouteAuth::Management
-                    })
-                )
-                .collect(),
+                    .map(|phase| Contribution::Hook { phase })
+                    .chain([Contribution::Catalog, panel()])
+                    .chain(MANAGEMENT_ROUTES.into_iter().map(|(path, method, id)| {
+                        Contribution::HttpRoute {
+                            id: id.into(),
+                            method: method.into(),
+                            path: path.into(),
+                            auth: RouteAuth::Management,
+                        }
+                    }))
+                    .collect(),
             },
             data_port: Some(port),
-        }))
+        }
+        .with_capabilities(&[
+            (emp_modules::handshake::LIFECYCLE, 1),
+            (emp_modules::handshake::TEAM_OPERATIONS, 1),
+            (emp_modules::handshake::TEAM_NOTICE, 1),
+        ]))
     });
     handlers.register(WRITER_PROBE, |_, _, _| Ok(Value::Null));
     let client = workspace.clone();
@@ -138,30 +135,47 @@ pub fn run(
             let HookInput::<AccessFacts> {
                 input, host_lease, ..
             } = decode(params)?;
-            let stream = if host_lease.is_some() {
-                workspace::Host::inherit(peer, host_lease.as_deref())
+            let unleased = workspace::Host::unleased(peer);
+            let id: Option<OperationId> = host_lease
+                .map(|lease| {
+                    workspace::host(&unleased, BEGIN_OPERATION, OperationClaim::Inherited(lease))
+                })
+                .transpose()?;
+            let stream = if let Some(id) = &id {
+                workspace::Host::inherit(peer, Some(&id.operation_id))
             } else {
-                workspace::Host::begin(
-                    peer,
-                    emp_modules::team_host::OperationClaim::Callback(
-                        emp_modules::team_host::CallbackScope::Usage,
-                    ),
-                )?
+                workspace::Host::begin(peer, OperationClaim::Callback(CallbackScope::Usage))?
             };
-            let peer = &stream;
-            let profile = workspace::profile(peer)?;
-            let decision = rules::access(&profile, &input, |check, session| match check {
-                AccessOperation::Reset => workspace.reset(
-                    peer,
-                    session,
-                    &input.credential_source.id,
-                    &profile,
-                    &cancel,
-                ),
-                AccessOperation::Migration => workspace.migration(peer, session, &cancel),
-                _ => workspace.budget(peer, session, profile.scope_ref.as_deref(), &cancel),
+            let cancel = if id.is_some() {
+                Default::default()
+            } else {
+                cancel
+            };
+            let decision = workspace::profile(&stream).map(|profile| {
+                rules::access(&profile, &input, |check, session| match check {
+                    AccessOperation::Reset => workspace.reset(
+                        &stream,
+                        session,
+                        &input.credential_source.id,
+                        &profile,
+                        &cancel,
+                    ),
+                    AccessOperation::Migration => workspace.migration(&stream, session, &cancel),
+                    _ => workspace.budget(&stream, session, profile.scope_ref.as_deref(), &cancel),
+                })
             });
-            Ok(json!({"status":"claimed", "value":decision}))
+            drop(stream);
+            if let Some(id) = id {
+                workspace::host::<Value>(
+                    &unleased,
+                    COMPLETE_OPERATION,
+                    CompletionReceipt {
+                        id,
+                        result: OperationResult::Hook,
+                    },
+                )?;
+            }
+            Ok(json!({"status":"claimed", "value":decision?}))
         },
     );
     Peer::connect(Side::Module, input, output, handlers)?.wait()

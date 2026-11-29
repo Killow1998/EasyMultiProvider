@@ -10,49 +10,42 @@ use crate::{
 };
 use emp_modules::{
     handshake::{OPERATION_HEADER, ROUTE_ID_HEADER},
-    manifest::RouteAuth,
+    peer::CallError,
     team_host::{
-        ACTIVATE, BEGIN_OPERATION, COMMAND_ROUTE, CallbackScope, DRAIN, MAX_BACKUP_WIRE_BYTES,
-        ManagementClaim, ManagementCommand, NOTICES_ROUTE, OperationClaim, STATE_READ,
-        STATUS_ROUTE,
+        ACTIVATE, COMMAND_ROUTE, CallbackScope, CompletionReceipt, DRAIN, MANAGEMENT_ROUTES,
+        ManagementClaim, ManagementCommand, NOTICES_ROUTE, OperationClaim, OperationId,
+        OperationResult, STATUS_ROUTE, management_result_limit,
     },
 };
 use emp_transport::HttpMethod;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Condvar, Mutex, Weak},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
+use tokio::sync::oneshot;
 pub(crate) use transition::drain;
 
 #[derive(Default)]
 pub(crate) struct TeamClient {
     admissions: Mutex<Admissions>,
-    completed: Condvar,
+    pub(crate) probes: crate::services::modules::TeamOperationProbes,
 }
 
 #[derive(Default)]
 struct Admissions {
     active: Weak<ActiveModule>,
-    stopping: bool,
-    activated: bool,
-    operations: HashMap<String, ManagementOperation>,
+    operations: HashMap<String, Operation>,
     callbacks: HashMap<String, (CallbackScope, Arc<GenerationLease>)>,
 }
 
 impl TeamClient {
-    pub(super) fn inherit(
-        &self,
-        scope: CallbackScope,
-        permit: Arc<GenerationLease>,
-    ) -> Result<Inherited<'_>> {
-        let key = crate::util::random_hex(32).map_err(|_| Failure::unavailable())?;
-        self.admissions()
-            .callbacks
-            .insert(key.clone(), (scope, permit));
-        Ok(Inherited { client: self, key })
+    pub(super) fn inherit(&self, permit: Arc<GenerationLease>) -> Result<OperationGuard<'_>> {
+        let key = self.admissions().callback(CallbackScope::Read, permit)?;
+        Ok(OperationGuard { client: self, key })
     }
+
     fn admissions(&self) -> std::sync::MutexGuard<'_, Admissions> {
         self.admissions.lock().expect("Team generation admissions")
     }
@@ -61,10 +54,18 @@ impl TeamClient {
         self.admissions().active = Arc::downgrade(active);
     }
 
-    pub(super) fn revoke(&self) {
+    pub(super) fn revoke(&self, mut unconfirmed: impl FnMut(&str)) {
         let mut admissions = self.admissions();
         admissions.active = Weak::new();
         admissions.callbacks.clear();
+        for (id, operation) in admissions.operations.drain() {
+            if let (OperationState::Started(_), Some(command)) =
+                (operation.state, operation.command)
+            {
+                unconfirmed(&id);
+                let _ = command.reply.send(Completion::Unconfirmed);
+            }
+        }
     }
 
     pub(super) fn admit(
@@ -73,38 +74,140 @@ impl TeamClient {
         method: &str,
     ) -> Result<(Arc<ActiveModule>, Arc<GenerationLease>)> {
         let admissions = self.admissions();
-        let active = admissions.admit(lease, method)?;
+        let active = admissions.active()?;
         let permit = match lease {
             Some(key) => admissions
                 .callbacks
                 .get(key)
+                .filter(|(scope, _)| scope.allows(method))
                 .map(|(_, lease)| lease.clone())
-                .or_else(|| admissions.operations.get(key)?.lease.clone()),
+                .or_else(|| {
+                    let operation = admissions.operations.get(key)?;
+                    operation
+                        .state
+                        .lease()
+                        .filter(|_| {
+                            operation.command.is_some() || CallbackScope::Usage.allows(method)
+                        })
+                        .cloned()
+                }),
             None => active.admission.acquire(),
         }
         .ok_or_else(stopping)?;
         Ok((active, permit))
     }
 
-    pub(super) fn begin(&self, claim: OperationClaim) -> Result<String> {
-        let mut admissions = self.admissions();
-        let active = admissions.admit(None, BEGIN_OPERATION)?;
-        let permit = active.admission.acquire().ok_or_else(stopping)?;
-        if let OperationClaim::Management(ManagementClaim { key, command }) = claim {
-            let operation = admissions
-                .operations
-                .get_mut(&key)
-                .filter(|operation| operation.lease.is_none() && operation.command == command)
-                .ok_or_else(|| Failure(503, "workspace_timeout".into()))?;
-            operation.lease = Some(permit);
-            return Ok(key);
-        }
-        let OperationClaim::Callback(scope) = claim else {
-            unreachable!("management claims return above")
-        };
+    pub(super) fn queue(
+        &self,
+        parent: Option<Arc<GenerationLease>>,
+        command: Option<Command>,
+    ) -> Result<OperationGuard<'_>> {
         let key = crate::util::random_hex(32).map_err(|_| Failure::unavailable())?;
-        admissions.callbacks.insert(key.clone(), (scope, permit));
-        Ok(key)
+        let mut admissions = self.admissions();
+        if admissions.active()?.admission.draining() {
+            return Err(stopping());
+        }
+        admissions.operations.insert(
+            key.clone(),
+            Operation {
+                command,
+                state: OperationState::Queued(parent),
+            },
+        );
+        self.probes.queued();
+        Ok(OperationGuard { client: self, key })
+    }
+
+    pub(super) fn begin(&self, claim: OperationClaim) -> Result<Value> {
+        let mut admissions = self.admissions();
+        let active = admissions.active()?;
+        let permit = active.admission.acquire().ok_or_else(stopping)?;
+        let (operation_id, command) = match claim {
+            OperationClaim::Management(ManagementClaim { key, command }) => (key, Some(command)),
+            OperationClaim::Inherited(key) => (key, None),
+            OperationClaim::Callback(scope) => {
+                return admissions.callback(scope, permit).map(|key| json!(key));
+            }
+        };
+        let invalid = || Failure(503, "workspace_timeout".into());
+        let operation = admissions
+            .operations
+            .get_mut(&operation_id)
+            .ok_or_else(invalid)?;
+        let OperationState::Queued(parent) = &mut operation.state else {
+            return Err(invalid());
+        };
+        if operation.command.as_ref().map(|command| &command.name) != command.as_ref() {
+            return Err(invalid());
+        }
+        operation.state = OperationState::Started(parent.take().unwrap_or(permit));
+        Ok(json!(OperationId {
+            generation: active.generation,
+            operation_id
+        }))
+    }
+
+    pub(super) fn cancel_queued(&self) {
+        self.admissions()
+            .operations
+            .retain(|_, operation| operation.state.lease().is_some());
+    }
+
+    pub(super) fn complete(&self, state: &ServerState, receipt: CompletionReceipt) -> Result<()> {
+        let CompletionReceipt { id, result } = receipt;
+        let key = &id.operation_id;
+        let journal = &state.backend.diagnostics.journal;
+        let data = matches!(result, OperationResult::Data { .. });
+        let fields = || json!({"generation":id.generation,"operation_id":key,"via_http":data});
+        let management = !matches!(result, OperationResult::Hook);
+        if management {
+            self.probes.received();
+        }
+        let invalid = || Failure(409, "module_generation_inactive".into());
+        let (active, operation) = {
+            let mut admissions = self.admissions();
+            let active = admissions.active()?;
+            if active.generation != id.generation {
+                return Err(invalid());
+            }
+            match admissions.operations.entry(key.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry)
+                    if entry.get().state.lease().is_some()
+                        && entry.get().command.is_some() == management =>
+                {
+                    (active, entry.remove())
+                }
+                _ => return Err(invalid()),
+            }
+        };
+        let Some(command) = operation.command else {
+            return Ok(());
+        };
+        let reply = match result {
+            OperationResult::Hook => unreachable!(),
+            OperationResult::Inline { status, body } => (100..1000).contains(&status).then(|| {
+                (
+                    status,
+                    serde_json::to_vec(&body).expect("workspace response"),
+                )
+            }),
+            OperationResult::Data { status } => state
+                .backend
+                .transport
+                .runtime
+                .block_on(forward(
+                    state,
+                    &active,
+                    COMMAND_ROUTE,
+                    key,
+                    None,
+                    management_result_limit(command.name == "backup"),
+                ))
+                .filter(|(received, _)| *received == status),
+        };
+        journal.event("debug", "team_operation_completed", &fields());
+        let _ = command.reply.send(Completion::Completed(reply));
+        Ok(())
     }
 
     pub(super) fn end(&self, key: &str) {
@@ -112,43 +215,18 @@ impl TeamClient {
     }
 }
 
-pub(super) struct Inherited<'a> {
-    client: &'a TeamClient,
-    pub(super) key: String,
-}
-
-impl Drop for Inherited<'_> {
-    fn drop(&mut self) {
-        self.client.end(&self.key);
-    }
-}
-
 impl Admissions {
-    /// A generation that goes through `ACTIVATE` gets writes and leases only after it
-    /// succeeded; a callback lease admits only the callbacks of the scope it was granted for.
-    fn admit(&self, lease: Option<&str>, method: &str) -> Result<Arc<ActiveModule>> {
-        let active = self
-            .active
+    fn callback(&mut self, scope: CallbackScope, permit: Arc<GenerationLease>) -> Result<String> {
+        let key = crate::util::random_hex(32).map_err(|_| Failure::unavailable())?;
+        self.callbacks.insert(key.clone(), (scope, permit));
+        Ok(key)
+    }
+
+    fn active(&self) -> Result<Arc<ActiveModule>> {
+        self.active
             .upgrade()
             .filter(|active| !*active.disconnected.borrow())
-            .filter(|active| self.activated || method == STATE_READ || !uses_team_routes(active))
-            .ok_or_else(|| Failure(409, "module_generation_inactive".into()))?;
-        match lease {
-            Some(key)
-                if self
-                    .callbacks
-                    .get(key)
-                    .is_some_and(|(scope, _)| scope.allows(method))
-                    || self
-                        .operations
-                        .get(key)
-                        .is_some_and(|operation| operation.lease.is_some()) =>
-            {
-                Ok(active)
-            }
-            None if !self.stopping && !active.admission.draining() => Ok(active),
-            _ => Err(stopping()),
-        }
+            .ok_or_else(|| Failure(409, "module_generation_inactive".into()))
     }
 }
 
@@ -156,51 +234,51 @@ fn stopping() -> Failure {
     Failure(409, "module_generation_stopping".into())
 }
 
-struct ManagementOperation {
-    command: String,
-    lease: Option<Arc<GenerationLease>>,
-    selection: Option<Result<PublishSelection>>,
+struct Operation {
+    command: Option<Command>,
+    state: OperationState,
 }
 
-pub(crate) fn uses_team_routes(active: &ActiveModule) -> bool {
-    active.id.as_ref() == TEAM
-        && active.data_endpoint.is_some()
-        && [
-            ("/status", "GET", STATUS_ROUTE),
-            ("/notices", "GET", NOTICES_ROUTE),
-            ("/command", "POST", COMMAND_ROUTE),
-        ]
-        .into_iter()
-        .all(|(path, method, id)| {
-            active
-                .routes
-                .get(path)
-                .and_then(|routes| routes.get(method))
-                .is_some_and(|route| route.id == id && route.auth == RouteAuth::Management)
-        })
+pub(super) struct Command {
+    name: String,
+    selection: Option<Result<PublishSelection>>,
+    reply: oneshot::Sender<Completion>,
+}
+
+enum OperationState {
+    Queued(Option<Arc<GenerationLease>>),
+    Started(Arc<GenerationLease>),
+}
+
+impl OperationState {
+    fn lease(&self) -> Option<&Arc<GenerationLease>> {
+        match self {
+            Self::Queued(_) => None,
+            Self::Started(lease) => Some(lease),
+        }
+    }
+}
+
+pub(super) enum Completion {
+    Completed(Option<(u16, Vec<u8>)>),
+    Unconfirmed,
 }
 
 pub(crate) fn dispatching(active: &ActiveModule) -> bool {
-    !active.admission.draining()
-        && (active.id.as_ref() != TEAM
-            || active
-                .team_client
-                .admissions()
-                .admit(None, STATE_READ)
-                .is_ok())
+    let team_available = || active.team_client.admissions().active().is_ok();
+    !active.admission.draining() && (active.id.as_ref() != TEAM || team_available())
 }
 
-pub(crate) fn activate(state: &ServerState, active: &ActiveModule) -> Result<()> {
-    if !uses_team_routes(active) {
-        return Err(Failure::unavailable());
-    }
+pub(crate) fn activate(
+    state: &ServerState,
+    active: &ActiveModule,
+    deadline: Duration,
+) -> std::result::Result<(), CallError> {
     let path = state.backend.team.profile().budget_notices_path();
     active
         .connection
-        .call(ACTIVATE, json!(path), Duration::from_secs(5))
-        .map_err(|_| Failure::unavailable())?;
-    active.team_client.admissions().activated = true;
-    Ok(())
+        .call(ACTIVATE, json!(path), deadline)
+        .map(drop)
 }
 
 pub(in crate::modules) fn active(state: &ServerState) -> Option<Arc<ActiveModule>> {
@@ -209,58 +287,95 @@ pub(in crate::modules) fn active(state: &ServerState) -> Option<Arc<ActiveModule
         .modules
         .registry
         .get(TEAM)
-        .filter(|module| uses_team_routes(module))
+        .filter(|module| module.team_management)
+}
+
+fn started_command<R>(
+    active: &ActiveModule,
+    key: &str,
+    access: impl FnOnce(&Command) -> R,
+) -> Option<R> {
+    let admissions = active.team_client.admissions();
+    let operation = admissions.operations.get(key)?;
+    operation.state.lease()?;
+    operation.command.as_ref().map(access)
 }
 
 pub(super) fn authorized(active: &ActiveModule, key: &str, commands: &[&str]) -> bool {
-    active
-        .team_client
-        .admissions()
-        .operations
-        .get(key)
-        .is_some_and(|operation| {
-            operation.lease.is_some() && commands.contains(&operation.command.as_str())
-        })
+    started_command(active, key, |command| {
+        commands.contains(&command.name.as_str())
+    })
+    .unwrap_or(false)
 }
 
 pub(super) fn publish_selection(
     active: &ActiveModule,
     key: &str,
 ) -> Option<Result<PublishSelection>> {
-    let admissions = active.team_client.admissions();
-    admissions
-        .operations
-        .get(key)
-        .filter(|operation| operation.lease.is_some())?
-        .selection
-        .clone()
+    started_command(active, key, |command| command.selection.clone()).flatten()
 }
 
-struct Operation<'a> {
+pub(super) struct OperationGuard<'a> {
     client: &'a TeamClient,
-    key: String,
+    pub(super) key: String,
 }
 
-impl Operation<'_> {
-    fn started_or_cancel(&self) -> bool {
+impl OperationGuard<'_> {
+    fn cancel(&self) -> bool {
         let mut admissions = self.client.admissions();
+        admissions.callbacks.remove(&self.key);
         if admissions
             .operations
             .get(&self.key)
-            .is_some_and(|operation| operation.lease.is_some())
+            .is_some_and(|operation| operation.state.lease().is_none())
         {
+            admissions.operations.remove(&self.key);
             return true;
         }
-        admissions.operations.remove(&self.key);
         false
     }
 }
 
-impl Drop for Operation<'_> {
+impl Drop for OperationGuard<'_> {
     fn drop(&mut self) {
-        self.client.admissions().operations.remove(&self.key);
-        self.client.completed.notify_all();
+        self.cancel();
     }
+}
+
+async fn forward(
+    state: &ServerState,
+    active: &ActiveModule,
+    route: &str,
+    key: &str,
+    body: Option<Vec<u8>>,
+    limit: usize,
+) -> Option<(u16, Vec<u8>)> {
+    let (path, _, _) = MANAGEMENT_ROUTES
+        .into_iter()
+        .find(|(_, _, id)| *id == route)
+        .expect("Team management route");
+    let method = if body.is_some() {
+        HttpMethod::Post
+    } else {
+        HttpMethod::Get
+    };
+    let endpoint = active.data_endpoint.as_ref().expect("Team data endpoint");
+    let authorization = endpoint.authorization.to_str().expect("Team data bearer");
+    let headers = BTreeMap::from([
+        ("Authorization".into(), authorization.into()),
+        (ROUTE_ID_HEADER.into(), route.into()),
+        (OPERATION_HEADER.into(), key.into()),
+        ("Content-Type".into(), "application/json".into()),
+    ]);
+    let target = format!("http://127.0.0.1:{}{path}", endpoint.port);
+    let response = state
+        .backend
+        .transport
+        .client
+        .open(method, &target, headers, body, false)
+        .await
+        .ok()?;
+    Some((response.status(), response.read_limited(limit).await.ok()?))
 }
 
 pub(in crate::modules) fn request(
@@ -269,115 +384,91 @@ pub(in crate::modules) fn request(
     path: &str,
     body: Option<Value>,
 ) -> JsonReply {
+    let timeout = state.backend.modules.registry.probes.team_forward_timeout();
     if !dispatching(active) {
         return EntryError::MODULE_DISABLED.reply();
     }
-    let endpoint = active.data_endpoint.as_ref().expect("Team data endpoint");
-    let (method, route, target) = match (path, &body) {
-        ("/api/team/notices", None) => (HttpMethod::Get, NOTICES_ROUTE, "/notices"),
-        (_, None) => (HttpMethod::Get, STATUS_ROUTE, "/status"),
-        (_, Some(_)) => (HttpMethod::Post, COMMAND_ROUTE, "/command"),
-    };
-    let mut headers = BTreeMap::from([
-        (
-            "Authorization".into(),
-            endpoint
-                .authorization
-                .to_str()
-                .expect("Team data bearer")
-                .into(),
-        ),
-        (ROUTE_ID_HEADER.into(), route.into()),
-    ]);
-    let _read = if method == HttpMethod::Get {
-        let Some(lease) = active.admission.acquire() else {
-            return EntryError::MODULE_DISABLED.reply();
-        };
-        let Ok(read) = active.team_client.inherit(CallbackScope::Read, lease) else {
-            return EntryError::internal().reply();
-        };
-        headers.insert(OPERATION_HEADER.into(), read.key.clone());
-        Some(read)
-    } else {
-        None
-    };
-    let (operation, body) = if let Some(body) = body {
-        let command = path.strip_prefix("/api/team/").expect("Team command path");
-        let Ok(key) = crate::util::random_hex(32) else {
-            return EntryError::internal().reply();
-        };
+    let client = &active.team_client;
+    let runtime = &state.backend.transport.runtime;
+    let command = path.strip_prefix("/api/team/").expect("Team command path");
+    let limit = management_result_limit(command == "backup");
+    let (operation, receipt, route, body) = if let Some(body) = body {
         let selection = if command == "publish"
             && (body["provider"].is_null()
                 || body["provider"] == emp_modules::team_host::NATIVE_SHARE)
         {
             let id = body
                 .get("account_id")
-                .map(|value| {
-                    value
-                        .as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(Failure::invalid)
-                })
+                .map(|value| value.as_str().ok_or_else(Failure::invalid))
                 .transpose();
-            Some(id.and_then(|id| PublishSelection::confirm(state, id)))
+            Some(id.and_then(|id| PublishSelection::confirm(state, id.map(str::to_owned))))
         } else {
             None
         };
-        let client = &active.team_client;
-        client.admissions().operations.insert(
-            key.clone(),
-            ManagementOperation {
-                command: command.into(),
-                lease: None,
+        let (sender, received) = oneshot::channel();
+        let Ok(operation) = client.queue(
+            None,
+            Some(Command {
+                name: command.into(),
                 selection,
-            },
-        );
-        headers.insert(OPERATION_HEADER.into(), key.clone());
-        headers.insert("Content-Type".into(), "application/json".into());
-        let bytes = serde_json::to_vec(&ManagementCommand {
+                reply: sender,
+            }),
+        ) else {
+            return EntryError::MODULE_DISABLED.reply();
+        };
+        let body = serde_json::to_vec(&ManagementCommand {
             command: command.into(),
             body,
         })
         .expect("workspace request");
-        (Some(Operation { client, key }), Some(bytes))
+        (operation, Some(received), COMMAND_ROUTE, Some(body))
     } else {
-        (None, None)
-    };
-    let target = format!("http://127.0.0.1:{}{target}", endpoint.port);
-    let transport = &state.backend.transport;
-    let limit = if path == "/api/team/backup" {
-        MAX_BACKUP_WIRE_BYTES
-    } else {
-        16 * 1024 * 1024
-    };
-    let response = transport.runtime.block_on(async {
-        let forward = async {
-            let reply = transport
-                .client
-                .open(method, &target, headers, body, false)
-                .await?;
-            let status = reply.status();
-            reply.read_limited(limit).await.map(|bytes| (status, bytes))
+        let Some(lease) = active.admission.acquire() else {
+            return EntryError::MODULE_DISABLED.reply();
         };
-        tokio::pin!(forward);
-        let timeout = state.backend.modules.registry.probes.team_forward_timeout();
-        match tokio::time::timeout(timeout, &mut forward).await {
-            Err(_) if operation.as_ref().is_some_and(Operation::started_or_cancel) => {
-                Ok(forward.await)
+        let Ok(read) = client.inherit(lease) else {
+            return EntryError::internal().reply();
+        };
+        let route = if command == "notices" {
+            NOTICES_ROUTE
+        } else {
+            STATUS_ROUTE
+        };
+        (read, None, route, None)
+    };
+    let response = runtime.block_on(async {
+        let transfer = async {
+            tokio::select! {
+                biased;
+                response = forward(state, active, route, &operation.key, body, limit) => response,
+                () = client.probes.expire(timeout) => None,
             }
-            result => result,
+        };
+        let Some(mut receipt) = receipt else {
+            return transfer.await;
+        };
+        let result = tokio::select! {
+            biased;
+            result = &mut receipt => result,
+            response = transfer => {
+                if operation.cancel() {
+                    return response;
+                }
+                receipt.await
+            }
+        };
+        match result {
+            Ok(Completion::Completed(reply)) => reply,
+            _ => None,
         }
     });
-    drop(operation);
     match response {
-        Ok(Ok((status, body))) => {
-            JsonReply::new(status, body).with_header("Cache-Control", "no-store")
-        }
-        _ => JsonReply::error(
+        Some((status, body)) => JsonReply::new(status, body),
+        None => JsonReply::error(
             503,
             "Workspace request could not be completed",
             Some("module_unavailable"),
-        )
-        .with_header("Cache-Control", "no-store"),
+        ),
     }
+    .with_header("Cache-Control", "no-store")
 }

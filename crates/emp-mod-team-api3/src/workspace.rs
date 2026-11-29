@@ -3,10 +3,11 @@ use crate::{notices::Notices, protocol};
 use emp_modules::{
     peer::{CancellationToken, ErrorCode, PeerHandle, ResponseError},
     team_host::{
-        AckUsage, BEGIN_OPERATION, BudgetKind, BudgetStatuses, CallbackScope, ClearSession,
-        END_OPERATION, Endpoint, LeasedCall, MAX_BACKUP_WIRE_BYTES, Method, Operation,
-        OperationClaim, PendingBatch, PendingUsage, STATE_CLEAR, STATE_READ, USAGE_ACK,
-        USAGE_PENDING, USAGE_TAIL, VersionedProfile,
+        AckUsage, BEGIN_OPERATION, BudgetKind, BudgetStatuses, COMPLETE_OPERATION,
+        CREDENTIALS_APPLY, CallbackScope, ClearSession, DISPLAY_NOTICE, END_OPERATION, Endpoint,
+        LeasedCall, Method, Operation, OperationClaim, PendingBatch, PendingUsage, STATE_CLEAR,
+        STATE_LOGIN, STATE_LOGOUT, STATE_READ, STATE_SAVE, USAGE_ACK, USAGE_PENDING, USAGE_TAIL,
+        VersionedProfile, management_result_limit,
     },
 };
 use emp_transport::{HttpClient, HttpClientPolicy, HttpMethod, ProxyPolicy, TimeoutPolicy};
@@ -24,8 +25,7 @@ use std::{
 
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 const _: () = assert!(IO_TIMEOUT.as_secs() < emp_modules::manifest::CHECK_ACCESS_CEILING.as_secs());
-// The RPC covers the local transaction. Catalog publication runs in Core’s background worker.
-const HOST_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
+const HOST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct Client {
     transport: HttpClient,
@@ -139,13 +139,28 @@ pub(super) fn host<T: DeserializeOwned>(
         }),
         None => params,
     };
-    let reply = peer
-        .peer
-        .call(method, params, HOST_COMMIT_TIMEOUT)
-        .map_err(|error| match error {
-            emp_modules::peer::CallError::Remote(error) => error,
-            _ => crate::error(ErrorCode::InternalError, error),
-        })?;
+    let reply = if matches!(
+        method,
+        BEGIN_OPERATION
+            | COMPLETE_OPERATION
+            | STATE_SAVE
+            | STATE_CLEAR
+            | STATE_LOGIN
+            | STATE_LOGOUT
+            | CREDENTIALS_APPLY
+            | USAGE_ACK
+            | DISPLAY_NOTICE
+    ) {
+        peer.peer
+            .start_request(method, params)
+            .and_then(|pending| pending.wait_until(None))
+    } else {
+        peer.peer.call(method, params, HOST_READ_TIMEOUT)
+    }
+    .map_err(|error| match error {
+        emp_modules::peer::CallError::Remote(error) => error,
+        _ => crate::error(ErrorCode::InternalError, error),
+    })?;
     crate::decode(reply)
 }
 
@@ -495,11 +510,13 @@ impl Client {
             }
             _ => return Err(failure(400, "invalid_module_reply")),
         };
-        let (timeout, limit) = if endpoint.url.ends_with("/workspace/v1/backup") {
-            (Duration::from_secs(120), MAX_BACKUP_WIRE_BYTES)
+        let backup = endpoint.url.ends_with("/workspace/v1/backup");
+        let timeout = if backup {
+            Duration::from_secs(120)
         } else {
-            (IO_TIMEOUT, 16 * 1024 * 1024)
+            IO_TIMEOUT
         };
+        let limit = management_result_limit(backup);
         let cancelled = std::sync::Arc::new(tokio::sync::Notify::new());
         let signal = std::sync::Arc::clone(&cancelled);
         cancel.on_cancel(move || signal.notify_one());

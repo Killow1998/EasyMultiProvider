@@ -6,10 +6,10 @@ use super::{
 use emp_modules::{
     peer::{CancellationToken, Handlers, ResponseError},
     team_host::{
-        AckUsage, BEGIN_OPERATION, CREDENTIALS_APPLY, CREDENTIALS_EXPORT, ClearSession,
-        DISPLAY_NOTICE, DisplayNotice, END_OPERATION, LoginState, PendingBatch, PendingUsage,
-        STATE_CLEAR, STATE_LOGIN, STATE_LOGOUT, STATE_READ, STATE_SAVE, USAGE_ACK, USAGE_PENDING,
-        USAGE_READY, USAGE_TAIL,
+        AckUsage, BEGIN_OPERATION, COMPLETE_OPERATION, CREDENTIALS_APPLY, CREDENTIALS_EXPORT,
+        ClearSession, DISPLAY_NOTICE, DisplayNotice, END_OPERATION, LoginState, PendingBatch,
+        PendingUsage, STATE_CLEAR, STATE_LOGIN, STATE_LOGOUT, STATE_READ, STATE_SAVE, USAGE_ACK,
+        USAGE_PENDING, USAGE_READY, USAGE_TAIL,
     },
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -42,6 +42,7 @@ pub(crate) fn handlers(
     });
     for method in [
         BEGIN_OPERATION,
+        COMPLETE_OPERATION,
         END_OPERATION,
         STATE_READ,
         STATE_CLEAR,
@@ -104,7 +105,11 @@ impl TeamHost {
                 {
                     return Err(inactive());
                 }
-                return self.client.begin(claim).map(encode);
+                return self.client.begin(claim);
+            }
+            COMPLETE_OPERATION => {
+                self.client.complete(&state, decode(params)?)?;
+                return Ok(Value::Null);
             }
             END_OPERATION => {
                 self.client.end(decode::<String>(params)?.as_str());
@@ -149,8 +154,7 @@ impl TeamHost {
                 ) {
                     return Err(Failure(403, "workspace_profile_scope_forbidden".into()));
                 }
-                profile.login(&state, request, &self.scope_ref)?;
-                Value::Null
+                profile.login(&state, request, &self.scope_ref)?
             }
             STATE_CLEAR | STATE_LOGOUT => {
                 let request: ClearSession = decode(params)?;
@@ -169,8 +173,7 @@ impl TeamHost {
                 {
                     return Err(Failure(403, "workspace_profile_scope_forbidden".into()));
                 }
-                profile.clear_session(&state, request, logout)?;
-                Value::Null
+                profile.clear_session(&state, request, logout)?
             }
             DISPLAY_NOTICE => {
                 let notice: DisplayNotice = decode(params)?;

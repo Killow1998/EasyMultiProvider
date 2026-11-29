@@ -392,21 +392,31 @@ pub(super) async fn access_decision(
                     .identity
                     .as_deref()
                     .is_some_and(|id| state.backend.team.profile().has_native_usage_grant(id))));
+    let forbidden = || super::TeamRequestDenied::ShareUnavailable.public_error(state);
+    let module_unavailable = || {
+        let mut error = NativeHttpError::router(503, "This EMP module is not active");
+        error.body["error"]["code"] = "module_unavailable".into();
+        error
+    };
     if team_required
-        && !captured
+        && let Some(module) = captured
             .operation
             .as_deref()
             .and_then(|hooks| hooks.module(TEAM))
-            .is_some_and(super::team_client::dispatching)
+        && !super::team_client::dispatching(module)
     {
-        return Err(super::TeamRequestDenied::ShareUnavailable.public_error(state));
+        return Err(if module.admission.draining() {
+            module_unavailable()
+        } else {
+            forbidden()
+        });
     }
     let Some(hooks) = captured
         .operation
         .filter(|hooks| hooks.has_phase(HookPhase::CheckAccess))
     else {
         if team_required {
-            return Err(super::TeamRequestDenied::ShareUnavailable.public_error(state));
+            return Err(forbidden());
         }
         return Ok(None);
     };
@@ -459,18 +469,22 @@ pub(super) async fn access_decision(
                 }
                 Ok(Some(decision))
             },
-            deadline,
-            caller.as_deref(),
+            (deadline, caller.as_deref()),
+            !team_required,
         )?;
-        Ok(denied.or(allowed))
+        Ok::<_, super::hooks::Failure>(denied.or(allowed))
     })
     .await;
     cancel.0 = None;
-    let decision = result
-        .map_err(|_| unavailable())?
-        .map_err(|()| unavailable())?;
+    let decision = result.map_err(|_| unavailable())?.map_err(|reason| {
+        if team_required && reason == super::hooks::Failure::Unavailable {
+            module_unavailable()
+        } else {
+            unavailable()
+        }
+    })?;
     if decision.is_none() && team_required {
-        return Err(super::TeamRequestDenied::ShareUnavailable.public_error(state));
+        return Err(forbidden());
     }
     Ok(decision)
 }

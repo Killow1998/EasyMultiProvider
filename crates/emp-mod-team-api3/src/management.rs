@@ -1,7 +1,7 @@
-use crate::workspace::{Client, Host, failure};
+use crate::workspace::{Client, Failure, Host, failure, host, host_failure};
 use axum::{
     Router,
-    body::{Body, to_bytes},
+    body::{Body, Bytes, to_bytes},
     extract::{Request, State},
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
@@ -9,17 +9,25 @@ use axum::{
 };
 use emp_modules::{
     handshake::{OPERATION_HEADER, ROUTE_ID_HEADER},
-    peer::PeerHandle,
-    team_host::{COMMAND_ROUTE, ManagementCommand, NOTICES_ROUTE, STATUS_ROUTE},
+    peer::{CallError, PeerHandle},
+    team_host::{
+        BEGIN_OPERATION, COMMAND_ROUTE, COMPLETE_OPERATION, ManagementClaim, ManagementCommand,
+        NOTICES_ROUTE, OperationClaim, OperationId, OperationResult, STATUS_ROUTE,
+    },
 };
-use serde_json::json;
-use std::{io, num::NonZeroU16, sync::Arc};
+use serde_json::{Value, json};
+use std::{
+    io,
+    num::NonZeroU16,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Clone)]
 struct Management {
     client: Arc<Client>,
     peer: PeerHandle,
     bearer: String,
+    result: Arc<Mutex<Option<(String, u16, Bytes)>>>,
 }
 
 pub(super) fn listen(
@@ -32,6 +40,7 @@ pub(super) fn listen(
         client: client.clone(),
         peer,
         bearer: format!("Bearer {bearer}"),
+        result: Arc::default(),
     });
     client.runtime.spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -59,6 +68,18 @@ async fn request(State(state): State<Management>, request: Request) -> Response 
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
+    if method == Method::GET && route.as_deref() == Some(COMMAND_ROUTE) {
+        return state
+            .result
+            .lock()
+            .expect("Team command result")
+            .as_ref()
+            .filter(|(key, _, _)| *key == operation)
+            .map_or_else(
+                || StatusCode::NOT_FOUND.into_response(),
+                |(_, status, body)| response(*status, body.clone()),
+            );
+    }
     let Ok(bytes) = to_bytes(body, 16 * 1024 * 1024).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
@@ -79,26 +100,81 @@ async fn request(State(state): State<Management>, request: Request) -> Response 
             (Method::POST, Some(COMMAND_ROUTE)) => {
                 let ManagementCommand { command, body } = serde_json::from_slice(&bytes)
                     .map_err(|_| failure(400, "invalid_workspace_request"))?;
-                state.client.command(&state.peer, &command, body, operation)
+                let _command = state.client.commands.lock().expect("Team commands");
+                let id: OperationId = host(
+                    &Host::unleased(&state.peer),
+                    BEGIN_OPERATION,
+                    OperationClaim::Management(ManagementClaim {
+                        key: operation.clone(),
+                        command: command.clone(),
+                    }),
+                )
+                .map_err(host_failure)?;
+                let (status, result) = reply(state.client.command(
+                    &read(),
+                    &command,
+                    body,
+                    operation.clone(),
+                ));
+                state.complete(&id, status, result, command == "backup");
+                Ok(Value::Null)
             }
             _ => Err(failure(404, "module_disabled")),
         }
     })
     .await
     .unwrap_or_else(|_| Err(failure(503, "workspace_local_storage_unavailable")));
-    let (status, body) = match result {
-        Ok(body) => (StatusCode::OK, body),
+    let (status, body) = reply(result);
+    response(
+        status,
+        serde_json::to_vec(&body)
+            .expect("workspace response")
+            .into(),
+    )
+}
+
+impl Management {
+    fn complete(&self, id: &OperationId, status: u16, body: Value, backup: bool) {
+        let send = |result| {
+            self.peer
+                .start_request(COMPLETE_OPERATION, json!({"id":id,"result":result}))
+        };
+        if !backup {
+            match send(OperationResult::Inline {
+                status,
+                body: body.clone(),
+            }) {
+                Ok(pending) => {
+                    let _ = pending.wait_until(None);
+                    return;
+                }
+                Err(CallError::InvalidFrame) => {}
+                Err(_) => return,
+            }
+        }
+        let bytes = serde_json::to_vec(&body).expect("workspace response");
+        *self.result.lock().expect("Team command result") =
+            Some((id.operation_id.clone(), status, bytes.into()));
+        let _ = send(OperationResult::Data { status }).and_then(|pending| pending.wait_until(None));
+        self.result.lock().expect("Team command result").take();
+    }
+}
+
+fn reply(result: Result<Value, Failure>) -> (u16, Value) {
+    match result {
+        Ok(body) => (200, body),
         Err((status, code)) => (
-            StatusCode::from_u16(status).expect("workspace error status"),
+            status,
             json!({"error":{"origin":"emp","message":"Workspace request could not be completed","code":code}}),
         ),
-    };
+    }
+}
+
+fn response(status: u16, body: Bytes) -> Response {
     Response::builder()
         .status(status)
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            serde_json::to_vec(&body).expect("workspace response"),
-        ))
+        .body(Body::from(body))
         .expect("workspace response")
 }

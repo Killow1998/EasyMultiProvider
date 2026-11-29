@@ -12,6 +12,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use emp_modules::{
     handshake::Initialize,
+    manifest::HookPhase,
     peer::{CallError, Handlers, Peer, PeerHandle, ResponseError, Side},
     team_host::{
         ACTIVATE, BEGIN_OPERATION, COMMAND_ROUTE, CREDENTIALS_APPLY, CREDENTIALS_EXPORT, DRAIN,
@@ -63,15 +64,35 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
             peer.call(STATE_READ, Value::Null, budget()),
             Err(CallError::Remote(error)) if error.message == "module_generation_inactive"
         ));
-        Ok(json!({
-            "manifest":{"id":"team","module_version":"3.1.0","host_api":{"major":3,"min_minor":0},"contributions":[
+        let mut response = json!({
+            "manifest":{"id":"team","module_version":"3.1.0","host_api":{"major":3,"min_minor":0},
+                "capabilities":{"lifecycle":1,"team_operations":1,"team_notice":1},"contributions":[
+                {"type":"hook","phase":"project_accounts"},
+                {"type":"hook","phase":"check_access"},
+                {"type":"hook","phase":"project_catalog"},
                 {"type":"http_route","id":STATUS_ROUTE,"path":"/status","method":"GET","auth":"management"},
                 {"type":"http_route","id":NOTICES_ROUTE,"path":"/notices","method":"GET","auth":"management"},
                 {"type":"http_route","id":COMMAND_ROUTE,"path":"/command","method":"POST","auth":"management"}
             ]},
             "data_port": port
-        }))
+        });
+        let manifest = &mut response["manifest"];
+        match std::env::var("EMP_TEST_TEAM_CONTRACT").as_deref() {
+            Ok("missing") => { manifest["capabilities"].as_object_mut().unwrap().remove("team_operations"); }
+            Ok("version") => manifest["capabilities"]["team_operations"] = json!(2),
+            Ok("hook") => { manifest["contributions"].as_array_mut().unwrap().remove(1); }
+            Ok("route") => { manifest["contributions"].as_array_mut().unwrap().pop(); }
+            _ => {}
+        }
+        Ok(response)
     });
+    for hook in [
+        HookPhase::ProjectAccounts,
+        HookPhase::CheckAccess,
+        HookPhase::ProjectCatalog,
+    ] {
+        handlers.register(hook.method(), |_, _, _| Ok(json!({"status":"declined"})));
+    }
     handlers.register(emp_modules::team_host::WRITER_PROBE, |_, _, _| {
         Ok(Value::Null)
     });

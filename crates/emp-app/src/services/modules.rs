@@ -905,6 +905,22 @@ impl PendingModules {
     }
 }
 
+pub(crate) use tests::TeamOperationProbes;
+
+#[cfg(not(test))]
+mod tests {
+    #[derive(Default)]
+    pub(crate) struct TeamOperationProbes;
+
+    impl TeamOperationProbes {
+        pub(crate) fn received(&self) {}
+        pub(crate) fn queued(&self) {}
+        pub(crate) async fn expire(&self, timeout: super::Duration) {
+            tokio::time::sleep(timeout).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -912,6 +928,56 @@ mod tests {
     use super::{Module, Packages, json};
     #[cfg(unix)]
     use emp_updater::release::UpdateEndpoints;
+    use tokio::sync::oneshot;
+
+    type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    #[derive(Default)]
+    pub(crate) struct TeamOperationProbes {
+        receipt: super::Mutex<Option<Gate>>,
+        pub(crate) enqueued: super::Mutex<Option<oneshot::Sender<()>>>,
+        pub(crate) deadline: super::Mutex<Option<Gate>>,
+    }
+
+    impl TeamOperationProbes {
+        #[cfg(unix)]
+        pub(crate) fn pause(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (sent, receipt) = oneshot::channel();
+            let (release, resumed) = oneshot::channel();
+            assert!(
+                self.receipt
+                    .lock()
+                    .unwrap()
+                    .replace((sent, resumed))
+                    .is_none()
+            );
+            (receipt, release)
+        }
+
+        pub(crate) fn received(&self) {
+            let gate = self.receipt.lock().unwrap().take();
+            if let Some((sent, resumed)) = gate {
+                sent.send(()).unwrap();
+                let _ = resumed.blocking_recv();
+            }
+        }
+
+        pub(crate) fn queued(&self) {
+            if let Some(sent) = self.enqueued.lock().unwrap().take() {
+                sent.send(()).unwrap();
+            }
+        }
+
+        pub(crate) async fn expire(&self, timeout: super::Duration) {
+            let gate = self.deadline.lock().unwrap().take();
+            if let Some((expired, expire)) = gate {
+                expire.await.unwrap();
+                expired.send(()).unwrap();
+            } else {
+                tokio::time::sleep(timeout).await;
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[test]

@@ -236,10 +236,13 @@ impl Fixture {
         phases: &[HookPhase],
         behaviors: Value,
     ) -> ModuleProcess {
-        let manifest = json!({
+        let mut manifest = json!({
             "id":id, "module_version":"1.0.0", "host_api":{"major":3,"min_minor":0},
             "contributions": phases.iter().map(|phase| json!({"type":"hook","phase":phase})).collect::<Vec<_>>()
         });
+        if id == "team" {
+            manifest["capabilities"] = json!({"lifecycle":1,"team_operations":1,"team_notice":1});
+        }
         let mut command = fixture("hooks");
         command.env("EMP_TEST_HOOK_MANIFEST", manifest.to_string());
         command.env("EMP_TEST_HOOK_BEHAVIORS", behaviors.to_string());

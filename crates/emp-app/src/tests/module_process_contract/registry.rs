@@ -35,10 +35,13 @@ async fn start(
     id: &str,
     contributions: Value,
 ) -> (ModuleProcess, ValidatedManifest) {
-    let manifest = json!({
+    let mut manifest = json!({
         "id": id, "module_version": "1.0.0",
         "host_api": {"major": 3, "min_minor": 0}, "contributions": contributions,
     });
+    if id == "team" {
+        manifest["capabilities"] = json!({"lifecycle":1,"team_operations":1,"team_notice":1});
+    }
     let mut command = fixture("registry");
     command.env("EMP_TEST_API3_REGISTRY_MANIFEST", manifest.to_string());
     ModuleProcess::start(command, state_dir, Handlers::default(), budget(), None)
@@ -2661,13 +2664,69 @@ fn native_team_budget_keeps_its_owner_when_a_new_request_arrives_during_drain() 
             assert_eq!(
                 denied.body["error"]["code"],
                 if api3 {
-                    "workspace_permission_required"
+                    "module_unavailable"
                 } else {
                     "workspace_budget_unavailable"
                 }
             );
+            if api3 {
+                assert_eq!(denied.status, 503);
+            }
         });
     }
+}
+
+#[test]
+fn personal_native_access_continues_to_other_hooks_while_team_drains() {
+    let vps = OneShotUpstream::serve(1, |stream| {
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    });
+    let dir = native_budget_fixture(&vps);
+    team_client::install(dir.path(), false);
+    with_runtime_fixture(dir, async |server, root| {
+        let method = HookPhase::CheckAccess.method();
+        let mut command = fixture("hooks");
+        command.env("EMP_TEST_HOOK_MANIFEST", json!({"id":"z-personal-policy","module_version":"1.0.0",
+            "host_api":{"major":3,"min_minor":0}, "contributions":[{"type":"hook","phase":"check_access"}]}).to_string());
+        command.env("EMP_TEST_HOOK_BEHAVIORS", json!({(method):{
+            "status":"claimed","value":{"decision":"deny","error":{"status":429,"code":"personal_hook_checked","message":"fixture"}}
+        }}).to_string());
+        let mut handlers = Handlers::default();
+        handlers.register("host.hook", |_, _, _| Ok(Value::Null));
+        let (process, manifest) = ModuleProcess::start(command, root, handlers, budget(), None)
+            .await
+            .unwrap();
+        let state = &server.state;
+        let registry = &state.backend.modules.registry;
+        registry
+            .publish_for_test(
+                manifest,
+                1,
+                &process,
+                server.local_addr().port(),
+                state.backend.gateway_key.len(),
+            )
+            .unwrap();
+        let claim = registry.claim("team").unwrap();
+        let _drain = claim.pause().unwrap();
+        let policy = crate::modules::legacy_policy(state);
+        let hooks = policy.call_hooks(None, None);
+        let context = crate::modules::AccessContext::default().with_hooks(&hooks);
+        let denied = policy
+            .check_outbound(
+                &native_fixture_route("http://127.0.0.1:1/v1"),
+                crate::modules::AccessOperation::Responses,
+                None,
+                None,
+                context,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied.status, 429);
+        assert_eq!(denied.body["error"]["code"], "personal_hook_checked");
+        process.stop().await.unwrap();
+    });
 }
 
 #[test]

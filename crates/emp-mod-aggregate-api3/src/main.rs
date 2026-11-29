@@ -48,7 +48,8 @@ fn main() -> io::Result<()> {
                 ],
             },
             data_port: None,
-        })
+        }
+        .with_capabilities(&[(emp_modules::handshake::LIFECYCLE, 1)]))
     });
     register(&mut handlers, PLAN, |input: Request| {
         let (indexed, ids) = input.into_indexed();

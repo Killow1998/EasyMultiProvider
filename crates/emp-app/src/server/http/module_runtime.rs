@@ -110,7 +110,7 @@ async fn dispatch(
         run_blocking(move || state.backend.modules.registry.get(&module_id))
             .await
             .map_err(|_| EntryError::internal())?
-            .filter(|module| !crate::modules::team_client::uses_team_routes(module))
+            .filter(|module| !module.team_management)
             .ok_or(EntryError::NotFound)?
     };
     let methods = module.routes.get(path).ok_or(EntryError::NotFound)?;

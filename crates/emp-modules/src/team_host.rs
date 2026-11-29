@@ -7,6 +7,7 @@ pub const ACTIVATE: &str = "team.activate";
 pub const DRAIN: &str = "team.drain";
 pub const BEGIN_OPERATION: &str = "host.team.begin_operation";
 pub const END_OPERATION: &str = "host.team.end_operation";
+pub const COMPLETE_OPERATION: &str = "host.team.complete_operation";
 
 #[derive(Serialize, Deserialize)]
 pub struct LeasedCall {
@@ -61,15 +62,76 @@ impl CallbackScope {
 pub enum OperationClaim {
     Callback(CallbackScope),
     Management(ManagementClaim),
+    Inherited(String),
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct OperationId {
+    pub generation: u64,
+    pub operation_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CompletionReceipt {
+    pub id: OperationId,
+    pub result: OperationResult,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OperationResult {
+    Hook,
+    Inline { status: u16, body: Value },
+    Data { status: u16 },
 }
 pub const STATUS_ROUTE: &str = "team-status";
 pub const NOTICES_ROUTE: &str = "team-notices";
 pub const COMMAND_ROUTE: &str = "team-command";
+pub const MANAGEMENT_ROUTES: [(&str, &str, &str); 3] = [
+    ("/status", "GET", STATUS_ROUTE),
+    ("/notices", "GET", NOTICES_ROUTE),
+    ("/command", "POST", COMMAND_ROUTE),
+];
+pub const MANAGEMENT_HOOKS: [crate::manifest::HookPhase; 3] = {
+    use crate::manifest::HookPhase::*;
+    [ProjectAccounts, CheckAccess, ProjectCatalog]
+};
+
+#[must_use]
+pub fn supports_team_management<T: PartialEq<str>>(
+    contributions: &[crate::manifest::Contribution<T>],
+) -> bool {
+    use crate::manifest::{Contribution, RouteAuth};
+    MANAGEMENT_HOOKS.into_iter().all(|required| contributions.iter().any(|contribution| {
+        matches!(contribution, Contribution::Hook { phase } if *phase == required)
+    })) && MANAGEMENT_ROUTES.into_iter().all(|(route, verb, name)| contributions.iter().any(|contribution| {
+        matches!(contribution, Contribution::HttpRoute {id, method, path, auth: RouteAuth::Management}
+            if id == name && method == verb && path == route)
+    }))
+}
+
+#[must_use]
+pub fn management_result_limit(backup: bool) -> usize {
+    if backup {
+        MAX_BACKUP_WIRE_BYTES
+    } else {
+        16 * 1024 * 1024
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct ManagementCommand {
     pub command: String,
     pub body: Value,
+}
+
+#[must_use]
+pub fn joined_status(base: &str, mut identity: Value) -> Value {
+    identity
+        .as_object_mut()
+        .expect("validated identity")
+        .remove("native_usage");
+    serde_json::json!({"joined":true,"base":base,"identity":identity})
 }
 pub const STATE_LOGIN: &str = "host.state.login";
 pub const STATE_CLEAR: &str = "host.state.clear";
@@ -404,6 +466,7 @@ pub fn retained_notices(displayed: &[bool]) -> Vec<bool> {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DisplayNotice {
     pub id: String,
     pub workspace: String,
