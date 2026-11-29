@@ -23,6 +23,7 @@ use std::{
     process::{Child, Command as Process, ExitStatus},
     sync::{Arc, Mutex, Weak},
 };
+use tokio::sync::oneshot::{self, error::TryRecvError};
 
 struct AeroTree(Arc<ProcessTree>);
 
@@ -57,25 +58,18 @@ impl ActiveWorker {
         worker.retire(reason, true)
     }
 
-    pub(crate) fn handoff(
-        self: &Arc<Self>,
-        reason: &'static str,
-    ) -> io::Result<tokio::sync::oneshot::Receiver<io::Result<ExitStatus>>> {
+    pub(crate) fn handoff(self: &Arc<Self>, reason: &'static str) -> io::Result<AeroRetirement> {
         let worker = self.clone();
-        let (complete, exited) = tokio::sync::oneshot::channel();
+        let (complete, exited) = oneshot::channel();
         std::thread::Builder::new()
             .name("empmod-aero-retire".into())
             .spawn(move || {
                 let _ = complete.send(worker.retire(reason));
             })?;
-        Ok(exited)
-    }
-
-    pub(crate) fn stop_handoff(&self) {
-        self.aero_tree
-            .as_ref()
-            .expect("Aero process tree")
-            .request_group_stop();
+        Ok(AeroRetirement {
+            worker: self.clone(),
+            exited: Some(exited),
+        })
     }
 
     pub(crate) fn published(&self) {
@@ -134,6 +128,64 @@ impl ActiveWorker {
     }
 }
 
+pub(crate) struct AeroRetirement {
+    worker: Arc<ActiveWorker>,
+    exited: Option<oneshot::Receiver<io::Result<ExitStatus>>>,
+}
+
+impl AeroRetirement {
+    pub(crate) async fn wait_for_exit_or_core_shutdown(
+        &mut self,
+        state: Option<Arc<crate::app::ServerState>>,
+    ) -> Option<Result<io::Result<ExitStatus>, oneshot::error::RecvError>> {
+        let exited = self.exited.as_mut().expect("pending Aero retirement");
+        let result = tokio::select! {
+            result = exited => result,
+            () = async {
+                if let Some(state) = state {
+                    state.wait_for_shutdown().await;
+                } else {
+                    std::future::pending().await
+                }
+            } => return None,
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => return None,
+        };
+        self.exited = None;
+        Some(result)
+    }
+
+    pub(crate) fn reaped(&mut self) -> bool {
+        if let Some(exited) = &mut self.exited {
+            match exited.try_recv() {
+                Ok(Ok(_)) => return true,
+                Ok(Err(_)) | Err(TryRecvError::Closed) => self.exited = None,
+                Err(TryRecvError::Empty) => return false,
+            }
+        }
+        self.worker.child.lock().unwrap().is_none()
+            && self
+                .worker
+                .aero_tree
+                .as_ref()
+                .expect("Aero process tree")
+                .is_stopped()
+    }
+
+    pub(crate) fn stop(self) {
+        self.worker
+            .aero_tree
+            .as_ref()
+            .expect("Aero process tree")
+            .request_group_stop();
+        if !matches!(
+            self.exited.map(oneshot::Receiver::blocking_recv),
+            Some(Ok(Ok(_)))
+        ) {
+            let _ = self.worker.retire("shutdown");
+        }
+    }
+}
+
 pub(crate) struct LegacyRuntime(pub(super) Module);
 
 pub(crate) fn legacy_runtime(id: &str) -> LegacyRuntime {
@@ -141,40 +193,6 @@ pub(crate) fn legacy_runtime(id: &str) -> LegacyRuntime {
 }
 
 impl LegacyRuntime {
-    pub(crate) fn validate_aero_state(&self, directory: &Path) -> std::io::Result<()> {
-        use std::{fs, io};
-        let path = directory.join("sessions.sqlite3");
-        let metadata = match fs::metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            result => result?,
-        };
-        if !metadata.is_file() {
-            return Err(io::Error::other("Aero database is not a file"));
-        }
-        let mut uri = url::Url::from_file_path(std::path::absolute(path)?)
-            .map_err(|()| io::Error::from(io::ErrorKind::InvalidInput))?;
-        uri.set_query(Some("immutable=1"));
-        rusqlite::Connection::open_with_flags(
-            uri.as_str(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-        )
-        .and_then(|db| {
-            db.prepare("SELECT state FROM sessions WHERE id = ?")?;
-            db.prepare(
-                "INSERT INTO sessions VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state",
-            )?;
-            Ok(())
-        })
-        .map_err(|error| {
-            use rusqlite::ffi::{SQLITE_CORRUPT, SQLITE_ERROR, SQLITE_NOTADB};
-            let kind = match error.sqlite_error().map(|failure| failure.extended_code & 0xff) {
-                Some(SQLITE_ERROR | SQLITE_CORRUPT | SQLITE_NOTADB) => io::ErrorKind::InvalidData,
-                _ => io::ErrorKind::Other,
-            };
-            io::Error::new(kind, error)
-        })
-    }
-
     fn start(
         &self,
         path: &Path,

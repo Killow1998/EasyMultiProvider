@@ -14,7 +14,7 @@ pub(super) use ui::factory as panel_factory;
 pub(crate) use {
     aero::{Call, CallParent, Callers, aero_callback},
     policy::{ProjectedAccounts, RefreshTarget, TeamStateHandle, legacy_policy},
-    runtime::{ActiveWorker, legacy_runtime},
+    runtime::{ActiveWorker, AeroRetirement, legacy_runtime},
     url::legacy_url,
 };
 

@@ -22,32 +22,47 @@ struct Notice {
     displayed: Option<bool>,
 }
 
+#[derive(Default)]
+struct History {
+    entries: Vec<Notice>,
+    writable: bool,
+}
+
 pub(super) struct Notices {
     path: PathBuf,
-    history: Mutex<io::Result<Vec<Notice>>>,
+    writes: Mutex<()>,
+    history: Mutex<History>,
 }
 
 impl Notices {
     pub(super) fn open(path: PathBuf) -> Self {
-        let history = read_budget_notices(&path);
+        let history = read_budget_notices(&path)
+            .map(|entries| History {
+                entries,
+                writable: true,
+            })
+            .unwrap_or_default();
         Self {
             path,
+            writes: Mutex::default(),
             history: Mutex::new(history),
         }
     }
 
     pub(super) fn reload(&self) -> io::Result<()> {
+        let _write = self.writes.lock().expect("Team budget notices");
+        let loaded = read_budget_notices(&self.path);
         let mut history = self.history.lock().expect("Team budget notices");
-        *history = Ok(read_budget_notices(&self.path)?);
+        history.writable = loaded.is_ok();
+        history.entries = loaded?;
         Ok(())
     }
 
     pub(super) fn history(&self, session: &Session) -> Value {
-        let history = self.history.lock().ok();
-        let Some(history) = history.as_ref().and_then(|history| history.as_ref().ok()) else {
+        let Ok(history) = self.history.lock() else {
             return json!([]);
         };
-        json!(history.iter().filter(|entry| entry.belongs_to(session)).map(|entry| json!({
+        json!(history.entries.iter().filter(|entry| entry.belongs_to(session)).map(|entry| json!({
             "id": format!("{}-{}-{}-{}-{}", entry.id_prefix(),entry.workspace,entry.member,entry.day,entry.reached),
             "at":entry.at,"reached":entry.reached,"used":entry.used,"limit":entry.limit,"kind":entry.kind
         })).collect::<Vec<_>>())
@@ -60,8 +75,12 @@ impl Notices {
         status: BudgetStatus,
         plan: impl FnOnce(Request) -> Result<Option<BudgetNotice>>,
     ) -> Option<(String, String)> {
+        let _write = self.writes.lock().ok()?;
         let mut loaded = self.history.lock().ok()?;
-        let history = loaded.as_mut().ok()?;
+        if !loaded.writable {
+            return None;
+        }
+        let history = &mut loaded.entries;
         let kind = status.kind;
         let previous = history
             .iter()

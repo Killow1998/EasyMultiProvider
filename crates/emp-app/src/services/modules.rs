@@ -5,7 +5,7 @@ pub(crate) use v3::V3Host;
 
 use crate::error::AppError;
 use crate::modules::{
-    ActiveWorker, GatewayClientsHandle, host, legacy_policy, legacy_runtime,
+    AeroRetirement, GatewayClientsHandle, host, legacy_policy, legacy_runtime,
     registry::{Claim, ModuleRegistry, Protocol, Runtime, Selection},
     team_client,
 };
@@ -24,7 +24,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
 use v3::StartError;
 
 const MODULE_UPDATE_ROLLED_BACK: &str = "module_update_rolled_back";
@@ -40,11 +39,6 @@ struct Probe<'a> {
     current: Selection,
 }
 
-type AeroExit = (
-    Arc<ActiveWorker>,
-    oneshot::Receiver<std::io::Result<std::process::ExitStatus>>,
-);
-
 pub(crate) struct Modules {
     pub(crate) registry: Arc<ModuleRegistry>,
     v3: Option<V3Host>,
@@ -55,7 +49,7 @@ pub(crate) struct Modules {
     recovered: AtomicBool,
     pending_installs: Mutex<Option<InstallBaseline>>,
     team_writes: Mutex<()>,
-    aero_exit: Mutex<Option<AeroExit>>,
+    aero_exit: Mutex<Option<AeroRetirement>>,
 }
 
 struct InstallBaseline {
@@ -86,6 +80,58 @@ pub(crate) struct PendingModules {
     installs: Result<Option<Installs>, &'static str>,
 }
 
+fn check_aero_state(directory: &std::path::Path) -> Result<(), StartError> {
+    const UNAVAILABLE: &str = "aero_runtime_unavailable";
+    check_aero_database(directory)
+        .map_err(|error| StartError::state(error, UNAVAILABLE, UNAVAILABLE))
+}
+
+fn check_aero_database(directory: &std::path::Path) -> std::io::Result<()> {
+    use std::{fs, io};
+    let path = directory.join("sessions.sqlite3");
+    let metadata = match fs::metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    if !metadata.is_file() {
+        return Err(io::Error::other("Aero database is not a file"));
+    }
+    let mut uri = url::Url::from_file_path(std::path::absolute(path)?)
+        .map_err(|()| io::Error::from(io::ErrorKind::InvalidInput))?;
+    uri.set_query(Some("immutable=1"));
+    let db = rusqlite::Connection::open_with_flags(
+        uri.as_str(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(aero_database_error)?;
+    check_aero_queries(|sql| db.prepare(sql).map(drop))
+}
+
+fn check_aero_queries(
+    mut prepare: impl FnMut(&str) -> rusqlite::Result<()>,
+) -> std::io::Result<()> {
+    [
+        "SELECT state FROM sessions WHERE id = ?",
+        "INSERT INTO sessions VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state",
+    ]
+    .into_iter()
+    .try_for_each(&mut prepare)
+    .map_err(aero_database_error)
+}
+
+fn aero_database_error(error: rusqlite::Error) -> std::io::Error {
+    use rusqlite::ffi::{SQLITE_CORRUPT, SQLITE_ERROR, SQLITE_NOTADB};
+    use std::io::{Error, ErrorKind};
+    let kind = match error
+        .sqlite_error()
+        .map(|failure| failure.extended_code & 0xff)
+    {
+        Some(SQLITE_ERROR | SQLITE_CORRUPT | SQLITE_NOTADB) => ErrorKind::InvalidData,
+        _ => ErrorKind::Other,
+    };
+    Error::new(kind, error)
+}
+
 impl Modules {
     pub(crate) fn team_host_change(&self) -> Result<MutexGuard<'_, ()>, &'static str> {
         self.registry
@@ -106,8 +152,8 @@ impl Modules {
 
     pub(crate) fn stop(&self) {
         let _changes = self.registry.claim_all();
-        if let Some((worker, _)) = self.aero_exit.lock().unwrap().take() {
-            worker.stop_handoff();
+        if let Some(retirement) = self.aero_exit.lock().unwrap().take() {
+            retirement.stop();
         }
         if let Some(active) = self.registry.get(host::TEAM) {
             let _ = team_client::drain(&active, &self.registry.probes);
@@ -264,8 +310,8 @@ impl Modules {
         let owner = self.registry.claim(module.id())?;
         if module == Module::Aero {
             let mut exit = self.aero_exit.lock().unwrap();
-            if let Some((_, pending)) = exit.as_mut()
-                && !matches!(pending.try_recv(), Ok(Ok(_)))
+            if let Some(pending) = exit.as_mut()
+                && !pending.reaped()
             {
                 return Err("module exit unavailable");
             }
@@ -620,28 +666,16 @@ impl Probe<'_> {
                     .host_state
                     .get()
                     .and_then(std::sync::Weak::upgrade);
-                let mut exit = old
+                let mut retirement = old
                     .handoff(if aero_upgrade {
                         "protocol_upgrade"
                     } else {
                         reason
                     })
                     .map_err(StartError::Host)?;
-                let status = runtime.block_on(async {
-                    tokio::select! {
-                        result = &mut exit => result.ok().and_then(Result::ok),
-                        () = async {
-                            if let Some(state) = state {
-                                state.wait_for_shutdown().await;
-                            } else {
-                                std::future::pending().await
-                            }
-                        } => None,
-                        () = tokio::time::sleep(Duration::from_secs(5)) => None,
-                    }
-                });
-                let Some(status) = status else {
-                    *modules.aero_exit.lock().unwrap() = Some((old.clone(), exit));
+                let status = runtime.block_on(retirement.wait_for_exit_or_core_shutdown(state));
+                let Some(Ok(Ok(status))) = status else {
+                    *modules.aero_exit.lock().unwrap() = Some(retirement);
                     modules.mark_unavailable(self.module, "module_stopped");
                     return Err(StartError::change("module exit unavailable"));
                 };
@@ -702,13 +736,6 @@ impl Probe<'_> {
         Ok(())
     }
 
-    fn check_aero_state(&self, directory: &std::path::Path) -> Result<(), StartError> {
-        let unavailable = "aero_runtime_unavailable";
-        legacy_runtime(self.module.id())
-            .validate_aero_state(directory)
-            .map_err(|error| StartError::state(error, unavailable, unavailable))
-    }
-
     fn check_private_state(&self, api2: bool) -> Result<(), StartError> {
         let modules = self.modules;
         match self.module {
@@ -735,7 +762,7 @@ impl Probe<'_> {
                 }
                 Ok(())
             }
-            Module::Aero if api2 => self.check_aero_state(
+            Module::Aero if api2 => check_aero_state(
                 &modules
                     .packages
                     .v3_state_dir(self.module.id())
@@ -750,7 +777,7 @@ impl Probe<'_> {
         mut updated: Option<Install>,
         startup: Option<Startup>,
         downloaded: Option<Artifact>,
-    ) -> Result<bool, StartError> {
+    ) -> Result<(), StartError> {
         let modules = self.modules;
         let enabled = updated.as_ref().filter(|install| install.enabled);
         let serving = self.current.runtime.as_ref().and_then(Runtime::artifact);
@@ -777,7 +804,7 @@ impl Probe<'_> {
                 if serving.is_some_and(|artifact| artifact.digest == digest)
                     && matches!(self.current.runtime.as_ref(), Some(Runtime::V3(active)) if !*active.disconnected.borrow() && team_client::dispatching(active))
                 {
-                    return Ok(false);
+                    return Ok(());
                 }
                 let candidate = match host.prepare(self, digest, offered.is_none()) {
                     Ok(candidate) => candidate,
@@ -799,7 +826,7 @@ impl Probe<'_> {
                         .verified_version(candidate.artifact.version.clone(), minimum)
                         .map_err(StartError::change)?
                     else {
-                        return Ok(false);
+                        return Ok(());
                     };
                     install.set_v3(
                         artifact,
@@ -827,7 +854,7 @@ impl Probe<'_> {
                         }
                     },
                 ) {
-                    Ok(()) => return Ok(false),
+                    Ok(()) => return Ok(()),
                     Err(StartError::Candidate(error)) if offered.is_none() => {
                         candidate_error.get_or_insert(error);
                     }
@@ -855,7 +882,7 @@ impl Probe<'_> {
                 .verified_version(version, install.selected_version())
                 .map_err(StartError::change)?
             else {
-                return Ok(false);
+                return Ok(());
             };
             if install.selected_digest() != Some(&artifact.digest) {
                 install.previous = serving.cloned().or_else(|| install.artifact.take());
@@ -902,7 +929,6 @@ impl Probe<'_> {
         } else {
             (None, None)
         };
-        let mut changed = false;
         if startup.is_some() {
             if bundled.is_some() {
                 updated = bundled;
@@ -915,7 +941,6 @@ impl Probe<'_> {
             {
                 install.artifact = Some(worker.artifact().clone());
                 install.previous = None;
-                changed = true;
             }
         }
         let replacing = !matches!((&next, self.current.runtime.as_ref().and_then(Runtime::v2)),
@@ -937,9 +962,7 @@ impl Probe<'_> {
                 if startup.is_some() && self.module == Module::Gateway {
                     self.owner.select_protocol(Protocol::V2);
                 }
-                if !aero_preflight {
-                    self.check_private_state(true)?;
-                }
+                self.check_private_state(true)?;
                 if aero_preflight && !worker.is_running() {
                     return Err(StartError::Candidate("module_stopped"));
                 }
@@ -947,8 +970,7 @@ impl Probe<'_> {
             }
             self.owner.configure_v2(next, rollback);
             Ok(())
-        })?;
-        Ok(changed)
+        })
     }
 }
 
@@ -960,7 +982,7 @@ impl Modules {
             let probe = self.probe(module).map_err(std::io::Error::other)?;
             if let Some(install) = probe.original.as_ref().filter(|install| install.enabled) {
                 match probe.run(Some(install.clone()), Some(startup), None) {
-                    Ok(promoted) => changed |= promoted,
+                    Ok(()) => {}
                     Err(StartError::Candidate(error) | StartError::PrivateState(error)) => {
                         self.registry.clear(module, Some(error));
                     }
@@ -969,6 +991,7 @@ impl Modules {
                     }
                     Err(error) => return Err(error.into_io().into()),
                 }
+                changed |= self.registry.installs().get(&module) != Some(install);
             }
         }
         if changed
@@ -1215,6 +1238,33 @@ mod team_operations {
                 self.operations.expire(deadline).await;
             }
         }
+    }
+
+    #[test]
+    fn aero_host_classifies_an_extended_io_error_during_preparation_as_storage() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, state TEXT)",
+            [],
+        )
+        .unwrap();
+        let mut prepared = 0;
+        let error = super::check_aero_queries(|sql| {
+            prepared += 1;
+            if sql.starts_with("INSERT") {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_READ),
+                    None,
+                ));
+            }
+            db.prepare(sql).map(drop)
+        })
+        .unwrap_err();
+        assert_eq!(prepared, 2);
+        assert!(matches!(
+            super::StartError::state(error, "state", "storage"),
+            super::StartError::Storage("storage")
+        ));
     }
 
     #[cfg(unix)]

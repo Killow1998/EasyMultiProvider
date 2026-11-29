@@ -10,6 +10,15 @@ use zeroize::Zeroizing;
 
 pub const VAULT_MAGIC: &[u8] = b"easy-multi-provider-v1\n";
 
+pub fn has_vault_header(mut reader: impl std::io::Read) -> std::io::Result<bool> {
+    let mut magic = [0; VAULT_MAGIC.len()];
+    match reader.read_exact(&mut magic) {
+        Ok(()) => Ok(magic == VAULT_MAGIC),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultError {
     NotVaultFormat,

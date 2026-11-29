@@ -13,8 +13,8 @@ use emp_state::FilesystemError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
-    io,
-    path::PathBuf,
+    io::{self, Read, Seek},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -144,33 +144,40 @@ impl GatewayClientsHandle {
         self.load_error.map(|_| "invalid_gateway_clients")
     }
 
+    fn read_clients(
+        mut reader: impl Read + Seek,
+        path: &Path,
+        vault: &emp_state::VaultStore,
+    ) -> Result<Vec<Client>, crate::error::AppError> {
+        let value = if emp_state::vault::has_vault_header(&mut reader)? {
+            vault.read_encrypted_json(path)?
+        } else {
+            reader.rewind()?;
+            let mut raw = Vec::new();
+            reader.read_to_end(&mut raw)?;
+            serde_json::from_slice(&raw).map_err(|_| FilesystemError::InvalidJson)?
+        };
+        serde_json::from_value(value).map_err(|_| FilesystemError::InvalidJson.into())
+    }
+
     pub(crate) fn open(
         path: PathBuf,
         vault: &emp_state::VaultStore,
     ) -> Result<(Self, Option<bool>), crate::error::AppError> {
         fn load(
-            path: &std::path::Path,
+            path: &Path,
             vault: &emp_state::VaultStore,
         ) -> Result<Vec<Client>, crate::error::AppError> {
             use emp_state::filesystem::{OpenRegularError, open_regular};
-            use std::io::Read;
-            let mut file = match open_regular(path) {
-                Ok(Some((file, _))) => file,
-                Ok(None) => return Ok(Vec::new()),
+
+            match open_regular(path) {
+                Ok(Some((file, _))) => GatewayClientsHandle::read_clients(file, path, vault),
+                Ok(None) => Ok(Vec::new()),
                 Err(OpenRegularError::NotRegular) => {
-                    return Err(FilesystemError::ManagedFileNotRegular.into());
+                    Err(FilesystemError::ManagedFileNotRegular.into())
                 }
-                Err(OpenRegularError::Io(error)) => return Err(error.into()),
-            };
-            let mut raw = Vec::new();
-            file.read_to_end(&mut raw)?;
-            let value = if raw.starts_with(emp_state::vault::VAULT_MAGIC) {
-                vault.read_encrypted_json(path)?
-            } else {
-                serde_json::from_slice(&raw).map_err(|_| emp_state::FilesystemError::InvalidJson)?
-            };
-            serde_json::from_value(value)
-                .map_err(|_| emp_state::FilesystemError::InvalidJson.into())
+                Err(OpenRegularError::Io(error)) => Err(error.into()),
+            }
         }
 
         let (clients, load_error) = match load(&path, vault) {
@@ -425,6 +432,49 @@ mod tests {
     use emp_state::{FilesystemError, VaultStore, filesystem::create_private_directory};
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn oversized_gateway_ciphertext_is_rejected_after_reading_only_its_header() {
+        use std::io::{self, Cursor, Read, Seek, SeekFrom};
+
+        struct HeaderOnly(Cursor<&'static [u8]>);
+
+        impl Read for HeaderOnly {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                assert!(bytes.len() <= self.0.get_ref().len() - self.0.position() as usize);
+                self.0.read(bytes)
+            }
+        }
+
+        impl Seek for HeaderOnly {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                panic!("encrypted vault must use the bounded reader")
+            }
+        }
+
+        let dir = emp_test_support::fixture_dir().unwrap();
+        let vault = VaultStore::from_sources(None, &dir.path().join("master.key")).unwrap();
+        let path = dir.path().join("gateway-clients.json");
+        let magic = emp_state::vault::VAULT_MAGIC;
+        fs::write(&path, magic).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(emp_state::MAX_ENCRYPTED_FILE_BYTES as u64 + 1)
+            .unwrap();
+        let result = super::GatewayClientsHandle::read_clients(
+            HeaderOnly(Cursor::new(magic)),
+            &path,
+            &vault,
+        );
+        assert!(matches!(
+            result,
+            Err(AppError::Filesystem(
+                FilesystemError::CredentialFileTooLarge
+            ))
+        ));
+    }
 
     #[test]
     fn saved_device_keys_use_credential_recovery_without_rotating_the_master_key() {

@@ -6,27 +6,20 @@ mod tests;
 use crate::error::AppError;
 pub(crate) use crate::server::recovery::run;
 use emp_state::filesystem::{OpenRegularError, open_regular};
-use emp_state::{FilesystemError, VaultStore};
+use emp_state::{FilesystemError, VaultStore, vault::has_vault_header};
 use serde_json::Value;
 use std::{
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
 };
 
 fn encrypted(path: &Path) -> io::Result<bool> {
-    use emp_state::vault::VAULT_MAGIC;
-
-    let mut file = match open_regular(path) {
+    let file = match open_regular(path) {
         Ok(Some((file, _))) => file,
         Ok(None) | Err(OpenRegularError::NotRegular) => return Ok(false),
         Err(OpenRegularError::Io(error)) => return Err(error),
     };
-    let mut magic = [0; VAULT_MAGIC.len()];
-    match file.read_exact(&mut magic) {
-        Ok(()) => Ok(magic == VAULT_MAGIC),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(error) => Err(error),
-    }
+    has_vault_header(file)
 }
 
 pub(crate) fn external_key() -> bool {

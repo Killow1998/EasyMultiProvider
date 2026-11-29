@@ -37,11 +37,11 @@ impl Module {
 
     pub const fn version(self) -> &'static str {
         match self {
-            Self::Decision => "0.10.6-beta",
-            Self::Gateway => "0.10.6-beta",
-            Self::Aggregate => "0.10.6-beta",
-            Self::Team => "0.10.7-beta",
-            Self::Aero => "0.10.15-beta",
+            Self::Decision => "0.10.7-beta",
+            Self::Gateway => "0.10.7-beta",
+            Self::Aggregate => "0.10.7-beta",
+            Self::Team => "0.10.8-beta",
+            Self::Aero => "0.10.16-beta",
         }
     }
 

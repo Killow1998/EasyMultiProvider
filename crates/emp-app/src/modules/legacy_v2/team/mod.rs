@@ -74,6 +74,17 @@ impl TeamState {
         use emp_state::FilesystemError;
         use std::io::{Error, ErrorKind};
 
+        let history = if api2 {
+            self.budget_notices.reload()
+        } else {
+            Ok(())
+        };
+        if history
+            .as_ref()
+            .is_err_and(|error| error.kind() != ErrorKind::InvalidData)
+        {
+            return history;
+        }
         if let Some(error) = *self.profile.load_error.lock().unwrap() {
             let kind = match error {
                 FilesystemError::CredentialFileUnavailable
@@ -82,10 +93,7 @@ impl TeamState {
             };
             return Err(Error::new(kind, error));
         }
-        if api2 {
-            self.budget_notices.reload()?;
-        }
-        Ok(())
+        history
     }
 
     pub(super) fn open(

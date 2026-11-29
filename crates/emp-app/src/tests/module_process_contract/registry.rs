@@ -1801,29 +1801,34 @@ fn prepared_update_rejects_team_history_io_failure() {
     use crate::services::modules::Startup;
     use std::fs;
 
-    let dir = fixture_dir().unwrap();
-    install_worker_fixture(
-        dir.path(),
-        TEAM_MODULE,
-        "panel",
-        "while read -r line; do :; done",
-    );
-    let history = dir.path().join("state/team-budget-notices.json");
-    fs::create_dir(&history).unwrap();
-    with_runtime_fixture(dir, async |server, _| {
-        let modules = &server.state.backend.modules;
-        assert_eq!(
-            modules
-                .recover(Startup::PreparedUpdate)
-                .unwrap_err()
-                .to_string(),
-            "module_start_failed"
+    for damaged_profile in [false, true] {
+        let dir = fixture_dir().unwrap();
+        install_worker_fixture(
+            dir.path(),
+            TEAM_MODULE,
+            "panel",
+            "while read -r line; do :; done",
         );
-        let status = row(&json!({"modules":modules.status()}), "team");
-        assert_eq!(status["active"], false);
-        assert_eq!(status["installed_version"], TEAM_MODULE.version());
-        assert!(history.is_dir());
-    });
+        let history = dir.path().join("state/team-budget-notices.json");
+        fs::create_dir(&history).unwrap();
+        if damaged_profile {
+            fs::write(dir.path().join("state/team-profile.json"), b"{").unwrap();
+        }
+        with_runtime_fixture(dir, async |server, _| {
+            let modules = &server.state.backend.modules;
+            assert_eq!(
+                modules
+                    .recover(Startup::PreparedUpdate)
+                    .unwrap_err()
+                    .to_string(),
+                "module_start_failed"
+            );
+            let status = row(&json!({"modules":modules.status()}), "team");
+            assert_eq!(status["active"], false);
+            assert_eq!(status["installed_version"], TEAM_MODULE.version());
+            assert!(history.is_dir());
+        });
+    }
 }
 
 #[test]
@@ -1852,6 +1857,27 @@ fn api2_team_enable_rejects_history_damaged_after_core_start() {
         );
         assert_eq!(status["enabled"], false);
         assert_eq!(status["active"], false);
+    });
+}
+
+#[test]
+fn oversized_gateway_ciphertext_only_isolates_gateway_at_startup() {
+    let dir = fixture_dir().unwrap();
+    let state = dir.path().join("state");
+    install_worker_fixture(dir.path(), emp_modules::Module::Gateway, "panel", "exit 0");
+    emp_state::VaultStore::from_sources(None, &state.join("master.key")).unwrap();
+    let mut clients = std::fs::File::create(state.join("gateway-clients.json")).unwrap();
+    clients.write_all(emp_state::vault::VAULT_MAGIC).unwrap();
+    clients
+        .set_len(emp_state::MAX_ENCRYPTED_FILE_BYTES as u64 + 1)
+        .unwrap();
+    drop(clients);
+    with_runtime_fixture(dir, async |server, _| {
+        let status =
+            json_body(&assert_wire(server.local_addr(), &status_request(server), false, 200).await);
+        assert_eq!(row(&status, "gateway")["active"], false);
+        assert_eq!(row(&status, "gateway")["error"], "invalid_gateway_clients");
+        assert!(server.state.backend.modules.registry_error().is_none());
     });
 }
 
@@ -3123,16 +3149,19 @@ fn assert_captured_api2_budget(images: bool) {
 
 const NATIVE_USAGE_SHARE: &str = "cccccccccccccccccccccccccccccccc";
 
-fn native_budget_fixture(workspace: &OneShotUpstream) -> tempfile::TempDir {
+fn native_budget_fixture(workspace: &OneShotUpstream, notice: Option<Value>) -> tempfile::TempDir {
     let dir = fixture_dir().unwrap();
     let root = dir.path();
     let base = workspace.base_url();
     let base = base.trim_end_matches("/v1");
     let endpoint = json!({"value":{"url":format!("{base}/workspace/v1/budget-status"),
         "method":"get","announcement_origin":null},"error":null});
+    let notice = notice.map_or_else(|| endpoint.clone(), |value| json!({"value":value}));
     seed_disabled_team_with(
         root,
-        &format!("while read -r line; do printf '%s\n' '{endpoint}'; done"),
+        &format!(
+            r#"while read -r line; do case "$line" in *budget_notice*) printf '%s\n' '{notice}';; *) printf '%s\n' '{endpoint}';; esac; done"#
+        ),
     );
     let auth = json!({"tokens":{"access_token":"native-token","account_id":"native-owner"}});
     std::fs::write(root.join("auth.json"), auth.to_string()).unwrap();
@@ -3160,13 +3189,78 @@ fn native_fixture_route(base: &str) -> emp_domain::ResolvedRoute {
 }
 
 #[test]
+fn api2_team_update_resumes_budget_checks_without_overwriting_damaged_history() {
+    let vps = OneShotUpstream::serve(1, |stream| {
+        let body = r#"{"day":1,"used":10,"limit":10}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let dir = native_budget_fixture(
+        &vps,
+        Some(json!({
+            "day":1,"used":10,"limit":10,"reached":true,"title":"Budget reached","message":"Fixture"
+        })),
+    );
+    let release_root = dir.path().join("candidate");
+    let digest = install_worker_fixture(&release_root, TEAM_MODULE, "new panel", "exit 0");
+    let artifact = std::fs::read(
+        release_root
+            .join("state/modules")
+            .join(format!("team-{digest}")),
+    )
+    .unwrap();
+    let (release, _) = module_update_release(TEAM_MODULE, artifact);
+    let updater = test_updater(dir.path(), &release);
+    let history = dir.path().join("state/team-budget-notices.json");
+    std::fs::write(&history, b"[]").unwrap();
+    with_runtime_fixture(dir, async |server, root| {
+        use crate::services::modules::Action;
+
+        let state = &server.state;
+        let policy = crate::modules::legacy_policy(state);
+        policy.isolate_team_for_test();
+        let enabled = change_module(server, "team", "enable", 200).await;
+        let original = row(&enabled, "team")["active_revision"].clone();
+        std::fs::write(&history, b"{").unwrap();
+
+        let modules = state.backend.modules.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            modules.change(TEAM_MODULE, Action::Update, None, &updater, |_| Ok(()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err(), "workspace_local_storage_unavailable");
+        let status =
+            json_body(&assert_wire(server.local_addr(), &status_request(server), false, 200).await);
+        assert_eq!(row(&status, "team")["active_revision"], original);
+
+        let auth = serde_json::from_slice(&std::fs::read(root.join("auth.json")).unwrap()).unwrap();
+        let state = state.clone();
+        let error = tokio::task::spawn_blocking(move || {
+            let policy = crate::modules::legacy_policy(&state);
+            let hooks = policy.call_hooks_for(&Default::default());
+            let context = crate::modules::AccessContext::default().with_hooks(&hooks);
+            policy.prepare_realtime(&auth, &context).err().unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(error.body["error"]["code"], "workspace_budget_reached");
+        assert_eq!(std::fs::read(history).unwrap(), b"{");
+    });
+}
+
+#[test]
 fn native_team_budget_keeps_its_owner_when_a_new_request_arrives_during_drain() {
     for api3 in [false, true] {
         let vps = OneShotUpstream::serve(1, |stream| {
             let _ = stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
         });
-        let dir = native_budget_fixture(&vps);
+        let dir = native_budget_fixture(&vps, None);
         if api3 {
             team_client::install(dir.path(), false);
         }
@@ -3222,7 +3316,7 @@ fn personal_native_access_continues_to_other_hooks_while_team_drains() {
         let _ = stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
     });
-    let dir = native_budget_fixture(&vps);
+    let dir = native_budget_fixture(&vps, None);
     team_client::install(dir.path(), false);
     with_runtime_fixture(dir, async |server, root| {
         let method = HookPhase::CheckAccess.method();
@@ -3387,7 +3481,7 @@ fn implicit_native_usage_reaches_the_api2_outbox_after_team_stops() {
         "id":"fixture","object":"response","status":"completed","model":"fixture",
         "output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}
     }));
-    let dir = native_budget_fixture(&workspace);
+    let dir = native_budget_fixture(&workspace, None);
     with_runtime_fixture(dir, async |server, _| {
         let state = &server.state;
         let policy = crate::modules::legacy_policy(state);
@@ -3448,7 +3542,7 @@ fn api2_budget_vps_query_obeys_the_parent_deadline() {
         let _ = queried.send(());
         let _ = gate.recv_timeout(wait);
     });
-    let dir = native_budget_fixture(&workspace);
+    let dir = native_budget_fixture(&workspace, None);
     with_runtime_fixture(dir, async |server, _| {
         let state = server.state.clone();
         crate::modules::legacy_policy(&state).isolate_team_for_test();

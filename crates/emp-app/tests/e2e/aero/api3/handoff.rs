@@ -21,11 +21,15 @@ fn worker(workspace: &Workspace, mode: &str, gate: SocketAddr) -> BuiltModule {
             exe.display(),
         ),
     );
-    if mode == "previous" {
+    if is_api2(mode) {
         BuiltModule::from_binary(&path, "aero")
     } else {
         BuiltModule::from_api3_binary(&path, "aero", candidate_version(mode))
     }
+}
+
+fn is_api2(mode: &str) -> bool {
+    matches!(mode, "previous" | "candidate-v2" | "broken-control")
 }
 
 fn candidate_version(mode: &str) -> &'static str {
@@ -50,11 +54,13 @@ fn child_process() {
     let gate: SocketAddrV4 = std::env::var(GATE).unwrap().parse().unwrap();
     let db = PathBuf::from(std::env::var_os(DB).unwrap());
     let version = if mode == "previous" {
+        "0.10.14-beta"
+    } else if is_api2(&mode) {
         super::super::version(false)
     } else {
         candidate_version(&mode)
     };
-    if mode == "previous" {
+    if is_api2(&mode) {
         use std::io::BufRead;
         writeln!(
             output,
@@ -66,6 +72,10 @@ fn child_process() {
         for line in input.lines() {
             let line = line.unwrap();
             let command: Value = serde_json::from_str(&line).unwrap();
+            if mode == "broken-control" && command["command"] == "aero_start" {
+                writeln!(output, "invalid control reply").unwrap();
+                return;
+            }
             assert_eq!(command["command"], "read_panel");
             writeln!(
                 output,
@@ -75,7 +85,7 @@ fn child_process() {
             .unwrap();
         }
         let marker = db.with_extension("retired");
-        if marker.exists() || !db.parent().unwrap().exists() {
+        if mode != "previous" || marker.exists() || !db.parent().unwrap().exists() {
             return;
         }
         fs::write(marker, []).unwrap();
@@ -109,7 +119,15 @@ fn child_process() {
     } else {
         json!({"lifecycle":1,"state_check":1})
     };
+    let stage = mode == "staged";
     handlers.register(INITIALIZE, move |_, _, _| {
+        if stage {
+            let mut barrier = deadline.io(deadline.connect(gate.into()).unwrap());
+            writeln!(barrier, "{}", json!({"initializing":true})).unwrap();
+            let mut release = [0];
+            barrier.read_exact(&mut release).unwrap();
+            assert_eq!(release, [b'g']);
+        }
         Ok(json!({"data_port":port,"manifest":{"id":"aero",
             "module_version":version,"host_api":{"major":3,"min_minor":0},
             "capabilities":capabilities,"contributions":[]}}))
@@ -120,10 +138,12 @@ fn child_process() {
     handlers.register(
         emp_modules::handshake::AERO_ACTIVATE,
         move |params, _, _| {
-            if mode == "compatible" {
+            if matches!(mode.as_str(), "compatible" | "staged") {
                 return Ok(Value::Null);
             }
             if mode == "reject" {
+                let mut event = deadline.io(deadline.connect(gate.into()).unwrap());
+                writeln!(event, "{}", json!({"activating":true})).unwrap();
                 return Err(emp_modules::peer::ResponseError {
                     code: -32603,
                     message: "candidate activation failure".into(),
@@ -168,23 +188,23 @@ fn child_process() {
 #[test]
 fn api3_upgrade_waits_for_the_last_api2_commit_and_restores_api2_on_failure() {
     for action in [b'c', b'r'] {
-        check_handoff(action);
+        check_handoff(action, false);
     }
 }
 
 #[test]
 fn api3_upgrade_does_not_publish_after_abnormal_api2_exit() {
-    check_handoff(b'x');
+    check_handoff(b'x', false);
 }
 
 #[test]
 fn aero_fallback_does_not_republish_corrupt_shared_state() {
-    check_handoff(b'b');
+    check_handoff(b'b', false);
 }
 
 #[test]
-fn aero_handoff_deadline_releases_change_and_shutdown_can_reap_the_old_process() {
-    check_handoff(b't');
+fn aero_handoff_deadline_releases_change_and_core_shutdown_reaps_before_closing_the_log() {
+    check_handoff(b't', false);
 }
 
 #[test]
@@ -212,13 +232,26 @@ fn compatible_api3_aero_leaves_a_zero_byte_database_unchanged() {
     assert_eq!(fs::read(db).unwrap(), b"");
 }
 
-fn check_handoff(action: u8) {
+#[test]
+fn api2_update_rechecks_state_after_the_previous_worker_exits() {
+    check_handoff(b'b', true);
+}
+
+fn check_handoff(action: u8, same_generation: bool) {
     let workspace = Workspace::new();
     workspace.write_config(json!({}));
     let gate = sideband();
     let address = gate.local_addr().unwrap();
     let old = worker(&workspace, "previous", address);
-    let candidate = worker(&workspace, "candidate", address);
+    let candidate = worker(
+        &workspace,
+        if same_generation {
+            "candidate-v2"
+        } else {
+            "candidate"
+        },
+        address,
+    );
     let candidate_digest = candidate.digest.clone();
     let release = ModuleRelease::start(&[candidate]);
     let directory = workspace.root.join("state/modules");
@@ -258,10 +291,12 @@ fn check_handoff(action: u8) {
             exiting.send(action, &wait);
             if action != b'x' {
                 assert_eq!(exiting.read(&wait), Some(b'd'));
-                assert_eq!(
-                    Observation::next(&gate, &wait).value["committed"],
-                    action != b'b'
-                );
+                if !same_generation {
+                    assert_eq!(
+                        Observation::next(&gate, &wait).value["committed"],
+                        action != b'b'
+                    );
+                }
             }
         }
         let response = update.join().unwrap();
@@ -286,6 +321,27 @@ fn check_handoff(action: u8) {
         assert_eq!(retry.json()["error"]["code"], "module exit unavailable");
         emp.stop();
         assert_eq!(old_process.read(&wait), None);
+        let records = journal_records(&workspace);
+        let generation = records
+            .iter()
+            .find(|entry| {
+                entry["event"] == "module_retiring"
+                    && entry["fields"]["reason"] == "protocol_upgrade"
+            })
+            .unwrap()["fields"]["generation"]
+            .clone();
+        let exit = records
+            .iter()
+            .position(|entry| {
+                entry["event"] == "module_process_exit"
+                    && entry["fields"]["generation"] == generation
+            })
+            .expect("retired Aero exit must appear in the journal");
+        let shutdown = records
+            .iter()
+            .position(|entry| entry["event"] == "shutdown_complete")
+            .unwrap();
+        assert!(exit < shutdown, "{records:?}");
         return;
     }
     if action == b'b' {
@@ -307,16 +363,10 @@ fn check_handoff(action: u8) {
         assert_eq!(fs::read(directory.join("modules.json")).unwrap(), settings);
     }
     emp.stop();
-    let records: Vec<Value> = fs::read_dir(workspace.root.join("state/logs"))
-        .unwrap()
-        .flat_map(|entry| {
-            fs::read_to_string(entry.unwrap().path())
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    if same_generation {
+        return;
+    }
+    let records = journal_records(&workspace);
     let retiring = records
         .iter()
         .find(|entry| {
@@ -345,6 +395,161 @@ fn check_handoff(action: u8) {
                 && &entry["fields"]["generation"] == generation
                 && entry["fields"]["exit_code"] == if action == b'x' { 7 } else { 0 })
     );
+}
+
+fn journal_records(workspace: &Workspace) -> Vec<Value> {
+    fs::read_dir(workspace.root.join("state/logs"))
+        .unwrap()
+        .flat_map(|entry| {
+            fs::read_to_string(entry.unwrap().path())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn aero_can_change_again_after_a_concurrent_control_failure_reaps_its_worker() {
+    let upstream = Upstream::start();
+    let workspace = inference_fixture(&upstream);
+    let gate = sideband();
+    let address = gate.local_addr().unwrap();
+    let old = worker(&workspace, "broken-control", address);
+    let candidate = worker(&workspace, "staged", address);
+    let release = ModuleRelease::start(&[candidate]);
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    let artifact = old.stage(&directory);
+    save_modules(
+        &workspace,
+        &json!({"aero":{"enabled":true,"versions":{},"artifact":artifact}}),
+    );
+    let mut command = workspace.command();
+    command.args(workspace.serve_arguments());
+    release.configure_command(&mut command);
+    let emp = ModuleEmp::spawn(&workspace, command);
+
+    for first in [true, false] {
+        std::thread::scope(|scope| {
+            let update =
+                scope.spawn(|| emp.post("/api/modules", &json!({"id":"aero","action":"update"})));
+            let deadline = Deadline::after(io_timeout());
+            let mut initializing = Observation::next(&gate, &deadline);
+            assert_eq!(initializing.value["initializing"], true);
+            if first {
+                let response = post_inference(
+                    &emp,
+                    "/v1/responses",
+                    "handoff-control-failure",
+                    &json!({"model":"aero/Inference","input":"first turn"}),
+                );
+                assert_ne!(response.status, 200, "{}", response.text());
+            }
+            initializing.send(b'g', &deadline);
+            let response = update.join().unwrap();
+            if first {
+                assert_eq!(response.status, 409, "{}", response.text());
+                assert_eq!(response.json()["error"]["code"], "module exit unavailable");
+            } else {
+                assert_eq!(response.status, 200, "{}", response.text());
+            }
+        });
+        if first {
+            emp.change("aero", "enable");
+            assert_eq!(emp.status("aero")["active_revision"], old.digest);
+        }
+    }
+    emp.change("aero", "disable");
+    emp.change("aero", "uninstall");
+    assert!(emp.status("aero")["installed_version"].is_null());
+    emp.stop();
+}
+
+#[test]
+fn ordinary_startup_persists_aero_fallback_even_when_its_database_is_corrupt() {
+    let workspace = Workspace::new();
+    workspace.write_config(json!({}));
+    let gate = sideband();
+    let address = gate.local_addr().unwrap();
+    let selected = worker(&workspace, "previous", address);
+    let fallback = worker(&workspace, "candidate-v2", address);
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    let db = workspace.root.join("aero/sessions.sqlite3");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    fs::write(&db, []).unwrap();
+    let installs = json!({"aero":{"enabled":true,"versions":{},
+        "artifact":{"digest":selected.digest,"version":selected.version},
+        "previous":fallback.stage(&directory)}});
+    let emp = start_with_modules(&workspace, &installs);
+    let status = emp.status("aero");
+    assert_eq!(status["active"], false);
+    assert_eq!(status["error"], "aero_runtime_unavailable");
+    assert_eq!(status["installed_version"], fallback.version);
+    emp.stop();
+
+    let path = directory.join("modules.json");
+    let persisted: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(persisted["aero"]["artifact"]["digest"], fallback.digest);
+    assert!(persisted["aero"]["previous"].is_null());
+    selected.stage(&directory);
+    let emp = start_with_modules(&workspace, &persisted);
+    assert_eq!(emp.status("aero")["installed_version"], fallback.version);
+    emp.stop();
+}
+
+#[test]
+fn team_publish_releases_the_change_claim_when_history_is_a_fifo() {
+    team_change_refuses_fifo("enable", "team-budget-notices.json", "module_start_failed");
+}
+
+#[test]
+fn damaged_team_profile_uninstall_releases_the_change_claim_when_device_id_is_a_fifo() {
+    team_change_refuses_fifo(
+        "uninstall",
+        "team-device-id",
+        "workspace_local_storage_unavailable",
+    );
+}
+
+fn team_change_refuses_fifo(action: &str, fifo: &str, error: &str) {
+    let workspace = Workspace::new();
+    workspace.write_config(json!({}));
+    let executable = workspace.root.join("team-fixture");
+    let version = "1.0.0";
+    let hello = json!({"module":"team","protocol":1,"host_api":2,"module_version":version,"version":version});
+    let panel = json!({"value":"export default {}"});
+    emp_test_support::write_executable(
+        &executable,
+        &format!(
+            "#!/bin/sh\nprintf '%s\n' '{hello}'\nwhile read -r command; do printf '%s\n' '{panel}'; done\n"
+        ),
+    );
+    let team = BuiltModule::from_binary(&executable, "team");
+    let state = workspace.root.join("state");
+    let directory = state.join("modules");
+    fs::create_dir_all(&directory).unwrap();
+    if action == "uninstall" {
+        fs::write(state.join("team-profile.json"), b"{").unwrap();
+    }
+    let emp = start_with_modules(
+        &workspace,
+        &json!({"team":{"enabled":false,"versions":{},"artifact":team.stage(&directory)}}),
+    );
+    assert!(
+        Command::new("mkfifo")
+            .arg(state.join(fifo))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let response = emp.post("/api/modules", &json!({"id":"team","action":action}));
+    assert_eq!(response.status, 409, "{action}: {}", response.text());
+    assert_eq!(response.json()["error"]["code"], error);
+    assert_eq!(emp.status("team")["active"], false);
+    emp.stop();
 }
 
 #[test]
@@ -442,14 +647,24 @@ fn packaged_handoff(fail: bool) {
             3,
         ),
     ]);
-    let candidate = if fail {
-        let gate = sideband();
+    let gate = fail.then(sideband);
+    let candidate = if let Some(gate) = &gate {
         worker(&workspace, "reject", gate.local_addr().unwrap())
     } else {
         super::super::packaged_module(true)
     };
     let release = ModuleRelease::start(&[candidate]);
-    let installs = json!({"aero":aero_install(&workspace, false)});
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    let (installs, starts) = if fail {
+        let (old, starts) = super::super::packaged_module(false).stage_with_start_log(&directory);
+        (
+            json!({"aero":{"enabled":true,"versions":{},"artifact":old}}),
+            Some(starts),
+        )
+    } else {
+        (json!({"aero":aero_install(&workspace, false)}), None)
+    };
     save_modules(&workspace, &installs);
     let mut command = workspace.command();
     command.args(workspace.serve_arguments());
@@ -464,9 +679,18 @@ fn packaged_handoff(fail: bool) {
     assert_eq!(first.status, 200, "{}", first.text());
     upstream.next_forwarded();
     let previous = first.json()["id"].clone();
-    if fail {
+    assert!(previous.as_str().is_some_and(|id| !id.is_empty()));
+    if let (Some(gate), Some(starts)) = (gate, starts) {
+        let prior = fs::read_to_string(&starts).unwrap();
         let response = emp.post("/api/modules", &json!({"id":"aero","action":"update"}));
         assert_eq!(response.status, 409, "{}", response.text());
+        let observed = Observation::next(&gate, &Deadline::after(io_timeout()));
+        assert_eq!(observed.value["activating"], true);
+        let after = fs::read_to_string(starts).unwrap();
+        let restored = after.strip_prefix(&prior).unwrap();
+        assert_eq!(prior.lines().count(), 1);
+        assert_eq!(restored.lines().count(), 1);
+        assert_ne!(prior, restored);
         assert!(emp.status("aero")["active"].as_bool().unwrap());
         assert_eq!(
             emp.status("aero")["active_revision"],
@@ -482,7 +706,10 @@ fn packaged_handoff(fail: bool) {
         &json!({"model":"aero/Inference","input":"next turn","previous_response_id":previous}),
     );
     assert_eq!(continued.status, 200, "{}", continued.text());
-    assert_ne!(continued.json()["id"], previous);
+    let reply = continued.json();
+    let id = reply["id"].as_str().expect("continued response ID");
+    assert!(!id.is_empty());
+    assert_ne!(reply["id"], previous);
     assert_eq!(
         continued.json()["output"][0]["content"][0]["text"],
         "Committed history"

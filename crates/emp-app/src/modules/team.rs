@@ -6,13 +6,13 @@ use crate::services::{
     configuration::{ConfigurationEdit, ConfigurationState},
     modules::SaveUninstall,
 };
-use emp_state::config::is_team_service_id;
 use emp_state::{ConfigError, FileTransaction, FilesystemError, VaultStore};
+use emp_state::{config::is_team_service_id, filesystem::open_regular};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    io,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -135,7 +135,7 @@ impl Profile {
         };
         if let Some(store) = &mut store
             && store.device.is_empty()
-            && let Some(device) = read_device_id(&path)
+            && let Ok(Some(device)) = read_device_id(&path)
         {
             store.device = device;
         }
@@ -281,15 +281,23 @@ impl Profile {
         settings: &ConfigurationState,
         finish_uninstall: Option<SaveUninstall<'_>>,
     ) -> Result<()> {
+        let device = if finish_uninstall.is_some() && self.load_error.lock().unwrap().is_some() {
+            Some(
+                read_device_id(&self.path)
+                    .map_err(|_| Failure::unavailable())?
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
         let mut config = settings.edit().map_err(|_| Failure::unavailable())?;
         let mut updated = config.clone();
-        let old = if finish_uninstall.is_some() && self.load_error.lock().unwrap().is_some() {
-            Store {
-                device: read_device_id(&self.path).unwrap_or_default(),
+        let old = match device {
+            Some(device) => Store {
+                device,
                 ..Store::default()
-            }
-        } else {
-            self.snapshot()?
+            },
+            None => self.snapshot()?,
         };
         let paths = remove_team_entries(&settings.config_path, &mut updated, &old.imported, true)?;
         let store = Store {
@@ -483,23 +491,31 @@ pub(super) fn can_migrate(identity: &Value) -> bool {
     )
 }
 
-fn read_device_id(profile: &Path) -> Option<String> {
-    fs::read_to_string(profile.with_file_name("team-device-id"))
-        .ok()
-        .filter(|device| valid_identifier(device))
+fn read_device_id(profile: &Path) -> io::Result<Option<String>> {
+    let Some((file, _)) = open_regular(&profile.with_file_name("team-device-id"))? else {
+        return Ok(None);
+    };
+    match io::read_to_string(file) {
+        Ok(device) => Ok(valid_identifier(&device).then_some(device)),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn valid_identifier(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-pub(super) fn read_budget_notices<T: DeserializeOwned>(path: &Path) -> std::io::Result<Vec<T>> {
-    match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error),
-    }
+pub(super) fn read_budget_notices<T: DeserializeOwned>(path: &Path) -> io::Result<Vec<T>> {
+    let Some((file, _)) = open_regular(path)? else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_reader(io::BufReader::new(file)).map_err(|error| {
+        io::Error::new(
+            error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData),
+            error,
+        )
+    })
 }
 
 pub(super) fn write_budget_notices<T: Serialize>(

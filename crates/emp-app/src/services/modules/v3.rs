@@ -1,4 +1,4 @@
-use super::{Artifact, Probe};
+use super::{Artifact, Probe, check_aero_state};
 use crate::modules::{
     CallbackHost, host,
     process::{ModuleProcess, StartError as ProcessStartError},
@@ -236,7 +236,7 @@ impl PreparedV3<'_> {
         let incompatible = |_| StartError::Candidate("incompatible_module");
         let child = self.process.as_ref().unwrap();
         if id == AERO_ID && !child.state_check {
-            probe.check_aero_state(&self.state_dir)?;
+            check_aero_state(&self.state_dir)?;
         }
         let diagnostics = child.diagnostics.as_ref().unwrap().clone();
         diagnostics.phase("activating");

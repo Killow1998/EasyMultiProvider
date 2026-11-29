@@ -251,13 +251,22 @@ class Store:
                 uri = self.path.absolute().as_uri() + "?mode=ro&immutable=1"
                 with closing(sqlite3.connect(uri, uri=True)) as db:
                     db.execute("PRAGMA schema_version").fetchone()
-                    try:
-                        db.execute("EXPLAIN " + self.LOAD, (None,))
-                        db.execute("EXPLAIN " + self.SAVE, (None, None))
-                    except sqlite3.Error as error:
-                        raise StoreUnavailable(True) from error
+                    db.execute("EXPLAIN " + self.LOAD, (None,))
+                    db.execute("EXPLAIN " + self.SAVE, (None, None))
             except sqlite3.Error as error:
-                raise StoreUnavailable(type(error) is sqlite3.DatabaseError) from error
+                code = getattr(error, "sqlite_errorcode", None)
+                if code is None:
+                    corrupt = type(error) is sqlite3.DatabaseError or str(error).startswith((
+                        "no such table:",
+                        "no such column:",
+                        "table sessions has ",
+                        "ON CONFLICT clause does not match ",
+                    ))
+                else:
+                    corrupt = (code & 0xff) in (
+                        sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB
+                    )
+                raise StoreUnavailable(corrupt) from error
         else:
             self.open()
 

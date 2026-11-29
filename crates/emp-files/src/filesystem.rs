@@ -126,6 +126,15 @@ pub enum OpenRegularError {
     Io(std::io::Error),
 }
 
+impl From<OpenRegularError> for std::io::Error {
+    fn from(error: OpenRegularError) -> Self {
+        match error {
+            OpenRegularError::NotRegular => Self::other(FilesystemError::ManagedFileNotRegular),
+            OpenRegularError::Io(error) => error,
+        }
+    }
+}
+
 pub fn open_regular(path: &Path) -> Result<Option<(fs::File, fs::Metadata)>, OpenRegularError> {
     let regular =
         |metadata: &fs::Metadata| metadata.is_file() && !metadata_is_link_or_reparse(metadata);
@@ -567,6 +576,27 @@ mod tests {
             assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         }
     }
+    #[test]
+    fn regular_read_reports_open_failure_after_successful_metadata() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = emp_test_support::fixture_dir().unwrap();
+        let path = dir.path().join("regular");
+        fs::write(&path, b"fixture").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(path.symlink_metadata().unwrap().is_file());
+        if fs::File::open(&path).is_ok() {
+            eprintln!(
+                "skipping regular file open permission assertion: current identity can bypass file permissions (CAP_DAC_OVERRIDE)"
+            );
+            return;
+        }
+        assert!(matches!(
+            open_regular(&path),
+            Err(OpenRegularError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+    }
+
     #[test]
     fn regular_read_distinguishes_missing_unsafe_and_io_errors() {
         let dir = emp_test_support::fixture_dir().unwrap();

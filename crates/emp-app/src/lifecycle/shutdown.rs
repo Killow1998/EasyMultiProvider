@@ -110,12 +110,14 @@ impl ServerHandle {
                 .map_err(|_| AppError::ServerStopped)?
                 .map_err(|_| AppError::ServerStopped)
         });
-        let restoration = restoration.and(listener);
+        let mut restoration = restoration.and(listener);
         let accounts = &self.state.backend.accounts;
         let _ = accounts.close_credential_operations(Duration::ZERO);
         self.signal_worker_stop(WorkerStop::Services);
         for worker in self.workers.drain(..) {
-            let _: () = worker.join().map_err(|_| AppError::ServerStopped)?;
+            if worker.join().is_err() {
+                restoration = Err(AppError::ServerStopped);
+            }
         }
         self.state.backend.modules.stop();
         let unfinished = accounts.close_credential_operations(CREDENTIAL_DRAIN_TIMEOUT);

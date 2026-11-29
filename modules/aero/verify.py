@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ from engine import (
     tool_names,
     translate_read,
 )
-from gateway import ROOT, Store, create_server
+from gateway import ROOT, Store, StoreUnavailable, create_server
 from settings import gateway_key, load_config
 from verify_lifecycle import ControlledUpstream, JsonResponse
 
@@ -545,6 +546,57 @@ def test_native_codex(directory, code_mode=False):
         store.close()
 
 
+def test_sqlite_prepare_error_classification(directory):
+    state = directory / "sqlite-prepare"
+    state.mkdir()
+    database = state / "sessions.sqlite3"
+    database.touch()
+
+    class FailingPrepare:
+        def __init__(self, error):
+            self.error = error
+            self.db = sqlite3.connect(":memory:")
+            self.db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, state TEXT)")
+
+        def execute(self, sql, params=()):
+            if sql.startswith("EXPLAIN INSERT"):
+                raise self.error
+            return self.db.execute(sql, params)
+
+        def close(self):
+            self.db.close()
+
+    faults = [
+        (sqlite3.OperationalError("disk I/O error"), False),
+        (sqlite3.DatabaseError("file is not a database"), True),
+        (sqlite3.OperationalError("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"), True),
+    ]
+    if sys.version_info >= (3, 11):
+        for code, corrupt in [
+            (sqlite3.SQLITE_IOERR_READ, False),
+            (sqlite3.SQLITE_CANTOPEN, False),
+            (sqlite3.SQLITE_PERM, False),
+            (sqlite3.SQLITE_CORRUPT, True),
+            (sqlite3.SQLITE_NOTADB, True),
+        ]:
+            error = sqlite3.DatabaseError("injected failure during SQL preparation")
+            error.sqlite_errorcode = code
+            faults.append((error, corrupt))
+
+    for error, corrupt in faults:
+        connection = FailingPrepare(error)
+        with patch("gateway.sqlite3.connect", return_value=connection):
+            try:
+                Store(state, deferred=True)
+            except StoreUnavailable as failure:
+                assert failure.__cause__ is error
+                assert failure.corrupt == corrupt, (error, failure.corrupt)
+            else:
+                raise AssertionError("candidate accepted a failed SQLite prepare")
+    assert database.read_bytes() == b""
+    return {"sqlite_prepare_error_classification": "passed"}
+
+
 def test_persistence(directory):
     config = json.loads((ROOT / "profiles.json").read_text())
     state_dir = directory / "persistence"
@@ -664,6 +716,7 @@ if __name__ == "__main__":
             **test_engine(),
             **test_no_task_cutoff(),
             **test_persistence(directory),
+            **test_sqlite_prepare_error_classification(directory),
             **test_portable_settings(directory),
         }
         if args.native_codex:

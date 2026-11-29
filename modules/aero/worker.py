@@ -9,7 +9,7 @@ from urllib.parse import quote, urlsplit
 from gateway import configure_worker_diagnostics, create_server
 from settings import ROOT, normalize_config
 
-VERSION = "0.10.15-beta"
+VERSION = "0.10.16-beta"
 
 
 def panel():

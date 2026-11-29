@@ -8,7 +8,7 @@ from peer import FrameError, Peer, RpcError
 from profiles import project, settings_normalize
 from settings import ROOT
 
-VERSION = "0.10.21-beta"
+VERSION = "0.10.22-beta"
 PANEL_ENTRY = "panel.js"
 
 
