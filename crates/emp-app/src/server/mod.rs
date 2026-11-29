@@ -516,8 +516,18 @@ fn handoff_response<T>(business: Option<BusinessToken>, publish: impl FnOnce() -
 pub(crate) async fn run_blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, JoinError> {
-    let business = take_business();
-    let (result, business) = spawn_connection_work(move || (work(), business)).await?;
+    run_blocking_with_business(move |_| work()).await
+}
+
+async fn run_blocking_with_business<T: Send + 'static>(
+    work: impl FnOnce(&mut Option<BusinessToken>) -> T + Send + 'static,
+) -> Result<T, JoinError> {
+    let mut business = take_business();
+    let (result, business) = spawn_connection_work(move || {
+        let result = work(&mut business);
+        (result, business)
+    })
+    .await?;
     if let Some(business) = business {
         BUSINESS_TOKEN.with(|owner| {
             assert!(owner.replace(Some(business)).is_none());

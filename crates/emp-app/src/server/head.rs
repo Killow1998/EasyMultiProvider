@@ -3,8 +3,10 @@ use crate::http::request::{
     REQUEST_READ_TIMEOUT, REQUEST_VERSION, Request, RequestMethod, RequestMethods,
     parse_request_with_methods, request_head_end, reserved_source_header,
 };
-use crate::server::http::{error::EntryError, stream::Delivery};
-use axum::body::Bytes;
+use crate::server::http::{
+    error::{EntryError, EntryWire},
+    stream::Delivery,
+};
 use std::{
     io::{self, Cursor},
     pin::Pin,
@@ -106,7 +108,7 @@ impl GuardedHead {
         self,
         io: I,
         transport_target: &str,
-        response: Arc<OnceLock<Option<Bytes>>>,
+        response: Arc<OnceLock<Option<EntryWire>>>,
         mode: ServerMode,
         delivery: Option<Arc<Delivery>>,
     ) -> Prefixed<I> {
@@ -181,7 +183,7 @@ pub(super) struct Prefixed<I> {
     head: Cursor<Vec<u8>>,
     prefix: Cursor<Vec<u8>>,
     body: Arc<Mutex<BodyRead>>,
-    response: Arc<OnceLock<Option<Bytes>>>,
+    response: Arc<OnceLock<Option<EntryWire>>>,
     mode: ServerMode,
     written: usize,
     recovery_write_deadline: Option<Pin<Box<Sleep>>>,
@@ -239,10 +241,13 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Prefixed<I> {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let response = this
-            .response
-            .get_or_init(|| Some(Bytes::from(EntryError::InvalidHead.reply().encode())));
-        if let Some(response) = response {
+        let response = this.response.get_or_init(|| {
+            Some(EntryWire(
+                EntryError::InvalidHead.reply().encode().into(),
+                None,
+            ))
+        });
+        if let Some(EntryWire(response, delivery)) = response {
             while this.written < response.len() {
                 if matches!(this.mode, ServerMode::Recovery) {
                     let deadline = this
@@ -252,8 +257,12 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Prefixed<I> {
                         return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
                     }
                 }
-                let count =
-                    ready!(Pin::new(&mut this.io).poll_write(cx, &response[this.written..]))?;
+                let remaining = &response[this.written..];
+                let mut write = || Pin::new(&mut this.io).poll_write(cx, remaining);
+                let count = ready!(match delivery {
+                    Some(delivery) => delivery.write(remaining.len(), write),
+                    None => write(),
+                })?;
                 this.recovery_write_deadline = None;
                 if count == 0 {
                     return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));

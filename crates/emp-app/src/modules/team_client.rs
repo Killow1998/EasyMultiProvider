@@ -9,6 +9,7 @@ pub(crate) use crate::services::modules::TeamClient;
 use crate::{
     app::ServerState,
     server::http::error::{EntryError, JsonReply},
+    services::{connection_admission::BusinessToken, updates::RequestPermit},
 };
 use emp_modules::{
     handshake::{OPERATION_HEADER, ROUTE_ID_HEADER},
@@ -24,6 +25,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, Weak},
+    task::Poll,
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
@@ -66,8 +68,9 @@ impl Operations {
                 Operation::Started(lease, command) if command.is_some() => {
                     let command = command.take().unwrap();
                     let _lease = lease.clone();
-                    *operation = Operation::Completed(None, false);
+                    *operation = Operation::Completed(None, TerminalOwner::Registry);
                     unconfirmed(id);
+                    drop(command.admission);
                     let _ = command.reply.send(Err("module_unavailable"));
                     true
                 }
@@ -185,12 +188,12 @@ impl Operations {
                 return Ok(());
             };
             let lease = Some(lease.clone());
-            *operation = Operation::Completed(terminal, false);
+            *operation = Operation::Completed(terminal, TerminalOwner::Public);
             (active, command, lease)
         };
+        drop(command.admission);
         let (status, via_http) = terminal.unwrap();
         let mut sender = Some(command.reply);
-        let mut timeout_notified = false;
         let reply = match result {
             OperationResult::Hook => unreachable!(),
             OperationResult::Inline { body, .. } if (100..1000).contains(&status) => Ok((
@@ -213,8 +216,10 @@ impl Operations {
                     return reply;
                 }
                 {
-                    let _admissions = self.admissions();
-                    timeout_notified = sender.take().unwrap().send(reply).is_ok();
+                    let mut admissions = self.admissions();
+                    if sender.take().unwrap().send(reply).is_err() {
+                        admissions.reconcile(key);
+                    }
                 }
                 drop(lease.take());
                 fetch(tokio::time::Instant::now() + command.timeout).await
@@ -231,18 +236,28 @@ impl Operations {
         };
         let mut admissions = self.admissions();
         if let Some(sender) = sender {
-            let _ = sender.send(reply);
-        } else if timeout_notified
-            && matches!(reply, Err("module_timeout" | "workspace_connection_failed"))
-        {
-            admissions.consume(key, true);
+            if sender.send(reply).is_err() {
+                admissions.reconcile(key);
+            }
+        } else if matches!(reply, Err("module_timeout" | "workspace_connection_failed")) {
+            match admissions.operations.get_mut(key) {
+                Some(Operation::Completed(_, owner @ TerminalOwner::Public)) => {
+                    *owner = TerminalOwner::Expired;
+                }
+                Some(Operation::Completed(_, TerminalOwner::TimeoutWritten)) => {
+                    admissions.operations.remove(key);
+                }
+                _ => {}
+            }
         }
         ack
     }
 
     pub(super) fn take_terminal(&self, key: &str) -> Option<Option<(u16, bool)>> {
         let mut admissions = self.admissions();
-        let Operation::Completed(terminal, _) = admissions.operations.get(key)? else {
+        let Operation::Completed(terminal, TerminalOwner::Registry | TerminalOwner::TimeoutWritten) =
+            admissions.operations.get(key)?
+        else {
             return None;
         };
         let terminal = *terminal;
@@ -277,11 +292,11 @@ async fn fetch_result(
     let mut disconnected = active.disconnected.clone();
     let fetch = async {
         loop {
-            match forward(state, active, COMMAND_ROUTE, key, None, limit)
+            match forward(state, active, COMMAND_ROUTE, key, None, limit, Some(status))
                 .await
                 .map_err(HttpTransportError::kind)
             {
-                Ok(reply) if reply.0 == status && !reply.1.is_empty() => return Ok(reply),
+                Ok(reply) if !reply.1.is_empty() => return Ok(reply),
                 Err(HttpTransportErrorKind::ResponseTooLarge) => {
                     return Err("workspace_connection_failed");
                 }
@@ -297,13 +312,13 @@ async fn fetch_result(
 }
 
 impl Admissions {
-    fn consume(&mut self, key: &str, timeout_event: bool) {
-        if let Some(Operation::Completed(_, timeout_event_seen)) = self.operations.get_mut(key) {
-            if !timeout_event || *timeout_event_seen {
-                self.operations.remove(key);
-            } else {
-                *timeout_event_seen = true;
-            }
+    fn reconcile(&mut self, key: &str) {
+        if let Some(Operation::Completed(
+            _,
+            owner @ (TerminalOwner::Public | TerminalOwner::Expired),
+        )) = self.operations.get_mut(key)
+        {
+            *owner = TerminalOwner::Registry;
         }
     }
 
@@ -331,12 +346,25 @@ pub(crate) struct Command {
     deadline: Instant,
     timeout: Duration,
     reply: oneshot::Sender<CommandResult>,
+    admission: Arc<TeamAdmission>,
+}
+
+pub(crate) struct TeamAdmission {
+    pub(crate) business: Option<BusinessToken>,
+    pub(crate) _update_permit: Option<Arc<RequestPermit>>,
 }
 
 enum Operation {
     Queued(Option<Arc<GenerationLease>>, Option<Command>),
     Started(Arc<GenerationLease>, Option<Command>),
-    Completed(Option<(u16, bool)>, bool),
+    Completed(Option<(u16, bool)>, TerminalOwner),
+}
+
+enum TerminalOwner {
+    Public,
+    Expired,
+    TimeoutWritten,
+    Registry,
 }
 
 pub(crate) struct TeamDelivery {
@@ -349,14 +377,30 @@ impl TeamDelivery {
     pub(crate) fn write(
         &self,
         len: usize,
-        send: impl FnOnce() -> std::task::Poll<std::io::Result<usize>>,
-    ) -> std::task::Poll<std::io::Result<usize>> {
+        send: impl FnOnce() -> Poll<std::io::Result<usize>>,
+    ) -> Poll<std::io::Result<usize>> {
         let mut admissions = self.client.admissions();
         let result = send();
-        if matches!(result, std::task::Poll::Ready(Ok(written)) if written == len) {
-            admissions.consume(&self.operation, self.timeout);
+        if matches!(result, Poll::Ready(Err(_))) {
+            admissions.reconcile(&self.operation);
+        }
+        if matches!(result, Poll::Ready(Ok(written)) if written == len)
+            && let Some(Operation::Completed(_, owner)) =
+                admissions.operations.get_mut(&self.operation)
+        {
+            if !self.timeout || matches!(owner, TerminalOwner::Expired) {
+                admissions.operations.remove(&self.operation);
+            } else {
+                *owner = TerminalOwner::TimeoutWritten;
+            }
         }
         result
+    }
+}
+
+impl Drop for TeamDelivery {
+    fn drop(&mut self) {
+        self.client.admissions().reconcile(&self.operation);
     }
 }
 
@@ -453,6 +497,7 @@ async fn forward(
     key: &str,
     body: Option<Vec<u8>>,
     limit: usize,
+    expected: Option<u16>,
 ) -> std::result::Result<(u16, Vec<u8>), HttpTransportError> {
     let (path, _, _) = MANAGEMENT_ROUTES
         .into_iter()
@@ -483,14 +528,20 @@ async fn forward(
         .client
         .open(method, &target, headers, body, false)
         .await?;
-    Ok((response.status(), response.read_limited(limit).await?))
+    let status = response.status();
+    let body = if expected.is_none_or(|expected| status == expected) {
+        response.read_limited(limit).await?
+    } else {
+        Vec::new()
+    };
+    Ok((status, body))
 }
 
 pub(in crate::modules) fn request(
     state: &ServerState,
     active: &ActiveModule,
     path: &str,
-    write: Option<(Value, oneshot::Receiver<()>)>,
+    write: Option<(Value, oneshot::Receiver<()>, &Arc<TeamAdmission>)>,
 ) -> JsonReply {
     let timeout = state.backend.modules.registry.probes.team_forward_timeout();
     let deadline = Instant::now() + timeout;
@@ -498,7 +549,7 @@ pub(in crate::modules) fn request(
     let runtime = &state.backend.transport.runtime;
     let command = path.strip_prefix("/api/team/").expect("Team command path");
     let limit = management_result_limit(command == "backup");
-    let (operation, receipt, route, body) = if let Some((body, disconnected)) = write {
+    let (operation, receipt, route, body) = if let Some((body, disconnected, admission)) = write {
         let selection = if command == "publish"
             && (body["provider"].is_null()
                 || body["provider"] == emp_modules::team_host::NATIVE_SHARE)
@@ -520,6 +571,7 @@ pub(in crate::modules) fn request(
                 deadline,
                 timeout,
                 reply: sender,
+                admission: admission.clone(),
             }),
         ) {
             Ok(operation) => operation,
@@ -555,12 +607,16 @@ pub(in crate::modules) fn request(
         };
         (read, None, route, None)
     };
-    let mut delivery = None;
+    let mut delivery = receipt.as_ref().map(|_| TeamDelivery {
+        client: active.team_client.clone(),
+        operation: operation.key.clone(),
+        timeout: false,
+    });
     let response = runtime.block_on(async {
         let transfer = async {
             tokio::select! {
                 biased;
-                response = forward(state, active, route, &operation.key, body, limit) => response.map_err(|_| "module_unavailable"),
+                response = forward(state, active, route, &operation.key, body, limit, None) => response.map_err(|_| "module_unavailable"),
                 () = client.expire(deadline.into()) => Err("module_unavailable"),
             }
         };
@@ -581,11 +637,9 @@ pub(in crate::modules) fn request(
             response = queued_reply => return response,
         };
         if result.is_ok() || matches!(result, Err("module_timeout" | "workspace_connection_failed")) {
-            delivery = Some(TeamDelivery {
-                client: active.team_client.clone(),
-                operation: operation.key.clone(),
-                timeout: result == Err("module_timeout"),
-            });
+            delivery.as_mut().unwrap().timeout = result == Err("module_timeout");
+        } else {
+            delivery = None;
         }
         result
     });

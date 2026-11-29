@@ -42,7 +42,7 @@ pub(crate) struct HttpReply {
 pub(crate) type JsonReply = HttpReply;
 
 #[derive(Clone)]
-pub(in crate::server) struct EntryWire(pub(in crate::server) Bytes);
+pub(in crate::server) struct EntryWire(pub Bytes, pub Option<Arc<TeamDelivery>>);
 
 #[derive(Clone, Copy)]
 pub(in crate::server) struct BufferedResponse;
@@ -139,9 +139,6 @@ impl HttpReply {
                 builder = builder.header(name.as_ref(), value.as_ref());
             }
         }
-        if let Some(delivery) = self.team_delivery {
-            builder = builder.extension(delivery);
-        }
         builder
             .body(Body::from(self.body))
             .expect("EMP HTTP response")
@@ -197,13 +194,15 @@ pub(super) fn insert_security_headers(headers: &mut axum::http::HeaderMap) {
 pub(super) fn no_response() -> Response {
     let mut response = Response::new(Body::empty());
     response.extensions_mut().insert(BufferedResponse);
-    response.extensions_mut().insert(EntryWire(Bytes::new()));
+    response
+        .extensions_mut()
+        .insert(EntryWire(Bytes::new(), None));
     response
 }
 
 impl IntoResponse for HttpReply {
-    fn into_response(self) -> Response {
-        let wire = EntryWire(Bytes::from(self.encode()));
+    fn into_response(mut self) -> Response {
+        let wire = EntryWire(Bytes::from(self.encode()), self.team_delivery.take());
         let mut response = self.into_http_response();
         response.extensions_mut().insert(wire);
         response

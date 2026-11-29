@@ -7,10 +7,10 @@ use super::{
 };
 use crate::{
     app::ServerState,
-    modules::legacy_url,
+    modules::{legacy_url, team_client::TeamAdmission},
     server::{
         connection::{ConnectionContext, wait_for_team_disconnect},
-        run_blocking,
+        run_blocking_with_business,
         transport::ConnectionIo,
     },
 };
@@ -53,13 +53,21 @@ async fn team_write(
     Extension(socket): Extension<ConnectionIo>,
     JsonBody(write): JsonBody<TeamWrite>,
 ) -> Result<Response, EntryError> {
+    let update_permit = access.permit.clone();
     connection.retain_request_access(access);
     let (_online, disconnected) = tokio::sync::oneshot::channel();
     tokio::select! {
         biased;
-        reply = run_blocking(move || {
-            let _connection = connection;
-            legacy_url(&state).team_write(&write.path, write.body, disconnected)
+        reply = run_blocking_with_business(move |business| {
+            let admission = Arc::new(TeamAdmission {
+                business: business.take(),
+                _update_permit: update_permit,
+            });
+            let reply = legacy_url(&state).team_write(&write.path, write.body, disconnected, &admission);
+            if let Ok(admission) = Arc::try_unwrap(admission) {
+                *business = admission.business;
+            }
+            reply
         }) => {
             reply.map(IntoResponse::into_response).map_err(|_| EntryError::internal())
         }

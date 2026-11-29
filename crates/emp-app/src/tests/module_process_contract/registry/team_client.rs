@@ -830,7 +830,13 @@ fn api3_recovers_empty_and_mismatched_results_under_the_original_id() {
                 Response::new(Body::empty()),
                 Response::builder()
                     .status(503)
-                    .body(Body::from(r#"{"error":"fixture"}"#))
+                    .header(
+                        header::CONTENT_LENGTH,
+                        emp_modules::team_host::management_result_limit(true) + 1,
+                    )
+                    .body(Body::from_stream(futures_util::stream::pending::<
+                        io::Result<Bytes>,
+                    >()))
                     .unwrap(),
             ] {
                 let (key, send) = tokio::time::timeout(budget(), transfers.recv())
@@ -1054,31 +1060,27 @@ fn api3_disconnected_result_releases_its_generation_for_enable() {
         let (proxy, mut transfers) = intercept_results(server).await;
         let worker = active(server);
         let (generation, connection) = (worker.generation, worker.connection.clone());
-        drop(worker);
         let (reply, id) = tokio::join!(post(server, "backup", json!({}), 503), async {
             let (operation_id, _blocked) = tokio::time::timeout(budget(), transfers.recv())
                 .await
                 .unwrap()
                 .unwrap();
             connection.close();
-            let id = OperationId {
+            OperationId {
                 generation,
                 operation_id,
-            };
-            assert_eq!(
-                server
-                    .state
-                    .backend
-                    .modules
-                    .registry
-                    .team_operation_terminal(&id),
-                Some(Some((200, true)))
-            );
-            change_module(server, "team", "enable", 200).await;
-            id
+            }
         });
         assert_eq!(reply["error"]["code"], "module_unavailable");
+        let registry = &server.state.backend.modules.registry;
+        assert_eq!(
+            worker.team_client.terminal(&id.operation_id),
+            Some(Some((200, true)))
+        );
+        drop(worker);
+        change_module(server, "team", "enable", 200).await;
         assert_ne!(active(server).generation, id.generation);
+        assert_eq!(registry.team_operation_terminal(&id), None);
         proxy.abort();
     });
 }
@@ -2001,6 +2003,7 @@ fn api3_management_completes_after_the_public_caller_disconnects() {
         let login = observed(gate).await;
         login.reply.send(Reply::Default).ok().unwrap();
         observed(receipt).await;
+        assert_management_admission_held(server);
         let claim = server.state.backend.modules.registry.claim("team").unwrap();
         let drain = claim.pause().unwrap();
         assert_eq!(drain.wait(std::time::Instant::now()), Err("module_busy"));
@@ -2009,6 +2012,14 @@ fn api3_management_completes_after_the_public_caller_disconnects() {
         observed(writing).await;
         client.set_zero_linger().unwrap();
         drop(client);
+        assert!(
+            server
+                .state
+                .lifecycle
+                .admission
+                .quiesce(0, std::time::Duration::ZERO)
+                .is_none()
+        );
         resume.send(()).unwrap();
         change_module(server, "team", "disable", 200).await;
         assert_committed_receipt(server, root, worker.generation);
@@ -2034,6 +2045,149 @@ fn api3_management_completes_after_the_public_caller_disconnects() {
         assert_ne!(fs::read(profile).unwrap(), original);
         drop(worker);
         change_module(server, "team", "enable", 200).await;
+    });
+}
+
+fn assert_management_admission_held(server: &ServerHandle) {
+    let lifecycle = &server.state.lifecycle;
+    assert!(
+        lifecycle
+            .admission
+            .quiesce(0, std::time::Duration::ZERO)
+            .is_none()
+    );
+    assert!(
+        lifecycle
+            .admission
+            .quiesce_work(0, std::time::Duration::ZERO)
+            .is_none()
+    );
+    assert!(lifecycle.updates().drain_blocked_for_test());
+}
+
+#[test]
+fn api3_management_keeps_global_admission_after_reset_before_vps_reply() {
+    fixture(false, false, async |server, root, workspace, base| {
+        let worker = active(server);
+        let operation = track_command(&worker);
+        let login = workspace.gate("login");
+        let (receipt, finish) = worker.team_client.probes.pause();
+        let client = open_command(
+            server,
+            "login",
+            json!({"base":base,"name":"before-vps","password":"fixture"}),
+        )
+        .await;
+        let login = observed(login).await;
+        let operation = observed(operation).await;
+        let (finished, public_finished) = oneshot::channel();
+        server
+            .state
+            .backend
+            .diagnostics
+            .journal
+            .gate_next_event("http_request_completed", move || finished.send(()).unwrap());
+        client.set_zero_linger().unwrap();
+        drop(client);
+        tokio::time::timeout(
+            budget(),
+            worker.team_client.wait_for_receiver_to_exit(&operation),
+        )
+        .await
+        .unwrap();
+        observed(public_finished).await;
+        assert_management_admission_held(server);
+        login.reply.send(Reply::Default).ok().unwrap();
+        observed(receipt).await;
+        assert_management_admission_held(server);
+        let (logged, completed) = oneshot::channel();
+        server
+            .state
+            .backend
+            .diagnostics
+            .journal
+            .gate_next_event("team_operation_completed", move || logged.send(()).unwrap());
+        finish.send(()).unwrap();
+        observed(completed).await;
+        let state = server.state.clone();
+        tokio::task::spawn_blocking(move || {
+            assert!(state.lifecycle.admission.quiesce(0, budget()).is_some());
+        })
+        .await
+        .unwrap();
+        assert_committed_receipt(server, root, worker.generation);
+    });
+}
+
+#[test]
+fn api3_management_replies_to_a_write_half_closed_client() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fixture(true, false, async |server, _, workspace, _| {
+        let gate = workspace.gate("members");
+        let mut client = open_command(server, "list_members", json!({})).await;
+        let members = observed(gate).await;
+        client.shutdown().await.unwrap();
+        members.reply.send(Reply::Default).ok().unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(budget(), client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        super::assert_status(&response, 200);
+        assert_eq!(json_body(&response)["members"], json!([]));
+    });
+}
+
+#[test]
+fn api3_terminal_can_only_be_reconciled_after_a_failed_public_write() {
+    with_result_acks(async |server, workspace, mut acks| {
+        let (proxy, mut transfers) = intercept_results(server).await;
+        let worker = active(server);
+        let (writing, resume) = server
+            .state
+            .lifecycle
+            .test_hooks
+            .pause_response_write("/api/team/backup", b"HTTP/1.1 200 OK");
+        let gate = workspace.gate("backup");
+        let client = open_command(server, "backup", json!({})).await;
+        complete_backup(gate).await;
+        let (operation_id, send) = tokio::time::timeout(budget(), transfers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let id = OperationId {
+            generation: worker.generation,
+            operation_id,
+        };
+        let registry = &server.state.backend.modules.registry;
+        assert_eq!(registry.team_operation_terminal(&id), None);
+        send.send(Response::new(Body::from(r#"{"backup":"fixture"}"#)))
+            .ok()
+            .unwrap();
+        observed(writing).await;
+        assert_eq!(
+            result_ack(&mut acks, &id).await.get("result"),
+            Some(&Value::Null)
+        );
+        assert_eq!(registry.team_operation_terminal(&id), None);
+        let (finished, public_finished) = oneshot::channel();
+        server
+            .state
+            .backend
+            .diagnostics
+            .journal
+            .gate_next_event("http_request_completed", move || finished.send(()).unwrap());
+        client.set_zero_linger().unwrap();
+        drop(client);
+        resume.send(()).unwrap();
+        observed(public_finished).await;
+        assert_eq!(
+            registry.team_operation_terminal(&id),
+            Some(Some((200, true)))
+        );
+        assert_eq!(registry.team_operation_terminal(&id), None);
+        proxy.abort();
     });
 }
 
@@ -2118,8 +2272,8 @@ fn api3_generation_disconnect_marks_a_committed_command_unconfirmed() {
             operation_id: operation,
         };
         assert_eq!(registry.team_operation_terminal(&id), Some(None));
-        change_module(server, "team", "enable", 200).await;
         assert_eq!(registry.team_operation_terminal(&id), None);
+        change_module(server, "team", "enable", 200).await;
         assert_eq!(fs::read(&profile).unwrap(), committed);
         assert_eq!(
             workspace

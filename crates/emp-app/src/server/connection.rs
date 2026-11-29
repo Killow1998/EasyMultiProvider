@@ -23,7 +23,6 @@ use crate::{
     modules::{
         callbacks::{AdmittedOperation, OperationRef},
         identity::CallLease,
-        team_client::TeamDelivery,
     },
     services::{
         connection_admission::{BusinessToken, ConnectionSlot},
@@ -46,10 +45,9 @@ use std::{
     net::{SocketAddr, TcpStream},
     pin::Pin,
     sync::{Arc, Mutex, OnceLock},
-    task::{Context, Poll},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest},
     sync::{OwnedSemaphorePermit, oneshot, watch},
     task::JoinSet,
     time::{Duration, Instant},
@@ -68,44 +66,10 @@ struct HttpRequestContext {
     team_socket: Option<ConnectionIo>,
 }
 
-struct ReplyIo<I>(I, Option<Arc<OnceLock<Arc<TeamDelivery>>>>);
-
-impl<I: AsyncRead + Unpin> AsyncRead for ReplyIo<I> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
-    }
-}
-
-impl<I: AsyncWrite + Unpin> AsyncWrite for ReplyIo<I> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let Self(io, delivery) = self.get_mut();
-        let send = || Pin::new(io).poll_write(cx, buf);
-        match delivery.as_ref().and_then(|delivery| delivery.get()) {
-            Some(delivery) => delivery.write(buf.len(), send),
-            None => send(),
-        }
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-}
-
 pub(super) async fn wait_for_team_disconnect(mut io: ConnectionIo) {
-    if io.read(&mut [0]).await.is_ok() {
-        pending().await
+    let mut probe = tokio::time::interval(Duration::from_millis(50));
+    while io.write(&[]).await.is_ok() {
+        probe.tick().await;
     }
 }
 
@@ -654,8 +618,7 @@ async fn drive_connection(
     let encoded_reply = Arc::new(OnceLock::new());
     let team = http_context
         .as_ref()
-        .and_then(|request| request.team_socket.as_ref())
-        .map(|socket| (socket, Arc::new(OnceLock::new())));
+        .and_then(|request| request.team_socket.as_ref());
     let unbuffered_status = OnceLock::new();
     let raw_request = raw.request();
     let (transport_target, routing_uri) = if http_context.is_some() {
@@ -673,7 +636,6 @@ async fn drive_connection(
         let raw = raw.clone();
         let context = context.clone();
         let encoded_reply = &encoded_reply;
-        let team = team.as_ref();
         let unbuffered_status = &unbuffered_status;
         let business = &business;
         let inference = inference.as_ref();
@@ -682,8 +644,8 @@ async fn drive_connection(
             request.extensions_mut().insert(ConnectInfo(peer));
             request.extensions_mut().insert(raw.clone());
             request.extensions_mut().insert(context.clone());
-            if let Some((socket, _)) = team {
-                request.extensions_mut().insert((*socket).clone());
+            if let Some(socket) = team {
+                request.extensions_mut().insert(socket.clone());
             }
             if let Some(delegation) = admitted_callback {
                 request.extensions_mut().insert(delegation.clone());
@@ -711,11 +673,6 @@ async fn drive_connection(
                 })
                 .await?;
             let flushed = response.extensions_mut().remove::<Flushed>();
-            if let Some((_, reply)) = team
-                && let Some(delivery) = response.extensions_mut().remove::<Arc<TeamDelivery>>()
-            {
-                let _ = reply.set(delivery);
-            }
             let local_upgrade = {
                 let mut upgrade = context.0.upgrade.lock().expect("upgrade registration");
                 if let Some(upgrade) = upgrade.as_mut() {
@@ -735,12 +692,7 @@ async fn drive_connection(
             if module_runtime && response.extensions().get::<EntryWire>().is_none() {
                 let _ = unbuffered_status.set(response.status().as_u16());
             }
-            let _ = encoded_reply.set(
-                response
-                    .extensions()
-                    .get::<EntryWire>()
-                    .map(|wire| wire.0.clone()),
-            );
+            let _ = encoded_reply.set(response.extensions_mut().remove::<EntryWire>());
             if response.status().is_success() || local_upgrade {
                 raw.allow_body();
             }
@@ -771,7 +723,7 @@ async fn drive_connection(
             .auto_date_header(false)
             .serve_connection(
                 TokioIo::new(head.replay(
-                    ReplyIo(io, team.as_ref().map(|(_, reply)| reply.clone())),
+                    io,
                     transport_target,
                     Arc::clone(&encoded_reply),
                     mode,
@@ -883,7 +835,7 @@ async fn drive_connection(
                 }
                 Some(BufferedReceipt::Closed) => observation.response_finished(&[], Ok(())),
                 None => {
-                    if let Some(Some(wire)) = encoded_reply.get()
+                    if let Some(Some(EntryWire(wire, _))) = encoded_reply.get()
                         && (inference.is_none() || !wire.is_empty())
                     {
                         observation.response_finished(wire, result);
@@ -916,6 +868,91 @@ async fn drive_connection(
 
 #[cfg(test)]
 mod tests {
+    use super::{ConnectionIo, wait_for_team_disconnect};
+    use crate::server::tests::poll_once;
+    use emp_test_support::test_timeout;
+    use std::{net::Ipv4Addr, pin::pin, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+        time::timeout,
+    };
+
+    const NEXT_REQUEST: &[u8] = b"GET /api/team/status HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    async fn connect() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (client, server)
+    }
+
+    async fn pipeline() -> (TcpStream, TcpStream) {
+        let (mut client, mut server) = connect().await;
+        let first =
+            b"POST /api/team/logout HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
+        client.write_all(first).await.unwrap();
+        let mut received = [0; 256];
+        server
+            .read_exact(&mut received[..first.len()])
+            .await
+            .unwrap();
+        assert_eq!(&received[..first.len()], first);
+        client.write_all(NEXT_REQUEST).await.unwrap();
+        assert_eq!(server.peek(&mut [0]).await.unwrap(), 1);
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn team_disconnect_probe_allows_a_peer_to_close_its_write_half() {
+        let (mut client, server) = connect().await;
+        client.shutdown().await.unwrap();
+        assert_eq!(server.peek(&mut [0]).await.unwrap(), 0);
+        let mut disconnect = pin!(wait_for_team_disconnect(ConnectionIo::new(server)));
+        assert!(poll_once(disconnect.as_mut()).await.is_pending());
+    }
+
+    #[tokio::test]
+    async fn team_disconnect_probe_preserves_the_next_pipelined_request() {
+        let (mut client, server) = pipeline().await;
+        let mut io = ConnectionIo::new(server);
+        let mut disconnect = pin!(wait_for_team_disconnect(io.clone()));
+        assert!(poll_once(disconnect.as_mut()).await.is_pending());
+        client.shutdown().await.unwrap();
+        let mut bytes = Vec::new();
+        timeout(
+            test_timeout(Duration::from_secs(5)).duration(),
+            io.read_to_end(&mut bytes),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(bytes, NEXT_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn team_disconnect_probe_notifies_when_a_reset_follows_pipelined_bytes() {
+        let (client, server) = pipeline().await;
+        let mut disconnect = pin!(wait_for_team_disconnect(ConnectionIo::new(server)));
+        assert!(poll_once(disconnect.as_mut()).await.is_pending());
+        client.set_zero_linger().unwrap();
+        drop(client);
+        let (online, disconnected) = oneshot::channel::<()>();
+        let notify = async {
+            disconnect.await;
+            drop(online);
+        };
+        let (_, result) = timeout(test_timeout(Duration::from_secs(5)).duration(), async {
+            tokio::join!(notify, disconnected)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+    }
+
     #[cfg(unix)]
     impl super::super::ServerHooks {
         pub(crate) fn observe_team_reply(

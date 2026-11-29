@@ -57,9 +57,15 @@ impl LegacyUrl<'_> {
         path: &str,
         body: Value,
         disconnected: tokio::sync::oneshot::Receiver<()>,
+        admission: &std::sync::Arc<team_client::TeamAdmission>,
     ) -> JsonReply {
         if let Some(active) = team_client::active(self.0) {
-            return team_client::request(self.0, &active, path, Some((body, disconnected)));
+            return team_client::request(
+                self.0,
+                &active,
+                path,
+                Some((body, disconnected, admission)),
+            );
         }
         match self.require(Module::Team) {
             Ok(worker) => legacy_policy(self.0).legacy_team_command(path, body, &worker),
