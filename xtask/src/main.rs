@@ -40,8 +40,30 @@ commands:
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match dispatch(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+                let escaped = error
+                    .replace('%', "%25")
+                    .replace('\r', "%0D")
+                    .replace('\n', "%0A");
+                eprintln!("::error title=xtask failed::{escaped}");
+            }
+            eprintln!("xtask: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn dispatch(args: &[String]) -> Result {
+    let command = args.first().map(String::as_str);
     let rest = args.get(1..).unwrap_or_default();
-    let result = match args.first().map(String::as_str) {
+    #[cfg(unix)]
+    if matches!(command, Some("package" | "package-module" | "module-e2e")) {
+        package::install_interrupt_handler().map_err(|error| error.to_string())?;
+    }
+    match command {
         Some("check") => check::run(rest),
         Some("ci") => ci::run(rest),
         Some("package") => package::run(rest),
@@ -55,20 +77,6 @@ fn main() -> ExitCode {
         Some("validate-release") => release::validate_command(rest),
         Some("release-notes") => release::notes_command(rest),
         _ => Err(USAGE.to_owned()),
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
-                let escaped = error
-                    .replace('%', "%25")
-                    .replace('\r', "%0D")
-                    .replace('\n', "%0A");
-                eprintln!("::error title=xtask failed::{escaped}");
-            }
-            eprintln!("xtask: {error}");
-            ExitCode::FAILURE
-        }
     }
 }
 

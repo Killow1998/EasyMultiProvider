@@ -22,6 +22,9 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const RUST_TOOLCHAIN: &str = "1.93.1";
@@ -412,6 +415,38 @@ fn probe_rust_api3(module: Module, crate_root: &Path, command: Command, binary: 
     })
 }
 
+#[cfg(unix)]
+static ACTIVE_PROBE: OnceLock<Mutex<Option<OwnedProcessTree>>> = OnceLock::new();
+
+#[cfg(unix)]
+pub(crate) fn install_interrupt_handler() -> io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    let mut interrupt = {
+        let _entered = runtime.enter();
+        signal(SignalKind::interrupt())?
+    };
+    let active = ACTIVE_PROBE.get_or_init(Mutex::default);
+    std::thread::Builder::new().spawn(move || {
+        runtime.block_on(interrupt.recv());
+        let mut active = active.lock().unwrap();
+        drop(active.take());
+        std::process::exit(130);
+    })?;
+    Ok(())
+}
+
+struct ProbeProcess<'a>(&'a Mutex<Option<OwnedProcessTree>>);
+
+impl Drop for ProbeProcess<'_> {
+    fn drop(&mut self) {
+        drop(self.0.lock().unwrap().take());
+    }
+}
+
 fn probe_api3(
     mut command: Command,
     executable: &Path,
@@ -420,16 +455,31 @@ fn probe_api3(
 ) -> Result {
     let error = |error: &dyn std::fmt::Display| format!("{}: {error}", executable.display());
     let state = crate::temporary_directory("emp-api3-package-")?;
-    let mut child = OwnedProcessTree::spawn(
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()),
-        #[cfg(windows)]
-        0,
-    )
-    .map_err(|cause| error(&cause))?;
+    let local = Mutex::default();
+    #[cfg(unix)]
+    let active = ACTIVE_PROBE.get().unwrap_or(&local);
+    #[cfg(not(unix))]
+    let active = &local;
+    let child = ProbeProcess(active);
+    let (input, output) = {
+        let mut active = active.lock().unwrap();
+        let process = active.insert(
+            OwnedProcessTree::spawn(
+                command.stdin(Stdio::piped()).stdout(Stdio::piped()),
+                #[cfg(windows)]
+                0,
+            )
+            .map_err(|cause| error(&cause))?,
+        );
+        (
+            process.take_stdin().unwrap(),
+            process.take_stdout().unwrap(),
+        )
+    };
     let peer = Peer::connect(
         Side::Host,
-        BufReader::new(child.take_stdout().unwrap()),
-        child.take_stdin().unwrap(),
+        BufReader::new(output),
+        input,
         Handlers::default(),
     )
     .map_err(|cause| error(&cause))?;
@@ -477,17 +527,21 @@ fn probe_api3(
         .map_err(|cause| error(&cause))?;
     }
     handle.close_output();
-    wait_for_api3_shutdown(child, peer, Instant::now() + Duration::from_secs(5))
-        .map_err(|cause| error(&cause))
+    wait_for_api3_shutdown(
+        || child.0.lock().unwrap().as_mut().unwrap().try_exit_success(),
+        peer,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .map_err(|cause| error(&cause))
 }
 
 fn wait_for_api3_shutdown(
-    mut child: OwnedProcessTree,
+    mut observe_exit: impl FnMut() -> io::Result<Option<bool>>,
     peer: Peer,
     deadline: Instant,
 ) -> io::Result<()> {
     let success = loop {
-        if let Some(success) = child.try_exit_success()? {
+        if let Some(success) = observe_exit()? {
             break success;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1384,7 +1438,11 @@ while header := source.readline():
             let observation = Observation::spawn(move |probe| {
                 probe.observe(|_| {
                     peer.handle().close_output();
-                    wait_for_api3_shutdown(child, peer, Instant::now() + probe_timeout)
+                    wait_for_api3_shutdown(
+                        move || child.try_exit_success(),
+                        peer,
+                        Instant::now() + probe_timeout,
+                    )
                 });
             });
             let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
@@ -1398,71 +1456,266 @@ while header := source.readline():
     }
 
     #[cfg(unix)]
-    #[test]
-    fn api3_probe_reaps_the_descendant_holding_stdout_after_the_launcher_exits() {
-        use emp_test_support::{Deadline, accept_blocking, test_timeout};
-        use std::{io::BufRead, os::fd::OwnedFd};
+    mod unix_probe {
+        use super::*;
+        use emp_test_support::{
+            Deadline, DeadlineIo, Observation, OwnedChild, accept_blocking, test_timeout,
+        };
+        use rustix::{
+            io::Errno,
+            process::{
+                Pid, Signal, WaitId, WaitIdOptions, getpgid, getppid, kill_process_group, setpgid,
+                test_kill_process, waitid,
+            },
+        };
+        use std::{
+            io::BufRead,
+            os::{
+                fd::OwnedFd,
+                unix::process::{CommandExt, ExitStatusExt},
+            },
+        };
 
-        let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
-        let events = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mut reports =
-            BufReader::new(deadline.io(deadline.connect(events.local_addr().unwrap()).unwrap()));
-        let (report, _) = accept_blocking(&events).unwrap();
-        let (mut output, sink) = io::pipe().unwrap();
-        let mut child = OwnedProcessTree::spawn(
-            Command::new("python3")
+        const FIXTURE_MODE: &str = "EMP_TEST_PACKAGE_PROBE";
+        const FIXTURE_GROUP: &str = "EMP_TEST_PACKAGE_PROBE_GROUP";
+        const FIXTURE_OUTPUT: &str = "EMP_TEST_PACKAGE_PROBE_OUTPUT";
+
+        fn fixture_command(mode: &str) -> Command {
+            let mut command = Command::new("/bin/sh");
+            let redirect = if matches!(mode, "descendant" | "interrupt-child") {
+                "exec 0<&2 3>&1 1>/dev/null; exec \"$@\""
+            } else {
+                "exec 3>&1 1>/dev/null; exec \"$@\""
+            };
+            command
+                .args(["-c", redirect, "fixture"])
+                .arg(std::env::current_exe().unwrap())
                 .args([
-                    "-B",
-                    "-c",
-                    r#"
-import os, signal, sys
-if os.fork():
-    sys.stdin.buffer.read()
-    os._exit(0)
-descendant = os.fork()
-if descendant == 0:
-    os.read(2, 1)
-    os._exit(0)
-os.setpgid(0, 0)
-os.close(1)
-print(descendant, file=sys.stderr, flush=True)
-reaped, status = os.waitpid(descendant, 0)
-assert os.waitstatus_to_exitcode(status) == -signal.SIGKILL
-print(reaped, file=sys.stderr, flush=True)
-"#,
+                    "--exact",
+                    "package::tests::unix_probe::subprocess_fixture",
+                    "--nocapture",
                 ])
-                .stdin(Stdio::piped())
-                .stdout(sink)
-                .stderr(OwnedFd::from(report)),
-        )
-        .unwrap();
-        let peer = Peer::connect(
-            Side::Host,
-            BufReader::new(output.try_clone().unwrap()),
-            child.take_stdin().unwrap(),
-            Handlers::default(),
-        )
-        .unwrap();
-        let mut ready = String::new();
-        reports.read_line(&mut ready).unwrap();
-        assert!(ready.trim().parse::<u32>().unwrap() > 0);
+                .env(FIXTURE_MODE, mode);
+            command
+        }
 
-        peer.handle().close_output();
-        let probe_timeout = test_timeout(Duration::from_millis(500)).duration();
-        let error =
-            wait_for_api3_shutdown(child, peer, Instant::now() + probe_timeout).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(
-            error.to_string().contains("package stdout did not close"),
-            "{error}"
-        );
+        #[test]
+        fn subprocess_fixture() {
+            let Ok(mode) = std::env::var(FIXTURE_MODE) else {
+                return;
+            };
+            if mode == "interrupt-probe" {
+                install_interrupt_handler().unwrap();
+                probe_api3(
+                    fixture_command("interrupt-child"),
+                    Path::new("interrupt-fixture"),
+                    false,
+                    |_| unreachable!(),
+                )
+                .unwrap();
+                return;
+            }
+            if mode == "move" {
+                setpgid(None, Some(getpgid(getppid()).unwrap())).unwrap();
+            }
+            if mode == "launcher" {
+                let reaper = fixture_command("reaper")
+                    .process_group(0)
+                    .env(FIXTURE_GROUP, std::process::id().to_string())
+                    .stdin(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                drop(reaper);
+            }
+            if mode == "reaper" {
+                let group = std::env::var(FIXTURE_GROUP).unwrap().parse().unwrap();
+                let address = std::env::var(FIXTURE_OUTPUT).unwrap().parse().unwrap();
+                let output = fixture_deadline().connect(address).unwrap();
+                let mut descendant = fixture_command("descendant")
+                    .process_group(group)
+                    .stdout(OwnedFd::from(output))
+                    .spawn()
+                    .unwrap();
+                let status = descendant.wait().unwrap();
+                eprintln!(
+                    "{} {}",
+                    descendant.id(),
+                    status.signal().unwrap_or_default()
+                );
+                return;
+            }
+            if mode != "launcher" {
+                eprintln!("{}", std::process::id());
+            }
+            io::copy(&mut io::stdin().lock(), &mut io::sink()).unwrap();
+        }
 
-        let mut reaped = String::new();
-        reports
-            .read_line(&mut reaped)
-            .expect("descendant was not killed and reaped");
-        assert_eq!(reaped, ready);
-        assert_eq!(output.read(&mut [0]).unwrap(), 0);
+        fn fixture_deadline() -> Deadline {
+            Deadline::after(test_timeout(Duration::from_secs(5)))
+        }
+
+        fn fixture_reports() -> (BufReader<DeadlineIo<TcpStream>>, TcpStream) {
+            let events = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let deadline = fixture_deadline();
+            let reader = deadline.connect(events.local_addr().unwrap()).unwrap();
+            let (writer, _) = accept_blocking(&events).unwrap();
+            (BufReader::new(deadline.io(reader)), writer)
+        }
+
+        fn read_report(reports: &mut BufReader<DeadlineIo<TcpStream>>, stage: &str) -> String {
+            reports.get_mut().set_deadline(&fixture_deadline());
+            let mut line = String::new();
+            reports
+                .read_line(&mut line)
+                .unwrap_or_else(|error| panic!("{stage}: {error}"));
+            assert!(!line.is_empty(), "{stage}: fixture report stream closed");
+            line
+        }
+
+        fn ready_pid(reports: &mut BufReader<DeadlineIo<TcpStream>>, stage: &str) -> Pid {
+            let line = read_report(reports, stage);
+            let pid = line
+                .trim()
+                .parse::<i32>()
+                .unwrap_or_else(|_| panic!("{stage}: {line:?}"));
+            assert!(pid > 0, "{stage}: invalid PID {pid}");
+            Pid::from_raw(pid).unwrap()
+        }
+
+        fn observe_shutdown(
+            mut child: OwnedProcessTree,
+            peer: Peer,
+        ) -> Observation<io::Result<()>> {
+            Observation::spawn(move |probe| {
+                probe.observe(|_| {
+                    peer.handle().close_output();
+                    let timeout = test_timeout(Duration::from_millis(500)).duration();
+                    wait_for_api3_shutdown(
+                        move || child.try_exit_success(),
+                        peer,
+                        Instant::now() + timeout,
+                    )
+                });
+            })
+        }
+
+        #[test]
+        fn api3_probe_reaps_the_descendant_holding_stdout_after_the_launcher_exits() {
+            let (mut reports, report) = fixture_reports();
+            let stdout = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mut launcher = OwnedProcessTree::spawn(
+                fixture_command("launcher")
+                    .env(FIXTURE_OUTPUT, stdout.local_addr().unwrap().to_string())
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(OwnedFd::from(report)),
+            )
+            .unwrap();
+            let pid = ready_pid(&mut reports, "descendant PID readiness");
+            let (output, _) = accept_blocking(&stdout).unwrap();
+            let peer = Peer::connect(
+                Side::Host,
+                BufReader::new(output.try_clone().unwrap()),
+                launcher.take_stdin().unwrap(),
+                Handlers::default(),
+            )
+            .unwrap();
+            let shutdown = observe_shutdown(launcher, peer);
+            let mut reports = reports;
+
+            let error = shutdown
+                .begin(fixture_deadline(), "probe return after stdout timeout")
+                .wait()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                error.to_string().contains("package stdout did not close"),
+                "{error}"
+            );
+
+            assert_eq!(
+                read_report(&mut reports, "descendant SIGKILL status").trim(),
+                format!("{} {}", pid.as_raw_pid(), Signal::KILL.as_raw())
+            );
+            assert_eq!(
+                fixture_deadline()
+                    .io(output)
+                    .read(&mut [0])
+                    .expect("stdout EOF after descendant reaping"),
+                0
+            );
+        }
+
+        #[test]
+        fn api3_probe_times_out_and_reaps_the_launcher_that_changed_groups() {
+            let (mut reports, report) = fixture_reports();
+            let (control, release) = io::pipe().unwrap();
+            let (unused_input, input) = io::pipe().unwrap();
+            let mut launcher = OwnedProcessTree::spawn(
+                fixture_command("move")
+                    .stdin(control)
+                    .stdout(Stdio::piped())
+                    .stderr(OwnedFd::from(report)),
+            )
+            .unwrap();
+            let pid = ready_pid(&mut reports, "launcher PID readiness after changing groups");
+            assert_eq!(getpgid(Some(pid)).unwrap(), getpgid(None).unwrap());
+            let peer = Peer::connect(
+                Side::Host,
+                BufReader::new(launcher.take_stdout().unwrap()),
+                input,
+                Handlers::default(),
+            )
+            .unwrap();
+            let shutdown = observe_shutdown(launcher, peer);
+            let result = shutdown
+                .begin(
+                    fixture_deadline(),
+                    "probe return after process exit timeout",
+                )
+                .wait();
+            drop(release);
+            drop(unused_input);
+            let error = result.unwrap().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                error.to_string().contains("package did not exit"),
+                "{error}"
+            );
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "验证探针已回收测试夹具的直接子进程"
+            )]
+            let observed = waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            );
+            assert!(matches!(observed, Err(Errno::CHILD)));
+        }
+
+        #[test]
+        fn interrupt_reaps_the_active_package_probe_before_exiting() {
+            let (mut reports, report) = fixture_reports();
+            let state = emp_test_support::fixture_dir().unwrap();
+            let mut command = fixture_command("interrupt-probe");
+            command
+                .env("TMPDIR", state.path())
+                .stderr(OwnedFd::from(report));
+            let mut package = OwnedChild::spawn(command).unwrap();
+            let pid = ready_pid(&mut reports, "active probe PID readiness before SIGINT");
+            kill_process_group(
+                Pid::from_raw(package.id().try_into().unwrap()).unwrap(),
+                Signal::INT,
+            )
+            .unwrap();
+            let status = package
+                .wait_until(fixture_deadline())
+                .expect("package exit after SIGINT")
+                .status;
+            assert_eq!(status.code(), Some(130));
+            assert_eq!(test_kill_process(pid), Err(Errno::SRCH));
+        }
     }
 
     #[cfg(unix)]

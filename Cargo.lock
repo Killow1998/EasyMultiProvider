@@ -4463,12 +4463,14 @@ dependencies = [
  "quote",
  "regex",
  "ring",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "syn 2.0.119",
  "tar",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

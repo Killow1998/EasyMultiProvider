@@ -114,7 +114,10 @@ impl ProcessTree {
 
     fn try_exit_success(&self, child: &mut Child) -> io::Result<Option<bool>> {
         #[cfg(unix)]
-        return self.observed_exit_success(child, self.observe_exit(WaitIdOptions::NOHANG));
+        return self
+            .observe_exit(WaitIdOptions::NOHANG)
+            .map(|status| status.map(|status| status.exit_status() == Some(0)))
+            .map_err(|error| self.handle_observation_error(child, error));
         #[cfg(windows)]
         return child
             .try_wait()
@@ -122,18 +125,10 @@ impl ProcessTree {
     }
 
     #[cfg(unix)]
-    fn observed_exit_success(
-        &self,
-        child: &mut Child,
-        observed: rustix::io::Result<Option<WaitIdStatus>>,
-    ) -> io::Result<Option<bool>> {
-        observed
-            .map(|status| status.map(|status| status.exit_status() == Some(0)))
-            .map_err(|error| self.handle_observation_error(child, error))
-    }
-
-    #[cfg(unix)]
     fn observe_exit(&self, options: WaitIdOptions) -> rustix::io::Result<Option<WaitIdStatus>> {
+        if let Some(error) = Self::take_observation_error() {
+            return Err(error);
+        }
         let options = options | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
         loop {
             #[expect(
@@ -146,6 +141,11 @@ impl ProcessTree {
                 result => return result,
             }
         }
+    }
+
+    #[cfg(all(unix, not(test)))]
+    fn take_observation_error() -> Option<Errno> {
+        None
     }
 
     pub fn wait(&self, child: &mut Child) -> io::Result<ExitStatus> {
@@ -171,15 +171,6 @@ impl ProcessTree {
                 _ => Err(io::Error::last_os_error()),
             }
         };
-        self.finish_wait(child, stop_group, observed)
-    }
-
-    fn finish_wait(
-        &self,
-        child: &mut Child,
-        stop_group: impl FnOnce(),
-        observed: io::Result<()>,
-    ) -> io::Result<ExitStatus> {
         #[cfg(unix)]
         if observed
             .as_ref()
@@ -206,6 +197,8 @@ impl ProcessTree {
 
     fn terminate_and_reap(&self, child: &mut Child) -> io::Result<ExitStatus> {
         self.request_group_stop();
+        #[cfg(unix)]
+        let _ = child.kill();
         child.wait()
     }
 

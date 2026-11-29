@@ -4,9 +4,20 @@ use rustix::{
     process::{Pid, Signal, WaitId, WaitIdOptions, waitid},
 };
 use std::{
+    cell::Cell,
     os::unix::process::ExitStatusExt,
     process::{Child, Command, Stdio},
 };
+
+thread_local! {
+    static OBSERVATION_ERROR: Cell<Option<Errno>> = const { Cell::new(None) };
+}
+
+impl ProcessTree {
+    pub(super) fn take_observation_error() -> Option<Errno> {
+        OBSERVATION_ERROR.take()
+    }
+}
 
 fn child_waiting_for_input() -> (Child, ProcessTree) {
     let mut command = Command::new("cat");
@@ -20,13 +31,8 @@ fn child_waiting_for_input() -> (Child, ProcessTree) {
 #[test]
 fn observation_echild_disables_process_tree_signals() {
     let (mut child, tree) = child_waiting_for_input();
-    let error = tree
-        .finish_wait(
-            &mut child,
-            || tree.request_group_stop(),
-            Err(Errno::CHILD.into()),
-        )
-        .unwrap_err();
+    OBSERVATION_ERROR.set(Some(Errno::CHILD));
+    let error = tree.wait(&mut child).unwrap_err();
     let stopped = tree.is_stopped();
     tree.request_stop();
     tree.request_graceful_stop();
@@ -40,9 +46,8 @@ fn observation_echild_disables_process_tree_signals() {
 fn observation_failure_kills_and_reaps_the_child_before_returning_the_original_error() {
     let (mut child, tree) = child_waiting_for_input();
     let leader = Pid::from_child(&child);
-    let error = tree
-        .observed_exit_success(&mut child, Err(Errno::PERM))
-        .unwrap_err();
+    OBSERVATION_ERROR.set(Some(Errno::PERM));
+    let error = tree.has_exited(&mut child).unwrap_err();
     #[expect(
         clippy::disallowed_methods,
         reason = "验证 ProcessTree 已回收指定的测试子进程"
