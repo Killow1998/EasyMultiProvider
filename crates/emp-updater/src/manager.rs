@@ -11,9 +11,7 @@ mod tests;
 use super::download::download_package;
 use super::extract::extract_candidate;
 use super::process::{created, spawn};
-use super::release::{
-    Asset, CoreRelease, MAX_RELEASE_BYTES, UpdateEndpoints, current_asset_name, latest_asset,
-};
+use super::release::{Asset, MAX_RELEASE_BYTES, UpdateEndpoints, current_asset_name, latest_asset};
 use super::worker::{ModulePreparation, installation_target};
 use super::{Result, UpdateError};
 use reqwest::Url;
@@ -71,7 +69,7 @@ struct Inner {
 }
 
 type UpdateObserver = dyn Fn(&str, &serde_json::Value) + Send + Sync;
-type PrepareModules = dyn Fn(&UpdateManager, &CoreRelease) -> Result<PreparedModules> + Send + Sync;
+type PrepareModules = dyn Fn(&UpdateManager, &str) -> Result<PreparedModules> + Send + Sync;
 type ModuleHandoff = dyn FnOnce(&dyn Fn() -> Result<()>) -> Result<()>;
 
 pub struct PreparedModules {
@@ -114,7 +112,7 @@ impl UpdateHooks {
 
     pub fn with_module_preparation<F>(mut self, prepare: F) -> Self
     where
-        F: Fn(&UpdateManager, &CoreRelease) -> Result<PreparedModules> + Send + Sync + 'static,
+        F: Fn(&UpdateManager, &str) -> Result<PreparedModules> + Send + Sync + 'static,
     {
         self.prepare_modules = Some(Arc::new(prepare));
         self

@@ -211,15 +211,16 @@ impl Packages {
         |asset| {
             asset.host_api.accepts(HOST_API_V3)
                 && check_required_capabilities(&asset.id, &asset.capabilities).is_ok()
-                && !self
-                    .rejected_v3
-                    .lock()
-                    .unwrap()
-                    .get(asset.id.as_str())
-                    .is_some_and(|revisions| {
-                        revisions.contains(&(asset.module_version.clone(), asset.sha256.clone()))
-                    })
+                && !self.is_rejected_v3(&asset.id, &asset.module_version, &asset.sha256)
         }
+    }
+
+    pub(super) fn is_rejected_v3(&self, id: &str, version: &str, digest: &str) -> bool {
+        self.rejected_v3
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|revisions| revisions.contains(&(version.into(), digest.into())))
     }
 
     pub(super) fn v3_state_dir(&self, id: &str) -> Result<PathBuf, &'static str> {

@@ -97,8 +97,23 @@ impl UpdateState {
                 .with_observer(move |event, fields| {
                     diagnostics.journal.event("info", event, fields)
                 })
-                .with_module_preparation(move |updater, release| {
-                    modules.prepare_update(updater, release)
+                .with_module_preparation(move |updater, version| {
+                    let release = updater.core_release(version).map_err(|error| {
+                        let ids = modules
+                            .registry
+                            .installs()
+                            .iter()
+                            .filter_map(|(module, install)| install.enabled.then_some(module.id()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let reason = if ids.is_empty() {
+                            error.to_string()
+                        } else {
+                            format!("{ids}: {error}")
+                        };
+                        updater.module_preparation_error(&reason)
+                    })?;
+                    modules.prepare_update(updater, &release)
                 }),
         )
         .expect("release update client configuration is valid");

@@ -1,12 +1,19 @@
 use super::*;
 use crate::release::{
-    Compatibility, MODULE_COMPAT, ModuleCompatibility, ModuleDownload, ModuleOffer, ModuleQuery,
-    ModuleRelease, Release, api3_asset, api3_channel, compatible_asset, module_assets,
+    Compatibility, CoreRelease, MODULE_COMPAT, ModuleCompatibility, ModuleDownload, ModuleOffer,
+    ModuleQuery, ModuleRelease, Release, api3_asset, api3_channel, compatible_asset, module_assets,
     module_version, select_asset,
 };
 use crate::worker::{MAX_PLAN_BYTES, Plan, ProcessIdentity};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
+
+#[derive(Clone, Copy)]
+enum ReleaseRead {
+    CorePreflight,
+    ModuleTag,
+    ModuleManifest,
+}
 
 impl UpdateManager {
     pub fn download_module<T: DeserializeOwned>(
@@ -212,7 +219,7 @@ impl UpdateManager {
                         return Ok(true);
                     }
                     Ok(self
-                        .compatibility_bytes(&manifest)?
+                        .compatibility_bytes(&manifest, ReleaseRead::ModuleManifest)?
                         .and_then(|bytes| compatible_asset(&bytes, release))
                         .is_some_and(|asset| compatible(index, &asset)))
                 },
@@ -229,81 +236,142 @@ impl UpdateManager {
         Ok(best)
     }
 
-    fn compatibility_bytes(&self, asset: &Asset) -> Result<Option<Vec<u8>>> {
+    fn compatibility_bytes(&self, asset: &Asset, read: ReleaseRead) -> Result<Option<Vec<u8>>> {
         if asset.size > MAX_RELEASE_BYTES as u64 {
             return Ok(None);
         }
-        let response = self.get(
-            &asset.url,
-            "application/octet-stream",
-            Duration::from_secs(25),
-            "check_failed",
-            None,
-        )?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+        let Some(bytes) =
+            self.release_bytes(&asset.url, "application/octet-stream", asset.size, read)?
+        else {
             return Ok(None);
-        }
-        if !response.status().is_success() {
-            return Err(UpdateError("check_failed"));
-        }
-        let mut bytes = Vec::new();
-        response
-            .take(asset.size + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| UpdateError("check_failed"))?;
+        };
         Ok((bytes.len() as u64 == asset.size
             && format!("{:x}", Sha256::digest(&bytes)) == asset.digest)
             .then_some(bytes))
     }
 
+    fn release_bytes(
+        &self,
+        url: &str,
+        accept: &str,
+        limit: u64,
+        read: ReleaseRead,
+    ) -> Result<Option<Vec<u8>>> {
+        let preflight = matches!(read, ReleaseRead::CorePreflight);
+        let fetch = || {
+            if preflight {
+                self.stage("check_release");
+            }
+            let transport_error = match read {
+                ReleaseRead::ModuleTag => "check_release",
+                _ => "check_failed",
+            };
+            let response = self.get(url, accept, Duration::from_secs(25), transport_error, None)?;
+            let status = response.status();
+            if !status.is_success() {
+                if preflight {
+                    self.http_error(status.as_u16());
+                }
+                return match read {
+                    ReleaseRead::ModuleTag => Err(UpdateError("package_missing")),
+                    _ if status == reqwest::StatusCode::NOT_FOUND => Ok(None),
+                    _ => Err(UpdateError("check_failed")),
+                };
+            }
+            if preflight {
+                self.stage("read_release");
+            }
+            let mut raw = Vec::new();
+            response
+                .take(limit + 1)
+                .read_to_end(&mut raw)
+                .map_err(|error| match read {
+                    ReleaseRead::CorePreflight => self.io_error("read_release", error),
+                    ReleaseRead::ModuleTag => error.into(),
+                    ReleaseRead::ModuleManifest => UpdateError("check_failed"),
+                })?;
+            Ok(Some(raw))
+        };
+        if !preflight {
+            return fetch();
+        }
+        let mut bytes = None;
+        self.retry_network(|| {
+            bytes = fetch()?;
+            Ok(())
+        })?;
+        Ok(bytes)
+    }
+
     pub fn module_preparation_error(&self, reason: &str) -> UpdateError {
-        self.stage("prepare_modules");
+        self.trace_stage("prepare_modules");
         if let Ok(mut diagnostic) = self.0.diagnostic.lock() {
+            diagnostic.stage = "prepare_modules".into();
             diagnostic.reason = Some(reason.into());
         }
         UpdateError("module_update_failed")
     }
 
     pub fn core_release(&self, version: &str) -> Result<CoreRelease> {
-        let release = self.release_tag(version)?;
+        let release = self.release_tag(version, ReleaseRead::CorePreflight)?;
         let asset = select_asset(&release, MODULE_COMPAT, &self.0.endpoints)?;
         let manifest = self
-            .compatibility_bytes(&asset)?
+            .compatibility_bytes(&asset, ReleaseRead::CorePreflight)?
             .ok_or(UpdateError("invalid_release"))?;
         Ok(CoreRelease { release, manifest })
     }
 
-    pub fn core_module<T, H>(
+    pub fn core_module<T, H, A>(
         &self,
         target: &CoreRelease,
         manifest: &Compatibility<T, H>,
         id: &str,
         api2_asset: Option<&str>,
         api3: impl Fn(&ModuleCompatibility<T>) -> bool,
-    ) -> Result<Option<(bool, ModuleRelease)>> {
+        mut probe: impl FnMut(bool, ModuleRelease) -> std::result::Result<A, String>,
+    ) -> std::result::Result<A, String> {
         use std::env::consts::{ARCH, OS};
         let mut records = manifest
             .assets
             .iter()
             .filter(|asset| asset.id == id && asset.os == OS && asset.arch == ARCH);
-        let record = records.next();
-        if records.next().is_some() || record.is_some_and(|record| !api3(record)) {
-            return Err(UpdateError("incompatible_module"));
-        }
-        let api3_name = api3_asset(id, OS, ARCH);
-        let Some(name) = record.map(|_| api3_name.as_str()).or(api2_asset) else {
-            return Ok(None);
+        let resolve = |name: &str, version| {
+            select_asset(&target.release, name, &self.0.endpoints).map(|asset| ModuleRelease {
+                asset,
+                version,
+                notes: String::new(),
+            })
         };
-        let asset = select_asset(&target.release, name, &self.0.endpoints)?;
-        let release = ModuleRelease {
-            asset,
-            version: record.map_or_else(String::new, |record| record.module_version.clone()),
-            notes: String::new(),
+        let failure = if let Some(record) = records.next() {
+            let candidate = (|| {
+                if records.next().is_some() || !api3(record) {
+                    return Err("incompatible_module".into());
+                }
+                let release = resolve(&api3_asset(id, OS, ARCH), record.module_version.clone())
+                    .map_err(|error| error.0)?;
+                if !record.matches(&release) {
+                    return Err("invalid_release".into());
+                }
+                probe(true, release)
+            })();
+            match candidate {
+                Ok(artifact) => return Ok(artifact),
+                Err(error) => error,
+            }
+        } else {
+            "package_missing".into()
         };
-        if record.is_some_and(|record| !record.matches(&release)) {
-            return Err(UpdateError("invalid_release"));
+        if let Some(name) = api2_asset {
+            match resolve(name, String::new()) {
+                Ok(release) => {
+                    self.stage("prepare_modules");
+                    return probe(false, release);
+                }
+                Err(error) if error.0 != "package_missing" => return Err(error.0.into()),
+                Err(_) => {}
+            }
         }
-        Ok(Some((record.is_some(), release)))
+        Err(failure)
     }
 
     pub fn download_core_module(&self, release: &ModuleRelease, path: &Path) -> Result<()> {
@@ -316,13 +384,13 @@ impl UpdateManager {
         asset_name: &str,
         destination: &Path,
     ) -> Result<String> {
-        let release = self.release_tag(version)?;
+        let release = self.release_tag(version, ReleaseRead::ModuleTag)?;
         let asset = select_asset(&release, asset_name, &self.0.endpoints)?;
         download_package(self, &asset, destination, |_| {})?;
         Ok(asset.digest)
     }
 
-    fn release_tag(&self, version: &str) -> Result<Release> {
+    fn release_tag(&self, version: &str, read: ReleaseRead) -> Result<Release> {
         let tag = format!("v{version}");
         let list = self
             .0
@@ -332,20 +400,14 @@ impl UpdateManager {
             .next()
             .unwrap_or_default();
         let release_url = format!("{list}/tags/{tag}");
-        let response = self.get(
-            &release_url,
-            "application/vnd.github+json",
-            Duration::from_secs(25),
-            "check_release",
-            None,
-        )?;
-        if !response.status().is_success() {
-            return Err(UpdateError("package_missing"));
-        }
-        let mut bytes = Vec::new();
-        response
-            .take(MAX_RELEASE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        let bytes = self
+            .release_bytes(
+                &release_url,
+                "application/vnd.github+json",
+                MAX_RELEASE_BYTES as u64,
+                read,
+            )?
+            .ok_or(UpdateError("package_missing"))?;
         if bytes.len() > MAX_RELEASE_BYTES {
             return Err(UpdateError("invalid_release"));
         }
@@ -461,10 +523,7 @@ impl UpdateManager {
     fn install_job(&self, asset: &Asset, target: &Path, relative: &str, job: &Path) -> Result<()> {
         let prepared = if let Some(prepare) = &self.0.prepare_modules {
             self.stage("prepare_modules");
-            let release = self
-                .core_release(&asset.version)
-                .map_err(|error| self.module_preparation_error(error.0))?;
-            Some(prepare(self, &release)?)
+            Some(prepare(self, &asset.version)?)
         } else {
             None
         };
@@ -536,9 +595,19 @@ impl UpdateManager {
             reopen: Arc::clone(&self.0.reopen_handoff),
             armed: true,
         };
+        let start = || self.start_worker(&worker, job, &asset.version);
+        match prepared {
+            Some(prepared) => (prepared.handoff)(&start)?,
+            None => start()?,
+        }
+        handoff_guard.armed = false;
+        Ok(())
+    }
+
+    fn start_worker(&self, worker: &Path, job: &Path, version: &str) -> Result<()> {
         self.stage("start_worker");
         let mut worker_process = spawn(
-            &worker,
+            worker,
             &[
                 "--emp-apply-update".to_owned(),
                 job.join("plan.json").to_string_lossy().into_owned(),
@@ -569,17 +638,12 @@ impl UpdateManager {
             )]
             std::thread::sleep(Duration::from_millis(100));
         }
-        self.set("installing", "", Some(asset.version.clone()), 100);
+        self.set("installing", "", Some(version.to_owned()), 100);
         self.stage("shutdown_previous");
-        let handed_off = match prepared {
-            Some(prepared) => (prepared.handoff)(self.0.handoff.as_ref()),
-            None => (self.0.handoff)(),
-        };
-        if let Err(error) = handed_off {
+        if let Err(error) = (self.0.handoff)() {
             worker_process.stop();
             return Err(error);
         }
-        handoff_guard.armed = false;
         Ok(())
     }
 

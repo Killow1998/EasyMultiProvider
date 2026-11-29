@@ -1329,38 +1329,69 @@ fn api3_delayed_exit_notice_does_not_revoke_new_generation() {
 }
 
 fn core_compatibility_release(apis: &[u16]) -> OneShotUpstream {
-    use emp_updater::release::MODULE_COMPAT;
-    use sha2::{Digest, Sha256};
-
-    let tag = "v1.0.0";
     let apis: Vec<_> = apis
         .iter()
         .map(|major| json!({"major":major,"minor":0}))
         .collect();
-    let manifest =
-        json!({"schema":1,"release_tag":tag,"core_host_apis":apis,"assets":[]}).to_string();
-    let mut manifest_next = false;
-    OneShotUpstream::serve(2, move |stream| {
-        let body = if manifest_next {
+    core_release_fixture(json!({"core_host_apis":apis,"assets":[]}), vec![], &[])
+}
+
+fn core_release_fixture(
+    mut manifest: Value,
+    artifacts: Vec<(String, Vec<u8>)>,
+    downloads: &[usize],
+) -> OneShotUpstream {
+    use emp_updater::release::MODULE_COMPAT;
+    use sha2::{Digest, Sha256};
+
+    let tag = "v1.0.0";
+    manifest["schema"] = json!(1);
+    manifest["release_tag"] = json!(tag);
+    let manifest = manifest.to_string().into_bytes();
+    let mut requested = 0;
+    let downloads = downloads.to_vec();
+    OneShotUpstream::serve(2 + downloads.len(), move |stream| {
+        let body = if requested == 0 {
+            let base = format!("http://{}/v1", stream.local_addr().unwrap());
+            let asset = |name: &str, bytes: &[u8]| {
+                json!({
+                    "name":name, "size":bytes.len(),
+                    "digest":format!("sha256:{:x}", Sha256::digest(bytes)),
+                    "browser_download_url":format!("{base}/releases/download/{tag}/{name}"),
+                })
+            };
+            let assets: Vec<_> = std::iter::once(asset(MODULE_COMPAT, &manifest))
+                .chain(artifacts.iter().map(|(name, bytes)| asset(name, bytes)))
+                .collect();
+            serde_json::to_vec(
+                &json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":assets}),
+            )
+            .unwrap()
+        } else if requested == 1 {
             manifest.clone()
         } else {
-            let base = format!("http://{}/v1", stream.local_addr().unwrap());
-            json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":[{
-                "name":MODULE_COMPAT,
-                "size":manifest.len(),
-                "digest":format!("sha256:{:x}", Sha256::digest(&manifest)),
-                "browser_download_url":format!("{base}/releases/download/{tag}/{MODULE_COMPAT}"),
-            }]})
-            .to_string()
+            artifacts[downloads[requested - 2]].1.clone()
         };
-        manifest_next = true;
-        write!(
+        requested += 1;
+        let _ = write!(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         )
-        .unwrap();
+        .and_then(|()| stream.write_all(&body));
     })
+}
+
+fn decision_api3_asset(bytes: &[u8]) -> (String, Value) {
+    use sha2::{Digest, Sha256};
+
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let name = emp_updater::release::api3_asset("decision", os, arch);
+    let record = json!({"id":"decision","name":name,"os":os,"arch":arch,
+        "module_version":"3.1.0","host_api":{"major":3,"min_minor":0},
+        "capabilities":{"lifecycle":1},"size":bytes.len(),
+        "sha256":format!("{:x}", Sha256::digest(bytes))});
+    (name, record)
 }
 
 #[test]
@@ -1467,16 +1498,103 @@ fn core_update_records_api2_only_modules_for_restoration() {
     );
     with_runtime_fixture(dir, async |server, root| {
         let modules = server.state.backend.modules.clone();
-        let release = core_compatibility_release(&[3]);
+        let bytes = b"#!/bin/sh\nexit 1\n";
+        let (name, asset) = decision_api3_asset(bytes);
+        let release = core_release_fixture(
+            json!({"core_host_apis":[{"major":3,"minor":0}],"assets":[asset]}),
+            vec![(name, bytes.to_vec())],
+            &[0],
+        );
+        let updater = test_updater(root, &release);
+        let prepared = tokio::task::spawn_blocking(move || {
+            let target = updater.core_release("1.0.0").unwrap();
+            modules
+                .prepare_update(&updater, &target)
+                .map(|prepared| prepared.plan)
+        })
+        .await;
+        release.observed();
+        release.observed();
+        assert!(
+            release.observed.try_recv().is_err(),
+            "optional module was requested"
+        );
+        let plan = prepared.unwrap().unwrap();
+        assert!(plan.required.is_empty());
+        assert_eq!(plan.pending_restore, ["decision"]);
+    });
+}
+
+#[test]
+fn core_update_falls_back_to_same_tag_api2_after_rejected_api3() {
+    assert_core_update_api2_fallback(true);
+}
+
+#[test]
+fn core_update_falls_back_to_same_tag_api2_after_api3_probe_failure() {
+    assert_core_update_api2_fallback(false);
+}
+
+fn assert_core_update_api2_fallback(rejected: bool) {
+    use emp_modules::Module;
+    use std::fs;
+
+    let dir = fixture_dir().unwrap();
+    let staged = dir.path().join("release");
+    let digest = install_worker_fixture(
+        &staged,
+        Module::Decision,
+        "panel",
+        "while read -r line; do :; done",
+    );
+    let api2 = fs::read(staged.join(format!("state/modules/decision-{digest}"))).unwrap();
+    let api3 = b"#!/bin/sh\nexit 1\n";
+    let (name, asset) = decision_api3_asset(api3);
+    let directory = dir.path().join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    let mut install = json!({"decision":{"enabled":true,"versions":{}}});
+    if rejected {
+        let digest = asset["sha256"].as_str().unwrap();
+        emp_test_support::write_executable(
+            &directory.join(format!("decision-{digest}")),
+            std::str::from_utf8(api3).unwrap(),
+        );
+        install["decision"]["by_host_api"] =
+            json!({"3":{"artifact":{"digest":digest,"version":"3.1.0"}}});
+    }
+    fs::write(directory.join("modules.json"), install.to_string()).unwrap();
+    with_runtime_fixture(dir, async |server, root| {
+        let modules = server.state.backend.modules.clone();
+        let api2_name = Module::Decision.asset();
+        let release = core_release_fixture(
+            json!({"core_host_apis":[{"major":2,"minor":0},{"major":3,"minor":0}],"assets":[asset]}),
+            vec![(name.clone(), api3.to_vec()), (api2_name.clone(), api2)],
+            if rejected { &[1] } else { &[0, 1] },
+        );
         let updater = test_updater(root, &release);
         let plan = tokio::task::spawn_blocking(move || {
             let target = updater.core_release("1.0.0").unwrap();
-            modules.prepare_update(&updater, &target).unwrap().plan
+            modules
+                .prepare_update(&updater, &target)
+                .map(|prepared| prepared.plan)
         })
         .await
+        .unwrap()
         .unwrap();
-        assert!(plan.required.is_empty());
-        assert_eq!(plan.pending_restore, ["decision"]);
+        let [candidate] = plan.required.as_slice() else {
+            panic!("expected one required module")
+        };
+        assert_eq!(
+            (&*candidate.id, candidate.host_api, &*candidate.digest),
+            ("decision", 2, digest.as_str())
+        );
+        assert!(plan.pending_restore.is_empty());
+        release.observed();
+        release.observed();
+        if !rejected {
+            assert!(release.observed().0.ends_with(&name));
+        }
+        assert!(release.observed().0.ends_with(&api2_name));
     });
 }
 

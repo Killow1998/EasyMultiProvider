@@ -473,12 +473,9 @@ impl Modules {
         let target = release
             .compatibility::<ApiRequirement, HostApi>()
             .map_err(|error| updater.module_preparation_error(error.0))?;
-        let apis = target
-            .core_host_apis
-            .as_deref()
-            .filter(|apis| !apis.is_empty())
-            .ok_or_else(|| updater.module_preparation_error("invalid_release"))?;
-        let api2 = apis.iter().any(|api| api.major == 2);
+        if target.core_host_apis.as_ref().is_none_or(Vec::is_empty) {
+            return Err(updater.module_preparation_error("invalid_release"));
+        }
         let _changes = self.registry.claim_all();
         let original = self.registry.installs().clone();
         let mut updated = original.clone();
@@ -489,7 +486,7 @@ impl Modules {
                 .protocol
                 .zip(running.runtime.as_ref().and_then(Runtime::artifact));
             let candidate = self
-                .update_candidate(updater, release, &target, module, install, serving, api2)
+                .update_candidate(updater, release, &target, module, install, serving)
                 .map_err(|error| {
                     updater.module_preparation_error(&format!("{}: {error}", module.id()))
                 })?;
@@ -522,7 +519,7 @@ impl Modules {
         let required = Arc::clone(&plan);
         Ok(PreparedModules {
             plan,
-            handoff: Box::new(move |handoff| {
+            handoff: Box::new(move |start_worker| {
                 let _changes = modules.registry.claim_all();
                 let mut saved = modules.registry.installs();
                 if *saved != original {
@@ -548,7 +545,7 @@ impl Modules {
                         .save(&updated)
                         .map_err(|error| updater.module_preparation_error(error))?;
                 }
-                handoff()?;
+                start_worker()?;
                 *saved = updated;
                 files.commit();
                 Ok(())
@@ -556,10 +553,6 @@ impl Modules {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Core update selection needs target policy and current module state"
-    )]
     fn update_candidate(
         &self,
         updater: &UpdateManager,
@@ -568,11 +561,14 @@ impl Modules {
         module: Module,
         install: &Install,
         serving: Option<(Protocol, &Artifact)>,
-        api2: bool,
     ) -> Result<Option<(bool, Artifact)>, String> {
         let id = module.id();
         let apis = target.core_host_apis.as_deref().unwrap_or_default();
+        let api2 = apis.iter().any(|api| api.major == 2);
         let api3 = apis.iter().any(|api| api.major == 3);
+        if api3 && !api2 && !install.has_v3() && install.selected_digest().is_some() {
+            return Ok(None);
+        }
         let requirements = target
             .core_required_capabilities
             .as_ref()
@@ -608,7 +604,11 @@ impl Modules {
         };
         if known {
             for artifact in install.v3_candidates() {
-                if let Ok(candidate) = probe_v3(artifact) {
+                if !self
+                    .packages
+                    .is_rejected_v3(id, &artifact.version, &artifact.digest)
+                    && let Ok(candidate) = probe_v3(artifact)
+                {
                     return Ok(Some((true, candidate)));
                 }
             }
@@ -630,7 +630,7 @@ impl Modules {
             return Ok(Some((false, artifact)));
         }
         let compatible = self.packages.compatible();
-        let asset = updater
+        updater
             .core_module(
                 release,
                 target,
@@ -645,21 +645,17 @@ impl Modules {
                             })
                         })
                 },
+                |api3, asset| {
+                    let artifact = self.packages.stage_core(module, updater, asset)?;
+                    if api3 {
+                        probe_v3(&artifact)
+                    } else {
+                        probe_v2(artifact)
+                    }
+                    .map(|artifact| (api3, artifact))
+                },
             )
-            .map_err(|error| error.0)?;
-        if let Some((api3, asset)) = asset {
-            let artifact = self.packages.stage_core(module, updater, asset)?;
-            let artifact = if api3 {
-                probe_v3(&artifact)?
-            } else {
-                probe_v2(artifact)?
-            };
-            return Ok(Some((api3, artifact)));
-        }
-        if api3 && !install.has_v3() && install.selected_digest().is_some() {
-            return Ok(None);
-        }
-        Err("package_missing".into())
+            .map(Some)
     }
 }
 

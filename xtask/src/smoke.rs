@@ -388,14 +388,22 @@ fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version:
                 let _ = events.send(fields.clone());
             }
         })
-        .with_module_preparation(|updater, target| {
+        .with_module_preparation(|updater, version| {
+            let target = updater.core_release(version)?;
             let manifest = target.compatibility::<Value, Value>()?;
             let asset = emp_modules::Module::Decision.asset();
             let failure = updater
-                .core_module(target, &manifest, "decision", Some(&asset), |_| false)
+                .core_module(
+                    &target,
+                    &manifest,
+                    "decision",
+                    Some(&asset),
+                    |_| false,
+                    |_, _| Ok(()),
+                )
                 .err()
                 .ok_or(UpdateError("unexpected_module_candidate"))?;
-            Err(updater.module_preparation_error(&format!("decision: {}", failure.0)))
+            Err(updater.module_preparation_error(&format!("decision: {failure}")))
         });
     let updater = UpdateManager::with_startup_hooks(
         installed.to_owned(),

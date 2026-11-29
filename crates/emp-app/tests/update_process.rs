@@ -279,15 +279,34 @@ enum FakeReleaseMode {
     MissingModule,
     IncompatibleModule,
     PreparedModule,
+    TemporaryPreparationErrors,
+    PreparationError(PreparationRequest),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreparationRequest {
+    Tag,
+    Manifest,
 }
 
 impl FakeReleaseMode {
+    fn preparation_failures(self, request: PreparationRequest) -> usize {
+        match self {
+            Self::TemporaryPreparationErrors => 1,
+            Self::PreparationError(failed) if request == failed => NETWORK_RETRY_BACKOFF.len() + 1,
+            _ => 0,
+        }
+    }
+
     fn with_retry_backoff(self, budget: TestBudget) -> TestBudget {
         match self {
-            Self::ReleaseError | Self::PackageError => {
+            Self::ReleaseError | Self::PackageError | Self::PreparationError(_) => {
                 budget.with_product_wait(NETWORK_RETRY_BACKOFF.iter().sum())
             }
             Self::TemporaryPackageError => budget.with_product_wait(NETWORK_RETRY_BACKOFF[0]),
+            Self::TemporaryPreparationErrors => budget
+                .with_product_wait(NETWORK_RETRY_BACKOFF[0])
+                .with_product_wait(NETWORK_RETRY_BACKOFF[0]),
             Self::Valid
             | Self::InvalidJson
             | Self::MissingModule
@@ -335,7 +354,10 @@ fn release_server_with_mode(
     })
     .to_string();
     let module = format!("EMP-mod-decision-linux-{}", std::env::consts::ARCH);
-    let module_worker: &[u8] = if matches!(mode, FakeReleaseMode::PreparedModule) {
+    let module_worker: &[u8] = if matches!(
+        mode,
+        FakeReleaseMode::PreparedModule | FakeReleaseMode::TemporaryPreparationErrors
+    ) {
         PREPARED_WORKER
     } else {
         b"#!/bin/sh\nprintf 'invalid handshake\\n'\n"
@@ -352,7 +374,9 @@ fn release_server_with_mode(
     ];
     if matches!(
         mode,
-        FakeReleaseMode::IncompatibleModule | FakeReleaseMode::PreparedModule
+        FakeReleaseMode::IncompatibleModule
+            | FakeReleaseMode::PreparedModule
+            | FakeReleaseMode::TemporaryPreparationErrors
     ) {
         assets.push(fixture_asset(&module, module_worker));
     }
@@ -373,11 +397,7 @@ fn release_server_with_mode(
         let margin = match mode {
             FakeReleaseMode::ReleaseError | FakeReleaseMode::PackageError => 13,
             FakeReleaseMode::TemporaryPackageError => 19,
-            FakeReleaseMode::Valid
-            | FakeReleaseMode::InvalidJson
-            | FakeReleaseMode::MissingModule
-            | FakeReleaseMode::IncompatibleModule
-            | FakeReleaseMode::PreparedModule => 20,
+            _ => 20,
         };
         let fixture_budget = mode.with_retry_backoff(test_timeout(Duration::from_secs(margin)));
         let deadline = Deadline::after(fixture_budget);
@@ -391,7 +411,16 @@ fn release_server_with_mode(
             FakeReleaseMode::MissingModule => 4,
             FakeReleaseMode::IncompatibleModule => 5,
             FakeReleaseMode::PreparedModule => 7,
+            FakeReleaseMode::TemporaryPreparationErrors => 9,
+            FakeReleaseMode::PreparationError(PreparationRequest::Tag) => {
+                NETWORK_RETRY_BACKOFF.len() + 3
+            }
+            FakeReleaseMode::PreparationError(PreparationRequest::Manifest) => {
+                NETWORK_RETRY_BACKOFF.len() + 4
+            }
         };
+        let mut tags = 0;
+        let mut manifests = 0;
         while handled < expected_requests && !deadline.is_expired() {
             let (stream, _) = match accept_blocking(&listener) {
                 Ok(connection) => connection,
@@ -424,28 +453,37 @@ fn release_server_with_mode(
                 .next()
                 .unwrap();
             let path = line.split_whitespace().nth(1).unwrap();
+            let unavailable = |stream: &mut dyn Write| {
+                stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            };
             if path == "/latest" {
                 write!(stream, "HTTP/1.1 302 Found\r\nLocation: {api_redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
             } else if path == "/api/latest" || path == format!("/latest/tags/v{version}") {
+                if path != "/api/latest" {
+                    tags += 1;
+                }
                 match mode {
                     FakeReleaseMode::InvalidJson => {
                         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{bad json").unwrap();
                     }
-                    FakeReleaseMode::ReleaseError => {
-                        stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    FakeReleaseMode::ReleaseError => unavailable(&mut stream),
+                    _ if (1..=mode.preparation_failures(PreparationRequest::Tag))
+                        .contains(&tags) =>
+                    {
+                        unavailable(&mut stream)
                     }
-                    FakeReleaseMode::Valid
-                    | FakeReleaseMode::PackageError
-                    | FakeReleaseMode::TemporaryPackageError
-                    | FakeReleaseMode::MissingModule
-                    | FakeReleaseMode::IncompatibleModule
-                    | FakeReleaseMode::PreparedModule => {
+                    _ => {
                         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", metadata.len()).unwrap();
                         stream.write_all(&metadata).unwrap();
                     }
                 }
             } else if path == format!("/releases/download/v{version}/{manifest_name}") {
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}", manifest.len()).unwrap();
+                manifests += 1;
+                if manifests <= mode.preparation_failures(PreparationRequest::Manifest) {
+                    unavailable(&mut stream);
+                } else {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}", manifest.len()).unwrap();
+                }
             } else if path == format!("/releases/download/v{version}/{module}") {
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", module_worker.len()).unwrap();
                 stream.write_all(module_worker).unwrap();
@@ -456,7 +494,7 @@ fn release_server_with_mode(
                 if matches!(mode, FakeReleaseMode::PackageError)
                     || (matches!(mode, FakeReleaseMode::TemporaryPackageError) && handled == 5)
                 {
-                    stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    unavailable(&mut stream);
                 } else {
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", package.len()).unwrap();
                     let split = package.len() / 2;
@@ -1327,12 +1365,89 @@ fn required_module_incompatible_makes_no_core_package_request() {
     );
 }
 
-fn assert_required_module_failure(mode: FakeReleaseMode, reason: &str) {
+#[test]
+fn core_preflight_retries_tag_and_manifest_before_downloading_the_package() {
     let root = emp_test_support::fixture_dir().unwrap();
-    let directory = root.path().join("state/modules");
+    seed_missing_required_module(root.path());
+    let package = create_package(root.path());
+    let digest = format!("{:x}", Sha256::digest(&package));
+    let mode = FakeReleaseMode::TemporaryPreparationErrors;
+    let (repository, server) = release_server_with_mode(package, digest, mode);
+    let mut emp = start_authenticated_emp(root.path(), &repository, true);
+    server.start();
+    check_for_available(&emp);
+    let deadline = update_accepted(
+        emp.port,
+        &emp.session,
+        "/api/updates/install",
+        mode.completion_budget(),
+    );
+    wait_for_error(emp.port, &emp.session, "worker_failed", &deadline);
+    assert_eq!(
+        server
+            .core_requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    server.join().unwrap();
+    stop_emp(&mut emp);
+}
+
+#[test]
+fn core_preflight_reports_tag_http_failure_with_module_id() {
+    assert_preparation_http_failure(PreparationRequest::Tag);
+}
+
+#[test]
+fn core_preflight_reports_manifest_http_failure_with_module_id() {
+    assert_preparation_http_failure(PreparationRequest::Manifest);
+}
+
+fn assert_preparation_http_failure(failed: PreparationRequest) {
+    let root = emp_test_support::fixture_dir().unwrap();
+    seed_missing_required_module(root.path());
+    let package = create_package(root.path());
+    let digest = format!("{:x}", Sha256::digest(&package));
+    let mode = FakeReleaseMode::PreparationError(failed);
+    let (repository, server) = release_server_with_mode(package, digest, mode);
+    let mut emp = start_authenticated_emp(root.path(), &repository, false);
+    server.start();
+    check_for_available(&emp);
+    let deadline = update_accepted(
+        emp.port,
+        &emp.session,
+        "/api/updates/install",
+        mode.completion_budget(),
+    );
+    let snapshot = wait_for_error(emp.port, &emp.session, "module_update_failed", &deadline);
+    let failure = &snapshot["failure"];
+    assert_eq!(failure["http_status"], 503);
+    assert!(
+        failure["reason"].as_str().unwrap().contains("decision"),
+        "{failure}"
+    );
+    assert_eq!(failure["retry_count"], NETWORK_RETRY_BACKOFF.len());
+    assert_eq!(
+        server
+            .core_requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    server.join().unwrap();
+    stop_emp(&mut emp);
+}
+
+fn seed_missing_required_module(root: &Path) -> std::path::PathBuf {
+    let directory = root.join("state/modules");
     std::fs::create_dir_all(&directory).unwrap();
     let record = directory.join("modules.json");
     std::fs::write(&record, br#"{"decision":{"enabled":true,"versions":{}}}"#).unwrap();
+    record
+}
+
+fn assert_required_module_failure(mode: FakeReleaseMode, reason: &str) {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let record = seed_missing_required_module(root.path());
     let package = create_package(root.path());
     let digest = format!("{:x}", Sha256::digest(&package));
     let (repository, server) = release_server_with_mode(package, digest, mode);
@@ -1357,6 +1472,105 @@ fn assert_required_module_failure(mode: FakeReleaseMode, reason: &str) {
     assert_eq!(std::fs::read(record).unwrap(), original);
     stop_emp(&mut emp);
     server.join().unwrap();
+}
+
+#[test]
+fn core_preflight_finishes_digest_review_before_worker_start() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let record = seed_missing_required_module(root.path());
+    let package = create_package(root.path());
+    let digest = format!("{:x}", Sha256::digest(&package));
+    let (repository, server) =
+        release_server_with_mode(package, digest, FakeReleaseMode::PreparedModule);
+    let mut emp = start_authenticated_emp(root.path(), &repository, false);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let fixture = std::env::current_exe().unwrap();
+    let fixture = fixture.to_str().unwrap().replace('\'', "'\\''");
+    let worker = root.path().join("worker-fixture");
+    emp_test_support::write_executable(
+        &worker,
+        &format!(
+            "#!/bin/sh\nEMP_TEST_UPDATE_BARRIER='{}' EMP_TEST_UPDATE_PLAN=\"$2\" exec '{fixture}' --exact core_update_worker_barrier_fixture\n",
+            listener.local_addr().unwrap()
+        ),
+    );
+    std::fs::rename(worker, &emp.executable).unwrap();
+    server.start();
+    check_for_available(&emp);
+    let deadline = update_accepted(
+        emp.port,
+        &emp.session,
+        "/api/updates/install",
+        test_timeout(Duration::from_secs(10)),
+    );
+    let stream = support::modules::eventually(&deadline, "worker startup connection", || {
+        match accept_blocking(&listener) {
+            Ok((stream, _)) => Some(stream),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
+            Err(error) => panic!("accept worker startup: {error}"),
+        }
+    });
+    let mut stream = deadline.io(stream);
+    let mut started = [0];
+    stream.read_exact(&mut started).unwrap();
+    assert_eq!(started, *b"S");
+    let rejected = request(
+        emp.port,
+        "POST",
+        "/api/modules",
+        Some(&emp.session),
+        Some(br#"{"id":"decision","action":"disable"}"#),
+    );
+    assert_eq!(
+        status(&rejected),
+        503,
+        "module change during worker handoff"
+    );
+    let digest = format!("{:x}", Sha256::digest(PREPARED_WORKER));
+    let artifact = record.with_file_name(format!("decision-{digest}"));
+    std::fs::write(artifact, b"changed after worker start").unwrap();
+    stream.write_all(b"R").unwrap();
+    let outcome =
+        support::modules::eventually(&deadline, "Core shutdown after worker readiness", || {
+            if emp.process.0.try_wait().unwrap().is_some() {
+                return Some(Ok(()));
+            }
+            let response = try_request_before(
+                emp.port,
+                "GET",
+                "/api/updates",
+                Some(&emp.session),
+                None,
+                &deadline,
+            )
+            .ok()?;
+            let snapshot = body_json(&response);
+            (snapshot["state"] == "error").then_some(Err(snapshot))
+        });
+    assert_eq!(
+        outcome,
+        Ok(()),
+        "digest review ran after the worker started"
+    );
+    drop(stream);
+    server.join().unwrap();
+}
+
+#[test]
+fn core_update_worker_barrier_fixture() {
+    let Ok(address) = std::env::var("EMP_TEST_UPDATE_BARRIER") else {
+        return;
+    };
+    let plan = std::env::var_os("EMP_TEST_UPDATE_PLAN").unwrap();
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(10)));
+    let mut stream = deadline.io(deadline.connect(address.parse().unwrap()).unwrap());
+    stream.write_all(b"S").unwrap();
+    let mut release = [0];
+    stream.read_exact(&mut release).unwrap();
+    assert_eq!(release, *b"R");
+    std::fs::write(Path::new(&plan).with_file_name("worker-ready"), []).unwrap();
+    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
 }
 
 #[test]
