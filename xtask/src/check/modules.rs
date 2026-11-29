@@ -8,10 +8,19 @@ const AERO_BUILD: &str = include_str!("../../../modules/aero/build.py");
 const API2_FREEZE: &str = "3cb480da2bb7d63bcbc45509f94f9a3ae3f78432";
 
 pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
-    check_since(root, API2_FREEZE, errors)
+    let merge_target = std::env::var("EMP_MERGE_TARGET")
+        .ok()
+        .or_else(|| {
+            std::env::var("GITHUB_BASE_REF")
+                .ok()
+                .filter(|branch| !branch.is_empty())
+                .map(|branch| format!("origin/{branch}"))
+        })
+        .unwrap_or_else(|| "origin/main".to_owned());
+    check_since(root, API2_FREEZE, &merge_target, errors)
 }
 
-fn check_since(root: &Path, freeze: &str, errors: &mut Vec<String>) -> Result {
+fn check_since(root: &Path, freeze: &str, merge_target: &str, errors: &mut Vec<String>) -> Result {
     let freeze = match git(
         root,
         &["rev-parse", "--verify", &format!("{freeze}^{{commit}}")],
@@ -27,7 +36,7 @@ fn check_since(root: &Path, freeze: &str, errors: &mut Vec<String>) -> Result {
     if let Some(freeze) = &freeze {
         check_at(root, freeze, true, errors)?;
     }
-    match git(root, &["merge-base", "HEAD", "origin/main"]) {
+    match git(root, &["merge-base", "HEAD", merge_target]) {
         Ok(base) => {
             let base = base.trim();
             check_at(root, base, false, errors)?;
@@ -405,13 +414,13 @@ mod tests {
         write_version("worker_api3.py", "0.10.14-beta");
         let mut errors = Vec::new();
         let baseline = git(root, &["rev-parse", "HEAD"]).unwrap();
-        check_since(root, baseline.trim(), &mut errors).unwrap();
+        check_since(root, baseline.trim(), "origin/main", &mut errors).unwrap();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].starts_with("[module-version] modules/aero/peer.py:"));
         assert!(errors[0].contains("modules/aero/worker.py"));
         write_version("worker.py", "0.10.13-beta");
         errors.clear();
-        check_since(root, baseline.trim(), &mut errors).unwrap();
+        check_since(root, baseline.trim(), "origin/main", &mut errors).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
     }
 
@@ -456,11 +465,11 @@ mod tests {
 
         write("worker_api3.py", "VERSION = \"0.10.14-beta\"\n");
         let mut errors = Vec::new();
-        check_since(root, freeze.trim(), &mut errors).unwrap();
+        check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
         for input in ["peer.py", "gateway.py", "build.py"] {
             write(input, "modified\n");
-            check_since(root, freeze.trim(), &mut errors).unwrap();
+            check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
             assert_eq!(errors.len(), 1, "{input}: {errors:?}");
             assert!(errors[0].contains(&format!("modules/aero/{input}:")));
             assert!(errors[0].contains("基线 Some(\"0.10.12-beta\")"));
@@ -469,7 +478,7 @@ mod tests {
         }
         write("peer.py", "modified\n");
         write("worker.py", "VERSION = \"0.10.13-beta\"\n");
-        check_since(root, freeze.trim(), &mut errors).unwrap();
+        check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
     }
 
@@ -523,7 +532,7 @@ mod tests {
 
         fs::write(usage, "pub const LIMIT: usize = 1024;\n").unwrap();
         let mut errors = Vec::new();
-        check_since(root, freeze.trim(), &mut errors).unwrap();
+        check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("crates/emp-domain/src/usage.rs"));
         assert!(errors[0].contains("crates/emp-mod-team/Cargo.toml"));
@@ -550,7 +559,39 @@ mod tests {
         fs::write(aero.join("worker_api3.py"), "VERSION = \"0.10.15-beta\"\n").unwrap();
         fs::write(aero.join("peer.py"), "import json\n").unwrap();
         let mut errors = Vec::new();
-        check_since(root, freeze.trim(), &mut errors).unwrap();
+        check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("modules/aero/peer.py"));
+        assert!(errors[0].contains("基线 Some(\"0.10.13-beta\")"));
+    }
+
+    #[test]
+    fn api2_version_must_increase_against_the_merge_target_branch() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let root = directory.path();
+        let aero = root.join("modules/aero");
+        fs::create_dir_all(&aero).unwrap();
+        fs::write(aero.join("worker.py"), "VERSION = \"0.10.11-beta\"\n").unwrap();
+        fs::write(aero.join("worker_api3.py"), "VERSION = \"0.10.12-beta\"\n").unwrap();
+        fs::write(aero.join("peer.py"), "import os\n").unwrap();
+        git(root, &["init"]).unwrap();
+        commit_fixture(root);
+        git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+        fs::write(aero.join("worker.py"), "VERSION = \"0.10.12-beta\"\n").unwrap();
+        fs::write(aero.join("worker_api3.py"), "VERSION = \"0.10.13-beta\"\n").unwrap();
+        fs::write(aero.join("peer.py"), "import io\n").unwrap();
+        commit_fixture(root);
+        let freeze = git(root, &["rev-parse", "HEAD"]).unwrap();
+        fs::write(aero.join("worker.py"), "VERSION = \"0.10.13-beta\"\n").unwrap();
+        fs::write(aero.join("worker_api3.py"), "VERSION = \"0.10.14-beta\"\n").unwrap();
+        fs::write(aero.join("peer.py"), "import socket\n").unwrap();
+        commit_fixture(root);
+        git(root, &["update-ref", "refs/heads/structure", "HEAD"]).unwrap();
+
+        fs::write(aero.join("worker_api3.py"), "VERSION = \"0.10.15-beta\"\n").unwrap();
+        fs::write(aero.join("peer.py"), "import json\n").unwrap();
+        let mut errors = Vec::new();
+        check_since(root, freeze.trim(), "structure", &mut errors).unwrap();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("modules/aero/peer.py"));
         assert!(errors[0].contains("基线 Some(\"0.10.13-beta\")"));
@@ -570,7 +611,7 @@ mod tests {
 
         fs::write(aero.join("peer.py"), "import socket\n").unwrap();
         let mut errors = Vec::new();
-        check_since(root, freeze.trim(), &mut errors).unwrap();
+        check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("modules/aero/peer.py"));
         assert!(errors[0].contains("modules/aero/worker.py"));
