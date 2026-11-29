@@ -6,7 +6,9 @@ use emp_modules::{
 };
 use emp_updater::{
     manager::UpdateManager,
-    release::{ModuleCompatibility, ModuleQuery, module_version as module_version_rank},
+    release::{
+        ModuleCompatibility, ModuleDownload, ModuleQuery, module_version as module_version_rank,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -193,13 +195,13 @@ impl Packages {
         }
     }
 
-    pub(super) fn reject_v3(&self, module: Module, artifact: &Artifact) {
+    pub(super) fn reject_v3(&self, id: &'static str, version: &str, digest: &str) {
         self.rejected_v3
             .lock()
             .unwrap()
-            .entry(module.id())
+            .entry(id)
             .or_default()
-            .insert((artifact.version.clone(), artifact.digest.clone()));
+            .insert((version.into(), digest.into()));
     }
 
     pub(super) fn compatible(&self) -> impl Fn(&ModuleCompatibility<ApiRequirement>) -> bool + '_ {
@@ -381,9 +383,8 @@ impl Packages {
             )),
             ..ModuleQuery::default()
         };
-        let (_, artifact) = self.stage(module, |path| {
-            updater.download_module(&query, version, None, path, self.compatible())
-        })?;
+        let (_, artifact) =
+            self.stage(module, updater, &query, ModuleDownload::Install(version))?;
         let path = self.verified_path(module.id(), &artifact.digest)?;
         let reported = legacy_runtime(module.id()).probe_version(&path, diagnostics)?;
         artifact.verified_version(reported, None)
@@ -392,7 +393,9 @@ impl Packages {
     pub(super) fn stage(
         &self,
         module: Module,
-        fetch: impl FnOnce(&Path) -> emp_updater::Result<(bool, String, Option<String>)>,
+        updater: &UpdateManager,
+        query: &ModuleQuery,
+        action: ModuleDownload<'_>,
     ) -> Result<(bool, Artifact), String> {
         emp_state::filesystem::create_private_directory(&self.root)
             .map_err(|_| "module_directory_unavailable")?;
@@ -401,8 +404,10 @@ impl Packages {
         let downloaded = temporary
             .path()
             .join(format!("module{}", std::env::consts::EXE_SUFFIX));
-        let (api3, digest, release_version) =
-            fetch(&downloaded).map_err(|error| error.to_string())?;
+        let reject = |version: &str, digest: &str| self.reject_v3(module.id(), version, digest);
+        let (api3, digest, release_version) = updater
+            .download_module(query, action, &downloaded, self.compatible(), reject)
+            .map_err(|error| error.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

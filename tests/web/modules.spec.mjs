@@ -1,4 +1,4 @@
-import { access, writeFile } from 'node:fs/promises';
+import { access, readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { test, expect, expectModule } from './modules-fixture.mjs';
@@ -11,6 +11,39 @@ async function openModules(page) {
   await page.getByRole('button', { name: /^(Modules|模组)$/ }).click();
   await expect(dialog(page).getByRole('heading', { name: 'Modules', exact: true })).toBeVisible();
 }
+
+test('A2-S13cfix confirms an API2 update for a disabled dual-protocol Gateway', async ({page, panelDevice, moduleRelease, responseGates}) => {
+  const current = '0.1.0-beta';
+  const next = moduleRelease.modules.get('gateway').version;
+  const {emp, module} = await panelDevice('gateway', 3, {async prepareModules(directory) {
+    const path = join(directory, 'modules.json');
+    const installs = JSON.parse(await readFile(path, 'utf8'));
+    const hello = JSON.stringify({module:'gateway', version:current, module_version:current, protocol:1, host_api:2});
+    const executable = `#!/bin/sh\nprintf '%s\\n' '${hello}'\n`;
+    const digest = createHash('sha256').update(executable).digest('hex');
+    await writeFile(join(directory, 'gateway-' + digest), executable, {mode:0o700});
+    Object.assign(installs.gateway, {enabled:false, artifact:{version:current, digest}});
+    await writeFile(path, JSON.stringify(installs));
+  }});
+  await emp.login(page);
+  await page.reload();
+  await page.getByRole('button', {name:/^(Modules|Module updates available)$/}).click();
+  await expect(dialog(page)).toHaveAccessibleName('Modules');
+  const hint = dialog(page).locator('[data-module-id="gateway"][data-module-action="check_updates"]');
+  await expect(hint).toHaveAccessibleName(`Version ${next} available. View release notes`);
+  await hint.click();
+  await expect(dialog(page)).toContainText(`${current} → ${next}`);
+  const status = await responseGates('/api/modules');
+  await dialog(page).getByRole('button', {name:'Install update', exact:true}).click();
+  expect((await status.arrived).response.status()).toBe(200);
+  await expect(page.locator('#modules_open')).not.toHaveClass(/has-update/);
+  status.release();
+  await expect(dialog(page)).toHaveAccessibleName('Modules');
+  await expect(hint).toHaveAccessibleName('Check for updates');
+  const row = (await emp.json('/api/modules')).modules.find(row => row.id === 'gateway');
+  expect(row).toMatchObject({installed_version:module.version, api2_version:next, enabled:false, active:false});
+  expect(moduleRelease.downloads.filter(row => row.id === 'gateway')).toHaveLength(1);
+});
 
 async function changeModule(page, id, name, action) {
   const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/modules'

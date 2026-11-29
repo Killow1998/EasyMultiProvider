@@ -188,6 +188,11 @@ pub struct ModuleQuery {
     pub api3_version: Option<String>,
 }
 
+pub enum ModuleDownload<'a> {
+    Install(&'a str),
+    Update(Option<&'a str>),
+}
+
 pub struct ModuleOffer {
     pub api3: bool,
     pub current_version: String,
@@ -246,8 +251,21 @@ pub(super) fn module_assets(
     best: &mut [Option<ModuleRelease>],
     mut accept: impl FnMut(usize, &ModuleRelease, Option<Asset>) -> Result<bool>,
 ) -> Result<()> {
-    let releases: Vec<Release> =
+    let records: Vec<serde_json::Value> =
         serde_json::from_slice(raw).map_err(|_| UpdateError("invalid_release"))?;
+    let releases: Vec<Release> = records
+        .into_iter()
+        .filter_map(|record| {
+            let api3 = record["tag_name"]
+                .as_str()
+                .and_then(|tag| tag.strip_prefix("emp-mod-"))
+                .is_some_and(|tag| tag.contains("-api3-v"));
+            match serde_json::from_value(record) {
+                Err(_) if api3 => None,
+                result => Some(result.map_err(|_| UpdateError("invalid_release"))),
+            }
+        })
+        .collect::<Result<_>>()?;
     for (index, (&(channel, name), selected)) in targets.iter().zip(best).enumerate() {
         let api3 = channel.ends_with("-api3-v");
         let mut candidates: Vec<_> = releases
@@ -269,8 +287,12 @@ pub(super) fn module_assets(
             {
                 break;
             }
+            let asset = match select_asset(release, name, endpoints) {
+                Err(_) if api3 => continue,
+                result => result?,
+            };
             let candidate = ModuleRelease {
-                asset: select_asset(release, name, endpoints)?,
+                asset,
                 version: version.to_owned(),
                 notes: limit_release_notes(release.body.as_deref().unwrap_or_default()),
             };

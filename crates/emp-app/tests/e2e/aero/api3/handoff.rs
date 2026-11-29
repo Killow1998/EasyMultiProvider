@@ -1,6 +1,6 @@
 use super::*;
 use crate::e2e::modules_v3::fixture::{Observation, sideband};
-use crate::support::modules::ModuleRelease;
+use crate::support::modules::{Fault, ModuleRelease};
 use std::io::Read;
 use std::net::SocketAddrV4;
 
@@ -336,7 +336,8 @@ fn check_handoff(action: u8, same_generation: bool) {
         address,
     );
     let candidate_digest = candidate.digest.clone();
-    let release = ModuleRelease::start(&[candidate]);
+    let release = ModuleRelease::start(&[]);
+    release.publish(&candidate, Fault::None);
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
     let old_artifact = old.stage(&directory);

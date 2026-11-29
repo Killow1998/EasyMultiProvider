@@ -11,7 +11,8 @@ use crate::modules::{
 };
 use emp_modules::{Module, peer::ProcessDiagnostics};
 use emp_state::FileTransaction;
-use emp_updater::{manager::UpdateManager, release::ModuleQuery};
+use emp_updater::manager::UpdateManager;
+use emp_updater::release::{ModuleDownload, ModuleQuery};
 pub(crate) use packages::{Artifact, Installs};
 use packages::{Install, Packages};
 use serde::Deserialize;
@@ -200,6 +201,10 @@ impl Modules {
                 let current = saved.get(&module);
                 let enabled = current.is_some_and(|install| install.enabled);
                 let artifact = runtime.artifact.as_ref();
+                let serving = runtime.protocol.zip(artifact);
+                let query = current
+                    .map(|install| self.release_query(module, install, serving))
+                    .unwrap_or_default();
                 let selected = current.and_then(|install| {
                     if runtime.protocol != Some(Protocol::V2)
                         && self.v3.is_some()
@@ -207,14 +212,12 @@ impl Modules {
                     {
                         return Some((candidate.digest.as_str(), candidate.version.as_str()));
                     }
-                    (runtime.protocol != Some(Protocol::V3))
-                        .then(|| {
-                            Some((
-                                install.selected_digest()?,
-                                install.selected_version().unwrap_or(crate::VERSION),
-                            ))
-                        })
-                        .flatten()
+                    Some((
+                        install
+                            .selected_digest()
+                            .filter(|_| runtime.protocol != Some(Protocol::V3))?,
+                        install.selected_version().unwrap_or(crate::VERSION),
+                    ))
                 });
                 let installed_version = artifact
                     .map(|artifact| artifact.version.as_str())
@@ -243,6 +246,8 @@ impl Modules {
                     "ui":runtime.ui,
                     "version":module.version(),
                     "installed_version":installed_version,
+                    "api2_version":query.api2_version,
+                    "api3_version":query.api3_version,
                     "active_version": artifact.map(|artifact| &artifact.version),
                     "active_revision": artifact.map(|artifact| &artifact.digest),
                     "enabled":enabled,
@@ -263,7 +268,9 @@ impl Modules {
         let queries: Vec<_> = saved
             .iter()
             .map(|(&module, install)| {
-                self.release_query(module, install, &self.registry.running(module))
+                let running = self.registry.running(module);
+                let artifact = running.runtime.as_ref().and_then(Runtime::artifact);
+                self.release_query(module, install, running.protocol.zip(artifact))
             })
             .collect();
         let offers = updater
@@ -285,27 +292,27 @@ impl Modules {
             .collect())
     }
 
-    fn release_query(&self, module: Module, install: &Install, running: &Selection) -> ModuleQuery {
-        let serving = running.runtime.as_ref().and_then(Runtime::artifact);
-        let stored = install.v3_candidates().next();
-        let active_api3 = running.protocol == Some(Protocol::V3)
-            && install.enabled
-            && serving.or(stored).is_some();
-        let api3 = if active_api3 {
-            serving.or(stored)
-        } else {
-            stored.filter(|_| !install.enabled)
+    fn release_query(
+        &self,
+        module: Module,
+        install: &Install,
+        serving: Option<(Protocol, &Artifact)>,
+    ) -> ModuleQuery {
+        let (api2, api3) = match serving {
+            Some((Protocol::V3, artifact)) => (None, Some(artifact)),
+            Some((Protocol::V2, artifact)) => (Some(artifact), None),
+            None => (None, install.v3_candidates().next()),
         };
         ModuleQuery {
             api3: self.v3.as_ref().map(|_| module.id()),
-            api2: (!active_api3).then(|| {
+            api2: (!matches!(serving, Some((Protocol::V3, _)))).then(|| {
                 (
                     legacy_runtime(module.id()).release_channel(),
                     module.asset(),
                 )
             }),
             api3_version: api3.map(|artifact| artifact.version.clone()),
-            api2_version: install.version(serving).map(str::to_owned),
+            api2_version: install.version(api2).map(str::to_owned),
         }
     }
 
@@ -365,16 +372,15 @@ impl Modules {
                     return Err("module_not_installed".into());
                 }
                 let install = updated.get_or_insert_with(Install::enabled);
-                let query = self.release_query(module, install, &probe.current);
-                Some(self.packages.stage(module, |path| {
-                    updater.download_module(
-                        &query,
-                        crate::VERSION,
-                        expected_revision,
-                        path,
-                        self.packages.compatible(),
-                    )
-                })?)
+                let artifact = probe.current.runtime.as_ref().and_then(Runtime::artifact);
+                let query =
+                    self.release_query(module, install, probe.current.protocol.zip(artifact));
+                let download = if action == Action::Update || expected_revision.is_some() {
+                    ModuleDownload::Update(expected_revision)
+                } else {
+                    ModuleDownload::Install(crate::VERSION)
+                };
+                Some(self.packages.stage(module, updater, &query, download)?)
             }
             Action::Enable | Action::Disable => {
                 updated.as_mut().ok_or("module_not_installed")?.enabled = action == Action::Enable;
@@ -794,6 +800,8 @@ impl Probe<'_> {
         downloaded: Option<(bool, Artifact)>,
     ) -> Result<(), StartError> {
         let modules = self.modules;
+        let packages = &modules.packages;
+        let id = self.module.id();
         let enabled = updated.as_ref().filter(|install| install.enabled);
         let serving = self.current.runtime.as_ref().and_then(Runtime::artifact);
         let check_previous = downloaded.is_none();
@@ -820,45 +828,50 @@ impl Probe<'_> {
                 {
                     return Ok(());
                 }
-                let deployment =
-                    host.prepare(self, digest, offered.is_none())
-                        .and_then(|candidate| {
-                            let mut next = updated.clone();
-                            if let Some(staged) = offered {
-                                if staged.version != candidate.artifact.version {
-                                    return Err(StartError::Candidate("incompatible_module"));
+                let path = match packages.verified_path(id, digest) {
+                    Ok(path) => path,
+                    Err(error) if offered.is_some() => return Err(StartError::Candidate(error)),
+                    Err(error) => {
+                        candidate_error.get_or_insert(error);
+                        continue;
+                    }
+                };
+                let deployment = host
+                    .prepare(self, artifact, path, offered.is_none())
+                    .and_then(|candidate| {
+                        let mut next = updated.clone();
+                        if offered.is_some() {
+                            next.as_mut().unwrap().set_v3(
+                                candidate.artifact.clone(),
+                                serving
+                                    .filter(|_| self.current.protocol == Some(Protocol::V3))
+                                    .cloned(),
+                            );
+                        }
+                        let publish = next.as_ref().is_some_and(|install| install.enabled);
+                        let rollback = selected
+                            .filter(|selected| *selected != digest)
+                            .map(str::to_owned);
+                        self.deploy(
+                            next,
+                            startup,
+                            true,
+                            self.module == Module::Aero && publish,
+                            || {
+                                if publish {
+                                    self.check_private_state(false)?;
+                                    candidate.publish(self, rollback)
+                                } else {
+                                    self.owner.select_protocol(Protocol::V3);
+                                    Ok(())
                                 }
-                                next.as_mut().unwrap().set_v3(
-                                    candidate.artifact.clone(),
-                                    serving
-                                        .filter(|_| self.current.protocol == Some(Protocol::V3))
-                                        .cloned(),
-                                );
-                            }
-                            let publish = next.as_ref().is_some_and(|install| install.enabled);
-                            let rollback = selected
-                                .filter(|selected| *selected != digest)
-                                .map(str::to_owned);
-                            self.deploy(
-                                next,
-                                startup,
-                                true,
-                                self.module == Module::Aero && publish,
-                                || {
-                                    if publish {
-                                        self.check_private_state(false)?;
-                                        candidate.publish(self, rollback)
-                                    } else {
-                                        self.owner.select_protocol(Protocol::V3);
-                                        Ok(())
-                                    }
-                                },
-                            )
-                        });
+                            },
+                        )
+                    });
                 match deployment {
                     Ok(()) => return Ok(()),
                     Err(StartError::Candidate(error)) => {
-                        modules.packages.reject_v3(self.module, artifact);
+                        packages.reject_v3(id, &artifact.version, digest);
                         if offered.is_some() {
                             return Err(StartError::Candidate(error));
                         }
@@ -870,11 +883,10 @@ impl Probe<'_> {
         }
         if let Some((false, staged)) = downloaded {
             let install = updated.as_mut().unwrap();
-            let path = modules
-                .packages
-                .verified_path(self.module.id(), &staged.digest)
+            let path = packages
+                .verified_path(id, &staged.digest)
                 .map_err(StartError::Candidate)?;
-            let version = legacy_runtime(self.module.id())
+            let version = legacy_runtime(id)
                 .probe_version(&path, modules.diagnostics(self.module))
                 .map_err(StartError::Candidate)?;
             let Some(artifact) = staged

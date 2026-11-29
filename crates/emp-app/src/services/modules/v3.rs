@@ -122,16 +122,13 @@ impl V3Host {
     pub(super) fn prepare(
         &self,
         probe: &Probe<'_>,
-        digest: &str,
+        artifact: &Artifact,
+        path: PathBuf,
         recorded_api3: bool,
     ) -> Result<PreparedV3<'_>, StartError> {
         let modules = probe.modules;
         let registry = &modules.registry;
         let id = probe.module.id();
-        let path = modules
-            .packages
-            .verified_path(id, digest)
-            .map_err(StartError::Candidate)?;
         let state_dir = || {
             modules
                 .packages
@@ -157,7 +154,7 @@ impl V3Host {
                 _ => StartError::Candidate("incompatible_module"),
             })?;
         let version = manifest.module_version.clone();
-        let active = (manifest.id() == id)
+        let active = (manifest.id() == id && (recorded_api3 || version == artifact.version))
             .then(|| {
                 ActiveModule::from_manifest(
                     manifest,
@@ -215,7 +212,7 @@ impl V3Host {
             process: Some(process),
             active: Some(active),
             artifact: Artifact {
-                digest: digest.into(),
+                digest: artifact.digest.clone(),
                 version,
             },
             state_dir,

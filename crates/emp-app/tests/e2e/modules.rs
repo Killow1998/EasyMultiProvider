@@ -331,7 +331,7 @@ fn m01_real_modules_install_update_preserve_on_failure_and_uninstall() {
             let downloads = release.downloads();
             let failed = emp.post(
                 "/api/modules",
-                &json!({"id":candidate.id,"action":"update"}),
+                &json!({"id":candidate.id,"action":"install"}),
             );
             assert_eq!(failed.status, 409, "{}", failed.text());
             assert_eq!(failed.json()["error"]["code"], code);

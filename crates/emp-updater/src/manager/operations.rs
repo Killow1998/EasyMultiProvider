@@ -1,7 +1,7 @@
 use super::*;
 use crate::release::{
-    ModuleCompatibility, ModuleOffer, ModuleQuery, ModuleRelease, api3_asset, api3_channel,
-    compatible_asset, module_assets, module_version,
+    ModuleCompatibility, ModuleDownload, ModuleOffer, ModuleQuery, ModuleRelease, api3_asset,
+    api3_channel, compatible_asset, module_assets, module_version,
 };
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -10,13 +10,22 @@ impl UpdateManager {
     pub fn download_module<T: DeserializeOwned>(
         &self,
         query: &ModuleQuery,
-        core_version: &str,
-        revision: Option<&str>,
+        action: ModuleDownload<'_>,
         destination: &Path,
         compatible: impl Fn(&ModuleCompatibility<T>) -> bool,
+        reject: impl FnOnce(&str, &str),
     ) -> Result<(bool, String, Option<String>)> {
+        let (updates_only, revision) = match action {
+            ModuleDownload::Install(_) => (false, None),
+            ModuleDownload::Update(revision) => (true, revision),
+        };
         let offer = self
-            .official_module_releases(std::slice::from_ref(query), revision, false, compatible)?
+            .official_module_releases(
+                std::slice::from_ref(query),
+                revision,
+                updates_only,
+                compatible,
+            )?
             .pop()
             .flatten();
         if let Some(expected) = revision
@@ -28,9 +37,17 @@ impl UpdateManager {
         }
         if let Some(offer) = offer {
             let release = offer.release;
-            download_package(self, &release.asset, destination, |_| {})?;
+            if let Err(error) = download_package(self, &release.asset, destination, |_| {}) {
+                if offer.api3 && error == UpdateError("checksum_mismatch") {
+                    reject(&release.version, &release.asset.digest);
+                }
+                return Err(error);
+            }
             return Ok((offer.api3, release.asset.digest, Some(release.version)));
         }
+        let ModuleDownload::Install(core_version) = action else {
+            return Err(UpdateError("package_missing"));
+        };
         let (_, asset_name) = query
             .api2
             .as_ref()
@@ -58,43 +75,62 @@ impl UpdateManager {
                             || query.api3_version.is_some()
                             || query.api2_version.is_some()
                     })
-                    .map(|id| (index, true, api3_channel(id), api3_asset(id, OS, ARCH)));
+                    .map(|id| {
+                        (
+                            index,
+                            true,
+                            api3_channel(id),
+                            api3_asset(id, OS, ARCH),
+                            query.api3_version.as_deref(),
+                        )
+                    });
                 let api2 = query
                     .api2
                     .iter()
                     .filter(|_| !updates_only || query.api2_version.is_some())
-                    .map(move |(channel, asset)| (index, false, channel.clone(), asset.clone()));
+                    .map(move |(channel, asset)| {
+                        (
+                            index,
+                            false,
+                            channel.clone(),
+                            asset.clone(),
+                            query.api2_version.as_deref(),
+                        )
+                    });
                 api3.into_iter().chain(api2)
             })
-            .filter(|(_, _, channel, _)| {
+            .filter(|(_, _, channel, _, _)| {
                 revision.is_none_or(|revision| revision.starts_with(channel))
             })
             .collect();
         let channels: Vec<_> = targets
             .iter()
-            .map(|(_, _, channel, name)| (channel.as_str(), name.as_str()))
+            .map(|(_, _, channel, name, _)| (channel.as_str(), name.as_str()))
             .collect();
-        let releases = self.module_releases(&channels, revision, |index, asset| {
-            queries[targets[index].0].api3 == Some(asset.id.as_str())
-                && asset.os == OS
-                && asset.arch == ARCH
-                && compatible(asset)
-        })?;
+        let releases = self.module_releases(
+            &channels,
+            revision,
+            |index, release| {
+                let (_, api3, _, _, installed) = targets[index];
+                let rank =
+                    module_version(&release.version).cmp(&installed.and_then(module_version));
+                if updates_only {
+                    rank.is_gt()
+                } else {
+                    !api3 || !rank.is_lt()
+                }
+            },
+            |index, asset| {
+                queries[targets[index].0].api3 == Some(asset.id.as_str())
+                    && asset.os == OS
+                    && asset.arch == ARCH
+                    && compatible(asset)
+            },
+        )?;
         let mut offers: Vec<_> = queries.iter().map(|_| None).collect();
-        for ((index, api3, _, _), release) in targets.into_iter().zip(releases) {
-            let query = &queries[index];
-            let comparable = if api3 {
-                query.api3_version.as_deref()
-            } else {
-                query.api2_version.as_deref()
-            };
-            let current = comparable.or(query.api2_version.as_deref());
-            if let Some(release) = release
-                && (!updates_only
-                    || module_version(&release.version) > comparable.and_then(module_version))
-                && (!api3
-                    || module_version(&release.version) >= comparable.and_then(module_version))
-            {
+        for ((index, api3, _, _, installed), release) in targets.into_iter().zip(releases) {
+            if let Some(release) = release {
+                let current = installed.or(queries[index].api2_version.as_deref());
                 offers[index].get_or_insert(ModuleOffer {
                     api3,
                     current_version: current.unwrap_or_default().to_owned(),
@@ -109,6 +145,7 @@ impl UpdateManager {
         &self,
         targets: &[(&str, &str)],
         api3_revision: Option<&str>,
+        eligible: impl Fn(usize, &ModuleRelease) -> bool,
         compatible: impl Fn(usize, &ModuleCompatibility<T>) -> bool,
     ) -> Result<Vec<Option<ModuleRelease>>> {
         let mut best: Vec<Option<ModuleRelease>> = targets.iter().map(|_| None).collect();
@@ -159,6 +196,9 @@ impl UpdateManager {
                 &self.0.endpoints,
                 &mut best,
                 |index, release, manifest| {
+                    if !eligible(index, release) {
+                        return Ok(false);
+                    }
                     let Some(manifest) = manifest else {
                         return Ok(true);
                     };
@@ -179,14 +219,20 @@ impl UpdateManager {
                         &manifest.url,
                         "application/octet-stream",
                         Duration::from_secs(25),
-                        "check_release",
+                        "check_failed",
                         None,
                     )?;
-                    if !response.status().is_success() {
+                    if response.status() == reqwest::StatusCode::NOT_FOUND {
                         return Ok(false);
                     }
+                    if !response.status().is_success() {
+                        return Err(UpdateError("check_failed"));
+                    }
                     let mut bytes = Vec::new();
-                    response.take(manifest.size + 1).read_to_end(&mut bytes)?;
+                    response
+                        .take(manifest.size + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|_| UpdateError("check_failed"))?;
                     Ok(bytes.len() as u64 == manifest.size
                         && format!("{:x}", Sha256::digest(&bytes)) == manifest.digest
                         && compatible_asset(&bytes, release)

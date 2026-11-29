@@ -8,7 +8,10 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
   const configurable = id => rowFor(id)?.ui.panel?.settings === true;
   const offerFor = id => {
     const offer = offers.get(id);
-    return offer && offer.current_version === rowFor(id)?.installed_version ? offer : null;
+    const row = rowFor(id);
+    const current = offer?.revision.startsWith(`emp-mod-${id}-api3-v`)
+      ? row?.api3_version ?? row?.api2_version : row?.api2_version;
+    return offer && offer.current_version === current ? offer : null;
   };
 
   function renderUpdateHints() {
@@ -107,7 +110,7 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
       if (!owner.isConnected) return;
       offer = offerFor(id);
     }
-    const current = esc(rowFor(id).installed_version);
+    const current = esc(offer?.current_version ?? rowFor(id).installed_version);
     if (!offer) {
       openModal(title, `<p class="muted">${current}</p><p>${tr('modules.up_to_date')}</p>`, '', null, null, navigation);
       return;
@@ -119,6 +122,8 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
         const owner = $('module_release_notes');
         try {
           await api('/api/modules', {method:'POST', body:JSON.stringify({id,action:'update',revision:offer.revision})});
+          offers.delete(id);
+          renderUpdateHints();
           await committed(rowFor(id), 'update');
         } catch (error) {
           if (error.payload?.error?.code !== 'module_update_changed') throw error;

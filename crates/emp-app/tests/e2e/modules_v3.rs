@@ -630,12 +630,12 @@ fn updating_api3_aero_times_out_and_ignores_the_old_drain_reply() {
     let upstream = Upstream::start();
     let workspace = Workspace::with_routes(&upstream);
     let old = v3(&workspace, "aero", "history-drain-gate");
-    let candidate = v3(&workspace, "aero", "valid");
+    let candidate = fixture::v3_release(&workspace, "aero", "valid", "3.2.0");
     let directory = workspace.root.join("state/modules");
     let candidate = BuiltModule::from_api3_binary(
         &directory.join(format!("aero-{}", candidate["digest"].as_str().unwrap())),
         "aero",
-        "3.1.0",
+        "3.2.0",
     );
     let release = ModuleRelease::start(&[candidate]);
     save(&workspace, &json!({"aero":install(None, Some(&old))}));

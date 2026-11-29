@@ -2410,6 +2410,15 @@ fn module_update_release(
 ) -> (OneShotUpstream, String) {
     use sha2::{Digest, Sha256};
 
+    let version = "99.0.0";
+    let artifact = String::from_utf8(artifact)
+        .unwrap()
+        .replacen(
+            &format!(r#""module_version":"{}""#, module.version()),
+            &format!(r#""module_version":"{version}""#),
+            1,
+        )
+        .into_bytes();
     let (endpoint, base) = std::sync::mpsc::channel();
     let digest = format!("{:x}", Sha256::digest(&artifact));
     let release_digest = digest.clone();
@@ -2418,11 +2427,11 @@ fn module_update_release(
     let upstream = OneShotUpstream::serve(2, move |stream| {
         let (kind, body) = if count == 0 {
             let base: String = base.take().unwrap().recv().unwrap();
-            let tag = format!("emp-mod-{}-api2-v{}", module.id(), module.version());
+            let tag = format!("emp-mod-{}-api2-v{version}", module.id());
             let asset = module.asset();
             (
                 "application/json",
-                json!([{"tag_name":tag,"draft":false,"prerelease":true,
+                json!([{"tag_name":tag,"draft":false,"prerelease":false,
                 "assets":[{"name":asset,"size":artifact.len(),"digest":format!("sha256:{release_digest}"),
                     "browser_download_url":format!("{base}/releases/download/{tag}/{asset}")}]}])
                 .to_string()
@@ -2471,8 +2480,9 @@ fn failed_installs_keep_the_old_worker_serving_and_success_publishes_once() {
     let original = serde_json::to_vec_pretty(&saved).unwrap();
     fs::write(&path, &original).unwrap();
     let staging = root.join("candidate");
-    let new = artifact(&staging, Module::Decision, "new");
-    let script = fs::read_to_string(staging.join(format!("state/modules/decision-{new}"))).unwrap();
+    let staged = artifact(&staging, Module::Decision, "new");
+    let script =
+        fs::read_to_string(staging.join(format!("state/modules/decision-{staged}"))).unwrap();
     let upstream = OneShotUpstream::start_repeated_wire(
         200,
         "application/json",
@@ -2536,7 +2546,7 @@ fn failed_installs_keep_the_old_worker_serving_and_success_publishes_once() {
             ("after_save", script.as_str()),
             ("success", script.as_str()),
         ] {
-            let (release, _) =
+            let (release, new) =
                 module_update_release(Module::Decision, candidate.as_bytes().to_vec());
             let updater = test_updater(root, &release);
             if mode == "before_save" {
