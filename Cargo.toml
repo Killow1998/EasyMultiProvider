@@ -16,6 +16,7 @@ members = [
     "crates/emp-mod-team",
     "crates/emp-mod-team-api3",
     "crates/emp-modules",
+    "crates/emp-process",
     "crates/emp-protocol",
     "crates/emp-router",
     "crates/emp-state",

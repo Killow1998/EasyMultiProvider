@@ -864,6 +864,7 @@ dependencies = [
  "emp-mod-gateway",
  "emp-mod-team-api3",
  "emp-modules",
+ "emp-process",
  "emp-protocol",
  "emp-router",
  "emp-state",
@@ -1094,6 +1095,14 @@ dependencies = [
  "lsp-server",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "emp-process"
+version = "0.15.9"
+dependencies = [
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4445,6 +4454,7 @@ version = "0.15.9"
 dependencies = [
  "base64 0.22.1",
  "emp-modules",
+ "emp-process",
  "emp-test-support",
  "emp-updater",
  "flate2",

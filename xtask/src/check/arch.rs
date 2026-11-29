@@ -7,6 +7,7 @@ const NORMAL_BUILD: &[(&str, &str)] = &[
     ("emp-app", "emp-domain"),
     ("emp-app", "emp-context"),
     ("emp-app", "emp-modules"),
+    ("emp-app", "emp-process"),
     ("emp-app", "emp-protocol"),
     ("emp-app", "emp-router"),
     ("emp-app", "emp-state"),
@@ -50,6 +51,7 @@ const NORMAL_BUILD: &[(&str, &str)] = &[
     ("emp-updater", "emp-domain"),
     ("emp-updater", "emp-files"),
     ("xtask", "emp-modules"),
+    ("xtask", "emp-process"),
     ("xtask", "emp-updater"),
 ];
 

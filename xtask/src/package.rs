@@ -11,6 +11,7 @@ use emp_modules::{
     },
     peer::{Handlers, Peer, Side},
 };
+use emp_process::OwnedProcessTree;
 use emp_updater::worker::{MACOS_BUNDLE_BINARY, MACOS_LEGACY_BINARY};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -419,17 +420,16 @@ fn probe_api3(
 ) -> Result {
     let error = |error: &dyn std::fmt::Display| format!("{}: {error}", executable.display());
     let state = crate::temporary_directory("emp-api3-package-")?;
-    let mut child = KillOnDrop(
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|cause| error(&cause))?,
-    );
+    let mut child = OwnedProcessTree::spawn(
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()),
+        #[cfg(windows)]
+        0,
+    )
+    .map_err(|cause| error(&cause))?;
     let peer = Peer::connect(
         Side::Host,
-        BufReader::new(child.0.stdout.take().unwrap()),
-        child.0.stdin.take().unwrap(),
+        BufReader::new(child.take_stdout().unwrap()),
+        child.take_stdin().unwrap(),
         Handlers::default(),
     )
     .map_err(|cause| error(&cause))?;
@@ -477,14 +477,18 @@ fn probe_api3(
         .map_err(|cause| error(&cause))?;
     }
     handle.close_output();
-    wait_for_api3_shutdown(&mut child.0, peer, Instant::now() + Duration::from_secs(5))
+    wait_for_api3_shutdown(child, peer, Instant::now() + Duration::from_secs(5))
         .map_err(|cause| error(&cause))
 }
 
-fn wait_for_api3_shutdown(child: &mut Child, peer: Peer, deadline: Instant) -> io::Result<()> {
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+fn wait_for_api3_shutdown(
+    mut child: OwnedProcessTree,
+    peer: Peer,
+    deadline: Instant,
+) -> io::Result<()> {
+    let success = loop {
+        if let Some(success) = child.try_exit_success()? {
+            break success;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -496,7 +500,7 @@ fn wait_for_api3_shutdown(child: &mut Child, peer: Peer, deadline: Instant) -> i
         #[expect(clippy::disallowed_methods, reason = "按进程退出期限轮询制品进程")]
         std::thread::sleep(remaining.min(Duration::from_millis(10)));
     };
-    if !status.success() {
+    if !success {
         return Err(io::Error::other("API3 package did not exit cleanly"));
     }
     peer.wait_until(deadline).map_err(|error| {
@@ -1362,17 +1366,16 @@ while header := source.readline():
         ] {
             let (control, release) = io::pipe().unwrap();
             let (unused_input, input) = io::pipe().unwrap();
-            let mut child = KillOnDrop(
+            let mut child = OwnedProcessTree::spawn(
                 Command::new("/bin/sh")
                     .args(["-c", script])
                     .stdin(control)
-                    .stdout(Stdio::piped())
-                    .spawn()
-                    .unwrap(),
-            );
+                    .stdout(Stdio::piped()),
+            )
+            .unwrap();
             let peer = Peer::connect(
                 Side::Host,
-                BufReader::new(child.0.stdout.take().unwrap()),
+                BufReader::new(child.take_stdout().unwrap()),
                 input,
                 Handlers::default(),
             )
@@ -1381,7 +1384,7 @@ while header := source.readline():
             let observation = Observation::spawn(move |probe| {
                 probe.observe(|_| {
                     peer.handle().close_output();
-                    wait_for_api3_shutdown(&mut child.0, peer, Instant::now() + probe_timeout)
+                    wait_for_api3_shutdown(child, peer, Instant::now() + probe_timeout)
                 });
             });
             let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
@@ -1392,6 +1395,74 @@ while header := source.readline():
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
             assert!(error.to_string().contains(diagnostic), "{error}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api3_probe_reaps_the_descendant_holding_stdout_after_the_launcher_exits() {
+        use emp_test_support::{Deadline, accept_blocking, test_timeout};
+        use std::{io::BufRead, os::fd::OwnedFd};
+
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+        let events = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut reports =
+            BufReader::new(deadline.io(deadline.connect(events.local_addr().unwrap()).unwrap()));
+        let (report, _) = accept_blocking(&events).unwrap();
+        let (mut output, sink) = io::pipe().unwrap();
+        let mut child = OwnedProcessTree::spawn(
+            Command::new("python3")
+                .args([
+                    "-B",
+                    "-c",
+                    r#"
+import os, signal, sys
+if os.fork():
+    sys.stdin.buffer.read()
+    os._exit(0)
+descendant = os.fork()
+if descendant == 0:
+    os.read(2, 1)
+    os._exit(0)
+os.setpgid(0, 0)
+os.close(1)
+print(descendant, file=sys.stderr, flush=True)
+reaped, status = os.waitpid(descendant, 0)
+assert os.waitstatus_to_exitcode(status) == -signal.SIGKILL
+print(reaped, file=sys.stderr, flush=True)
+"#,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(sink)
+                .stderr(OwnedFd::from(report)),
+        )
+        .unwrap();
+        let peer = Peer::connect(
+            Side::Host,
+            BufReader::new(output.try_clone().unwrap()),
+            child.take_stdin().unwrap(),
+            Handlers::default(),
+        )
+        .unwrap();
+        let mut ready = String::new();
+        reports.read_line(&mut ready).unwrap();
+        assert!(ready.trim().parse::<u32>().unwrap() > 0);
+
+        peer.handle().close_output();
+        let probe_timeout = test_timeout(Duration::from_millis(500)).duration();
+        let error =
+            wait_for_api3_shutdown(child, peer, Instant::now() + probe_timeout).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            error.to_string().contains("package stdout did not close"),
+            "{error}"
+        );
+
+        let mut reaped = String::new();
+        reports
+            .read_line(&mut reaped)
+            .expect("descendant was not killed and reaped");
+        assert_eq!(reaped, ready);
+        assert_eq!(output.read(&mut [0]).unwrap(), 0);
     }
 
     #[cfg(unix)]
