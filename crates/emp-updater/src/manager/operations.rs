@@ -240,8 +240,13 @@ impl UpdateManager {
         if asset.size > MAX_RELEASE_BYTES as u64 {
             return Ok(None);
         }
-        let Some(bytes) =
-            self.release_bytes(&asset.url, "application/octet-stream", asset.size, read)?
+        let Some(bytes) = self.release_bytes(
+            &asset.url,
+            "application/octet-stream",
+            asset.size,
+            true,
+            read,
+        )?
         else {
             return Ok(None);
         };
@@ -255,6 +260,7 @@ impl UpdateManager {
         url: &str,
         accept: &str,
         limit: u64,
+        exact: bool,
         read: ReleaseRead,
     ) -> Result<Option<Vec<u8>>> {
         let preflight = matches!(read, ReleaseRead::CorePreflight);
@@ -290,6 +296,10 @@ impl UpdateManager {
                     ReleaseRead::ModuleTag => error.into(),
                     ReleaseRead::ModuleManifest => UpdateError("check_failed"),
                 })?;
+            if preflight && exact && (raw.len() as u64) < limit {
+                self.incomplete("read_release");
+                return Err(UpdateError("check_failed"));
+            }
             Ok(Some(raw))
         };
         if !preflight {
@@ -308,6 +318,21 @@ impl UpdateManager {
         if let Ok(mut diagnostic) = self.0.diagnostic.lock() {
             diagnostic.stage = "prepare_modules".into();
             diagnostic.reason = Some(reason.into());
+        }
+        UpdateError("module_update_failed")
+    }
+
+    /// Keeps the network stage and reason of a failed Core release read; only adds module IDs.
+    pub fn core_release_error(&self, error: UpdateError, modules: &str) -> UpdateError {
+        if !matches!(error.0, "check_failed" | "update_failed") {
+            return self.module_preparation_error(&if modules.is_empty() {
+                error.to_string()
+            } else {
+                format!("{modules}: {error}")
+            });
+        }
+        if let Ok(mut diagnostic) = self.0.diagnostic.lock() {
+            diagnostic.modules = (!modules.is_empty()).then(|| modules.into());
         }
         UpdateError("module_update_failed")
     }
@@ -405,6 +430,7 @@ impl UpdateManager {
                 &release_url,
                 "application/vnd.github+json",
                 MAX_RELEASE_BYTES as u64,
+                false,
                 read,
             )?
             .ok_or(UpdateError("package_missing"))?;

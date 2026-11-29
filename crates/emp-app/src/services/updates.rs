@@ -106,12 +106,7 @@ impl UpdateState {
                             .filter_map(|(module, install)| install.enabled.then_some(module.id()))
                             .collect::<Vec<_>>()
                             .join(", ");
-                        let reason = if ids.is_empty() {
-                            error.to_string()
-                        } else {
-                            format!("{ids}: {error}")
-                        };
-                        updater.module_preparation_error(&reason)
+                        updater.core_release_error(error, &ids)
                     })?;
                     modules.prepare_update(updater, &release)
                 }),

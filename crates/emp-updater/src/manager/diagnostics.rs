@@ -21,6 +21,8 @@ pub struct UpdateDiagnostic {
     pub retry_count: u8,
     #[serde(default)]
     pub retry_limit: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modules: Option<String>,
 }
 
 pub(crate) fn path_for(args: &[String]) -> Option<PathBuf> {
@@ -127,7 +129,11 @@ impl UpdateManager {
     }
 
     pub(crate) fn incomplete_download(&self) {
-        self.stage("download_package");
+        self.incomplete("download_package");
+    }
+
+    pub(crate) fn incomplete(&self, stage: &str) {
+        self.stage(stage);
         if let Ok(mut diagnostic) = self.0.diagnostic.lock() {
             diagnostic.reason = Some("incomplete_download".into());
         }

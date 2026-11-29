@@ -280,6 +280,7 @@ enum FakeReleaseMode {
     IncompatibleModule,
     PreparedModule,
     TemporaryPreparationErrors,
+    ShortManifest,
     PreparationError(PreparationRequest),
 }
 
@@ -303,7 +304,9 @@ impl FakeReleaseMode {
             Self::ReleaseError | Self::PackageError | Self::PreparationError(_) => {
                 budget.with_product_wait(NETWORK_RETRY_BACKOFF.iter().sum())
             }
-            Self::TemporaryPackageError => budget.with_product_wait(NETWORK_RETRY_BACKOFF[0]),
+            Self::TemporaryPackageError | Self::ShortManifest => {
+                budget.with_product_wait(NETWORK_RETRY_BACKOFF[0])
+            }
             Self::TemporaryPreparationErrors => budget
                 .with_product_wait(NETWORK_RETRY_BACKOFF[0])
                 .with_product_wait(NETWORK_RETRY_BACKOFF[0]),
@@ -356,7 +359,9 @@ fn release_server_with_mode(
     let module = format!("EMP-mod-decision-linux-{}", std::env::consts::ARCH);
     let module_worker: &[u8] = if matches!(
         mode,
-        FakeReleaseMode::PreparedModule | FakeReleaseMode::TemporaryPreparationErrors
+        FakeReleaseMode::PreparedModule
+            | FakeReleaseMode::TemporaryPreparationErrors
+            | FakeReleaseMode::ShortManifest
     ) {
         PREPARED_WORKER
     } else {
@@ -377,6 +382,7 @@ fn release_server_with_mode(
         FakeReleaseMode::IncompatibleModule
             | FakeReleaseMode::PreparedModule
             | FakeReleaseMode::TemporaryPreparationErrors
+            | FakeReleaseMode::ShortManifest
     ) {
         assets.push(fixture_asset(&module, module_worker));
     }
@@ -412,6 +418,7 @@ fn release_server_with_mode(
             FakeReleaseMode::IncompatibleModule => 5,
             FakeReleaseMode::PreparedModule => 7,
             FakeReleaseMode::TemporaryPreparationErrors => 9,
+            FakeReleaseMode::ShortManifest => 8,
             FakeReleaseMode::PreparationError(PreparationRequest::Tag) => {
                 NETWORK_RETRY_BACKOFF.len() + 3
             }
@@ -481,6 +488,9 @@ fn release_server_with_mode(
                 manifests += 1;
                 if manifests <= mode.preparation_failures(PreparationRequest::Manifest) {
                     unavailable(&mut stream);
+                } else if matches!(mode, FakeReleaseMode::ShortManifest) && manifests == 1 {
+                    let short = &manifest[..manifest.len() / 2];
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{short}", short.len()).unwrap();
                 } else {
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}", manifest.len()).unwrap();
                 }
@@ -1367,11 +1377,19 @@ fn required_module_incompatible_makes_no_core_package_request() {
 
 #[test]
 fn core_preflight_retries_tag_and_manifest_before_downloading_the_package() {
+    assert_preflight_recovers(FakeReleaseMode::TemporaryPreparationErrors);
+}
+
+#[test]
+fn core_preflight_retries_a_short_manifest_before_downloading_the_package() {
+    assert_preflight_recovers(FakeReleaseMode::ShortManifest);
+}
+
+fn assert_preflight_recovers(mode: FakeReleaseMode) {
     let root = emp_test_support::fixture_dir().unwrap();
     seed_missing_required_module(root.path());
     let package = create_package(root.path());
     let digest = format!("{:x}", Sha256::digest(&package));
-    let mode = FakeReleaseMode::TemporaryPreparationErrors;
     let (repository, server) = release_server_with_mode(package, digest, mode);
     let mut emp = start_authenticated_emp(root.path(), &repository, true);
     server.start();
@@ -1422,10 +1440,9 @@ fn assert_preparation_http_failure(failed: PreparationRequest) {
     let snapshot = wait_for_error(emp.port, &emp.session, "module_update_failed", &deadline);
     let failure = &snapshot["failure"];
     assert_eq!(failure["http_status"], 503);
-    assert!(
-        failure["reason"].as_str().unwrap().contains("decision"),
-        "{failure}"
-    );
+    assert_eq!(failure["stage"], "check_release", "{failure}");
+    assert_eq!(failure["reason"], "http_status", "{failure}");
+    assert_eq!(failure["modules"], "decision", "{failure}");
     assert_eq!(failure["retry_count"], NETWORK_RETRY_BACKOFF.len());
     assert_eq!(
         server
