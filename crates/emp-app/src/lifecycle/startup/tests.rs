@@ -31,26 +31,34 @@ fn prepared_api2_startup_reports_the_missing_artifact_before_a_port_conflict() {
     let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = occupied.local_addr().unwrap();
     let owner = Arc::new(ServiceOwner::acquire(&state).unwrap());
-    let result = ServerHandle::start_recorded(
-        StartupContext {
-            host: address.ip(),
-            port: address.port(),
-            config_path: &config_path,
-            codex_binary: "missing-test-codex",
-            native_auth_path: root.join("codex/auth.json"),
-            open_browser: false,
-            markers: UpdateStartupMarkers::default(),
-            http_client_override: None,
-            admission: ConnectionAdmissionConfig::default(),
-            enable_catalog_refresh_worker: false,
-            external_key: false,
-            official_models: emp_state::official_registry::bundled_snapshot,
-        },
-        Arc::new(Diagnostics::new(&state)),
-        owner,
-        |_| Ok(Startup::PreparedUpdate),
+    let start = || {
+        ServerHandle::start_recorded(
+            StartupContext {
+                host: address.ip(),
+                port: address.port(),
+                config_path: &config_path,
+                codex_binary: "missing-test-codex",
+                native_auth_path: root.join("codex/auth.json"),
+                open_browser: false,
+                markers: UpdateStartupMarkers::default(),
+                http_client_override: None,
+                admission: ConnectionAdmissionConfig::default(),
+                enable_catalog_refresh_worker: false,
+                external_key: false,
+                official_models: emp_state::official_registry::bundled_snapshot,
+            },
+            Arc::new(Diagnostics::new(&state)),
+            Arc::clone(&owner),
+            |_| Ok(Startup::PreparedUpdate),
+        )
+    };
+    assert_eq!(start().err().unwrap().to_string(), "module_not_installed");
+
+    std::fs::write(state.join("recovery-reset.json"), "{}").unwrap();
+    assert_eq!(
+        start().err().unwrap().to_string(),
+        AppError::RecoveryIncomplete.to_string()
     );
-    assert_eq!(result.err().unwrap().to_string(), "module_not_installed");
 }
 
 #[test]

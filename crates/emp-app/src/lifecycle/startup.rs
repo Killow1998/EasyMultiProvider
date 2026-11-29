@@ -5,7 +5,7 @@ use crate::error::AppError;
 use crate::http::auth::{BOOTSTRAP_LIFETIME_SECONDS, BootstrapToken, SessionStore};
 use crate::server::transport::HttpListener;
 use crate::services::connection_admission::{ConnectionAdmission, ConnectionAdmissionConfig};
-use crate::services::modules::{Modules, Startup};
+use crate::services::modules::Startup;
 use crate::services::observation::diagnostics::Diagnostics;
 use crate::util::system_now;
 use base64::Engine as _;
@@ -339,10 +339,6 @@ impl ServerHandle {
         let session =
             load_or_create_web_session(&session_path, now).map_err(AppError::WebSession)?;
         let update = startup(&markers)?;
-        if update != Startup::Normal {
-            let root = config_path.with_file_name("state").join("modules");
-            Modules::open(root).validate_required(update)?;
-        }
         let (backend, listener, callbacks, local_addr) = BackendState::open(
             config_path,
             codex_binary,

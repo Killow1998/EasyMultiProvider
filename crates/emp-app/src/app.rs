@@ -196,6 +196,7 @@ impl BackendState {
         let gateway_path = state_root.join("gateway-clients.json");
         let gateway_clients = crate::modules::GatewayClientsHandle::open(gateway_path, &vault);
         let modules = crate::services::modules::Modules::open(state_root.join("modules"));
+        modules.validate_required(updating)?;
         let gateway_key = emp_state::gateway_key::load_or_create(&state_root.join("gateway-key"))?;
         let (host, port) = sources.listen;
         let (listener, local_addr) = HttpListener::bind(host, port)?;

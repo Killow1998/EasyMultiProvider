@@ -29,6 +29,9 @@ pub(crate) struct V3Host {
 
 pub(super) enum StartError {
     Candidate(&'static str),
+    /// The module's own state location is unusable: no other candidate is tried, a normal cold
+    /// start leaves only this module unavailable.
+    Storage(&'static str),
     Host(io::Error),
 }
 
@@ -56,7 +59,7 @@ impl V3Host {
 impl StartError {
     pub(super) fn into_io(self) -> io::Error {
         match self {
-            Self::Candidate(error) => io::Error::other(error),
+            Self::Candidate(error) | Self::Storage(error) => io::Error::other(error),
             Self::Host(error) => error,
         }
     }
@@ -74,9 +77,7 @@ impl Probe<'_> {
         let registry = &modules.registry;
         let packages = &modules.packages;
         let id = self.module.id();
-        let state_dir = packages
-            .v3_state_dir(id)
-            .map_err(|error| StartError::Host(io::Error::other(error)))?;
+        let state_dir = packages.v3_state_dir(id).map_err(StartError::Storage)?;
         let path = packages
             .verified_path(id, digest)
             .map_err(StartError::Candidate)?;
@@ -137,7 +138,7 @@ impl Probe<'_> {
             let result = (|| {
                 packages
                     .activate_state_dir(&state_dir)
-                    .map_err(StartError::Candidate)?;
+                    .map_err(StartError::Storage)?;
                 if id == AERO_ID {
                     retire(process.take().unwrap());
                     let path = packages

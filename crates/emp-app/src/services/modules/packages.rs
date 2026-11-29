@@ -43,6 +43,7 @@ pub(super) struct Candidate<'a> {
     pub(super) protocol: Protocol,
     pub(super) digest: &'a str,
     pub(super) version: &'a str,
+    pub(super) previous: bool,
 }
 
 impl Install {
@@ -100,7 +101,7 @@ impl Install {
         previous_api2: bool,
     ) -> Vec<Candidate<'_>> {
         let mut candidates = Vec::<Candidate<'_>>::new();
-        let mut add = |protocol, digest, version| {
+        let mut add = |protocol, digest, version, previous| {
             if !candidates
                 .iter()
                 .any(|candidate| candidate.digest == digest)
@@ -109,15 +110,16 @@ impl Install {
                     protocol,
                     digest,
                     version,
+                    previous,
                 });
             }
         };
         if api3 && let Some(artifacts) = self.by_host_api.get("3") {
-            for artifact in [&artifacts.artifact, &artifacts.previous]
-                .into_iter()
-                .flatten()
+            for (artifact, previous) in [(&artifacts.artifact, false), (&artifacts.previous, true)]
             {
-                add(Protocol::V3, &artifact.digest, &artifact.version);
+                if let Some(artifact) = artifact {
+                    add(Protocol::V3, &artifact.digest, &artifact.version, previous);
+                }
             }
         }
         if api2 {
@@ -126,10 +128,11 @@ impl Install {
                     Protocol::V2,
                     digest,
                     self.selected_version().unwrap_or(crate::VERSION),
+                    false,
                 );
             }
             if previous_api2 && let Some(artifact) = &self.previous {
-                add(Protocol::V2, &artifact.digest, &artifact.version);
+                add(Protocol::V2, &artifact.digest, &artifact.version, true);
             }
         }
         candidates
@@ -151,6 +154,17 @@ impl Install {
 
 const BUNDLED_ARTIFACTS: &[(Module, &[u8], &str)] =
     include!(concat!(env!("OUT_DIR"), "/module-transition.rs"));
+
+pub(super) fn bundled_intact() -> Result<(), &'static str> {
+    if BUNDLED_ARTIFACTS.len() != 3
+        || BUNDLED_ARTIFACTS
+            .iter()
+            .any(|&(_, bytes, digest)| format!("{:x}", Sha256::digest(bytes)) != digest)
+    {
+        return Err("legacy_module_transition_missing");
+    }
+    Ok(())
+}
 
 pub(crate) type Installs = BTreeMap<Module, Install>;
 
@@ -229,13 +243,7 @@ impl Packages {
         has_gateway_devices: Option<bool>,
         saved: &mut Installs,
     ) -> Result<(), String> {
-        if BUNDLED_ARTIFACTS.len() != 3
-            || BUNDLED_ARTIFACTS
-                .iter()
-                .any(|&(_, bytes, digest)| format!("{:x}", Sha256::digest(bytes)) != digest)
-        {
-            return Err("legacy_module_transition_missing".into());
-        }
+        bundled_intact()?;
         emp_state::filesystem::create_private_directory(&self.root)
             .map_err(|_| "module_directory_unavailable")?;
         for &(module, _, _) in BUNDLED_ARTIFACTS {

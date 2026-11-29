@@ -254,8 +254,19 @@ impl Modules {
         })
     }
 
+    /// Team may report and acknowledge local usage only after the whole cold-start recovery,
+    /// including the install-table save, succeeded.
     pub(crate) fn team_legacy_background(&self) -> bool {
-        self.registry.running(Module::Team).protocol != Some(Protocol::V3)
+        self.registry_error().is_none()
+            && self.registry.running(Module::Team).protocol != Some(Protocol::V3)
+    }
+
+    pub(crate) fn team_usage_ready(&self) {
+        if self.registry_error().is_none()
+            && let Some(team) = self.registry.get(host::TEAM)
+        {
+            host::usage_ready(&team);
+        }
     }
 
     pub(crate) fn change(
@@ -438,11 +449,13 @@ impl Modules {
         }
         let _changes = self.registry.claim_all();
         let mut updated = self.registry.installs().clone();
-        let enabled = |install: &&Install| install.enabled;
         if !updated.values().any(|install| install.enabled) {
             return Ok(());
         }
-        if updated.values().filter(enabled).any(Install::has_v3) {
+        if updated
+            .values()
+            .any(|install| install.enabled && install.has_v3())
+        {
             return Err(UpdateError("module_update_api3_unsupported"));
         }
         for (&module, install) in updated.iter_mut().filter(|(_, install)| install.enabled) {
@@ -605,14 +618,16 @@ impl Probe<'_> {
         &self,
         candidates: &[Candidate<'_>],
     ) -> Result<(Arc<crate::modules::ActiveWorker>, Option<String>), &'static str> {
-        let mut candidates = candidates
-            .iter()
-            .filter(|candidate| candidate.protocol == Protocol::V2);
+        let api2 = |previous| {
+            candidates
+                .iter()
+                .find(|candidate| {
+                    candidate.protocol == Protocol::V2 && candidate.previous == previous
+                })
+                .map(|candidate| candidate.digest)
+        };
         legacy_runtime(self.module.id()).start_installed(
-            [
-                candidates.next().map(|candidate| candidate.digest),
-                candidates.next().map(|candidate| candidate.digest),
-            ],
+            [api2(false), api2(true)],
             self.current.runtime.as_ref().and_then(Runtime::v2),
             |digest| {
                 self.modules
@@ -632,9 +647,16 @@ impl Probe<'_> {
             Ok(true) => return Ok(false),
             Ok(false) => None,
             Err(StartError::Candidate(error)) => Some(error),
+            Err(StartError::Storage(error)) if startup == Startup::Normal => {
+                modules.registry.clear(self.module, Some(error));
+                return Ok(false);
+            }
             Err(error) => return Err(error.into_io().into()),
         };
-        let bundled = if startup == Startup::BundledUpdate {
+        let recorded_api2 = candidates
+            .iter()
+            .any(|candidate| candidate.protocol == Protocol::V2);
+        let bundled = if startup == Startup::BundledUpdate && !(install.has_v3() && recorded_api2) {
             modules
                 .packages
                 .bundled_fallback(self.module, install)
@@ -698,11 +720,7 @@ impl Modules {
         if let Some(error) = self.gateway_clients.load_error() {
             self.mark_unavailable(Module::Gateway, error);
         }
-        if self.save_error.get().is_none()
-            && let Some(team) = self.registry.get(host::TEAM)
-        {
-            host::usage_ready(&team);
-        }
+        self.team_usage_ready();
         Ok(())
     }
 }
@@ -711,6 +729,9 @@ impl PendingModules {
     pub(crate) fn validate_required(&self, startup: Startup) -> Result<(), AppError> {
         if startup == Startup::Normal {
             return Ok(());
+        }
+        if startup == Startup::BundledUpdate {
+            packages::bundled_intact().map_err(std::io::Error::other)?;
         }
         let Some(saved) = self
             .installs

@@ -560,6 +560,14 @@ fn assert_claude_callback_denied(id: &str, mode: &str) {
     let control = fixture::sideband();
     let emp = cli.start_with(true, Some((&control, id, mode)));
     let wait = deadline();
+    if id == "aero" {
+        let mut probe = fixture::Observation::next(&control, &wait);
+        assert_eq!(
+            probe.read(&wait),
+            None,
+            "the Aero probe exits before activation"
+        );
+    }
     let ready = fixture::Observation::next(&control, &wait);
     let key = fs::read_to_string(cli.workspace.root.join("state/gateway-key")).unwrap();
     let parent = http::send_request(

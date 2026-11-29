@@ -724,9 +724,7 @@ impl<'state> LegacyPolicy<'state> {
     pub(crate) fn completion_recorded(&self, event: &Value) {
         if event["team_usage"].is_object() {
             self.0.backend.team.transition.events.notify_one();
-            if let Some(team) = self.0.backend.modules.registry.get(host::TEAM) {
-                host::usage_ready(&team);
-            }
+            self.0.backend.modules.team_usage_ready();
         }
     }
 

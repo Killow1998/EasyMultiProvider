@@ -1139,13 +1139,13 @@ fn a_state_directory_access_error_prevents_the_probe_from_starting() {
     fs::create_dir_all(&state).unwrap();
     with_runtime_fixture(dir, async |server, _| {
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
-        let denied = state.symlink_metadata();
+        if state.symlink_metadata().is_ok() {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipped: needs an identity without permission overrides");
+            return;
+        }
         let result = change_module(server, "gateway", "enable", 409).await;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(
-            denied.unwrap_err().kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
         assert_eq!(result["error"]["code"], "module_directory_unavailable");
         assert!(!settings.with_file_name("api3.pid").exists());
     });
