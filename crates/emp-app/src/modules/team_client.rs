@@ -188,7 +188,12 @@ impl Operations {
                 return Ok(());
             };
             let lease = Some(lease.clone());
-            *operation = Operation::Completed(terminal, TerminalOwner::Public);
+            let owner = if command.reply.is_closed() {
+                TerminalOwner::Registry
+            } else {
+                TerminalOwner::Public
+            };
+            *operation = Operation::Completed(terminal, owner);
             (active, command, lease)
         };
         drop(command.admission);
