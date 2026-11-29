@@ -1472,6 +1472,39 @@ fn api2_fallback_reads_notices_written_by_the_old_api3_generation() {
 }
 
 #[test]
+fn api2_fallback_keeps_the_notice_history_when_reloading_it_fails() {
+    fixture(true, true, async |server, root, workspace, _| {
+        exhaust_budget(workspace);
+        check_access(server, true).await;
+        let api3 = get(server, "notices", 200).await;
+        change_module(server, "team", "disable", 200).await;
+        let modules = root.join("state/modules");
+        let saved: Value =
+            serde_json::from_slice(&fs::read(modules.join("modules.json")).unwrap()).unwrap();
+        let digest = saved["team"]["by_host_api"]["3"]["artifact"]["digest"]
+            .as_str()
+            .unwrap();
+        fs::rename(
+            modules.join(format!("team-{digest}")),
+            modules.join("disabled-api3"),
+        )
+        .unwrap();
+        let notices = root.join("state/team-budget-notices.json");
+        let written = fs::read(&notices).unwrap();
+        let parked = root.join("state/parked-notices.json");
+        fs::rename(&notices, &parked).unwrap();
+        fs::create_dir(&notices).unwrap();
+        let refused = change_module(server, "team", "enable", 409).await;
+        assert_eq!(refused["error"]["code"], "module_start_failed");
+        fs::remove_dir(&notices).unwrap();
+        fs::rename(&parked, &notices).unwrap();
+        change_module(server, "team", "enable", 200).await;
+        assert_eq!(fs::read(&notices).unwrap(), written);
+        assert_eq!(get(server, "notices", 200).await, api3);
+    });
+}
+
+#[test]
 fn api3_started_management_keeps_its_generation_until_commit() {
     fixture(true, false, async |server, root, workspace, base| {
         let profile = root.join("state/team-profile.json");

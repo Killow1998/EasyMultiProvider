@@ -67,8 +67,8 @@ pub(super) struct TeamState {
 }
 
 impl TeamState {
-    pub(crate) fn reload_budget_notices(&self) {
-        self.budget_notices.reload();
+    pub(crate) fn reload_budget_notices(&self) -> std::io::Result<()> {
+        self.budget_notices.reload()
     }
 
     pub(super) fn open(

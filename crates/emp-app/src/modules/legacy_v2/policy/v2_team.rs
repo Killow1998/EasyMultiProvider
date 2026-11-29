@@ -19,12 +19,12 @@ pub(super) fn open_legacy_team(
 }
 
 impl LegacyPolicy<'_> {
-    pub(crate) fn reload_budget_notices(&self) {
+    pub(crate) fn reload_budget_notices(&self) -> std::io::Result<()> {
         self.0
             .backend
             .team
             .legacy_team_state
-            .reload_budget_notices();
+            .reload_budget_notices()
     }
 
     pub(super) fn check_legacy_route(

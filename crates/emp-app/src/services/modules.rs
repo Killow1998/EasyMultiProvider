@@ -773,7 +773,9 @@ impl Probe<'_> {
                     .get()
                     .and_then(std::sync::Weak::upgrade)
             {
-                legacy_policy(&state).reload_budget_notices();
+                legacy_policy(&state)
+                    .reload_budget_notices()
+                    .map_err(|_| StartError::change("module_start_failed"))?;
             }
             self.owner.slot().configure_v2(self.module, next, rollback);
             Ok(())

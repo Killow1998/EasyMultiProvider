@@ -36,8 +36,14 @@ impl Notices {
         }
     }
 
-    pub(super) fn reload(&self) {
-        *self.history.lock().expect("Team budget notices") = read_budget_notices(&self.path);
+    pub(super) fn reload(&self) -> std::io::Result<()> {
+        let history = match std::fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        *self.history.lock().expect("Team budget notices") = history;
+        Ok(())
     }
 
     pub(super) fn history(&self, session: &Session) -> Value {
