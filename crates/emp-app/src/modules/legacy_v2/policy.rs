@@ -2,12 +2,10 @@ use super::aero;
 use crate::modules::TeamRequestDenied as RequestDenied;
 use crate::modules::{
     AccessContext, AccessFacts, AccessOperation, BudgetOwner, CallHooks, TeamDelegation,
-    UsageAttachment, catalog_hook,
-    hooks::{CancelOnDrop, HookOperation},
-    host, team_access as team_hooks,
+    UsageAttachment, catalog_hook, hooks::HookOperation, host, team_access as team_hooks,
 };
 use crate::server::disconnect::{DisconnectRace, UpstreamCancel};
-use crate::services::catalog::CatalogSources;
+use crate::services::catalog::{CatalogOutcome, CatalogSources};
 use crate::{app::ServerState, server::http::error::HttpReply, services::modules::Action};
 use emp_codex::merged_catalog::CatalogOrigin;
 use emp_domain::{Dialect, ResolvedRoute, RouteResolutionError};
@@ -184,17 +182,14 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     pub(crate) fn project_credentials(&self, config: &mut Value, context: &AccessContext<'_, '_>) {
-        if config.get(team_hooks::PERMISSIONS).is_some() {
-            return;
-        }
-        if context.team_owns_budget(self.0) {
-            team_hooks::project_accounts(
-                self.0,
-                config,
-                context.captured_hooks(self.0),
-                context.deadline,
-            );
-        } else {
+        if team_hooks::project_accounts(
+            self.0,
+            config,
+            &context.captured_hooks(self.0),
+            context.deadline,
+        )
+        .is_none()
+        {
             self.project_legacy_credentials(config);
         }
     }
@@ -241,18 +236,26 @@ impl<'state> LegacyPolicy<'state> {
     pub(crate) fn catalog_credentials<T>(
         &self,
         config: &mut Value,
+        request: Option<(&CallHooks, Option<std::time::Instant>)>,
         read: impl FnOnce(&Value) -> T,
     ) -> T {
         if config.get(team_hooks::PERMISSIONS).is_some() {
-            read(config)
-        } else if team_hooks::active(self.0) {
-            team_hooks::project_accounts(self.0, config, self.call_hooks(None, None), None);
-            read(config)
-        } else {
-            let credentials = read(config);
-            self.project_legacy_credentials(config);
-            credentials
+            return read(config);
         }
+        let captured;
+        let (hooks, deadline) = match request {
+            Some(request) => request,
+            None => {
+                captured = self.call_hooks(None, None);
+                (&captured, None)
+            }
+        };
+        let projected = team_hooks::project_accounts(self.0, config, hooks, deadline);
+        let credentials = read(config);
+        if projected.is_none() && request.is_none() {
+            self.project_legacy_credentials(config);
+        }
+        credentials
     }
 
     pub(crate) fn projects_configuration(&self) -> bool {
@@ -341,7 +344,6 @@ impl<'state> LegacyPolicy<'state> {
         let hooks = context.captured_hooks(self.0);
         let deadline = context.deadline;
         let cancel = context.cancel.take();
-        let mut stop = CancelOnDrop(hooks.operation.clone());
         let wait = async {
             if hooks.projection_generation().is_none() {
                 return Ok(RefreshTarget {
@@ -351,14 +353,15 @@ impl<'state> LegacyPolicy<'state> {
                 });
             }
             let state = self.0.shared().ok_or_else(unavailable)?;
-            let captured = hooks.clone();
-            let projection = tokio::task::spawn_blocking(move || {
-                legacy_policy(&state).account_projection_with(&config, captured, deadline)
-            })
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(unavailable)?;
+            let projection = hooks
+                .clone()
+                .wait(deadline, move |hooks, deadline| {
+                    legacy_policy(&state).account_projection_with(&config, hooks, deadline)
+                })
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(unavailable)?;
             let config = &projection.effective;
             let account = find_account(config, id).unwrap_or(&Value::Null);
             let replacement = account["_emp_shared_source"].as_str().map(str::to_owned);
@@ -390,7 +393,6 @@ impl<'state> LegacyPolicy<'state> {
             DisconnectRace::Ready(Ok(target))
                 if deadline.is_none_or(|deadline| std::time::Instant::now() < deadline) =>
             {
-                stop.0 = None;
                 target
             }
             DisconnectRace::Ready(_) => Err(RequestDenied::Deadline.public_error(self.0)),
@@ -421,7 +423,7 @@ impl<'state> LegacyPolicy<'state> {
             self.0.backend.team.profile().revision(),
         );
         let mut effective = config.clone();
-        team_hooks::project_accounts(self.0, &mut effective, hooks, deadline);
+        team_hooks::project_accounts(self.0, &mut effective, &hooks, deadline);
         Some(ProjectedAccounts {
             config: config.clone(),
             effective,
@@ -502,8 +504,12 @@ impl<'state> LegacyPolicy<'state> {
                     .filter(|operation| operation.has_phase(ProjectCatalog))
             },
         );
-        let mut visible = self.visible_sources(config, operation.as_deref());
-        let mut sources = CatalogSources::load(self.0, &mut visible);
+        let mut visible = self.visible_sources(
+            config,
+            operation.as_deref(),
+            request.map(|(hooks, _)| hooks),
+        );
+        let mut sources = CatalogSources::load(self.0, &mut visible, request);
         let (mut catalog, mut delta) = self.project_catalog(
             config,
             &mut visible,
@@ -513,9 +519,13 @@ impl<'state> LegacyPolicy<'state> {
             request.and_then(|(_, deadline)| deadline),
         );
         delta.expires_at = expires_at;
-        delta.incomplete |= visible[team_hooks::PERMISSIONS]
-            .get(team_hooks::PROJECTION_INCOMPLETE)
-            .is_some();
+        match visible[team_hooks::PERMISSIONS].get(team_hooks::PROJECTION_INCOMPLETE) {
+            Some(Value::Bool(true)) => delta.outcome = CatalogOutcome::Unavailable,
+            Some(_) if delta.outcome == CatalogOutcome::Complete(()) => {
+                delta.outcome = CatalogOutcome::Pending
+            }
+            _ => {}
+        }
         delta.apply(&mut catalog);
         (catalog, delta)
     }
@@ -579,7 +589,12 @@ impl<'state> LegacyPolicy<'state> {
         (rebuilt.unwrap_or(catalog), delta)
     }
 
-    fn visible_sources(&self, config: &Value, operation: Option<&HookOperation>) -> Value {
+    fn visible_sources(
+        &self,
+        config: &Value,
+        operation: Option<&HookOperation>,
+        captured: Option<&CallHooks>,
+    ) -> Value {
         let mut visible = config.clone();
         if super::super::planner::Planner::active(&self.0.backend.modules, Module::Aggregate, false)
             .is_none()
@@ -592,14 +607,15 @@ impl<'state> LegacyPolicy<'state> {
         if operation.is_some_and(team_projects) {
             return visible;
         }
-        let unavailable = self
-            .0
-            .backend
-            .team
-            .profile()
-            .unavailable_providers(self.team_active(), config);
+        let unavailable = self.0.backend.team.profile().unavailable_providers(
+            captured.map_or_else(|| self.team_active(), |hooks| hooks.legacy_team.is_some()),
+            config,
+        );
         if !unavailable.is_empty() {
-            if !team_hooks::active(self.0) {
+            if !captured.map_or_else(
+                || team_hooks::active(self.0),
+                |hooks| hooks.projection_generation().is_some(),
+            ) {
                 visible["accounts"]
                     .as_array_mut()
                     .expect("normalized accounts")
@@ -625,7 +641,7 @@ impl<'state> LegacyPolicy<'state> {
         sources: &mut CatalogSources,
     ) {
         let operation = self.capture_catalog();
-        let mut visible = self.visible_sources(effective, operation.as_deref());
+        let mut visible = self.visible_sources(effective, operation.as_deref(), None);
         let projected = operation
             .as_deref()
             .is_some_and(HookOperation::projects_ordinary_catalog);
@@ -693,8 +709,8 @@ impl<'state> LegacyPolicy<'state> {
         }
         aero::validate_update(current, updated, || {
             let operation = self.capture_catalog();
-            let mut visible = self.visible_sources(updated, operation.as_deref());
-            CatalogSources::load(self.0, &mut visible).merged(&visible, None)
+            let mut visible = self.visible_sources(updated, operation.as_deref(), None);
+            CatalogSources::load(self.0, &mut visible, None).merged(&visible, None)
         })
     }
 
@@ -935,13 +951,13 @@ impl SubscriptionScan<'_> {
         context: &AccessContext<'_, '_>,
     ) -> bool {
         self.owner.api3
-            && config.get(team_hooks::PERMISSIONS).is_none()
             && team_hooks::project_accounts(
                 self.state,
                 config,
-                context.captured_hooks(self.state),
+                &context.captured_hooks(self.state),
                 context.deadline,
             )
+            .unwrap_or_default()
     }
 
     pub(crate) fn search_budget(

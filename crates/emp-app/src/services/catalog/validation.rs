@@ -11,7 +11,7 @@ pub(crate) fn validate_update(
 ) -> Result<(), String> {
     let mut base = updated.clone();
     base["model_groups"] = json!([]);
-    let sources = CatalogSources::load(state, &mut base);
+    let sources = CatalogSources::load(state, &mut base, None);
     validate_subscription_contexts(updated, Some(previous), &sources.native, &sources.accounts)
         .map_err(|error| error.to_string())?;
     let catalog = sources.merged(&base, None);

@@ -1152,13 +1152,23 @@ fn projection_timeout_keeps_the_published_catalog_until_the_worker_retries() {
     let current = Arc::clone(&mode);
     let (entered, blocked) = mpsc::channel();
     let (release, resume) = mpsc::channel();
-    let resume = std::sync::Mutex::new(resume);
-    let budget = test_timeout(Duration::from_secs(10)).duration();
-    let team = catalog_contract(&server, root.path(), json!("host_reply"), move |_| {
+    let resume = std::sync::Mutex::new(Some(resume));
+    let margin = test_timeout(Duration::from_secs(5));
+    let product_wait = HookPhase::ProjectCatalog.local_budget();
+    let budget = margin.duration() + product_wait + product_wait;
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), move |event| {
+        if event["method"] != HookPhase::ProjectCatalog.method() {
+            return Ok(Value::Null);
+        }
         let mode = current.load(Ordering::Acquire);
         if mode == 1 {
-            entered.send(()).unwrap();
-            resume.lock().unwrap().recv_timeout(budget).unwrap();
+            let resume = resume.lock().unwrap().take();
+            if let Some(resume) = resume {
+                entered.send(()).unwrap();
+                resume.recv_timeout(budget).unwrap();
+            } else {
+                return Ok(json!({"status":"invalid"}));
+            }
         }
         let add = if mode == 0 {
             vec![addition(CONTRIBUTED, "team")]
@@ -1184,17 +1194,29 @@ fn projection_timeout_keeps_the_published_catalog_until_the_worker_retries() {
         }
     });
     let done = attempt.begin(
-        Deadline::after(test_timeout(Duration::from_secs(10))),
+        Deadline::starting_at(std::time::Instant::now() + product_wait, margin),
         "incomplete projection",
     );
     blocked.recv_timeout(budget).unwrap();
     assert!(done.wait().unwrap().is_err());
+    let events = crate::tests::internal_events_contract::flushed_journal(root.path(), &state);
+    assert!(
+        events.iter().any(|event| {
+            event["event"] == "module_hook_failed"
+                && event["fields"]["module_id"] == "team"
+                && event["fields"]["phase"] == HookPhase::ProjectCatalog.method()
+                && event["fields"]["reason"] == "Timeout"
+        }),
+        "{events:?}"
+    );
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert!(Arc::ptr_eq(
         &previous,
         &state.catalog.backend_routes().unwrap()
     ));
     assert_eq!(previous.routes.resolve(REVIEW_HISTORY), Some(REVIEW_PAIR));
+    let view = plain_catalog(&server);
+    assert!(contains(&view["data"], "id", REVIEW_PAIR), "{view}");
     mode.store(2, Ordering::Release);
     release.send(()).unwrap();
 
@@ -1228,6 +1250,239 @@ fn projection_timeout_keeps_the_published_catalog_until_the_worker_retries() {
     ));
     server.shutdown().unwrap();
     drop((team, aero));
+}
+
+#[cfg(unix)]
+#[test]
+fn aggregate_catalog_reread_uses_the_captured_team_and_parent_deadline() {
+    use emp_modules::aggregate_plan::PLAN;
+    let group = "auto/fixture";
+    let (root, server) = image_server_with(
+        "http://127.0.0.1:1",
+        "missing-test-codex",
+        |root, config| {
+            configure(config);
+            install_team_catalog_fixture(root);
+            config["model_groups"] = json!([{"id":group,"name":"Fixture","policy":"priority","sources":[MODEL,"gpt-6.1-sol"]}]);
+        },
+    );
+    let aggregate = install_contract(
+        &server,
+        root.path(),
+        "aggregate",
+        1,
+        json!([{"type":"aggregate_plan"}]),
+        json!({(PLAN):"host_reply"}),
+        |request| {
+            Ok(json!({"Ok":{
+                "candidate_ids":[request["params"]["candidates"][0]["id"]],"rotate":false
+            }}))
+        },
+    );
+    let (projecting, projections) = mpsc::channel();
+    let catalog = install_contract(
+        &server,
+        root.path(),
+        "catalog-fixture",
+        1,
+        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+        json!({(HookPhase::ProjectCatalog.method()):"block"}),
+        move |request| {
+            if request["method"] == HookPhase::ProjectCatalog.method() {
+                projecting
+                    .send(request["params"]["operation_id"].clone())
+                    .unwrap();
+            }
+            Ok(Value::Null)
+        },
+    );
+    let state = &server.state;
+    let policy = crate::modules::legacy_policy(state);
+    assert!(policy.team_active());
+    let hooks = policy.call_hooks(Some("captured-aggregate-catalog"), None);
+    let retired = stage_api3_team_fixture(&server);
+    let (new_call, calls) = mpsc::channel();
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        json!("block"),
+        allow(),
+        move |request| {
+            new_call.send(request).unwrap();
+            Ok(Value::Null)
+        },
+    );
+    retired.finish();
+    let config = state.backend.configuration.snapshot().unwrap();
+    let body = json!({"model":group,"input":"fixture"});
+    let headers = BTreeMap::from([("session-id".into(), "captured-aggregate-catalog".into())]);
+    let started = std::time::Instant::now();
+    let route = policy
+        .select_source(
+            &config,
+            body.as_object().unwrap(),
+            crate::modules::AccessContext::new(&headers, None)
+                .with_hooks(&hooks)
+                .with_deadline(Some(
+                    started + HookPhase::ProjectAccounts.local_budget() / 5,
+                )),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(route.provider_id, "provider");
+    assert!(started.elapsed() < HookPhase::ProjectAccounts.local_budget());
+    assert_eq!(
+        projections
+            .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
+            .unwrap(),
+        "captured-aggregate-catalog"
+    );
+    assert!(calls.try_recv().is_err());
+    catalog
+        .connection()
+        .call(
+            "module.release",
+            Value::Null,
+            test_timeout(Duration::from_secs(5)).duration(),
+        )
+        .unwrap();
+    server.shutdown().unwrap();
+    drop((aggregate, catalog, team));
+}
+
+#[cfg(unix)]
+#[test]
+fn api2_team_login_returns_the_committed_session_during_a_catalog_timeout() {
+    use std::io::Write as _;
+    let identity = json!({"workspace":{"id":WORKSPACE,"name":"Fixture"},
+        "member":{"id":MEMBER,"role":"team_admin","sync":true,"publish":true}});
+    let reply = {
+        let mut reply = identity.clone();
+        reply["token"] = json!("fixture-session");
+        reply.to_string()
+    };
+    let upstream = OneShotUpstream::serve(1, move |stream| {
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+    });
+    let base = upstream.base_url().trim_end_matches("/v1").to_owned();
+    let (root, server) = image_server_with(
+        "http://127.0.0.1:1",
+        "missing-test-codex",
+        |root, _| {
+            install_team_login_fixture(
+                root,
+                &format!(
+                    r#"while read -r line; do
+case "$line" in
+    *'"action":"endpoint"'*) printf '%s\n' '{{"value":{{"url":"{base}/login","method":"post"}}}}' ;;
+    *'"action":"identity"'*) printf '%s\n' '{{"value":{{"migration_allowed":true,"sync_allowed":true}}}}' ;;
+    *) printf '%s\n' '{{"value":[]}}' ;;
+esac
+done"#
+                ),
+            );
+        },
+    );
+    crate::modules::legacy_policy(&server.state).isolate_team_for_test();
+    let contributor = install_contract(
+        &server,
+        root.path(),
+        "catalog-fixture",
+        1,
+        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+        json!({(HookPhase::ProjectCatalog.method()):"block"}),
+        |_| Ok(Value::Null),
+    );
+    let path = crate::services::catalog::generated_catalog_path(&server.state);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, br#"{"unpublished":true}"#).unwrap();
+    let body = json!({"base":base,"name":"Fixture","password":"fixture-password"}).to_string();
+    let wire = post(
+        &server,
+        "/api/team/login",
+        body.as_bytes(),
+        &[&session_header(&server)],
+    );
+    assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+    assert_eq!(parsed_body(&wire)["identity"], identity);
+    let profile = crate::modules::legacy_policy(&server.state)
+        .reopen_team_status_for_test(
+            root.path().join("state/team-profile.json"),
+            &server.state.backend.configuration.snapshot().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(profile["joined"], true);
+    assert_eq!(std::fs::read(path).unwrap(), br#"{"unpublished":true}"#);
+    server.shutdown().unwrap();
+    drop(contributor);
+}
+
+#[test]
+fn startup_recovers_the_integration_lease_when_catalog_projection_times_out() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use emp_codex::configuration::{IMAGE_MCP_FIELD, REALTIME_SIDEBAND_FIELD};
+    let (root, server) =
+        image_server_with(
+            "http://127.0.0.1:1",
+            "missing-test-codex",
+            |root, config| {
+                configure(config);
+                let claims = json!({"https://api.openai.com/auth":{"chatgpt_plan_type":"free"}});
+                let token = format!(
+                    "fixture.{}.fixture",
+                    URL_SAFE_NO_PAD.encode(claims.to_string())
+                );
+                std::fs::write(root.join("codex/auth.json"), json!({"tokens":{
+                "access_token":"native-fixture","account_id":"native-fixture","id_token":token
+            }}).to_string()).unwrap();
+            },
+        );
+    let state = &server.state;
+    let manager = &state.backend.integration.manager;
+    let path = crate::services::catalog::generated_catalog_path(state);
+    let port = server.local_addr().port();
+    let previous = format!("http://127.0.0.1:{port}/v1");
+    let desired = format!("http://localhost:{port}/v1");
+    assert!(
+        manager
+            .enable_with_options(&previous, path.to_str(), true, Some(&previous), None)
+            .unwrap()
+            .ok()
+    );
+    let (entered, observing) = mpsc::channel();
+    let contributor = catalog_contract(&server, root.path(), json!("block"), move |event| {
+        if event["method"] == HookPhase::ProjectCatalog.method() {
+            entered.send(()).unwrap();
+        }
+        Ok(Value::Null)
+    });
+    crate::services::startup::reconcile_with_base_url(state, &desired).unwrap();
+    observing
+        .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
+        .unwrap();
+    let status = manager.status().unwrap();
+    assert_eq!(
+        status.fields["openai_base_url"].value.as_deref(),
+        Some(desired.as_str())
+    );
+    assert_eq!(
+        status.fields[REALTIME_SIDEBAND_FIELD].value.as_deref(),
+        Some(desired.as_str())
+    );
+    assert!(!status.fields["model_catalog_json"].present);
+    assert!(status.fields[IMAGE_MCP_FIELD].present);
+    let events = crate::tests::internal_events_contract::flushed_journal(root.path(), state);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "module_hook_failed"
+                && event["fields"]["reason"] == "Timeout"),
+        "{events:?}"
+    );
+    server.shutdown().unwrap();
+    drop(contributor);
 }
 
 #[test]

@@ -153,7 +153,7 @@ impl TeamState {
                 store.recovery_required = false;
                 self.save_store(state, store)?;
                 self.transition.events.notify_one();
-                after_commit(state, CommittedChange::Team).map_err(|_| Failure::unavailable())?;
+                let _ = after_commit(state, CommittedChange::Team);
                 return self.local_status();
             }
             command => command,

@@ -4,7 +4,7 @@ use crate::http::request::percent_decode;
 use crate::http::request::query_values;
 use crate::http::response::json_error_body;
 use crate::server::http::error::{EntryError, JsonReply};
-use crate::services::catalog::{self, DiscoveryError, server_catalog_with_routes};
+use crate::services::catalog::{self, DiscoveryError, effective_catalog};
 use emp_codex::preserve_native_catalog;
 use serde_json::Value;
 use serde_json::json;
@@ -47,10 +47,6 @@ pub(crate) fn models_request(
     request: Request<'_>,
     state: &ServerState,
 ) -> Result<JsonReply, EntryError> {
-    let config = match state.backend.configuration.read() {
-        Ok(config) => config.clone(),
-        Err(_) => return Err(EntryError::internal()),
-    };
     if request.raw_path() == "/v1/models" {
         crate::services::catalog::request_refresh(state, false);
     }
@@ -60,14 +56,21 @@ pub(crate) fn models_request(
         .find(|version| !version.is_empty())
         .map(String::as_str);
     let rich = request.raw_path() == "/v1/models" && client_version.is_some();
-    if rich && preserve_native_catalog(&config).is_err() {
-        return Err(EntryError::internal());
+    if rich {
+        let config = state
+            .backend
+            .configuration
+            .published()
+            .map_err(|_| EntryError::internal())?;
+        preserve_native_catalog(&config).map_err(|_| EntryError::internal())?;
     }
-    let (catalog, routes) = server_catalog_with_routes(state, &config);
+    let snapshot = effective_catalog(state).map_err(|_| EntryError::internal())?;
+    let config = &snapshot.config;
+    let catalog = &snapshot.catalog;
     if let Some(raw_id) = request.raw_path().strip_prefix("/v1/models/") {
         let id = percent_decode(raw_id, false);
-        let ordinary = emp_state::config::resolve_client_model(&config, &id);
-        let canonical = ordinary.as_deref().or_else(|| routes.resolve(&id));
+        let ordinary = emp_state::config::resolve_client_model(config, &id);
+        let canonical = ordinary.as_deref().or_else(|| snapshot.routes.resolve(&id));
         if let Some(canonical) = canonical
             && catalog["models"].as_array().is_some_and(|models| {
                 models
@@ -85,13 +88,13 @@ pub(crate) fn models_request(
         ));
     }
     if rich {
-        let (catalog, etag) = catalog::client_view(&config, catalog, client_version, true);
+        let (catalog, etag) = catalog::client_view(config, catalog.clone(), client_version, true);
         let etag = etag
             .expect("rich model ETag")
             .map_err(|_| EntryError::internal())?;
         return Ok(JsonReply::ok_json(&catalog).with_header("ETag", etag));
     }
-    let catalog = emp_codex::merged_catalog::client_catalog(&config, catalog);
+    let catalog = emp_codex::merged_catalog::client_catalog(config, catalog.clone());
     let models = catalog["models"]
         .as_array()
         .expect("catalog models")

@@ -411,7 +411,7 @@ impl Profile {
                 catalog::request_publication(state);
                 false
             } else if changed {
-                after_commit(state, CommittedChange::Team).is_ok()
+                after_commit(state, CommittedChange::Team).is_ok_and(|path| path.is_some())
             } else {
                 crate::services::catalog::retry_catalog_publication(state).is_ok()
             },

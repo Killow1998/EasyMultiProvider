@@ -1,5 +1,5 @@
 use crate::app::ServerState;
-use crate::services::configuration::{CommittedChange, after_commit};
+use crate::services::catalog::{self, CatalogOutcome};
 use crate::services::observation::operation::{OperationObservation, observe};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -207,7 +207,7 @@ pub(crate) fn import(
                     .ok_or(MigrationError::Internal)?
                     .map_err(MigrationError::invalid)
             })?;
-            finish_import(state, summary, receipt)
+            Ok(finish_import(state, summary, receipt))
         },
     )
 }
@@ -216,16 +216,20 @@ fn finish_import(
     state: &ServerState,
     summary: emp_state::migration::MigrationImportSummary,
     receipt: &mut OperationObservation,
-) -> Result<Value, MigrationError> {
+) -> Value {
     receipt.check("bundle_committed", Some(true));
-    let path = after_commit(state, CommittedChange::Migration(receipt))
-        .and_then(|catalog_path| catalog_path.ok_or(()))
-        .map_err(|_| MigrationError::Internal)?;
+    let published = receipt.step("publish_catalog", || catalog::publish_after_commit(state));
+    receipt.check(
+        "catalog_published",
+        Some(matches!(published, Ok(CatalogOutcome::Complete(_)))),
+    );
+    receipt.check("runtime_catalog_matches_target", None);
+    let path = catalog::generated_catalog_path(state);
     let mut result = serde_json::json!({"status":"ok","accounts":summary.accounts,"providers":summary.providers,"models":summary.models,"catalog_path":path.to_string_lossy()});
     if summary.renamed_accounts > 0 {
         result["renamed_accounts"] = summary.renamed_accounts.into();
     }
-    Ok(result)
+    result
 }
 
 fn commit_selected(
@@ -257,5 +261,5 @@ fn commit_selected(
         })
         .ok_or(MigrationError::Internal)?
     })?;
-    finish_import(state, summary, receipt)
+    Ok(finish_import(state, summary, receipt))
 }

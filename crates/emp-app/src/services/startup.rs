@@ -1,7 +1,7 @@
 //! Recover only an integration lease that targets this actual listener/catalog.
 use crate::app::ServerState;
 use crate::services::accounts::native_subscription_headers;
-use crate::services::catalog::{generated_catalog_path, refresh_catalog};
+use crate::services::catalog::{self, generated_catalog_path};
 use crate::services::integration::endpoint::is_previous_loopback_url;
 use crate::services::runtime::mark_pending;
 use std::sync::atomic::Ordering;
@@ -10,7 +10,7 @@ pub(crate) fn reconcile(state: &ServerState) -> Result<(), ()> {
     reconcile_with_base_url(state, &state.base_url)
 }
 
-fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Result<(), ()> {
+pub(crate) fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Result<(), ()> {
     let integration = &state.backend.integration;
     let manager = &integration.manager;
     let _operation = manager.operation_lock().map_err(|_| ())?;
@@ -56,61 +56,45 @@ fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Result<(), ()
             "emp",
             "EMP restarted; runtime catalog was not assumed",
         )?;
-        refresh_catalog(state)?;
-        let dynamic = native_subscription_headers(&state.backend.codex.auth_path).is_some();
-        if let Some(lease) = result.lease.as_ref()
-            && (is_previous_loopback_url(
-                lease.fields["openai_base_url"].applied.value.as_deref(),
-                base_url,
-            ) || dynamic
-                && lease.fields["openai_base_url"].applied.value.as_deref() == Some(base_url)
-                && (lease.fields["model_catalog_json"].applied.present
-                    || lease.fields[emp_codex::configuration::REALTIME_SIDEBAND_FIELD]
-                        .applied
-                        .value
-                        .as_deref()
-                        != Some(base_url)))
-        {
-            let catalog = if dynamic {
-                None
-            } else {
-                lease.fields["model_catalog_json"].applied.value.as_deref()
-            };
-            let sideband = (dynamic
-                || is_previous_loopback_url(
-                    lease.fields[emp_codex::configuration::REALTIME_SIDEBAND_FIELD]
-                        .applied
-                        .value
-                        .as_deref(),
-                    base_url,
-                ))
-            .then_some(base_url);
-            if !manager.restore().map_err(|_| ())?.ok() {
-                return Err(());
-            }
-            if !manager
-                .enable_with_options(base_url, catalog, true, sideband, None)
-                .map_err(|_| ())?
-                .ok()
-            {
-                return Err(());
-            }
-            mark_pending(state, "emp", "EMP configuration applied")?;
-        }
         let auth = emp_codex::configuration::local_auth::read(&state.backend.codex.auth_path)
             .map_err(|_| ())?
             .unwrap_or_default();
-        if (crate::services::integration::enable::image_mcp_required(&auth)
-            || result.lease.as_ref().is_some_and(|lease| {
-                lease.fields[emp_codex::configuration::IMAGE_MCP_FIELD]
-                    .applied
-                    .present
-            }))
-            && !super::integration::enable::apply(state)
-                .map_err(|_| ())?
-                .ok()
-        {
-            return Err(());
+        let image_mcp =
+            super::integration::enable::image_mcp_config(state, &auth).map_err(|_| ())?;
+        if let Some(lease) = result.lease.as_ref() {
+            use emp_codex::configuration::{IMAGE_MCP_FIELD, REALTIME_SIDEBAND_FIELD};
+            let previous_base = lease.fields["openai_base_url"].applied.value.as_deref();
+            let previous_sideband = &lease.fields[REALTIME_SIDEBAND_FIELD].applied;
+            let previous_catalog = &lease.fields["model_catalog_json"].applied;
+            let dynamic = native_subscription_headers(&state.backend.codex.auth_path).is_some();
+            let migrate = is_previous_loopback_url(previous_base, base_url)
+                || dynamic
+                    && (previous_catalog.present
+                        || previous_sideband.value.as_deref() != Some(base_url));
+            if migrate && !manager.restore().map_err(|_| ())?.ok() {
+                return Err(());
+            }
+            if migrate || image_mcp.is_some() || lease.fields[IMAGE_MCP_FIELD].applied.present {
+                let catalog = (!dynamic)
+                    .then_some(previous_catalog.value.as_deref())
+                    .flatten();
+                let sideband = (dynamic
+                    || is_previous_loopback_url(previous_sideband.value.as_deref(), base_url))
+                .then_some(base_url);
+                if !manager
+                    .enable_with_options(base_url, catalog, true, sideband, image_mcp.as_ref())
+                    .map_err(|_| ())?
+                    .ok()
+                {
+                    return Err(());
+                }
+                if migrate {
+                    mark_pending(state, "emp", "EMP configuration applied")?;
+                }
+            }
+        }
+        if catalog::retry_catalog_publication(state).is_err() {
+            catalog::request_refresh(state, false);
         }
     }
     let auto_enable = state

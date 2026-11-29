@@ -84,6 +84,25 @@ fn legacy_aero_panel_write_cannot_commit_after_disable() {
 }
 
 #[cfg(unix)]
+fn install_team_login_fixture(root: &Path, worker: &str) {
+    crate::server::http::tests::install_worker_fixture(
+        root,
+        emp_modules::Module::Team,
+        "fixture",
+        worker,
+    );
+}
+
+#[cfg(unix)]
+fn stage_api3_team_fixture(server: &ServerHandle) -> crate::modules::registry::Drain<'_> {
+    let registry = &server.state.backend.modules.registry;
+    registry.installs().remove(&emp_modules::Module::Team);
+    let claim = registry.claim("team").unwrap();
+    claim.select_protocol(crate::modules::registry::Protocol::V3);
+    claim.pause().unwrap()
+}
+
+#[cfg(unix)]
 fn install_team_catalog_fixture(root: &Path) {
     crate::server::http::tests::install_worker_fixture(
         root,

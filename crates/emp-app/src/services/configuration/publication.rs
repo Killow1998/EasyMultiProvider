@@ -16,7 +16,6 @@ pub(crate) enum CommittedChange<'a> {
     },
     ContextPreference(&'a mut OperationObservation),
     AccountSource(&'a str),
-    Migration(&'a mut OperationObservation),
     Team,
     Module(Module),
     NativeLogin,
@@ -48,36 +47,29 @@ pub(crate) fn after_commit(
             None
         }
         CommittedChange::ContextPreference(receipt) => {
-            let refreshed = receipt.step("publish_catalog", || catalog::refresh_catalog(state));
+            let published = receipt.step("publish_catalog", || catalog::publish_catalog(state));
             catalog::request_refresh(state, false);
             receipt.fact("subscription_refresh", "requested");
-            let (path, _) = refreshed?;
-            receipt.check("catalog_published", Some(true));
+            let published = published?.complete();
+            receipt.check("catalog_published", Some(published.is_some()));
             receipt.check("runtime_catalog_matches_target", None);
-            Some(path)
+            published.map(|(path, _)| path)
         }
         CommittedChange::AccountSource(id) => {
             catalog::account_source_changed(state, id);
             None
         }
-        CommittedChange::Migration(receipt) => {
-            let (path, _) = receipt.step("publish_catalog", || catalog::refresh_catalog(state))?;
-            receipt.check("catalog_published", Some(true));
-            receipt.check("runtime_catalog_matches_target", None);
-            Some(path)
-        }
         CommittedChange::Team => {
             state.backend.modules.registry.invalidate_catalog();
-            let (path, _) = catalog::refresh_catalog(state)?;
-            Some(path)
+            catalog::publish_after_commit(state)?
+                .complete()
+                .map(|(path, _)| path)
         }
         CommittedChange::Module(Module::Aggregate | Module::Team | Module::Aero) => {
-            if let Ok((path, _)) = catalog::refresh_catalog(state) {
-                Some(path)
-            } else {
-                catalog::request_refresh(state, false);
-                None
-            }
+            catalog::publish_after_commit(state)
+                .ok()
+                .and_then(catalog::CatalogOutcome::complete)
+                .map(|(path, _)| path)
         }
         CommittedChange::Module(_) => {
             catalog::refresh_backend_routes(state);

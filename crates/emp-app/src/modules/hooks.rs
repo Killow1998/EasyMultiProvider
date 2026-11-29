@@ -214,7 +214,11 @@ impl HookOperation {
             let check_team = team && phase == HookPhase::CheckAccess;
             let lease = match module.admission.acquire() {
                 Some(lease) => lease,
-                None if check_team && skip_unavailable_team => continue,
+                None if check_team && skip_unavailable_team
+                    || !team && phase == HookPhase::ProjectAccounts =>
+                {
+                    continue;
+                }
                 None if check_team
                     || matches!(
                         phase,
@@ -301,13 +305,14 @@ impl HookOperation {
             if check_team && reason == Failure::Unavailable && skip_unavailable_team {
                 continue;
             }
-            if matches!(
-                phase,
-                HookPhase::ResolveRoute | HookPhase::CheckAccess | HookPhase::ProjectAccounts
-            ) {
+            if matches!(phase, HookPhase::ResolveRoute | HookPhase::CheckAccess)
+                || team && phase == HookPhase::ProjectAccounts
+            {
                 return Err(reason);
             }
-            incomplete = Some(reason);
+            if incomplete != Some(Failure::Unavailable) {
+                incomplete = Some(reason);
+            }
         }
         if collect.is_some()
             && let Some(reason) = incomplete

@@ -14,10 +14,14 @@ pub(crate) struct CatalogSources {
 
 impl CatalogSources {
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    pub(crate) fn load(state: &ServerState, config: &mut Value) -> Self {
+    pub(crate) fn load(
+        state: &ServerState,
+        config: &mut Value,
+        request: Option<(&crate::modules::CallHooks, Option<std::time::Instant>)>,
+    ) -> Self {
         let native = emp_codex::load_native_catalog(config);
         let team = crate::modules::legacy_policy(state);
-        let credentials = team.catalog_credentials(config, |config| {
+        let credentials = team.catalog_credentials(config, request, |config| {
             credentials_from(config, &state.backend.configuration.vault, |account| {
                 account
                     .get("_emp_catalog_auth_file")

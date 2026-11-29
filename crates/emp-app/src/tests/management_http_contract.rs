@@ -18,6 +18,16 @@ fn response_json(response: &str) -> Value {
 
 #[test]
 fn migration_export_and_import_cross_the_authenticated_http_boundary() {
+    migration_roundtrip(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_import_returns_success_while_catalog_projection_times_out() {
+    migration_roundtrip(true);
+}
+
+fn migration_roundtrip(projection_times_out: bool) {
     let source_directory = emp_test_support::fixture_dir().unwrap();
     let source_root = canonical_root(&source_directory);
     let source_config = source_root.join("config.json");
@@ -75,16 +85,49 @@ fn migration_export_and_import_cross_the_authenticated_http_boundary() {
         "bundle":STANDARD.encode(bundle)
     }))
     .unwrap();
-    let imported = post(
+    use emp_modules::manifest::HookPhase::ProjectCatalog;
+    let budget = test_timeout(Duration::from_secs(5));
+    #[cfg(unix)]
+    let contributor = projection_times_out.then(|| {
+        use crate::tests::native_api_contract::images::team_hooks::install_contract;
+        let (ready, paused) = std::sync::mpsc::channel();
+        let paused = Mutex::new(Some(paused));
+        let module = install_contract(
+            &target,
+            &target_root,
+            "catalog-fixture",
+            1,
+            json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+            json!({(ProjectCatalog.method()):"host_reply"}),
+            move |event| {
+                if event["method"] == ProjectCatalog.method() {
+                    let paused = paused.lock().unwrap().take();
+                    if let Some(paused) = paused {
+                        let until =
+                            Instant::now() + ProjectCatalog.local_budget() + budget.duration();
+                        paused
+                            .recv_timeout(until.saturating_duration_since(Instant::now()))
+                            .unwrap();
+                    }
+                }
+                Ok(json!({"status":"declined"}))
+            },
+        );
+        (module, ready)
+    });
+    let imported = post_before(
         &target,
         "/api/migration/import",
         &import_body,
         &[&session_header(&target)],
+        &Deadline::starting_at(Instant::now() + ProjectCatalog.local_budget(), budget),
     );
     assert!(imported.starts_with("HTTP/1.1 200 OK\r\n"), "{imported}");
-    let config = request(&target, "/api/config", &[&session_header(&target)]);
-    assert!(config.contains("demo/model"));
-    assert!(!config.contains("\"api_key\":\"secret\""));
+    if !projection_times_out {
+        let config = request(&target, "/api/config", &[&session_header(&target)]);
+        assert!(config.contains("demo/model"));
+        assert!(!config.contains("\"api_key\":\"secret\""));
+    }
     let stored = target
         .state
         .backend
@@ -98,6 +141,43 @@ fn migration_export_and_import_cross_the_authenticated_http_boundary() {
         provider_api_key(&provider, &target.state.backend.configuration.vault),
         "secret"
     );
+    #[cfg(unix)]
+    if let Some((module, ready)) = contributor {
+        use crate::services::catalog;
+        let state = target.state.clone();
+        let path = catalog::generated_catalog_path(&state);
+        assert!(!path.exists(), "a partial catalog reached disk");
+        let committed: Value =
+            serde_json::from_slice(&std::fs::read(&target_config).unwrap()).unwrap();
+        assert_eq!(committed["models"][0]["id"], "demo/model");
+        ready.send(()).unwrap();
+        let worker_state = state.clone();
+        let worker = Observation::spawn(move |probe| {
+            let request = probe.next_request().unwrap();
+            *worker_state
+                .lifecycle
+                .test_hooks
+                .before_catalog_wait
+                .lock()
+                .unwrap() = Some(Box::new(move || request.complete(())));
+            catalog::run_refresh_worker(&worker_state);
+        });
+        let published = worker.begin(Deadline::after(budget), "catalog worker after migration");
+        let result = published.wait();
+        state.request_shutdown();
+        catalog::stop_refresh_worker(&state);
+        drop(worker);
+        result.unwrap();
+        let catalog: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(
+            catalog["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["slug"] == "Demo/model")
+        );
+        drop(module);
+    }
     target.shutdown().unwrap();
 }
 

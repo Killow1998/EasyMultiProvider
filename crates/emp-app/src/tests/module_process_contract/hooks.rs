@@ -67,7 +67,7 @@ pub(super) fn child(output: File) {
                 .call(
                     HOST_HOOK,
                     json!({"method":method,"params":params}),
-                    budget(),
+                    gate_budget,
                 )
                 .unwrap();
             if behavior == "host_reply" {

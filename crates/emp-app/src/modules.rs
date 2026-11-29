@@ -13,6 +13,8 @@ pub(crate) mod hooks;
 pub(crate) mod host;
 pub(crate) mod identity;
 mod legacy_v2;
+#[path = "modules/registry/panel_ui.rs"]
+mod panel_ui;
 pub(crate) mod planner;
 pub mod process;
 pub mod registry;

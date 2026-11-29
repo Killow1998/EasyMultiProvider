@@ -89,7 +89,28 @@ pub(crate) fn apply(state: &ServerState) -> Result<IntegrationResult, EnableErro
     let auth = emp_codex::configuration::local_auth::read(auth_path)
         .map_err(|_| EnableError::Unavailable(409))?
         .ok_or(EnableError::Unavailable(409))?;
-    let image_mcp = if image_mcp_required(&auth) {
+    let image_mcp = image_mcp_config(state, &auth)?;
+    let result = manager
+        .enable_with_options(
+            base_url,
+            if dynamic { None } else { Some(path.as_ref()) },
+            true,
+            dynamic.then_some(base_url.as_str()),
+            image_mcp.as_ref(),
+        )
+        .map_err(|_| EnableError::Unavailable(409));
+    if created && !result.as_ref().is_ok_and(|result| result.ok()) {
+        emp_codex::configuration::local_auth::restore(auth_path)
+            .map_err(|_| EnableError::Unavailable(409))?;
+    }
+    result
+}
+
+pub(crate) fn image_mcp_config(
+    state: &ServerState,
+    auth: &serde_json::Value,
+) -> Result<Option<emp_codex::configuration::ImageMcpConfig>, EnableError> {
+    Ok(if image_mcp_required(auth) {
         Some(emp_codex::configuration::ImageMcpConfig {
             command: std::env::current_exe()
                 .map_err(|_| EnableError::Unavailable(409))?
@@ -107,19 +128,5 @@ pub(crate) fn apply(state: &ServerState) -> Result<IntegrationResult, EnableErro
         })
     } else {
         None
-    };
-    let result = manager
-        .enable_with_options(
-            base_url,
-            if dynamic { None } else { Some(path.as_ref()) },
-            true,
-            dynamic.then_some(base_url.as_str()),
-            image_mcp.as_ref(),
-        )
-        .map_err(|_| EnableError::Unavailable(409));
-    if created && !result.as_ref().is_ok_and(|result| result.ok()) {
-        emp_codex::configuration::local_auth::restore(auth_path)
-            .map_err(|_| EnableError::Unavailable(409))?;
-    }
-    result
+    })
 }

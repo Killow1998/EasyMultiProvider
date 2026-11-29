@@ -211,6 +211,39 @@ fn allow() -> Value {
 }
 
 #[test]
+fn project_accounts_continues_after_a_non_team_protocol_error() {
+    let case = Case::new(project(json!({"selected":SHARED})), allow());
+    let contributor = install_hooks(
+        &case.server,
+        case._root.path(),
+        "aaa",
+        json!({"status":"invalid"}),
+        Value::Null,
+        |_| Ok(Value::Null),
+    );
+    let state = &case.server.state;
+    let config = state.backend.configuration.snapshot().unwrap();
+    let projected = crate::modules::legacy_policy(state)
+        .account_projection(&config)
+        .unwrap();
+    assert_eq!(
+        projected.effective["_emp_team_permissions"][SHARED]["available"],
+        true
+    );
+    let events = crate::tests::internal_events_contract::flushed_journal(case._root.path(), state);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "module_hook_failed"
+                && event["fields"]["module_id"] == "aaa"
+                && event["fields"]["reason"] == "InvalidReply"),
+        "{events:?}"
+    );
+    case.close();
+    drop(contributor);
+}
+
+#[test]
 fn account_projection_obeys_the_parent_deadline() {
     let (root, server) = image_server("http://127.0.0.1:1");
     let (sent, events) = mpsc::channel();
@@ -227,7 +260,7 @@ fn account_projection_obeys_the_parent_deadline() {
     );
     let state = &server.state;
     let started = std::time::Instant::now();
-    let deadline = std::time::Instant::now() + test_timeout(Duration::from_secs(1)).duration();
+    let deadline = std::time::Instant::now() + HookPhase::ProjectAccounts.local_budget() / 5;
     let policy = crate::modules::legacy_policy(state);
     let hooks = policy.call_hooks(None, None);
     let result = state.backend.transport.runtime.block_on(

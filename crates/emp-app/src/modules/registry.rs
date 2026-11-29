@@ -1,8 +1,7 @@
-mod panel_ui;
-
 use super::{
     ActiveWorker,
     callbacks::CallbackHost,
+    panel_ui,
     process::{DataEndpoint, ModuleProcess, ValidatedManifest},
 };
 use crate::http::{
@@ -731,10 +730,11 @@ impl ModuleRegistry {
                 active: slot.runtime.is_some(),
                 protocol: slot.protocol,
                 ui: panel_ui::entry(
-                    module,
+                    module.id(),
                     slot.runtime
                         .as_ref()
                         .and_then(|runtime| runtime.panel(module, slot.generation)),
+                    super::legacy_v2::panel_factory(module),
                 ),
                 artifact: slot.runtime.as_ref().and_then(Runtime::artifact).cloned(),
                 error: slot.error,
@@ -808,6 +808,14 @@ impl ModuleRegistry {
 
     pub(crate) fn invalidate_catalog(&self) {
         self.catalog_generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn aero_uses_api2(&self) -> bool {
+        self.running(Module::Aero)
+            .runtime
+            .as_ref()
+            .and_then(Runtime::v2)
+            .is_some_and(|worker| !worker.admission.draining())
     }
 
     pub(crate) fn has_inference_backends(&self) -> bool {

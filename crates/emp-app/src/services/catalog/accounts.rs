@@ -22,6 +22,28 @@ use pipeline::{
 use refresh_state::{CatalogRefreshState, CatalogTicket};
 pub(crate) use worker::run_refresh_worker;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatalogOutcome<T = ()> {
+    Complete(T),
+    Pending,
+    Unavailable,
+}
+
+impl Default for CatalogOutcome {
+    fn default() -> Self {
+        Self::Complete(())
+    }
+}
+
+impl<T> CatalogOutcome<T> {
+    pub(crate) fn complete(self) -> Option<T> {
+        match self {
+            Self::Complete(value) => Some(value),
+            Self::Pending | Self::Unavailable => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CatalogState {
     refresh: CatalogRefreshState,
@@ -44,78 +66,97 @@ impl CatalogState {
 
 impl BackendRoutes {
     pub(crate) fn is_current(&self, state: &ServerState) -> bool {
-        self.generation == state.backend.modules.registry.catalog_generation() && self.valid(state)
+        self.generation == state.backend.modules.registry.catalog_generation()
+            && state.backend.configuration.read().is_ok_and(|config| {
+                self.matches(
+                    state,
+                    config.published(),
+                    &crate::modules::legacy_policy(state).authorization_revision(),
+                )
+            })
     }
 
-    pub(crate) fn valid(&self, state: &ServerState) -> bool {
-        state.backend.configuration.read().is_ok_and(|config| {
-            Arc::ptr_eq(config.published(), &self.config)
-                && !self.routes.expired(state)
-                && self.authorization
-                    == crate::modules::legacy_policy(state).authorization_revision()
-        })
+    fn matches(
+        &self,
+        state: &ServerState,
+        config: &Arc<Value>,
+        authorization: &Option<String>,
+    ) -> bool {
+        Arc::ptr_eq(config, &self.config) && self.authorized(state, authorization)
+    }
+
+    fn authorized(&self, state: &ServerState, authorization: &Option<String>) -> bool {
+        !self.routes.expired(state) && self.authorization == *authorization
     }
 }
 
-/// Returns the index a request should dispatch against, chosen under one
-/// configuration read: the current published index, else this rebuild when
-/// it still matches the configuration content and module generation.
 pub(crate) fn refresh_backend_routes(state: &ServerState) -> Option<Arc<BackendRoutes>> {
-    let registry = &state.backend.modules.registry;
-    if !registry.has_inference_backends() {
-        return None;
+    if state.backend.modules.registry.has_inference_backends() {
+        return effective_catalog(state).ok();
     }
+    None
+}
+
+pub(crate) fn effective_catalog(state: &ServerState) -> Result<Arc<BackendRoutes>, ()> {
+    let registry = &state.backend.modules.registry;
     let generation = registry.catalog_generation();
     let previous = state.catalog.backend_routes();
-    let retained = || {
-        state
-            .catalog
-            .backend_routes()
-            .filter(|routes| routes.valid(state))
-    };
-    if !registry.catalog_projection_current(generation) {
-        return retained();
+    let policy = crate::modules::legacy_policy(state);
+    let authorization = policy.authorization_revision();
+    let config = state.backend.configuration.published()?;
+    if !registry.catalog_projection_current(generation)
+        && let Some(retained) = previous
+            .as_ref()
+            .filter(|routes| routes.matches(state, &config, &authorization))
+    {
+        return Ok(retained.clone());
     }
-    let authorization = crate::modules::legacy_policy(state).authorization_revision();
-    let config = state.backend.configuration.published().ok()?;
     let (catalog, routes) = server_catalog_with_routes(state, &config);
-    if routes.incomplete {
-        state.catalog.refresh.mark_catalog_publication_pending();
-        request_refresh(state, false);
-        return retained();
-    }
-    let built = Arc::new(BackendRoutes {
-        config: Arc::clone(&config),
+    let mut built = BackendRoutes {
+        config,
         generation,
         catalog,
         authorization,
         routes,
-    });
-    let current = state.backend.configuration.read().ok()?;
-    let mut cached = state.catalog.routes.lock().ok()?;
-    let live = registry.catalog_generation();
-    let built_is_current = registry.catalog_projection_current(generation)
-        && !built.routes.expired(state)
-        && built.authorization == crate::modules::legacy_policy(state).authorization_revision();
-    if built_is_current
-        && Arc::ptr_eq(current.published(), &config)
-        && cached.as_ref().is_none_or(|published| {
-            published.generation != generation
-                || !Arc::ptr_eq(&published.config, &config)
-                || previous
-                    .as_ref()
-                    .is_some_and(|previous| Arc::ptr_eq(previous, published))
+    };
+    let cache_routes = registry.has_inference_backends();
+    let current = state.backend.configuration.read()?;
+    registry
+        .probes
+        .publish(&state.catalog.routes, "catalog", |cached| {
+            let authorization = policy.authorization_revision();
+            let retained = cached
+                .as_ref()
+                .filter(|routes| routes.matches(state, current.published(), &authorization));
+            let same_config = Arc::ptr_eq(current.published(), &built.config);
+            if !registry.catalog_projection_current(generation) {
+                built.routes.outcome = CatalogOutcome::Unavailable;
+            } else if !same_config && built.routes.outcome == CatalogOutcome::Complete(()) {
+                built.routes.outcome = CatalogOutcome::Pending;
+            }
+            let authorized = built.authorized(state, &authorization);
+            if authorized && built.routes.outcome == CatalogOutcome::Complete(()) {
+                if let Some(published) = retained
+                    && published.generation == generation
+                    && previous
+                        .as_ref()
+                        .is_none_or(|previous| !Arc::ptr_eq(previous, published))
+                {
+                    return Ok(published.clone());
+                }
+                let built = Arc::new(built);
+                if cache_routes {
+                    *cached = Some(built.clone());
+                }
+                return Ok(built);
+            }
+            state.catalog.refresh.mark_catalog_publication_pending();
+            request_refresh(state, false);
+            retained
+                .cloned()
+                .or_else(|| authorized.then(|| Arc::new(built)))
+                .ok_or(())
         })
-    {
-        *cached = Some(Arc::clone(&built));
-    }
-    let published = cached.clone().filter(|routes| {
-        !routes.routes.expired(state)
-            && routes.generation == live
-            && Arc::ptr_eq(&routes.config, current.published())
-            && routes.authorization == crate::modules::legacy_policy(state).authorization_revision()
-    });
-    published.or_else(|| (built_is_current && current.published() == &config).then_some(built))
 }
 
 pub(crate) fn request_refresh(state: &ServerState, force: bool) {
@@ -137,7 +178,24 @@ pub(crate) fn stop_refresh_worker(state: &ServerState) {
 }
 
 pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
+    publish_catalog(state)?.complete().ok_or(())
+}
+
+pub(crate) fn publish_after_commit(
+    state: &ServerState,
+) -> Result<CatalogOutcome<(PathBuf, usize)>, ()> {
+    let published = publish_catalog(state);
+    if !matches!(published, Ok(CatalogOutcome::Complete(_))) {
+        request_refresh(state, false);
+    }
+    published
+}
+
+pub(crate) fn publish_catalog(state: &ServerState) -> Result<CatalogOutcome<(PathBuf, usize)>, ()> {
     let publication = CatalogPublication::begin(state).ok_or(())?;
+    if !publication.current() {
+        return Ok(CatalogOutcome::Unavailable);
+    }
     let configuration = &state.backend.configuration;
     let snapshot = configuration.snapshot()?;
     let policy = crate::modules::legacy_policy(state);
@@ -150,7 +208,7 @@ pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), (
     if projection.map_or(*current != snapshot, |projection| {
         !projection.unchanged(state, &current)
     }) {
-        return Err(());
+        return Ok(CatalogOutcome::Pending);
     }
     let path = generated_catalog_path(state);
     let published = publication
@@ -158,16 +216,20 @@ pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), (
         .map_err(|_| ())?;
     drop(current);
     let count = match published {
-        Committed::Written(count, changed) => {
+        CatalogOutcome::Complete(Committed::Written(count, changed)) => {
             if changed {
                 crate::services::runtime::mark_active_pending(state, "EMP model catalog changed");
             }
             count
         }
-        Committed::Expired => return refresh_catalog(state),
-        Committed::Superseded => read_catalog(&path).as_ref().map_or(0, model_count),
+        CatalogOutcome::Complete(Committed::Expired) => return publish_catalog(state),
+        CatalogOutcome::Complete(Committed::Superseded) => {
+            read_catalog(&path).as_ref().map_or(0, model_count)
+        }
+        CatalogOutcome::Pending => return Ok(CatalogOutcome::Pending),
+        CatalogOutcome::Unavailable => return Ok(CatalogOutcome::Unavailable),
     };
-    Ok((path, count))
+    Ok(CatalogOutcome::Complete((path, count)))
 }
 
 /// Outcome of [`CatalogPublication::commit`].
@@ -182,7 +244,6 @@ pub(super) enum Committed {
 
 pub(super) struct CatalogPublication<'a> {
     state: &'a ServerState,
-    refresh: &'a CatalogRefreshState,
     ticket: CatalogTicket,
     generation: u64,
     authorization: Option<String>,
@@ -193,16 +254,20 @@ impl<'a> CatalogPublication<'a> {
         let refresh = &state.catalog.refresh;
         let registry = &state.backend.modules.registry;
         let generation = registry.catalog_generation();
-        if !registry.catalog_projection_current(generation) {
-            return None;
-        }
         Some(Self {
             state,
-            refresh,
             ticket: refresh.begin_catalog_publication()?,
             generation,
             authorization: crate::modules::legacy_policy(state).authorization_revision(),
         })
+    }
+
+    pub(super) fn current(&self) -> bool {
+        self.state
+            .backend
+            .modules
+            .registry
+            .catalog_projection_current(self.generation)
     }
 
     pub(super) fn commit(
@@ -212,26 +277,23 @@ impl<'a> CatalogPublication<'a> {
         routes: crate::modules::catalog_hook::CatalogDelta,
         config: &Arc<Value>,
         selection: Option<(&mut ConfigurationEdit<'_>, &Value, &Value)>,
-    ) -> Result<Committed, DiscoveryError> {
-        let slot = self.refresh.publication_slot(self.ticket);
+    ) -> Result<CatalogOutcome<Committed>, DiscoveryError> {
+        let slot = self.state.catalog.refresh.publication_slot(self.ticket);
         let Some(slot) = slot.map_err(|_| DiscoveryError::Unavailable)? else {
-            return Ok(Committed::Superseded);
+            return Ok(CatalogOutcome::Complete(Committed::Superseded));
         };
-        if routes.incomplete
+        if !self.current() || routes.outcome == CatalogOutcome::Unavailable {
+            return Ok(CatalogOutcome::Unavailable);
+        }
+        if routes.outcome == CatalogOutcome::Pending
             || self.authorization
                 != crate::modules::legacy_policy(self.state).authorization_revision()
-            || !self
-                .state
-                .backend
-                .modules
-                .registry
-                .catalog_projection_current(self.generation)
         {
-            return Err(DiscoveryError::Unavailable);
+            return Ok(CatalogOutcome::Pending);
         }
         if routes.expired(self.state) {
             request_refresh(self.state, false);
-            return Ok(Committed::Expired);
+            return Ok(CatalogOutcome::Complete(Committed::Expired));
         }
         let write = |catalog: &Value| write_catalog_json(path, catalog);
         let (result, config) = if let Some((edit, baseline, selection)) = selection {
@@ -270,7 +332,9 @@ impl<'a> CatalogPublication<'a> {
             }));
         }
         slot.succeeded(expires_at);
-        Ok(Committed::Written(result.0, result.1))
+        Ok(CatalogOutcome::Complete(Committed::Written(
+            result.0, result.1,
+        )))
     }
 }
 

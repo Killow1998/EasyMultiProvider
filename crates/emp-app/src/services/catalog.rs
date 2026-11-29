@@ -16,7 +16,8 @@ pub(crate) use accounts::tests::{
     land_newer_catalog, publish_pending_for_test,
 };
 pub(crate) use accounts::{
-    CatalogRefreshError, CatalogState, account_source_changed, refresh_backend_routes,
+    BackendRoutes, CatalogOutcome, CatalogRefreshError, CatalogState, account_source_changed,
+    effective_catalog, publish_after_commit, publish_catalog, refresh_backend_routes,
     refresh_catalog, refresh_subscription, request_publication, request_refresh,
     retry_catalog_publication, run_refresh_worker, stop_refresh_worker,
 };
@@ -39,33 +40,14 @@ pub(crate) fn generated_catalog_path(state: &ServerState) -> PathBuf {
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn response_catalog_etag(state: &ServerState) -> Option<String> {
-    response_catalog_etag_and_routes(state).0
+    effective_catalog(state).ok()?.etag()
 }
 
-pub(crate) fn response_catalog_etag_and_routes(
-    state: &ServerState,
-) -> (Option<String>, crate::modules::catalog_hook::CatalogDelta) {
-    let Ok(config) = state.backend.configuration.snapshot() else {
-        return (None, Default::default());
-    };
-    let registry = &state.backend.modules.registry;
-    let generation = registry.catalog_generation();
-    let (catalog, routes) = server_catalog_with_routes(state, &config);
-    if routes.incomplete || !registry.catalog_projection_current(generation) {
-        return state
-            .catalog
-            .backend_routes()
-            .filter(|index| index.valid(state))
-            .map_or((None, Default::default()), |index| {
-                let mut routes = index.routes.clone();
-                routes.retain_current_backends(state);
-                let catalog =
-                    emp_codex::merged_catalog::client_catalog(&index.config, index.catalog.clone());
-                (emp_state::catalog_etag(&catalog).ok(), routes)
-            });
+impl BackendRoutes {
+    pub(crate) fn etag(&self) -> Option<String> {
+        let catalog = emp_codex::merged_catalog::client_catalog(&self.config, self.catalog.clone());
+        emp_state::catalog_etag(&catalog).ok()
     }
-    let shared_catalog = emp_codex::merged_catalog::client_catalog(&config, catalog);
-    (emp_state::catalog_etag(&shared_catalog).ok(), routes)
 }
 
 pub(crate) fn client_catalog(state: &ServerState, config: &Value) -> Value {
@@ -113,7 +95,7 @@ pub(crate) fn server_catalog_with_routes(
 
 pub(crate) fn public_configuration(state: &ServerState, config: &Value) -> Value {
     let mut effective = config.clone();
-    let mut sources = CatalogSources::load(state, &mut effective);
+    let mut sources = CatalogSources::load(state, &mut effective, None);
     let mut public = sources.public_configuration(state, &effective);
     let policy = crate::modules::legacy_policy(state);
     policy.augment_public(config, &effective, &mut public, &mut sources);

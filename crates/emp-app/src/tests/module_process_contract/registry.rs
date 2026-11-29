@@ -23,6 +23,7 @@ use std::{io::Write, path::Path, sync::Mutex, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
+pub(super) const AERO_MODULE: emp_modules::Module = emp_modules::Module::Aero;
 const TEAM_MODULE: emp_modules::Module = emp_modules::Module::Team;
 
 pub(super) mod team_client;

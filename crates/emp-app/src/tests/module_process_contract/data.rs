@@ -110,6 +110,11 @@ pub(super) fn child(mut output: File) {
             manifest["id"] = owner.into();
             if catalog_calls.is_some() {
                 use serde_json::json;
+                if std::env::var_os(AERO_CATALOG_MODEL).is_some() {
+                    manifest["contributions"].as_array_mut().unwrap().push(
+                        json!({"type":"settings_section","section":"aero_profiles"}),
+                    );
+                }
                 manifest["contributions"].as_array_mut().unwrap().extend([
                     json!({"type":"catalog"}),
                     json!({"type":"hook","phase":"project_catalog"}),

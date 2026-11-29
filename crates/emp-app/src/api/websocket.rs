@@ -6,7 +6,7 @@ use crate::http::request::Request;
 use crate::modules::backend;
 use crate::proxy::workflow::{self, ContextPreparation, PrepareFailure};
 use crate::server::http::error::HttpReply;
-use crate::services::catalog::response_catalog_etag_and_routes;
+use crate::services::catalog::effective_catalog;
 use crate::services::history::DestinationPrepareError;
 use crate::services::observation::request::{Phase, RequestObservation};
 use crate::services::request_preparation::{
@@ -383,13 +383,33 @@ async fn responses_turns(
             .as_object_mut()
             .expect("WebSocket object")
             .remove("_aero_visible_input");
-        let (etag, routes) = block_in_place(|| response_catalog_etag_and_routes(state));
-        let etag = etag.unwrap_or_default();
+        let snapshot = block_in_place(|| effective_catalog(state)).ok();
+        let etag = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.etag())
+            .unwrap_or_default();
         if websocket.send_json(&serde_json::json!({"type":"codex.response.metadata","headers":{"x-models-etag":etag}})).await.is_err(){return;}
         websocket.observation.phase(Phase::ResolveRoute);
-        let backend = request_body["model"]
-            .as_str()
-            .and_then(|model| backend::lookup_backend(&routes, model, false));
+        let target = match (snapshot.as_deref(), request_body["model"].as_str()) {
+            (Some(snapshot), Some(model)) => {
+                block_in_place(|| backend::lookup_backend(state, snapshot, model, false))
+            }
+            _ => crate::services::catalog::CatalogOutcome::Complete(None),
+        };
+        let backend = match target {
+            crate::services::catalog::CatalogOutcome::Complete(target) => target,
+            _ => {
+                let (status, code, message) = backend::UNAVAILABLE;
+                if websocket
+                    .send_json(&emp_websocket_error(status, code, message))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
+        };
         let aero = backend
             .is_none()
             .then(|| block_in_place(|| crate::modules::aero_callback(state).route(&request_body)))

@@ -149,7 +149,19 @@ impl CrateSources<'_> {
 pub(super) fn check_source(path: &str, source: &str, errors: &mut Vec<String>) -> bool {
     match syn::parse_file(source) {
         Ok(file) => {
-            SourceRules { path, errors }.check_tokens(file.into_token_stream());
+            let mut rules = SourceRules { path, errors };
+            if path == "crates/emp-app/src/modules/registry.rs" {
+                for item in &file.items {
+                    if let syn::Item::Mod(module) = item {
+                        rules.report(
+                            "[module-lifecycle-entry]",
+                            module.ident.span(),
+                            "将业务模组声明在注册表外，通过状态机入口更新槽位",
+                        );
+                    }
+                }
+            }
+            rules.check_tokens(file.into_token_stream());
             true
         }
         Err(error) => {
@@ -177,19 +189,6 @@ impl SourceRules<'_> {
         for index in 0..tokens.len() {
             match &tokens[index..] {
                 [Group(group), ..] => self.check_tokens(group.stream()),
-                [Ident(name), ..]
-                    if matches!(
-                        name.unraw().to_string().as_str(),
-                        "writable_slot" | "ModuleSlot"
-                    ) && self.path.starts_with("crates/emp-app/")
-                        && self.path != "crates/emp-app/src/modules/registry.rs" =>
-                {
-                    self.report(
-                        "[module-lifecycle-entry]",
-                        name.span(),
-                        "通过模组状态机的入口更新槽位",
-                    );
-                }
                 [Ident(name), Group(args), ..]
                     if name.unraw() == "cfg_attr"
                         && args.delimiter() == Delimiter::Parenthesis
@@ -391,15 +390,15 @@ mod tests {
 
     #[test]
     fn a_writable_module_slot_cannot_escape_the_state_machine() {
-        let source = "fn replace() {\n    claim.writable_slot().protocol = None;\n}";
+        let write = "fn replace(registry: &ModuleRegistry) { registry.official(Module::Aero).lock().unwrap().protocol = None; }";
         let mut errors = Vec::new();
         let registry = "crates/emp-app/src/modules/registry.rs";
-        assert!(check_source(registry, source, &mut errors));
+        assert!(check_source(registry, write, &mut errors));
         assert!(errors.is_empty(), "{errors:?}");
-        let service = "crates/emp-app/src/services/modules.rs";
-        assert!(check_source(service, source, &mut errors));
+        let source = format!("mod panel_ui {{\n{write}\n}}");
+        assert!(check_source(registry, &source, &mut errors));
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].starts_with(&format!("[module-lifecycle-entry] {service}:2:")));
+        assert!(errors[0].starts_with(&format!("[module-lifecycle-entry] {registry}:1:")));
     }
 
     fn diagnostics(root: &Path, crate_dir: &Path, entry: &Path, tracked: &[&str]) -> Vec<String> {

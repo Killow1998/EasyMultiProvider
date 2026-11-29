@@ -544,6 +544,7 @@ async fn start_inference(
             crate::services::catalog::refresh_backend_routes(&state)
         })
         .await
+        .unwrap()
         .unwrap();
         assert_eq!(std::fs::read(&count).unwrap(), b"p");
     }
@@ -852,30 +853,207 @@ async fn inference_parent(
 }
 
 #[test]
+fn cold_incomplete_catalog_returns_unavailable_for_a_declared_backend() {
+    run(2, async |server, root, _, auth, _| {
+        use crate::tests::native_api_contract::images::team_hooks::install_contract;
+        let broken = std::thread::scope(|thread| {
+            thread.spawn(|| install_contract(
+            server, root, "catalog-fixture", 1,
+            json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+            json!({(emp_modules::manifest::HookPhase::ProjectCatalog.method()):{"status":"invalid"}}),
+            |_| Ok(Value::Null),
+        )).join().unwrap()
+        });
+        let (process, _, _) = start_inference(server, root, false).await;
+        assert!(server.state.catalog.backend_routes().is_none());
+        let wire = json_request(
+            server.local_addr().port(),
+            RESPONSES,
+            &[auth],
+            br#"{"model":"fixture/inference","input":"fixture","stream":true}"#,
+        );
+        let reply = assert_wire(server.local_addr(), &wire, false, 503).await;
+        assert_eq!(
+            json_body(&reply)["error"]["code"],
+            "aero_runtime_unavailable"
+        );
+        assert!(server.state.catalog.backend_routes().is_none());
+        process.stop().await.unwrap();
+        drop(broken);
+    });
+}
+
+#[test]
+fn stale_api3_catalog_does_not_block_an_available_api2_aero_callback() {
+    let aero = crate::tests::module_process_contract::registry::AERO_MODULE;
+    run_with(
+        2,
+        false,
+        |root, _| {
+            crate::server::http::tests::install_worker_fixture(
+                root.path(),
+                aero,
+                "fixture",
+                "while read -r line; do :; done",
+            );
+            None
+        },
+        async |server, root, _, auth, _| {
+            let registry = &server.state.backend.modules.registry;
+            let v2 = registry
+                .running(aero)
+                .runtime
+                .unwrap()
+                .v2()
+                .unwrap()
+                .clone();
+            registry.installs().remove(&aero);
+            let paused_v2 = {
+                let claim = registry.claim(aero.id()).unwrap();
+                claim.select_protocol(crate::modules::registry::Protocol::V3);
+                claim.pause().unwrap()
+            };
+            let (mut command, _) = super::fixture_with_sideband("data").await;
+            command
+                .env(CATALOG_CALLS, root.join("catalog-calls"))
+                .env(super::AERO_CATALOG_MODEL, "aero/fixture");
+            let process = publish(server, root, 1, command).await;
+            let state = server.state.clone();
+            let previous = tokio::task::spawn_blocking(move || {
+                crate::services::catalog::refresh_backend_routes(&state).unwrap()
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                previous.routes.resolve("aero/fixture"),
+                Some("aero/fixture")
+            );
+            {
+                let claim = registry.claim(aero.id()).unwrap();
+                claim.select_protocol(crate::modules::registry::Protocol::V2);
+                claim.configure_v2(Some(v2), None);
+            }
+            drop(paused_v2);
+            let broken = std::thread::scope(|thread| {
+                thread.spawn(|| {
+                use crate::tests::native_api_contract::images::team_hooks::install_contract;
+                install_contract(
+                    server, root, "catalog-fixture", 1,
+                    json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+                    json!({(emp_modules::manifest::HookPhase::ProjectCatalog.method()):{"status":"invalid"}}),
+                    |_| Ok(Value::Null),
+                )
+            }).join().unwrap()
+            });
+            let wire = json_request(
+                server.local_addr().port(),
+                RESPONSES,
+                &[auth],
+                br#"{"model":"aero/fixture","input":"fixture","stream":true}"#,
+            );
+            let reply = assert_wire(server.local_addr(), &wire, false, 400).await;
+            assert_eq!(json_body(&reply)["error"]["code"], "aero_session_required");
+            assert!(std::sync::Arc::ptr_eq(
+                &previous,
+                &server.state.catalog.backend_routes().unwrap()
+            ));
+            process.stop().await.unwrap();
+            drop(broken);
+        },
+    );
+}
+
+#[test]
 fn draining_aero_cannot_publish_a_catalog_without_its_routes() {
-    run(2, async |server, root, _, _, _| {
+    run(2, async |server, root, _, auth, _| {
         let (mut command, _) = super::fixture_with_sideband("data").await;
         command
             .env(CATALOG_CALLS, root.join("catalog-calls"))
             .env(super::AERO_CATALOG_MODEL, "aero/fixture");
         let process = publish(server, root, 1, command).await;
         let state = server.state.clone();
+        let (path, _) = tokio::task::spawn_blocking(move || {
+            crate::services::catalog::refresh_catalog(&state).unwrap()
+        })
+        .await
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let state = &server.state;
+        let routes = state.catalog.backend_routes().unwrap();
+        let registry = &state.backend.modules.registry;
+        let claim = registry.claim("aero").unwrap();
+        let drain = claim.pause().unwrap();
+        assert!(!routes.is_current(state));
+        assert!(crate::services::catalog::refresh_catalog(state).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let address = server.local_addr();
+        let wire = json_request(
+            address.port(),
+            RESPONSES,
+            &[auth],
+            br#"{"model":"aero/fixture","input":"fixture","stream":true}"#,
+        );
+        let reply = assert_wire(address, &wire, false, 503).await;
+        assert_eq!(
+            json_body(&reply)["error"]["code"],
+            "aero_runtime_unavailable"
+        );
+        let wire = request(
+            address.port(),
+            "GET",
+            "/v1/models?client_version=0.168.0",
+            &[auth],
+            b"",
+        );
+        let reply = assert_wire(address, &wire, false, 200).await;
+        let etag = str::from_utf8(fields(&reply, "ETag")[0])
+            .unwrap()
+            .to_owned();
+        settled(server).await;
+        let session = server.session_token();
         tokio::task::spawn_blocking(move || {
-            use crate::services::catalog::{refresh_backend_routes, refresh_catalog};
-
-            let (path, _) = refresh_catalog(&state).unwrap();
-            let before = std::fs::read(&path).unwrap();
-            let routes = refresh_backend_routes(&state).unwrap();
-            let registry = &state.backend.modules.registry;
-            let claim = registry.claim("aero").unwrap();
-            let drain = claim.pause().unwrap();
-            assert!(!routes.is_current(&state));
-            assert!(refresh_catalog(&state).is_err());
-            assert_eq!(std::fs::read(&path).unwrap(), before);
-            let generation = registry.catalog_generation();
-            drop(drain);
-            assert_ne!(registry.catalog_generation(), generation);
-            assert!(refresh_backend_routes(&state).unwrap().is_current(&state));
+            let mut socket = emp_test_support::websocket::ClientWebSocket::connect(
+                &format!("ws://{address}{RESPONSES}"),
+                &std::collections::BTreeMap::from([
+                    ("x-emp-session".into(), session),
+                    ("originator".into(), "codex".into()),
+                ]),
+                budget(),
+            )
+            .unwrap();
+            socket
+                .send_json(
+                    &json!({"type":"response.create","model":"aero/fixture","input":"fixture"}),
+                )
+                .unwrap();
+            let metadata = socket.receive_json().unwrap().unwrap();
+            let response = socket.receive_json().unwrap().unwrap();
+            assert_eq!(
+                (
+                    metadata["headers"]["x-models-etag"].as_str(),
+                    response["status"].as_u64(),
+                    response["error"]["code"].as_str(),
+                ),
+                (
+                    Some(etag.as_str()),
+                    Some(503),
+                    Some("aero_runtime_unavailable")
+                ),
+                "{metadata} {response}",
+            );
+        })
+        .await
+        .unwrap();
+        let generation = registry.catalog_generation();
+        drop(drain);
+        assert_ne!(registry.catalog_generation(), generation);
+        let state = server.state.clone();
+        tokio::task::spawn_blocking(move || {
+            assert!(
+                crate::services::catalog::refresh_backend_routes(&state)
+                    .unwrap()
+                    .is_current(&state)
+            );
         })
         .await
         .unwrap();
@@ -885,6 +1063,15 @@ fn draining_aero_cannot_publish_a_catalog_without_its_routes() {
 
 #[test]
 fn an_api2_team_drain_keeps_the_published_aero_route_callable() {
+    team_drain_keeps_aero_callable(false);
+}
+
+#[test]
+fn an_api2_team_drain_after_the_last_catalog_hook_keeps_aero_callable() {
+    team_drain_keeps_aero_callable(true);
+}
+
+fn team_drain_keeps_aero_callable(drain_after_hooks: bool) {
     use crate::tests::module_process_contract::registry::{
         seed_api2_team_report, start_api2_team_report,
     };
@@ -903,9 +1090,28 @@ fn an_api2_team_drain_keeps_the_published_aero_route_callable() {
             let mut report = accept_sideband(upstream).await;
             let head = read_head(&mut report).await.unwrap();
             assert!(head.starts_with(b"POST /v1/report HTTP/1.1"), "{head:?}");
-            let claim = state.backend.modules.registry.claim("team").unwrap();
-            let drain = claim.pause().unwrap();
-            assert_eq!(drain.wait(std::time::Instant::now()), Err("module_busy"));
+            let registry = &state.backend.modules.registry;
+            let claim = registry.claim("team").unwrap();
+            let (built, wait_for_build) = oneshot::channel();
+            let (resume, paused) = std::sync::mpsc::channel();
+            let mut drain = None;
+            if drain_after_hooks {
+                registry.invalidate_catalog();
+                let built = std::sync::Mutex::new(Some(built));
+                let paused = std::sync::Mutex::new(paused);
+                *registry.probes.publish_probe.lock().unwrap() =
+                    Some(std::sync::Arc::new(move |id, entering| {
+                        if id == "catalog"
+                            && entering
+                            && let Some(built) = built.lock().unwrap().take()
+                        {
+                            built.send(()).unwrap();
+                            paused.lock().unwrap().recv_timeout(budget()).unwrap();
+                        }
+                    }));
+            } else {
+                drain = claim.pause();
+            }
             let wire = json_request(
                 server.local_addr().port(),
                 RESPONSES,
@@ -913,6 +1119,14 @@ fn an_api2_team_drain_keeps_the_published_aero_route_callable() {
                 br#"{"model":"fixture/inference","input":"fixture","stream":true}"#,
             );
             let mut client = send(server, &wire).await;
+            if drain_after_hooks {
+                timeout(budget(), wait_for_build).await.unwrap().unwrap();
+                drain = claim.pause();
+                resume.send(()).unwrap();
+                *registry.probes.publish_probe.lock().unwrap() = None;
+            }
+            let drain = drain.unwrap();
+            assert_eq!(drain.wait(std::time::Instant::now()), Err("module_busy"));
             let mut backend = tokio::select! {
                 backend = accept_sideband(&side) => backend,
                 reply = read_head(&mut client) => panic!("Aero route returned before reaching its backend: {reply:?}"),
@@ -921,7 +1135,14 @@ fn an_api2_team_drain_keeps_the_published_aero_route_callable() {
             assert_eq!(fields(&head, OPERATION_HEADER).len(), 1);
             backend.write_all(PARENT_COMPLETE).await.unwrap();
             assert_status(&read_head(&mut client).await.unwrap(), 200);
-            assert_eq!(std::fs::read(calls).unwrap(), b"p");
+            assert_eq!(
+                std::fs::read(calls).unwrap(),
+                if drain_after_hooks {
+                    &b"pp"[..]
+                } else {
+                    &b"p"[..]
+                }
+            );
             let completed = oneshot::channel();
             *state.lifecycle.test_hooks.team_background.lock().unwrap() = Some(completed.0);
             let receipt = br#"{"inserted":1,"budget":{"day":1,"used":2,"limit":10}}"#;
@@ -969,7 +1190,7 @@ fn a_catalog_snapshot_is_current_only_for_its_published_configuration() {
         assert!(!routes.is_current(state));
         let state = state.clone();
         tokio::task::spawn_blocking(move || {
-            crate::services::catalog::refresh_backend_routes(&state);
+            let _ = crate::services::catalog::refresh_backend_routes(&state);
             assert!(state.catalog.backend_routes().unwrap().is_current(&state));
         })
         .await

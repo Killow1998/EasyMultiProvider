@@ -1,6 +1,6 @@
 //! Selecting discovered models commits their config and generated catalog together.
 use super::{
-    DiscoveryError,
+    CatalogOutcome, DiscoveryError,
     accounts::{CatalogPublication, Committed},
     generated_catalog_path, server_catalog_with_routes,
 };
@@ -29,7 +29,9 @@ pub(super) fn select_models(
     let selected = selected.map_err(ChangeError::invalid)?;
     let catalog_path = generated_catalog_path(state);
     for _ in 0..3 {
-        let publication = CatalogPublication::begin(state).ok_or(ChangeError::Unavailable)?;
+        let publication = CatalogPublication::begin(state)
+            .filter(CatalogPublication::current)
+            .ok_or(ChangeError::Unavailable)?;
         let snapshot = configuration
             .published()
             .map_err(|_| ChangeError::Unavailable)?;
@@ -49,20 +51,26 @@ pub(super) fn select_models(
         .map_err(ChangeError::invalid)?;
         let (catalog, routes) = server_catalog_with_routes(state, &merged.config);
         let mut config = configuration.edit().map_err(|_| ChangeError::Unavailable)?;
-        if let Committed::Written(model_count, _) = publication.commit(
+        match publication.commit(
             &catalog_path,
             catalog,
             routes,
             &snapshot,
             Some((&mut config, &snapshot, &merged.config)),
         )? {
-            return Ok(ModelSelection {
-                available: merged.available,
-                added: merged.added,
-                hidden: merged.hidden,
-                catalog_path,
-                model_count,
-            });
+            CatalogOutcome::Complete(Committed::Written(model_count, _)) => {
+                return Ok(ModelSelection {
+                    available: merged.available,
+                    added: merged.added,
+                    hidden: merged.hidden,
+                    catalog_path,
+                    model_count,
+                });
+            }
+            CatalogOutcome::Pending | CatalogOutcome::Unavailable => {
+                return Err(DiscoveryError::Unavailable);
+            }
+            CatalogOutcome::Complete(Committed::Expired | Committed::Superseded) => {}
         }
     }
     Err(DiscoveryError::CatalogConflict)

@@ -24,6 +24,17 @@ pub(crate) struct CallHooks {
 }
 
 impl CallHooks {
+    pub(super) async fn wait<T: Send + 'static>(
+        self,
+        deadline: Option<Instant>,
+        run: impl FnOnce(Self, Option<Instant>) -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        let mut cancel = CancelOnDrop(self.operation.clone());
+        let result = tokio::task::spawn_blocking(move || run(self, deadline)).await;
+        cancel.0 = None;
+        result
+    }
+
     fn team_owns_budget(&self) -> bool {
         self.projection_generation().is_some()
     }
@@ -183,9 +194,17 @@ pub(super) fn active_module(state: &ServerState) -> Option<Arc<super::registry::
 pub(super) fn project_accounts(
     state: &ServerState,
     config: &mut Value,
-    hooks: CallHooks,
+    hooks: &CallHooks,
     deadline: Option<Instant>,
-) -> bool {
+) -> Option<bool> {
+    if config.get(PERMISSIONS).is_some() {
+        return Some(false);
+    }
+    let hooks = hooks.operation.as_ref().filter(|hooks| {
+        hooks
+            .module(TEAM)
+            .is_some_and(|module| module.hooks.contains(&HookPhase::ProjectAccounts))
+    })?;
     let accounts = config["accounts"]
         .as_array_mut()
         .expect("normalized accounts");
@@ -221,44 +240,42 @@ pub(super) fn project_accounts(
             emp_state::config::is_team_service_id(id) && account["workspace_shared"] == true
         })
     };
-    let projection = hooks.operation.map_or(Ok(None), |hooks| {
-        hooks.dispatch_until(
-            HookPhase::ProjectAccounts,
-            || json!(snapshot()),
-            |module, reply: Value| {
-                if module.id.as_ref() != TEAM {
-                    return Ok(None);
-                }
-                let projection: AccountProjection = planner::decode(reply).map_err(|_| ())?;
-                if projection.permissions.keys().any(|id| shared(id).is_none()) {
+    let projection = hooks.dispatch_until(
+        HookPhase::ProjectAccounts,
+        || json!(snapshot()),
+        |module, reply: Value| {
+            if module.id.as_ref() != TEAM {
+                return Ok(None);
+            }
+            let projection: AccountProjection = planner::decode(reply).map_err(|_| ())?;
+            if projection.permissions.keys().any(|id| shared(id).is_none()) {
+                return Err(());
+            }
+            let mut sources = BTreeMap::new();
+            for (id, source) in projection.credentials {
+                if find(&id).is_none_or(|account| account["workspace_shared"] == true) {
                     return Err(());
                 }
-                let mut sources = BTreeMap::new();
-                for (id, source) in projection.credentials {
-                    if find(&id).is_none_or(|account| account["workspace_shared"] == true) {
-                        return Err(());
-                    }
-                    let account = shared(&source)
-                        .filter(|account| {
-                            account["enabled"] != false
-                                && account["credential_status"] != "invalid"
-                                && account["auth_file"]
-                                    .as_str()
-                                    .is_some_and(|path| !path.is_empty())
-                                && projection
-                                    .permissions
-                                    .get(&source)
-                                    .is_some_and(|p| p.available)
-                        })
-                        .ok_or(())?;
-                    sources.insert(id, account.clone());
-                }
-                Ok(Some((projection.permissions, sources)))
-            },
-            (deadline, None),
-            false,
-        )
-    });
+                let account = shared(&source)
+                    .filter(|account| {
+                        account["enabled"] != false
+                            && account["credential_status"] != "invalid"
+                            && account["auth_file"]
+                                .as_str()
+                                .is_some_and(|path| !path.is_empty())
+                            && projection
+                                .permissions
+                                .get(&source)
+                                .is_some_and(|p| p.available)
+                    })
+                    .ok_or(())?;
+                sources.insert(id, account.clone());
+            }
+            Ok(Some((projection.permissions, sources)))
+        },
+        (deadline, None),
+        false,
+    );
     let incomplete = projection
         .as_ref()
         .err()
@@ -291,7 +308,7 @@ pub(super) fn project_accounts(
     if let Some(unavailable) = incomplete {
         config[PERMISSIONS][PROJECTION_INCOMPLETE] = json!(unavailable);
     }
-    denied
+    Some(denied)
 }
 
 pub(super) fn public_permissions(config: &Value, accounts: &mut Value) {
@@ -409,22 +426,21 @@ pub(super) async fn access_decision(
         )
         || (team && requires_team_budget(state, &facts));
     let forbidden = || super::TeamRequestDenied::ShareUnavailable.public_error(state);
-    let Some(hooks) = captured
+    if !captured
         .operation
-        .filter(|hooks| hooks.has_phase(HookPhase::CheckAccess))
-    else {
+        .as_ref()
+        .is_some_and(|hooks| hooks.has_phase(HookPhase::CheckAccess))
+    {
         if team_required {
             return Err(forbidden());
         }
         return Ok(None);
-    };
+    }
     let caller = context
         .incoming
         .and_then(|headers| headers.get("x-emp-caller-id"))
         .cloned();
     facts.caller = caller.clone();
-    let mut cancel = CancelOnDrop(Some(hooks.clone()));
-    let deadline = context.deadline;
     let expected_scope = state
         .backend
         .team
@@ -432,40 +448,41 @@ pub(super) async fn access_decision(
         .snapshot()
         .ok()
         .and_then(|profile| profile.scope());
-    let result = tokio::task::spawn_blocking(move || {
-        let mut allowed = None;
-        let denied = hooks.dispatch_until(
-            HookPhase::CheckAccess,
-            || json!(facts),
-            |module, value: Value| {
-                let decision: AccessDecision = planner::decode(value).map_err(|_| ())?;
-                match &decision {
-                    AccessDecision::Allow { usage_attachment } => {
-                        if usage_attachment.as_ref().is_some_and(|usage| {
-                            module.id.as_ref() != TEAM
-                                || Some(usage.scope.as_str()) != expected_scope.as_deref()
-                        }) {
+    let result = captured
+        .wait(context.deadline, move |captured, deadline| {
+            let hooks = captured.operation.expect("access hooks");
+            let mut allowed = None;
+            let denied = hooks.dispatch_until(
+                HookPhase::CheckAccess,
+                || json!(facts),
+                |module, value: Value| {
+                    let decision: AccessDecision = planner::decode(value).map_err(|_| ())?;
+                    match &decision {
+                        AccessDecision::Allow { usage_attachment } => {
+                            if usage_attachment.as_ref().is_some_and(|usage| {
+                                module.id.as_ref() != TEAM
+                                    || Some(usage.scope.as_str()) != expected_scope.as_deref()
+                            }) {
+                                return Err(());
+                            }
+                            if team && module.id.as_ref() == TEAM {
+                                allowed = Some(decision);
+                            }
+                            return Ok(None);
+                        }
+                        AccessDecision::Deny { error } if !(400..600).contains(&error.status) => {
                             return Err(());
                         }
-                        if team && module.id.as_ref() == TEAM {
-                            allowed = Some(decision);
-                        }
-                        return Ok(None);
+                        _ => {}
                     }
-                    AccessDecision::Deny { error } if !(400..600).contains(&error.status) => {
-                        return Err(());
-                    }
-                    _ => {}
-                }
-                Ok(Some(decision))
-            },
-            (deadline, caller.as_deref()),
-            !team_required,
-        )?;
-        Ok::<_, super::hooks::Failure>(denied.or(allowed))
-    })
-    .await;
-    cancel.0 = None;
+                    Ok(Some(decision))
+                },
+                (deadline, caller.as_deref()),
+                !team_required,
+            )?;
+            Ok::<_, super::hooks::Failure>(denied.or(allowed))
+        })
+        .await;
     let decision = result
         .map_err(|_| unavailable())?
         .map_err(|reason| match reason {

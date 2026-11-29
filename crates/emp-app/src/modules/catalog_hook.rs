@@ -1,5 +1,5 @@
 use super::{hooks::HookOperation, host::TEAM, legacy_v2::aero, planner};
-use crate::app::ServerState;
+use crate::{app::ServerState, services::catalog::CatalogOutcome};
 use emp_codex::{management_views::api_visible, merged_catalog::CatalogOrigin};
 use emp_modules::manifest::catalog::{
     CatalogAddition, CatalogEntry, CatalogInput, CatalogProjection, CatalogSnapshot, CatalogSource,
@@ -16,7 +16,7 @@ pub(crate) struct CatalogDelta {
     added: Arc<[CatalogAddition]>,
     ordinary: usize,
     pub(crate) expires_at: Option<i64>,
-    pub(crate) incomplete: bool,
+    pub(crate) outcome: CatalogOutcome,
     routes: BTreeMap<String, usize>,
     backends: BTreeMap<Arc<str>, (Arc<super::registry::ActiveModule>, Option<Value>)>,
 }
@@ -46,15 +46,6 @@ impl CatalogDelta {
     ) -> Option<(&super::registry::ActiveModule, Option<&Value>)> {
         let (module, settings) = self.backends.get(owner)?;
         Some((module, settings.as_ref()))
-    }
-
-    pub(crate) fn retain_current_backends(&mut self, state: &ServerState) {
-        let registry = &state.backend.modules.registry;
-        self.backends.retain(|id, (module, _)| {
-            registry
-                .get(id)
-                .is_some_and(|current| Arc::ptr_eq(module, &current))
-        });
     }
 
     fn additions(&self) -> impl Iterator<Item = &CatalogAddition> {
@@ -234,7 +225,7 @@ pub(super) fn project(
             rebuilt = (!delta.hidden.is_empty()).then(|| rebuild(&delta.hidden));
             delta.ordinary = catalog_additions.len();
         }
-        delta.incomplete |= operation.collect(
+        let result = operation.collect(
             settings,
             deadline,
             |module| {
@@ -318,7 +309,14 @@ pub(super) fn project(
                 }
                 Ok(())
             },
-        ).is_err();
+        );
+        match result {
+            Err(super::hooks::Failure::Unavailable) => delta.outcome = CatalogOutcome::Unavailable,
+            Err(_) if delta.outcome == CatalogOutcome::Complete(()) => {
+                delta.outcome = CatalogOutcome::Pending
+            }
+            _ => {}
+        }
     }
     if management.is_some() {
         delta.added = catalog_additions.into();

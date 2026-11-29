@@ -1,10 +1,7 @@
 pub(super) mod http;
 pub(super) mod websocket;
 
-use super::{
-    callbacks::OperationRef, catalog_hook::CatalogDelta, identity::CallerDelegation,
-    process::DataEndpoint,
-};
+use super::{callbacks::OperationRef, identity::CallerDelegation, process::DataEndpoint};
 use crate::{
     api::websocket::{ObservedWebSocket, TurnResult},
     app::ServerState,
@@ -14,6 +11,7 @@ use crate::{
         http::{error::HttpReply, inference::InferenceOutcome, stream::BodyOutput},
     },
     services::{
+        catalog::{BackendRoutes, CatalogOutcome, effective_catalog},
         connection_admission::BusinessToken,
         disconnect::{DisconnectMonitor, DisconnectRace},
         observation::request::{Phase, RequestObservation},
@@ -35,16 +33,40 @@ pub(crate) struct BackendTarget<'a> {
 }
 
 pub(crate) fn lookup_backend<'a>(
-    snapshot: &'a CatalogDelta,
+    state: &ServerState,
+    snapshot: &'a BackendRoutes,
     model: &str,
     compact: bool,
-) -> Option<BackendTarget<'a>> {
-    let route = snapshot.route(model)?;
-    let (module, settings) = snapshot.backend(&route.owner)?;
-    let route_id = route.backend_route_id.as_deref()?;
+) -> CatalogOutcome<Option<BackendTarget<'a>>> {
+    let routes = &snapshot.routes;
+    let Some((route, route_id)) = routes
+        .route(model)
+        .and_then(|route| Some((route, route.backend_route_id.as_deref()?)))
+    else {
+        return CatalogOutcome::Complete(None);
+    };
+    let registry = &state.backend.modules.registry;
+    let active = registry.get(&route.owner);
+    if active.is_none() && route.owner == "aero" && registry.aero_uses_api2() {
+        return CatalogOutcome::Complete(None);
+    }
+    let Some((module, settings)) = routes.backend(&route.owner).filter(|(module, _)| {
+        active
+            .as_deref()
+            .is_some_and(|active| std::ptr::eq(*module, active))
+    }) else {
+        return CatalogOutcome::Unavailable;
+    };
+    match routes.outcome {
+        CatalogOutcome::Complete(()) => {}
+        CatalogOutcome::Pending => return CatalogOutcome::Pending,
+        CatalogOutcome::Unavailable => return CatalogOutcome::Unavailable,
+    }
     let backend_id = route_id.split_once('/').map_or(route_id, |(id, _)| id);
-    let (responses, compactions) = module.backends.get(backend_id)?;
-    Some(BackendTarget {
+    let Some((responses, compactions)) = module.backends.get(backend_id) else {
+        return CatalogOutcome::Complete(None);
+    };
+    CatalogOutcome::Complete(Some(BackendTarget {
         endpoint: module
             .data_endpoint
             .as_ref()
@@ -53,7 +75,7 @@ pub(crate) fn lookup_backend<'a>(
         owner: &route.owner,
         route_id,
         settings,
-    })
+    }))
 }
 
 pub(crate) fn relay_http<'a>(
@@ -66,34 +88,27 @@ pub(crate) fn relay_http<'a>(
 ) -> Option<InferenceOutcome> {
     let model = body["model"].as_str()?;
     let previous = state.catalog.backend_routes();
+    if !state.backend.modules.registry.has_inference_backends()
+        && previous
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.routes.route(model).is_none())
+    {
+        return None;
+    }
     let snapshot = previous
-        .as_ref()
         .filter(|routes| routes.is_current(state))
-        .cloned()
-        .or_else(|| crate::services::catalog::refresh_backend_routes(state));
-    let Some(snapshot) = snapshot else {
-        let previous = previous?;
-        let config = state.backend.configuration.published().ok()?;
-        return (Arc::ptr_eq(&previous.config, &config)
-            && lookup_backend(&previous.routes, model, compact).is_some())
-        .then(|| unavailable_reply().into());
+        .or_else(|| effective_catalog(state).ok())?;
+    let target = match lookup_backend(state, &snapshot, model, compact) {
+        CatalogOutcome::Complete(target) => target?,
+        CatalogOutcome::Pending | CatalogOutcome::Unavailable => {
+            return Some(unavailable_reply().into());
+        }
     };
-    let target = lookup_backend(&snapshot.routes, model, compact)?;
     if request
         .source
         .is_some_and(|source| source.delegation.is_some())
     {
         return Some(crate::api::responses::recursive_callback());
-    }
-    let (module, _) = snapshot.routes.backend(target.owner)?;
-    if !state
-        .backend
-        .modules
-        .registry
-        .get(target.owner)
-        .is_some_and(|current| std::ptr::eq(module, current.as_ref()))
-    {
-        return Some(unavailable_reply().into());
     }
     let mut monitor = match downstream.disconnect() {
         Ok(monitor) => monitor,
@@ -240,7 +255,7 @@ impl BackendTarget<'_> {
     }
 }
 
-pub(super) const UNAVAILABLE: (u16, &str, &str) = (
+pub(crate) const UNAVAILABLE: (u16, &str, &str) = (
     503,
     "aero_runtime_unavailable",
     "The Aero module could not start or connect.",
