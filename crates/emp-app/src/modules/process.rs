@@ -1,4 +1,7 @@
-use super::callbacks::{CallbackHost, GenerationCallbacks};
+use super::{
+    callbacks::{CallbackHost, GenerationCallbacks},
+    registry::Admission,
+};
 use crate::{process_tree::ProcessTree, util::random_hex};
 use axum::http::HeaderValue;
 use emp_modules::{
@@ -32,6 +35,7 @@ pub struct ModuleProcess {
 
 struct Generation {
     tree: ProcessTree,
+    admission: Arc<Admission>,
     disconnected: watch::Sender<bool>,
     callbacks: Option<GenerationCallbacks>,
 }
@@ -95,6 +99,7 @@ impl ValidatedManifest {
                     Contribution::AggregatePlan {} => Contribution::AggregatePlan {},
                     Contribution::DecisionPlan {} => Contribution::DecisionPlan {},
                     Contribution::GatewayPlan {} => Contribution::GatewayPlan {},
+                    Contribution::StateDirectory {} => Contribution::StateDirectory {},
                     Contribution::ClaudeCliCallbacks {} => Contribution::ClaudeCliCallbacks {},
                     Contribution::Catalog => Contribution::Catalog,
                     Contribution::SettingsSection { section } => {
@@ -264,10 +269,13 @@ impl ModuleProcess {
             }
         };
         let (signal, disconnected) = watch::channel(false);
+        let admission = Arc::new(Admission::default());
         let generation = Arc::new(Generation {
             tree,
             disconnected: signal,
-            callbacks: callbacks.map(|host| host.prepare(&initialize.core_bearer)),
+            callbacks: callbacks
+                .map(|host| host.prepare(&initialize.core_bearer, admission.clone())),
+            admission,
         });
         let peer = match connect(Side::Host, BufReader::new(reader), writer, handlers) {
             Ok(peer) => peer,
@@ -335,6 +343,10 @@ impl ModuleProcess {
                 Err(error)
             }
         }
+    }
+
+    pub(super) fn admission(&self) -> Arc<Admission> {
+        self.generation.admission.clone()
     }
 
     pub fn connection(&self) -> PeerHandle {

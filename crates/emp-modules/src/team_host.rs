@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const NATIVE_SHARE: &str = "subscription:@native";
+pub const WRITER_PROBE: &str = "team.writer_probe";
 pub const ACTIVATE: &str = "team.activate";
 pub const DRAIN: &str = "team.drain";
 pub const BEGIN_OPERATION: &str = "host.team.begin_operation";

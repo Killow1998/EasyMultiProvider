@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import threading
 import time
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -217,17 +218,34 @@ class EmpBackend:
 
 
 class Store:
-    def __init__(self, directory):
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / "sessions.sqlite3"
-        self.db = sqlite3.connect(path, check_same_thread=False)
-        path.chmod(0o600)
+    def __init__(self, directory, deferred=False):
+        self.path = directory / "sessions.sqlite3"
+        self.db = None
         self.lock = threading.RLock()
         self.locks = {}
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, state TEXT NOT NULL)"
-        )
-        self.db.commit()
+        if deferred:
+            if self.path.exists():
+                uri = self.path.absolute().as_uri() + "?immutable=1"
+                with closing(sqlite3.connect(uri, uri=True)) as db:
+                    db.execute("PRAGMA schema_version").fetchone()
+        else:
+            self.open()
+
+    def open(self):
+        if self.db is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(self.path, check_same_thread=False)
+            try:
+                self.path.chmod(0o600)
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, state TEXT NOT NULL)"
+                )
+                db.commit()
+            except (OSError, sqlite3.Error):
+                db.close()
+                raise
+            self.db = db
+        return self.db
 
     def session_lock(self, key):
         with self.lock:
@@ -235,21 +253,23 @@ class Store:
 
     def get(self, key):
         with self.lock:
-            row = self.db.execute(
+            row = self.open().execute(
                 "SELECT state FROM sessions WHERE id = ?", (key,)
             ).fetchone()
             return json.loads(row[0]) if row else None
 
     def put(self, key, state):
         with self.lock:
-            self.db.execute(
+            db = self.open()
+            db.execute(
                 "INSERT INTO sessions VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state",
                 (key, json.dumps(state, ensure_ascii=False)),
             )
-            self.db.commit()
+            db.commit()
 
     def close(self):
-        self.db.close()
+        if self.db is not None:
+            self.db.close()
 
 
 class GatewayServer(ThreadingHTTPServer):
@@ -859,8 +879,9 @@ def create_server(
     upstream_key=None,
     endpoint=None,
     callback=None,
+    deferred=False,
 ):
-    store = Store(directory)
+    store = Store(directory, deferred=deferred)
     logger = logging.getLogger("aero." + str(directory))
     logger.setLevel(logging.INFO)
     logger.propagate = False
@@ -870,6 +891,7 @@ def create_server(
             maxBytes=10_000_000,
             backupCount=9,
             encoding="utf-8",
+            delay=deferred,
         )
         handler.setFormatter(logging.Formatter("%(message)s"))
         logger.addHandler(handler)

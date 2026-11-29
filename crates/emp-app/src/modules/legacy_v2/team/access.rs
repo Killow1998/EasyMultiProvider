@@ -232,14 +232,16 @@ impl LegacyPolicy<'_> {
         }) else {
             return false;
         };
-        state.backend.modules.legacy_active(Module::Team)
-            && request(
-                state,
-                &session.base,
-                Some(&session.token),
-                Operation::ResetAuthority,
-                Some(&json!({"share":record.share,"version":record.version})),
-            )
-            .is_ok_and(|reply| reply["workspace"] == record.workspace)
+        let Some(worker) = state.backend.modules.v2(Module::Team) else {
+            return false;
+        };
+        request(
+            (state, &worker),
+            &session.base,
+            Some(&session.token),
+            Operation::ResetAuthority,
+            Some(&json!({"share":record.share,"version":record.version})),
+        )
+        .is_ok_and(|reply| reply["workspace"] == record.workspace)
     }
 }

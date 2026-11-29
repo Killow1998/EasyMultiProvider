@@ -142,6 +142,7 @@ pub(crate) fn execute(
         (input, provider)
     };
     let reply = planner.call(PLAN, input, V2Handle::plan_decision);
+    drop(planner);
     let plan = match reply {
         Ok(Ok(plan)) => plan,
         Ok(Err(error)) => return Some(plan_error_response(error)),

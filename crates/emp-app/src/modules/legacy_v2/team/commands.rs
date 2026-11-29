@@ -1,12 +1,13 @@
 use super::{
+    super::runtime::V2Handle,
     Failure, Result, Session, TeamState, plan_identity,
-    transport::{live_worker, plan_endpoint, request, send},
+    transport::{plan_endpoint, request, send},
 };
 use crate::{
     app::ServerState,
     services::configuration::{CommittedChange, after_commit},
 };
-use emp_modules::{Module, team::Operation, workspace::NATIVE_SHARE};
+use emp_modules::{team::Operation, workspace::NATIVE_SHARE};
 use serde_json::{Value, json};
 
 pub(in crate::modules::legacy_v2) enum Command {
@@ -104,23 +105,21 @@ impl TeamState {
         &self,
         state: &ServerState,
         command: Command,
+        worker: &V2Handle,
     ) -> Result<Value> {
         let _operation = self
             .transition
             .operations
             .lock()
             .map_err(|_| Failure::unavailable())?;
-        if !state.backend.modules.legacy_active(Module::Team) {
-            return Err(Failure(404, "module_disabled".into()));
-        }
         if matches!(command, Command::Discover) {
-            return self.discovery.find(state);
+            return self.discovery.find(state, worker);
         }
         let mut store = self.profile.snapshot()?;
         let command = match command {
             Command::InvalidCredentials => return Err(Failure::invalid()),
             Command::Join { base, body } => {
-                return request(state, &base, None, Operation::Join, Some(&body));
+                return request((state, worker), &base, None, Operation::Join, Some(&body));
             }
             Command::Login {
                 base,
@@ -132,7 +131,7 @@ impl TeamState {
                         crate::util::random_hex(16).map_err(|_| Failure::unavailable())?;
                 }
                 let mut identity = request(
-                    state,
+                    (state, worker),
                     &base,
                     None,
                     Operation::Login,
@@ -145,7 +144,7 @@ impl TeamState {
                     .and_then(|value| value.remove("token"))
                     .and_then(|value| value.as_str().map(str::to_owned))
                     .ok_or_else(Failure::unavailable)?;
-                plan_identity(state, None, &identity)?;
+                plan_identity(worker, None, &identity)?;
                 store.session = Some(Session {
                     base,
                     token,
@@ -164,15 +163,26 @@ impl TeamState {
         let token = Some(session.token.as_str());
         match command {
             Command::Status => {
-                self.refresh_status(state, store)?;
+                self.refresh_status((state, worker), store)?;
                 self.local_status()
             }
             Command::Logout | Command::Handover(_) => {
                 if let Command::Handover(body) = command {
-                    request(state, base, token, Operation::Handover, Some(&body))?;
+                    request(
+                        (state, worker),
+                        base,
+                        token,
+                        Operation::Handover,
+                        Some(&body),
+                    )?;
                 }
-                if let Err(error) = request(state, base, token, Operation::Logout, Some(&json!({})))
-                    && error.0 < 500
+                if let Err(error) = request(
+                    (state, worker),
+                    base,
+                    token,
+                    Operation::Logout,
+                    Some(&json!({})),
+                ) && error.0 < 500
                     && error.0 != 401
                 {
                     return Err(error);
@@ -183,35 +193,35 @@ impl TeamState {
             Command::Publish {
                 native_source,
                 account_id,
-            } => self.publish(state, session, native_source, account_id),
+            } => self.publish((state, worker), session, native_source, account_id),
             Command::PublishSource => {
                 if session.identity["member"]["publish"] != true {
                     return Err(Failure(403, "workspace_permission_required".into()));
                 }
                 super::subscriptions::upload_details(state)
             }
-            Command::Sync => self.sync(state, store),
+            Command::Sync => self.sync((state, worker), store),
             Command::Usage(period) => {
                 self.transition.events.notify_one();
                 if let Some(period) = period {
                     request(
-                        state,
+                        (state, worker),
                         base,
                         token,
                         Operation::UsageFiltered,
                         Some(&json!({"period":period})),
                     )
                 } else {
-                    request(state, base, token, Operation::Usage, None)
+                    request((state, worker), base, token, Operation::Usage, None)
                 }
             }
             Command::Forward(operation, body) => {
-                request(state, base, token, operation, Some(&body))
+                request((state, worker), base, token, operation, Some(&body))
             }
-            Command::Query(operation) => request(state, base, token, operation, None),
+            Command::Query(operation) => request((state, worker), base, token, operation, None),
             Command::Unknown => Err(Failure::invalid()),
             Command::IssueInvite => {
-                let endpoint = plan_endpoint(&live_worker(state)?, base, Operation::IssueInvite)?;
+                let endpoint = plan_endpoint(worker, base, Operation::IssueInvite)?;
                 let reply = send(state, &endpoint, token, Some(b"{}".to_vec()), None)?;
                 if let Some(origin) = endpoint.announcement_origin {
                     let _ = self.discovery.announce(state, &origin, &reply);

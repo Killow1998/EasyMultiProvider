@@ -1,4 +1,4 @@
-use super::{Failure, Result, TeamFixtureFlag, policy};
+use super::{Failure, Result, TeamFixtureFlag, policy_v2};
 use crate::app::ServerState;
 use crate::server::team_discovery::{AnnouncementSocket, find_announcements, local_networks};
 use emp_modules::team::{DiscoveredWorkspace, Request};
@@ -43,7 +43,7 @@ impl Discovery {
         Ok(())
     }
 
-    pub(super) fn find(&self, state: &ServerState) -> Result<Value> {
+    pub(super) fn find(&self, state: &ServerState, worker: &super::V2Handle) -> Result<Value> {
         let networks = local_networks().map_err(network_error)?;
         let networks = if self.no_broadcast_interfaces.enabled() {
             Vec::new()
@@ -56,8 +56,8 @@ impl Discovery {
             .runtime
             .block_on(find_announcements(&networks))
             .map_err(network_error)?;
-        let workspaces: Vec<DiscoveredWorkspace> = policy(
-            state,
+        let workspaces: Vec<DiscoveredWorkspace> = policy_v2(
+            worker,
             Request::Discovery {
                 candidates: found
                     .into_iter()

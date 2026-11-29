@@ -6,7 +6,9 @@ use emp_modules::{
     },
     peer::{ErrorCode, Handlers, Peer, ResponseError, Side},
     team_hooks::{AccessFacts, AccessOperation, AccountsSnapshot, CatalogSnapshot, HookInput},
-    team_host::{ACTIVATE, COMMAND_ROUTE, DRAIN, NOTICES_ROUTE, STATUS_ROUTE, USAGE_READY},
+    team_host::{
+        ACTIVATE, COMMAND_ROUTE, DRAIN, NOTICES_ROUTE, STATUS_ROUTE, USAGE_READY, WRITER_PROBE,
+    },
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -74,12 +76,13 @@ pub fn run(
             data_port: Some(port),
         }))
     });
+    handlers.register(WRITER_PROBE, |_, _, _| Ok(Value::Null));
     let client = workspace.clone();
     handlers.register(ACTIVATE, move |params, _, peer| {
         let path: PathBuf = decode(params)?;
         client
-            .notices
-            .set(notices::Notices::open(path))
+            .notice_path
+            .set(path)
             .map_err(|_| error(ErrorCode::InvalidParams, "Team already activated"))?;
         client
             .activate(peer.clone())

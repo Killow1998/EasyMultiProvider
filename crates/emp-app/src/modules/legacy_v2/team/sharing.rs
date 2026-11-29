@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 impl TeamState {
     pub(super) fn publish(
         &self,
-        state: &ServerState,
+        (state, worker): (&ServerState, &V2Handle),
         session: &Session,
         native_source: bool,
         account_id: Result<Option<String>>,
@@ -18,14 +18,20 @@ impl TeamState {
             return Err(Failure(400, "workspace_only_native_subscription".into()));
         }
         let token = Some(session.token.as_str());
-        let version = request(state, &session.base, token, Operation::PublishVersion, None)?;
+        let version = request(
+            (state, worker),
+            &session.base,
+            token,
+            Operation::PublishVersion,
+            None,
+        )?;
         let publish = Publish {
             source: NATIVE_SHARE.into(),
             expected_version: version["version"].as_i64().ok_or_else(Failure::invalid)?,
             payload: super::subscriptions::publish(state, account_id, None)?,
         };
         request(
-            state,
+            (state, worker),
             &session.base,
             token,
             Operation::Publish,
@@ -33,10 +39,14 @@ impl TeamState {
         )
     }
 
-    pub(super) fn sync(&self, state: &ServerState, mut store: Store) -> Result<Value> {
+    pub(super) fn sync(
+        &self,
+        (state, worker): (&ServerState, &V2Handle),
+        mut store: Store,
+    ) -> Result<Value> {
         let session = store.session.as_mut().ok_or_else(Failure::signed_out)?;
         let workspace = session.workspace().to_owned();
-        let (identity, permissions) = remote_identity(state, session)?;
+        let (identity, permissions) = remote_identity((state, worker), session)?;
         let access_changed = session.identity != identity;
         session.identity = identity;
         if !permissions.sync_allowed {
@@ -45,7 +55,7 @@ impl TeamState {
             return Err(Failure(403, "workspace_permission_required".into()));
         }
         let snapshot = request(
-            state,
+            (state, worker),
             &session.base,
             Some(&session.token),
             Operation::Shares,
@@ -84,7 +94,7 @@ impl TeamState {
             .filter(|(_, share)| share.duplicates_native)
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        let plan: SyncPlan = policy(state, Request::SyncShares { shares: metadata })?;
+        let plan: SyncPlan = policy_v2(worker, Request::SyncShares { shares: metadata })?;
         let syncable = plan.selected.len();
         let selected = plan
             .selected

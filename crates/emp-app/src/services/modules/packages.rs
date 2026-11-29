@@ -90,6 +90,17 @@ impl Install {
             .or_else(|| self.versions.get(crate::VERSION).map(String::as_str))
     }
 
+    pub(super) fn set_v3(&mut self, artifact: Artifact, serving: Option<Artifact>) {
+        let slot = self.by_host_api.entry("3".into()).or_insert(Artifacts {
+            artifact: None,
+            previous: None,
+        });
+        if slot.artifact.as_ref() != Some(&artifact) {
+            slot.previous = serving.or_else(|| slot.artifact.take());
+            slot.artifact = Some(artifact);
+        }
+    }
+
     pub(crate) fn has_v3(&self) -> bool {
         !self.candidates(true, false, false).is_empty()
     }
@@ -167,6 +178,27 @@ pub(super) fn bundled_intact() -> Result<(), &'static str> {
 }
 
 pub(crate) type Installs = BTreeMap<Module, Install>;
+
+impl Artifact {
+    pub(super) fn verified_version(
+        mut self,
+        version: String,
+        minimum: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let rank = module_version_rank(&version).ok_or("incompatible_module")?;
+        if !self.version.is_empty() && module_version_rank(&self.version) != Some(rank) {
+            return Err("incompatible_module".into());
+        }
+        if minimum
+            .and_then(module_version_rank)
+            .is_some_and(|installed| installed > rank)
+        {
+            return Ok(None);
+        }
+        self.version = version;
+        Ok(Some(self))
+    }
+}
 
 fn is_artifact_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -341,6 +373,19 @@ impl Packages {
         minimum: Option<&str>,
         expected_revision: Option<&str>,
     ) -> Result<Option<Artifact>, String> {
+        let artifact = self.stage(module, version, updater, expected_revision)?;
+        let path = self.verified_path(module.id(), &artifact.digest)?;
+        let reported = legacy_runtime(module.id()).probe_version(&path)?;
+        artifact.verified_version(reported, minimum)
+    }
+
+    pub(super) fn stage(
+        &self,
+        module: Module,
+        version: &str,
+        updater: &UpdateManager,
+        expected_revision: Option<&str>,
+    ) -> Result<Artifact, String> {
         emp_state::filesystem::create_private_directory(&self.root)
             .map_err(|_| "module_directory_unavailable")?;
         let temporary =
@@ -363,17 +408,6 @@ impl Packages {
             fs::set_permissions(&downloaded, fs::Permissions::from_mode(0o700))
                 .map_err(|_| "module_directory_unavailable")?;
         }
-        let module_version = legacy_runtime(module.id()).probe_version(&downloaded)?;
-        let rank = module_version_rank(&module_version).ok_or("incompatible_module")?;
-        if release_version.is_some_and(|version| module_version_rank(&version) != Some(rank)) {
-            return Err("incompatible_module".into());
-        }
-        if minimum
-            .and_then(module_version_rank)
-            .is_some_and(|installed| installed > rank)
-        {
-            return Ok(None);
-        }
         if self.verified_path(module.id(), &digest).is_err() {
             let path = self.root.join(Self::filename(module.id(), &digest));
             if path.exists() {
@@ -381,10 +415,10 @@ impl Packages {
             }
             fs::rename(downloaded, path).map_err(|_| "module_directory_unavailable")?;
         }
-        Ok(Some(Artifact {
+        Ok(Artifact {
             digest,
-            version: module_version,
-        }))
+            version: release_version.unwrap_or_default(),
+        })
     }
 
     fn filename(id: &str, digest: &str) -> String {

@@ -80,12 +80,7 @@ impl Client {
             .and_then(|view| session(&view).ok())
             .map_or_else(
                 || json!([]),
-                |session| {
-                    self.notices
-                        .get()
-                        .expect("activated notices")
-                        .history(&session)
-                },
+                |session| self.notices().expect("activated notices").history(&session),
             )
     }
 

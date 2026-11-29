@@ -134,9 +134,19 @@ fn module_fixture() {
     }
     if mode == "registry" {
         let mut input = BufReader::new(io::stdin());
-        let initialize = read_request(&mut input, "module.initialize");
+        let initialize = read_control_request(&mut input, "module.initialize");
         let manifest = std::env::var("EMP_TEST_API3_REGISTRY_MANIFEST").unwrap();
-        write_initialize(&mut output, &initialize, &manifest);
+        write_initialize(&mut output, &initialize["id"], &manifest);
+        if manifest.contains("\"state_directory\"") {
+            use emp_modules::handshake::ACTIVATE_STATE;
+            let activation = read_control_request(&mut input, ACTIVATE_STATE);
+            let state_dir = &activation["params"];
+            assert_ne!(state_dir, &initialize["params"]["state_dir"]);
+            assert!(std::path::Path::new(state_dir.as_str().unwrap()).is_dir());
+            write_response(&mut output, &activation["id"], "null");
+            let inspection = read_control_request(&mut input, "module.state");
+            write_response(&mut output, &inspection["id"], &state_dir.to_string());
+        }
         if serde_json::from_str::<Value>(&manifest).unwrap()["id"] == "decision" {
             use emp_modules::decision_plan::{DISCOVERY_PLAN, PLAN, Plan, PlanRequest};
             let probe = read_control_request(&mut input, PLAN);

@@ -1,7 +1,7 @@
 mod transition;
 use super::{
     host::TEAM,
-    registry::ActiveModule,
+    registry::{ActiveModule, GenerationLease},
     team::{Failure, Result, subscriptions::PublishSelection},
 };
 use crate::{
@@ -38,7 +38,7 @@ struct Admissions {
     stopping: bool,
     activated: bool,
     operations: HashMap<String, ManagementOperation>,
-    callbacks: HashMap<String, CallbackScope>,
+    callbacks: HashMap<String, (CallbackScope, Arc<GenerationLease>)>,
 }
 
 impl TeamClient {
@@ -51,34 +51,48 @@ impl TeamClient {
     }
 
     pub(super) fn revoke(&self) {
-        *self.admissions() = Admissions {
-            stopping: true,
-            ..Admissions::default()
-        };
-        self.completed.notify_all();
+        let mut admissions = self.admissions();
+        admissions.active = Weak::new();
+        admissions.callbacks.clear();
     }
 
-    pub(super) fn admit(&self, lease: Option<&str>, method: &str) -> Result<Arc<ActiveModule>> {
-        self.admissions().admit(lease, method)
+    pub(super) fn admit(
+        &self,
+        lease: Option<&str>,
+        method: &str,
+    ) -> Result<(Arc<ActiveModule>, Arc<GenerationLease>)> {
+        let admissions = self.admissions();
+        let active = admissions.admit(lease, method)?;
+        let permit = match lease {
+            Some(key) => admissions
+                .callbacks
+                .get(key)
+                .map(|(_, lease)| lease.clone())
+                .or_else(|| admissions.operations.get(key)?.lease.clone()),
+            None => active.admission.acquire(),
+        }
+        .ok_or_else(stopping)?;
+        Ok((active, permit))
     }
 
     pub(super) fn begin(&self, claim: OperationClaim) -> Result<String> {
         let mut admissions = self.admissions();
-        admissions.admit(None, BEGIN_OPERATION)?;
+        let active = admissions.admit(None, BEGIN_OPERATION)?;
+        let permit = active.admission.acquire().ok_or_else(stopping)?;
         if let OperationClaim::Management(ManagementClaim { key, command }) = claim {
             let operation = admissions
                 .operations
                 .get_mut(&key)
-                .filter(|operation| !operation.started && operation.command == command)
+                .filter(|operation| operation.lease.is_none() && operation.command == command)
                 .ok_or_else(|| Failure(503, "workspace_timeout".into()))?;
-            operation.started = true;
+            operation.lease = Some(permit);
             return Ok(key);
         }
         let OperationClaim::Callback(scope) = claim else {
             unreachable!("management claims return above")
         };
         let key = crate::util::random_hex(32).map_err(|_| Failure::unavailable())?;
-        admissions.callbacks.insert(key.clone(), scope);
+        admissions.callbacks.insert(key.clone(), (scope, permit));
         Ok(key)
     }
 
@@ -102,23 +116,27 @@ impl Admissions {
                 if self
                     .callbacks
                     .get(key)
-                    .is_some_and(|scope| scope.allows(method))
+                    .is_some_and(|(scope, _)| scope.allows(method))
                     || self
                         .operations
                         .get(key)
-                        .is_some_and(|operation| operation.started) =>
+                        .is_some_and(|operation| operation.lease.is_some()) =>
             {
                 Ok(active)
             }
-            None if !self.stopping => Ok(active),
-            _ => Err(Failure(409, "module_generation_stopping".into())),
+            None if !self.stopping && !active.admission.draining() => Ok(active),
+            _ => Err(stopping()),
         }
     }
 }
 
+fn stopping() -> Failure {
+    Failure(409, "module_generation_stopping".into())
+}
+
 struct ManagementOperation {
     command: String,
-    started: bool,
+    lease: Option<Arc<GenerationLease>>,
     selection: Option<Result<PublishSelection>>,
 }
 
@@ -141,7 +159,13 @@ pub(crate) fn uses_team_routes(active: &ActiveModule) -> bool {
 }
 
 pub(crate) fn dispatching(active: &ActiveModule) -> bool {
-    active.id.as_ref() != TEAM || active.team_client.admit(None, STATE_READ).is_ok()
+    !active.admission.draining()
+        && (active.id.as_ref() != TEAM
+            || active
+                .team_client
+                .admissions()
+                .admit(None, STATE_READ)
+                .is_ok())
 }
 
 pub(crate) fn activate(state: &ServerState, active: &ActiveModule) -> Result<()> {
@@ -173,7 +197,7 @@ pub(super) fn authorized(active: &ActiveModule, key: &str, commands: &[&str]) ->
         .operations
         .get(key)
         .is_some_and(|operation| {
-            operation.started && commands.contains(&operation.command.as_str())
+            operation.lease.is_some() && commands.contains(&operation.command.as_str())
         })
 }
 
@@ -185,7 +209,7 @@ pub(super) fn publish_selection(
     admissions
         .operations
         .get(key)
-        .filter(|operation| operation.started)?
+        .filter(|operation| operation.lease.is_some())?
         .selection
         .clone()
 }
@@ -201,7 +225,7 @@ impl Operation<'_> {
         if admissions
             .operations
             .get(&self.key)
-            .is_some_and(|operation| operation.started)
+            .is_some_and(|operation| operation.lease.is_some())
         {
             return true;
         }
@@ -226,6 +250,14 @@ pub(in crate::modules) fn request(
     if !dispatching(active) {
         return EntryError::MODULE_DISABLED.reply();
     }
+    let _notice_lease = if path == "/api/team/notices" {
+        let Some(lease) = active.admission.acquire() else {
+            return EntryError::MODULE_DISABLED.reply();
+        };
+        Some(lease)
+    } else {
+        None
+    };
     let endpoint = active.data_endpoint.as_ref().expect("Team data endpoint");
     let (method, route, target) = match (path, &body) {
         ("/api/team/notices", None) => (HttpMethod::Get, NOTICES_ROUTE, "/notices"),
@@ -270,7 +302,7 @@ pub(in crate::modules) fn request(
             key.clone(),
             ManagementOperation {
                 command: command.into(),
-                started: false,
+                lease: None,
                 selection,
             },
         );

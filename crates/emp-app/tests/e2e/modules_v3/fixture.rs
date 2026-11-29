@@ -3,7 +3,7 @@ use emp_modules::{
     aggregate_plan,
     decision_plan::{DISCOVERY_PLAN, PLAN},
     gateway_plan,
-    handshake::{AERO_ACTIVATE, INITIALIZE, Initialize, OPERATION_HEADER},
+    handshake::{AERO_ACTIVATE, AERO_DRAIN, INITIALIZE, Initialize, OPERATION_HEADER},
     manifest::{HookPhase, READ_PANEL},
 };
 use emp_test_support::{Deadline, DeadlineIo, test_timeout, write_executable};
@@ -272,15 +272,22 @@ fn child_process() {
         let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
             "manifest":manifest,"data_port":(!aggregate && !decision && !gateway && mode != "control-only").then(|| listener.local_addr().unwrap().port())
         }}).to_string();
-        let started = json!({"pid":std::process::id(),"initialize":initialize});
-        ready.write_all(format!("{started}\n").as_bytes()).await.unwrap();
+        let mut started = json!({"pid":std::process::id(),"initialize":initialize});
+        if id != "aero" {
+            ready.write_all(format!("{started}\n").as_bytes()).await.unwrap();
+        }
         write!(output, "Content-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
         output.flush().unwrap();
         if id == "aero" {
+            let request = read_control(&mut input).unwrap();
+            assert_eq!(request["method"], AERO_DRAIN);
+            write_control(&mut output, &request["id"], json!(true));
             let Some(activation) = read_control(&mut input) else {
                 return;
             };
             assert_eq!(activation["method"], AERO_ACTIVATE);
+            started["state_dir"] = activation["params"].clone();
+            ready.write_all(format!("{started}\n").as_bytes()).await.unwrap();
             write_control(&mut output, &activation["id"], Value::Null);
         }
         if aggregate || decision || matches!(mode.as_str(), "gateway-gated-http" | "gateway-gated-ws") {
@@ -302,7 +309,10 @@ fn child_process() {
         let mut eof = (id == "aero" || history_backend).then(|| {
             tokio::task::spawn_blocking(move || {
                 if !history_backend {
-                    assert!(read_control(&mut input).is_none());
+                    while let Some(request) = read_control(&mut input) {
+                        assert_eq!(request["method"], AERO_DRAIN);
+                        write_control(&mut output, &request["id"], json!(true));
+                    }
                     return;
                 }
                 while let Some(request) = read_control(&mut input) {

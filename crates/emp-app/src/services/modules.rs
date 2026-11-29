@@ -18,7 +18,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use v3::StartError;
 
@@ -42,6 +46,7 @@ pub(crate) struct Modules {
     pub(crate) gateway_clients: GatewayClientsHandle,
     save_error: OnceLock<&'static str>,
     save_on_recovery: bool,
+    recovered: AtomicBool,
     pending_installs: Mutex<Option<InstallBaseline>>,
     team_writes: Mutex<()>,
 }
@@ -121,16 +126,6 @@ impl Modules {
                 .runtime
                 .block_on(process.retire(&active.id));
         }
-    }
-
-    fn protocol(&self, pinned: Option<Protocol>, install: Option<&Install>) -> Protocol {
-        pinned.unwrap_or_else(|| {
-            if self.v3.is_some() && install.is_some_and(Install::has_v3) {
-                Protocol::V3
-            } else {
-                Protocol::V2
-            }
-        })
     }
 
     pub(crate) fn status(&self) -> Vec<Value> {
@@ -257,12 +252,12 @@ impl Modules {
     /// Team may report and acknowledge local usage only after the whole cold-start recovery,
     /// including the install-table save, succeeded.
     pub(crate) fn team_legacy_background(&self) -> bool {
-        self.registry_error().is_none()
+        self.recovered.load(Ordering::Acquire)
             && self.registry.running(Module::Team).protocol != Some(Protocol::V3)
     }
 
     pub(crate) fn team_usage_ready(&self) {
-        if self.registry_error().is_none()
+        if self.recovered.load(Ordering::Acquire)
             && let Some(team) = self.registry.get(host::TEAM)
         {
             host::usage_ready(&team);
@@ -280,149 +275,72 @@ impl Modules {
         if let Some(error) = self.registry_error() {
             return Err(error.into());
         }
-        let mut probe = self.probe(module)?;
+        let probe = self.probe(module)?;
         let mut updated = probe.original.clone();
-        let protocol = probe.current.protocol;
-        let current = &probe.current.runtime;
-        match action {
+        let downloaded = match action {
             Action::Install | Action::Update => {
-                if self.protocol(protocol, updated.as_ref()) == Protocol::V3 {
-                    return Err("module_busy".into());
-                }
                 if action == Action::Update && updated.is_none() {
                     return Err("module_not_installed".into());
                 }
-                let Some(artifact) = self.packages.download(
-                    module,
-                    crate::VERSION,
-                    updater,
-                    updated.as_ref().and_then(Install::selected_version),
-                    expected_revision,
-                )?
-                else {
-                    return Ok(());
-                };
-                let install = updated.get_or_insert_with(Install::enabled);
-                if install.selected_digest() != Some(&artifact.digest) {
-                    install.previous = current
-                        .as_ref()
-                        .and_then(Runtime::v2)
-                        .map(|worker| worker.artifact().clone())
-                        .or_else(|| install.artifact.take());
-                    install.artifact = Some(artifact);
-                }
+                updated.get_or_insert_with(Install::enabled);
+                Some(
+                    self.packages
+                        .stage(module, crate::VERSION, updater, expected_revision)?,
+                )
             }
             Action::Enable | Action::Disable => {
                 updated.as_mut().ok_or("module_not_installed")?.enabled = action == Action::Enable;
+                None
             }
             Action::Uninstall => {
-                if updated.as_ref().ok_or("module_not_installed")?.enabled || current.is_some() {
+                if updated.as_ref().ok_or("module_not_installed")?.enabled
+                    || probe.current.runtime.is_some()
+                {
                     return Err("module_disable_before_uninstall".into());
                 }
                 updated = None;
+                None
             }
-        }
-        if module == Module::Team
-            && action == Action::Disable
-            && let Some(Runtime::V3(active)) = current
-        {
-            probe.commit(&mut self.registry.installs(), updated)?;
-            let drained = team_client::drain(active, &self.registry.probes);
-            let retired = {
-                let _writes = self.team_host_change()?;
-                self.registry.clear(module, drained.err())
-            };
-            self.retire(retired);
-            return drained.map_err(str::to_owned);
-        }
-        let enabled = updated.as_ref().filter(|install| install.enabled);
-        if module == Module::Gateway
-            && enabled.is_some()
-            && let Some(error) = self.gateway_clients.load_error()
-        {
-            return Err(error.into());
-        }
-        let candidates = enabled.map_or_else(Vec::new, |install| {
-            install.candidates(
-                action == Action::Enable && protocol != Some(Protocol::V2) && self.v3.is_some(),
-                protocol != Some(Protocol::V3),
-                action == Action::Enable,
-            )
-        });
-        if candidates
-            .first()
-            .is_some_and(|candidate| candidate.protocol == Protocol::V3)
-        {
-            if let Some(Runtime::V3(active)) = current {
-                if team_client::dispatching(active) {
-                    return Ok(());
-                }
-                self.retire(self.registry.clear(module, None));
-            }
-            match probe.try_v3(&candidates, enabled) {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
-                Err(StartError::Candidate(_))
-                    if candidates
-                        .iter()
-                        .any(|candidate| candidate.protocol == Protocol::V2) => {}
-                Err(error) => return Err(error.into_io().to_string()),
-            }
-        }
-        let (mut next, rolled_back_from) = if enabled.is_some() {
-            let (worker, rollback) = probe.start_v2(&candidates)?;
-            (Some(worker), rollback)
-        } else {
-            (None, None)
         };
-        drop(probe.current.runtime.take());
         let state = self
             .registry
             .host_state
             .get()
             .and_then(std::sync::Weak::upgrade);
-        let publish = || {
-            let _writes = (module == Module::Team
-                && matches!(action, Action::Disable | Action::Uninstall))
-            .then(|| self.team_host_change())
-            .transpose()?;
-            if module == Module::Team && action == Action::Uninstall {
-                let mut committed = None;
-                finish_uninstall(&mut |files| {
-                    let saved = self.registry.installs();
-                    let merged = probe.merge(&saved, None);
-                    let result = probe.write(&merged, files);
-                    committed = Some((saved, merged));
-                    result
-                })?;
-                let (mut saved, merged) = committed.expect("Team installation transaction");
-                *saved = merged;
-                return Ok(probe.owner.slot().configure_v2(module, None, None));
+        let result = if module == Module::Team && action == Action::Uninstall {
+            let drain = probe.drain()?;
+            let _writes = self.team_host_change()?;
+            let mut committed = None;
+            finish_uninstall(&mut |files| {
+                let saved = self.registry.installs();
+                let merged = probe.merge(&saved, None);
+                let result = probe.write(&merged, files);
+                committed = Some((saved, merged));
+                result
+            })?;
+            let (mut saved, merged) = committed.expect("Team installation transaction");
+            *saved = merged;
+            if let Some(drain) = drain {
+                drain.finish();
             }
-            let _handoff = (module == Module::Aero).then(|| self.registry.aero_handoff());
-            let mut saved = self.registry.installs();
-            let mut slot = probe.owner.slot();
-            let replacing_aero =
-                slot.check_v2(module, next.as_ref(), action == Action::Uninstall)?;
-            probe.commit(&mut saved, updated.clone())?;
-            drop(saved);
-            if replacing_aero {
-                let retired = slot.take_v2();
-                drop(slot);
-                drop(retired);
-                slot = probe.owner.slot();
-            }
-            Ok(slot.configure_v2(module, next.take(), rolled_back_from))
+            Ok(())
+        } else {
+            probe
+                .run(updated, None, downloaded)
+                .map(|_| ())
+                .map_err(|error| error.into_io().to_string())
         };
-        let retired = match state.as_deref() {
-            Some(state) if module == Module::Team => {
-                legacy_policy(state).change_with_legacy_team(publish)?
+        if module == Module::Team {
+            self.team_usage_ready();
+            if let Some(state) = &state {
+                legacy_policy(state).team_module_changed();
             }
-            _ => publish()?,
-        };
-        self.retire(retired);
+        }
+        result?;
         if matches!(action, Action::Install | Action::Update | Action::Uninstall)
-            && let Err(error) = self.packages.remove_unused(module, updated.as_ref())
+            && let Err(error) = self
+                .packages
+                .remove_unused(module, self.registry.installs().get(&module))
         {
             if action != Action::Uninstall {
                 return Err(error.into());
@@ -525,14 +443,9 @@ impl Probe<'_> {
         Ok(files)
     }
 
-    fn commit(&self, saved: &mut Installs, updated: Option<Install>) -> Result<(), &'static str> {
-        self.apply(saved, updated)?.commit();
-        Ok(())
-    }
-
     fn activate<T>(
         &self,
-        updated: &Install,
+        updated: Option<Install>,
         activate: impl FnOnce() -> Result<T, StartError>,
     ) -> Result<T, StartError> {
         let modules = self.modules;
@@ -541,9 +454,7 @@ impl Probe<'_> {
             let mut saved = modules.registry.installs();
             let mut pending = modules.pending_installs.lock().unwrap();
             let original = pending.is_none().then(|| saved.clone());
-            let mut files = self
-                .apply(&mut saved, Some(updated.clone()))
-                .map_err(error)?;
+            let mut files = self.apply(&mut saved, updated).map_err(error)?;
             if let Some(original) = original {
                 *pending = Some(InstallBaseline {
                     installs: original,
@@ -588,32 +499,6 @@ impl Probe<'_> {
         result
     }
 
-    fn try_v3(
-        &self,
-        candidates: &[Candidate<'_>],
-        updated: Option<&Install>,
-    ) -> Result<bool, StartError> {
-        let mut candidates = candidates
-            .iter()
-            .take_while(|candidate| candidate.protocol == Protocol::V3);
-        let Some(first) = candidates.next() else {
-            return Ok(false);
-        };
-        let host = self.modules.v3.as_ref().expect("API3 host");
-        let mut error = None;
-        for candidate in std::iter::once(first).chain(candidates) {
-            let rollback = (candidate.digest != first.digest).then(|| first.digest.to_owned());
-            match self.start_v3(host, candidate.digest, updated, rollback) {
-                Ok(()) => return Ok(true),
-                Err(StartError::Candidate(candidate)) => {
-                    error.get_or_insert(candidate);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(StartError::Candidate(error.unwrap()))
-    }
-
     fn start_v2(
         &self,
         candidates: &[Candidate<'_>],
@@ -637,81 +522,290 @@ impl Probe<'_> {
         )
     }
 
-    fn recover(&self, install: &Install, startup: Startup) -> Result<bool, AppError> {
-        let modules = self.modules;
-        let selected = install.selected_digest();
-        let required =
-            startup != Startup::Normal && (startup != Startup::BundledUpdate || selected.is_some());
-        let candidates = install.candidates(modules.v3.is_some(), true, !required);
-        let candidate_error = match self.try_v3(&candidates, None) {
-            Ok(true) => return Ok(false),
-            Ok(false) => None,
-            Err(StartError::Candidate(error)) => Some(error),
-            Err(StartError::Storage(error)) if startup == Startup::Normal => {
-                modules.registry.clear(self.module, Some(error));
-                return Ok(false);
-            }
-            Err(error) => return Err(error.into_io().into()),
+    fn drain(&self) -> Result<Option<crate::modules::registry::Drain>, &'static str> {
+        let Some(drain) = self.owner.pause() else {
+            return Ok(None);
         };
-        let recorded_api2 = candidates
-            .iter()
-            .any(|candidate| candidate.protocol == Protocol::V2);
-        let bundled = if startup == Startup::BundledUpdate && !(install.has_v3() && recorded_api2) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let registry = &self.modules.registry;
+        if self.module == Module::Team {
+            registry.probes.team_draining();
+        }
+        drain.wait(deadline)?;
+        if self.module == Module::Team {
+            registry.probes.finish_team_drain()?;
+        }
+        if self.module == Module::Aero
+            && let Some(Runtime::V3(active)) = &self.current.runtime
+        {
+            use emp_modules::peer::CallError;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match active.connection.call(
+                emp_modules::handshake::AERO_DRAIN,
+                json!(remaining.as_millis()),
+                remaining,
+            ) {
+                Ok(Value::Bool(false)) => return Err("module_busy"),
+                Ok(Value::Bool(true))
+                | Err(CallError::Disconnected | CallError::RequestNotSent) => {}
+                Err(CallError::TimedOut) => return Err("module_busy"),
+                _ => return Err("module_unavailable"),
+            }
+        }
+        Ok(Some(drain))
+    }
+
+    fn deploy(
+        &self,
+        updated: Option<Install>,
+        startup: Option<Startup>,
+        replacing: bool,
+        publish: impl FnOnce() -> Result<(), StartError>,
+    ) -> Result<(), StartError> {
+        let modules = self.modules;
+        let drain = replacing
+            .then(|| self.drain())
+            .transpose()
+            .map_err(StartError::change)?
+            .flatten();
+        if startup.is_none() && updated != self.original {
+            self.activate(updated, publish)?;
+        } else {
+            publish()?;
+            if updated != self.original {
+                let mut saved = modules.registry.installs();
+                *saved = self.merge(&saved, updated);
+            }
+        }
+        if let Some(drain) = drain {
+            drain.finish();
+        }
+        if replacing {
+            modules.retire(self.current.runtime.clone());
+        }
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        mut updated: Option<Install>,
+        startup: Option<Startup>,
+        downloaded: Option<Artifact>,
+    ) -> Result<bool, StartError> {
+        let modules = self.modules;
+        let enabled = updated.as_ref().filter(|install| install.enabled);
+        if self.module == Module::Gateway
+            && enabled.is_some()
+            && startup.is_none()
+            && let Some(error) = modules.gateway_clients.load_error()
+        {
+            return Err(StartError::change(error));
+        }
+        let serving = self.current.runtime.as_ref().and_then(Runtime::artifact);
+        let check_previous = downloaded.is_none();
+        let mut candidate_error = None;
+        if let Some(host) = &modules.v3 {
+            let recorded = enabled
+                .filter(|_| {
+                    downloaded.is_none()
+                        && (startup.is_some() || self.current.protocol != Some(Protocol::V2))
+                })
+                .map_or_else(Vec::new, |install| install.candidates(true, false, false));
+            let offered = downloaded
+                .as_ref()
+                .filter(|artifact| artifact.version.is_empty());
+            let selected = offered
+                .map(|artifact| artifact.digest.as_str())
+                .or_else(|| recorded.first().map(|candidate| candidate.digest));
+            for digest in offered
+                .into_iter()
+                .map(|artifact| artifact.digest.as_str())
+                .chain(recorded.iter().map(|candidate| candidate.digest))
+            {
+                if serving.is_some_and(|artifact| artifact.digest == digest)
+                    && matches!(self.current.runtime.as_ref(), Some(Runtime::V3(active)) if !*active.disconnected.borrow() && team_client::dispatching(active))
+                {
+                    return Ok(false);
+                }
+                let candidate = match host.prepare(self, digest) {
+                    Ok(candidate) => candidate,
+                    Err(StartError::Candidate(error)) => {
+                        candidate_error.get_or_insert(error);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let mut next = updated.clone();
+                if let Some(staged) = offered {
+                    let install = next.as_mut().unwrap();
+                    let minimum = install
+                        .candidates(true, false, false)
+                        .first()
+                        .map(|c| c.version);
+                    let Some(artifact) = staged
+                        .clone()
+                        .verified_version(candidate.artifact.version.clone(), minimum)
+                        .map_err(StartError::change)?
+                    else {
+                        return Ok(false);
+                    };
+                    install.set_v3(
+                        artifact,
+                        serving
+                            .filter(|_| self.current.protocol == Some(Protocol::V3))
+                            .cloned(),
+                    );
+                }
+                let publish = next.as_ref().is_some_and(|install| install.enabled);
+                let rollback = selected
+                    .filter(|selected| *selected != digest)
+                    .map(str::to_owned);
+                match self.deploy(next, startup, true, || {
+                    if publish {
+                        candidate.publish(self, rollback)
+                    } else {
+                        self.owner.slot().protocol = Some(Protocol::V3);
+                        Ok(())
+                    }
+                }) {
+                    Ok(()) => return Ok(false),
+                    Err(StartError::Candidate(error)) if offered.is_none() => {
+                        candidate_error.get_or_insert(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if let Some(staged) = downloaded {
+            let install = updated.as_mut().unwrap();
+            if self.current.protocol == Some(Protocol::V3)
+                || install.has_v3() && self.current.protocol.is_none()
+            {
+                return Err(StartError::Candidate(
+                    candidate_error.unwrap_or("incompatible_module"),
+                ));
+            }
+            let path = modules
+                .packages
+                .verified_path(self.module.id(), &staged.digest)
+                .map_err(StartError::Candidate)?;
+            let version = legacy_runtime(self.module.id())
+                .probe_version(&path)
+                .map_err(StartError::Candidate)?;
+            let Some(artifact) = staged
+                .verified_version(version, install.selected_version())
+                .map_err(StartError::change)?
+            else {
+                return Ok(false);
+            };
+            if install.selected_digest() != Some(&artifact.digest) {
+                install.previous = serving.cloned().or_else(|| install.artifact.take());
+                install.artifact = Some(artifact);
+            }
+        }
+        let enabled = updated.as_ref().filter(|install| install.enabled);
+        let required = enabled.is_some_and(|install| match startup {
+            Some(Startup::BundledUpdate) => install.selected_digest().is_some(),
+            Some(Startup::Normal) => false,
+            _ => true,
+        });
+        let candidates = enabled.map_or_else(Vec::new, |install| {
+            install.candidates(
+                false,
+                true,
+                check_previous && (startup.is_none() || !required),
+            )
+        });
+        let recorded_api2 = candidates.iter().any(|c| c.protocol == Protocol::V2);
+        let bundled = if startup == Some(Startup::BundledUpdate)
+            && let Some(install) = enabled
+            && !(install.has_v3() && recorded_api2)
+        {
             modules
                 .packages
                 .bundled_fallback(self.module, install)
-                .map_err(std::io::Error::other)?
+                .map_err(StartError::change)?
         } else {
             None
         };
-        let required = required || bundled.is_some();
-        let candidates = bundled.as_ref().map_or(candidates, |install| {
-            install.candidates(modules.v3.is_some(), true, false)
-        });
-        let (worker, rolled_back_from) = match self.start_v2(&candidates) {
-            Ok(started) => started,
-            Err(error) if required => return Err(std::io::Error::other(error).into()),
-            Err(error) => {
-                let error = if candidates
-                    .iter()
-                    .all(|candidate| candidate.protocol == Protocol::V3)
-                {
-                    candidate_error.unwrap_or(error)
-                } else {
-                    error
-                };
-                modules.registry.clear(self.module, Some(error));
-                return Ok(false);
+        let candidates = bundled
+            .as_ref()
+            .map_or(candidates, |install| install.candidates(false, true, false));
+        let (next, rollback) = if enabled.is_some() {
+            match self.start_v2(&candidates) {
+                Ok((worker, rollback)) => (Some(worker), rollback),
+                Err(error) => {
+                    let error = if recorded_api2 {
+                        error
+                    } else {
+                        candidate_error.unwrap_or(error)
+                    };
+                    return Err(if required || bundled.is_some() {
+                        StartError::change(error)
+                    } else {
+                        StartError::Candidate(error)
+                    });
+                }
             }
+        } else {
+            (None, None)
         };
-        let promote = !install.has_v3()
-            && startup != Startup::BundledUpdate
-            && install.artifact.as_ref().map(|old| &old.digest) != Some(&worker.artifact().digest);
-        if let Some(bundled) = bundled {
-            modules.registry.installs().insert(self.module, bundled);
-        } else if promote {
-            let mut saved = modules.registry.installs();
-            let install = saved.get_mut(&self.module).expect("module install");
-            install.artifact = Some(worker.artifact().clone());
-            install.previous = None;
+        let mut changed = false;
+        if startup.is_some() {
+            if bundled.is_some() {
+                updated = bundled;
+            } else if let Some(install) = &mut updated
+                && let Some(worker) = &next
+                && !install.has_v3()
+                && install.artifact.as_ref().map(|artifact| &artifact.digest)
+                    != Some(&worker.artifact().digest)
+                && startup != Some(Startup::BundledUpdate)
+            {
+                install.artifact = Some(worker.artifact().clone());
+                install.previous = None;
+                changed = true;
+            }
         }
-        self.owner
-            .slot()
-            .configure_v2(self.module, Some(worker), rolled_back_from);
-        Ok(promote)
+        let replacing = !matches!((&next, self.current.runtime.as_ref().and_then(Runtime::v2)),
+            (Some(next), Some(old)) if Arc::ptr_eq(next, old));
+        self.deploy(updated, startup, replacing, || {
+            if replacing
+                && self.module == Module::Aero
+                && let Some(old) = self.current.runtime.as_ref().and_then(Runtime::v2)
+            {
+                old.retire();
+            }
+            self.owner.slot().configure_v2(self.module, next, rollback);
+            Ok(())
+        })?;
+        Ok(changed)
     }
 }
 
 impl Modules {
     pub(crate) fn recover(&self, startup: Startup) -> Result<(), AppError> {
+        self.recovered.store(false, Ordering::Release);
         let mut changed = self.save_on_recovery;
         for module in Module::ALL {
             let probe = self.probe(module).map_err(std::io::Error::other)?;
             if let Some(install) = probe.original.as_ref().filter(|install| install.enabled) {
-                changed |= probe.recover(install, startup)?;
+                match probe.run(Some(install.clone()), Some(startup), None) {
+                    Ok(promoted) => changed |= promoted,
+                    Err(StartError::Candidate(error) | StartError::Storage(error))
+                        if startup == Startup::Normal =>
+                    {
+                        self.registry.clear(module, Some(error));
+                    }
+                    Err(error) => return Err(error.into_io().into()),
+                }
             }
         }
-        if changed && let Err(error) = self.packages.save(&self.registry.installs()) {
+        if changed
+            && let Err(error) = self
+                .registry
+                .probes
+                .save_install(|| self.packages.save(&self.registry.installs()))
+        {
             if startup != Startup::Normal {
                 return Err(std::io::Error::other(error).into());
             }
@@ -720,6 +814,8 @@ impl Modules {
         if let Some(error) = self.gateway_clients.load_error() {
             self.mark_unavailable(Module::Gateway, error);
         }
+        self.recovered
+            .store(self.registry_error().is_none(), Ordering::Release);
         self.team_usage_ready();
         Ok(())
     }
@@ -798,6 +894,7 @@ impl PendingModules {
             gateway_clients: gateway_clients?.0,
             save_error: OnceLock::new(),
             save_on_recovery,
+            recovered: AtomicBool::new(false),
             pending_installs: Mutex::default(),
             v3,
             team_writes: Mutex::new(()),

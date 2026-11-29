@@ -13,10 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn policy<T: DeserializeOwned>(state: &ServerState, request: Request) -> Result<T> {
-    policy_v2(&live_worker(state)?, request)
-}
-
 pub(super) fn live_worker(state: &ServerState) -> Result<V2Handle> {
     state
         .backend
@@ -65,20 +61,13 @@ pub(super) fn plan_endpoint(
 }
 
 pub(super) fn request(
-    state: &ServerState,
+    (state, worker): (&ServerState, &V2Handle),
     base: &str,
     token: Option<&str>,
     operation: Operation,
     body: Option<&Value>,
 ) -> Result<Value> {
-    request_with_worker(
-        state,
-        (&live_worker(state)?, None),
-        base,
-        token,
-        operation,
-        body,
-    )
+    request_with_worker(state, (worker, None), base, token, operation, body)
 }
 
 pub(super) fn request_with_worker(

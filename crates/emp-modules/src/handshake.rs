@@ -4,7 +4,9 @@ use serde_json::Value;
 use std::{num::NonZeroU16, path::PathBuf};
 
 pub const INITIALIZE: &str = "module.initialize";
+pub const ACTIVATE_STATE: &str = "module.activate_state";
 pub const AERO_ID: &str = "aero";
+pub const AERO_DRAIN: &str = "aero.drain";
 pub const AERO_ACTIVATE: &str = "aero.activate";
 pub const ROUTE_ID_HEADER: &str = "x-emp-route-id";
 pub const OPERATION_HEADER: &str = "x-emp-operation";

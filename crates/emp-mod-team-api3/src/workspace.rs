@@ -33,7 +33,8 @@ pub(super) struct Client {
     reports: Reports,
     pub(super) commands: Mutex<()>,
     pub(super) announcement: Mutex<Option<tokio::task::AbortHandle>>,
-    pub(super) notices: std::sync::OnceLock<Notices>,
+    pub(super) notice_path: std::sync::OnceLock<std::path::PathBuf>,
+    notices: std::sync::OnceLock<Notices>,
     active: AtomicBool,
     operations: RwLock<()>,
     pub(super) ready: tokio::sync::Notify,
@@ -171,11 +172,17 @@ impl Client {
             reports: Reports::default(),
             commands: Mutex::default(),
             announcement: Mutex::default(),
+            notice_path: Default::default(),
             notices: Default::default(),
             active: AtomicBool::new(false),
             operations: RwLock::default(),
             ready: tokio::sync::Notify::new(),
         })
+    }
+
+    pub(super) fn notices(&self) -> Option<&Notices> {
+        let path = self.notice_path.get()?;
+        Some(self.notices.get_or_init(|| Notices::open(path.clone())))
     }
 
     pub(super) fn enter(&self) -> Option<RwLockReadGuard<'_, ()>> {
@@ -214,6 +221,7 @@ impl Client {
             if let Ok(operation) =
                 Host::begin(connection, OperationClaim::Callback(CallbackScope::Usage))
             {
+                let _ = self.notices();
                 let peer = &operation;
                 let cancel = CancellationToken::default();
                 if let Ok(profile) = profile(peer)

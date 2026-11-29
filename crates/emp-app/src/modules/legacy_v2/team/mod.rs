@@ -9,6 +9,7 @@ pub(super) mod http;
 mod sharing;
 mod transport;
 
+use super::runtime::V2Handle;
 use crate::app::ServerState;
 pub(super) use crate::modules::team::Failure;
 use crate::modules::team::{
@@ -23,7 +24,7 @@ use emp_modules::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use transport::{policy, request, send};
+use transport::{policy_v2, request, send};
 
 #[derive(Deserialize)]
 struct ReportReceipt {
@@ -110,8 +111,9 @@ impl TeamState {
                 .operations
                 .lock()
                 .map_err(|_| Failure::unavailable())?;
+            let worker = transport::live_worker(state)?;
             if !self
-                .refresh_status(state, self.profile.snapshot()?)?
+                .refresh_status((state, &worker), self.profile.snapshot()?)?
                 .migration_allowed
             {
                 return Err(denied());
@@ -155,9 +157,13 @@ impl TeamState {
         }
     }
 
-    fn refresh_status(&self, state: &ServerState, mut store: Store) -> Result<IdentityPlan> {
+    fn refresh_status(
+        &self,
+        (state, worker): (&ServerState, &V2Handle),
+        mut store: Store,
+    ) -> Result<IdentityPlan> {
         let session = store.session.as_mut().ok_or_else(Failure::signed_out)?;
-        let (identity, plan) = remote_identity(state, session)?;
+        let (identity, plan) = remote_identity((state, worker), session)?;
         if session.identity != identity {
             let membership_changed = session.identity["workspace"] != identity["workspace"]
                 || session.identity["member"] != identity["member"];
@@ -173,9 +179,10 @@ impl TeamState {
     pub(in crate::modules::legacy_v2) fn run(state: &ServerState) {
         let team = &state.backend.team.legacy_team_state;
         let runtime = &state.backend.transport.runtime;
+        let modules = &state.backend.modules;
         let mut next_budget_check = std::time::Instant::now();
         loop {
-            let active = super::policy::legacy_policy(state).team_active();
+            let active = modules.team_legacy_background() && modules.legacy_active(Module::Team);
             let stopped = runtime.block_on(async {
                 tokio::select! {
                     () = state.wait_for_shutdown() => true,
@@ -189,10 +196,9 @@ impl TeamState {
             if team.background_paused.enabled() {
                 continue;
             }
-            let Ok(_background) = team.transition.background.lock() else {
-                break;
-            };
-            let worked = if let Some(worker) = state.backend.modules.v2(Module::Team) {
+            let worked = if modules.team_legacy_background()
+                && let Some(worker) = modules.v2(Module::Team)
+            {
                 team.process_background(state, &mut next_budget_check, &worker);
                 true
             } else {
@@ -217,7 +223,7 @@ impl TeamState {
                 && let Ok(store) = self.profile.snapshot()
                 && store.session.is_some()
             {
-                let _ = self.refresh_status(state, store);
+                let _ = self.refresh_status((state, worker), store);
             }
             if let Ok(store) = self.profile.snapshot()
                 && let Some(session) = store.session
@@ -233,7 +239,7 @@ impl TeamState {
             {
                 self.observe_budget(state, &session, budget, (worker, None));
                 let _ = request(
-                    state,
+                    (state, worker),
                     &session.base,
                     Some(&session.token),
                     Operation::Heartbeat,
@@ -341,7 +347,7 @@ fn identity_key(identity: &Value) -> IdentityKey {
 }
 
 fn plan_identity(
-    state: &ServerState,
+    worker: &V2Handle,
     current: Option<&Session>,
     identity: &Value,
 ) -> Result<IdentityPlan> {
@@ -351,8 +357,8 @@ fn plan_identity(
         Some("member") => Some(Role::Member),
         _ => None,
     };
-    policy(
-        state,
+    policy_v2(
+        worker,
         Request::Identity {
             current: current.map(|session| identity_key(&session.identity)),
             received: identity_key(identity),
@@ -362,14 +368,17 @@ fn plan_identity(
     )
 }
 
-fn remote_identity(state: &ServerState, session: &Session) -> Result<(Value, IdentityPlan)> {
+fn remote_identity(
+    (state, worker): (&ServerState, &V2Handle),
+    session: &Session,
+) -> Result<(Value, IdentityPlan)> {
     let identity = request(
-        state,
+        (state, worker),
         &session.base,
         Some(&session.token),
         Operation::Status,
         None,
     )?;
-    let plan = plan_identity(state, Some(session), &identity)?;
+    let plan = plan_identity(worker, Some(session), &identity)?;
     Ok((identity, plan))
 }

@@ -819,10 +819,13 @@ fn v3_publication_requires_no_api2_installation() {
             result
         };
         assert_eq!(publish(1).await.unwrap_err(), "module_busy");
-        let disabled = change_module(server, "aero", "disable", 200).await;
-        assert_eq!(row(&disabled, "aero")["draining"], true);
+        let claim = backend.modules.registry.claim("aero").unwrap();
+        let drain = claim.pause().unwrap();
+        assert_eq!(drain.wait(std::time::Instant::now()), Err("module_busy"));
         assert_eq!(publish(2).await.unwrap_err(), "module_busy");
-        drop(lease);
+        drop((drain, claim, lease));
+        let disabled = change_module(server, "aero", "disable", 200).await;
+        assert_eq!(row(&disabled, "aero")["draining"], false);
         let status =
             json_body(&assert_wire(server.local_addr(), &status_request(server), false, 200).await);
         assert_eq!(row(&status, "aero")["draining"], false);
@@ -832,12 +835,32 @@ fn v3_publication_requires_no_api2_installation() {
     });
 }
 
+fn obstruct_install_save(root: &Path) {
+    use emp_modules::Module;
+    use std::fs;
+    let path = root.join("state/modules/modules.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let decision = Module::Decision;
+    let previous =
+        install_worker_fixture(root, decision, "panel", "while read -r line; do :; done");
+    record["decision"] = json!({"enabled":true,"versions":{},
+        "previous":{"digest":previous,"version":decision.version()}});
+    let original = path.with_file_name("record.json");
+    fs::rename(&path, &original).unwrap();
+    fs::write(&original, record.to_string()).unwrap();
+    std::os::unix::fs::symlink(original, path).unwrap();
+}
+
 fn seed_installed_api3(root: &Path) -> std::path::PathBuf {
+    seed_installed_api3_with(root, json!([]))
+}
+
+fn seed_installed_api3_with(root: &Path, contributions: Value) -> std::path::PathBuf {
     use sha2::{Digest, Sha256};
     let directory = root.join("state/modules");
     std::fs::create_dir_all(&directory).unwrap();
     let manifest = json!({"id":"gateway","module_version":"3.1.0",
-        "host_api":{"major":3,"min_minor":0},"contributions":[]});
+        "host_api":{"major":3,"min_minor":0},"contributions":contributions});
     let binary = std::env::current_exe().unwrap();
     let binary = binary.to_str().unwrap().replace('\'', "'\\''");
     let script = format!(
@@ -857,6 +880,29 @@ fn seed_installed_api3(root: &Path) -> std::path::PathBuf {
     )
     .unwrap();
     settings
+}
+
+#[test]
+fn stateful_api3_module_receives_its_directory_only_during_activation() {
+    let dir = fixture_dir().unwrap();
+    seed_installed_api3_with(dir.path(), json!([{"type":"state_directory"}]));
+    with_runtime_fixture(dir, async |server, root| {
+        let expected = root.join("state/modules/api3/gateway");
+        assert!(!expected.exists());
+        change_module(server, "gateway", "enable", 200).await;
+        let active = server
+            .state
+            .backend
+            .modules
+            .registry
+            .get("gateway")
+            .unwrap();
+        let directory = active
+            .connection
+            .call("module.state", Value::Null, budget())
+            .unwrap();
+        assert_eq!(directory, json!(expected));
+    });
 }
 
 #[test]
@@ -1639,24 +1685,14 @@ fn idle_aero_update_during_status_waits_for_old_process_exit_before_publication(
                 result = &mut change => panic!("Aero update completed before old process exit: {result:?}"),
                 exit = wait_for_aero_exit(gate) => exit,
             };
-            let (reached, attempt) = oneshot::channel();
-            *modules.registry.probes.aero_slot_contended.lock().unwrap() = Some(reached);
             let panel = request(address.port(), "GET", "/assets/module-aero.js", &[], b"");
-            let panel = tokio::spawn(async move { exchange_wire(address, &panel, false).await });
-            let blocked = observed(attempt).await;
-            let response = if blocked {
-                exit.write_all(b"exit\n").unwrap();
-                panel.await.unwrap()
-            } else {
-                let response = panel.await.unwrap();
-                exit.write_all(b"exit\n").unwrap();
-                response
-            };
+            assert_wire(address, &panel, false, 404).await;
+            assert!(!change.is_finished());
+            exit.write_all(b"exit\n").unwrap();
             assert_eq!(change.await.unwrap(), Ok(()));
             resume.send(()).unwrap();
-            assert_status(&response, 200);
+            let response = assert_wire(address, &panel, false, 200).await;
             assert!(response.ends_with(b"new panel"));
-            assert!(blocked, "panel did not wait for the old Aero worker");
         };
         let (before, ()) = tokio::join!(read, replace);
         assert_eq!(row(&before, "aero")["active_revision"], old);
@@ -1731,9 +1767,8 @@ fn busy_aero_update_releases_status_reads_before_candidate_exit() {
             )
         });
         let decision = tokio::time::timeout(budget(), second).await;
-        let candidate_waiting = !rejected.is_finished();
+        assert!(!rejected.is_finished(), "candidate exit gate was bypassed");
         exit.write_all(b"exit\n").unwrap();
-        assert_eq!(rejected.await.unwrap().unwrap_err(), "module_busy");
         assert_eq!(
             decision
                 .expect("Decision management waited for the Aero process")
@@ -1741,12 +1776,11 @@ fn busy_aero_update_releases_status_reads_before_candidate_exit() {
                 .unwrap_err(),
             "module_not_installed",
         );
-        assert!(
-            candidate_waiting,
-            "status waited for the rejected Aero worker"
-        );
+        let other = modules.registry.claim(Module::Aero.id());
+        assert!(matches!(other, Err("module_busy")));
         finish_request.send(()).unwrap();
         in_flight.await.unwrap();
+        assert_eq!(rejected.await.unwrap(), Ok(()));
     });
 }
 
@@ -2682,4 +2716,26 @@ fn api2_budget_vps_query_obeys_the_parent_deadline() {
         assert_eq!(response.status, 504);
         assert_eq!(workspace.observed().0, "/workspace/v1/budget-status");
     });
+}
+
+#[test]
+fn generation_timeout_restores_admission_until_a_new_drain() {
+    use crate::modules::registry::Admission;
+    use std::{sync::Arc, time::Instant};
+    let admission = Arc::<Admission>::default();
+    let old = admission.acquire().unwrap();
+    let drain = admission.pause();
+    assert!(admission.acquire().is_none());
+    assert_eq!(drain.wait(Instant::now()), Err("module_busy"));
+    drop(drain);
+    let resumed = admission.acquire().unwrap();
+    drop(old);
+    let again = admission.acquire().unwrap();
+    let drain = admission.pause();
+    drop(resumed);
+    assert_eq!(drain.wait(Instant::now()), Err("module_busy"));
+    drop(again);
+    drain.wait(Instant::now()).unwrap();
+    drain.finish();
+    assert!(admission.acquire().is_none());
 }

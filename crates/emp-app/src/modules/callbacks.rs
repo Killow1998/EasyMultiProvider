@@ -1,4 +1,7 @@
-use super::team::subscriptions::PublishSelection;
+use super::{
+    registry::{Admission, GenerationLease},
+    team::subscriptions::PublishSelection,
+};
 use crate::{
     app::ServerState,
     http::{auth::constant_time_eq, request::Request},
@@ -32,6 +35,7 @@ struct Generation {
 pub(crate) struct GenerationCallbacks {
     generations: Arc<Mutex<Generations>>,
     bearer: Arc<str>,
+    admission: Arc<Admission>,
     pub(super) claude_cli: bool,
 }
 
@@ -42,6 +46,7 @@ struct Operation {
     parent: ForwardSignal,
     team_publish: Option<PublishSelection>,
     history: Option<Arc<BackendInput>>,
+    admission: Arc<GenerationLease>,
 }
 
 pub(crate) struct OperationRef {
@@ -49,6 +54,7 @@ pub(crate) struct OperationRef {
     pub(crate) key: String,
     parent: ForwardSignal,
     business: Option<BusinessToken>,
+    admission: Option<Arc<GenerationLease>>,
 }
 
 pub(crate) struct AdmittedOperation {
@@ -65,6 +71,7 @@ pub(crate) struct CallbackCancel {
     parent: ForwardSignal,
     generation: watch::Receiver<bool>,
     cutoff: watch::Receiver<()>,
+    _admission: Option<Arc<GenerationLease>>,
 }
 
 impl CallbackCancel {
@@ -104,10 +111,11 @@ impl CallbackHost {
         }
     }
 
-    pub(super) fn prepare(&self, bearer: &str) -> GenerationCallbacks {
+    pub(super) fn prepare(&self, bearer: &str, admission: Arc<Admission>) -> GenerationCallbacks {
         GenerationCallbacks {
             generations: self.generations.clone(),
             bearer: bearer.into(),
+            admission,
             claude_cli: false,
         }
     }
@@ -152,6 +160,7 @@ impl CallbackHost {
                 parent: operation.parent.clone(),
                 generation: generation.disconnected.clone(),
                 cutoff,
+                _admission: Some(operation.admission.clone()),
             },
         })
     }
@@ -180,6 +189,9 @@ impl GenerationCallbacks {
         history: Option<Arc<BackendInput>>,
         business: impl FnOnce() -> BusinessToken,
     ) -> io::Result<Option<OperationRef>> {
+        let Some(admission) = self.admission.acquire() else {
+            return Ok(None);
+        };
         let team_publish = team_publish
             .map(|(state, account_ref)| PublishSelection::confirm(state, account_ref))
             .transpose()
@@ -198,6 +210,7 @@ impl GenerationCallbacks {
                 parent: parent.clone(),
                 team_publish,
                 history,
+                admission: admission.clone(),
             },
         );
         Ok(Some(OperationRef {
@@ -205,6 +218,7 @@ impl GenerationCallbacks {
             key,
             parent,
             business: Some(business()),
+            admission: Some(admission),
         }))
     }
 
@@ -267,6 +281,7 @@ impl OperationRef {
         observe(OperationFinish::Released);
         drop(generations);
         drop(removed);
+        self.admission.take();
     }
 }
 
@@ -291,6 +306,7 @@ mod tests {
                 parent: ForwardSignal::open(),
                 generation,
                 cutoff,
+                _admission: None,
             },
             generation_tx,
             cutoff_tx,

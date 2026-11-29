@@ -198,6 +198,7 @@ impl HookOperation {
             module.hooks.contains(&phase)
                 && collect.is_none_or(|settings| module.settings.is_some() == settings)
         }) {
+            let _lease = module.admission.acquire().ok_or(())?;
             let params = json!({"operation_id":self.id, "caller_id":caller, "input":input(module)});
             let result = if phase == HookPhase::CallFinished {
                 module

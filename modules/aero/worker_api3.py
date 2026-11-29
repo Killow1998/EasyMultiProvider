@@ -8,7 +8,7 @@ from peer import Peer, RpcError
 from profiles import project, settings_normalize
 from settings import ROOT
 
-VERSION = "0.10.17-beta"
+VERSION = "0.10.18-beta"
 PANEL_ENTRY = "panel.js"
 
 
@@ -71,16 +71,25 @@ class Runtime:
                 "data_port": port,
             }
 
-    def activate(self, _params, cancelled, _peer):
+    def activate(self, state_dir, cancelled, _peer):
         with self.lock:
             if self.closed or cancelled.is_set() or self.endpoint is None or self.server is not None:
                 raise RpcError(-32602, "Aero cannot activate")
+            directory = self.state_dir if state_dir is None else Path(state_dir)
             self.server, self.store = create_server(
-                None, self.state_dir, token=self.token, endpoint=self.endpoint, callback=self.callback
+                None, directory, token=self.token, endpoint=self.endpoint, callback=self.callback,
+                deferred=True,
             )
             self.endpoint = None
             self.thread = threading.Thread(target=self.server.serve_forever)
             self.thread.start()
+
+    def drain(self, timeout_ms, _cancelled, _peer):
+        server = self.server
+        if server is None:
+            return True
+        with server.lifecycle:
+            return server.lifecycle.wait_for(lambda: not server.active_requests, timeout_ms / 1000)
 
     def close(self):
         with self.lock:
@@ -104,6 +113,7 @@ def main():
     peer = Peer({
         "module.initialize": runtime.initialize,
         "aero.activate": runtime.activate,
+        "aero.drain": runtime.drain,
         "module.catalog.project": project,
         "module.panel.read": read_panel,
         "module.settings.normalize": settings_normalize,

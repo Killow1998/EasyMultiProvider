@@ -1,6 +1,6 @@
 use super::{
     legacy_v2::V2Handle,
-    registry::{Protocol, Runtime},
+    registry::{GenerationLease, Protocol, Runtime},
 };
 use crate::services::modules::Modules;
 use emp_modules::{
@@ -10,11 +10,17 @@ use emp_modules::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub(super) enum Planner {
     V2(V2Handle),
-    V3(PeerHandle),
+    V3 {
+        peer: PeerHandle,
+        _lease: Arc<GenerationLease>,
+    },
 }
 
 impl Planner {
@@ -24,8 +30,10 @@ impl Planner {
             let Some(Runtime::V3(active)) = slot.runtime else {
                 return None;
             };
-            return (active.has_plan || connection_only)
-                .then(|| Self::V3(active.connection.clone()));
+            return (active.has_plan || connection_only).then_some(Self::V3 {
+                peer: active.connection.clone(),
+                _lease: active.admission.acquire()?,
+            });
         }
         modules.v2_in(module, slot).map(Self::V2)
     }
@@ -48,7 +56,7 @@ impl Planner {
     ) -> Result<T, String> {
         match self {
             Self::V2(worker) => legacy(worker, input),
-            Self::V3(peer) => call_until(peer, method, input, deadline)
+            Self::V3 { peer, .. } => call_until(peer, method, input, deadline)
                 .map_err(|error| super::call_error_code(error).into()),
         }
     }

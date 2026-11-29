@@ -242,14 +242,11 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
     release.configure(503, "text/plain", "unavailable");
     let emp = start(&workspace, &side, None, Some(&release));
     let wait = deadline();
-    let mut probe = Observation::next(&side, &wait);
-    let probe_dir = std::path::Path::new(probe.value["initialize"]["state_dir"].as_str().unwrap());
-    assert_ne!(probe_dir, workspace.root.join("aero"));
-    assert_eq!(probe.read(&wait), None);
     let mut first = Observation::next(&side, &wait);
     let initialize = &first.value["initialize"];
     assert_ne!(initialize["callback_port"], emp.port);
-    assert_eq!(initialize["state_dir"], json!(workspace.root.join("aero")));
+    assert_ne!(initialize["state_dir"], json!(workspace.root.join("aero")));
+    assert_eq!(first.value["state_dir"], json!(workspace.root.join("aero")));
     let aero = status(&emp, "aero");
     assert_eq!(aero["active_revision"], current["digest"]);
     assert_eq!(aero["active_version"], "3.1.0");
@@ -297,11 +294,9 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
     assert_eq!(emp.get(&format!("{RUNTIME}/aero/probe")).status, 404);
     change(&emp, "aero", "update", 409);
     change(&emp, "aero", "enable", 200);
-    let mut next_probe = Observation::next(&side, &deadline());
-    assert_eq!(next_probe.read(&deadline()), None);
     let next_active = Observation::next(&side, &deadline());
     assert_eq!(
-        next_active.value["initialize"]["state_dir"],
+        next_active.value["state_dir"],
         json!(workspace.root.join("aero"))
     );
     assert_eq!(emp.get(&format!("{RUNTIME}/aero/probe")).text(), "API3");
@@ -312,6 +307,7 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
     .unwrap();
     assert_eq!(saved, installs);
     emp.stop();
+    assert_eq!(release.next_request().path, "/v1/releases");
     release.assert_idle();
 }
 
@@ -708,9 +704,10 @@ fn m01_api3_disconnect_releases_slots_and_enable_replaces_credentials() {
         200
     );
     assert_callback_arrived(&upstream);
-    change(&emp, "gateway", "disable", 200);
+    first.send(b'x', &wait);
+    assert_eq!(first.read(&wait), None);
     drop(held_parent);
-    assert_eq!(first.read(&deadline()), None);
+    change(&emp, "gateway", "disable", 200);
     assert_eq!(emp.get(&format!("{V3}/probe")).status, 404);
     assert_eq!(
         private_request(&old, &old["core_bearer"], &old_operation).status,

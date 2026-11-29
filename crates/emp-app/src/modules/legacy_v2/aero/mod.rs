@@ -1,4 +1,4 @@
-use super::runtime::{ActiveWorker, V2Handle};
+use super::runtime::V2Handle;
 
 mod callback;
 pub(crate) use callback::aero_callback;
@@ -184,7 +184,7 @@ pub(in crate::modules) fn route_available(config: &Value, model: &str) -> bool {
 struct Relay {
     url: String,
     inbound_key: String,
-    _worker: Arc<ActiveWorker>,
+    _worker: V2Handle,
 }
 
 impl V2Handle {
@@ -267,7 +267,7 @@ impl V2Handle {
         Ok(Relay {
             url: endpoint.url.clone(),
             inbound_key: endpoint.inbound_key.clone(),
-            _worker: Arc::clone(&worker),
+            _worker: self.clone(),
         })
     }
 }

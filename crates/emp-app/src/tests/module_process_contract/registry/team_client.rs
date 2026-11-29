@@ -251,12 +251,26 @@ fn fixture_candidate(
     workspace: Arc<Workspace>,
     check: impl AsyncFnOnce(&ServerHandle, &Path, &Workspace, &str),
 ) {
+    fixture_with_install(
+        joined,
+        workspace,
+        |root, _| install_candidate(root, dual, mode),
+        check,
+    );
+}
+
+fn fixture_with_install(
+    joined: bool,
+    workspace: Arc<Workspace>,
+    install: impl FnOnce(&Path, &str),
+    check: impl AsyncFnOnce(&ServerHandle, &Path, &Workspace, &str),
+) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let dir = fixture_dir().unwrap();
     let root = dir.path();
-    install_candidate(root, dual, mode);
+    install(root, &base);
     let session = if joined {
         json!({"base":base,"token":"old","identity":identity()})
     } else {
@@ -603,6 +617,8 @@ fn api3_disable_drains_the_active_writer_then_enable_starts_a_new_process() {
         let close_and_release = async {
             observed(draining).await;
             status(server, 404).await;
+            let competing = change_module(server, "team", "enable", 409).await;
+            assert_eq!(competing["error"]["code"], "module_busy");
             assert_eq!(outbox(server, SCOPE).len(), 1);
             let mut profile = view["profile"].clone();
             profile["session"]["token"] = json!("late-write");
@@ -661,7 +677,8 @@ fn api3_dual_record_cold_start_never_launches_the_api2_worker() {
         );
         assert_eq!(status(server, 200).await["joined"], false);
         assert!(!root.join("api2-started").exists());
-        assert!(!server.has_worker("emp-team-usage"));
+        assert!(server.has_worker("emp-team-usage"));
+        assert!(!server.state.backend.modules.team_legacy_background());
     });
 }
 
@@ -704,7 +721,7 @@ fn host_call(
 }
 
 #[test]
-fn api3_disable_keeps_serving_on_save_failure_and_replaces_a_drained_instance() {
+fn api3_disable_restores_the_same_writer_on_save_or_drain_failure() {
     fixture(false, false, async |server, root, _, _| {
         use std::sync::atomic::Ordering;
         let original = active(server).generation;
@@ -722,14 +739,17 @@ fn api3_disable_keeps_serving_on_save_failure_and_replaces_a_drained_instance() 
 
         probes.fail_after_team_drain.store(true, Ordering::Release);
         change_module(server, "team", "disable", 409).await;
-        status(server, 404).await;
-        change_module(server, "team", "enable", 200).await;
+        assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(status(server, 200).await["joined"], false);
-        assert_ne!(active(server).generation, original);
+        assert_eq!(active(server).generation, original);
         assert_eq!(running_digest(server), digest);
-        let pids = fs::read_to_string(root.join("api3-pids")).unwrap();
-        let pids = pids.lines().collect::<BTreeSet<_>>();
-        assert_eq!(pids.len(), 2);
+        assert_eq!(
+            fs::read_to_string(root.join("api3-pids"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
     });
 }
 
@@ -1390,4 +1410,194 @@ fn api3_notice_is_displayed_once_when_core_receipt_is_lost() {
         assert_eq!(notice_history(root)[0]["displayed"], true);
         assert_eq!(*accepted.lock().unwrap(), [true, false]);
     });
+}
+
+#[test]
+fn api3_started_management_keeps_its_generation_until_commit() {
+    fixture(true, false, async |server, root, workspace, base| {
+        let profile = root.join("state/team-profile.json");
+        let installs = root.join("state/modules/modules.json");
+        let original = fs::read(&profile).unwrap();
+        let installed = fs::read(&installs).unwrap();
+        let old = active(server);
+        let gate = workspace.gate("login");
+        let login = post(
+            server,
+            "login",
+            json!({"base":base,
+            "name":"drained-login","password":"fixture"}),
+            200,
+        );
+        let change = async {
+            let vps = observed(gate).await;
+            let (started, draining) = oneshot::channel();
+            *server
+                .state
+                .backend
+                .modules
+                .registry
+                .probes
+                .team_drain_started
+                .lock()
+                .unwrap() = Some(started);
+            let disable = change_module(server, "team", "disable", 200);
+            tokio::pin!(disable);
+            tokio::select! {
+                biased;
+                () = observed(draining) => {},
+                _ = &mut disable => panic!("retired Team before its management command completed"),
+            };
+            let busy = change_module(server, "team", "enable", 409).await;
+            assert_eq!(busy["error"]["code"], "module_busy");
+            assert_eq!(fs::read(&profile).unwrap(), original);
+            assert_eq!(fs::read(&installs).unwrap(), installed);
+            vps.reply.send(Reply::Default).ok().unwrap();
+            disable.await;
+        };
+        let (result, ()) = tokio::join!(login, change);
+        assert_eq!(result["joined"], true);
+        assert_ne!(fs::read(&profile).unwrap(), original);
+        assert!(server.state.backend.modules.registry.get("team").is_none());
+        change_module(server, "team", "enable", 200).await;
+        assert_ne!(active(server).generation, old.generation);
+        assert_eq!(status(server, 200).await["joined"], true);
+    });
+}
+
+#[test]
+fn cold_start_save_failure_keeps_both_team_reporters_parked() {
+    use crate::services::usage::UsageState;
+
+    for api3 in [false, true] {
+        fixture_with_install(
+            true,
+            Arc::default(),
+            |root, _| {
+                if api3 {
+                    install_candidate(root, false, "team-api3");
+                } else {
+                    super::install_worker_fixture(
+                        root,
+                        super::TEAM_MODULE,
+                        "panel",
+                        "while read -r line; do :; done",
+                    );
+                }
+                super::obstruct_install_save(root);
+                UsageState::new(&root.join("state"), Arc::default()).ledger.record_completion(
+                &json!({"route":"responses","attempts":1,"request_id":"cold","observation_id":"cold",
+                    "upstream_model":"demo/model","team_usage":{"scope":SCOPE,"share":SHARE}}),
+                2.0, 1.0, 2.0,
+            ).unwrap();
+            },
+            async |server, _, workspace, _| {
+                let modules = &server.state.backend.modules;
+                assert_eq!(
+                    modules.registry_error(),
+                    Some("module_directory_unavailable")
+                );
+                assert!(
+                    modules
+                        .registry
+                        .running(super::TEAM_MODULE)
+                        .runtime
+                        .is_some()
+                );
+                assert!(!modules.team_legacy_background());
+                let (processed, pass) = oneshot::channel();
+                *server
+                    .state
+                    .lifecycle
+                    .test_hooks
+                    .team_background
+                    .lock()
+                    .unwrap() = Some(processed);
+                crate::modules::legacy_policy(&server.state)
+                    .completion_recorded(&json!({"team_usage":{}}));
+                assert!(!observed(pass).await);
+                assert!(workspace.requests.lock().unwrap().is_empty());
+                let pending = outbox(server, SCOPE);
+                assert_eq!(pending.len(), 1);
+                if api3 {
+                    let report = workspace.gate("report");
+                    crate::modules::host::usage_ready(&active(server));
+                    let report = observed(report).await;
+                    assert_eq!(report.body["events"][0]["id"], pending[0].0);
+                    report.reply.send(Reply::Default).ok().unwrap();
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn api2_frontend_budget_leases_the_writer_through_its_ack() {
+    fixture_with_install(
+        true,
+        Arc::default(),
+        |root, base| {
+            let budget = json!({"value":{"url":format!("{base}/workspace/v1/budget-status"),
+                "method":"get","announcement_origin":null},"error":null});
+            let report = json!({"url":format!("{base}/workspace/v1/report"),
+                "method":"post","announcement_origin":null});
+            let handler = format!(
+                r#"
+                while read -r line; do
+                    case "$line" in
+                        *'"action":"report"'*)
+                            events=${{line#*\"events\":}}
+                            printf '%s%s%s\n' '{{"value":{{"endpoint":{report},"report":{{"events":' "${{events%??}}" '}}}},"error":null}}'
+                            ;;
+                        *) printf '%s\n' '{budget}' ;;
+                    esac
+                done
+            "#
+            );
+            super::install_worker_fixture(root, super::TEAM_MODULE, "panel", &handler);
+        },
+        async |server, root, workspace, _| {
+            crate::modules::legacy_policy(&server.state).isolate_team_for_test();
+            queue(server, SCOPE, "queued-for-frontend-budget");
+            let pending = outbox(server, SCOPE);
+            let gate = workspace.gate("report");
+            let state = server.state.clone();
+            let budget = tokio::task::spawn_blocking(move || {
+                let context = crate::modules::AccessContext::default();
+                let owner = context.budget_owner(&state);
+                crate::modules::legacy_policy(&state)
+                    .subscription_budget(&format!("team-{SHARE}"), &owner, || None)
+                    .is_ok()
+            });
+            let report = observed(gate).await;
+            assert_eq!(report.body["events"][0]["id"], pending[0].0);
+            let path = root.join("state/modules/modules.json");
+            let before = fs::read(&path).unwrap();
+            let (started, draining) = oneshot::channel();
+            *server
+                .state
+                .backend
+                .modules
+                .registry
+                .probes
+                .team_drain_started
+                .lock()
+                .unwrap() = Some(started);
+            let disable = change_module(server, "team", "disable", 200);
+            tokio::pin!(disable);
+            tokio::select! {
+                biased;
+                () = observed(draining) => {},
+                _ = &mut disable => panic!("retired the API2 writer before the VPS receipt"),
+            }
+            let busy = change_module(server, "team", "enable", 409).await;
+            assert_eq!(busy["error"]["code"], "module_busy");
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(outbox(server, SCOPE), pending);
+            report.reply.send(Reply::Default).ok().unwrap();
+            assert!(budget.await.unwrap());
+            disable.await;
+            assert!(outbox(server, SCOPE).is_empty());
+            assert!(workspace.charged.lock().unwrap().contains(&pending[0].0));
+        },
+    );
 }

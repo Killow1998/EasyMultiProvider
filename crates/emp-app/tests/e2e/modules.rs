@@ -1692,3 +1692,109 @@ fn assert_aggregate_account(routes: &Routes, account: &str) {
     assert_eq!(forwarded.body.unwrap()["model"], "upstream-model");
     routes.assert_idle();
 }
+
+#[test]
+#[ignore = "needs both real Gateway binaries; run cargo xtask module-e2e"]
+fn m02_gateway_switches_protocol_without_rewriting_the_device_store() {
+    let old = BuiltModule::current("gateway");
+    let next = BuiltModule::gateway_api3();
+    let release = ModuleRelease::start(std::slice::from_ref(&next));
+    let routes = Routes::new();
+    let workspace = routes.configured_workspace("priority");
+    let path = workspace.root.join("state/modules/modules.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let legacy = old.stage(path.parent().unwrap());
+    let before = json!({"gateway":{"enabled":true,"artifact":legacy,"previous":legacy,
+        "versions":{"0.14.2":old.digest},"module_versions":{"0.14.2":old.version}}});
+    fs::write(&path, before.to_string()).unwrap();
+    let emp = release.start_emp(&workspace);
+    let core = emp.pid();
+    let pid = emp.active(&old);
+    let device = gateway_client(&emp, &json!({"name":"Carry device through update"}));
+    let key = device["api_key"].as_str().unwrap();
+    let credentials = workspace.root.join("state/gateway-clients.json");
+    let bytes = fs::read(&credentials).unwrap();
+    let verify = || {
+        assert_ok(
+            &routed(&emp, key, "first/model", "gateway-handoff"),
+            "first",
+        );
+        let forwarded = routes.assert_forwarded("first", "/v1/responses", "upstream-model");
+        assert_gateway_caller(
+            &emp,
+            &forwarded,
+            device["id"].as_str().unwrap(),
+            device["name"].as_str().unwrap(),
+        );
+    };
+    verify();
+    emp.change("gateway", "update");
+    assert_eq!(emp.pid(), core);
+    assert_ne!(emp.active(&next), pid);
+    emp.assert_gone(pid);
+    assert_eq!(fs::read(&credentials).unwrap(), bytes);
+    verify();
+    let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        after["gateway"]["by_host_api"]["3"]["artifact"]["digest"],
+        next.digest
+    );
+    for field in ["artifact", "previous", "versions", "module_versions"] {
+        assert_eq!(after["gateway"][field], before["gateway"][field]);
+    }
+    emp.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs the packaged Core and two real Gateway API2 versions; run cargo xtask module-e2e"]
+fn bundled_upgrade_preserves_every_legacy_field_in_a_dual_gateway_record() {
+    let previous = BuiltModule::current("gateway");
+    let selected = BuiltModule::next("gateway");
+    let routes = Routes::new();
+    let workspace = routes.k2_workspace(&["gateway_encrypted"]);
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    let selected_record = selected.stage(&directory);
+    let previous_record = previous.stage(&directory);
+    let before = json!({"gateway":{"enabled":true,"artifact":selected_record,"previous":previous_record,
+        "versions":{"0.14.2":previous.digest},"module_versions":{"0.14.2":previous.version},
+        "by_host_api":{"3":{"artifact":{"version":"3.0.0","digest":"0".repeat(64)}}}}});
+    let path = directory.join("modules.json");
+    fs::write(&path, before.to_string()).unwrap();
+    let installation = Workspace::new();
+    let executable = installation.root.join("EMP");
+    fs::copy(env!("CARGO_BIN_EXE_EMP"), &executable).unwrap();
+    let job = installation.root.join(".emp-update-dual-gateway");
+    let args = workspace.serve_arguments();
+    let nonce = "dual-gateway";
+    let version = env!("CARGO_PKG_VERSION");
+    write_file(
+        &job.join("plan.json"),
+        &json!({"target":executable,
+        "candidate":job.join("candidate"),"relative_binary":"","parents":[],
+        "args":args,"version":version,"nonce":nonce})
+        .to_string(),
+    );
+    let ready = job.join("ready.json");
+    let mut command = workspace.command_for(&executable);
+    command.args(&args).env("EMP_UPDATE_READY", &ready);
+    let emp = ModuleEmp::spawn(&workspace, command);
+    let receipt = Deadline::after(UPDATE_READY_WAIT.into());
+    poll_until(&receipt, "dual Gateway packaged update receipt", || {
+        let value: Value = serde_json::from_slice(&fs::read(&ready).ok()?).ok()?;
+        (value == json!({"version":version,"nonce":nonce})).then_some(())
+    });
+    emp.active(&selected);
+    let after = fs::read_to_string(&path).unwrap();
+    for field in ["artifact", "previous", "versions", "module_versions"] {
+        let raw = format!("{}:{}", json!(field), before["gateway"][field]);
+        assert!(after.contains(&raw), "{field}: {after}");
+    }
+    assert_ok(
+        &routed(&emp, OLD_DEVICE_KEY, "first/model", "dual-record"),
+        "first",
+    );
+    routes.assert_forwarded("first", "/v1/responses", "upstream-model");
+    emp.stop();
+}

@@ -3,7 +3,7 @@ use super::{
     worker::{ChildHandle, Worker},
 };
 use crate::{
-    modules::registry::Runtime,
+    modules::registry::{Admission, GenerationLease, Runtime},
     services::modules::{Artifact, Modules},
 };
 use emp_modules::{Command, Module, legacy_v2::HOST_API};
@@ -11,31 +11,23 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, Weak},
 };
 
 pub(crate) struct ActiveWorker {
     artifact: Artifact,
+    pub(crate) admission: Arc<Admission>,
     process: Mutex<Option<Worker>>,
     child: ChildHandle,
     pub(super) aero: Mutex<Option<Endpoint>>,
-    stopped: Arc<AtomicBool>,
-}
-
-impl Drop for ActiveWorker {
-    fn drop(&mut self) {
-        self.process
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        self.stopped.store(true, Ordering::Release);
-    }
 }
 
 impl ActiveWorker {
+    pub(crate) fn retire(&self) {
+        let process = self.process.lock().unwrap().take();
+        drop(process);
+    }
+
     pub(super) fn call(&self, command: &Command) -> Result<Value, String> {
         self.call_until(command, None)
     }
@@ -60,10 +52,6 @@ impl ActiveWorker {
 
     pub(crate) fn artifact(&self) -> &Artifact {
         &self.artifact
-    }
-
-    pub(crate) fn stopped(&self) -> Arc<AtomicBool> {
-        self.stopped.clone()
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -93,6 +81,7 @@ impl LegacyRuntime {
     fn start(&self, path: &Path, digest: &str) -> Result<Arc<ActiveWorker>, &'static str> {
         let worker = Worker::open(path, self.0)?;
         Ok(Arc::new(ActiveWorker {
+            admission: Arc::default(),
             artifact: Artifact {
                 digest: digest.to_owned(),
                 version: worker.module_version.clone(),
@@ -100,7 +89,6 @@ impl LegacyRuntime {
             child: worker.child.clone(),
             process: Mutex::new(Some(worker)),
             aero: Mutex::new(None),
-            stopped: Arc::new(AtomicBool::new(false)),
         }))
     }
 
@@ -155,7 +143,10 @@ pub(crate) struct V2Handle(V2Instance);
 
 #[derive(Clone)]
 enum V2Instance {
-    Worker(Arc<ActiveWorker>),
+    Worker {
+        worker: Arc<ActiveWorker>,
+        _lease: Arc<GenerationLease>,
+    },
     Fixture(TestModuleHandler),
 }
 
@@ -174,23 +165,31 @@ impl V2Ref {
     /// The captured worker if it is still running; `None` once the module was stopped.
     pub(in crate::modules) fn upgrade(&self) -> Option<V2Handle> {
         Some(V2Handle(match &self.0 {
-            V2Weak::Worker(worker) => V2Instance::Worker(worker.upgrade()?),
+            V2Weak::Worker(worker) => V2Handle::admit(worker.upgrade()?)?.0,
             V2Weak::Fixture(run) => V2Instance::Fixture(*run),
         }))
     }
 }
 
 impl V2Handle {
+    fn admit(worker: Arc<ActiveWorker>) -> Option<Self> {
+        let lease = worker.admission.acquire()?;
+        Some(Self(V2Instance::Worker {
+            worker,
+            _lease: lease,
+        }))
+    }
+
     pub(in crate::modules) fn downgrade(&self) -> V2Ref {
         V2Ref(match &self.0 {
-            V2Instance::Worker(worker) => V2Weak::Worker(Arc::downgrade(worker)),
+            V2Instance::Worker { worker, .. } => V2Weak::Worker(Arc::downgrade(worker)),
             V2Instance::Fixture(run) => V2Weak::Fixture(*run),
         })
     }
 
     pub(super) fn worker(&self) -> Option<&Arc<ActiveWorker>> {
         match &self.0 {
-            V2Instance::Worker(worker) => Some(worker),
+            V2Instance::Worker { worker, .. } => Some(worker),
             V2Instance::Fixture(_) => None,
         }
     }
@@ -235,7 +234,9 @@ impl V2Handle {
                 return Err("module_timeout".into());
             }
             let call = tokio::task::spawn_blocking(move || match worker.0 {
-                V2Instance::Worker(worker) => worker.call_until(&command, Some(deadline)),
+                V2Instance::Worker { worker, _lease } => {
+                    worker.call_until(&command, Some(deadline))
+                }
                 V2Instance::Fixture(run) => run(command).map_err(str::to_owned),
             });
             let reply = tokio::time::timeout_at(deadline.into(), call)
@@ -248,7 +249,7 @@ impl V2Handle {
 
     pub(super) fn call_typed<T: DeserializeOwned>(&self, command: Command) -> Result<T, String> {
         let reply = match &self.0 {
-            V2Instance::Worker(worker) => worker.call(&command),
+            V2Instance::Worker { worker, .. } => worker.call(&command),
             V2Instance::Fixture(run) => run(command).map_err(str::to_owned),
         }?;
         serde_json::from_value(reply).map_err(|_| "invalid_module_reply".into())
@@ -266,7 +267,7 @@ impl Modules {
         slot: crate::modules::registry::Selection,
     ) -> Option<V2Handle> {
         match slot.runtime {
-            Some(Runtime::V2(worker)) => Some(V2Handle(V2Instance::Worker(worker))),
+            Some(Runtime::V2(worker)) => V2Handle::admit(worker),
             None if slot.error.is_none() && self.registry_error().is_none() => {
                 Some(V2Handle(V2Instance::Fixture(test_module_handler(module)?)))
             }

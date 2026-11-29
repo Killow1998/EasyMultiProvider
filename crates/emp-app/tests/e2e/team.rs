@@ -465,8 +465,7 @@ fn m03_api3_disable_and_reenable_reaps_worker_and_resumes_outbox() {
 
 fn disable_and_reenable_while_report_in_flight(protocol: Protocol) {
     use crate::support::{Response, http::send_request, io_timeout};
-    use emp_test_support::{Deadline, test_timeout};
-    use std::{io::ErrorKind, time::Duration};
+    use emp_test_support::Deadline;
 
     let fixture = Team::start(protocol);
     let shared = fixture.share();
@@ -500,19 +499,14 @@ fn disable_and_reenable_while_report_in_flight(protocol: Protocol) {
         &deadline,
     )
     .expect("send Team disable");
-    if protocol == Protocol::Api3 {
-        poll("Team withdrawing dispatch during disable", |_| {
-            (emp.get("/api/team/status").status == 404).then_some(())
-        });
-    }
-    let awaiting = Deadline::after(test_timeout(Duration::from_secs(1)));
-    assert!(
-        awaiting
-            .io(&disable)
-            .peek(&mut [0])
-            .is_err_and(|error| error.kind() == ErrorKind::TimedOut),
-        "disable responded before the real VPS receipt was released"
-    );
+    poll("Team closes admission during disable", |_| {
+        (emp.status("team")["draining"] == true).then_some(())
+    });
+    let busy = emp.post("/api/modules", &json!({"id":"team","action":"enable"}));
+    denied(busy, 409, "module_busy");
+    assert_eq!(emp.get("/api/team/status").status, 404);
+    assert_eq!(fixture.relay.report_count(), reports);
+    assert_eq!(fixture.outbox(1)[0].1["id"], in_flight.events[0]["id"]);
     release_receipt
         .send(())
         .expect("release receipt while draining");
@@ -1115,5 +1109,85 @@ fn rejects_both_catalog_collision_types_and_keeps_aero_sources(protocol: Protoco
         assert_eq!(input["outcome"]["state"], state);
         assert_eq!(input["outcome"]["status"], status);
     }
+    fixture.stop();
+}
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_team_handoff_waits_for_the_old_background_ack() {
+    use crate::support::modules::ModuleRelease;
+    use std::fs;
+
+    let mut fixture = Team::start(Protocol::Api2);
+    let shared = fixture.share();
+    let next = BuiltModule::team_package(3);
+    let release = ModuleRelease::start(std::slice::from_ref(&next));
+    fixture.devices.pop().unwrap().stop();
+    fixture
+        .devices
+        .push(release.start_emp(&fixture.workspaces[1]));
+    let emp = &fixture.devices[1];
+    let core = emp.pid();
+    let pid = emp.active(&fixture.current);
+    let root = &fixture.workspaces[1].root;
+    let account = report(emp, "/api/config")["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["prefix"] == shared.split('/').next().unwrap())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let paths = [
+        root.join("state/team-profile.json"),
+        root.join("state/team-device-id"),
+        root.join("accounts").join(&account).join("auth.json.enc"),
+        root.join("accounts").join(&account).join("config.toml"),
+        fixture.workspaces[1].config_path.clone(),
+    ];
+    let bytes = || paths.each_ref().map(|path| fs::read(path).unwrap());
+    let original = bytes();
+    let installs = root.join("state/modules/modules.json");
+    let before = fs::read(&installs).unwrap();
+    let (mut stream, upstream) = fixture.stream(&shared, "resp_old_team_writer");
+    let receipt = fixture.relay.hold_next_report_reply();
+    upstream.finish();
+    next_event(&mut stream, "response.completed");
+    stream.stop_at_chunk_boundary().unwrap();
+    let report = fixture.relay.next_report();
+    assert_eq!(report.events.len(), 1);
+    let id = &report.events[0]["id"];
+    std::thread::scope(|scope| {
+        let update =
+            scope.spawn(|| emp.post("/api/modules", &json!({"id":"team","action":"update"})));
+        poll("old Team writer closes its admission", |_| {
+            (emp.status("team")["draining"] == true).then_some(())
+        });
+        denied(
+            emp.post("/api/modules", &json!({"id":"team","action":"update"})),
+            409,
+            "module_busy",
+        );
+        assert_eq!(fs::read(&installs).unwrap(), before);
+        assert_eq!(bytes(), original);
+        assert_eq!(fixture.outbox(1)[0].1["id"], *id);
+        fixture.relay.assert_single_delivery(id);
+        receipt.send(()).unwrap();
+        let reply = update.join().unwrap();
+        assert_eq!(reply.status, 200, "{}", reply.text());
+    });
+    assert_eq!(emp.pid(), core);
+    assert_ne!(emp.active(&next), pid);
+    emp.assert_gone(pid);
+    assert!(fixture.outbox(1).is_empty());
+    assert_eq!(bytes(), original);
+    fixture.relay.assert_single_delivery(id);
+    fixture.call(1, &shared, "resp_new_team_writer", &fixture.subscription);
+    let reported = fixture.relay.next_report();
+    assert_ne!(reported.events[0]["id"], *id);
+    fixture
+        .relay
+        .assert_single_delivery(&reported.events[0]["id"]);
     fixture.stop();
 }

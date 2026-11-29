@@ -15,8 +15,8 @@ use emp_modules::{
     peer::{CallError, Handlers, Peer, PeerHandle, ResponseError, Side},
     team_host::{
         ACTIVATE, BEGIN_OPERATION, COMMAND_ROUTE, CREDENTIALS_APPLY, CREDENTIALS_EXPORT, DRAIN,
-        NATIVE_SHARE, NOTICES_ROUTE, STATE_READ, STATE_SAVE, STATUS_ROUTE, SharePayload,
-        SubscriptionSnapshot, USAGE_ACK, USAGE_PENDING, USAGE_READY,
+        END_OPERATION, NATIVE_SHARE, NOTICES_ROUTE, STATE_READ, STATE_SAVE, STATUS_ROUTE,
+        SharePayload, SubscriptionSnapshot, USAGE_ACK, USAGE_PENDING, USAGE_READY,
     },
 };
 use serde_json::{Value, json};
@@ -71,6 +71,9 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
             ]},
             "data_port": port
         }))
+    });
+    handlers.register(emp_modules::team_host::WRITER_PROBE, |_, _, _| {
+        Ok(Value::Null)
     });
     handlers.register(ACTIVATE, |_, _, peer| {
         assert!(matches!(
@@ -196,6 +199,9 @@ pub(in crate::tests::module_process_contract) fn aero_activation_child(output: F
             "manifest":{"id":"aero","module_version":"3.1.0","host_api":{"major":3,"min_minor":0},"contributions":[]},
             "data_port": 1
         }))
+    });
+    handlers.register(emp_modules::handshake::AERO_DRAIN, |_, _, _| {
+        Ok(json!(true))
     });
     handlers.register(emp_modules::handshake::AERO_ACTIVATE, |_, _, _| {
         let deadline = emp_test_support::Deadline::after(emp_test_support::test_timeout(
@@ -1563,6 +1569,12 @@ fn disable_waits_for_admitted_host_writes_and_rejects_new_ones() {
             error(&leased, "module_generation_stopping");
             let reply = call(peer, STATE_SAVE, save(&view, "late")).await;
             release.send(()).unwrap();
+            assert!(
+                call(peer, END_OPERATION, json!(lease))
+                    .await
+                    .get("value")
+                    .is_some()
+            );
             error(&reply, "module_generation_stopping");
         };
         let disabled = async {
@@ -1624,16 +1636,13 @@ fn disable_after_disconnect_waits_for_the_admitted_host_write() {
         let gateway_enable = change_module(server, "gateway", "enable", 200);
         let verify = async {
             observed(saving_gateway).await;
-            let (waiting, contended) = oneshot::channel();
-            *probes.changes_contended.lock().unwrap() = Some(waiting);
+            let (waiting, draining) = oneshot::channel();
+            *probes.team_drain_started.lock().unwrap() = Some(waiting);
             let disable = change_module(server, "team", "disable", 200);
             tokio::pin!(disable);
             release_gateway.send(()).unwrap();
             let finish_write = async {
-                assert!(
-                    observed(contended).await,
-                    "disable must wait for the admitted host write"
-                );
+                observed(draining).await;
             };
             tokio::select! {
                 biased;

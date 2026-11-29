@@ -184,7 +184,7 @@ impl Client {
         session: &Session,
         status: &BudgetStatuses,
     ) {
-        let Some(notices) = self.notices.get() else {
+        let Some(notices) = self.notices() else {
             return;
         };
         let mut history = notices.history.lock().expect("Team notice history");

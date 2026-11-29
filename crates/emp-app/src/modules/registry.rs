@@ -24,14 +24,86 @@ use emp_modules::{
     peer::{CallError, PeerHandle},
 };
 use serde_json::{Value, json};
+use std::time::Instant;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
     },
 };
 use tokio::sync::watch;
+
+#[derive(Default)]
+pub(crate) struct Admission {
+    state: Mutex<(bool, usize)>,
+    idle: Condvar,
+}
+
+impl Admission {
+    pub(crate) fn acquire(self: &Arc<Self>) -> Option<Arc<GenerationLease>> {
+        let mut state = self.state.lock().unwrap();
+        if state.0 {
+            return None;
+        }
+        state.1 += 1;
+        Some(Arc::new(GenerationLease(self.clone())))
+    }
+
+    pub(crate) fn draining(&self) -> bool {
+        self.state.lock().unwrap().0
+    }
+
+    pub(crate) fn pause(self: &Arc<Self>) -> Drain {
+        self.state.lock().unwrap().0 = true;
+        Drain(Some(self.clone()))
+    }
+}
+
+pub(crate) struct GenerationLease(Arc<Admission>);
+
+impl Drop for GenerationLease {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.1 -= 1;
+        if state.1 == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+pub(crate) struct Drain(Option<Arc<Admission>>);
+
+impl Drain {
+    pub(crate) fn wait(&self, deadline: Instant) -> Result<(), &'static str> {
+        let gate = self.0.as_ref().unwrap();
+        let (state, _) = gate
+            .idle
+            .wait_timeout_while(
+                gate.state.lock().unwrap(),
+                deadline.saturating_duration_since(Instant::now()),
+                |state| state.1 != 0,
+            )
+            .unwrap();
+        if state.1 != 0 {
+            Err("module_busy")
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn finish(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for Drain {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.0 {
+            gate.state.lock().unwrap().0 = false;
+        }
+    }
+}
 
 type Slots = BTreeMap<Arc<str>, Arc<Mutex<Slot>>>;
 
@@ -41,7 +113,6 @@ pub struct ModuleRegistry {
     pub(crate) management_events: Arc<ManagementEvents>,
     official: BTreeMap<Module, Arc<Mutex<Slot>>>,
     changes: [Mutex<()>; Module::ALL.len()],
-    aero_handoff: Mutex<()>,
     pub(crate) saved: Mutex<Installs>,
     pub(crate) load_error: Option<&'static str>,
     pub(crate) callbacks: OnceLock<CallbackHost>,
@@ -72,7 +143,6 @@ impl Default for ModuleRegistry {
             management_events,
             official,
             changes: Default::default(),
-            aero_handoff: Mutex::default(),
             saved: Mutex::default(),
             load_error: None,
             callbacks: OnceLock::new(),
@@ -94,11 +164,11 @@ pub(crate) struct Slot {
     catalog_generation: Arc<AtomicU64>,
     management_events: Arc<ManagementEvents>,
     generation: u64,
-    protocol: Option<Protocol>,
+    pub(crate) protocol: Option<Protocol>,
     runtime: Option<Runtime>,
     error: Option<&'static str>,
     rolled_back_from: Option<String>,
-    draining: Option<Arc<AtomicBool>>,
+    retired_team: Option<Arc<Admission>>,
 }
 
 impl Slot {
@@ -126,51 +196,18 @@ impl Slot {
     }
 
     fn draining(&self) -> bool {
-        self.draining
+        self.runtime
             .as_ref()
-            .is_some_and(|stopped| !stopped.load(Ordering::Acquire))
+            .is_some_and(|runtime| runtime.admission().draining())
     }
 
     fn refresh(&mut self, module: Module) {
         if let Some(Runtime::V2(worker)) = &self.runtime
+            && !worker.admission.draining()
             && !worker.is_running()
         {
             self.transition(module.id(), None, Some("module_stopped"), None);
         }
-    }
-
-    pub(crate) fn check_v2(
-        &self,
-        module: Module,
-        next: Option<&Arc<ActiveWorker>>,
-        uninstalling: bool,
-    ) -> Result<bool, &'static str> {
-        if self.protocol == Some(Protocol::V3) {
-            return if next.is_some() {
-                Err("module_busy")
-            } else {
-                Ok(false)
-            };
-        }
-        if module != Module::Aero {
-            return Ok(false);
-        }
-        if (uninstalling || next.is_some()) && self.draining() {
-            return Err("module_busy");
-        }
-        if let (Some(Runtime::V2(old)), Some(next)) = (&self.runtime, next)
-            && !Arc::ptr_eq(old, next)
-        {
-            if Arc::strong_count(old) > 1 {
-                return Err("module_busy");
-            }
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    pub(crate) fn take_v2(&mut self) -> Option<Runtime> {
-        self.runtime.take()
     }
 
     pub(crate) fn configure_v2(
@@ -188,7 +225,11 @@ impl Slot {
         rolled_back_from: Option<String>,
         prepare: impl FnOnce(&mut ActiveModule),
     ) -> Result<Arc<ActiveModule>, &'static str> {
-        if self.protocol == Some(Protocol::V2) || self.runtime.is_some() {
+        if self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| !runtime.admission().draining())
+        {
             return Err("module_busy");
         }
         let disconnected = active.disconnected.clone();
@@ -222,11 +263,7 @@ impl Slot {
                 Runtime::V2(_) => self.protocol = Some(Protocol::V2),
                 Runtime::V3(_) => self.protocol = Some(Protocol::V3),
             }
-            self.draining = None;
-        } else if id == Module::Aero.id()
-            && let Some(Runtime::V2(worker)) = &self.runtime
-        {
-            self.draining = Some(worker.stopped());
+            self.retired_team = None;
         }
         let reused = matches!((&self.runtime, &next),
             (Some(Runtime::V2(current)), Some(Runtime::V2(candidate))) if Arc::ptr_eq(current, candidate));
@@ -244,9 +281,14 @@ impl Slot {
             }
         }
         if id == super::host::TEAM
-            && let Some(Runtime::V3(active)) = &retired
+            && let Some(runtime) = &retired
         {
-            active.team_client.revoke();
+            if let Runtime::V3(active) = runtime {
+                active.team_client.revoke();
+            }
+            if self.runtime.is_none() {
+                self.retired_team = Some(runtime.admission().clone());
+            }
         }
         retired
     }
@@ -275,6 +317,13 @@ pub(crate) enum Runtime {
 }
 
 impl Runtime {
+    pub(crate) fn admission(&self) -> &Arc<Admission> {
+        match self {
+            Self::V2(worker) => &worker.admission,
+            Self::V3(active) => &active.admission,
+        }
+    }
+
     pub(crate) fn v2(&self) -> Option<&Arc<ActiveWorker>> {
         match self {
             Self::V2(worker) => Some(worker),
@@ -322,6 +371,7 @@ impl Runtime {
 pub struct ActiveModule {
     pub id: Arc<str>,
     pub generation: u64,
+    pub(crate) admission: Arc<Admission>,
     pub connection: PeerHandle,
     pub(crate) data_endpoint: Option<DataEndpoint>,
     pub(crate) disconnected: watch::Receiver<bool>,
@@ -330,6 +380,7 @@ pub struct ActiveModule {
     pub catalog: bool,
     pub(crate) settings: Option<emp_modules::manifest::SettingsSection>,
     pub(super) has_plan: bool,
+    pub(crate) needs_state_dir: bool,
     pub panels: BTreeMap<String, Panel>,
     pub(crate) routes: BTreeMap<String, BTreeMap<String, HttpRoute>>,
     pub(super) backends: BTreeMap<String, (String, String)>,
@@ -392,6 +443,7 @@ impl ActiveModule {
         let mut module = Self {
             id: Arc::from(id),
             generation,
+            admission: process.admission(),
             connection,
             data_endpoint: process.data_endpoint.clone(),
             disconnected: process.disconnected(),
@@ -400,6 +452,7 @@ impl ActiveModule {
             catalog: false,
             settings: None,
             has_plan,
+            needs_state_dir: contributions.contains(&Contribution::StateDirectory {}),
             panels: BTreeMap::new(),
             routes: BTreeMap::new(),
             backends: BTreeMap::new(),
@@ -450,7 +503,8 @@ impl ActiveModule {
                 Contribution::Hook { phase } => {
                     module.hooks.insert(phase);
                 }
-                Contribution::ClaudeCliCallbacks {}
+                Contribution::StateDirectory {}
+                | Contribution::ClaudeCliCallbacks {}
                 | Contribution::AggregatePlan {}
                 | Contribution::DecisionPlan {}
                 | Contribution::GatewayPlan {} => {}
@@ -502,6 +556,15 @@ impl Claim<'_> {
             .expect("module runtime")
     }
 
+    pub(crate) fn pause(&self) -> Option<Drain> {
+        let slot = self.slot();
+        slot.runtime
+            .as_ref()
+            .map(Runtime::admission)
+            .or(slot.retired_team.as_ref())
+            .map(Admission::pause)
+    }
+
     pub(crate) fn publish_v3(
         &self,
         active: ActiveModule,
@@ -517,10 +580,16 @@ impl Claim<'_> {
                 return Err(error);
             }
             let saved = registry.installs();
-            if saved.get(&module).is_some_and(|install| !install.has_v3()) {
+            let mut slot = self.slot();
+            if saved
+                .get(&module)
+                .map_or(slot.protocol == Some(Protocol::V2), |install| {
+                    !install.has_v3()
+                })
+            {
                 return Err("module_busy");
             }
-            self.slot().publish_v3(active, rolled_back_from, prepare)
+            slot.publish_v3(active, rolled_back_from, prepare)
         } else {
             let id = active.id.clone();
             registry.probes.publish(&registry.slots, &id, |slots| {
@@ -567,6 +636,7 @@ impl ModuleRegistry {
         let slot = self.official(Module::Aero).lock().ok()?;
         if protocol == Protocol::V2 {
             return (slot.generation == generation
+                && !slot.draining()
                 && matches!(&slot.runtime, Some(Runtime::V2(worker)) if worker.is_running()))
             .then(commit);
         }
@@ -585,16 +655,11 @@ impl ModuleRegistry {
         self.saved.lock().expect("module settings")
     }
 
-    pub(crate) fn aero_handoff(&self) -> MutexGuard<'_, ()> {
-        self.probes.read_slot(&self.aero_handoff, Module::Aero.id())
-    }
-
     pub(crate) fn official_snapshot(&self) -> (Installs, [Status; Module::ALL.len()]) {
-        let _handoff = self.aero_handoff();
         let saved = self.installs();
         let _slots = self.slots.lock().expect("module registry");
         let running = Module::ALL.map(|module| {
-            let mut slot = self.official(module).lock().expect("module runtime");
+            let mut slot = self.probes.read_slot(self.official(module), module.id());
             slot.refresh(module);
             Status {
                 active: slot.runtime.is_some(),
@@ -615,7 +680,6 @@ impl ModuleRegistry {
     }
 
     pub(crate) fn running(&self, module: Module) -> Selection {
-        let _handoff = (module == Module::Aero).then(|| self.aero_handoff());
         let mut slot = self.official(module).lock().expect("module runtime");
         slot.refresh(module);
         slot.selection()

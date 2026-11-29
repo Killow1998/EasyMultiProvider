@@ -14,13 +14,19 @@ pub(in crate::modules::legacy_v2) fn command(
     state: &ServerState,
     path: &str,
     body: Value,
-    _worker: &V2Handle,
+    worker: &V2Handle,
 ) -> JsonReply {
     let command = Command::parse(
         path.strip_prefix("/api/team/").expect("team write path"),
         body,
     );
-    render(state.backend.team.legacy_team_state.command(state, command))
+    render(
+        state
+            .backend
+            .team
+            .legacy_team_state
+            .command(state, command, worker),
+    )
 }
 
 fn render(result: Result<Value, Failure>) -> JsonReply {

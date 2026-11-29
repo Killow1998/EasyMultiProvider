@@ -285,7 +285,8 @@ fn packaged_api3_cold_start_and_disable() {
     command.args(workspace.serve_arguments());
     let emp = ModuleEmp::spawn(&workspace, command);
     let workers = emp.active_processes(&api3);
-    assert!(workspace.root.join("aero/sessions.sqlite3").is_file());
+    assert!(!workspace.root.join("aero/sessions.sqlite3").exists());
+    assert!(!workspace.root.join("aero/events.jsonl").exists());
     assert!(!directory.join("api3/aero/sessions.sqlite3").exists());
     assert_eq!(fs::read(&starts).unwrap(), b"", "API2 worker started");
     let models = super::catalog(&emp);
@@ -296,10 +297,6 @@ fn packaged_api3_cold_start_and_disable() {
     );
     assert!(models.iter().any(|model| model["slug"] == "aero/Cold"));
 
-    let update = emp.post("/api/modules", &json!({"id":"aero","action":"update"}));
-    assert_eq!(update.status, 409, "{}", update.text());
-    assert!(update.text().contains("module_busy"), "{}", update.text());
-    assert_eq!(emp.active_processes(&api3), workers);
     emp.assert_not_running(&api2);
     upstream.reply_response_script(&[super::response(
         "resp_cold",
@@ -1666,4 +1663,94 @@ fn packaged_api3_rejects_recursive_callbacks_and_unbound_capabilities() {
     let workspace = inference_fixture(&upstream);
     crate::e2e::modules_v3::aero_callback_boundaries(&workspace, &aero_install(&workspace, true));
     upstream.assert_idle();
+}
+
+#[test]
+#[ignore = "needs packaged API2 and API3 Aero; run cargo xtask module-e2e"]
+fn m04_handoff_waits_for_an_old_stream_and_continues_its_history() {
+    use crate::support::modules::{ModuleRelease, eventually};
+
+    let upstream = Upstream::start();
+    let workspace = inference_fixture(&upstream);
+    let old = super::packaged_module(false);
+    let next = super::packaged_module(true);
+    let release = ModuleRelease::start(std::slice::from_ref(&next));
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    let record = old.stage(&directory);
+    let installs = directory.join("modules.json");
+    let before = json!({"aero":{"enabled":true,"versions":{},"artifact":record}}).to_string();
+    fs::write(&installs, &before).unwrap();
+    let emp = release.start_emp(&workspace);
+    let old_workers = emp.active_processes(&old);
+    let item = super::message("msg_old_generation", "Committed by the old generation");
+    let first = json!({"type":"response.output_item.added","output_index":0,"item":item});
+    let terminal = json!({"type":"response.completed",
+        "response":super::response("resp_old_generation",item,2,3)});
+    let gate = upstream.gate_stream(
+        format!("data: {first}\n\n"),
+        Some(format!("data: {terminal}\n\n")),
+    );
+    let previous = std::thread::scope(|scope| {
+        let request = scope.spawn(|| {
+            post_inference(
+                &emp,
+                "/v1/responses",
+                "hot-handoff",
+                &json!({
+                    "model":"aero/Inference","input":"Retain my first turn","stream":true,
+                }),
+            )
+        });
+        assert_eq!(upstream.next_forwarded().path, "/v1/responses");
+        let update =
+            scope.spawn(|| emp.post("/api/modules", &json!({"id":"aero","action":"update"})));
+        eventually(
+            &Deadline::after(io_timeout()),
+            "old Aero closes admission",
+            || (emp.status("aero")["draining"] == true).then_some(()),
+        );
+        let busy = emp.post("/api/modules", &json!({"id":"aero","action":"update"}));
+        assert_eq!(busy.status, 409);
+        assert_eq!(busy.json()["error"]["code"], "module_busy");
+        assert_eq!(fs::read(&installs).unwrap(), before.as_bytes());
+        gate.finish();
+        let stream = request.join().unwrap();
+        assert_eq!(stream.status, 200, "{}", stream.text());
+        let completed = stream
+            .sse_events()
+            .into_iter()
+            .find(|event| event["type"] == "response.completed")
+            .expect("old Aero completed the stream");
+        let response = update.join().unwrap();
+        assert_eq!(response.status, 200, "{}", response.text());
+        completed["response"]["id"].clone()
+    });
+    emp.active_processes(&next);
+    for pid in old_workers {
+        emp.assert_gone(pid);
+    }
+    upstream.reply_response_script(&[super::response(
+        "resp_new_generation",
+        super::message("msg_new_generation", "Continued by the new generation"),
+        2,
+        3,
+    )]);
+    let reply = post_inference(
+        &emp,
+        "/v1/responses",
+        "hot-handoff",
+        &json!({
+            "model":"aero/Inference","input":"Continue my first turn","stream":false,
+            "previous_response_id":previous,
+        }),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let forwarded = upstream.next_forwarded().body.unwrap()["input"].to_string();
+    assert!(forwarded.contains("Retain my first turn"), "{forwarded}");
+    assert!(
+        forwarded.contains("Committed by the old generation"),
+        "{forwarded}"
+    );
+    emp.stop();
 }

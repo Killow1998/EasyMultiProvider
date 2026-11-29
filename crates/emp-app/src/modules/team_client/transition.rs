@@ -28,7 +28,7 @@ pub(crate) fn drain(
                 admissions
                     .operations
                     .values()
-                    .any(|operation| operation.started)
+                    .any(|operation| operation.lease.is_some())
             })
             .expect("Team management operations"),
     );
