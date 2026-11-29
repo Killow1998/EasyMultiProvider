@@ -10,7 +10,6 @@ use emp_modules::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const PRIMARY_ARTIFACTS: [&str; 14] = [
@@ -320,19 +319,11 @@ fn write_public_manifest(
     let Some(manifest) = manifest else {
         return Ok(());
     };
-    let parent = manifest
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let error = |error: std::io::Error| format!("write {}: {error}", manifest.display());
-    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
-    for name in release.public_files() {
-        writeln!(staged, "{}", artifacts.join(name).display()).map_err(error)?;
-    }
-    staged
-        .persist(manifest)
-        .map_err(|cause| error(cause.error))?;
-    Ok(())
+    let lines: String = release
+        .public_files()
+        .map(|name| format!("{}\n", artifacts.join(name).display()))
+        .collect();
+    fs::write(manifest, lines).map_err(|error| format!("write {}: {error}", manifest.display()))
 }
 
 pub fn validate_command(args: &[String]) -> Result {
@@ -771,6 +762,20 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&output).unwrap().count(), 11);
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::remove_dir_all(&output).unwrap();
+            fs::set_permissions(&manifest, fs::Permissions::from_mode(0o640)).unwrap();
+            validate_command(&args).unwrap();
+            let mode = fs::metadata(&manifest).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o640,
+                "existing upload list keeps its group access"
+            );
+        }
     }
 
     #[test]
