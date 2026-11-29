@@ -1008,9 +1008,7 @@ impl<'a> Probe<'a> {
                 match deployment {
                     Ok(()) => return Ok(()),
                     Err(StartError::Candidate(error)) => {
-                        if !deferred {
-                            packages.reject_v3(id, &artifact.version, digest);
-                        }
+                        packages.reject_v3(id, &artifact.version, digest);
                         if offered.is_some() {
                             return Err(StartError::Candidate(error));
                         }
