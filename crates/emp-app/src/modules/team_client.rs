@@ -62,11 +62,11 @@ impl Operations {
         admissions
             .operations
             .retain(|id, operation| match operation {
-                Operation::Completed(_) => true,
+                Operation::Completed(..) => true,
                 Operation::Started(lease, command) if command.is_some() => {
                     let command = command.take().unwrap();
                     let _lease = lease.clone();
-                    *operation = Operation::Completed(None);
+                    *operation = Operation::Completed(None, false);
                     unconfirmed(id);
                     let _ = command.reply.send(Err("module_unavailable"));
                     true
@@ -185,11 +185,12 @@ impl Operations {
                 return Ok(());
             };
             let lease = Some(lease.clone());
-            *operation = Operation::Completed(terminal);
+            *operation = Operation::Completed(terminal, false);
             (active, command, lease)
         };
         let (status, via_http) = terminal.unwrap();
         let mut sender = Some(command.reply);
+        let mut timeout_notified = false;
         let reply = match result {
             OperationResult::Hook => unreachable!(),
             OperationResult::Inline { body, .. } if (100..1000).contains(&status) => Ok((
@@ -199,15 +200,24 @@ impl Operations {
             OperationResult::Inline { .. } => Err("module_unavailable"),
             OperationResult::Data { .. } => state.backend.transport.runtime.block_on(async {
                 let limit = management_result_limit(command.name == "backup");
-                let fetch = || fetch_result(state, &active, key, status, limit);
-                if let Ok(reply) = tokio::time::timeout_at(command.deadline.into(), fetch()).await {
+                let active = active.as_ref();
+                let fetch = |deadline| async move {
+                    tokio::select! {
+                        biased;
+                        reply = fetch_result(state, active, key, status, limit) => reply,
+                        () = active.team_client.expire(deadline) => Err("module_timeout"),
+                    }
+                };
+                let reply = fetch(command.deadline.into()).await;
+                if reply != Err("module_timeout") {
                     return reply;
                 }
-                let _ = sender.take().unwrap().send(Err("module_timeout"));
+                {
+                    let _admissions = self.admissions();
+                    timeout_notified = sender.take().unwrap().send(reply).is_ok();
+                }
                 drop(lease.take());
-                tokio::time::timeout(command.timeout, fetch())
-                    .await
-                    .unwrap_or(Err("module_timeout"))
+                fetch(tokio::time::Instant::now() + command.timeout).await
             }),
         };
         state.backend.diagnostics.journal.event(
@@ -217,24 +227,27 @@ impl Operations {
         );
         let ack = match &reply {
             Ok(_) => Ok(()),
-            Err(code @ ("module_timeout" | "workspace_connection_failed")) => {
-                Err(Failure(410, (*code).into()))
-            }
-            Err(code) => Err(Failure(503, (*code).into())),
+            Err(code) => Err(Failure(if via_http { 410 } else { 503 }, (*code).into())),
         };
-        let ended = reply == Err("workspace_connection_failed");
-        let handed_over = sender.is_none_or(|sender| sender.send(reply).is_ok());
-        if ended || (ack.is_ok() && handed_over) {
-            self.admissions().operations.remove(key);
+        let mut admissions = self.admissions();
+        if let Some(sender) = sender {
+            let _ = sender.send(reply);
+        } else if timeout_notified
+            && matches!(reply, Err("module_timeout" | "workspace_connection_failed"))
+        {
+            admissions.consume(key, true);
         }
         ack
     }
 
-    pub(crate) fn terminal(&self, key: &str) -> Option<Option<(u16, bool)>> {
-        match self.admissions().operations.get(key)? {
-            Operation::Completed(terminal) => Some(*terminal),
-            _ => None,
-        }
+    pub(super) fn take_terminal(&self, key: &str) -> Option<Option<(u16, bool)>> {
+        let mut admissions = self.admissions();
+        let Operation::Completed(terminal, _) = admissions.operations.get(key)? else {
+            return None;
+        };
+        let terminal = *terminal;
+        admissions.operations.remove(key);
+        Some(terminal)
     }
 
     pub(crate) async fn expire(&self, deadline: tokio::time::Instant) {
@@ -264,17 +277,15 @@ async fn fetch_result(
     let mut disconnected = active.disconnected.clone();
     let fetch = async {
         loop {
-            use HttpTransportErrorKind::*;
             match forward(state, active, COMMAND_ROUTE, key, None, limit)
                 .await
                 .map_err(HttpTransportError::kind)
             {
                 Ok(reply) if reply.0 == status && !reply.1.is_empty() => return Ok(reply),
-                Err(Network | ConnectTimeout | ReadTimeout) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await
+                Err(HttpTransportErrorKind::ResponseTooLarge) => {
+                    return Err("workspace_connection_failed");
                 }
-                Err(ResponseTooLarge) => return Err("workspace_connection_failed"),
-                _ => return Err("module_unavailable"),
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
             }
         }
     };
@@ -286,6 +297,16 @@ async fn fetch_result(
 }
 
 impl Admissions {
+    fn consume(&mut self, key: &str, timeout_event: bool) {
+        if let Some(Operation::Completed(_, timeout_event_seen)) = self.operations.get_mut(key) {
+            if !timeout_event || *timeout_event_seen {
+                self.operations.remove(key);
+            } else {
+                *timeout_event_seen = true;
+            }
+        }
+    }
+
     fn callback(&mut self, scope: CallbackScope, permit: Arc<GenerationLease>) -> Result<String> {
         let key = crate::util::random_hex(32).map_err(|_| Failure::unavailable())?;
         self.callbacks.insert(key.clone(), (scope, permit));
@@ -315,7 +336,28 @@ pub(crate) struct Command {
 enum Operation {
     Queued(Option<Arc<GenerationLease>>, Option<Command>),
     Started(Arc<GenerationLease>, Option<Command>),
-    Completed(Option<(u16, bool)>),
+    Completed(Option<(u16, bool)>, bool),
+}
+
+pub(crate) struct TeamDelivery {
+    client: Arc<TeamClient>,
+    operation: String,
+    timeout: bool,
+}
+
+impl TeamDelivery {
+    pub(crate) fn write(
+        &self,
+        len: usize,
+        send: impl FnOnce() -> std::task::Poll<std::io::Result<usize>>,
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut admissions = self.client.admissions();
+        let result = send();
+        if matches!(result, std::task::Poll::Ready(Ok(written)) if written == len) {
+            admissions.consume(&self.operation, self.timeout);
+        }
+        result
+    }
 }
 
 type CommandResult = std::result::Result<(u16, Vec<u8>), &'static str>;
@@ -448,7 +490,7 @@ pub(in crate::modules) fn request(
     state: &ServerState,
     active: &ActiveModule,
     path: &str,
-    body: Option<Value>,
+    write: Option<(Value, oneshot::Receiver<()>)>,
 ) -> JsonReply {
     let timeout = state.backend.modules.registry.probes.team_forward_timeout();
     let deadline = Instant::now() + timeout;
@@ -456,7 +498,7 @@ pub(in crate::modules) fn request(
     let runtime = &state.backend.transport.runtime;
     let command = path.strip_prefix("/api/team/").expect("Team command path");
     let limit = management_result_limit(command == "backup");
-    let (operation, receipt, route, body) = if let Some(body) = body {
+    let (operation, receipt, route, body) = if let Some((body, disconnected)) = write {
         let selection = if command == "publish"
             && (body["provider"].is_null()
                 || body["provider"] == emp_modules::team_host::NATIVE_SHARE)
@@ -488,7 +530,12 @@ pub(in crate::modules) fn request(
             body,
         })
         .expect("workspace request");
-        (operation, Some(received), COMMAND_ROUTE, Some(body))
+        (
+            operation,
+            Some((received, disconnected)),
+            COMMAND_ROUTE,
+            Some(body),
+        )
     } else {
         let lease = client
             .admissions()
@@ -508,6 +555,7 @@ pub(in crate::modules) fn request(
         };
         (read, None, route, None)
     };
+    let mut delivery = None;
     let response = runtime.block_on(async {
         let transfer = async {
             tokio::select! {
@@ -516,36 +564,82 @@ pub(in crate::modules) fn request(
                 () = client.expire(deadline.into()) => Err("module_unavailable"),
             }
         };
-        let Some(mut receipt) = receipt else {
+        let Some((mut receipt, disconnected)) = receipt else {
             return transfer.await;
+        };
+        let queued_reply = async {
+            let response = transfer.await;
+            if operation.cancel() {
+                return response;
+            }
+            std::future::pending().await
         };
         let result = tokio::select! {
             biased;
-            result = &mut receipt => result,
-            response = transfer => {
-                if operation.cancel() {
-                    return response;
-                }
-                receipt.await
-            }
+            _ = disconnected => return Err("module_unavailable"),
+            result = &mut receipt => result.unwrap_or(Err("module_unavailable")),
+            response = queued_reply => return response,
         };
-        result.unwrap_or(Err("module_unavailable"))
+        if result.is_ok() || matches!(result, Err("module_timeout" | "workspace_connection_failed")) {
+            delivery = Some(TeamDelivery {
+                client: active.team_client.clone(),
+                operation: operation.key.clone(),
+                timeout: result == Err("module_timeout"),
+            });
+        }
+        result
     });
     match response {
         Ok((status, body)) => JsonReply::new(status, body),
         Err(code) => JsonReply::error(503, "Workspace request could not be completed", Some(code)),
     }
     .with_header("Cache-Control", "no-store")
+    .with_team_delivery(delivery)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Operations;
+    use super::TeamDelivery;
 
-    impl Operations {
-        #[cfg(unix)]
+    impl std::fmt::Debug for TeamDelivery {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter
+                .debug_tuple("TeamDelivery")
+                .field(&self.operation)
+                .finish()
+        }
+    }
+
+    #[cfg(unix)]
+    impl super::Operations {
+        pub(crate) fn terminal(&self, key: &str) -> Option<Option<(u16, bool)>> {
+            match self.admissions().operations.get(key)? {
+                super::Operation::Completed(terminal, _) => Some(*terminal),
+                _ => None,
+            }
+        }
+
         pub(crate) fn operation_count(&self) -> usize {
             self.admissions().operations.len()
+        }
+
+        pub(crate) fn unlocked_operation_count(&self) -> Option<usize> {
+            self.admissions
+                .try_lock()
+                .ok()
+                .map(|state| state.operations.len())
+        }
+        pub(crate) async fn wait_for_receiver_to_exit(&self, key: &str) {
+            std::future::poll_fn(|cx| {
+                let mut admissions = self.admissions();
+                let Some(super::Operation::Started(_, Some(command))) =
+                    admissions.operations.get_mut(key)
+                else {
+                    panic!("command must remain started until its receipt is processed");
+                };
+                command.reply.poll_closed(cx)
+            })
+            .await;
         }
     }
 }

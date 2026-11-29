@@ -698,6 +698,274 @@ async fn cached_result(
         .unwrap()
 }
 
+type AckReader = tokio::io::BufReader<tokio::net::TcpStream>;
+
+fn with_result_acks(check: impl AsyncFnOnce(&ServerHandle, &Workspace, AckReader)) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let workspace = Arc::<Workspace>::default();
+    let heartbeat = workspace.gate("heartbeat");
+    fixture_with_install(
+        true,
+        workspace,
+        |root, _| {
+            install_candidate_with_env(
+                root,
+                false,
+                "team-api3-ack",
+                &format!("{}={address}", super::super::SIDEBAND),
+            );
+        },
+        async move |server, _, workspace, _| {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let acks = AckReader::new(super::super::accept_sideband(&listener).await);
+            observed(heartbeat)
+                .await
+                .reply
+                .send(Reply::Default)
+                .ok()
+                .unwrap();
+            check(server, workspace, acks).await;
+        },
+    );
+}
+
+async fn result_ack(acks: &mut AckReader, id: &OperationId) -> Value {
+    use tokio::io::AsyncBufReadExt;
+
+    let mut frame = String::new();
+    tokio::time::timeout(budget(), acks.read_line(&mut frame))
+        .await
+        .unwrap()
+        .unwrap();
+    let frame: Value = serde_json::from_str(&frame).unwrap();
+    assert_eq!(frame["operation"], json!(id));
+    frame["ack"].clone()
+}
+
+fn pause_deadline(
+    worker: &crate::modules::registry::ActiveModule,
+) -> (oneshot::Sender<()>, oneshot::Receiver<()>) {
+    let (expire, expires) = oneshot::channel();
+    let (elapsed, expired) = oneshot::channel();
+    assert!(
+        worker
+            .team_client
+            .probes
+            .deadline
+            .lock()
+            .unwrap()
+            .replace((elapsed, expires))
+            .is_none()
+    );
+    (expire, expired)
+}
+
+async fn complete_backup(gate: oneshot::Receiver<Captured>) {
+    observed(gate)
+        .await
+        .reply
+        .send(Reply::Json(StatusCode::OK, json!({"backup":"fixture"})))
+        .ok()
+        .unwrap();
+}
+
+#[test]
+fn api3_expired_results_reclaim_each_operation_in_the_same_generation() {
+    with_result_acks(async |server, workspace, mut acks| {
+        let (proxy, mut transfers) = intercept_results(server).await;
+        let worker = active(server);
+        for _ in 0..4 {
+            let (receipt, complete) = worker.team_client.probes.pause();
+            let gate = workspace.gate("backup");
+            let (reply, id) = tokio::join!(post(server, "backup", json!({}), 503), async {
+                complete_backup(gate).await;
+                observed(receipt).await;
+                let (expire_first, elapsed_first) = pause_deadline(&worker);
+                complete.send(()).unwrap();
+                let (operation_id, _first) = tokio::time::timeout(budget(), transfers.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (expire_second, elapsed_second) = pause_deadline(&worker);
+                expire_first.send(()).unwrap();
+                observed(elapsed_first).await;
+                let (retried, _second) = tokio::time::timeout(budget(), transfers.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(retried, operation_id);
+                expire_second.send(()).unwrap();
+                observed(elapsed_second).await;
+                let id = OperationId {
+                    generation: worker.generation,
+                    operation_id,
+                };
+                assert_eq!(result_ack(&mut acks, &id).await["error"]["code"], 410);
+                id
+            });
+            assert_eq!(reply["error"]["code"], "module_timeout");
+            assert_eq!(
+                worker.team_client.operation_count(),
+                0,
+                "{}",
+                id.operation_id
+            );
+        }
+        proxy.abort();
+    });
+}
+
+#[test]
+fn api3_recovers_empty_and_mismatched_results_under_the_original_id() {
+    with_result_acks(async |server, workspace, mut acks| {
+        let (proxy, mut transfers) = intercept_results(server).await;
+        let worker = active(server);
+        let gate = workspace.gate("backup");
+        let (reply, id) = tokio::join!(post(server, "backup", json!({}), 200), async {
+            complete_backup(gate).await;
+            let mut operation = None;
+            for failure in [
+                Response::new(Body::empty()),
+                Response::builder()
+                    .status(503)
+                    .body(Body::from(r#"{"error":"fixture"}"#))
+                    .unwrap(),
+            ] {
+                let (key, send) = tokio::time::timeout(budget(), transfers.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&key, operation.get_or_insert_with(|| key.clone()));
+                send.send(failure).ok().unwrap();
+            }
+            let (operation_id, send) = tokio::time::timeout(budget(), transfers.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(operation.as_ref(), Some(&operation_id));
+            let saved = cached_result(&server.state, &worker, &operation_id).await;
+            assert_eq!(saved.status(), 200);
+            send.send(Response::new(Body::from(saved.read_all().await.unwrap())))
+                .ok()
+                .unwrap();
+            OperationId {
+                generation: worker.generation,
+                operation_id,
+            }
+        });
+        assert_eq!(reply["backup"], "fixture");
+        assert_eq!(
+            result_ack(&mut acks, &id).await.get("result"),
+            Some(&Value::Null)
+        );
+        let state = server.state.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::tests::websocket_capacity_contract::wait_for(
+                &emp_test_support::Deadline::after(emp_test_support::test_timeout(
+                    std::time::Duration::from_secs(5),
+                )),
+                || {
+                    state
+                        .backend
+                        .transport
+                        .runtime
+                        .block_on(cached_result(&state, &worker, &id.operation_id))
+                        .status()
+                        == 404
+                },
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            workspace
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| *path == "backup")
+                .count(),
+            1
+        );
+        proxy.abort();
+    });
+}
+
+#[test]
+fn api3_unreceived_timeout_retains_the_successful_terminal_until_reconciled() {
+    with_result_acks(async |server, workspace, mut acks| {
+        let (proxy, mut transfers) = intercept_results(server).await;
+        let worker = active(server);
+        let (receipt, complete) = worker.team_client.probes.pause();
+        let operation = track_command(&worker);
+        let gate = workspace.gate("backup");
+        let client = open_command(server, "backup", json!({})).await;
+        complete_backup(gate).await;
+        observed(receipt).await;
+        let operation = observed(operation).await;
+        client.set_zero_linger().unwrap();
+        drop(client);
+        tokio::time::timeout(
+            budget(),
+            worker.team_client.wait_for_receiver_to_exit(&operation),
+        )
+        .await
+        .unwrap();
+        let (expire_first, elapsed_first) = pause_deadline(&worker);
+        complete.send(()).unwrap();
+        let (operation_id, _first) = tokio::time::timeout(budget(), transfers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(operation_id, operation);
+        expire_first.send(()).unwrap();
+        observed(elapsed_first).await;
+        let (retried, send) = tokio::time::timeout(budget(), transfers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried, operation_id);
+        send.send(Response::new(Body::from(r#"{"backup":"fixture"}"#)))
+            .ok()
+            .unwrap();
+        let id = OperationId {
+            generation: worker.generation,
+            operation_id,
+        };
+        assert_eq!(
+            result_ack(&mut acks, &id).await.get("result"),
+            Some(&Value::Null)
+        );
+        let registry = &server.state.backend.modules.registry;
+        assert_eq!(
+            registry.team_operation_terminal(&id),
+            Some(Some((200, true)))
+        );
+        assert_eq!(registry.team_operation_terminal(&id), None);
+        proxy.abort();
+    });
+}
+
+async fn open_command(server: &ServerHandle, command: &str, body: Value) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+
+    let address = server.local_addr();
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    let key = format!("X-EMP-Session: {}", server.session_token());
+    client
+        .write_all(&json_request(
+            address.port(),
+            &format!("/api/team/{command}"),
+            &[&key],
+            body.to_string().as_bytes(),
+        ))
+        .await
+        .unwrap();
+    client
+}
+
 pub(in crate::tests::module_process_contract) fn observe_ack(
     input: impl BufRead + Send + 'static,
     output: impl Write + Send + 'static,
@@ -1038,6 +1306,79 @@ fn api3_oversize_cached_result_is_fetched_only_once() {
             }
             assert_eq!(worker.team_client.operation_count(), 0);
         }
+        proxy.abort();
+    });
+}
+
+#[test]
+fn api3_oversize_reply_and_reclamation_share_the_operation_lock() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+    fixture(true, false, async |server, _, workspace, _| {
+        let (proxy, mut transfers) = intercept_results(server).await;
+        let worker = active(server);
+        let (written, reached) = oneshot::channel();
+        let (release, resumed) = std::sync::mpsc::channel();
+        server.state.lifecycle.test_hooks.observe_team_reply(
+            "/api/team/list_members",
+            b"workspace_connection_failed",
+            move || {
+                written.send(()).unwrap();
+                let _ = resumed.recv();
+            },
+        );
+        let members = workspace.gate("members");
+        let mut client =
+            tokio::io::BufReader::new(open_command(server, "list_members", json!({})).await);
+        let size = emp_modules::team_host::management_result_limit(false)
+            - br#"{"data":"","members":[]}"#.len();
+        observed(members)
+            .await
+            .reply
+            .send(Reply::Json(
+                StatusCode::OK,
+                json!({"members":[],"data":"x".repeat(size)}),
+            ))
+            .ok()
+            .unwrap();
+        let (operation, send) = tokio::time::timeout(budget(), transfers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let cached = cached_result(&server.state, &worker, &operation).await;
+        assert_eq!(cached.status(), 200);
+        let bytes = cached.read_all().await.unwrap();
+        assert!(bytes.len() > emp_modules::team_host::management_result_limit(false));
+        send.send(Response::new(Body::from(bytes))).ok().unwrap();
+        observed(reached).await;
+        let response = tokio::time::timeout(budget(), async {
+            let mut wire = String::new();
+            while !wire.ends_with("\r\n\r\n") {
+                assert_ne!(client.read_line(&mut wire).await.unwrap(), 0);
+            }
+            let length = wire
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            let mut wire = wire.into_bytes();
+            let start = wire.len();
+            wire.resize(start + length, 0);
+            client.read_exact(&mut wire[start..]).await.unwrap();
+            wire
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            json_body(&response)["error"]["code"],
+            "workspace_connection_failed"
+        );
+        assert_eq!(worker.team_client.unlocked_operation_count(), None);
+        release.send(()).unwrap();
+        assert_eq!(worker.team_client.operation_count(), 0);
         proxy.abort();
     });
 }
@@ -1638,7 +1979,6 @@ fn api3_committed_login_returns_the_receipt_after_the_inner_deadline() {
 
 #[test]
 fn api3_management_completes_after_the_public_caller_disconnects() {
-    use tokio::io::AsyncWriteExt;
     fixture(false, false, async |server, root, workspace, base| {
         let profile = root.join("state/team-profile.json");
         let original = fs::read(&profile).unwrap();
@@ -1646,23 +1986,19 @@ fn api3_management_completes_after_the_public_caller_disconnects() {
         let worker = active(server);
         let operation = track_command(&worker);
         let (receipt, release) = worker.team_client.probes.pause();
-        let address = server.local_addr();
-        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
-        let key = format!("X-EMP-Session: {}", server.session_token());
-        let body = json!({"base":base,"name":"disconnected","password":"fixture"}).to_string();
-        client
-            .write_all(&json_request(
-                address.port(),
-                "/api/team/login",
-                &[&key],
-                body.as_bytes(),
-            ))
-            .await
-            .unwrap();
+        let (writing, resume) = server
+            .state
+            .lifecycle
+            .test_hooks
+            .pause_response_write("/api/team/login", b"HTTP/1.1 200 OK");
+        let client = open_command(
+            server,
+            "login",
+            json!({"base":base,"name":"disconnected","password":"fixture"}),
+        )
+        .await;
         let operation = observed(operation).await;
         let login = observed(gate).await;
-        client.set_zero_linger().unwrap();
-        drop(client);
         login.reply.send(Reply::Default).ok().unwrap();
         observed(receipt).await;
         let claim = server.state.backend.modules.registry.claim("team").unwrap();
@@ -1670,6 +2006,10 @@ fn api3_management_completes_after_the_public_caller_disconnects() {
         assert_eq!(drain.wait(std::time::Instant::now()), Err("module_busy"));
         drop((drain, claim));
         release.send(()).unwrap();
+        observed(writing).await;
+        client.set_zero_linger().unwrap();
+        drop(client);
+        resume.send(()).unwrap();
         change_module(server, "team", "disable", 200).await;
         assert_committed_receipt(server, root, worker.generation);
         assert!(
@@ -1681,6 +2021,16 @@ fn api3_management_completes_after_the_public_caller_disconnects() {
                         && record["fields"]["status"] == 200
                 })
         );
+        let terminal = OperationId {
+            generation: worker.generation,
+            operation_id: operation,
+        };
+        let registry = &server.state.backend.modules.registry;
+        assert_eq!(
+            registry.team_operation_terminal(&terminal),
+            Some(Some((200, false)))
+        );
+        assert_eq!(registry.team_operation_terminal(&terminal), None);
         assert_ne!(fs::read(profile).unwrap(), original);
         drop(worker);
         change_module(server, "team", "enable", 200).await;

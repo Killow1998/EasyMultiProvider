@@ -52,9 +52,14 @@ impl LegacyUrl<'_> {
         }
     }
 
-    pub(crate) fn team_write(&self, path: &str, body: Value) -> JsonReply {
+    pub(crate) fn team_write(
+        &self,
+        path: &str,
+        body: Value,
+        disconnected: tokio::sync::oneshot::Receiver<()>,
+    ) -> JsonReply {
         if let Some(active) = team_client::active(self.0) {
-            return team_client::request(self.0, &active, path, Some(body));
+            return team_client::request(self.0, &active, path, Some((body, disconnected)));
         }
         match self.require(Module::Team) {
             Ok(worker) => legacy_policy(self.0).legacy_team_command(path, body, &worker),

@@ -1,19 +1,24 @@
 use super::{
     body::JsonBody,
-    error::{EntryError, JsonReply},
-    management::{ManagementRead, ManagementSession, read_route, write_route},
+    error::{EntryError, no_response},
+    management::{ManagementRead, ManagementSession, read_route},
     proxy::RequestAccess,
     raw_head,
 };
 use crate::{
     app::ServerState,
     modules::legacy_url,
-    server::{connection::ConnectionContext, run_blocking},
+    server::{
+        connection::{ConnectionContext, wait_for_team_disconnect},
+        run_blocking,
+        transport::ConnectionIo,
+    },
 };
 use axum::{
     Extension, Router,
     extract::{FromRequest, State},
-    routing::{MethodFilter, post},
+    response::{IntoResponse, Response},
+    routing::post,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -30,29 +35,36 @@ const WRITE_PREFIX: &str = "/api/team/";
 const PUBLISH_SOURCE: &str = "/api/team/publish_source";
 
 pub(in crate::server) fn routes() -> Router<Arc<ServerState>> {
-    let write = write_route(MethodFilter::POST, |write: TeamWrite, state, _| {
-        legacy_url(state).team_write(&write.path, write.body)
-    });
+    let write = post(team_write);
     READS.into_iter().fold(
         Router::new()
-            .route(PUBLISH_SOURCE, post(publish_source))
+            .route(PUBLISH_SOURCE, write.clone())
             .route(WRITE_PREFIX, write.clone())
             .route("/api/team/{*operation}", write.clone()),
         |router, (path, read)| router.route(path, read_route(read).merge(write.clone())),
     )
 }
 
-async fn publish_source(
+async fn team_write(
     access: RequestAccess,
     _session: ManagementSession,
     State(state): State<Arc<ServerState>>,
     Extension(connection): Extension<ConnectionContext>,
+    Extension(socket): Extension<ConnectionIo>,
     JsonBody(write): JsonBody<TeamWrite>,
-) -> Result<JsonReply, EntryError> {
+) -> Result<Response, EntryError> {
     connection.retain_request_access(access);
-    run_blocking(move || legacy_url(&state).team_write(&write.path, write.body))
-        .await
-        .map_err(|_| EntryError::internal())
+    let (_online, disconnected) = tokio::sync::oneshot::channel();
+    tokio::select! {
+        biased;
+        reply = run_blocking(move || {
+            let _connection = connection;
+            legacy_url(&state).team_write(&write.path, write.body, disconnected)
+        }) => {
+            reply.map(IntoResponse::into_response).map_err(|_| EntryError::internal())
+        }
+        () = wait_for_team_disconnect(socket) => Ok(no_response()),
+    }
 }
 
 struct TeamWrite {

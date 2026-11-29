@@ -780,7 +780,7 @@ impl ModuleRegistry {
                 client
             }
         };
-        client.terminal(&id.operation_id)
+        client.take_terminal(&id.operation_id)
     }
 
     pub(super) fn team_projects_accounts(&self) -> bool {

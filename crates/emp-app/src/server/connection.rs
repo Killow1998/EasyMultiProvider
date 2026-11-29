@@ -23,6 +23,7 @@ use crate::{
     modules::{
         callbacks::{AdmittedOperation, OperationRef},
         identity::CallLease,
+        team_client::TeamDelivery,
     },
     services::{
         connection_admission::{BusinessToken, ConnectionSlot},
@@ -45,9 +46,10 @@ use std::{
     net::{SocketAddr, TcpStream},
     pin::Pin,
     sync::{Arc, Mutex, OnceLock},
+    task::{Context, Poll},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, ReadBuf},
     sync::{OwnedSemaphorePermit, oneshot, watch},
     task::JoinSet,
     time::{Duration, Instant},
@@ -63,6 +65,48 @@ struct HttpRequestContext {
     inference: Option<Arc<InferenceConnection>>,
     stream: Option<Arc<StreamConnection>>,
     module_read_probe: Option<TcpStream>,
+    team_socket: Option<ConnectionIo>,
+}
+
+struct ReplyIo<I>(I, Option<Arc<OnceLock<Arc<TeamDelivery>>>>);
+
+impl<I: AsyncRead + Unpin> AsyncRead for ReplyIo<I> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl<I: AsyncWrite + Unpin> AsyncWrite for ReplyIo<I> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let Self(io, delivery) = self.get_mut();
+        let send = || Pin::new(io).poll_write(cx, buf);
+        match delivery.as_ref().and_then(|delivery| delivery.get()) {
+            Some(delivery) => delivery.write(buf.len(), send),
+            None => send(),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+pub(super) async fn wait_for_team_disconnect(mut io: ConnectionIo) {
+    if io.read(&mut [0]).await.is_ok() {
+        pending().await
+    }
 }
 
 pub(super) enum HttpIntake {
@@ -408,6 +452,9 @@ pub(super) async fn drive_http(
             .is_some()
             .then(|| io.probe().ok())
             .flatten(),
+        team_socket: (request.method == RequestMethod::Post
+            && request.raw_path().starts_with("/api/team/"))
+        .then(|| io.clone()),
     };
     let drive = drive_connection(
         io.clone(),
@@ -605,6 +652,10 @@ async fn drive_connection(
     }));
     let business = Mutex::new(permit);
     let encoded_reply = Arc::new(OnceLock::new());
+    let team = http_context
+        .as_ref()
+        .and_then(|request| request.team_socket.as_ref())
+        .map(|socket| (socket, Arc::new(OnceLock::new())));
     let unbuffered_status = OnceLock::new();
     let raw_request = raw.request();
     let (transport_target, routing_uri) = if http_context.is_some() {
@@ -622,6 +673,7 @@ async fn drive_connection(
         let raw = raw.clone();
         let context = context.clone();
         let encoded_reply = &encoded_reply;
+        let team = team.as_ref();
         let unbuffered_status = &unbuffered_status;
         let business = &business;
         let inference = inference.as_ref();
@@ -630,6 +682,9 @@ async fn drive_connection(
             request.extensions_mut().insert(ConnectInfo(peer));
             request.extensions_mut().insert(raw.clone());
             request.extensions_mut().insert(context.clone());
+            if let Some((socket, _)) = team {
+                request.extensions_mut().insert((*socket).clone());
+            }
             if let Some(delegation) = admitted_callback {
                 request.extensions_mut().insert(delegation.clone());
             }
@@ -656,6 +711,11 @@ async fn drive_connection(
                 })
                 .await?;
             let flushed = response.extensions_mut().remove::<Flushed>();
+            if let Some((_, reply)) = team
+                && let Some(delivery) = response.extensions_mut().remove::<Arc<TeamDelivery>>()
+            {
+                let _ = reply.set(delivery);
+            }
             let local_upgrade = {
                 let mut upgrade = context.0.upgrade.lock().expect("upgrade registration");
                 if let Some(upgrade) = upgrade.as_mut() {
@@ -711,7 +771,7 @@ async fn drive_connection(
             .auto_date_header(false)
             .serve_connection(
                 TokioIo::new(head.replay(
-                    io,
+                    ReplyIo(io, team.as_ref().map(|(_, reply)| reply.clone())),
                     transport_target,
                     Arc::clone(&encoded_reply),
                     mode,
@@ -851,5 +911,32 @@ async fn drive_connection(
             ShutdownReason::Requested => ShutdownReason::ResponseWriteFailed,
             reason => reason,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    impl super::super::ServerHooks {
+        pub(crate) fn observe_team_reply(
+            &self,
+            path: &'static str,
+            marker: &'static [u8],
+            written: impl FnOnce() + Send + 'static,
+        ) {
+            use super::super::test_hooks::{RequestProbe, WriteProbe, WriteTrigger};
+            let (id, _) = tokio::sync::oneshot::channel();
+            let (reached, _) = tokio::sync::oneshot::channel();
+            let probe = RequestProbe {
+                path,
+                id,
+                write: Some(WriteProbe {
+                    trigger: WriteTrigger::observe_delivery(marker, false, written),
+                    reached: Some(reached),
+                    release: None,
+                }),
+            };
+            assert!(self.request.lock().unwrap().replace(probe).is_none());
+        }
     }
 }

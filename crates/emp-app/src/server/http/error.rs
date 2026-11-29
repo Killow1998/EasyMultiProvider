@@ -4,6 +4,7 @@ use crate::app::ServerState;
 use crate::http::response::{
     SECURITY_HEADERS, is_security_header, json_error_body, response_with_headers, status_text,
 };
+use crate::modules::team_client::TeamDelivery;
 use crate::server::http::body::BodyError;
 use crate::services::error_presentation::ErrorPresentation;
 use axum::{
@@ -35,6 +36,7 @@ pub(crate) struct HttpReply {
     content_type: Cow<'static, str>,
     body: Bytes,
     extra_headers: Vec<(Cow<'static, str>, Cow<'static, str>)>,
+    team_delivery: Option<Arc<TeamDelivery>>,
 }
 
 pub(crate) type JsonReply = HttpReply;
@@ -86,6 +88,7 @@ impl HttpReply {
             content_type: "application/json".into(),
             body: body.into(),
             extra_headers: Vec::new(),
+            team_delivery: None,
         }
     }
 
@@ -116,6 +119,11 @@ impl HttpReply {
         self
     }
 
+    pub(crate) fn with_team_delivery(mut self, delivery: Option<TeamDelivery>) -> Self {
+        self.team_delivery = delivery.map(Arc::new);
+        self
+    }
+
     pub(crate) fn into_http_response(self) -> Response {
         let mut builder = response_head(self.status, &self.content_type)
             .header("content-length", self.body.len())
@@ -130,6 +138,9 @@ impl HttpReply {
             if !is_security_header(&name) {
                 builder = builder.header(name.as_ref(), value.as_ref());
             }
+        }
+        if let Some(delivery) = self.team_delivery {
+            builder = builder.extension(delivery);
         }
         builder
             .body(Body::from(self.body))
