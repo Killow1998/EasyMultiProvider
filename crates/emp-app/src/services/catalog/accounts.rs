@@ -16,9 +16,7 @@ mod worker;
 
 pub(super) use pipeline::catalog_headers;
 pub(crate) use pipeline::retry_catalog_publication;
-use pipeline::{
-    FetchAndPersistOutcome, PersistError, RefreshSource, fetch_and_persist, publish_pending_catalog,
-};
+use pipeline::{FetchAndPersistOutcome, PersistError, RefreshSource, fetch_and_persist};
 use refresh_state::{CatalogRefreshState, CatalogTicket};
 pub(crate) use worker::run_refresh_worker;
 
@@ -56,15 +54,26 @@ pub(crate) struct BackendRoutes {
     pub(crate) catalog: Value,
     authorization: Option<String>,
     pub(crate) routes: crate::modules::catalog_hook::CatalogDelta,
+    retained: Option<Arc<Self>>,
 }
 
 impl CatalogState {
     pub(crate) fn backend_routes(&self) -> Option<Arc<BackendRoutes>> {
+        self.cached_view()?.published().cloned()
+    }
+
+    pub(crate) fn cached_view(&self) -> Option<Arc<BackendRoutes>> {
         self.routes.lock().ok()?.clone()
     }
 }
 
 impl BackendRoutes {
+    fn published(self: &Arc<Self>) -> Option<&Arc<Self>> {
+        self.retained
+            .as_ref()
+            .or((self.routes.outcome == CatalogOutcome::Complete(())).then_some(self))
+    }
+
     pub(crate) fn is_current(&self, state: &ServerState) -> bool {
         self.generation == state.backend.modules.registry.catalog_generation()
             && state.backend.configuration.read().is_ok_and(|config| {
@@ -82,11 +91,9 @@ impl BackendRoutes {
         config: &Arc<Value>,
         authorization: &Option<String>,
     ) -> bool {
-        Arc::ptr_eq(config, &self.config) && self.authorized(state, authorization)
-    }
-
-    fn authorized(&self, state: &ServerState, authorization: &Option<String>) -> bool {
-        !self.routes.expired(state) && self.authorization == *authorization
+        Arc::ptr_eq(config, &self.config)
+            && !self.routes.expired(state)
+            && self.authorization == *authorization
     }
 }
 
@@ -99,64 +106,73 @@ pub(crate) fn refresh_backend_routes(state: &ServerState) -> Option<Arc<BackendR
 
 pub(crate) fn effective_catalog(state: &ServerState) -> Result<Arc<BackendRoutes>, ()> {
     let registry = &state.backend.modules.registry;
-    let generation = registry.catalog_generation();
-    let previous = state.catalog.backend_routes();
+    let cached_routes = &state.catalog.routes;
     let policy = crate::modules::legacy_policy(state);
-    let authorization = policy.authorization_revision();
-    let config = state.backend.configuration.published()?;
-    if !registry.catalog_projection_current(generation)
-        && let Some(retained) = previous
-            .as_ref()
-            .filter(|routes| routes.matches(state, &config, &authorization))
-    {
-        return Ok(retained.clone());
-    }
-    let (catalog, routes) = server_catalog_with_routes(state, &config);
-    let mut built = BackendRoutes {
-        config,
-        generation,
-        catalog,
-        authorization,
-        routes,
-    };
-    let cache_routes = registry.has_inference_backends();
-    let current = state.backend.configuration.read()?;
-    registry
-        .probes
-        .publish(&state.catalog.routes, "catalog", |cached| {
-            let authorization = policy.authorization_revision();
-            let retained = cached
+    loop {
+        let generation = registry.catalog_generation();
+        let previous = state.catalog.cached_view();
+        let authorization = policy.authorization_revision();
+        let config = state.backend.configuration.published()?;
+        if !registry.catalog_projection_current(generation)
+            && let Some(view) = previous
                 .as_ref()
+                .filter(|view| view.matches(state, &config, &authorization))
+        {
+            return Ok(view.clone());
+        }
+        let (catalog, routes) = server_catalog_with_routes(state, &config);
+        let mut built = BackendRoutes {
+            config,
+            generation,
+            catalog,
+            authorization,
+            routes,
+            retained: None,
+        };
+        let cache_routes = registry.has_inference_backends();
+        let current = state.backend.configuration.read()?;
+        let view = registry.probes.publish(cached_routes, "catalog", |cached| {
+            let authorization = policy.authorization_revision();
+            if !built.matches(state, current.published(), &authorization) {
+                return None;
+            }
+            let published = cached.as_ref().and_then(BackendRoutes::published);
+            let retained = published
                 .filter(|routes| routes.matches(state, current.published(), &authorization));
-            let same_config = Arc::ptr_eq(current.published(), &built.config);
             if !registry.catalog_projection_current(generation) {
                 built.routes.outcome = CatalogOutcome::Unavailable;
-            } else if !same_config && built.routes.outcome == CatalogOutcome::Complete(()) {
-                built.routes.outcome = CatalogOutcome::Pending;
             }
-            let authorized = built.authorized(state, &authorization);
-            if authorized && built.routes.outcome == CatalogOutcome::Complete(()) {
+            if built.routes.outcome == CatalogOutcome::Complete(()) {
                 if let Some(published) = retained
                     && published.generation == generation
                     && previous
                         .as_ref()
+                        .and_then(BackendRoutes::published)
                         .is_none_or(|previous| !Arc::ptr_eq(previous, published))
                 {
-                    return Ok(published.clone());
+                    return Some(published.clone());
                 }
-                let built = Arc::new(built);
-                if cache_routes {
-                    *cached = Some(built.clone());
+            } else {
+                state.catalog.refresh.mark_catalog_publication_pending();
+                request_refresh(state, false);
+                if let Some(retained) = retained {
+                    built.catalog = retained.catalog.clone();
+                    built.routes = built
+                        .routes
+                        .retain_published(&retained.routes, &mut built.catalog);
                 }
-                return Ok(built);
+                built.retained = published.cloned();
             }
-            state.catalog.refresh.mark_catalog_publication_pending();
-            request_refresh(state, false);
-            retained
-                .cloned()
-                .or_else(|| authorized.then(|| Arc::new(built)))
-                .ok_or(())
-        })
+            let view = Arc::new(built);
+            if cache_routes || view.retained.is_some() {
+                *cached = Some(view.clone());
+            }
+            Some(view)
+        });
+        if let Some(view) = view {
+            return Ok(view);
+        }
+    }
 }
 
 pub(crate) fn request_refresh(state: &ServerState, force: bool) {
@@ -181,17 +197,15 @@ pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), (
     publish_catalog(state)?.complete().ok_or(())
 }
 
-pub(crate) fn publish_after_commit(
-    state: &ServerState,
-) -> Result<CatalogOutcome<(PathBuf, usize)>, ()> {
-    let published = publish_catalog(state);
-    if !matches!(published, Ok(CatalogOutcome::Complete(_))) {
+pub(crate) fn publish_after_commit(state: &ServerState) -> Result<Option<PathBuf>, ()> {
+    let published = publish_catalog(state).map(|outcome| outcome.complete().map(|(path, _)| path));
+    if !matches!(published, Ok(Some(_))) {
         request_refresh(state, false);
     }
     published
 }
 
-pub(crate) fn publish_catalog(state: &ServerState) -> Result<CatalogOutcome<(PathBuf, usize)>, ()> {
+fn publish_catalog(state: &ServerState) -> Result<CatalogOutcome<(PathBuf, usize)>, ()> {
     let publication = CatalogPublication::begin(state).ok_or(())?;
     if !publication.current() {
         return Ok(CatalogOutcome::Unavailable);
@@ -329,6 +343,7 @@ impl<'a> CatalogPublication<'a> {
                 authorization: self.authorization,
                 catalog,
                 routes,
+                retained: None,
             }));
         }
         slot.succeeded(expires_at);
@@ -448,10 +463,8 @@ pub(crate) fn refresh_subscription(
                 source.generation,
                 Instant::now(),
             );
-            receipt
-                .step("publish_catalog", || publish_pending_catalog(state))
-                .map_err(|_| CatalogRefreshError::Internal)?;
-            receipt.check("catalog_published", Some(true));
+            let published = receipt.step("publish_catalog", || publish_after_commit(state));
+            receipt.check("catalog_published", Some(matches!(published, Ok(Some(_)))));
             Ok(
                 json!({"models":emp_codex::management_views::subscription_model_options(&persisted, false)}),
             )

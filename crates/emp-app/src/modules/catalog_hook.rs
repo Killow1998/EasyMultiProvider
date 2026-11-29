@@ -18,6 +18,7 @@ pub(crate) struct CatalogDelta {
     pub(crate) expires_at: Option<i64>,
     pub(crate) outcome: CatalogOutcome,
     routes: BTreeMap<String, usize>,
+    unpublished: BTreeSet<String>,
     backends: BTreeMap<Arc<str>, (Arc<super::registry::ActiveModule>, Option<Value>)>,
 }
 
@@ -46,6 +47,38 @@ impl CatalogDelta {
     ) -> Option<(&super::registry::ActiveModule, Option<&Value>)> {
         let (module, settings) = self.backends.get(owner)?;
         Some((module, settings.as_ref()))
+    }
+
+    pub(crate) fn unpublished_backend(&self, name: &str) -> bool {
+        self.unpublished.contains(name)
+            || self.outcome != CatalogOutcome::Complete(())
+                && matches!(self.route(name), Some(entry) if entry.backend_route_id.is_some())
+    }
+
+    pub(crate) fn retain_published(self, published: &Self, catalog: &mut Value) -> Self {
+        let mut retained = published.clone();
+        let hidden = |entry: &CatalogAddition| {
+            self.hidden.contains(&entry.id)
+                || entry.source_ids.iter().any(|id| self.hidden.contains(id))
+        };
+        retained
+            .routes
+            .retain(|_, index| !hidden(&published.added[*index]));
+        catalog["models"]
+            .as_array_mut()
+            .expect("catalog models")
+            .retain(|model| {
+                model["slug"].as_str().is_none_or(|slug| {
+                    !self.hidden.contains(slug)
+                        && published.route(slug).is_none_or(|entry| !hidden(entry))
+                })
+            });
+        let mut unpublished = self.routes;
+        unpublished.retain(|name, index| {
+            self.added[*index].backend_route_id.is_some() && !retained.routes.contains_key(name)
+        });
+        retained.unpublished = unpublished.into_keys().collect();
+        retained
     }
 
     fn additions(&self) -> impl Iterator<Item = &CatalogAddition> {

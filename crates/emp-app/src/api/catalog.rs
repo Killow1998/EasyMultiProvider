@@ -69,6 +69,10 @@ pub(crate) fn models_request(
     let catalog = &snapshot.catalog;
     if let Some(raw_id) = request.raw_path().strip_prefix("/v1/models/") {
         let id = percent_decode(raw_id, false);
+        if snapshot.routes.unpublished_backend(&id) {
+            let (status, code, message) = crate::modules::backend::UNAVAILABLE;
+            return Ok(JsonReply::error(status, message, Some(code)));
+        }
         let ordinary = emp_state::config::resolve_client_model(config, &id);
         let canonical = ordinary.as_deref().or_else(|| snapshot.routes.resolve(&id));
         if let Some(canonical) = canonical

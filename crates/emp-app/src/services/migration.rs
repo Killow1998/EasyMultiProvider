@@ -1,5 +1,5 @@
 use crate::app::ServerState;
-use crate::services::catalog::{self, CatalogOutcome};
+use crate::services::catalog;
 use crate::services::observation::operation::{OperationObservation, observe};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -219,10 +219,7 @@ fn finish_import(
 ) -> Value {
     receipt.check("bundle_committed", Some(true));
     let published = receipt.step("publish_catalog", || catalog::publish_after_commit(state));
-    receipt.check(
-        "catalog_published",
-        Some(matches!(published, Ok(CatalogOutcome::Complete(_)))),
-    );
+    receipt.check("catalog_published", Some(matches!(published, Ok(Some(_)))));
     receipt.check("runtime_catalog_matches_target", None);
     let path = catalog::generated_catalog_path(state);
     let mut result = serde_json::json!({"status":"ok","accounts":summary.accounts,"providers":summary.providers,"models":summary.models,"catalog_path":path.to_string_lossy()});

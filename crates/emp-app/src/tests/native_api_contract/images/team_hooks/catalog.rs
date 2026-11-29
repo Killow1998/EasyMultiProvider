@@ -271,6 +271,60 @@ fn shared_catalog_server(available: bool, base_url: &str) -> (TempDir, ServerHan
     )
 }
 
+#[test]
+fn confirmed_team_hide_overlays_the_published_catalog() {
+    let (root, server) = shared_catalog_server(true, "http://127.0.0.1:1");
+    let hiding = Arc::new(AtomicBool::new(false));
+    let hide = hiding.clone();
+    let team = catalog_contract(&server, root.path(), json!("host_reply"), move |_| {
+        let hidden = hide.load(Ordering::Acquire).then_some(SHARED_MODEL);
+        Ok(claim(
+            json!({"hide":hidden.into_iter().collect::<Vec<_>>(),"add":[]}),
+        ))
+    });
+    let invalid = hiding.clone();
+    let broken = install_contract(
+        &server,
+        root.path(),
+        "catalog-fixture",
+        1,
+        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+        json!({(HookPhase::ProjectCatalog.method()):"host_reply"}),
+        move |_| {
+            Ok(if invalid.load(Ordering::Acquire) {
+                json!({"status":"invalid"})
+            } else {
+                json!({"status":"declined"})
+            })
+        },
+    );
+
+    published_catalog(&server);
+    let (before, old_etag) = client(&server, "0.168.0");
+    assert!(contains(&before["models"], "slug", SHARED_MODEL));
+    let path = format!("/v1/models/{SHARED_MODEL}");
+    let auth = session_header(&server);
+    assert!(request(&server, &path, &[&auth]).starts_with("HTTP/1.1 200"));
+
+    hiding.store(true, Ordering::Release);
+    let (after, etag) = client(&server, "0.168.0");
+    assert!(!contains(&after["models"], "slug", SHARED_MODEL), "{after}");
+    assert!(!contains(
+        &plain_catalog(&server)["data"],
+        "id",
+        SHARED_MODEL
+    ));
+    assert!(request(&server, &path, &[&auth]).starts_with("HTTP/1.1 404"));
+    assert_ne!(old_etag, etag);
+    assert_eq!(emp_state::catalog_etag(&after).unwrap(), etag);
+    assert_eq!(
+        crate::services::catalog::response_catalog_etag(&server.state),
+        Some(etag)
+    );
+    server.shutdown().unwrap();
+    drop((team, broken));
+}
+
 fn published_catalog(server: &ServerHandle) -> Value {
     let (path, _) = crate::services::catalog::refresh_catalog(&server.state).unwrap();
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
@@ -1317,22 +1371,25 @@ fn aggregate_catalog_reread_uses_the_captured_team_and_parent_deadline() {
     let config = state.backend.configuration.snapshot().unwrap();
     let body = json!({"model":group,"input":"fixture"});
     let headers = BTreeMap::from([("session-id".into(), "captured-aggregate-catalog".into())]);
-    let started = std::time::Instant::now();
+    let deadline = std::time::Instant::now() + HookPhase::ProjectAccounts.local_budget() / 5;
     let route = policy
         .select_source(
             &config,
             body.as_object().unwrap(),
             crate::modules::AccessContext::new(&headers, None)
                 .with_hooks(&hooks)
-                .with_deadline(Some(
-                    started + HookPhase::ProjectAccounts.local_budget() / 5,
-                )),
+                .with_deadline(Some(deadline)),
             None,
         )
         .unwrap()
         .unwrap();
     assert_eq!(route.provider_id, "provider");
-    assert!(started.elapsed() < HookPhase::ProjectAccounts.local_budget());
+    let finished = std::time::Instant::now();
+    let late_by = finished.saturating_duration_since(deadline);
+    assert!(
+        late_by.as_millis() < SCHEDULING_MARGIN_MS,
+        "{late_by:?} past the parent deadline"
+    );
     assert_eq!(
         projections
             .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
@@ -1415,6 +1472,131 @@ done"#
         .unwrap();
     assert_eq!(profile["joined"], true);
     assert_eq!(std::fs::read(path).unwrap(), br#"{"unpublished":true}"#);
+    server.shutdown().unwrap();
+    drop(contributor);
+}
+
+#[test]
+fn subscription_refresh_returns_saved_models_while_publication_retries() {
+    use crate::services::catalog;
+    use std::io::Write as _;
+    let mut body = Some(br#"{"models":[{"slug":"fixture-refreshed","display_name":"Fixture"}]}"#);
+    let upstream = OneShotUpstream::serve(2, move |stream| {
+        if let Some(body) = body.take() {
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+    let executable_dir = emp_test_support::fixture_dir().unwrap();
+    let executable = executable_dir.path().join("fake-codex");
+    emp_test_support::write_executable(&executable, "#!/bin/sh\nprintf 'codex-cli 0.150.0\\n'\n");
+    let (root, server) = image_server_with(
+        &upstream.base_url(),
+        executable.to_str().unwrap(),
+        |root, config| {
+            std::fs::remove_file(root.join("codex/auth.json")).unwrap();
+            config["accounts"].as_array_mut().unwrap().truncate(1);
+        },
+    );
+    let path = catalog::generated_catalog_path(&server.state);
+    let before = published_catalog(&server);
+    let (entered, blocked) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = std::sync::Mutex::new(Some(resume));
+    let budget = test_timeout(Duration::from_secs(5));
+    let product_wait = HookPhase::ProjectCatalog.local_budget();
+    let contributor = install_contract(
+        &server,
+        root.path(),
+        "catalog-fixture",
+        1,
+        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+        json!({(HookPhase::ProjectCatalog.method()):"host_reply"}),
+        move |event| {
+            if event["method"] == HookPhase::ProjectCatalog.method()
+                && let Some(resume) = resume.lock().unwrap().take()
+            {
+                entered.send(()).unwrap();
+                let deadline =
+                    Deadline::starting_at(std::time::Instant::now() + product_wait, budget);
+                resume.recv_timeout(deadline.remaining()).unwrap();
+            }
+            Ok(json!({"status":"declined"}))
+        },
+    );
+    let address = server.local_addr();
+    let wire = crate::server::http::tests::json_request(
+        address.port(),
+        "/api/accounts/selected/models/refresh",
+        &[&session_header(&server)],
+        b"{}",
+    );
+    let deadline = Deadline::starting_at(std::time::Instant::now() + product_wait, budget);
+    let mut socket = deadline.io(deadline.connect(address).unwrap());
+    socket.write_all(&wire).unwrap();
+    blocked.recv_timeout(budget.duration()).unwrap();
+    let reply = crate::tests::complete_response_from(&mut socket, &deadline);
+    release.send(()).unwrap();
+    assert!(
+        reply.starts_with("HTTP/1.1 200") && reply.contains("fixture-refreshed"),
+        "{reply}"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
+        before
+    );
+    let (_, headers, _) = upstream.observed();
+    assert_eq!(headers["authorization"], "Bearer selected-fixture");
+    let events =
+        crate::tests::internal_events_contract::flushed_journal(root.path(), &server.state);
+    assert!(
+        events.iter().any(|event| {
+            event["event"] == "operation_finished"
+                && event["fields"]["operation"] == "subscription_catalog_refresh"
+                && event["fields"]["checks"]["account_catalog_persisted"] == true
+                && event["fields"]["checks"]["catalog_published"] == false
+        }),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event["event"] == "module_hook_failed"
+                && event["fields"]["module_id"] == "catalog-fixture"
+                && event["fields"]["reason"] == "Timeout"
+        }),
+        "{events:?}"
+    );
+
+    let state = server.state.clone();
+    let worker_state = state.clone();
+    let worker = Observation::spawn(move |probe| {
+        let request = probe.next_request().unwrap();
+        *worker_state
+            .lifecycle
+            .test_hooks
+            .before_catalog_wait
+            .lock()
+            .unwrap() = Some(Box::new(move || request.complete(())));
+        catalog::run_refresh_worker(&worker_state);
+    });
+    let idle = worker.begin(
+        Deadline::after(test_timeout(Duration::from_secs(5))),
+        "subscription publication",
+    );
+    let result = idle.wait();
+    state.request_shutdown();
+    catalog::stop_refresh_worker(&state);
+    drop(worker);
+    result.unwrap();
+    assert!(
+        std::fs::read_to_string(path)
+            .unwrap()
+            .contains("Selected/fixture-refreshed")
+    );
+    assert!(
+        upstream.observed.try_recv().is_err(),
+        "the worker fetched a fresh account again"
+    );
     server.shutdown().unwrap();
     drop(contributor);
 }
@@ -1693,6 +1875,76 @@ fn expiry_server(
     );
     let aero = review_aero(&server, root.path());
     (root, server, (team, aggregate, aero))
+}
+
+#[cfg(unix)]
+#[test]
+fn expiry_during_an_incomplete_projection_keeps_catalog_and_routes_in_agreement() {
+    let arm = Arc::new(AtomicBool::new(false));
+    let (root, server, modules) = expiry_server(arm.clone(), |_| {});
+    let state = &server.state;
+    let (_, old_etag) = client(&server, "0.168.0");
+    published_catalog(&server);
+    let broken = install_contract(
+        &server,
+        root.path(),
+        "catalog-fixture",
+        1,
+        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+        json!({(HookPhase::ProjectCatalog.method()):{"status":"invalid"}}),
+        |_| Ok(Value::Null),
+    );
+    let expire_on_projection = || {
+        *state.lifecycle.test_hooks.catalog_clock.lock().unwrap() = Some((EXPIRY - 1) as f64);
+        arm.store(true, Ordering::Release);
+        state.backend.modules.registry.invalidate_catalog();
+    };
+
+    expire_on_projection();
+    let (catalog, etag) = client(&server, "0.168.0");
+    assert!(!arm.load(Ordering::Acquire));
+    assert_ne!(old_etag, etag);
+    for id in [SHARED_MODEL, EXPIRY_GROUP, REVIEW_PAIR] {
+        assert!(!contains(&catalog["models"], "slug", id), "{catalog}");
+    }
+    let session = session_header(&server);
+    let detail = request(&server, "/v1/models/gpt-6.1-sol", &[&session]);
+    assert!(detail.starts_with("HTTP/1.1 200"), "{detail}");
+
+    let turn =
+        json!({"type":"response.create","model":REVIEW_HISTORY,"input":"fixture","stream":true});
+    expire_on_projection();
+    let reply = post(
+        &server,
+        "/v1/responses",
+        turn.to_string().as_bytes(),
+        &[&session],
+    );
+    assert!(!arm.load(Ordering::Acquire));
+    assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+    let code = parsed_body(&reply)["error"]["code"].clone();
+    assert_eq!(code, "aero_runtime_unavailable");
+
+    let mut socket = emp_test_support::websocket::ClientWebSocket::connect(
+        &format!("ws://{}/v1/responses", server.local_addr()),
+        &BTreeMap::from([
+            ("x-emp-session".into(), server.session_token()),
+            ("originator".into(), "codex".into()),
+        ]),
+        test_timeout(Duration::from_secs(5)).duration(),
+    )
+    .unwrap();
+    expire_on_projection();
+    socket.send_json(&turn).unwrap();
+    let metadata = socket.receive_json().unwrap().unwrap();
+    let reply = socket.receive_json().unwrap().unwrap();
+    assert!(!arm.load(Ordering::Acquire));
+    assert_eq!(metadata["headers"]["x-models-etag"], etag, "{metadata}");
+    assert_eq!(reply["status"], 503, "{reply}");
+    assert_eq!(reply["error"]["code"], code, "{reply}");
+    drop(socket);
+    server.shutdown().unwrap();
+    drop((modules, broken));
 }
 
 #[cfg(unix)]

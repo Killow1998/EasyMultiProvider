@@ -359,23 +359,23 @@ pub(super) fn publish_pending_catalog(state: &ServerState) -> Result<(), ()> {
     if !state.catalog.refresh.catalog_publication_pending() && path.is_file() {
         return Ok(());
     }
-    publish_and_report(state)
+    report_publication(state, super::refresh_catalog(state))
 }
 
-/// Publish the catalog again (refresh_catalog compares it with the file on disk) and journal
-/// the outcome.
 pub(crate) fn retry_catalog_publication(state: &ServerState) -> Result<(), ()> {
-    publish_and_report(state)
+    report_publication(
+        state,
+        super::publish_after_commit(state).and_then(|path| path.ok_or(())),
+    )
 }
 
-fn publish_and_report(state: &ServerState) -> Result<(), ()> {
-    let result = super::refresh_catalog(state).map(|_| ());
+fn report_publication<T>(state: &ServerState, result: Result<T, ()>) -> Result<(), ()> {
     state.backend.diagnostics.journal.event(
         if result.is_ok() { "info" } else { "warning" },
         "catalog_publication",
         &serde_json::json!({"success":result.is_ok()}),
     );
-    result
+    result.map(|_| ())
 }
 
 #[cfg(test)]

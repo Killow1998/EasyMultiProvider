@@ -43,7 +43,11 @@ pub(crate) fn lookup_backend<'a>(
         .route(model)
         .and_then(|route| Some((route, route.backend_route_id.as_deref()?)))
     else {
-        return CatalogOutcome::Complete(None);
+        return if routes.unpublished_backend(model) {
+            CatalogOutcome::Pending
+        } else {
+            CatalogOutcome::Complete(None)
+        };
     };
     let registry = &state.backend.modules.registry;
     let active = registry.get(&route.owner);
@@ -87,16 +91,16 @@ pub(crate) fn relay_http<'a>(
     compact: bool,
 ) -> Option<InferenceOutcome> {
     let model = body["model"].as_str()?;
-    let previous = state.catalog.backend_routes();
+    let previous = state.catalog.cached_view();
     if !state.backend.modules.registry.has_inference_backends()
-        && previous
-            .as_ref()
-            .is_none_or(|snapshot| snapshot.routes.route(model).is_none())
+        && previous.as_ref().is_none_or(|snapshot| {
+            snapshot.routes.route(model).is_none() && !snapshot.routes.unpublished_backend(model)
+        })
     {
         return None;
     }
     let snapshot = previous
-        .filter(|routes| routes.is_current(state))
+        .filter(|view| view.is_current(state))
         .or_else(|| effective_catalog(state).ok())?;
     let target = match lookup_backend(state, &snapshot, model, compact) {
         CatalogOutcome::Complete(target) => target?,

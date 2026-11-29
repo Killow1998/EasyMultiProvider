@@ -47,13 +47,14 @@ pub(crate) fn after_commit(
             None
         }
         CommittedChange::ContextPreference(receipt) => {
-            let published = receipt.step("publish_catalog", || catalog::publish_catalog(state));
+            let published =
+                receipt.step("publish_catalog", || catalog::publish_after_commit(state));
             catalog::request_refresh(state, false);
             receipt.fact("subscription_refresh", "requested");
-            let published = published?.complete();
+            let published = published?;
             receipt.check("catalog_published", Some(published.is_some()));
             receipt.check("runtime_catalog_matches_target", None);
-            published.map(|(path, _)| path)
+            published
         }
         CommittedChange::AccountSource(id) => {
             catalog::account_source_changed(state, id);
@@ -62,14 +63,9 @@ pub(crate) fn after_commit(
         CommittedChange::Team => {
             state.backend.modules.registry.invalidate_catalog();
             catalog::publish_after_commit(state)?
-                .complete()
-                .map(|(path, _)| path)
         }
         CommittedChange::Module(Module::Aggregate | Module::Team | Module::Aero) => {
-            catalog::publish_after_commit(state)
-                .ok()
-                .and_then(catalog::CatalogOutcome::complete)
-                .map(|(path, _)| path)
+            catalog::publish_after_commit(state).unwrap_or_default()
         }
         CommittedChange::Module(_) => {
             catalog::refresh_backend_routes(state);

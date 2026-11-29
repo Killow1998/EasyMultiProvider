@@ -151,15 +151,7 @@ pub(super) fn check_source(path: &str, source: &str, errors: &mut Vec<String>) -
         Ok(file) => {
             let mut rules = SourceRules { path, errors };
             if path == "crates/emp-app/src/modules/registry.rs" {
-                for item in &file.items {
-                    if let syn::Item::Mod(module) = item {
-                        rules.report(
-                            "[module-lifecycle-entry]",
-                            module.ident.span(),
-                            "将业务模组声明在注册表外，通过状态机入口更新槽位",
-                        );
-                    }
-                }
+                rules.visit_file(&file);
             }
             rules.check_tokens(file.into_token_stream());
             true
@@ -174,6 +166,17 @@ pub(super) fn check_source(path: &str, source: &str, errors: &mut Vec<String>) -
 struct SourceRules<'a> {
     path: &'a str,
     errors: &'a mut Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for SourceRules<'_> {
+    fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
+        self.report(
+            "[module-lifecycle-entry]",
+            module.ident.span(),
+            "将业务模组声明在注册表外，通过状态机入口更新槽位",
+        );
+        syn::visit::visit_item_mod(self, module);
+    }
 }
 
 impl SourceRules<'_> {
@@ -395,10 +398,16 @@ mod tests {
         let registry = "crates/emp-app/src/modules/registry.rs";
         assert!(check_source(registry, write, &mut errors));
         assert!(errors.is_empty(), "{errors:?}");
-        let source = format!("mod panel_ui {{\n{write}\n}}");
+        let source =
+            format!("mod panel_ui {{\n{write}\n}}\nfn outer() {{\nmod nested {{\n{write}\n}}\n}}");
         assert!(check_source(registry, &source, &mut errors));
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].starts_with(&format!("[module-lifecycle-entry] {registry}:1:")));
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        for (error, line) in errors.iter().zip([1, 5]) {
+            assert!(
+                error.starts_with(&format!("[module-lifecycle-entry] {registry}:{line}:")),
+                "{error}"
+            );
+        }
     }
 
     fn diagnostics(root: &Path, crate_dir: &Path, entry: &Path, tracked: &[&str]) -> Vec<String> {

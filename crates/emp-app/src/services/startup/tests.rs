@@ -151,3 +151,78 @@ fn loopback_upgrade_preserves_foreign_listener_and_external_edits() {
         assert_eq!(std::fs::read(codex.join("config.toml")).unwrap(), before);
     }
 }
+
+#[test]
+fn startup_recovers_missing_local_auth_with_the_managed_image_mcp() {
+    startup_recovers_managed_image_mcp(false);
+}
+
+#[test]
+fn startup_upgrades_legacy_local_auth_with_the_managed_image_mcp() {
+    startup_recovers_managed_image_mcp(true);
+}
+
+fn startup_recovers_managed_image_mcp(legacy: bool) {
+    use emp_codex::configuration::{IMAGE_MCP_FIELD, ImageMcpConfig, local_auth};
+    let directory = emp_test_support::fixture_dir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let config = root.join("config.json");
+    std::fs::write(&config, br#"{"auto_enable_on_start":false}"#).unwrap();
+    let codex = root.join("codex");
+    std::fs::create_dir(&codex).unwrap();
+    let auth = codex.join("auth.json");
+    let server = ServerHandle::start_with_config_options(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        0,
+        &config,
+        "missing-test-codex",
+        auth.clone(),
+    )
+    .unwrap();
+    let state = &server.state;
+    let manager = &state.backend.integration.manager;
+    let catalog = generated_catalog_path(state);
+    let images = ImageMcpConfig {
+        command: std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        key_file: root
+            .join("state/gateway-key")
+            .to_string_lossy()
+            .into_owned(),
+    };
+    assert!(
+        manager
+            .enable_with_options(&state.base_url, catalog.to_str(), true, None, Some(&images),)
+            .unwrap()
+            .ok()
+    );
+    let expected_mcp = manager.status().unwrap().fields[IMAGE_MCP_FIELD].clone();
+    if legacy {
+        emp_state::atomic_write_private_state(
+            &auth,
+            &serde_json::to_vec(&serde_json::json!({
+                "OPENAI_API_KEY":state.backend.gateway_key,"emp_local_connection":true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    } else {
+        assert!(local_auth::read(&auth).unwrap().is_none());
+    }
+
+    reconcile(state).unwrap();
+    let restored = local_auth::read(&auth).unwrap().unwrap();
+    assert!(local_auth::is_local(&restored));
+    assert_eq!(restored["auth_mode"], "apikey");
+    assert_eq!(restored["OPENAI_API_KEY"], state.backend.gateway_key);
+    let status = manager.status().unwrap();
+    assert_eq!(status.state, "active");
+    assert_eq!(status.fields[IMAGE_MCP_FIELD], expected_mcp);
+    assert_eq!(
+        status.fields["model_catalog_json"].value.as_deref(),
+        catalog.to_str()
+    );
+    server.shutdown().unwrap();
+}

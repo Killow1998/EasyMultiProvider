@@ -6,6 +6,7 @@ mod catalog;
 mod completion;
 mod settings;
 
+const SCHEDULING_MARGIN_MS: u128 = 1_000;
 const SHARED: &str = "team-1234567890abcdef1234567890abcdef";
 
 struct Case {
@@ -259,7 +260,6 @@ fn account_projection_obeys_the_parent_deadline() {
         },
     );
     let state = &server.state;
-    let started = std::time::Instant::now();
     let deadline = std::time::Instant::now() + HookPhase::ProjectAccounts.local_budget() / 5;
     let policy = crate::modules::legacy_policy(state);
     let hooks = policy.call_hooks(None, None);
@@ -271,7 +271,7 @@ fn account_projection_obeys_the_parent_deadline() {
                 .with_deadline(Some(deadline)),
         ),
     );
-    let elapsed = started.elapsed();
+    let finished = std::time::Instant::now();
     let budget = test_timeout(Duration::from_secs(5)).duration();
     assert_eq!(
         events.recv_timeout(budget).unwrap()["method"],
@@ -291,9 +291,10 @@ fn account_projection_obeys_the_parent_deadline() {
             .status,
         504
     );
+    let late_by = finished.saturating_duration_since(deadline);
     assert!(
-        elapsed < HookPhase::ProjectAccounts.local_budget(),
-        "{elapsed:?}"
+        late_by.as_millis() < SCHEDULING_MARGIN_MS,
+        "{late_by:?} past the parent deadline"
     );
     server.shutdown().unwrap();
     drop(team);

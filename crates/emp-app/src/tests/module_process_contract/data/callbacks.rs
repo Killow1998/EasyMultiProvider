@@ -884,35 +884,99 @@ fn cold_incomplete_catalog_returns_unavailable_for_a_declared_backend() {
 }
 
 #[test]
+fn incomplete_catalog_with_a_published_index_knows_the_new_backend() {
+    run(2, async |server, root, _, auth, _| {
+        use crate::tests::native_api_contract::images::team_hooks::install_contract;
+        let state = server.state.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::services::catalog::refresh_catalog(&state).unwrap()
+        })
+        .await
+        .unwrap();
+        let previous = server.state.catalog.backend_routes().unwrap();
+        assert!(
+            previous.catalog["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|model| model["slug"] != "fixture/inference")
+        );
+        let broken = std::thread::scope(|thread| {
+            thread.spawn(|| install_contract(
+                server, root, "catalog-fixture", 1,
+                json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+                json!({(emp_modules::manifest::HookPhase::ProjectCatalog.method()):{"status":"invalid"}}),
+                |_| Ok(Value::Null),
+            )).join().unwrap()
+        });
+        let (process, _, _) = start_inference(server, root, false).await;
+        let address = server.local_addr();
+        let wire = json_request(
+            address.port(),
+            RESPONSES,
+            &[auth],
+            br#"{"model":"fixture/inference","input":"fixture","stream":true}"#,
+        );
+        let reply = assert_wire(address, &wire, false, 503).await;
+        assert_eq!(
+            json_body(&reply)["error"]["code"],
+            "aero_runtime_unavailable"
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &previous,
+            &server.state.catalog.backend_routes().unwrap()
+        ));
+
+        let detail = request(
+            address.port(),
+            "GET",
+            "/v1/models/fixture/inference",
+            &[auth],
+            b"",
+        );
+        let metadata = assert_wire(address, &detail, false, 503).await;
+        assert_eq!(
+            json_body(&metadata)["error"]["code"],
+            "aero_runtime_unavailable"
+        );
+
+        settled(server).await;
+        let session = server.session_token();
+        tokio::task::spawn_blocking(move || {
+            let mut socket = emp_test_support::websocket::ClientWebSocket::connect(
+                &format!("ws://{address}{RESPONSES}"),
+                &std::collections::BTreeMap::from([
+                    ("x-emp-session".into(), session),
+                    ("originator".into(), "codex".into()),
+                ]),
+                budget(),
+            ).unwrap();
+            socket.send_json(&json!({"type":"response.create","model":"fixture/inference","input":"fixture"})).unwrap();
+            let metadata = socket.receive_json().unwrap().unwrap();
+            assert_eq!(metadata["headers"]["x-models-etag"].as_str(), previous.etag().as_deref());
+            let response = socket.receive_json().unwrap().unwrap();
+            assert_eq!(response["status"], 503, "{response}");
+            assert_eq!(response["error"]["code"], "aero_runtime_unavailable", "{response}");
+        }).await.unwrap();
+        process.stop().await.unwrap();
+        drop(broken);
+    });
+}
+
+#[test]
 fn stale_api3_catalog_does_not_block_an_available_api2_aero_callback() {
-    let aero = crate::tests::module_process_contract::registry::AERO_MODULE;
+    use crate::tests::module_process_contract::registry::{
+        install_api2_aero_fixture, stage_api3_aero_fixture,
+    };
     run_with(
         2,
         false,
         |root, _| {
-            crate::server::http::tests::install_worker_fixture(
-                root.path(),
-                aero,
-                "fixture",
-                "while read -r line; do :; done",
-            );
+            install_api2_aero_fixture(root.path());
             None
         },
         async |server, root, _, auth, _| {
-            let registry = &server.state.backend.modules.registry;
-            let v2 = registry
-                .running(aero)
-                .runtime
-                .unwrap()
-                .v2()
-                .unwrap()
-                .clone();
-            registry.installs().remove(&aero);
-            let paused_v2 = {
-                let claim = registry.claim(aero.id()).unwrap();
-                claim.select_protocol(crate::modules::registry::Protocol::V3);
-                claim.pause().unwrap()
-            };
+            let restore_aero = stage_api3_aero_fixture(server);
             let (mut command, _) = super::fixture_with_sideband("data").await;
             command
                 .env(CATALOG_CALLS, root.join("catalog-calls"))
@@ -928,12 +992,7 @@ fn stale_api3_catalog_does_not_block_an_available_api2_aero_callback() {
                 previous.routes.resolve("aero/fixture"),
                 Some("aero/fixture")
             );
-            {
-                let claim = registry.claim(aero.id()).unwrap();
-                claim.select_protocol(crate::modules::registry::Protocol::V2);
-                claim.configure_v2(Some(v2), None);
-            }
-            drop(paused_v2);
+            restore_aero();
             let broken = std::thread::scope(|thread| {
                 thread.spawn(|| {
                 use crate::tests::native_api_contract::images::team_hooks::install_contract;

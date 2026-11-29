@@ -23,7 +23,40 @@ use std::{io::Write, path::Path, sync::Mutex, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
-pub(super) const AERO_MODULE: emp_modules::Module = emp_modules::Module::Aero;
+const AERO_MODULE: emp_modules::Module = emp_modules::Module::Aero;
+pub(super) fn install_api2_aero_fixture(root: &Path) {
+    install_worker_fixture(
+        root,
+        AERO_MODULE,
+        "fixture",
+        "while read -r line; do :; done",
+    );
+}
+
+pub(super) fn stage_api3_aero_fixture(server: &ServerHandle) -> impl FnOnce() + '_ {
+    use crate::modules::registry::Protocol;
+    let registry = &server.state.backend.modules.registry;
+    let v2 = registry
+        .running(AERO_MODULE)
+        .runtime
+        .unwrap()
+        .v2()
+        .unwrap()
+        .clone();
+    registry.installs().remove(&AERO_MODULE);
+    let drain = {
+        let claim = registry.claim(AERO_MODULE.id()).unwrap();
+        claim.select_protocol(Protocol::V3);
+        claim.pause().unwrap()
+    };
+    move || {
+        let claim = registry.claim(AERO_MODULE.id()).unwrap();
+        claim.select_protocol(Protocol::V2);
+        claim.configure_v2(Some(v2), None);
+        drop(drain);
+    }
+}
+
 const TEAM_MODULE: emp_modules::Module = emp_modules::Module::Team;
 
 pub(super) mod team_client;

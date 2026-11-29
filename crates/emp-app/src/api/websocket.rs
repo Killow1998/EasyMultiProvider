@@ -6,7 +6,7 @@ use crate::http::request::Request;
 use crate::modules::backend;
 use crate::proxy::workflow::{self, ContextPreparation, PrepareFailure};
 use crate::server::http::error::HttpReply;
-use crate::services::catalog::effective_catalog;
+use crate::services::catalog::{CatalogOutcome, effective_catalog};
 use crate::services::history::DestinationPrepareError;
 use crate::services::observation::request::{Phase, RequestObservation};
 use crate::services::request_preparation::{
@@ -383,21 +383,22 @@ async fn responses_turns(
             .as_object_mut()
             .expect("WebSocket object")
             .remove("_aero_visible_input");
-        let snapshot = block_in_place(|| effective_catalog(state)).ok();
-        let etag = snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.etag())
-            .unwrap_or_default();
-        if websocket.send_json(&serde_json::json!({"type":"codex.response.metadata","headers":{"x-models-etag":etag}})).await.is_err(){return;}
+        let snapshot = block_in_place(|| effective_catalog(state));
+        if let Some(etag) = snapshot.as_ref().ok().and_then(|snapshot| snapshot.etag())
+            && websocket.send_json(&serde_json::json!({"type":"codex.response.metadata","headers":{"x-models-etag":etag}})).await.is_err()
+        {
+            return;
+        }
         websocket.observation.phase(Phase::ResolveRoute);
-        let target = match (snapshot.as_deref(), request_body["model"].as_str()) {
-            (Some(snapshot), Some(model)) => {
+        let target = match (&snapshot, request_body["model"].as_str()) {
+            (Ok(snapshot), Some(model)) => {
                 block_in_place(|| backend::lookup_backend(state, snapshot, model, false))
             }
-            _ => crate::services::catalog::CatalogOutcome::Complete(None),
+            (Ok(_), None) => CatalogOutcome::Complete(None),
+            (Err(_), _) => CatalogOutcome::Unavailable,
         };
         let backend = match target {
-            crate::services::catalog::CatalogOutcome::Complete(target) => target,
+            CatalogOutcome::Complete(target) => target,
             _ => {
                 let (status, code, message) = backend::UNAVAILABLE;
                 if websocket
