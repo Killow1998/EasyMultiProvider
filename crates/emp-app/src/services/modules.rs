@@ -613,12 +613,13 @@ impl Probe<'_> {
         let result = if startup.is_none() && updated != self.original {
             self.activate(updated, publish)
         } else {
-            publish().map(|()| {
-                if updated != self.original {
-                    let mut saved = modules.registry.installs();
-                    *saved = self.merge(&saved, updated);
-                }
-            })
+            let published = publish();
+            let installed = matches!(published, Ok(()) | Err(StartError::PrivateState(_)));
+            if installed && updated != self.original {
+                let mut saved = modules.registry.installs();
+                *saved = self.merge(&saved, updated);
+            }
+            published
         };
         if result.is_err()
             && let Some((artifact, exited)) = retired
