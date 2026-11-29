@@ -42,6 +42,8 @@ async fn start(
     });
     if id == "team" {
         manifest["capabilities"] = json!({"lifecycle":1,"team_operations":2,"team_notice":1});
+    } else if id == "aero" {
+        manifest["capabilities"] = json!({"lifecycle":1,"aero_catalog":1,"aero_history":1});
     } else {
         manifest["capabilities"] = json!({"lifecycle":1});
     }

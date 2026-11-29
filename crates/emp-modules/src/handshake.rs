@@ -16,12 +16,24 @@ pub const TEAM_NOTICE: &str = "team_notice";
 pub const DIAGNOSTICS: &str = "diagnostics";
 pub const STATE_CHECK: &str = "state_check";
 
-fn required_capabilities(id: &str) -> &'static [(&'static str, u16)] {
+pub type Capabilities = BTreeMap<String, u16>;
+
+pub fn required_capabilities(id: &str) -> &'static [(&'static str, u16)] {
     match id {
         "team" => &[(LIFECYCLE, 1), (TEAM_OPERATIONS, 2), (TEAM_NOTICE, 1)],
-        "gateway" | "decision" | "aggregate" | AERO_ID => &[(LIFECYCLE, 1)],
+        AERO_ID => &[(LIFECYCLE, 1), ("aero_catalog", 1), ("aero_history", 1)],
+        "gateway" | "decision" | "aggregate" => &[(LIFECYCLE, 1)],
         _ => &[],
     }
+}
+
+pub fn check_required_capabilities(id: &str, capabilities: &Capabilities) -> Result<(), String> {
+    for &(name, version) in required_capabilities(id) {
+        if capabilities.get(name) != Some(&version) {
+            return Err(format!("module {id} requires {name}={version}"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -58,13 +70,24 @@ impl Initialized {
     pub fn from_runtime_probe(
         value: Value,
     ) -> Result<(Self, RuntimeCapabilities), serde_json::Error> {
+        let (initialized, capabilities) = Self::from_probe(value)?;
+        Ok((
+            initialized,
+            RuntimeCapabilities {
+                diagnostics: capabilities.get(DIAGNOSTICS) == Some(&1),
+                state_check: capabilities.get(STATE_CHECK) == Some(&1),
+            },
+        ))
+    }
+
+    pub fn from_probe(value: Value) -> Result<(Self, Capabilities), serde_json::Error> {
         Self::decode(value, true)
     }
 
     fn decode<'de, D: Deserializer<'de>>(
         deserializer: D,
         runtime_probe: bool,
-    ) -> Result<(Self, RuntimeCapabilities), D::Error> {
+    ) -> Result<(Self, Capabilities), D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
@@ -78,7 +101,7 @@ impl Initialized {
             mut manifest,
             data_port,
         } = Fields::deserialize(Value::Object(fields)).map_err(de::Error::custom)?;
-        let capabilities: BTreeMap<String, u16> = manifest
+        let capabilities: Capabilities = manifest
             .as_object_mut()
             .and_then(|manifest| manifest.remove("capabilities"))
             .map(serde_json::from_value)
@@ -86,28 +109,15 @@ impl Initialized {
             .map_err(de::Error::custom)?
             .unwrap_or_default();
         let manifest = ModuleManifest::from_value(manifest).map_err(de::Error::custom)?;
-        let required = if runtime_probe || manifest.id == "team" {
-            required_capabilities(&manifest.id)
-        } else {
-            &[]
-        };
-        for &(name, version) in required {
-            if capabilities.get(name) != Some(&version) {
-                return Err(de::Error::custom(format!(
-                    "module {} requires {name}={version}",
-                    manifest.id
-                )));
-            }
+        if runtime_probe || manifest.id == "team" {
+            check_required_capabilities(&manifest.id, &capabilities).map_err(de::Error::custom)?;
         }
         Ok((
             Self {
                 manifest,
                 data_port,
             },
-            RuntimeCapabilities {
-                diagnostics: capabilities.get(DIAGNOSTICS) == Some(&1),
-                state_check: capabilities.get(STATE_CHECK) == Some(&1),
-            },
+            capabilities,
         ))
     }
 }

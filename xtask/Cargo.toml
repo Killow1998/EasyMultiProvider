@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 base64 = "0.22"
+emp-files = { path = "../crates/emp-files" }
 emp-modules = { path = "../crates/emp-modules" }
 emp-process = { path = "../crates/emp-process" }
 emp-updater = { path = "../crates/emp-updater" }

@@ -1,11 +1,13 @@
 use super::*;
 use emp_updater::release::module_version;
+use quote::ToTokens as _;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 const AERO_BUILD: &str = include_str!("../../../modules/aero/build.py");
 const API2_FREEZE: &str = "3cb480da2bb7d63bcbc45509f94f9a3ae3f78432";
+const PACKAGE_SOURCE: &str = "xtask/src/package.rs";
 
 pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
     let merge_target = std::env::var("EMP_MERGE_TARGET")
@@ -21,6 +23,7 @@ pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
 }
 
 fn check_since(root: &Path, freeze: &str, merge_target: &str, errors: &mut Vec<String>) -> Result {
+    let mut test_scopes = None;
     let freeze = match git(
         root,
         &["rev-parse", "--verify", &format!("{freeze}^{{commit}}")],
@@ -34,18 +37,18 @@ fn check_since(root: &Path, freeze: &str, merge_target: &str, errors: &mut Vec<S
         }
     };
     if let Some(freeze) = &freeze {
-        check_at(root, freeze, true, errors)?;
+        check_at(root, freeze, true, &mut test_scopes, errors)?;
     }
     match git(root, &["merge-base", "HEAD", merge_target]) {
         Ok(base) => {
             let base = base.trim();
-            check_at(root, base, false, errors)?;
+            check_at(root, base, false, &mut test_scopes, errors)?;
             let predates_freeze = freeze.as_ref().is_some_and(|freeze| {
                 git(root, &["merge-base", base, freeze])
                     .is_ok_and(|ancestor| ancestor.trim() == base)
             });
             if !predates_freeze {
-                check_at(root, base, true, errors)?;
+                check_at(root, base, true, &mut test_scopes, errors)?;
             }
         }
         Err(reason) => println!(
@@ -55,7 +58,13 @@ fn check_since(root: &Path, freeze: &str, merge_target: &str, errors: &mut Vec<S
     Ok(())
 }
 
-fn check_at(root: &Path, base: &str, api2: bool, errors: &mut Vec<String>) -> Result {
+fn check_at(
+    root: &Path,
+    base: &str,
+    api2: bool,
+    test_scopes: &mut Option<test_scope::Index>,
+    errors: &mut Vec<String>,
+) -> Result {
     let mut changed = git_paths(root, &["diff", "--name-only", "--no-renames", "-z", base])?;
     let list_untracked = ["ls-files", "--others", "--exclude-standard", "-z"];
     changed.extend(git_paths(root, &list_untracked)?);
@@ -86,9 +95,35 @@ fn check_at(root: &Path, base: &str, api2: bool, errors: &mut Vec<String>) -> Re
     }
     let mut modules = BTreeMap::new();
     if api2 && root.join("Cargo.toml").is_file() {
+        let current_inputs = cargo_inputs(root)?;
+        if test_scopes.is_none()
+            && inputs.iter().any(|path| {
+                path.ends_with(".rs") && current_inputs.values().any(|input| input.contains(path))
+            })
+        {
+            let tracked = git_paths(
+                root,
+                &[
+                    "ls-files",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                ],
+            )?;
+            let (index, _) =
+                arch::check(root, &tracked.iter().map(Path::new).collect(), &mut vec![])?;
+            *test_scopes = Some(index);
+        }
         let workspace = if inputs.iter().any(|path| path == "Cargo.toml") {
             let (before, after) = contents("Cargo.toml")?;
             workspace_build_inputs(&before) != workspace_build_inputs(&after)
+        } else {
+            false
+        };
+        let packaging = if inputs.iter().any(|path| path == PACKAGE_SOURCE) {
+            let (before, after) = contents(PACKAGE_SOURCE)?;
+            package_build_inputs(&before)? != package_build_inputs(&after)?
         } else {
             false
         };
@@ -97,16 +132,22 @@ fn check_at(root: &Path, base: &str, api2: bool, errors: &mut Vec<String>) -> Re
         } else {
             None
         };
-        for (module, current) in cargo_inputs(root)? {
+        for (module, current) in current_inputs {
             let before = previous.as_ref().and_then(|previous| previous.get(&module));
             if let Some(source) = inputs.iter().find(|path| match path.as_str() {
                 "Cargo.toml" => workspace,
                 "Cargo.lock" => before.is_none_or(|before| current.locked != before.locked),
+                PACKAGE_SOURCE => packaging,
                 "rust-toolchain"
                 | "rust-toolchain.toml"
                 | ".cargo/config"
                 | ".cargo/config.toml" => true,
-                _ => current.contains(path),
+                _ => {
+                    current.contains(path)
+                        && !test_scopes
+                            .as_ref()
+                            .is_some_and(|index| index.get(path).entire_file())
+                }
             }) {
                 modules.insert((module, "Cargo.toml", "version"), source.clone());
             }
@@ -157,6 +198,22 @@ fn check_at(root: &Path, base: &str, api2: bool, errors: &mut Vec<String>) -> Re
         }
     }
     Ok(())
+}
+
+fn package_build_inputs(source: &str) -> Result<Vec<String>> {
+    let file = syn::parse_file(source).map_err(|error| format!("{PACKAGE_SOURCE}: {error}"))?;
+    Ok(file
+        .items
+        .iter()
+        .filter(|item| {
+            matches!(item, syn::Item::Fn(function) if matches!(
+                function.sig.ident.to_string().as_str(),
+                "module_build_command" | "append_package_path_remaps"
+                | "package_path_remap_flags" | "user_home_directory" | "merge_rustflags"
+            ))
+        })
+        .map(|item| item.to_token_stream().to_string())
+        .collect())
 }
 
 #[derive(Default)]
@@ -482,8 +539,7 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    #[test]
-    fn api2_freeze_requires_team_version_for_transitive_usage_constant() {
+    fn api2_fixture() -> tempfile::TempDir {
         let directory = emp_test_support::fixture_dir().unwrap();
         let root = directory.path();
         fs::write(
@@ -492,17 +548,28 @@ mod tests {
         )
         .unwrap();
         let mut lock = String::from("version = 4\n");
-        for (name, dependency, source, contents) in [
-            ("emp-domain", None, "lib.rs", "mod usage; pub use usage::*;"),
+        for (name, dependencies, source, contents) in [
+            (
+                "emp-domain",
+                &[][..],
+                "lib.rs",
+                "mod usage; pub use usage::*;",
+            ),
+            (
+                "emp-files",
+                &[][..],
+                "lib.rs",
+                "#[cfg(windows)] mod private_windows;",
+            ),
             (
                 "emp-state",
-                Some("emp-domain"),
+                &["emp-domain", "emp-files"],
                 "lib.rs",
                 "pub use emp_domain::*;",
             ),
             (
                 "emp-mod-team",
-                Some("emp-state"),
+                &["emp-state"],
                 "main.rs",
                 "fn main() { assert!(emp_state::LIMIT > 0); }",
             ),
@@ -514,28 +581,116 @@ mod tests {
             lock.push_str(&format!(
                 "\n[[package]]\nname = \"{name}\"\nversion = \"0.10.2-beta\"\n"
             ));
-            if let Some(dependency) = dependency {
-                manifest.push_str(&format!(
-                    "[dependencies]\n{dependency} = {{ path = \"../{dependency}\" }}\n"
-                ));
-                lock.push_str(&format!("dependencies = [\n \"{dependency}\",\n]\n"));
+            if !dependencies.is_empty() {
+                manifest.push_str("[dependencies]\n");
+                lock.push_str("dependencies = [\n");
+                for dependency in dependencies {
+                    manifest.push_str(&format!(
+                        "{dependency} = {{ path = \"../{dependency}\" }}\n"
+                    ));
+                    lock.push_str(&format!(" \"{dependency}\",\n"));
+                }
+                lock.push_str("]\n");
             }
             fs::write(package.join("Cargo.toml"), manifest).unwrap();
         }
         fs::write(root.join("Cargo.lock"), lock).unwrap();
-        let usage = root.join("crates/emp-domain/src/usage.rs");
-        fs::write(&usage, "pub const LIMIT: usize = 512;\n").unwrap();
+        fs::write(
+            root.join("crates/emp-domain/src/usage.rs"),
+            "pub const LIMIT: usize = 512;\n",
+        )
+        .unwrap();
+        let windows = root.join("crates/emp-files/src/private_windows");
+        fs::create_dir(&windows).unwrap();
+        fs::write(
+            windows.with_extension("rs"),
+            "#[cfg(test)]\n#[path = \"private_windows/tests.rs\"]\nmod tests;",
+        )
+        .unwrap();
+        fs::write(
+            windows.join("tests.rs"),
+            "#[test] fn run() { assert_eq!(1, 1); }",
+        )
+        .unwrap();
         git(root, &["init"]).unwrap();
         commit_fixture(root);
         git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
-        let freeze = git(root, &["rev-parse", "HEAD"]).unwrap();
+        directory
+    }
 
+    #[test]
+    fn api2_freeze_requires_team_version_for_transitive_usage_constant() {
+        let directory = api2_fixture();
+        let root = directory.path();
+        let freeze = git(root, &["rev-parse", "HEAD"]).unwrap();
+        let usage = root.join("crates/emp-domain/src/usage.rs");
         fs::write(usage, "pub const LIMIT: usize = 1024;\n").unwrap();
         let mut errors = Vec::new();
         check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("crates/emp-domain/src/usage.rs"));
         assert!(errors[0].contains("crates/emp-mod-team/Cargo.toml"));
+    }
+
+    #[test]
+    fn api2_freeze_checks_packaging_arguments_and_hello_version_environment() {
+        let directory = api2_fixture();
+        let root = directory.path();
+        let package = root.join(PACKAGE_SOURCE);
+        fs::create_dir_all(package.parent().unwrap()).unwrap();
+        let original = read(&crate::project_root(), PACKAGE_SOURCE).unwrap();
+        fs::write(&package, &original).unwrap();
+        commit_fixture(root);
+        let freeze = git(root, &["rev-parse", "HEAD"]).unwrap();
+        let freeze = freeze.trim();
+        let assert_rejected = |previous: &str| {
+            git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+            for (before, after) in [
+                (
+                    r#"command.env_remove("EMP_LEGACY_CORE_VERSION")"#,
+                    r#"command.env("EMP_LEGACY_CORE_VERSION", VERSION)"#,
+                ),
+                (
+                    r#".args(["build", "--locked", "--release", "--bins"])"#,
+                    r#".args(["build", "--locked", "--bins"])"#,
+                ),
+            ] {
+                let source = original.replacen(before, after, 1);
+                assert_ne!(source, original);
+                fs::write(&package, source).unwrap();
+                let mut errors = Vec::new();
+                check_since(root, freeze, "origin/main", &mut errors).unwrap();
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert!(errors[0].contains(PACKAGE_SOURCE));
+                assert!(errors[0].contains("crates/emp-mod-team/Cargo.toml"));
+                assert!(errors[0].contains(&format!("基线 Some(\"{previous}\")")));
+            }
+            fs::write(&package, &original).unwrap();
+        };
+        assert_rejected("0.10.2-beta");
+        let team = root.join("crates/emp-mod-team/Cargo.toml");
+        let team_manifest = fs::read_to_string(&team).unwrap();
+        fs::write(team, team_manifest.replace("0.10.2-beta", "0.10.3-beta")).unwrap();
+        let lock = root.join("Cargo.lock");
+        let contents = fs::read_to_string(&lock).unwrap().replace(
+            "name = \"emp-mod-team\"\nversion = \"0.10.2-beta\"",
+            "name = \"emp-mod-team\"\nversion = \"0.10.3-beta\"",
+        );
+        fs::write(lock, contents).unwrap();
+        commit_fixture(root);
+        assert_rejected("0.10.3-beta");
+    }
+
+    #[test]
+    fn api2_freeze_ignores_a_file_included_only_by_cfg_test() {
+        let directory = api2_fixture();
+        let root = directory.path();
+        let test = root.join("crates/emp-files/src/private_windows/tests.rs");
+        let freeze = git(root, &["rev-parse", "HEAD"]).unwrap();
+        fs::write(test, "#[test] fn run() { assert_eq!(2, 2); }").unwrap();
+        let mut errors = Vec::new();
+        check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

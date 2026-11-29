@@ -3,7 +3,7 @@ use crate::{
 };
 use emp_modules::Module;
 use emp_modules::{
-    handshake::{INITIALIZE, Initialize, Initialized},
+    handshake::{Capabilities, INITIALIZE, Initialize, Initialized},
     manifest::{
         ApiRequirement, Contribution, HOST_API_V3, HookPhase, ModuleManifest, PanelRead,
         READ_PANEL, SettingsSection,
@@ -161,8 +161,7 @@ fn build(root: &Path, skip_service_smoke: bool) -> Result<Vec<PathBuf>> {
         root,
         &artifacts,
         &emp_modules::Module::STANDARD,
-        Some(VERSION),
-        false,
+        ModuleBuild::BundledV2,
     )?;
     let manifest = build_root.join("transition.rs");
     write_transition_manifest(&manifest, |module| artifacts.join(module.asset()))?;
@@ -243,7 +242,12 @@ pub fn run_module(args: &[String]) -> Result {
     } else {
         fs::create_dir_all(&output)
             .map_err(|error| format!("create {}: {error}", output.display()))?;
-        build_modules(&root, &output, &[module], None, api3)?.remove(0)
+        let build = if api3 {
+            ModuleBuild::Api3
+        } else {
+            ModuleBuild::StandaloneV2
+        };
+        build_modules(&root, &output, &[module], build)?.remove(0)
     };
     if api3 {
         let asset = crate::physical(&asset)?;
@@ -292,7 +296,9 @@ fn build_aero_binary(output: &Path, api3: bool) -> Result<PathBuf> {
     Ok(output.join(Module::Aero.asset()))
 }
 
-fn probe_aero_api3(command: Command, executable: &Path) -> Result<ModuleManifest> {
+type PackageProbe = (ModuleManifest, Capabilities);
+
+fn probe_aero_api3(command: Command, executable: &Path) -> Result<PackageProbe> {
     probe_api3(command, executable, true, |manifest| {
         let entry = "panel.js";
         let expected = [
@@ -406,7 +412,7 @@ fn probe_rust_api3(
     version: &str,
     command: Command,
     binary: &Path,
-) -> Result<ModuleManifest> {
+) -> Result<PackageProbe> {
     if module == Module::Team {
         return probe_api3(command, binary, true, |manifest| {
             if manifest.id != module.id()
@@ -500,7 +506,7 @@ fn probe_api3(
     executable: &Path,
     has_data_port: bool,
     validate: impl FnOnce(&ModuleManifest) -> Result<Option<(String, Vec<u8>)>>,
-) -> Result<ModuleManifest> {
+) -> Result<PackageProbe> {
     let error = |error: &dyn std::fmt::Display| format!("{}: {error}", executable.display());
     let state = crate::temporary_directory("emp-api3-package-")?;
     let local = Mutex::default();
@@ -546,10 +552,13 @@ fn probe_api3(
     let reply = handle
         .call(INITIALIZE, params, Duration::from_secs(5))
         .map_err(|cause| error(&cause))?;
-    let Initialized {
-        manifest,
-        data_port,
-    } = serde_json::from_value(reply).map_err(|cause| error(&cause))?;
+    let (
+        Initialized {
+            manifest,
+            data_port,
+        },
+        capabilities,
+    ) = Initialized::from_probe(reply).map_err(|cause| error(&cause))?;
     if let Some((entry, source)) = validate(&manifest).map_err(|cause| error(&cause))? {
         let panel: String = serde_json::from_value(
             handle
@@ -582,7 +591,7 @@ fn probe_api3(
         Instant::now() + Duration::from_secs(5),
     )
     .map_err(|cause| error(&cause))?;
-    Ok(manifest)
+    Ok((manifest, capabilities))
 }
 
 fn wait_for_api3_shutdown(
@@ -619,33 +628,53 @@ fn wait_for_api3_shutdown(
     })
 }
 
-fn build_modules(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModuleBuild {
+    StandaloneV2,
+    BundledV2,
+    Api3,
+}
+
+fn module_build_command(
     root: &Path,
-    artifacts: &Path,
-    modules: &[emp_modules::Module],
-    legacy_core: Option<&str>,
-    api3: bool,
-) -> Result<Vec<PathBuf>> {
+    modules: &[Module],
+    build: ModuleBuild,
+) -> Result<(Command, &'static str)> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     command
         .current_dir(root)
         .args(["build", "--locked", "--release", "--bins"]);
-    let suffix = if api3 { "-api3" } else { "" };
+    let suffix = if build == ModuleBuild::Api3 {
+        "-api3"
+    } else {
+        ""
+    };
     for module in modules {
         command
             .arg("-p")
             .arg(format!("emp-mod-{}{suffix}", module.id()));
     }
-    match legacy_core {
-        Some(version) => {
-            command.env("EMP_LEGACY_CORE_VERSION", version);
+    match build {
+        ModuleBuild::BundledV2 => {
+            command.env("EMP_LEGACY_CORE_VERSION", VERSION);
         }
-        None => {
+        ModuleBuild::StandaloneV2 | ModuleBuild::Api3 => {
             command.env_remove("EMP_LEGACY_CORE_VERSION");
         }
     }
     append_package_path_remaps(&mut command, root)?;
+    Ok((command, suffix))
+}
+
+fn build_modules(
+    root: &Path,
+    artifacts: &Path,
+    modules: &[Module],
+    build: ModuleBuild,
+) -> Result<Vec<PathBuf>> {
+    let api3 = build == ModuleBuild::Api3;
+    let (mut command, suffix) = module_build_command(root, modules, build)?;
     if api3 {
         command.stdout(Stdio::from(io::stderr()));
     }
@@ -696,7 +725,7 @@ fn build_modules(
                     || hello.protocol != emp_modules::legacy_v2::PROTOCOL
                     || hello.host_api != Some(emp_modules::legacy_v2::HOST_API)
                     || hello.module_version.as_deref().is_none_or(str::is_empty)
-                    || legacy_core.is_some_and(|version| hello.version != version)
+                    || (build == ModuleBuild::BundledV2 && hello.version != VERSION)
                 {
                     return Err(format!("Invalid version for module {}", module.id()));
                 }
@@ -1375,21 +1404,48 @@ fn package_api3(
     output: &Path,
     module: Module,
     prepare: impl FnOnce(&Path) -> Result<PathBuf>,
-    probe: impl FnOnce(&Path) -> Result<ModuleManifest>,
+    probe: impl FnOnce(&Path) -> Result<PackageProbe>,
 ) -> Result<PathBuf> {
     let staging = crate::temporary_directory("emp-api3-package-")?;
     let binary = prepare(staging.path())?;
-    let manifest = probe(&binary)?;
+    let (manifest, capabilities) = probe(&binary)?;
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let name = crate::release::api3_asset(module, os, arch);
-    let asset = output.join(&name);
-    let probe = crate::release::ModuleAsset::from_probe(&binary, name, os, arch, manifest)?;
+    let probe =
+        crate::release::ModuleAsset::from_probe(&binary, &name, os, arch, manifest, capabilities)?;
+    publish_api3(output, &name, &probe, |asset| {
+        copy(&binary, asset)?;
+        make_executable(asset)
+    })
+}
+
+fn publish_api3(
+    output: &Path,
+    name: &str,
+    probe: &crate::release::ModuleAsset,
+    install: impl FnOnce(&Path) -> Result,
+) -> Result<PathBuf> {
+    let asset = output.join(name);
     fs::create_dir_all(output).map_err(|error| format!("{}: {error}", output.display()))?;
-    copy(&binary, &asset)?;
-    make_executable(&asset)?;
+    let report = output.join(format!("{name}.probe.json"));
+    let mut file = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&report)
+        .map_err(|error| format!("{}: {error}", report.display()))?;
+    let _delivery = file
+        .try_clone()
+        .and_then(emp_files::lock::FileLock::acquire)
+        .map_err(|error| format!("{}: {error}", report.display()))?;
+    install(&asset)?;
     write_checksum_with_digest(&asset, &probe.sha256)?;
-    probe.write(output)?;
+    file.set_len(0)
+        .map_err(|error| format!("{}: {error}", report.display()))?;
+    serde_json::to_writer_pretty(&mut file, probe)
+        .map_err(|error| format!("{}: {error}", report.display()))?;
     Ok(asset)
 }
 
@@ -1457,7 +1513,14 @@ while header := source.readline():
     sink.flush()
 "#,
             ])
-            .arg(serde_json::to_string(manifest).unwrap())
+            .arg(
+                Initialized {
+                    manifest: manifest.clone(),
+                    data_port: None,
+                }
+                .with_capabilities(&[("lifecycle", 1)])["manifest"]
+                    .to_string(),
+            )
             .arg(panel);
         let source = fs::read_to_string(root.join("Cargo.toml")).unwrap();
         let version = crate::check::modules::version(&source, "version").unwrap();
@@ -1510,6 +1573,175 @@ while header := source.readline():
         let mut python = Command::new("python3");
         python.arg("-B").arg(&worker);
         probe_aero_api3(python, &worker).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aero_package_probe_fixture() {
+        let Ok(manifest) = std::env::var("EMP_TEST_AERO_PACKAGE_MANIFEST") else {
+            return;
+        };
+        let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut handlers = Handlers::default();
+        handlers.register(INITIALIZE, move |_, _, _| {
+            Ok(serde_json::json!({"manifest":manifest,"data_port":port}))
+        });
+        handlers.register(READ_PANEL, |_, _, _| {
+            Ok(serde_json::json!(
+                include_str!("../../modules/aero/web-api3/panel.js").replace("\r\n", "\n")
+            ))
+        });
+        let output = File::options().write(true).open("/dev/fd/3").unwrap();
+        Peer::connect(Side::Module, BufReader::new(io::stdin()), output, handlers)
+            .unwrap()
+            .wait()
+            .unwrap();
+        drop(listener);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aero_packaging_requires_both_contracts_at_version_one() {
+        let version = crate::release::api3_version(&project_root(), Module::Aero).unwrap();
+        let mut manifest = serde_json::json!({
+            "id":"aero", "module_version":version,
+            "host_api":{"major":3,"min_minor":0},
+            "contributions":[
+                {"type":"inference_backend","id":"aero","responses":"/v1/responses","compact":"/v1/responses/compact"},
+                {"type":"claude_cli_callbacks"},
+                {"type":"catalog"},
+                {"type":"hook","phase":"project_catalog"},
+                {"type":"settings_section","section":"aero_profiles"},
+                {"type":"panel","id":"settings","entry":"panel.js","revision":"1","format":"esm",
+                    "uses":{"settings":true,"toolbar":"model-routes","catalog_edit":true},
+                    "requests":[{"kind":"settings.read"},{"kind":"settings.write"},{"kind":"notification.show"}]}
+            ]
+        });
+        let run = |manifest: &serde_json::Value| {
+            let mut worker = Command::new("/bin/sh");
+            worker
+                .args(["-c", "exec 3>&1 1>&2; exec \"$@\"", "fixture"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "package::tests::aero_package_probe_fixture",
+                    "--nocapture",
+                ])
+                .env("EMP_TEST_AERO_PACKAGE_MANIFEST", manifest.to_string());
+            probe_aero_api3(worker, Path::new("Aero package fixture"))
+        };
+        let capabilities = serde_json::json!({
+            "aero_catalog":1, "aero_history":1, "lifecycle":1, "diagnostics":1
+        });
+        for name in ["aero_catalog", "aero_history"] {
+            for version in [None, Some(2)] {
+                let mut offered = capabilities.clone();
+                if let Some(version) = version {
+                    offered[name] = serde_json::json!(version);
+                } else {
+                    offered.as_object_mut().unwrap().remove(name);
+                }
+                manifest["capabilities"] = offered;
+                let error = run(&manifest).unwrap_err();
+                assert!(
+                    error.contains(&format!("module aero requires {name}=1")),
+                    "{error}"
+                );
+            }
+        }
+        manifest["capabilities"] = capabilities.clone();
+        let (_, probed) = run(&manifest).unwrap();
+        assert_eq!(serde_json::to_value(probed).unwrap(), capabilities);
+    }
+
+    #[test]
+    fn concurrent_packages_publish_matching_asset_and_sidecars() {
+        use emp_test_support::{Deadline, Observation, test_timeout};
+        use std::sync::mpsc;
+
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let output = directory.path().join("output");
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let name = crate::release::api3_asset(Module::Aero, os, arch);
+        let receipt = output.join(format!("{name}.probe.json"));
+        let build = |content: &str, version: &str| {
+            let binary = directory.path().join(version);
+            fs::write(&binary, content).unwrap();
+            let manifest = ModuleManifest {
+                id: "aero".into(),
+                module_version: version.into(),
+                host_api: ApiRequirement {
+                    major: 3,
+                    min_minor: 0,
+                },
+                contributions: vec![],
+            };
+            crate::release::ModuleAsset::from_probe(
+                &binary,
+                &name,
+                os,
+                arch,
+                manifest,
+                Capabilities::new(),
+            )
+            .unwrap()
+        };
+        let first = build("first bytes", "1.0.0");
+        let first_checksum = first.sha256.clone();
+        let first_output = output.clone();
+        let first_name = name.clone();
+        let (release, wait) = mpsc::channel();
+        let first = Observation::spawn(move |observation| {
+            let copied = observation.next_request().unwrap();
+            publish_api3(&first_output, &first_name, &first, |asset| {
+                fs::write(asset, "first bytes").map_err(|error| error.to_string())?;
+                copied.complete(());
+                wait.recv().map_err(|error| error.to_string())
+            })
+            .unwrap();
+        });
+        let release_first = release;
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+        first
+            .begin(deadline, "first package binary copied")
+            .wait()
+            .unwrap();
+        let second = build("second bytes", "2.0.0");
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .open(&receipt)
+            .unwrap();
+        let locked = matches!(
+            emp_files::lock::FileLock::try_acquire(lock),
+            Err(std::fs::TryLockError::WouldBlock)
+        );
+        release_first.send(()).unwrap();
+        assert!(
+            locked,
+            "first package released its lock before publishing sidecars"
+        );
+
+        let path = publish_api3(&output, &name, &second, |asset| {
+            let checksum = fs::read_to_string(asset.with_added_extension("sha256")).unwrap();
+            assert_eq!(checksum, format!("{first_checksum}  {name}\n"));
+            fs::write(asset, "second bytes").map_err(|error| error.to_string())
+        })
+        .unwrap();
+        drop(first);
+        let digest = crate::sha256_file(&path).unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second bytes");
+        assert_eq!(report["module_version"], "2.0.0");
+        assert_eq!(report["sha256"], digest);
+        assert_eq!(
+            fs::read_to_string(path.with_added_extension("sha256")).unwrap(),
+            format!("{digest}  {name}\n"),
+        );
+        assert_eq!(fs::read_dir(output).unwrap().count(), 3);
     }
 
     #[cfg(unix)]

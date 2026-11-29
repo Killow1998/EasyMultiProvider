@@ -33,10 +33,11 @@ fn is_api2(mode: &str) -> bool {
 }
 
 fn candidate_version(mode: &str) -> &'static str {
-    if mode == "compatible" {
-        "0.10.19-beta"
-    } else {
-        super::super::version(true)
+    match mode {
+        "missing-catalog" => "0.10.3-beta",
+        "missing-history" => "0.10.6-beta",
+        "compatible" => "0.10.19-beta",
+        _ => super::super::version(true),
     }
 }
 
@@ -114,11 +115,19 @@ fn child_process() {
     let mut handlers = Handlers::default();
     let data = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = data.local_addr().unwrap().port();
-    let capabilities = if mode == "compatible" {
-        json!({"lifecycle":1})
-    } else {
-        json!({"lifecycle":1,"state_check":1})
-    };
+    let mut capabilities = json!({"lifecycle":1,"aero_catalog":1,"aero_history":1});
+    match mode.as_str() {
+        "missing-catalog" => {
+            capabilities.as_object_mut().unwrap().remove("aero_catalog");
+        }
+        "missing-history" => {
+            capabilities.as_object_mut().unwrap().remove("aero_history");
+        }
+        "wrong-catalog" => capabilities["aero_catalog"] = json!(2),
+        "wrong-history" => capabilities["aero_history"] = json!(2),
+        "compatible" => {}
+        _ => capabilities["state_check"] = json!(1),
+    }
     let stage = mode == "staged";
     handlers.register(INITIALIZE, move |_, _, _| {
         if stage {
@@ -138,7 +147,15 @@ fn child_process() {
     handlers.register(
         emp_modules::handshake::AERO_ACTIVATE,
         move |params, _, _| {
-            if matches!(mode.as_str(), "compatible" | "staged") {
+            if matches!(
+                mode.as_str(),
+                "compatible"
+                    | "staged"
+                    | "missing-catalog"
+                    | "missing-history"
+                    | "wrong-catalog"
+                    | "wrong-history"
+            ) {
                 return Ok(Value::Null);
             }
             if mode == "reject" {
@@ -230,6 +247,72 @@ fn compatible_api3_aero_leaves_a_zero_byte_database_unchanged() {
     assert_eq!(status["installed_version"], "0.10.19-beta");
     emp.stop();
     assert_eq!(fs::read(db).unwrap(), b"");
+}
+
+#[test]
+fn aero_official_install_rejects_incomplete_contracts_at_probe() {
+    for (mode, status) in [
+        ("missing-catalog", 409),
+        ("missing-history", 409),
+        ("wrong-catalog", 409),
+        ("wrong-history", 409),
+        ("compatible", 200),
+    ] {
+        let workspace = Workspace::new();
+        workspace.write_config(json!({}));
+        let gate = sideband();
+        let candidate = worker(&workspace, mode, gate.local_addr().unwrap());
+        let release = ModuleRelease::start(std::slice::from_ref(&candidate));
+        let emp = release.start_emp(&workspace);
+        let response = emp.post("/api/modules", &json!({"id":"aero","action":"install"}));
+        assert_eq!(response.status, status, "{mode}: {}", response.text());
+        assert_eq!(release.downloads(), 1, "{mode}");
+        let state = emp.status("aero");
+        if status == 200 {
+            assert_eq!(state["active_revision"], candidate.digest);
+        } else {
+            assert_eq!(response.json()["error"]["code"], "module_start_failed");
+            assert_eq!(state["active"], false);
+            assert!(state["installed_version"].is_null());
+        }
+        emp.stop();
+    }
+}
+
+#[test]
+fn aero_cold_start_skips_incompatible_api3_and_uses_previous_then_api2() {
+    for (mode, previous) in [
+        ("missing-catalog", true),
+        ("missing-history", false),
+        ("wrong-catalog", false),
+        ("wrong-history", true),
+    ] {
+        let workspace = Workspace::new();
+        workspace.write_config(json!({}));
+        let gate = sideband();
+        let address = gate.local_addr().unwrap();
+        let directory = workspace.root.join("state/modules");
+        fs::create_dir_all(&directory).unwrap();
+        let current = worker(&workspace, mode, address).stage(&directory);
+        let api2 = worker(&workspace, "candidate-v2", address).stage(&directory);
+        let mut installs = json!({"aero":{"enabled":true,"versions":{},"artifact":api2,
+            "by_host_api":{"3":{"artifact":current}}}});
+        let expected = if previous {
+            let fallback = worker(&workspace, "compatible", address).stage(&directory);
+            installs["aero"]["by_host_api"]["3"]["previous"] = fallback.clone();
+            fallback
+        } else {
+            api2
+        };
+        let emp = start_with_modules(&workspace, &installs);
+        let state = emp.status("aero");
+        assert_eq!(
+            state["active_revision"], expected["digest"],
+            "{mode}: {state}"
+        );
+        assert_eq!(state["active_version"], expected["version"], "{mode}");
+        emp.stop();
+    }
 }
 
 #[test]

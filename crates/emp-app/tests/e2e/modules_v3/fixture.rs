@@ -247,6 +247,9 @@ fn child_process() {
                 {"type":"http_route","id":"callback","method":"POST","path":"/callback","auth":"local_proxy"}
             ]) }
         });
+        if id == "aero" {
+            manifest["capabilities"] = json!({"lifecycle":1,"aero_catalog":1,"aero_history":1});
+        }
         if history_backend {
             manifest["contributions"].as_array_mut().unwrap().extend([
                 json!({"type":"catalog"}),

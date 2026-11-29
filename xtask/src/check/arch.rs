@@ -50,6 +50,7 @@ const NORMAL_BUILD: &[(&str, &str)] = &[
     ("emp-test-support", "emp-domain"),
     ("emp-updater", "emp-domain"),
     ("emp-updater", "emp-files"),
+    ("xtask", "emp-files"),
     ("xtask", "emp-modules"),
     ("xtask", "emp-process"),
     ("xtask", "emp-updater"),

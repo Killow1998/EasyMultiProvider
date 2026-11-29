@@ -150,11 +150,11 @@ pub(in crate::tests) fn install_contract(
         "id":id,"module_version":"0.1.0","host_api":{"major":3,"min_minor":0},
         "contributions":contributions
     });
-    if id == "team" {
-        manifest["capabilities"] = json!({"lifecycle":1,"team_operations":2,"team_notice":1});
-    } else {
-        manifest["capabilities"] = json!({"lifecycle":1});
-    }
+    manifest["capabilities"] = match id {
+        "team" => json!({"lifecycle":1,"team_operations":2,"team_notice":1}),
+        "aero" => json!({"lifecycle":1,"aero_catalog":1,"aero_history":1}),
+        _ => json!({"lifecycle":1}),
+    };
     command.env("EMP_TEST_HOOK_MANIFEST", manifest.to_string());
     command.env("EMP_TEST_HOOK_BEHAVIORS", behaviors.to_string());
     let team_client = std::sync::Arc::default();

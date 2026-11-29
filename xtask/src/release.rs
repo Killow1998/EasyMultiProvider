@@ -3,12 +3,14 @@
 use crate::{Result, VERSION, project_root, sha256_file};
 use emp_modules::{
     Module,
+    handshake::{Capabilities, check_required_capabilities, required_capabilities},
     legacy_v2::HOST_API,
     manifest::{ApiRequirement, HOST_API_V3, HostApi, ModuleManifest},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const PRIMARY_ARTIFACTS: [&str; 14] = [
@@ -91,6 +93,7 @@ pub(crate) struct ModuleAsset {
     id: String,
     module_version: String,
     host_api: ApiRequirement,
+    capabilities: Capabilities,
     os: String,
     arch: String,
     name: String,
@@ -101,25 +104,23 @@ pub(crate) struct ModuleAsset {
 impl ModuleAsset {
     pub(crate) fn from_probe(
         asset: &Path,
-        name: String,
+        name: &str,
         os: &str,
         arch: &str,
         manifest: ModuleManifest,
+        capabilities: Capabilities,
     ) -> Result<Self> {
         Ok(Self {
             id: manifest.id,
             module_version: manifest.module_version,
             host_api: manifest.host_api,
+            capabilities,
             os: os.into(),
             arch: arch.into(),
-            name,
+            name: name.into(),
             size: asset_size(asset)?,
             sha256: sha256_file(asset)?,
         })
-    }
-
-    pub(crate) fn write(&self, output: &Path) -> Result {
-        write_json(&output.join(format!("{}.probe.json", self.name)), self)
     }
 }
 
@@ -130,7 +131,25 @@ struct Compatibility {
     release_tag: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     core_host_apis: Option<[HostApi; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    core_required_capabilities: Option<BTreeMap<String, Capabilities>>,
     assets: Vec<ModuleAsset>,
+}
+
+fn core_required_capabilities(core: bool) -> Option<BTreeMap<String, Capabilities>> {
+    core.then(|| {
+        Module::ALL
+            .into_iter()
+            .map(|module| {
+                let id = module.id();
+                let requirements = required_capabilities(id)
+                    .iter()
+                    .map(|&(name, version)| (name.to_owned(), version))
+                    .collect();
+                (id.to_owned(), requirements)
+            })
+            .collect()
+    })
 }
 
 struct ReleaseAssets {
@@ -230,7 +249,13 @@ fn matrix_files(matrix: &Path) -> Result<BTreeMap<String, PathBuf>> {
     Ok(files)
 }
 
-fn merge_matrix(tag: &str, matrix: &Path, output: &Path, release: &ReleaseAssets) -> Result {
+fn merge_matrix(
+    tag: &str,
+    matrix: &Path,
+    output: &Path,
+    release: &ReleaseAssets,
+    manifest: Option<&Path>,
+) -> Result {
     let mut files = matrix_files(matrix)?;
     let mut assets = Vec::new();
     for name in release.modules.keys() {
@@ -266,6 +291,7 @@ fn merge_matrix(tag: &str, matrix: &Path, output: &Path, release: &ReleaseAssets
             schema: 1,
             release_tag: tag.into(),
             core_host_apis: release.core.then_some(CORE_HOST_APIS),
+            core_required_capabilities: core_required_capabilities(release.core),
             assets,
         },
     )?;
@@ -277,7 +303,36 @@ fn merge_matrix(tag: &str, matrix: &Path, output: &Path, release: &ReleaseAssets
             output.display()
         ));
     }
-    fs::rename(&staged, output).map_err(|error| format!("{}: {error}", output.display()))
+    fs::rename(&staged, output).map_err(|error| format!("{}: {error}", output.display()))?;
+    if let Err(error) = write_public_manifest(output, release, manifest) {
+        fs::rename(output, &staged)
+            .map_err(|rollback| format!("{error}; restore {}: {rollback}", output.display()))?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn write_public_manifest(
+    artifacts: &Path,
+    release: &ReleaseAssets,
+    manifest: Option<&Path>,
+) -> Result {
+    let Some(manifest) = manifest else {
+        return Ok(());
+    };
+    let parent = manifest
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let error = |error: std::io::Error| format!("write {}: {error}", manifest.display());
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
+    for name in release.public_files() {
+        writeln!(staged, "{}", artifacts.join(name).display()).map_err(error)?;
+    }
+    staged
+        .persist(manifest)
+        .map_err(|cause| error(cause.error))?;
+    Ok(())
 }
 
 pub fn validate_command(args: &[String]) -> Result {
@@ -300,18 +355,11 @@ pub fn validate_command(args: &[String]) -> Result {
     let (tag, artifacts) = tag.zip(artifacts).ok_or_else(usage)?;
     let release = ReleaseAssets::for_tag(&project_root(), &tag, VERSION)?;
     if let Some(matrix) = matrix {
-        merge_matrix(&tag, &matrix, &artifacts, &release)?;
+        merge_matrix(&tag, &matrix, &artifacts, &release, manifest.as_deref())?;
     } else {
         validate_assets(&tag, &artifacts, &release)
             .map_err(|error| format!("release validation failed: {error}"))?;
-    }
-    if let Some(manifest) = manifest {
-        let lines: String = release
-            .public_files()
-            .map(|name| format!("{}\n", artifacts.join(name).display()))
-            .collect();
-        fs::write(&manifest, lines)
-            .map_err(|error| format!("write {}: {error}", manifest.display()))?;
+        write_public_manifest(&artifacts, &release, manifest.as_deref())?;
     }
     println!(
         "release assets verified: {} files; {} public downloads for {tag}",
@@ -352,6 +400,7 @@ fn validate_assets(tag: &str, artifacts: &Path, release: &ReleaseAssets) -> Resu
     if compatibility.schema != 1
         || compatibility.release_tag != tag
         || compatibility.core_host_apis != release.core.then_some(CORE_HOST_APIS)
+        || compatibility.core_required_capabilities != core_required_capabilities(release.core)
     {
         return Err(format!("invalid compatibility manifest for {tag}"));
     }
@@ -398,6 +447,8 @@ fn validate_assets(tag: &str, artifacts: &Path, release: &ReleaseAssets) -> Resu
             {
                 return Err(format!("API3 package probe mismatch: {name}"));
             }
+            check_required_capabilities(module.id(), &asset.capabilities)
+                .map_err(|error| format!("API3 package probe mismatch: {name}: {error}"))?;
         }
     }
     Ok(())
@@ -467,7 +518,15 @@ mod tests {
                     },
                     contributions: vec![],
                 };
-                assets.push(ModuleAsset::from_probe(&path, name, os, arch, manifest).unwrap());
+                let capabilities = required_capabilities(module.id())
+                    .iter()
+                    .map(|&(name, version)| (name.to_owned(), version))
+                    .chain([("diagnostics".into(), 1)])
+                    .collect();
+                assets.push(
+                    ModuleAsset::from_probe(&path, &name, os, arch, manifest, capabilities)
+                        .unwrap(),
+                );
             }
         }
         assets
@@ -485,6 +544,7 @@ mod tests {
                 schema: 1,
                 release_tag: tag.into(),
                 core_host_apis: release.core.then_some(CORE_HOST_APIS),
+                core_required_capabilities: core_required_capabilities(release.core),
                 assets,
             },
         )
@@ -556,10 +616,10 @@ mod tests {
         let tag = "v0.12.2";
         let release = ReleaseAssets::for_tag(&project_root(), tag, "0.12.2").unwrap();
         for probe in complete_set(&platform, &release) {
-            probe.write(&platform).unwrap();
+            write_json(&platform.join(format!("{}.probe.json", probe.name)), &probe).unwrap();
         }
         let output = directory.path().join("release");
-        merge_matrix(tag, &matrix, &output, &release).unwrap();
+        merge_matrix(tag, &matrix, &output, &release, None).unwrap();
         validate_assets(tag, &output, &release).unwrap();
 
         let manifest: serde_json::Value = read_json(&output.join(MODULE_COMPAT)).unwrap();
@@ -572,6 +632,16 @@ mod tests {
             ])
         );
         let assets = manifest["assets"].as_array().unwrap();
+        assert_eq!(
+            manifest["core_required_capabilities"],
+            serde_json::json!({
+                "team":{"lifecycle":1,"team_operations":2,"team_notice":1},
+                "aero":{"lifecycle":1,"aero_catalog":1,"aero_history":1},
+                "decision":{"lifecycle":1},
+                "gateway":{"lifecycle":1},
+                "aggregate":{"lifecycle":1},
+            })
+        );
         assert_eq!(assets.len(), 25);
         let name = "EMP-mod-team-api3-windows-x86_64.exe";
         let asset = output.join(name);
@@ -582,6 +652,7 @@ mod tests {
                 "id": "team",
                 "module_version": api3_version(&project_root(), Module::Team).unwrap(),
                 "host_api": {"major": 3, "min_minor": 0},
+                "capabilities": {"lifecycle":1, "team_operations":2, "team_notice":1, "diagnostics":1},
                 "os": "windows",
                 "arch": "x86_64",
                 "name": name,
@@ -610,7 +681,7 @@ mod tests {
         }
         let release = ReleaseAssets::for_tag(&project_root(), "v0.12.2", "0.12.2").unwrap();
         assert!(
-            merge_matrix("v0.12.2", matrix.path(), &output, &release)
+            merge_matrix("v0.12.2", matrix.path(), &output, &release, None)
                 .unwrap_err()
                 .contains("duplicate release asset")
         );
@@ -629,7 +700,7 @@ mod tests {
         );
         let release = ReleaseAssets::for_tag(&project_root(), &tag, VERSION).unwrap();
         for probe in complete_set(&platform, &release) {
-            probe.write(&platform).unwrap();
+            write_json(&platform.join(format!("{}.probe.json", probe.name)), &probe).unwrap();
         }
         let output = directory.path().join("output");
         let args = [
@@ -655,6 +726,73 @@ mod tests {
         fs::write(&asset, &original).unwrap();
         validate_command(&args).unwrap();
         assert_eq!(fs::read(output.join(name)).unwrap(), original);
+    }
+
+    #[test]
+    fn matrix_can_retry_after_public_manifest_delivery_fails() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let matrix = directory.path().join("matrix");
+        let platform = matrix.join("native");
+        fs::create_dir_all(&platform).unwrap();
+        let tag = format!(
+            "emp-mod-aero-api3-v{}",
+            api3_version(&project_root(), Module::Aero).unwrap()
+        );
+        let release = ReleaseAssets::for_tag(&project_root(), &tag, VERSION).unwrap();
+        for probe in complete_set(&platform, &release) {
+            write_json(&platform.join(format!("{}.probe.json", probe.name)), &probe).unwrap();
+        }
+        let output = directory.path().join("output");
+        let parent = directory.path().join("missing");
+        let manifest = parent.join("public.txt");
+        let args = [
+            "--tag".into(),
+            tag,
+            "--matrix".into(),
+            matrix.to_str().unwrap().into(),
+            "--artifacts".into(),
+            output.to_str().unwrap().into(),
+            "--public-manifest".into(),
+            manifest.to_str().unwrap().into(),
+        ];
+        assert!(validate_command(&args).unwrap_err().contains("public.txt"));
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        fs::create_dir(&parent).unwrap();
+        validate_command(&args).unwrap();
+        let paths = fs::read_to_string(&manifest).unwrap();
+        assert_eq!(
+            paths.lines().map(PathBuf::from).collect::<Vec<_>>(),
+            release
+                .public_files()
+                .map(|name| output.join(name))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 11);
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn validate_release_rejects_an_incompatible_asset_capability() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let root = directory.path();
+        complete_core_set(root);
+        let path = root.join(MODULE_COMPAT);
+        let mut manifest: serde_json::Value = read_json(&path).unwrap();
+        let asset = manifest["assets"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|asset| asset["id"] == "aero")
+            .unwrap();
+        asset["capabilities"]["aero_history"] = serde_json::json!(2);
+        write_json(&path, &manifest).unwrap();
+        let error = validate("v0.12.2", root, "0.12.2").unwrap_err();
+        assert!(
+            error.contains("module aero requires aero_history=1"),
+            "{error}"
+        );
     }
 
     #[test]
