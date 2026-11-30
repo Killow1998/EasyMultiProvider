@@ -1,17 +1,17 @@
 use super::{Emp, Workspace, http::read_message, io_timeout};
-use emp_test_support::{Deadline, OwnedChild, TestBudget, test_timeout};
+use emp_test_support::{Deadline, DeadlineIo, OwnedChild, TestBudget, test_timeout};
 use emp_updater::release::{MODULE_COMPAT, api3_asset};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -308,6 +308,40 @@ fn compatibility(tag: &str, assets: &[Asset]) -> Option<Vec<u8>> {
 struct Releases {
     entries: BTreeMap<String, Vec<Asset>>,
     downloads: Vec<String>,
+    core: Option<CoreRelease>,
+    holds: BTreeMap<String, mpsc::Sender<HeldDownload>>,
+}
+
+struct CoreRelease {
+    tag: String,
+    name: String,
+    metadata: Value,
+    manifest: Vec<u8>,
+    package: Vec<u8>,
+}
+
+#[allow(
+    dead_code,
+    reason = "Only the update_process target controls held downloads"
+)]
+pub struct HeldDownload {
+    stream: DeadlineIo<TcpStream>,
+    remaining: Vec<u8>,
+}
+
+#[allow(
+    dead_code,
+    reason = "Only the update_process target controls held downloads"
+)]
+impl HeldDownload {
+    pub fn resume(mut self) {
+        self.stream.write_all(&self.remaining).unwrap();
+    }
+
+    pub fn disconnected(&mut self, deadline: &Deadline) -> io::Result<bool> {
+        self.stream.set_deadline(deadline);
+        self.stream.read(&mut [0]).map(|count| count == 0)
+    }
 }
 
 pub struct ModuleRelease {
@@ -315,11 +349,18 @@ pub struct ModuleRelease {
     state: Arc<Mutex<Releases>>,
     stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    manual_changes: bool,
 }
 
 impl ModuleRelease {
     pub fn start(modules: &[BuiltModule]) -> Self {
         Self::start_intercept(modules, |_| None)
+    }
+
+    pub fn manual(modules: &[BuiltModule]) -> Self {
+        let mut release = Self::start(modules);
+        release.manual_changes = true;
+        release
     }
 
     pub fn start_intercept(
@@ -344,6 +385,8 @@ impl ModuleRelease {
         let state = Arc::new(Mutex::new(Releases {
             entries,
             downloads: Vec::new(),
+            core: None,
+            holds: BTreeMap::new(),
         }));
         let stopping = Arc::new(AtomicBool::new(false));
         let shared = Arc::clone(&state);
@@ -395,16 +438,34 @@ impl ModuleRelease {
                                 .iter()
                                 .filter(|(tag, _)| (tag.as_str() == core_tag) != second)
                                 .map(|(tag, assets)| metadata(tag, assets))
+                                .chain(
+                                    state
+                                        .core
+                                        .iter()
+                                        .filter(|_| !second)
+                                        .map(|core| core.metadata.clone()),
+                                )
                                 .collect::<Vec<_>>(),
                         )
                         .expect("release list"),
                     )
                 } else if let Some(tag) = path.strip_prefix("/releases/tags/") {
-                    state.entries.get(tag).map(|assets| {
-                        serde_json::to_vec(&metadata(tag, assets)).expect("release metadata")
-                    })
+                    if let Some(core) = state.core.as_ref().filter(|core| core.tag == tag) {
+                        Some(core.metadata.to_string().into_bytes())
+                    } else {
+                        state.entries.get(tag).map(|assets| {
+                            serde_json::to_vec(&metadata(tag, assets)).expect("release metadata")
+                        })
+                    }
                 } else if let Some(download) = path.strip_prefix("/releases/download/") {
                     download.split_once('/').and_then(|(tag, name)| {
+                        if let Some(core) = state.core.as_ref().filter(|core| core.tag == tag) {
+                            return match name {
+                                MODULE_COMPAT => Some(core.manifest.clone()),
+                                _ if name == core.name => Some(core.package.clone()),
+                                _ => None,
+                            };
+                        }
                         if name == MODULE_COMPAT {
                             return compatibility(tag, state.entries.get(tag)?);
                         }
@@ -419,6 +480,7 @@ impl ModuleRelease {
                 } else {
                     None
                 };
+                let hold = state.holds.remove(path);
                 drop(state);
                 let (status, body) = body.map_or((404, Vec::new()), |body| (200, body));
                 let link = if next_page {
@@ -430,9 +492,19 @@ impl ModuleRelease {
                     "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\n{link}Connection: close\r\n\r\n",
                     body.len()
                 );
-                let _ = stream
-                    .write_all(head.as_bytes())
-                    .and_then(|()| stream.write_all(&body));
+                if stream.write_all(head.as_bytes()).is_err() {
+                    continue;
+                }
+                if let Some(hold) = hold {
+                    let split = body.len() / 2;
+                    stream.write_all(&body[..split]).unwrap();
+                    let _ = hold.send(HeldDownload {
+                        stream,
+                        remaining: body[split..].to_vec(),
+                    });
+                } else {
+                    let _ = stream.write_all(&body);
+                }
             }
         });
         Self {
@@ -440,7 +512,72 @@ impl ModuleRelease {
             state,
             stopping,
             worker: Some(worker),
+            manual_changes: false,
         }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "Only the update_process target publishes Core packages"
+    )]
+    pub fn publish_core(&self, version: &str, package: Vec<u8>) -> String {
+        let tag = format!("v{version}");
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            std::env::consts::ARCH
+        };
+        let name = format!("EMP-linux-{arch}.tar.gz");
+        let path = format!("/releases/download/{tag}/{name}");
+        let manifest = json!({
+            "schema":1, "release_tag":tag, "assets":[],
+            "core_host_apis":[{"major":2,"minor":0},{"major":3,"minor":0}]
+        })
+        .to_string()
+        .into_bytes();
+        let asset = |name: &str, bytes: &[u8]| {
+            json!({"name":name,"size":bytes.len(),"digest":format!("sha256:{:x}",Sha256::digest(bytes)),
+                "browser_download_url":format!("http://127.0.0.1:{}/releases/download/{tag}/{name}",self.port)})
+        };
+        let metadata = json!({"tag_name":tag,"draft":false,"prerelease":false,
+            "assets":[asset(&name, &package), asset(MODULE_COMPAT, &manifest)]});
+        self.state.lock().unwrap().core = Some(CoreRelease {
+            tag,
+            name,
+            metadata,
+            manifest,
+            package,
+        });
+        path
+    }
+
+    #[allow(
+        dead_code,
+        reason = "Only the update_process target controls held downloads"
+    )]
+    pub fn hold_download(&self, path: String) -> mpsc::Receiver<HeldDownload> {
+        let (sender, receiver) = mpsc::channel();
+        assert!(
+            self.state
+                .lock()
+                .unwrap()
+                .holds
+                .insert(path, sender)
+                .is_none()
+        );
+        receiver
+    }
+
+    #[allow(
+        dead_code,
+        reason = "Only the update_process target controls held downloads"
+    )]
+    pub fn hold_module_download(&self, module: &BuiltModule) -> mpsc::Receiver<HeldDownload> {
+        self.hold_download(format!(
+            "/releases/download/{}/{}",
+            module.tag(),
+            api3_asset(&module.id, std::env::consts::OS, std::env::consts::ARCH)
+        ))
     }
 
     pub fn publish(&self, module: &BuiltModule, fault: Fault) {
@@ -475,6 +612,9 @@ impl ModuleRelease {
             "EMP_UPDATE_TEST_API_URL",
             format!("{base}/releases?per_page=100"),
         );
+        if self.manual_changes {
+            command.env("EMP_TEST_MANUAL_MODULE_CHANGES", "1");
+        }
     }
 
     pub fn finish(mut self) -> thread::Result<()> {

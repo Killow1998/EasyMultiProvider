@@ -34,6 +34,7 @@ pub(crate) struct V3Host {
 
 pub(super) enum StartError {
     Candidate(&'static str),
+    LocalExecutable(io::Error),
     /// The module's own state location is unusable: no other candidate is tried, a normal cold
     /// start leaves only this module unavailable.
     Storage(&'static str),
@@ -91,6 +92,7 @@ impl StartError {
     pub(super) fn code(&self) -> &'static str {
         match self {
             Self::Candidate(code) | Self::Storage(code) | Self::PrivateState(code) => code,
+            Self::LocalExecutable(_) => "incompatible_module",
             Self::Host(_) => "module_start_failed",
         }
     }
@@ -98,6 +100,7 @@ impl StartError {
     pub(super) fn into_io(self) -> io::Error {
         match self {
             Self::Host(error) => error,
+            Self::LocalExecutable(ref source) => io::Error::new(source.kind(), self.code()),
             error => io::Error::other(error.code()),
         }
     }
@@ -156,6 +159,14 @@ impl V3Host {
             ))
             .map_err(|error| match error {
                 ProcessStartError::Host(error) => StartError::Host(error),
+                ProcessStartError::Executable(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    StartError::LocalExecutable(error)
+                }
                 _ => StartError::Candidate("incompatible_module"),
             })?;
         let version = manifest.module_version.clone();

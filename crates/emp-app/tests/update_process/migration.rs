@@ -331,3 +331,278 @@ fn migration_rejection_survives_restart_and_does_not_block_other_modules_or_new_
     assert_eq!(release.downloads(), 3);
     core.stop();
 }
+
+struct RestartedCore(PathBuf);
+
+impl Drop for RestartedCore {
+    fn drop(&mut self) {
+        let Some(pid) = fs::read_to_string(&self.0)
+            .ok()
+            .and_then(|pid| pid.parse::<i32>().ok())
+        else {
+            return;
+        };
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+}
+
+fn core_package(root: &Path, restarted: &RestartedCore) -> Vec<u8> {
+    let stage = root.join("stage");
+    let executable = stage.join("EMP/EMP");
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    let binary = shlex::try_quote(env!("CARGO_BIN_EXE_EMP")).unwrap();
+    let pid_file = shlex::try_quote(restarted.0.to_str().unwrap()).unwrap();
+    let version = candidate_version();
+    emp_test_support::write_executable(
+        &executable,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "--version" ]; then printf 'EMP {version}\n'; exit 0; fi
+job="${{EMP_UPDATE_READY%/ready.json}}"
+nonce=$(sed -n 's/.*"nonce":"\([^"]*\)".*/\1/p' "$job/plan.json")
+printf '%s' "$$" > {pid_file}
+printf '{{"version":"{version}","nonce":"%s"}}\n' "$nonce" > "$EMP_UPDATE_READY"
+unset EMP_UPDATE_READY
+exec {binary} "$@"
+"#
+        ),
+    );
+    let archive = root.join("candidate.tar.gz");
+    let packed = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(stage)
+        .arg("EMP")
+        .status()
+        .unwrap();
+    assert!(packed.success());
+    fs::read(archive).unwrap()
+}
+
+fn start_updatable(fixture: &UpdateFixture, release: &ModuleRelease, fail_ready: bool) -> Emp {
+    fs::rename(fixture.job.join("candidate"), &fixture.target).unwrap();
+    let mut command = fixture.workspace.command_for(&fixture.target);
+    command.args(fixture.args());
+    release.configure_command(&mut command);
+    if fail_ready {
+        command.env("EMP_UPDATE_TEST_WORKER_FAIL_READY", "1");
+    }
+    Emp::spawn(command)
+}
+
+fn start_update(core: &Emp, deadline: &Deadline) {
+    for (action, expected) in [("check", "available"), ("install", "downloading")] {
+        let reply = core.post(&format!("/api/updates/{action}"), &json!({}));
+        assert_eq!(reply.status, 202, "{}", reply.text());
+        if action == "check" {
+            let snapshot = wait_for_state(core.port, &core.session, expected, deadline);
+            assert_eq!(snapshot["latest_version"], candidate_version());
+        }
+    }
+}
+
+fn finish_update(
+    fixture: &UpdateFixture,
+    mut old: Emp,
+    restarted: &RestartedCore,
+    deadline: &Deadline,
+) {
+    let old_pid = old.pid();
+    assert_eq!(old.wait_exit_before(deadline), Some(0));
+    eventually(
+        deadline,
+        "update worker launched a healthy replacement Core",
+        || {
+            let pid = fs::read_to_string(&restarted.0).ok()?.parse::<i32>().ok()?;
+            let health =
+                try_request_before(fixture.port, "GET", "/healthz", None, None, deadline).ok()?;
+            (pid != old_pid && status(&health) == 200).then_some(())
+        },
+    );
+    eventually(deadline, "update worker confirmed the replacement", || {
+        fs::read_dir(&fixture.workspace.root)
+            .ok()?
+            .filter_map(Result::ok)
+            .any(|entry| entry.path().join("success").is_file())
+            .then_some(())
+    });
+    assert!(
+        !fixture
+            .workspace
+            .root
+            .join("state/update-last-error.json")
+            .exists()
+    );
+}
+
+#[test]
+fn migration_cancels_an_incomplete_http_body_during_core_update() {
+    let (fixture, _) = seed(empty_workspace(), false);
+    let gateway = package(&fixture.workspace.root, "gateway", "3.1.0", false);
+    let release = ModuleRelease::start(std::slice::from_ref(&gateway));
+    let restarted = RestartedCore(fixture.workspace.root.join("replacement.pid"));
+    release.publish_core(
+        &candidate_version(),
+        core_package(&fixture.workspace.root, &restarted),
+    );
+    let held = release.hold_module_download(&gateway);
+    let old = start_updatable(&fixture, &release, false);
+    let deadline = deadline();
+    let mut held = held.recv_timeout(deadline.remaining()).unwrap();
+    eventually(
+        &deadline,
+        "background downloader wrote the incomplete body",
+        || {
+            fs::read_dir(&fixture.modules)
+                .ok()?
+                .filter_map(Result::ok)
+                .any(|entry| {
+                    entry
+                        .path()
+                        .join("module")
+                        .metadata()
+                        .is_ok_and(|file| file.len() > 0)
+                })
+                .then_some(())
+        },
+    );
+    start_update(&old, &deadline);
+    assert!(
+        held.disconnected(&deadline)
+            .expect("shutdown cancelled an active body read")
+    );
+    finish_update(&fixture, old, &restarted, &deadline);
+}
+
+fn migration_during_core_preflight(fail_ready: bool) {
+    let (fixture, saved) = seed(empty_workspace(), true);
+    let gateway = package(&fixture.workspace.root, "gateway", "3.1.0", false);
+    let aggregate = package(&fixture.workspace.root, "aggregate", "3.1.0", false);
+    let (reached, next_module) = mpsc::channel();
+    let release = ModuleRelease::start_intercept(&[gateway.clone(), aggregate], move |path| {
+        path.contains("/EMP-mod-aggregate-api3-").then(|| {
+            let _ = reached.send(());
+            404
+        })
+    });
+    let restarted = RestartedCore(fixture.workspace.root.join("replacement.pid"));
+    let core_path = release.publish_core(
+        &candidate_version(),
+        core_package(&fixture.workspace.root, &restarted),
+    );
+    let core_hold = release.hold_download(core_path);
+    let gateway_hold = release.hold_module_download(&gateway);
+    let old = start_updatable(&fixture, &release, fail_ready);
+    let deadline = deadline();
+    let gateway_hold = gateway_hold.recv_timeout(deadline.remaining()).unwrap();
+    start_update(&old, &deadline);
+    let core_hold = core_hold.recv_timeout(deadline.remaining()).unwrap();
+    gateway_hold.resume();
+    next_module.recv_timeout(deadline.remaining()).unwrap();
+    assert_eq!(
+        status_row(old.port, &old.session, "gateway")["active_revision"],
+        saved["gateway"]["artifact"]["digest"],
+        "Gateway must preserve the install table observed by the Core update preflight"
+    );
+    assert!(
+        fixture
+            .modules
+            .join(format!("gateway-{}", gateway.digest))
+            .is_file()
+    );
+    core_hold.resume();
+    if fail_ready {
+        wait_for_error(old.port, &old.session, "worker_failed", &deadline);
+        let deadline = Deadline::after(
+            test_timeout(Duration::from_secs(15))
+                .with_product_wait(*NETWORK_RETRY_BACKOFF.last().unwrap()),
+        );
+        wait_for_artifact(&fixture, &gateway, &deadline);
+        assert_eq!(release.downloads(), 1);
+        assert_eq!(old.get("/healthz").status, 200);
+        old.stop();
+    } else {
+        finish_update(&fixture, old, &restarted, &deadline);
+    }
+}
+
+#[test]
+fn migration_defers_gateway_until_core_update_handoff() {
+    migration_during_core_preflight(false);
+}
+
+#[test]
+fn migration_resumes_the_staged_gateway_after_failed_core_handoff() {
+    migration_during_core_preflight(true);
+}
+
+#[test]
+fn migration_publishes_the_generated_catalog_after_aggregate_recovers() {
+    let upstream = Upstream::start();
+    let workspace = Workspace::with_routes(&upstream);
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
+    config["model_groups"] = json!([{"id":"auto/recovered","name":"Recovered Aggregate",
+        "policy":"priority","sources":["responses/model","native/model"]}]);
+    workspace.write_config(config);
+    let (fixture, saved) = seed(workspace, true);
+    let missing = saved["aggregate"]["artifact"]["digest"].as_str().unwrap();
+    fs::remove_file(fixture.modules.join(format!("aggregate-{missing}"))).unwrap();
+    let aggregate = package(&fixture.workspace.root, "aggregate", "3.1.0", false);
+    let release = ModuleRelease::start(std::slice::from_ref(&aggregate));
+    let held = release.hold_module_download(&aggregate);
+    let core = cold(&fixture, &release);
+    let deadline = deadline();
+    let held = held.recv_timeout(deadline.remaining()).unwrap();
+    let catalog = emp_state::generated_catalog_path(Some(&fixture.workspace.codex_home));
+    let has_model = || {
+        let catalog: Value = serde_json::from_slice(&fs::read(&catalog).ok()?).ok()?;
+        Some(
+            catalog["models"]
+                .as_array()?
+                .iter()
+                .any(|model| model["slug"] == "auto/recovered"),
+        )
+    };
+    assert!(!eventually(
+        &deadline,
+        "initial generated catalog",
+        has_model
+    ));
+    held.resume();
+    wait_for_artifact(&fixture, &aggregate, &deadline);
+    eventually(
+        &deadline,
+        "generated catalog contains the restored Aggregate model",
+        || has_model()?.then_some(()),
+    );
+    core.stop();
+}
+
+#[test]
+fn migration_can_use_a_cached_revision_after_restoring_execute_permission() {
+    let (fixture, saved) = seed(empty_workspace(), true);
+    let gateway = package(&fixture.workspace.root, "gateway", "3.1.0", false);
+    let aggregate = package(&fixture.workspace.root, "aggregate", "3.1.0", false);
+    let cache = fixture.modules.join(format!("gateway-{}", gateway.digest));
+    gateway.stage(&fixture.modules);
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o600)).unwrap();
+    let release = ModuleRelease::start(&[gateway.clone(), aggregate.clone()]);
+    let core = cold(&fixture, &release);
+    wait_for_artifact(&fixture, &aggregate, &deadline());
+    assert_eq!(
+        status_row(core.port, &core.session, "gateway")["active_revision"],
+        saved["gateway"]["artifact"]["digest"]
+    );
+    core.stop();
+
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    let core = cold(&fixture, &release);
+    wait_for_artifact(&fixture, &gateway, &deadline());
+    assert_eq!(release.downloads(), 1, "the repaired artifact was reused");
+    core.stop();
+}

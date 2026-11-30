@@ -9,6 +9,7 @@ use crate::modules::{
     registry::{Claim, ModuleRegistry, Protocol, Runtime, Selection},
     team_client,
 };
+use crate::services::configuration::{CommittedChange, after_commit};
 use emp_modules::{Module, peer::ProcessDiagnostics};
 use emp_modules::{
     handshake::required_capabilities,
@@ -319,38 +320,48 @@ impl Modules {
         let stopping = Arc::clone(state);
         updates.manager.migrate_modules(
             candidates,
-            move |delay| {
-                stopping.backend.transport.runtime.block_on(async {
-                    tokio::time::timeout(delay, stopping.wait_for_shutdown())
-                        .await
-                        .is_ok()
-                })
-            },
-            |updater, (module, install)| {
-                let id = module.id();
-                if self.registry.installs().get(module) != Some(install) {
-                    return Ok(());
+            move |delay, operation| stopping.backend.transport.runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    () = stopping.wait_for_shutdown() => true,
+                    () = operation => false,
+                    () = async { tokio::time::sleep(delay.unwrap()).await }, if delay.is_some() => false,
                 }
-                let Some(release) = updater.migration_release(id, self.packages.compatible())?
-                else {
-                    return Ok(());
-                };
-                let artifact = self.packages.stage(*module, updater, release, true, true)?;
+            }),
+            |updater, (module, install)| {
+                if self.registry.installs().get(module) != Some(install) {
+                    return Ok(None);
+                }
+                updater
+                    .migration_release(module.id(), self.packages.compatible())?
+                    .map(|release| self.packages.stage(*module, updater, release, true, true))
+                    .transpose()
+            },
+            |(module, install), artifact| {
                 let Some(_permit) = updates.enter() else {
-                    return Ok(());
+                    return Ok(Some(artifact));
                 };
-                let probe = self.probe(*module)?;
+                let probe = match self.probe(*module) {
+                    Err("module_busy") => return Ok(Some(artifact)),
+                    result => result?,
+                };
                 if probe.original.as_ref() != Some(install)
                     || probe.current.protocol == Some(Protocol::V3)
                 {
-                    return Ok(());
+                    return Ok(None);
+                }
+                if self.packages.preparing.lock().unwrap().upgrade().is_some() {
+                    return Ok(Some(artifact));
                 }
                 let result = probe.run(Some(install.clone()), None, Some((true, artifact)), None);
                 if *module == Module::Team {
                     self.team_usage_ready();
                     legacy_policy(state).team_module_changed();
                 }
-                result.map_err(|error| error.into_io().to_string())
+                result.map_err(|error| error.into_io().to_string())?;
+                drop(probe);
+                let _ = after_commit(state, CommittedChange::Module(*module));
+                Ok(None)
             },
         );
     }
@@ -1073,14 +1084,18 @@ impl<'a> Probe<'a> {
                     });
                 match deployment {
                     Ok(()) => return Ok(()),
-                    Err(StartError::Candidate(error)) => {
-                        packages
-                            .rejected_v3
-                            .record(id, &artifact.version, digest, error);
-                        if offered.is_some() {
-                            return Err(StartError::Candidate(error));
+                    Err(error @ (StartError::Candidate(_) | StartError::LocalExecutable(_))) => {
+                        if let StartError::Candidate(reason) = error
+                            && reason != "module_stopped"
+                        {
+                            packages
+                                .rejected_v3
+                                .record(id, &artifact.version, digest, reason);
                         }
-                        candidate_error.get_or_insert(error);
+                        if offered.is_some() {
+                            return Err(error);
+                        }
+                        candidate_error.get_or_insert(error.code());
                     }
                     Err(error) => return Err(error),
                 }

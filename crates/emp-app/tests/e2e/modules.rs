@@ -1717,14 +1717,13 @@ fn assert_aggregate_account(routes: &Routes, account: &str) {
 fn m02_gateway_switches_protocol_without_rewriting_the_device_store() {
     let old = BuiltModule::current("gateway");
     let next = BuiltModule::gateway_api3();
-    let release = ModuleRelease::start(std::slice::from_ref(&next));
+    let release = ModuleRelease::manual(std::slice::from_ref(&next));
     let routes = Routes::new();
     let workspace = routes.configured_workspace("priority");
     let path = workspace.root.join("state/modules/modules.json");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let legacy = old.stage(path.parent().unwrap());
     let before = json!({"gateway":{"enabled":true,"artifact":legacy,"previous":legacy,
-        "by_host_api":{"3":{"previous":{"version":"1.0.0","digest":"0".repeat(64)}}},
         "versions":{"0.14.2":old.digest},"module_versions":{"0.14.2":old.version}}});
     fs::write(&path, before.to_string()).unwrap();
     let emp = release.start_emp(&workspace);

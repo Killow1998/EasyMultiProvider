@@ -8,6 +8,69 @@ use crate::worker::{MAX_PLAN_BYTES, Plan, ProcessIdentity};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
+enum Client<'a> {
+    Blocking(reqwest::blocking::Client),
+    Background(reqwest::Client, &'a ShutdownRace),
+}
+
+pub(crate) enum Response<'a> {
+    Blocking(reqwest::blocking::Response),
+    Background(reqwest::Response, &'a ShutdownRace, io::Cursor<Vec<u8>>),
+}
+
+impl Response<'_> {
+    pub(crate) fn status(&self) -> reqwest::StatusCode {
+        match self {
+            Self::Blocking(response) => response.status(),
+            Self::Background(response, ..) => response.status(),
+        }
+    }
+
+    pub(super) fn headers(&self) -> &reqwest::header::HeaderMap {
+        match self {
+            Self::Blocking(response) => response.headers(),
+            Self::Background(response, ..) => response.headers(),
+        }
+    }
+}
+
+fn until_shutdown<T: Send>(
+    stop: &ShutdownRace,
+    operation: impl Future<Output = T> + Send,
+) -> Option<T> {
+    let mut result = None;
+    stop(None, pin!(async { result = Some(operation.await) }));
+    result
+}
+
+impl Read for Response<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Blocking(response) => response.read(buffer),
+            Self::Background(response, stop, remainder) => {
+                let count = remainder.read(buffer)?;
+                if count > 0 || buffer.is_empty() {
+                    return Ok(count);
+                }
+                loop {
+                    let chunk = until_shutdown(*stop, response.chunk())
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionAborted))?
+                        .map_err(io::Error::other)?;
+                    let Some(chunk) = chunk else { return Ok(0) };
+                    if !chunk.is_empty() {
+                        let count = buffer.len().min(chunk.len());
+                        buffer[..count].copy_from_slice(&chunk[..count]);
+                        remainder.get_mut().clear();
+                        remainder.get_mut().extend_from_slice(&chunk[count..]);
+                        remainder.set_position(0);
+                        return Ok(count);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ReleaseRead {
     CorePreflight,
@@ -705,7 +768,7 @@ impl UpdateManager {
         Ok(())
     }
 
-    pub(crate) fn open_package(&self, raw_url: &str) -> Result<Response> {
+    pub(crate) fn open_package(&self, raw_url: &str) -> Result<Response<'_>> {
         self.get(
             raw_url,
             "application/octet-stream",
@@ -722,26 +785,56 @@ impl UpdateManager {
         timeout: Duration,
         transport_error: &'static str,
         etag: Option<&str>,
-    ) -> Result<Response> {
+    ) -> Result<Response<'_>> {
         if self.background_stopped(Duration::ZERO) {
             return Err(UpdateError("module_migration_stopped"));
         }
-        let client = self.client_for_network_attempt()?;
+        let builder = self.client_builder();
+        let client = match self.0.stop_background.as_deref() {
+            Some(stop) => builder
+                .build()
+                .map(|client| Client::Background(client, stop)),
+            None => reqwest::blocking::ClientBuilder::from(builder)
+                .timeout(Duration::from_secs(600))
+                .build()
+                .map(Client::Blocking),
+        }
+        .map_err(|_| UpdateError("update_failed"))?;
         let mut url = Url::parse(raw_url).map_err(|_| UpdateError("invalid_download_url"))?;
         for redirect in 0..=MAX_REDIRECTS {
             self.validate_url(&url)?;
-            let mut request = client
-                .get(url.clone())
-                .timeout(timeout)
-                .header("Accept", accept);
-            if url.as_str() == raw_url
-                && let Some(etag) = etag
-                    .filter(|value| value.len() <= 1024)
-                    .and_then(|value| reqwest::header::HeaderValue::from_str(value).ok())
-            {
-                request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+            let etag = (url.as_str() == raw_url)
+                .then_some(etag)
+                .flatten()
+                .filter(|value| value.len() <= 1024)
+                .and_then(|value| reqwest::header::HeaderValue::from_str(value).ok());
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(
+                reqwest::header::ACCEPT,
+                accept.parse().expect("static Accept header"),
+            );
+            if let Some(etag) = etag {
+                headers.insert(reqwest::header::IF_NONE_MATCH, etag);
             }
-            let response = request.send().map_err(|error| {
+            let response = match &client {
+                Client::Blocking(client) => client
+                    .get(url.clone())
+                    .timeout(timeout)
+                    .headers(headers)
+                    .send()
+                    .map(Response::Blocking),
+                Client::Background(client, stop) => until_shutdown(*stop, async {
+                    client
+                        .get(url.clone())
+                        .timeout(timeout)
+                        .headers(headers)
+                        .send()
+                        .await
+                })
+                .ok_or(UpdateError("module_migration_stopped"))?
+                .map(|response| Response::Background(response, *stop, io::Cursor::default())),
+            }
+            .map_err(|error| {
                 self.transport_error(&error);
                 UpdateError(transport_error)
             })?;
@@ -758,8 +851,7 @@ impl UpdateManager {
                 .get(reqwest::header::LOCATION)
                 .and_then(|value| value.to_str().ok())
                 .ok_or(UpdateError("invalid_download_url"))?;
-            url = response
-                .url()
+            url = url
                 .join(location)
                 .map_err(|_| UpdateError("invalid_download_url"))?;
         }

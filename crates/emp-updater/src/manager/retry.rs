@@ -78,8 +78,8 @@ impl UpdateManager {
                 })
             );
             let delay = NETWORK_RETRY_BACKOFF[usize::from(count - 1)].get();
-            if let Some(stop) = &self.0.stop_background {
-                if stop(delay) {
+            if self.0.stop_background.is_some() {
+                if self.background_stopped(delay) {
                     return Err(UpdateError("module_migration_stopped"));
                 }
                 continue;

@@ -1700,7 +1700,7 @@ fn m04_handoff_waits_for_an_old_stream_and_continues_its_history() {
     let workspace = inference_fixture(&upstream);
     let old = super::packaged_module(false);
     let next = super::packaged_module(true);
-    let release = ModuleRelease::start(std::slice::from_ref(&next));
+    let release = ModuleRelease::manual(std::slice::from_ref(&next));
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
     let record = old.stage(&directory);

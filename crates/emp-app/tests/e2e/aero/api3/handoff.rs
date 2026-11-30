@@ -336,15 +336,14 @@ fn check_handoff(action: u8, same_generation: bool) {
         address,
     );
     let candidate_digest = candidate.digest.clone();
-    let release = ModuleRelease::start(&[]);
+    let release = ModuleRelease::manual(&[]);
     release.publish(&candidate, Fault::None);
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
     let old_artifact = old.stage(&directory);
     save_modules(
         &workspace,
-        &json!({"aero":{"enabled":true,"versions":{},"artifact":old_artifact,
-            "by_host_api":{"3":{"previous":{"version":"0.10.6-beta","digest":"0".repeat(64)}}}}}),
+        &json!({"aero":{"enabled":true,"versions":{},"artifact":old_artifact}}),
     );
     let settings = fs::read(directory.join("modules.json")).unwrap();
     let database = workspace.root.join("aero/sessions.sqlite3");
@@ -503,14 +502,13 @@ fn aero_can_change_again_after_a_concurrent_control_failure_reaps_its_worker() {
     let address = gate.local_addr().unwrap();
     let old = worker(&workspace, "broken-control", address);
     let candidate = worker(&workspace, "staged", address);
-    let release = ModuleRelease::start(&[candidate]);
+    let release = ModuleRelease::manual(&[candidate]);
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
     let artifact = old.stage(&directory);
     save_modules(
         &workspace,
-        &json!({"aero":{"enabled":true,"versions":{},"artifact":artifact,
-            "by_host_api":{"3":{"previous":{"version":"0.10.6-beta","digest":"0".repeat(64)}}}}}),
+        &json!({"aero":{"enabled":true,"versions":{},"artifact":artifact}}),
     );
     let mut command = workspace.command();
     command.args(workspace.serve_arguments());
@@ -739,10 +737,10 @@ fn packaged_handoff(fail: bool) {
     } else {
         super::super::packaged_module(true)
     };
-    let release = ModuleRelease::start(&[candidate]);
+    let release = ModuleRelease::manual(&[candidate]);
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
-    let (mut installs, starts) = if fail {
+    let (installs, starts) = if fail {
         let (old, starts) = super::super::packaged_module(false).stage_with_start_log(&directory);
         (
             json!({"aero":{"enabled":true,"versions":{},"artifact":old}}),
@@ -751,8 +749,6 @@ fn packaged_handoff(fail: bool) {
     } else {
         (json!({"aero":aero_install(&workspace, false)}), None)
     };
-    installs["aero"]["by_host_api"]["3"]["previous"] =
-        json!({"version":"0.10.6-beta","digest":"0".repeat(64)});
     save_modules(&workspace, &installs);
     let mut command = workspace.command();
     command.args(workspace.serve_arguments());

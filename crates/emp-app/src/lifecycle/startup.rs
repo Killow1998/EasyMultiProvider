@@ -310,12 +310,10 @@ impl ServerHandle {
                 manager.startup_confirmation_timed_out();
                 return Ok(());
             }
-            let pending = receipt
-                .as_ref()
-                .and_then(|receipt| receipt.plan.module_preparation.as_ref())
-                .map(|plan| plan.pending_restore.clone())
-                .unwrap_or_default();
-            if let Some(receipt) = receipt {
+            let mut pending = Vec::new();
+            if let Some(mut receipt) = receipt {
+                let plan = receipt.plan.module_preparation.take().unwrap_or_default();
+                pending = plan.pending_restore;
                 receipt.cleanup();
                 manager.set_startup_pending(false);
             }

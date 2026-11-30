@@ -17,12 +17,13 @@ use super::release::{Asset, MAX_RELEASE_BYTES, UpdateEndpoints, current_asset_na
 use super::worker::{ModulePreparation, installation_target};
 use super::{Result, UpdateError};
 use reqwest::Url;
-use reqwest::blocking::{Client, Response};
 use serde::Serialize;
 use serde_json::json;
 use std::fs;
-use std::io::Read;
+use std::future::{Future, pending};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::pin::{Pin, pin};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -69,8 +70,11 @@ struct Inner {
     observe: Arc<UpdateObserver>,
     prepare_modules: Option<Arc<PrepareModules>>,
     trace: Mutex<Option<trace::UpdateTrace>>,
-    stop_background: Option<Box<dyn Fn(Duration) -> bool + Send + Sync>>,
+    stop_background: Option<Box<ShutdownRace>>,
 }
+
+type ShutdownRace =
+    dyn Fn(Option<Duration>, Pin<&mut (dyn Future<Output = ()> + Send)>) -> bool + Send + Sync;
 
 type UpdateObserver = dyn Fn(&str, &serde_json::Value) + Send + Sync;
 type PrepareModules = dyn Fn(&UpdateManager, &str) -> Result<PreparedModules> + Send + Sync;
@@ -247,12 +251,19 @@ impl UpdateManager {
         })))
     }
 
-    pub fn migrate_modules<T>(
+    pub fn migrate_modules<T, A>(
         &self,
-        mut pending: Vec<T>,
-        stop: impl Fn(Duration) -> bool + Send + Sync + 'static,
-        mut migrate: impl FnMut(&Self, &T) -> std::result::Result<(), String>,
+        pending: Vec<T>,
+        stop: impl Fn(Option<Duration>, Pin<&mut (dyn Future<Output = ()> + Send)>) -> bool
+        + Send
+        + Sync
+        + 'static,
+        mut stage: impl FnMut(&Self, &T) -> std::result::Result<Option<A>, String>,
+        mut commit: impl FnMut(&T, A) -> std::result::Result<Option<A>, String>,
     ) {
+        if cfg!(debug_assertions) && std::env::var_os("EMP_TEST_MANUAL_MODULE_CHANGES").is_some() {
+            return;
+        }
         let mut updater = Self::with_endpoints(
             self.0.executable.clone(),
             Vec::new(),
@@ -264,11 +275,26 @@ impl UpdateManager {
         let inner = Arc::get_mut(&mut updater.0).unwrap();
         inner.observe = Arc::clone(&self.0.observe);
         inner.stop_background = Some(Box::new(stop));
+        let mut pending: Vec<_> = pending.into_iter().map(|item| (item, None)).collect();
         while !pending.is_empty() {
-            pending.retain(|item| {
-                !updater.background_stopped(Duration::ZERO)
-                    && migrate(&updater, item)
-                        .is_err_and(|error| updater.network_failure(&error).is_some())
+            pending.retain_mut(|(item, staged)| {
+                if updater.background_stopped(Duration::ZERO) {
+                    return false;
+                }
+                let candidate = match staged.take() {
+                    Some(artifact) => Ok(Some(artifact)),
+                    None => stage(&updater, item),
+                };
+                match candidate.and_then(|artifact| match artifact {
+                    Some(artifact) => commit(item, artifact),
+                    None => Ok(None),
+                }) {
+                    Ok(deferred) => {
+                        *staged = deferred;
+                        staged.is_some()
+                    }
+                    Err(error) => updater.network_failure(&error).is_some(),
+                }
             });
             if pending.is_empty()
                 || updater.background_stopped(NETWORK_RETRY_BACKOFF.last().unwrap().get())
@@ -282,23 +308,20 @@ impl UpdateManager {
         self.0
             .stop_background
             .as_ref()
-            .is_some_and(|stop| stop(wait))
+            .is_some_and(|stop| stop(Some(wait), pin!(pending())))
     }
 
-    fn client_for_network_attempt(&self) -> Result<Client> {
-        let mut client_builder = Client::builder()
+    fn client_builder(&self) -> reqwest::ClientBuilder {
+        let mut client_builder = reqwest::Client::builder()
             .https_only(!self.0.endpoints.allow_loopback_http)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(600))
             .user_agent(format!("EMP/{}", self.snapshot().current_version));
         if self.0.endpoints.allow_loopback_http {
             client_builder = client_builder.no_proxy();
         }
         client_builder
-            .build()
-            .map_err(|_| UpdateError("update_failed"))
     }
 
     pub fn startup_pending(&self) -> bool {
