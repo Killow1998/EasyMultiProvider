@@ -16,6 +16,8 @@ pub(super) struct Traffic {
     pub(super) warmups: usize,
     pub(super) rejected_large: usize,
     pub(super) application_bytes: usize,
+    pub(super) http_encoded_bytes: Vec<usize>,
+    pub(super) socket_read_bytes: usize,
     pub(super) generated_hashes: Vec<String>,
     pub(super) cancelled_prefills: usize,
     pub(super) inline_rejections: usize,
@@ -43,6 +45,33 @@ pub(super) struct Upstream {
     pub(super) traffic: Arc<Mutex<Traffic>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+struct CountedSocket<'a> {
+    stream: &'a mut TcpStream,
+    traffic: &'a Mutex<Traffic>,
+}
+
+impl Read for CountedSocket<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_nonblocking(true)?;
+        let count = self.stream.read(buffer);
+        self.stream.set_nonblocking(false)?;
+        if let Ok(count) = count {
+            self.traffic.lock().unwrap().socket_read_bytes += count;
+        }
+        count
+    }
+}
+
+impl Write for CountedSocket<'_> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 pub(super) fn append_input(hash: &mut Sha256, body: &Value) {
@@ -106,9 +135,11 @@ impl Upstream {
                         append_input(&mut hash, &body);
                         let mut stats = traffic.lock().unwrap();
                         stats.http_requests += 1;
+                        stats.http_encoded_bytes.push(size);
+                        stats.socket_read_bytes += raw.head.len() + size;
                         stats.application_bytes += bytes.len();
                         stats.generated_hashes.push(format!("{:x}", hash.finalize()));
-                        let output = if matches!(fault, Fault::DisconnectFull | Fault::DisconnectFullOnce) {
+                        let output = if matches!(fault, Fault::DisconnectFull | Fault::DisconnectFullOnce | Fault::DisconnectIncremental | Fault::RejectIncremental) {
                             json!([{"id":format!("msg_http_{}",stats.http_requests),"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]}])
                         } else {
                             json!([])
@@ -125,13 +156,15 @@ impl Upstream {
                     let connection = {
                         let mut stats = traffic.lock().unwrap();
                         stats.ws_connections += 1;
+                        stats.socket_read_bytes += raw.head.len() + raw.body_prefix.len();
                         stats.ws_connections
                     };
                     if fault == Fault::ResetConnection {
                         stream.shutdown(std::net::Shutdown::Both).unwrap();
                         return;
                     }
-                    let mut ws = WebSocketConnection::new(&mut stream);
+                    let mut socket = CountedSocket { stream: &mut stream, traffic: &traffic };
+                    let mut ws = WebSocketConnection::new_with_prefix(&mut socket, &raw.body_prefix).unwrap();
                     if limit > emp_transport::MAX_PROXY_REQUEST_BYTES {
                         ws.set_max_message_bytes(limit).unwrap();
                     }
@@ -140,7 +173,7 @@ impl Upstream {
                     let mut sequence = 0;
                     let mut context_bytes = 0;
                     while !stop.load(Ordering::Acquire) {
-                        let text = match ws.poll_text_ready() {
+                        let text = match ws.poll_text() {
                             Ok(WebSocketPoll::Text(text)) => text,
                             Ok(WebSocketPoll::Pending) => {
                                 thread::sleep(Duration::from_millis(1));
@@ -199,7 +232,7 @@ impl Upstream {
                                     ws.send_json(&json!({"type":"error","status":400,"error":{"code":"websocket_connection_limit_reached","message":"Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."}})).unwrap();
                                     continue;
                                 }
-                                Fault::DisconnectIncremental => { ws.close(1001, "synthetic disconnect"); break; }
+                                Fault::DisconnectIncremental => { ws.close(1011, "synthetic disconnect"); break; }
                                 Fault::RejectIncremental => {
                                     ws.send_json(&json!({"type":"error","status":400,"error":{"code":"previous_response_not_found","message":"synthetic state loss"}})).unwrap();
                                     last_id.clear();
@@ -216,7 +249,7 @@ impl Upstream {
                                 Fault::SilentPrefill => {
                                     traffic.lock().unwrap().warmups += 1;
                                     while !stop.load(Ordering::Acquire) {
-                                        match ws.poll_text_ready() {
+                                        match ws.poll_text() {
                                             Ok(WebSocketPoll::Pending) => thread::sleep(Duration::from_millis(1)),
                                             Ok(WebSocketPoll::Closed{..}) | Err(_) => {
                                                 traffic.lock().unwrap().cancelled_prefills += 1;
@@ -248,7 +281,7 @@ impl Upstream {
                         last_id = format!("resp_{connection}_{sequence}");
                         ws.send_json(&json!({"type":"response.created","response":{"id":last_id,"status":"in_progress"}})).unwrap();
                         let mut output = Vec::new();
-                        if !warmup && matches!(fault, Fault::RejectInlineIds(_) | Fault::DisconnectFullOnce) {
+                        if !warmup && matches!(fault, Fault::RejectInlineIds(_) | Fault::DisconnectFullOnce | Fault::DisconnectIncremental | Fault::RejectIncremental) {
                             let item = json!({"id":format!("msg_{connection}_{sequence}"),"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]});
                             ws.send_json(&json!({"type":"response.output_item.added","output_index":0,"item":item})).unwrap();
                             ws.send_json(&json!({"type":"response.output_text.delta","item_id":item["id"],"output_index":0,"content_index":0,"delta":"OK"})).unwrap();

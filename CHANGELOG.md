@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.15.12 (2026-11-29)
+
+### 中文
+
+#### 问题修复
+
+- **Codex 续接时减少重复上传。** Native 请求的 WebSocket 临时断开后，EMP 可以新建连接恢复会话，之后继续只发送新增内容。请求临时走 HTTP 时，Codex 会收到正确的续接状态，避免下一轮先报错再重发历史。
+- **订阅缺少登录凭据时给出正确提示。** 删去本机共享登录后，旧的网络错误不会一直留在服务列表。EMP 会提示到「团队空间」同步订阅，或重新导入个人登录凭据。
+
+#### 团队空间 0.10.3-beta
+
+- 加入团队和登录时会说明本机登录有效期为七天。会话失效后，「团队空间」按钮会亮起红点，并引导你重新登录。
+
+先在 EMP 检查更新并安装 Core 0.15.12，再到「模组 → 团队空间」检查更新。现有团队 VPS 可继续运行。
+
+### English
+
+#### Fixes
+
+- **Upload less repeated history when Codex resumes.** After a temporary WebSocket disconnect on a Native route, EMP can open a new connection for recovery and resume sending only new input afterward. HTTP fallback communicates the correct continuation state so the next turn avoids a failed resume before resending history.
+- **Get the right guidance when a subscription lacks credentials.** An old network error no longer stays on a subscription after its local shared credentials are removed. EMP directs you to sync it in Team Workspace or re-import personal credentials.
+
+#### Team Workspace 0.10.3-beta
+
+- The join and sign-in screens explain that sign-in on this device lasts seven days. When the session expires, a red dot on **Team Workspace** directs you to sign in again.
+
+Update EMP Core to 0.15.12 first, then check for updates under **Modules → Team Workspace**. Your existing team VPS can stay running.
+
 ## 0.15.11 (2026-11-23)
 
 ### 中文

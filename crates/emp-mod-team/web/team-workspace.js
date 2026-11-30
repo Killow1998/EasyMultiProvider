@@ -1,3 +1,7 @@
+registerUiCopy({
+  "modules.team_sign_in_validity": ["此设备的团队登录有效期为 7 天，到期后需重新登录。", "Team sign-in on this device lasts 7 days. Sign in again when it expires."]
+});
+
 function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, memberRemoval, getState, onChange, onSync}) {
   let current = {joined:false}, inviteTick, pendingTick, pendingAccount = null;
   const title = () => tr('modules.team_workspace');
@@ -70,9 +74,12 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
   const profiles = createTeamProfiles({action,openModal,$,esc,tr,scope,number,tokens,roleName,roleBadge,date,compact,compactSpend,planTag,failure,subscriptionHead});
   const summaryCell = (label, value) => `<div><dt>${tr(label)}</dt><dd>${value}</dd></div>`;
 
-  async function refresh() {
-    current = await api('/api/team/status');
-    changed();
+  async function refresh({quiet = false} = {}) {
+    const previous = current;
+    const status = await api('/api/team/status');
+    if (previous !== current) return;
+    current = status;
+    if (!quiet || JSON.stringify(previous) !== JSON.stringify(status)) changed();
   }
 
   // Background duties of a joined EMP: the EMPT wordmark, and for administrators, join requests that
@@ -142,7 +149,7 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
 
   function open(back) {
     stopPending();
-    if (!current.joined) return pendingAccount ? pending(back, pendingAccount) : join(back);
+    if (!current.joined) return pendingAccount ? pending(back, pendingAccount) : join(back, current.sign_in_required);
     remember(current.base, current.identity?.workspace?.name);
     const member = scope();
     const workspace = current.identity.workspace.name;
@@ -230,7 +237,7 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
       current = result;
       if (!current.joined) {
         changed();
-        if (view.isConnected) join(back);
+        if (view.isConnected) join(back, current.sign_in_required);
         return;
       }
       if (prior.role !== scope().role || prior.publish !== scope().publish || prior.sync !== scope().sync) {
@@ -239,8 +246,8 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
       }
     }).catch(error => {
       if (!view.isConnected) return;
-      if (error.status === 401 || error.payload?.error?.code === 'workspace_authentication_required') {
-        current = {joined:false,base:current.base};
+      if (error.payload?.error?.code === 'workspace_authentication_required') {
+        current = {joined:false,base:current.base,sign_in_required:true};
         changed();
         join(back, true);
       } else showError(view,error);
@@ -439,7 +446,8 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
     const field = (id, label, input, help = '') => `<div class="team-field"><div class="team-field-label"><label for="${id}">${label}</label>${help ? shadowHelp(help) : ''}</div>${input}</div>`;
     const iconButton = (id, icon, label, extra = '') => `<button type="button" class="secondary team-icon-button" id="${id}" data-icon="${icon}" title="${esc(label)}" aria-label="${esc(label)}" ${extra}></button>`;
     openModal(tr(signingIn ? 'modules.sign_in' : 'modules.join_workspace'), `<form id="team_login" class="team-form" novalidate>
-      ${current.recovery_required ? `<p class="setting-help">${tr('modules.recover_team_services')}</p>` : ''}
+      ${current.recovery_required ? `<p class="setting-help">${tr('modules.recover_team_services')}</p>`
+        : current.sign_in_required ? `<p class="setting-help">${tr('modules.team_sign_in_required')}</p>` : ''}
       <div class="team-origin">
         <div class="team-origin-head"><span>${tr('modules.workspace')}</span>
           <span class="team-origin-tools">${iconButton('team_discover','refresh',tr('modules.find_nearby_workspace'))}${iconButton('team_origin_settings','settings',tr('modules.enter_address'),'aria-expanded="false" aria-controls="team_base_field"')}</span></div>
@@ -460,6 +468,7 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
           signingIn ? '<input id="team_password" type="password" autocomplete="current-password" required>' : '<input id="team_password" type="password" minlength="12" maxlength="256" autocomplete="new-password" required>',
           signingIn ? '' : tr('modules.password_help'))}
       </div>
+      <p class="setting-help">${tr('modules.team_sign_in_validity')}</p>
       <p class="team-form-switch">${tr(signingIn ? 'modules.no_account_yet' : 'modules.already_member')}<button type="button" id="team_switch_entry">${tr(signingIn ? 'modules.join_workspace' : 'modules.sign_in')}</button></p>
       <button type="submit" hidden></button>
     </form>`, tr(signingIn ? 'modules.sign_in' : 'modules.request_to_join'), async () => {
@@ -1164,5 +1173,5 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
     clearApprovals();
   }
 
-  return {open,refresh,stopInvite,watch,dispose};
+  return {open,refresh,stopInvite,watch,dispose,signInRequired:() => current.sign_in_required === true};
 }

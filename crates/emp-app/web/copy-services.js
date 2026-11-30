@@ -138,6 +138,7 @@ registerUiCopy({
   "services.remove_service_and_its_models": ["移除服务 {name} 及其模型？","Remove service {name} and its models?"],
   "services.service_removed": ["服务已移除","Service removed"],
   "services.not_signed_in": ["未登录","Not signed in"],
+  "services.team_credentials_removed": ["本机已没有此订阅的登录凭据。请重新同步团队订阅，或导入个人登录凭据。","This device no longer has credentials for this subscription. Sync from Team Workspace or import your own credentials."],
   "services.sign_in_expired": ["登录已失效","Sign-in expired"],
   "services.models_managed_by_native": ["模型由 Native 管理","Models managed by Native"],
   "services.duplicate_account": ["重复账号","Duplicate account"],

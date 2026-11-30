@@ -21,13 +21,14 @@ limits and first-event/idle deadlines. After a validated terminal event, cleanup
 may drain at most 64 KiB within 100 ms. Unread, cancelled or unfinished responses
 lose their connection; cleanup does not extend generation timeouts.
 
-Native WebSocket failures can temporarily use HTTP/SSE. The affected route waits
-30 seconds before a later full-history request may try WebSocket again. An
-incremental request that cannot reuse its continuation asks Codex to resend full
-history; EMP does not forward its delta as a complete conversation. A failed
-probe does not automatically repeat inference. The implementation is in
-`crates/emp-app/src/services/native_connections.rs` and the native continuation
-path.
+The upstream WebSocket owns its response ID and conversation scope. If an
+incremental request cannot reuse that continuation, EMP asks Codex to resend
+full history. An ordinary incremental disconnect leaves that recovery free to
+open a new WebSocket. A failed handshake, a peer size rejection, or a failure
+sending or streaming a full request can defer WebSocket on that route for
+30 seconds. HTTP/SSE fallback returns an empty completion ID over the downstream
+WebSocket so Codex can send the next turn without trying to resume that HTTP
+response.
 
 ## Verification
 

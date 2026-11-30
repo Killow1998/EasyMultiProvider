@@ -92,27 +92,22 @@ pub(crate) fn accounts_snapshot(state: &ServerState) -> Option<Value> {
         .backend
         .team
         .label_subscription_permissions(&mut accounts);
-    let mut errors = state
-        .backend
-        .accounts
-        .quota_refresh_errors
-        .lock()
-        .ok()
-        .map(|errors| {
-            errors
-                .iter()
-                .map(|(key, value)| (key.clone(), Value::String(value.clone())))
-                .collect::<serde_json::Map<_, _>>()
-        })?;
+    let last_errors = state.backend.accounts.quota_refresh_errors.lock().ok()?;
+    let mut errors = serde_json::Map::new();
+    if let Some(error) = last_errors.get("@native") {
+        errors.insert("@native".to_owned(), Value::String(error.clone()));
+    }
     for account in config["accounts"].as_array().expect("normalized accounts") {
-        if let Some(source) = account["_emp_shared_source"].as_str() {
-            let id = account["id"].as_str().expect("normalized account ID");
-            errors.remove(id);
-            if let Some(error) = errors.get(source).cloned() {
-                errors.insert(id.to_owned(), error);
-            }
+        if account["auth_file"] == "" {
+            continue;
+        }
+        let id = account["id"].as_str().expect("normalized account ID");
+        let source = account["_emp_shared_source"].as_str().unwrap_or(id);
+        if let Some(error) = last_errors.get(source) {
+            errors.insert(id.to_owned(), Value::String(error.clone()));
         }
     }
+    drop(last_errors);
     Some(serde_json::json!({
         "native_account": native_account_snapshot(state, &config),
         "accounts": accounts,

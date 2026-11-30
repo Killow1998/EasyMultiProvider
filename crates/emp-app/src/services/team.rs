@@ -67,6 +67,8 @@ struct Store {
     device: String,
     session: Option<Session>,
     imported: BTreeMap<String, Imported>,
+    #[serde(default)]
+    sign_in_required: bool,
     #[serde(skip)]
     recovery_required: bool,
 }
@@ -279,7 +281,12 @@ impl TeamState {
                 json!({"joined":true,"base":session.base,"identity":identity})
             }
             None => {
-                json!({"joined":false,"recovery_required":store.recovery_required || !store.imported.is_empty()})
+                let recovery_required = store.recovery_required || !store.imported.is_empty();
+                json!({
+                    "joined": false,
+                    "sign_in_required": store.sign_in_required || recovery_required,
+                    "recovery_required": recovery_required,
+                })
             }
         })
     }
