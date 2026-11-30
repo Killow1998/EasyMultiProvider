@@ -234,6 +234,7 @@ registerUiCopy({
   "modules.subscription_you_were_reminded": ["有成员提醒你更新此订阅", "A member asked you to update this subscription"],
   "modules.synced_skipped_native": ["已跳过与本机 Native 相同的 {count} 个账号。", "Skipped {count} accounts already used by Native."],
   "modules.module_unavailable": ["模组未能加载", "Module unavailable"],
+  "modules.migration_pending": ["已暂停，等待迁移", "Paused, waiting for migration"],
   "modules.modules": ["模组", "Modules"],
   "modules.view_info": ["查看{name}信息", "View {name} information"],
   "modules.my_usage": ["我的用量", "My usage"],

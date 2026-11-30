@@ -10,6 +10,8 @@ use emp_modules::{
 };
 use std::time::Instant;
 
+mod pause;
+
 const MODULES: &str = "/api/modules";
 
 #[test]
@@ -18,6 +20,13 @@ fn api3_fixture() {
         return;
     };
     let version = std::env::var("EMP_TEST_MIGRATION_VERSION").unwrap();
+    if id == "team" {
+        let output = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/fd/3")
+            .unwrap();
+        return emp_mod_team_api3::run(BufReader::new(std::io::stdin()), output).unwrap();
+    }
     let contribution = if id == "gateway" {
         "gateway_plan"
     } else {

@@ -1254,13 +1254,24 @@ impl Modules {
                 requested.push((module, Some((item.host_api == 3, artifact))));
             }
         }
-        requested.extend(Module::ALL.into_iter().filter_map(|module| {
-            plan.is_none_or(|plan| {
-                !plan.required.iter().any(|item| item.id == module.id())
-                    && !plan.pending_restore.iter().any(|id| id == module.id())
-            })
-            .then_some((module, None))
-        }));
+        for module in Module::ALL {
+            if plan.is_some_and(|plan| plan.required.iter().any(|item| item.id == module.id())) {
+                continue;
+            }
+            if plan.is_some_and(|plan| plan.pending_restore.iter().any(|id| id == module.id())) {
+                if self
+                    .registry
+                    .installs()
+                    .get(&module)
+                    .is_some_and(|install| install.enabled)
+                {
+                    self.registry
+                        .clear(module, Some("module_migration_pending"));
+                }
+            } else {
+                requested.push((module, None));
+            }
+        }
         let mut pending = Vec::new();
         let mut changed = self.save_on_recovery && startup != Startup::PlannedUpdate;
         for (module, offer) in requested {

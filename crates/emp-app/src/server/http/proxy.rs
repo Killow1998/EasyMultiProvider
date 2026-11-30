@@ -18,6 +18,7 @@ use axum::{
     extract::{ConnectInfo, FromRequestParts},
     http::request::Parts,
 };
+use emp_transport::bearer_token;
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
@@ -115,6 +116,13 @@ pub(crate) fn proxy_identity(
     let supplied_session = request.session_token();
     if gateway.is_some() {
         return gateway;
+    }
+    if request
+        .header("Authorization")
+        .and_then(bearer_token)
+        .is_some_and(|token| state.backend.modules.gateway_clients.holds(token))
+    {
+        return None;
     }
     let local_decision = decision::proxy_path(request.raw_path())
         && local_key_matches(token, state)

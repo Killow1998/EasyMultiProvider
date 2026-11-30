@@ -128,10 +128,7 @@ impl Upstream {
         body: impl Into<Vec<u8>>,
         headers: &[(&str, &str)],
     ) {
-        assert!(
-            matches!(self.requests.try_recv(), Err(mpsc::TryRecvError::Empty)),
-            "unconsumed upstream request"
-        );
+        self.assert_no_request();
         *self.reply.lock().expect("reply") = Reply {
             status,
             content_type: content_type.into(),
@@ -144,9 +141,17 @@ impl Upstream {
         };
     }
 
+    pub fn assert_no_request(&self) {
+        let request = self.requests.try_recv();
+        assert!(
+            matches!(request, Err(mpsc::TryRecvError::Empty)),
+            "unexpected upstream request: {request:?}"
+        );
+    }
+
     pub fn gate_stream(&self, first: String, tail: Option<String>) -> StreamGate {
         let (socket, sockets) = mpsc::channel();
-        let release = self.configure_gated_stream(first, tail, Some(socket));
+        let release = self.configure_gated_reply("text/event-stream", first, tail, Some(socket));
         let observation = Observation::spawn(move |probe| {
             probe.observe(|deadline| {
                 let stream = sockets
@@ -171,16 +176,31 @@ impl Upstream {
 
     #[cfg(target_os = "linux")]
     pub fn hold_stream(&self, first: String, tail: String) -> Sender<()> {
-        self.configure_gated_stream(first, Some(tail), None)
+        self.configure_gated_reply("text/event-stream", first, Some(tail), None)
     }
 
-    fn configure_gated_stream(
+    #[cfg(target_os = "linux")]
+    #[allow(
+        dead_code,
+        reason = "The update process target holds a Team report receipt"
+    )]
+    pub fn hold_json(&self, value: &Value) -> Sender<()> {
+        self.configure_gated_reply(
+            "application/json",
+            String::new(),
+            Some(value.to_string()),
+            None,
+        )
+    }
+
+    fn configure_gated_reply(
         &self,
+        content_type: &'static str,
         first: String,
         tail: Option<String>,
         observe_socket: Option<Sender<TcpStream>>,
     ) -> Sender<()> {
-        self.configure(200, "text/event-stream", first);
+        self.configure(200, content_type, first);
         let (release, released) = mpsc::channel();
         self.reply.lock().expect("reply").gate = Some(Arc::new(GatedReply {
             tail: tail.map(String::into_bytes),

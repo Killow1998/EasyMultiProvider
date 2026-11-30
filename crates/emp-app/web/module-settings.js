@@ -3,6 +3,7 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
   let offers = new Map(), updateCheck, checkedAt = 0;
   let statusRequest = 0, appliedStatus = 0;
   const rowFor = id => rows?.find(row => row.id === id);
+  const waitingForMigration = row => row?.error === 'module_migration_pending';
   const moduleText = (id, suffix = '') => tr(rowFor(id).ui.copy_key + suffix);
   const active = id => rowFor(id)?.active === true;
   const configurable = id => rowFor(id)?.ui.panel?.settings === true;
@@ -83,12 +84,14 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
     const data = await api('/api/modules');
     if (request < appliedStatus) return;
     appliedStatus = request;
+    const migrationChanged = $('emp_modules') && data.modules.some(row => waitingForMigration(row) !== waitingForMigration(rowFor(row.id)));
     if (rows && data.modules.some(row => row.installed_version && !rowFor(row.id)?.installed_version)) checkedAt = 0;
     rows = data.modules;
     migrationAllowed = data.migration_allowed !== false;
     updateControls();
     onChange(rows);
     renderUpdateHints();
+    if (migrationChanged) void open();
   }
 
   function committed(row, action) {
@@ -149,12 +152,14 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
     if (!rows) await refresh();
     openModal(tr('modules.modules'), `<div class="settings-list" id="emp_modules">${rows.map(row => {
       const installed = Boolean(row.installed_version);
-      const repair = installed && row.enabled && row.error;
+      const waiting = waitingForMigration(row);
+      const repair = installed && row.enabled && row.error && !waiting;
       const installAction = !installed || repair ? 'install' : 'uninstall';
       const installLabel = !installed ? 'install' : repair ? 'reinstall' : 'uninstall';
       const toggleAction = row.enabled ? 'disable' : 'enable';
       const removeBlocked = installAction === 'uninstall' && (row.enabled || row.active || row.draining);
       const status = row.draining ? tr('modules.draining') : row.restart_required ? tr('modules.restart_emp_to_apply')
+        : waiting ? tr('modules.migration_pending')
         : row.error === 'module_update_rolled_back' ? tr('modules.update_rolled_back')
         : row.error ? tr('modules.module_unavailable') : '';
       const name = moduleText(row.id);

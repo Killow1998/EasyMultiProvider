@@ -10,6 +10,8 @@ const DEVICE_KEY: &str =
     "emp-client-0000000000000000000000000000000000000000000000000000000000000001";
 const API2_VERSION: &str = "0.10.8-beta";
 const TEAM_VERSION: &str = "0.1.12";
+const TEAM_WORKSPACE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const TEAM_MEMBER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const NONCE: &str = "startup-commit-fixture";
 
 #[test]
@@ -276,6 +278,40 @@ fn second_required_candidate_failure_rolls_back_without_ready_or_install_changes
     }
 }
 
+fn seed_team_usage(
+    workspace: &Workspace,
+    relay: &Upstream,
+    role: &str,
+) -> (emp_storage::usage::ledger::UsageLedger, String) {
+    let state = workspace.root.join("state");
+    let vault = VaultStore::from_sources(None, &state.join("master.key")).unwrap();
+    let device = "dddddddddddddddddddddddddddddddd";
+    let scope = format!("{TEAM_WORKSPACE}:{TEAM_MEMBER}:{device}");
+    vault
+        .write_encrypted_json(
+            &state.join("team-profile.json"),
+            &json!({
+                "session":{"base":relay.base_url().trim_end_matches("/v1"),"token":"fixture","identity":{
+                    "workspace":{"id":TEAM_WORKSPACE},"member":{"id":TEAM_MEMBER,"role":role}
+                }},"imported":{}
+            }),
+        )
+        .unwrap();
+    fs::write(state.join("team-device-id"), device).unwrap();
+    let ledger = emp_storage::usage::ledger::UsageLedger::new(
+        state.join("usage.sqlite3"),
+        Arc::new(emp_storage::usage::pricing::PriceCatalog::new(
+            state.join("api_prices.json"),
+            1.0,
+        )),
+    );
+    ledger.record_completion(&json!({
+        "route":"responses","attempts":1,"request_id":"pending-report","observation_id":"pending-report",
+        "upstream_model":"demo/model","team_usage":{"scope":scope,"share":"fixture-share"}
+    }), 2.0, 1.0, 2.0).unwrap();
+    (ledger, scope)
+}
+
 #[test]
 fn required_candidates_commit_only_after_success() {
     let upstream = Upstream::start();
@@ -305,34 +341,7 @@ fn required_candidates_commit_only_after_success() {
         }])
         .to_string(),
     );
-    let state = fixture.workspace.root.join("state");
-    let vault = VaultStore::from_sources(None, &state.join("master.key")).unwrap();
-    let workspace = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let member = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let device = "dddddddddddddddddddddddddddddddd";
-    let scope = format!("{workspace}:{member}:{device}");
-    vault
-        .write_encrypted_json(
-            &state.join("team-profile.json"),
-            &json!({
-                "session":{"base":relay.base_url().trim_end_matches("/v1"),"token":"fixture","identity":{
-                    "workspace":{"id":workspace},"member":{"id":member,"role":"team_admin"}
-                }},"imported":{}
-            }),
-        )
-        .unwrap();
-    fs::write(state.join("team-device-id"), device).unwrap();
-    let ledger = emp_storage::usage::ledger::UsageLedger::new(
-        state.join("usage.sqlite3"),
-        Arc::new(emp_storage::usage::pricing::PriceCatalog::new(
-            state.join("api_prices.json"),
-            1.0,
-        )),
-    );
-    ledger.record_completion(&json!({
-        "route":"responses","attempts":1,"request_id":"pending-report","observation_id":"pending-report",
-        "upstream_model":"demo/model","team_usage":{"scope":scope,"share":"fixture-share"}
-    }), 2.0, 1.0, 2.0).unwrap();
+    let (ledger, scope) = seed_team_usage(&fixture.workspace, &relay, "team_admin");
     let queued = ledger.team_events(&scope).unwrap();
     assert_eq!(queued.len(), 1);
     let catalog = emp_state::generated_catalog_path(Some(&fixture.workspace.codex_home));
