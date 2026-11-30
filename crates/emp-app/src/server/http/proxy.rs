@@ -120,6 +120,7 @@ pub(crate) fn proxy_identity(
     if request
         .header("Authorization")
         .and_then(bearer_token)
+        .filter(|&core_owned| !local_key_matches(Some(core_owned), state))
         .is_some_and(|token| state.backend.modules.gateway_clients.holds(token))
     {
         return None;
