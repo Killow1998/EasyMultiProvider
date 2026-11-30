@@ -23,8 +23,16 @@ fn api3_fixture() {
     } else {
         "aggregate_plan"
     };
+    let host_ready = std::env::var_os("EMP_TEST_MIGRATION_HOST_READY").map(PathBuf::from);
     let mut handlers = Handlers::default();
     handlers.register(INITIALIZE, move |_, _, _| {
+        if host_ready.as_ref().is_some_and(|ready| !ready.exists()) {
+            return Err(emp_modules::peer::ResponseError {
+                code: emp_modules::peer::ErrorCode::InternalError as i32,
+                message: "management port unavailable".into(),
+                data: None,
+            });
+        }
         Ok(json!({"manifest":{
             "id":id,"module_version":version,"host_api":{"major":3,"min_minor":0},
             "capabilities":{"lifecycle":1},"contributions":[{"type":contribution}]
@@ -57,13 +65,17 @@ fn api3_fixture() {
 }
 
 fn package(root: &Path, id: &str, version: &str, bad: bool) -> BuiltModule {
+    package_with(root, id, version, bad, "")
+}
+
+fn package_with(root: &Path, id: &str, version: &str, bad: bool, env: &str) -> BuiltModule {
     let executable = std::env::current_exe().unwrap();
     let executable = shlex::try_quote(executable.to_str().unwrap()).unwrap();
     let work = if bad {
         "printf 'broken handshake\\n'".into()
     } else {
         format!(
-            "EMP_TEST_MIGRATION_MODULE={id} EMP_TEST_MIGRATION_VERSION={version} exec {executable} --exact startup_commit::migration::api3_fixture --nocapture 3>&1 1>&2"
+            "{env} EMP_TEST_MIGRATION_MODULE={id} EMP_TEST_MIGRATION_VERSION={version} exec {executable} --exact startup_commit::migration::api3_fixture --nocapture 3>&1 1>&2"
         )
     };
     let path = root.join(format!("{id}-{version}"));
@@ -329,6 +341,38 @@ fn migration_rejection_survives_restart_and_does_not_block_other_modules_or_new_
     let core = cold(&fixture, &release);
     wait_for_artifact(&fixture, &fresh, &deadline());
     assert_eq!(release.downloads(), 3);
+    core.stop();
+}
+
+#[test]
+fn host_resource_failures_during_initialize_are_retried_after_restart() {
+    let (fixture, saved) = seed(empty_workspace(), true);
+    let ready = fixture.workspace.root.join("gateway-host-ready");
+    let env = format!(
+        "EMP_TEST_MIGRATION_HOST_READY={}",
+        shlex::try_quote(ready.to_str().unwrap()).unwrap()
+    );
+    let gateway = package_with(&fixture.workspace.root, "gateway", "3.1.0", false, &env);
+    let aggregate = package(&fixture.workspace.root, "aggregate", "3.1.0", false);
+    let release = ModuleRelease::start(&[gateway.clone(), aggregate.clone()]);
+    let core = cold(&fixture, &release);
+    wait_for_artifact(&fixture, &aggregate, &deadline());
+    assert_eq!(
+        status_row(core.port, &core.session, "gateway")["active_revision"],
+        saved["gateway"]["artifact"]["digest"]
+    );
+    core.stop();
+    let rejections = fs::read(fixture.modules.join("rejected-api3.json"))
+        .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap())
+        .unwrap_or_default();
+    assert!(
+        rejections["modules"]["gateway"].is_null(),
+        "a host resource failure was recorded against the artifact: {rejections}"
+    );
+
+    fs::write(&ready, "").unwrap();
+    let core = cold(&fixture, &release);
+    wait_for_artifact(&fixture, &gateway, &deadline());
     core.stop();
 }
 

@@ -7,7 +7,7 @@ use crate::modules::{
 };
 use emp_modules::{
     handshake::{ACTIVATE_STATE, AERO_ACTIVATE, AERO_DRAIN, AERO_ID},
-    peer::{CallError, ProcessDiagnostics},
+    peer::{CallError, ErrorCode, ProcessDiagnostics},
     team_host::WRITER_PROBE,
 };
 use std::{
@@ -166,6 +166,11 @@ impl V3Host {
                     ) =>
                 {
                     StartError::LocalExecutable(error)
+                }
+                ProcessStartError::Handshake(CallError::Remote(host_resource_failure))
+                    if host_resource_failure.code == ErrorCode::InternalError as i32 =>
+                {
+                    StartError::LocalExecutable(io::Error::other(host_resource_failure.message))
                 }
                 _ => StartError::Candidate("incompatible_module"),
             })?;
