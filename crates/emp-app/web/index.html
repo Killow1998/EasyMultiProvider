@@ -1100,7 +1100,7 @@ async function refreshAllAccounts() {
 }
 
 const serviceConnections=createServiceConnections({getState:()=>state,getLanguage:()=>language,cloneState,$,tr,esc,api,openModal,closeModal,persistState,notice,presets:officialProviders,protocolLabel,authLabel,randomId:()=>crypto.randomUUID(),confirmRemoval:question=>confirm(question)});
-const {openClaudeConnectionChooser,openClaudeCpaForm,openLocalClaudeSubscriptionForm,chooseOfficialProvider,openVertexProvider,openCustomProviderForm,editProvider,removeProvider}=serviceConnections;
+const {openClaudeConnectionChooser,openCpaForm,openLocalClaudeSubscriptionForm,chooseOfficialProvider,openVertexProvider,openCustomProviderForm,editProvider,removeProvider}=serviceConnections;
 const modelEditorOptions = {getState:() => state, $, tr, esc, api, persistState, openModal, closeModal, notice, help:shadowHelp, contextHelp, upstreamErrorText, testModelAudio, testModelVision, movePresentation, format:{visionStatus, modalityLabel, compactContext, usableContext}};
 const modelEditor = createModelEditor(modelEditorOptions);
 const {open:openManualModelModal} = modelEditor;
@@ -1245,13 +1245,14 @@ function runDynamicUiAction(element) {
     case 'account-import-auth': codexAccountImport.open(); return true;
     case 'account-import-file': codexAccountImport.chooseFile(); return true;
     case 'service-custom-api': openCustomProviderForm({}, null, {back:modalReturn(), done:modalNavigation.done}); return true;
+    case 'openai-cpa-choose': openCpaForm('codex', {}, null, {back:modalReturn(), done:modalNavigation.done}); return true;
     case 'vertex-provider-choose': openVertexProvider({}, null, {back:modalReturn(), done:modalNavigation.done}); return true;
     case 'provider-remove': removeProvider(id); return true;
     case 'official-provider-choose': chooseOfficialProvider(element.dataset.provider || '', null, {back:modalReturn(), done:modalNavigation.done}); return true;
     case 'openai-image-credit-choose': routingSettings.connectCredit(modalReturn()); return true;
     case 'claude-provider-choose': openClaudeConnectionChooser({}, {back:modalReturn()}); return true;
     case 'claude-local-choose': openLocalClaudeSubscriptionForm((state.providers || []).find(provider => provider.id === id) || {}, null, {back:modalReturn()}); return true;
-    case 'claude-cpa-choose': openClaudeCpaForm((state.providers || []).find(provider => provider.id === id) || {}, null, {back:modalReturn()}); return true;
+    case 'claude-cpa-choose': openCpaForm('claude', (state.providers || []).find(provider => provider.id === id) || {}, null, {back:modalReturn()}); return true;
     case 'claude-change-connection': openClaudeConnectionChooser((state.providers || []).find(provider => provider.id === id) || {}, {back:modalReturn()}); return true;
     case 'model-edit': openManualModelModal(id); return true;
     case 'model-test': testModel(id); return true;

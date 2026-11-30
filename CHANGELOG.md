@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.15.13 (2026-11-30)
+
+### 中文
+
+#### 新增功能
+
+- **在 EMP 里查看 OpenAI CPA 号池余量。** 打开「添加服务 → API → OpenAI CPA」，填入 CPA 地址和服务 Key，再到「管理模型」更新列表。默认使用 Responses，也可选 Chat Completions。
+- 服务端提供 [额度查询接口](https://github.com/Killow1998/EasyMultiProvider/blob/main/docs/usage-accounting.md#cpa-operator-integration) 时，服务列表会显示号池的 5 小时和 7 天余量。悬停可查看各账号的余量和重置时间，点「趋势」可查看整个号池或单个账号的变化。服务端尚未提供额度接口时，模型仍可调用。
+
+### English
+
+#### New
+
+- **Check OpenAI CPA pool quota in EMP.** Go to **Add service → API → OpenAI CPA**, enter the CPA address and service key, then refresh the list in **Manage models**. EMP uses Responses by default and also supports Chat Completions.
+- With a compatible [quota endpoint](https://github.com/Killow1998/EasyMultiProvider/blob/main/docs/usage-accounting.md#cpa-operator-integration), the service row shows the pool's 5-hour and 7-day quota. Hover to see each account's remaining quota and reset time, or open **Trend** to view the pool or an individual account over time. Model calls still work without the quota endpoint.
+
 ## 0.15.12 (2026-11-29)
 
 ### 中文

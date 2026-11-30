@@ -5,8 +5,8 @@ function createQuotaHistory({api,$,tr,esc,openModal,quotaDisplay,afterRead,compa
       quotaHistoryPayload = null, activeQuotaLimit = 'codex',
       quotaHistoryZoom = [], quotaHistoryLoading = false, quotaHistoryLoadingVisible = false, query = null;
   const quotaChartColors = ['#3b82f6','#f59e0b','#10b981','#a855f7','#ef4444','#06b6d4'];
-  function quotaLimitLabel(limitId) { return activeQuotaPool ? (limitId === 'claude' ? tr('services.cpa_quota_pool') : limitId.replace(/^account:/,'')) : ({codex:'Codex', claude:'Claude', codex_bengalfox:'Codex Spark'})[limitId] || limitId; }
-  function quotaSeriesLabel(series) { const duration = compactWindowText(series.window_minutes); const label = duration === '?' ? (series.window_kind === 'primary' ? tr("services.primary") : tr("services.secondary")) : duration; return `${!series.limit_id || series.limit_id === 'codex' ? '' : quotaLimitLabel(series.limit_id) + ' · '}${label}`; }
+  function quotaLimitLabel(limitId) { return activeQuotaPool ? (limitId.startsWith('account:') ? limitId.slice(8) : tr('services.cpa_quota_pool')) : ({codex:'Codex', claude:'Claude', codex_bengalfox:'Codex Spark'})[limitId] || limitId; }
+  function quotaSeriesLabel(series) { const duration = compactWindowText(series.window_minutes); const label = duration === '?' ? (series.window_kind === 'primary' ? tr("services.primary") : tr("services.secondary")) : duration; return `${!series.limit_id || (!activeQuotaPool && series.limit_id === 'codex') ? '' : quotaLimitLabel(series.limit_id) + ' · '}${label}`; }
   function quotaSeriesColor(series, index) { return ({300:'#3b82f6',10080:'#10b981',43200:'#a855f7'})[series.window_minutes] || quotaChartColors[index % quotaChartColors.length]; }
   function quotaPointBreak(previous, point, gapLimit) {
     if (!previous) return '';
@@ -156,14 +156,14 @@ function createQuotaHistory({api,$,tr,esc,openModal,quotaDisplay,afterRead,compa
     const period = periodPickers.quota_history;
     const view = {start:Number(payload.start_at) || period?.start || 0, end:Number(payload.end_at) || period?.end || 0};
     const groups = [...new Set([...(activeQuotaPool ? (payload.account_ids || []).map(id=>'account:'+id) : []), ...allSeries.map(item => item.limit_id || 'codex')])];
+    const preferred = activeQuotaPool ? (payload.pool_limit_id || 'claude') : 'codex';
     if (activeQuotaPool) {
-      if (!groups.includes('claude')) groups.unshift('claude');
+      if (!groups.includes(preferred)) groups.unshift(preferred);
       if (activeQuotaLimit.startsWith('account:') && !groups.includes(activeQuotaLimit)) groups.push(activeQuotaLimit);
     }
-    const preferred = activeQuotaPool ? 'claude' : 'codex';
     if (!groups.includes(activeQuotaLimit)) activeQuotaLimit = groups.includes(preferred) ? preferred : groups[0];
     const series = allSeries.filter(item => (item.limit_id || 'codex') === activeQuotaLimit).sort((a,b) => Number(a.window_minutes)-Number(b.window_minutes));
-    const tabs = activeQuotaPool ? `<select id="quota_history_account" aria-label="${esc(tr('services.account'))}">${['claude',...groups.filter(id=>id!=='claude')].map(id=>`<option value="${esc(id)}">${esc(quotaLimitLabel(id))}</option>`).join('')}</select>`
+    const tabs = activeQuotaPool ? `<select id="quota_history_account" aria-label="${esc(tr('services.account'))}">${[preferred,...groups.filter(id=>id!==preferred)].map(id=>`<option value="${esc(id)}">${esc(quotaLimitLabel(id))}</option>`).join('')}</select>`
       : groups.length > 1 ? `<div class="quota-ranges quota-groups" aria-label="${esc(tr("services.quota_group"))}">${groups.map(id => `<button type="button" class="secondary" data-limit-id="${esc(id)}">${esc(quotaLimitLabel(id))}</button>`).join('')}</div>` : '';
     const planTimeline = view.end > view.start ? quotaPlanTimeline(payload.plans || [],view) : '';
     const legend = `<span>${quotaDisplay.label(tr)}</span>` + series.map((item,index) => { const samples = item.points.filter(point => quotaValidPoint(point) && point.observed_at >= view.start && point.observed_at <= view.end); const last = samples.length ? samples.reduce((latest, point) => Number(point.observed_at) > Number(latest.observed_at) ? point : latest) : null; const color = quotaSeriesColor(item,index); return `<span><i class="quota-swatch" style="background:${color}"></i>${esc(compactWindowText(item.window_minutes))}<strong>${last ? esc(quotaDisplay.value(last.remaining_percent)) + '%' : tr("services.no_data")}</strong></span>`; }).join('');

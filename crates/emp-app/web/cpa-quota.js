@@ -1,11 +1,11 @@
 function createCpaQuotas({getState,api,esc,tr,notice,render,meters,resetText,quotaDisplay}) {
   const busy=new Set(),record=id=>getState()?.provider_quotas?.[id];
   let timer=null;
-  function markup(id) {
+  function markup(id, {showUnsupported = false} = {}) {
     const entry=record(id);
     if(!entry?.refreshable)return '';
     const observed=entry.observation,error=observed?.error_code;
-    if(error==='cpa_quota_unsupported')return '';
+    if(error==='cpa_quota_unsupported' && !showUnsupported)return '';
     if(error)return `<div class="service-quota muted">${esc(tr('services.'+error))}</div>`;
     const quota=observed?.quota;
     if(!quota)return '';
