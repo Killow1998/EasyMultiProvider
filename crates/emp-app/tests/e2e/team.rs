@@ -1116,6 +1116,7 @@ fn rejects_both_catalog_collision_types_and_keeps_aero_sources(protocol: Protoco
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
 fn m03_team_handoff_waits_for_the_old_background_ack() {
     use crate::support::modules::ModuleRelease;
+    use serde_json::Value;
     use std::fs;
 
     let mut fixture = Team::start(Protocol::Api2);
@@ -1123,6 +1124,13 @@ fn m03_team_handoff_waits_for_the_old_background_ack() {
     let next = BuiltModule::team_package(3);
     let release = ModuleRelease::start(std::slice::from_ref(&next));
     fixture.devices.pop().unwrap().stop();
+    let installs = fixture.workspaces[1]
+        .root
+        .join("state/modules/modules.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&installs).unwrap()).unwrap();
+    saved["team"]["by_host_api"]["3"]["previous"] =
+        json!({"version":"1.0.0","digest":"0".repeat(64)});
+    fs::write(&installs, saved.to_string()).unwrap();
     fixture
         .devices
         .push(release.start_emp(&fixture.workspaces[1]));
@@ -1148,7 +1156,6 @@ fn m03_team_handoff_waits_for_the_old_background_ack() {
     ];
     let bytes = || paths.each_ref().map(|path| fs::read(path).unwrap());
     let original = bytes();
-    let installs = root.join("state/modules/modules.json");
     let before = fs::read(&installs).unwrap();
     let (mut stream, upstream) = fixture.stream(&shared, "resp_old_team_writer");
     let receipt = fixture.relay.hold_next_report_reply();

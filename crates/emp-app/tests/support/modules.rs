@@ -319,6 +319,13 @@ pub struct ModuleRelease {
 
 impl ModuleRelease {
     pub fn start(modules: &[BuiltModule]) -> Self {
+        Self::start_intercept(modules, |_| None)
+    }
+
+    pub fn start_intercept(
+        modules: &[BuiltModule],
+        mut intercept: impl FnMut(&str) -> Option<u16> + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind module release");
         let port = listener.local_addr().expect("release address").port();
         let core_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
@@ -351,6 +358,13 @@ impl ModuleRelease {
                 let mut stream = deadline.io(stream);
                 let (line, _, _) = read_message(&mut stream, false).expect("read release request");
                 let path = line.split_whitespace().nth(1).expect("release path");
+                if let Some(status) = intercept(path) {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} Fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
                 let base = format!("http://127.0.0.1:{port}");
                 let mut state = shared.lock().expect("release state");
                 let metadata = |tag: &str, assets: &[Asset]| {

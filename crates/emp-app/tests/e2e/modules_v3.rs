@@ -243,6 +243,7 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
     release.configure(503, "text/plain", "unavailable");
     let emp = start(&workspace, &side, None, Some(&release));
     let wait = deadline();
+    assert_eq!(release.next_request().path, "/v1/releases");
     let mut first = Observation::next(&side, &wait);
     let initialize = &first.value["initialize"];
     assert_ne!(initialize["callback_port"], emp.port);
@@ -308,8 +309,6 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
     .unwrap();
     assert_eq!(saved, installs);
     emp.stop();
-    assert_eq!(release.next_request().path, "/v1/releases");
-    release.assert_idle();
 }
 
 #[test]

@@ -299,6 +299,62 @@ impl Modules {
             .collect())
     }
 
+    pub(crate) fn migrate(&self, state: &Arc<crate::app::ServerState>, pending: &[String]) {
+        if self.v3.is_none() || self.registry_error().is_some() {
+            return;
+        }
+        let candidates = self
+            .registry
+            .installs()
+            .iter()
+            .filter(|(module, install)| {
+                install.enabled
+                    && (!install.has_v3()
+                        && (install.version(None).is_some() || install.previous.is_some())
+                        || pending.iter().any(|id| id == module.id()))
+            })
+            .map(|(&module, install)| (module, install.clone()))
+            .collect();
+        let updates = state.lifecycle.updates();
+        let stopping = Arc::clone(state);
+        updates.manager.migrate_modules(
+            candidates,
+            move |delay| {
+                stopping.backend.transport.runtime.block_on(async {
+                    tokio::time::timeout(delay, stopping.wait_for_shutdown())
+                        .await
+                        .is_ok()
+                })
+            },
+            |updater, (module, install)| {
+                let id = module.id();
+                if self.registry.installs().get(module) != Some(install) {
+                    return Ok(());
+                }
+                let Some(release) = updater.migration_release(id, self.packages.compatible())?
+                else {
+                    return Ok(());
+                };
+                let artifact = self.packages.stage(*module, updater, release, true, true)?;
+                let Some(_permit) = updates.enter() else {
+                    return Ok(());
+                };
+                let probe = self.probe(*module)?;
+                if probe.original.as_ref() != Some(install)
+                    || probe.current.protocol == Some(Protocol::V3)
+                {
+                    return Ok(());
+                }
+                let result = probe.run(Some(install.clone()), None, Some((true, artifact)), None);
+                if *module == Module::Team {
+                    self.team_usage_ready();
+                    legacy_policy(state).team_module_changed();
+                }
+                result.map_err(|error| error.into_io().to_string())
+            },
+        );
+    }
+
     fn release_query(
         &self,
         module: Module,
@@ -387,7 +443,13 @@ impl Modules {
                 } else {
                     ModuleDownload::Install(crate::VERSION)
                 };
-                Some(self.packages.stage(module, updater, &query, download)?)
+                let (api3, release) = updater
+                    .select_module(&query, download, self.packages.compatible())
+                    .map_err(|error| error.to_string())?;
+                Some((
+                    api3,
+                    self.packages.stage(module, updater, release, api3, false)?,
+                ))
             }
             Action::Enable | Action::Disable => {
                 updated.as_mut().ok_or("module_not_installed")?.enabled = action == Action::Enable;
@@ -564,16 +626,20 @@ impl Modules {
         }
         let probe_v3 = |artifact: &Artifact| -> Result<Artifact, String> {
             let host = self.v3.as_ref().ok_or("incompatible_module")?;
-            let prepared = host
-                .prepare(self, module, artifact, verified(artifact)?, false)
-                .map_err(|error| error.code())?;
-            Ok(prepared.artifact.clone())
+            let prepared = host.prepare(self, module, artifact, verified(artifact)?, false);
+            if let Err(StartError::Candidate(reason)) = prepared {
+                self.packages
+                    .rejected_v3
+                    .record(id, &artifact.version, &artifact.digest, reason);
+            }
+            Ok(prepared.map_err(|error| error.code())?.artifact.clone())
         };
         if known {
             for artifact in install.v3_candidates() {
                 if !self
                     .packages
-                    .is_rejected_v3(id, &artifact.version, &artifact.digest)
+                    .rejected_v3
+                    .contains(id, &artifact.version, &artifact.digest)
                     && let Ok(candidate) = probe_v3(artifact)
                 {
                     return Ok(Some((true, candidate)));
@@ -613,7 +679,7 @@ impl Modules {
                         })
                 },
                 |api3, asset| {
-                    let artifact = self.packages.stage_core(module, updater, asset)?;
+                    let artifact = self.packages.stage(module, updater, asset, api3, true)?;
                     if api3 {
                         probe_v3(&artifact)
                     } else {
@@ -1008,7 +1074,9 @@ impl<'a> Probe<'a> {
                 match deployment {
                     Ok(()) => return Ok(()),
                     Err(StartError::Candidate(error)) => {
-                        packages.reject_v3(id, &artifact.version, digest);
+                        packages
+                            .rejected_v3
+                            .record(id, &artifact.version, digest, error);
                         if offered.is_some() {
                             return Err(StartError::Candidate(error));
                         }

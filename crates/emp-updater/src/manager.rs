@@ -1,9 +1,11 @@
 mod catalog;
 pub(super) mod diagnostics;
 mod operations;
+mod rejections;
 mod retry;
 mod trace;
 pub use diagnostics::UpdateDiagnostic;
+pub use rejections::RejectedModules;
 pub use retry::NETWORK_RETRY_BACKOFF;
 #[cfg(test)]
 mod tests;
@@ -67,6 +69,7 @@ struct Inner {
     observe: Arc<UpdateObserver>,
     prepare_modules: Option<Arc<PrepareModules>>,
     trace: Mutex<Option<trace::UpdateTrace>>,
+    stop_background: Option<Box<dyn Fn(Duration) -> bool + Send + Sync>>,
 }
 
 type UpdateObserver = dyn Fn(&str, &serde_json::Value) + Send + Sync;
@@ -240,7 +243,46 @@ impl UpdateManager {
             observe: hooks.observe,
             prepare_modules: hooks.prepare_modules,
             trace: Mutex::new(None),
+            stop_background: None,
         })))
+    }
+
+    pub fn migrate_modules<T>(
+        &self,
+        mut pending: Vec<T>,
+        stop: impl Fn(Duration) -> bool + Send + Sync + 'static,
+        mut migrate: impl FnMut(&Self, &T) -> std::result::Result<(), String>,
+    ) {
+        let mut updater = Self::with_endpoints(
+            self.0.executable.clone(),
+            Vec::new(),
+            &self.snapshot().current_version,
+            self.0.endpoints.clone(),
+            || Ok(()),
+        )
+        .expect("module update client configuration is valid");
+        let inner = Arc::get_mut(&mut updater.0).unwrap();
+        inner.observe = Arc::clone(&self.0.observe);
+        inner.stop_background = Some(Box::new(stop));
+        while !pending.is_empty() {
+            pending.retain(|item| {
+                !updater.background_stopped(Duration::ZERO)
+                    && migrate(&updater, item)
+                        .is_err_and(|error| updater.network_failure(&error).is_some())
+            });
+            if pending.is_empty()
+                || updater.background_stopped(NETWORK_RETRY_BACKOFF.last().unwrap().get())
+            {
+                break;
+            }
+        }
+    }
+
+    fn background_stopped(&self, wait: Duration) -> bool {
+        self.0
+            .stop_background
+            .as_ref()
+            .is_some_and(|stop| stop(wait))
     }
 
     fn client_for_network_attempt(&self) -> Result<Client> {

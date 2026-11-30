@@ -1,5 +1,5 @@
 //! Retry only idempotent network steps, never installation or replacement.
-use super::{Result, UpdateManager, json};
+use super::{Result, UpdateDiagnostic, UpdateError, UpdateManager, json};
 use emp_domain::FixedWait;
 use std::time::Duration;
 
@@ -11,17 +11,14 @@ pub const NETWORK_RETRY_BACKOFF: [FixedWait; 3] = [
 pub(super) const MAX_RETRIES: u8 = NETWORK_RETRY_BACKOFF.len() as u8;
 
 impl UpdateManager {
-    pub(crate) fn retry_network(&self, mut operation: impl FnMut() -> Result<()>) -> Result<()> {
-        if let Ok(mut snapshot) = self.0.snapshot.lock() {
-            snapshot.retry_count = 0;
-        }
-        loop {
-            let Err(error) = operation() else {
-                return Ok(());
-            };
-            let diagnostic = self.0.diagnostic.lock().ok().map(|value| value.clone());
-            let Some(diagnostic) = diagnostic.filter(|value| {
-                matches!(error.0, "update_failed" | "check_failed")
+    pub(super) fn network_failure(&self, error: &str) -> Option<UpdateDiagnostic> {
+        self.0
+            .diagnostic
+            .lock()
+            .ok()
+            .map(|value| value.clone())
+            .filter(|value| {
+                matches!(error, "update_failed" | "check_failed")
                     && matches!(
                         value.stage.as_str(),
                         "check_release" | "read_release" | "download_package"
@@ -42,7 +39,22 @@ impl UpdateManager {
                             )
                         ),
                     }
-            }) else {
+            })
+    }
+
+    pub(crate) fn retry_network<T>(&self, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+        if let Ok(mut snapshot) = self.0.snapshot.lock() {
+            snapshot.retry_count = 0;
+        }
+        loop {
+            if self.background_stopped(Duration::ZERO) {
+                return Err(UpdateError("module_migration_stopped"));
+            }
+            let error = match operation() {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            };
+            let Some(diagnostic) = self.network_failure(error.0) else {
                 return Err(error);
             };
             let count = {
@@ -65,11 +77,18 @@ impl UpdateManager {
                     "http_status": diagnostic.http_status, "os_error": diagnostic.os_error
                 })
             );
+            let delay = NETWORK_RETRY_BACKOFF[usize::from(count - 1)].get();
+            if let Some(stop) = &self.0.stop_background {
+                if stop(delay) {
+                    return Err(UpdateError("module_migration_stopped"));
+                }
+                continue;
+            }
             #[expect(
                 clippy::disallowed_methods,
                 reason = "更新请求失败后按既有指数退避间隔重试"
             )]
-            std::thread::sleep(NETWORK_RETRY_BACKOFF[usize::from(count - 1)].get());
+            std::thread::sleep(delay);
         }
     }
 }

@@ -4,6 +4,8 @@ use emp_updater::worker::UPDATE_READY_WAIT;
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
+mod migration;
+
 const DEVICE_KEY: &str =
     "emp-client-0000000000000000000000000000000000000000000000000000000000000001";
 const API2_VERSION: &str = "0.10.8-beta";
@@ -57,6 +59,7 @@ struct UpdateFixture {
     modules: PathBuf,
     port: u16,
     required: Vec<Value>,
+    pending: Vec<&'static str>,
 }
 
 impl UpdateFixture {
@@ -85,6 +88,7 @@ impl UpdateFixture {
             modules,
             port,
             required: Vec::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -131,27 +135,30 @@ impl UpdateFixture {
             "target":self.target,"candidate":self.job.join("candidate"),"relative_binary":"",
             "parents":[],"args":self.args(),"version":env!("CARGO_PKG_VERSION"),"nonce":NONCE
         });
-        if !self.required.is_empty() {
+        if !self.required.is_empty() || !self.pending.is_empty() {
             plan["modules_prepared"] = json!(true);
-            plan["module_preparation"] = json!({"required":self.required,"pending_restore":[]});
+            plan["module_preparation"] =
+                json!({"required":self.required,"pending_restore":self.pending});
         }
         write_file(&path, &plan.to_string());
         path
     }
 
     fn start_candidate(&self) -> ChildGuard {
+        self.start_candidate_with(|_| {})
+    }
+
+    fn start_candidate_with(&self, configure: impl FnOnce(&mut Command)) -> ChildGuard {
         self.write_plan();
         fs::rename(&self.target, self.job.join("previous")).unwrap();
         fs::rename(self.job.join("candidate"), &self.target).unwrap();
-        ChildGuard(
-            self.workspace
-                .command_for(&self.target)
-                .args(self.args())
-                .env("EMP_UPDATE_READY", self.job.join("ready.json"))
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap(),
-        )
+        let mut command = self.workspace.command_for(&self.target);
+        command
+            .args(self.args())
+            .env("EMP_UPDATE_READY", self.job.join("ready.json"))
+            .stdout(Stdio::null());
+        configure(&mut command);
+        ChildGuard(command.spawn().unwrap())
     }
 
     fn validated_ready(&self, deadline: &Deadline) {

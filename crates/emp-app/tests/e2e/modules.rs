@@ -1724,6 +1724,7 @@ fn m02_gateway_switches_protocol_without_rewriting_the_device_store() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let legacy = old.stage(path.parent().unwrap());
     let before = json!({"gateway":{"enabled":true,"artifact":legacy,"previous":legacy,
+        "by_host_api":{"3":{"previous":{"version":"1.0.0","digest":"0".repeat(64)}}},
         "versions":{"0.14.2":old.digest},"module_versions":{"0.14.2":old.version}}});
     fs::write(&path, before.to_string()).unwrap();
     let emp = release.start_emp(&workspace);

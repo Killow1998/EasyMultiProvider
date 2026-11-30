@@ -70,6 +70,12 @@ fn api2_update(workspace: &Workspace) -> BuiltModule {
     )
 }
 
+fn api2_with_missing_previous(api2: &Value) -> Value {
+    let mut record = install(Some(api2), None);
+    record["by_host_api"]["3"]["previous"] = json!({"version":"1.0.0","digest":"0".repeat(64)});
+    record
+}
+
 fn installed(workspace: &Workspace) -> Value {
     let raw = fs::read(workspace.root.join("state/modules/modules.json")).unwrap();
     serde_json::from_slice::<Value>(&raw).unwrap()["gateway"].clone()
@@ -127,7 +133,10 @@ fn serving_api3_quotes_api3_and_replaces_previous_with_the_serving_artifact() {
 fn api2_quotes_and_installs_an_api3_migration_without_comparing_versions() {
     let workspace = Workspace::new();
     let api2 = v2(&workspace, "gateway", false);
-    save(&workspace, &json!({"gateway":install(Some(&api2), None)}));
+    save(
+        &workspace,
+        &json!({"gateway":api2_with_missing_previous(&api2)}),
+    );
     let (candidate, artifact) = api3(&Workspace::new(), "valid", "1.0.0");
     let release = ModuleRelease::start(&[candidate]);
     release.publish(&api2_update(&workspace), Fault::None);
@@ -189,7 +198,10 @@ fn api2_fallback_quotes_api2_after_the_api3_revision_failed() {
 fn api3_offer_requires_capabilities_and_a_supported_host_minor() {
     let workspace = Workspace::new();
     let api2 = v2(&workspace, "gateway", false);
-    save(&workspace, &json!({"gateway":install(Some(&api2), None)}));
+    save(
+        &workspace,
+        &json!({"gateway":api2_with_missing_previous(&api2)}),
+    );
     let (candidate, _) = api3(&workspace, "valid", "3.1.0");
     let release = ModuleRelease::start(&[]);
     release.publish(&api2_update(&workspace), Fault::None);
@@ -206,7 +218,10 @@ fn api3_offer_requires_capabilities_and_a_supported_host_minor() {
 fn changed_api3_revision_is_rejected_before_download() {
     let workspace = Workspace::new();
     let api2 = v2(&workspace, "gateway", false);
-    save(&workspace, &json!({"gateway":install(Some(&api2), None)}));
+    save(
+        &workspace,
+        &json!({"gateway":api2_with_missing_previous(&api2)}),
+    );
     let (candidate, _) = api3(&workspace, "valid", "3.1.0");
     let release = ModuleRelease::start(std::slice::from_ref(&candidate));
     let (emp, _side) = launch(&workspace, &release);
@@ -246,7 +261,7 @@ fn disabled_api3_update_saves_the_candidate_without_publishing() {
 fn api3_package_that_lied_about_capabilities_leaves_the_old_worker_serving() {
     let workspace = Workspace::new();
     let api2 = v2(&workspace, "gateway", false);
-    let record = install(Some(&api2), None);
+    let record = api2_with_missing_previous(&api2);
     save(&workspace, &json!({"gateway":record}));
     let (candidate, artifact) = api3(&Workspace::new(), "missing-capability", "3.1.0");
     let release = ModuleRelease::start(&[candidate]);
@@ -450,7 +465,10 @@ impl Api3Release {
 async fn s13cfix_official_api3_checksum_failure_exposes_the_api2_update() {
     let workspace = Workspace::new();
     let api2 = v2(&workspace, "gateway", false);
-    save(&workspace, &json!({"gateway":install(Some(&api2), None)}));
+    save(
+        &workspace,
+        &json!({"gateway":api2_with_missing_previous(&api2)}),
+    );
     let release = Api3Release::start(&workspace, true).await;
     let (emp, _side) = release.launch(&workspace);
     let quote = offer(&emp);
@@ -466,6 +484,10 @@ async fn s13cfix_official_api3_checksum_failure_exposes_the_api2_update() {
     assert_eq!(offer(&emp)["latest_version"], "2.1.0");
     assert_eq!(release.downloads(), 1);
     emp.stop();
+    let (emp, _side) = release.launch(&workspace);
+    assert_eq!(offer(&emp)["latest_version"], "2.1.0");
+    assert_eq!(release.downloads(), 1);
+    emp.stop();
 }
 
 #[test]
@@ -476,8 +498,8 @@ fn s13cfix_invalid_api3_asset_leaves_other_quotes_available() {
     save(
         &workspace,
         &json!({
-            "gateway":install(Some(&gateway), None),
-            "decision":install(Some(&decision), None),
+            "gateway":api2_with_missing_previous(&gateway),
+            "decision":api2_with_missing_previous(&decision),
         }),
     );
     use std::env::consts::{ARCH, OS};
@@ -527,8 +549,8 @@ fn an_older_api2_release_without_a_digest_does_not_block_other_quotes() {
     save(
         &workspace,
         &json!({
-            "gateway":install(Some(&gateway), None),
-            "decision":install(Some(&decision), None),
+            "gateway":api2_with_missing_previous(&gateway),
+            "decision":api2_with_missing_previous(&decision),
         }),
     );
     use std::env::consts::{ARCH, OS};
@@ -586,7 +608,10 @@ fn s13cfix_update_without_revision_downloads_the_quoted_protocol() {
 async fn s13cfix_api3_confirmation_reports_a_temporary_manifest_failure() {
     let workspace = Workspace::new();
     let api2 = v2(&workspace, "gateway", false);
-    save(&workspace, &json!({"gateway":install(Some(&api2), None)}));
+    save(
+        &workspace,
+        &json!({"gateway":api2_with_missing_previous(&api2)}),
+    );
     let release = Api3Release::start(&workspace, false).await;
     let (emp, _side) = release.launch(&workspace);
     let quote = offer(&emp);

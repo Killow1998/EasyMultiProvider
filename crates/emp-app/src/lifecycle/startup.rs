@@ -310,11 +310,19 @@ impl ServerHandle {
                 manager.startup_confirmation_timed_out();
                 return Ok(());
             }
+            let pending = receipt
+                .as_ref()
+                .and_then(|receipt| receipt.plan.module_preparation.as_ref())
+                .map(|plan| plan.pending_restore.clone())
+                .unwrap_or_default();
             if let Some(receipt) = receipt {
                 receipt.cleanup();
                 manager.set_startup_pending(false);
             }
-            spawn_workers(&mut handle, enable_catalog_refresh_worker)
+            spawn_workers(&mut handle, enable_catalog_refresh_worker)?;
+            handle.spawn_worker("emp-module-migration", move |state| {
+                modules.migrate(&state, &pending)
+            })
         })();
         if let Err(error) = started {
             handle.confirm_worker_startup_failure(&startup_error_fields(&error));
