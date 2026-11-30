@@ -1,6 +1,26 @@
 //! Shared native request observation and endpoint fixtures.
 use super::*;
 
+pub(super) fn accept_fixture_connection(listener: &TcpListener) -> Option<TcpStream> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream
+                    .set_nonblocking(false)
+                    .expect("blocking fixture stream");
+                return Some(stream);
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct ObservedNativeRequest {
     pub(super) path: String,

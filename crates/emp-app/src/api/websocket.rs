@@ -1,5 +1,3 @@
-//! Responses WebSocket turns and upstream connection ownership.
-
 use crate::api::failure_response::emp_websocket_error;
 use crate::api::failure_response::websocket_router_error;
 use crate::api::history_response::history_stream_error;
@@ -22,7 +20,7 @@ use emp_transport::FailureClass;
 use emp_transport::WebSocketConnection;
 use emp_transport::WebSocketPoll;
 use emp_transport::websocket_accept;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::TcpStream;
@@ -30,107 +28,13 @@ use std::net::TcpStream;
 mod aero;
 mod claude;
 mod control;
+mod delivery;
 mod duplex;
 mod http_stream;
 mod native_socket;
 
+use delivery::ObservedWebSocket;
 use native_socket::{NativeSession, NativeTurnResult, native_stream_error_value};
-
-/// The downstream sender owns delivery evidence; upstream accounting is separate.
-struct ObservedWebSocket<'a, 'stream> {
-    inner: &'a mut WebSocketConnection<'stream, TcpStream>,
-    observation: &'a mut RequestObservation,
-    control: Option<std::sync::Arc<control::Control>>,
-    last_response_id: &'a mut Option<String>,
-    codex: bool,
-}
-impl ObservedWebSocket<'_, '_> {
-    fn warmup(&mut self) -> Result<(), emp_transport::WebSocketError> {
-        let id = "";
-        let usage = serde_json::json!({"input_tokens":0,"input_tokens_details":Value::Null,"output_tokens":0,"output_tokens_details":Value::Null,"total_tokens":0});
-        self.send_json(&serde_json::json!({"type":"response.created","response":{"id":id}}))?;
-        self.send_json(&serde_json::json!({"type":"response.completed","response":{"id":id,"object":"response","status":"completed","output":[],"usage":usage}}))
-    }
-
-    fn reject(
-        &mut self,
-        state: &ServerState,
-        route: &emp_core::ResolvedRoute,
-        body: &Value,
-        headers: &BTreeMap<String, String>,
-        event: &Value,
-    ) {
-        let mut outcome = crate::services::request_outcome::RequestOutcome::new(
-            state,
-            route,
-            body,
-            headers,
-            None,
-            "responses",
-        )
-        .started_at(self.observation.execution_started())
-        .transport("websocket");
-        outcome.observe(event);
-        let _ = self.send_json(event);
-    }
-    fn send_json(&mut self, event: &Value) -> Result<(), emp_transport::WebSocketError> {
-        self.send(event, false)
-    }
-    fn send_upstream_json(&mut self, event: &Value) -> Result<(), emp_transport::WebSocketError> {
-        self.send(event, true)
-    }
-    fn send_stateless_json(
-        &mut self,
-        event: &mut Value,
-        upstream: bool,
-    ) -> Result<(), emp_transport::WebSocketError> {
-        if event["type"] != "response.completed" {
-            return self.send(event, upstream);
-        }
-        // Codex sends full input when the completion has no resumable ID.
-        // Keep the original ID for accounting and late interrupt recognition.
-        let id = std::mem::replace(&mut event["response"]["id"], Value::String(String::new()));
-        let result = self.send(event, upstream);
-        *self.last_response_id = id.as_str().map(str::to_owned);
-        event["response"]["id"] = id;
-        result
-    }
-    fn send(&mut self, event: &Value, upstream: bool) -> Result<(), emp_transport::WebSocketError> {
-        if !self.codex
-            && crate::services::events::codex_event(event["type"].as_str().unwrap_or_default())
-        {
-            return Ok(());
-        }
-        let formatted = self.observation.errors().event(event, upstream);
-        let event = formatted.as_ref().unwrap_or(event);
-        let result = match &self.control {
-            Some(control) => match control.send(self.inner, event) {
-                Ok(false) => return Ok(()),
-                Ok(true) => Ok(()),
-                Err(error) => Err(error),
-            },
-            None => self.inner.send_json(event),
-        };
-        if upstream {
-            self.observation.upstream_event_written(event, result)?;
-        } else {
-            self.observation.event_written(event, result)?;
-        }
-        if crate::services::events::terminal_stream_event(event)
-            && let Some(id) = event["response"]["id"].as_str()
-        {
-            *self.last_response_id = Some(id.to_owned());
-        }
-        Ok(())
-    }
-    fn interrupted(&self) -> bool {
-        self.control.as_ref().is_some_and(|control| {
-            control
-                .interrupted
-                .load(std::sync::atomic::Ordering::Acquire)
-        })
-    }
-}
 
 struct Turn {
     config: Value,
@@ -171,16 +75,15 @@ pub(crate) fn serve_responses_websocket(
         let _ = stream.flush();
         return;
     }
-    let connection_tokens = request
+    let wants_upgrade = request
         .header("Connection")
         .unwrap_or_default()
         .split(',')
-        .map(|value| value.trim().to_ascii_lowercase())
-        .collect::<Vec<_>>();
+        .any(|value| value.trim().eq_ignore_ascii_case("upgrade"));
     if request
         .header("Upgrade")
         .is_none_or(|value| !value.eq_ignore_ascii_case("websocket"))
-        || !connection_tokens.iter().any(|value| value == "upgrade")
+        || !wants_upgrade
         || request.header("Sec-WebSocket-Version") != Some("13")
     {
         let response = json_error_response(
@@ -205,6 +108,7 @@ pub(crate) fn serve_responses_websocket(
         }
     };
     let incoming = request.incoming();
+    let codex = crate::services::events::codex_client(&incoming);
     let head = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     );
@@ -229,14 +133,12 @@ pub(crate) fn serve_responses_websocket(
         return;
     };
     let mut native_session = NativeSession::default();
+    let mut pending_request = None;
     let mut last_response_id = None;
     loop {
-        let next = match native_session.pending_request.take() {
+        let next = match pending_request.take() {
             Some(text) => Ok(Some(text)),
             None => loop {
-                // Drain idle persistent sockets on an explicit native restore.
-                // Active turns stay in their executor until completion; a
-                // restore timeout reopens admission without interrupting them.
                 if state.connection_admission.is_quiescing()
                     || state.shutdown.load(std::sync::atomic::Ordering::Acquire)
                 {
@@ -282,17 +184,16 @@ pub(crate) fn serve_responses_websocket(
             return;
         }
         let decoded_bytes = text.len() as u64;
-        let decoded = serde_json::from_str::<Value>(&text);
+        let decoded = serde_json::from_str::<Map<String, Value>>(&text);
         drop(text);
-        // A steering frame can race the preceding terminal event. It is a
-        // control message, never another inference or a failed model request.
         if let Ok(value) = &decoded
-            && value["type"] == "response.interrupt"
+            && value.get("type").and_then(Value::as_str) == Some("response.interrupt")
         {
-            let late = value["response_id"]
-                .as_str()
+            let late = value
+                .get("response_id")
+                .and_then(Value::as_str)
                 .is_some_and(|id| Some(id) == last_response_id.as_deref())
-                && value["mode"] == "discard_partial_items";
+                && value.get("mode").and_then(Value::as_str) == Some("discard_partial_items");
             state.backend.diagnostics.journal.event("info", "websocket_control", &serde_json::json!({
                 "type":"response.interrupt", "late":late, "accepted":late, "connection_id":connection_id,
                 "error_origin":if late {"none"} else {"emp"}, "error_code":if late {""} else {"invalid_request"}
@@ -325,7 +226,7 @@ pub(crate) fn serve_responses_websocket(
         presentation.thread(incoming.get("thread-id").map(String::as_str));
         observation = observation.with_errors(presentation);
         let mut websocket = ObservedWebSocket {
-            codex: crate::services::events::codex_client(&incoming),
+            codex,
             inner: &mut websocket,
             observation: &mut observation,
             control: None,
@@ -340,9 +241,9 @@ pub(crate) fn serve_responses_websocket(
             ));
             continue;
         };
-        let mut request_body = match decoded {
-            Ok(value @ Value::Object(_)) => value,
-            _ => {
+        let mut request_fields = match decoded {
+            Ok(request) => request,
+            Err(_) => {
                 let _ = websocket.send_json(&emp_websocket_error(
                     400,
                     "invalid_request",
@@ -352,17 +253,15 @@ pub(crate) fn serve_responses_websocket(
             }
         };
         websocket.observation.body(
-            request_body.get("reasoning"),
-            request_body.get("input"),
-            request_body.get("client_metadata"),
-            request_body.get("stream"),
+            request_fields.get("reasoning"),
+            request_fields.get("input"),
+            request_fields.get("client_metadata"),
+            request_fields.get("stream"),
         );
-        if request_body
-            .as_object_mut()
-            .unwrap()
+        if request_fields
             .remove("type")
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .as_deref()
+            .as_ref()
+            .and_then(Value::as_str)
             != Some("response.create")
         {
             let _ = websocket.send_json(&emp_websocket_error(
@@ -372,6 +271,7 @@ pub(crate) fn serve_responses_websocket(
             ));
             continue;
         }
+        let mut request_body = Value::Object(request_fields);
         let etag = response_catalog_etag(state).unwrap_or_default();
         if websocket.send_json(&serde_json::json!({"type":"codex.response.metadata","headers":{"x-models-etag":etag}})).is_err(){return;}
         websocket.observation.phase(Phase::ResolveRoute);
@@ -402,7 +302,7 @@ pub(crate) fn serve_responses_websocket(
                 state,
                 &mut websocket,
                 socket,
-                &mut native_session.pending_request,
+                &mut pending_request,
                 |websocket, monitor| {
                     aero::serve(
                         state,
@@ -637,7 +537,13 @@ pub(crate) fn serve_responses_websocket(
         };
         let (native_turn_activity, native_usage) =
             if turn.route.dialect == emp_core::Dialect::CodexNative {
-                match native_session.serve(state, &turn, &mut websocket, monitor_stream.as_ref()) {
+                match native_session.serve(
+                    state,
+                    &turn,
+                    &mut websocket,
+                    monitor_stream.as_ref(),
+                    &mut pending_request,
+                ) {
                     NativeTurnResult::Finished => continue,
                     NativeTurnResult::Closed => return,
                     NativeTurnResult::HttpFallback(activity, usage) => (activity, usage),
@@ -652,9 +558,6 @@ pub(crate) fn serve_responses_websocket(
             .and_then(|value| value.as_bool())
             .unwrap_or(true);
         if !generate {
-            // HTTP and CLI adapters do not retain a server-side response.
-            // Codex treats an empty response id as a non-resumable warmup and
-            // sends the full first request, rather than an incremental one.
             if websocket.warmup().is_err() {
                 return;
             }
@@ -669,7 +572,7 @@ pub(crate) fn serve_responses_websocket(
             state,
             &mut websocket,
             socket,
-            &mut native_session.pending_request,
+            &mut pending_request,
             |websocket, monitor| {
                 if crate::services::claude_cli::selected(&turn.route) {
                     claude::serve(state, &turn, websocket, monitor)

@@ -108,6 +108,7 @@ impl TeamState {
                 token,
                 identity,
             });
+            store.sign_in_required = false;
             self.apply_permissions(state, store)?;
             self.events.notify_one();
             catalog::refresh_catalog(state).map_err(|_| Failure::unavailable())?;

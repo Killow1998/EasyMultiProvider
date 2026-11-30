@@ -1,4 +1,3 @@
-//! Native upstream connection reuse, incremental ownership and HTTP fallback.
 use super::Turn;
 use super::duplex::{Duplex, Message};
 use crate::app::ServerState;
@@ -14,19 +13,15 @@ use std::collections::BTreeSet;
 mod connection;
 mod errors;
 mod prefill;
-use connection::NativeUpstreamConnection;
+use connection::{LastResponse, NativeUpstreamConnection};
 use errors::native_stream_error_value_for_route;
 pub(super) use errors::{native_stream_error_value, previous_response_error};
 
 #[derive(Default)]
 pub(super) struct NativeSession {
     upstream: Option<NativeUpstreamConnection>,
-    last_response_id: Option<String>,
-    last_scope: (Option<String>, Option<String>),
     http_only_routes: BTreeSet<RouteKey>,
-    pub(super) pending_request: Option<String>,
-    fallback_active: bool,
-    connected_before: bool,
+    missing_connection_reason: Option<ContinuationReason>,
 }
 
 pub(super) enum NativeTurnResult<'a> {
@@ -45,6 +40,7 @@ impl NativeSession {
         turn: &Turn,
         websocket: &mut super::ObservedWebSocket<'_, '_>,
         downstream: Option<&std::net::TcpStream>,
+        pending_request: &mut Option<String>,
     ) -> NativeTurnResult<'a> {
         let native_connections = &state.backend.transport.native_connections;
         let Turn {
@@ -55,8 +51,6 @@ impl NativeSession {
             scope: request_scope,
             ..
         } = turn;
-        let mut native_turn_activity = None;
-        let mut fallback_usage = None;
         let (mut plan, native_account) = match native::websocket_plan(
             state,
             route,
@@ -92,15 +86,7 @@ impl NativeSession {
                 return NativeTurnResult::Finished;
             }
         };
-        let Self {
-            upstream: native_upstream,
-            last_response_id: last_native_response_id,
-            last_scope: last_native_scope,
-            pending_request,
-            fallback_active,
-            ..
-        } = self;
-        if let Some(upstream) = native_upstream.as_mut() {
+        let (activity, fallback_usage) = if let Some(upstream) = self.upstream.as_mut() {
             if upstream.replay_inline_ids {
                 emp_protocol::native_responses::remove_inline_input_ids(&mut plan.payload);
             }
@@ -132,9 +118,9 @@ impl NativeSession {
             .started_at(websocket.observation.execution_started())
             .transport("websocket");
             usage.native_credentials(route, &plan.headers, native_account.as_deref());
-            native_turn_activity = Some(state.backend.activity.begin(
+            let activity = state.backend.activity.begin(
                 crate::services::activity::ActivityIdentity::from_route(route),
-            ));
+            );
             let payload = if let Some(prefill) = prefill::Prefill::plan(&plan.payload, &plan.url) {
                 let result = prefill.run(client, &mut duplex, websocket, pending_request);
                 websocket.observation.native_continuation().traffic(
@@ -155,8 +141,7 @@ impl NativeSession {
                             native_connections.defer(route_key.clone());
                         }
                         error.report(route, websocket, &mut usage);
-                        *native_upstream = None;
-                        *last_native_response_id = None;
+                        self.upstream = None;
                         return NativeTurnResult::Finished;
                     }
                 }
@@ -167,7 +152,9 @@ impl NativeSession {
             if let Err(error) = client.send_json(&payload) {
                 websocket.observation.native_continuation().transport_error =
                     Some(error.to_string());
-                native_connections.defer(route_key.clone());
+                if previous.is_none() {
+                    native_connections.defer(route_key.clone());
+                }
                 websocket.observation.native_continuation().traffic(
                     traffic_before,
                     client.traffic(),
@@ -175,8 +162,7 @@ impl NativeSession {
                 );
                 websocket.observation.native_continuation().reason =
                     Some(ContinuationReason::UpstreamDisconnected);
-                *native_upstream = None;
-                *last_native_response_id = None;
+                self.upstream = None;
                 let id = format!("resp_{}", random_hex(16).unwrap_or_else(|_| "0".repeat(32)));
                 let error = native_stream_error_value_for_route(
                     502,
@@ -191,8 +177,6 @@ impl NativeSession {
                 return NativeTurnResult::Finished;
             }
             let mut terminal = false;
-            let mut resumable = false;
-            let mut completed_id = None;
             let mut projected_error = false;
             let mut received_upstream_event = false;
             let mut delivered_output = false;
@@ -225,8 +209,6 @@ impl NativeSession {
                             .ok()
                             .is_some_and(|value| value["type"] == "response.interrupt")
                         {
-                            // The active upstream owns response_id validation and
-                            // interrupt acknowledgement. Preserve all control fields.
                             if let Err(error) = client.send_text(&text) {
                                 websocket.observation.native_continuation().transport_error =
                                     Some(error.to_string());
@@ -237,8 +219,6 @@ impl NativeSession {
                                 "request_id":crate::services::observation::request::request_id(request_headers)
                             }));
                         } else {
-                            // Preserve the next request for the ordinary route and
-                            // scope checks; never dispatch two turns concurrently.
                             *pending_request = Some(text);
                         }
                         continue;
@@ -251,8 +231,6 @@ impl NativeSession {
                     if emp_protocol::native_responses::remove_inline_input_ids(&mut retry_payload)
                         > 0
                     {
-                        // A 400 before response creation has not executed the task.
-                        // Keep this adaptation local to the selected upstream socket.
                         replay_allowed = false;
                         upstream.replay_inline_ids = true;
                         usage.native_retry(emp_router::native_http::NativeRetryDecision {
@@ -298,19 +276,7 @@ impl NativeSession {
                         break;
                     }
                 };
-                resumable = event["type"] == "response.completed"
-                    || (event["type"] == "response.incomplete"
-                        && event["response"]["incomplete_details"]["reason"] == "interrupted");
-                if resumable {
-                    completed_id = event
-                        .get("response")
-                        .and_then(|response| response.get("id"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                }
                 usage.observe_upstream(&event);
-                // Native WS terminal policy preserves Python's generic
-                // stream failures; only successful turns calibrate here.
                 if request_body.get("generate") != Some(&Value::Bool(false))
                     && crate::services::context::outcome(&event) == Some(true)
                 {
@@ -322,6 +288,16 @@ impl NativeSession {
                 }
                 delivered_output |= stream_event_activity(&event).0;
                 if terminal {
+                    if event["type"] == "response.completed"
+                        || (event["type"] == "response.incomplete"
+                            && event["response"]["incomplete_details"]["reason"] == "interrupted")
+                    {
+                        upstream.last_response =
+                            event["response"]["id"].as_str().map(|id| LastResponse {
+                                id: id.to_owned(),
+                                scope: request_scope.clone(),
+                            });
+                    }
                     break;
                 }
             }
@@ -330,76 +306,48 @@ impl NativeSession {
                 client.traffic(),
                 compression,
             );
-            websocket.observation.native_continuation().peer_close_code = client.peer_close_code();
+            let peer_close_code = client.peer_close_code();
+            websocket.observation.native_continuation().peer_close_code = peer_close_code;
             if terminal {
                 if connection_expired {
-                    *native_upstream = None;
-                    *last_native_response_id = None;
-                } else if resumable {
-                    *last_native_response_id = completed_id;
-                    *last_native_scope = request_scope.clone();
+                    self.upstream = None;
                 }
                 return NativeTurnResult::Finished;
             }
-            if !projected_error
-                && !received_upstream_event
-                && client.peer_close_code() == Some(1009)
-                && previous.is_none()
-            {
-                // A pre-event size rejection permits full HTTP/zstd replay.
-                // Incremental turns still require previous-response recovery.
-                native_connections.defer(route_key.clone());
-                *native_upstream = None;
-                *last_native_response_id = None;
-                fallback_usage = Some(Box::new(usage));
+            self.upstream = None;
+            if projected_error {
+                return NativeTurnResult::Finished;
+            }
+            if previous.is_none() || peer_close_code == Some(1009) {
+                native_connections.defer(route_key);
+            }
+            if !received_upstream_event && peer_close_code == Some(1009) && previous.is_none() {
+                (Some(activity), Some(Box::new(usage)))
             } else {
-                let peer_close_code = client.peer_close_code();
-                *native_upstream = None;
-                *last_native_response_id = None;
-                if projected_error {
-                    return NativeTurnResult::Finished;
-                }
-                websocket.observation.native_continuation().reason =
-                    Some(ContinuationReason::UpstreamDisconnected);
-                if previous.is_none() || !matches!(peer_close_code, Some(1000 | 1001)) {
-                    native_connections.defer(route_key.clone());
-                }
-                if previous.is_some() && !received_upstream_event {
-                    let reason = ContinuationReason::UpstreamDisconnected;
-                    websocket.observation.native_continuation().reason = Some(reason);
-                    let event = previous_response_error(reason);
-                    usage.observe(&event);
-                    let _ = websocket.send_json(&event);
+                let reason = ContinuationReason::UpstreamDisconnected;
+                websocket.observation.native_continuation().reason = Some(reason);
+                let event = if previous.is_some() && !received_upstream_event {
+                    previous_response_error(reason)
                 } else {
                     let id = format!("resp_{}", random_hex(16).unwrap_or_else(|_| "0".repeat(32)));
-                    let error = native_stream_error_value_for_route(
+                    native_stream_error_value_for_route(
                         502,
                         FailureClass::StreamIncomplete,
                         Some("stream_incomplete"),
                         &id,
                         route,
                         delivered_output,
-                    );
-                    usage.observe(&error);
-                    let _ = websocket.send_json(&error);
-                }
+                    )
+                };
+                usage.observe(&event);
+                let _ = websocket.send_json(&event);
                 return NativeTurnResult::Finished;
             }
-        }
-        if previous.is_some() {
-            let reason = ContinuationReason::IncrementalFallbackUnavailable;
-            websocket.observation.native_continuation().reason = Some(reason);
-            websocket.reject(
-                state,
-                route,
-                request_body,
-                request_headers,
-                &previous_response_error(reason),
-            );
-            return NativeTurnResult::Finished;
-        }
-        *fallback_active = true;
+        } else {
+            (None, None)
+        };
+        self.missing_connection_reason = Some(ContinuationReason::IncrementalFallbackUnavailable);
         websocket.observation.native_continuation().http_fallback = true;
-        NativeTurnResult::HttpFallback(native_turn_activity, fallback_usage)
+        NativeTurnResult::HttpFallback(activity, fallback_usage)
     }
 }

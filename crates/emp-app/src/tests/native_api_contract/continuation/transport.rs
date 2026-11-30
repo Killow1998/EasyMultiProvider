@@ -26,10 +26,11 @@ fn native_failed_upload_recovers_over_http_without_replaying_or_disrupting_healt
         client.close();
         client = connect(&server, "failed-upload-fixture");
         let recovered_id = completed(turn(&mut client, &full));
+        assert!(recovered_id.is_empty());
         let delta = json!({"role":"user","content":"continue after HTTP recovery"});
         let recovery = turn(
             &mut client,
-            &json!({"type":"response.create","model":model,"previous_response_id":recovered_id,"input":[delta]}),
+            &json!({"type":"response.create","model":model,"previous_response_id":"resp_http_1","input":[delta]}),
         );
         assert_eq!(recovery["error"]["code"], "previous_response_not_found");
         input.push(delta);
@@ -138,18 +139,17 @@ fn native_http_fallback_recovers_on_the_same_connection_after_cooldown() {
             completed(turn(&mut client, &full));
         }
         let http_id = completed(turn(&mut client, &full));
+        assert!(http_id.is_empty());
         assert_eq!(upstream.traffic.lock().unwrap().ws_connections, 1);
         assert_eq!(upstream.traffic.lock().unwrap().http_requests, 2);
-        cases.push((
-            upstream, directory, server, model, client, full, http_id, fault,
-        ));
+        cases.push((upstream, directory, server, model, client, full, fault));
     }
     // Exercise the real cooldown without a test clock or production test hooks.
     thread::sleep(Duration::from_secs(30));
-    for (upstream, directory, server, model, mut client, mut full, http_id, fault) in cases {
+    for (upstream, directory, server, model, mut client, mut full, fault) in cases {
         let stale = turn(
             &mut client,
-            &small_request(&model, Some(&http_id), "window"),
+            &small_request(&model, Some("resp_http_2"), "window"),
         );
         assert_eq!(stale["error"]["code"], "previous_response_not_found");
         assert_eq!(

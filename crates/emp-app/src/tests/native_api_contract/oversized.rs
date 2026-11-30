@@ -65,30 +65,6 @@ impl NativeTooLargeFallbackUpstream {
     }
 }
 
-fn accept_fixture_connection(listener: &TcpListener) -> Option<TcpStream> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream
-                    .set_nonblocking(true)
-                    .expect("nonblocking accepted native stream");
-                stream
-                    .set_nonblocking(false)
-                    .expect("blocking accepted native stream");
-                return Some(stream);
-            }
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock
-                    && std::time::Instant::now() < deadline =>
-            {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => return None,
-        }
-    }
-}
-
 impl Drop for NativeTooLargeFallbackUpstream {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {

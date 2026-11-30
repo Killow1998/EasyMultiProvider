@@ -250,6 +250,7 @@ registerUiCopy({
   "modules.shared_service": ["共享服务", "Shared service"],
   "modules.sign_in": ["登录", "Sign in"],
   "modules.sign_out": ["退出登录", "Sign out"],
+  "modules.team_sign_in_required": ["请重新登录团队空间", "Sign in to Team Workspace again"],
   "modules.leave_removes_credentials": ["本机已同步的凭据会被移除，其他设备保持登录。", "Synced credentials will be removed from this device. Your other devices stay signed in."],
   "modules.recover_team_services": ["请重新登录并同步，以恢复本机的团队订阅。", "Sign in and sync again to restore the workspace subscriptions on this device."],
   "modules.sync": ["同步", "Sync"],

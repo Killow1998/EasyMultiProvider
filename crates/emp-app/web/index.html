@@ -183,7 +183,10 @@ async function getTeamWorkspace() {
   if (!teamWorkspace || teamPanelRevision !== revision) {
     teamWorkspace?.stopInvite(); teamWorkspace?.dispose?.();
     teamPanelRevision = revision;
-    teamWorkspace = createTeamWorkspace({api,openModal,notice,$,esc,tr,weeklyBudget:true,memberRemoval:true,getState:() => state,onChange:() => {void moduleSettings.refresh().catch(() => {});},onSync:refreshImportedAccounts});
+    teamWorkspace = createTeamWorkspace({api,openModal,notice,$,esc,tr,weeklyBudget:true,memberRemoval:true,getState:() => state,onChange:() => {
+      renderTeamSignInHint();
+      void moduleSettings.refresh().catch(() => {});
+    },onSync:refreshImportedAccounts});
   }
   return teamWorkspace;
 }
@@ -217,6 +220,7 @@ const notifications = createNotifications({$,tr,getLanguage:()=>language});
 })();
 async function refreshTeamNotices() {
   if (!moduleSettings.active('team')) return;
+  if (!document.hidden) void teamWorkspace?.refresh({quiet:true}).catch(() => {});
   try {
     const entries = await api('/api/team/notices');
     notifications.remember(entries.map(entry => {
@@ -380,8 +384,18 @@ function movePresentation(oldRoute, newRoute, target = state) {
   }
 }
 
+function renderTeamSignInHint() {
+  const button = $('team_workspace_open');
+  if (!button) return;
+  const required = teamWorkspace?.signInRequired?.() === true;
+  button.toggleAttribute('data-sign-in-required', required);
+  button.title = required ? tr('modules.team_sign_in_required') : '';
+  button.ariaLabel = required ? `${tr('modules.team_workspace')} · ${button.title}` : null;
+}
+
 function renderModuleEntries(changed) {
   moduleSettings.renderEntries();
+  renderTeamSignInHint();
   $('shadow_migration_open').hidden = !moduleSettings.migrationAllowed();
   bootTeamWorkspace();
   if (changed === 'aggregate' || changed === 'team' || changed === 'aero') {
@@ -940,24 +954,19 @@ async function refreshQuotaState() {
   quotaStateBusy = true;
   try {
     const snapshot = await api('/api/accounts');
-    const previous = [...(state.native_account ? [state.native_account] : []), ...(state.accounts || [])];
-    const next = [...(snapshot.native_account ? [snapshot.native_account] : []), ...(snapshot.accounts || [])];
-    const previousById = new Map(previous.map(account => [account.id, account]));
     const claudeChanged = JSON.stringify([state.claude_quota,state.provider_quotas]) !== JSON.stringify([snapshot.claude_quota,snapshot.provider_quotas]);
     state.claude_quota = snapshot.claude_quota || null;
     state.provider_quotas = snapshot.provider_quotas || {};
     state.memory_routing_status = snapshot.memory_routing_status || null;
     routingSettings.refresh();
     let changed = claudeChanged || JSON.stringify({native_account:state.native_account || null,accounts:state.accounts || []}) !== JSON.stringify({native_account:snapshot.native_account || null,accounts:snapshot.accounts || []});
-    // Background samples update the numbers quietly; only a refresh the user clicked animates.
-    for (const account of next) if (accountQuotaSignature(previousById.get(account.id)) !== accountQuotaSignature(account)) delete refreshErrors[account.id];
+    state.native_account = snapshot.native_account || null; state.accounts = Array.isArray(snapshot.accounts) ? snapshot.accounts : [];
     if (snapshot.refresh_errors) {
       const before = JSON.stringify(refreshErrors);
       for (const id of Object.keys(refreshErrors)) delete refreshErrors[id];
       for (const [id,code] of Object.entries(snapshot.refresh_errors)) refreshErrors[id] = quotaErrorText({payload:{error:{code}},message:tr("core.quota_query_failed")},id);
       changed = changed || before !== JSON.stringify(refreshErrors);
     }
-    state.native_account = snapshot.native_account || null; state.accounts = Array.isArray(snapshot.accounts) ? snapshot.accounts : [];
     void accountDetails.sync();
     if (changed) renderServices();
     return changed;
@@ -1275,7 +1284,7 @@ document.addEventListener('click', handleDynamicUiClick);
 document.addEventListener('change', handleDynamicUiChange);
 document.addEventListener('keydown', handleModalKeydown);
 
-document.addEventListener('visibilitychange', () => { if (!management.isStopped() && document.visibilityState === 'visible') { managementEvents.start(); requestQuotaSync(); void checkUpdateHint(); void moduleSettings.checkHint(); } });
+document.addEventListener('visibilitychange', () => { if (!management.isStopped() && document.visibilityState === 'visible') { managementEvents.start(); requestQuotaSync(); void refreshTeamNotices(); void checkUpdateHint(); void moduleSettings.checkHint(); } });
 if (window.addEventListener) {
   window.addEventListener('focus', () => { if (!management.isStopped() && management.isSignedIn()) void integrationUpdated(); });
   window.addEventListener('storage', event => {

@@ -166,6 +166,14 @@ fn native_large_context_keeps_twenty_incremental_turns_for_imported_and_default_
         );
         let journal = crate::tests::internal_events_contract::journal(directory.path());
         let receipts = receipts(&journal);
+        let encoded: Vec<_> = receipts
+            .iter()
+            .map(|receipt| receipt["upstream_encoded_bytes_sent"].as_u64().unwrap())
+            .collect();
+        eprintln!(
+            "healthy imported={imported} ws_encoded={encoded:?} socket_read_bytes={}",
+            stats.socket_read_bytes
+        );
         assert_eq!(
             receipts.len(),
             21,
@@ -328,36 +336,98 @@ fn rejected_scope_route_identity_and_foreign_prior_preserve_isolated_valid_sessi
 }
 
 #[test]
-fn one_real_state_loss_recovers_once_then_continues_twenty_times() {
-    for fault in [Fault::DisconnectIncremental, Fault::RejectIncremental] {
+fn one_real_state_loss_recovers_once_then_continues_incrementally() {
+    for fault in [Fault::RejectIncremental, Fault::DisconnectIncremental] {
         let upstream = Upstream::with_fault(10 * 1024 * 1024, fault);
         let (directory, server, model) = server(&upstream, true);
-        let mut client = connect(&server, "11111111-1111-4111-8111-111111111111");
-        let first = completed(turn(&mut client, &small_request(&model, None, "window")));
+        let thread = "11111111-1111-4111-8111-111111111111";
+        let mut client = connect(&server, thread);
+        let mut input = initial_input();
+        input.truncate(8);
+        let mut prior = String::new();
+        let mut expected_hashes = Vec::new();
+        let mut full_requests = 0;
+        let mut rejections = 0;
+        let mut first_request = small_request(&model, None, "window");
+        first_request["input"] = json!(input);
+        let first = turn(&mut client, &first_request);
+        assert_eq!(first["response"]["output"][0]["content"][0]["text"], "OK");
+        let first = completed(first);
+        let mut hash = Sha256::new();
+        append_input(&mut hash, &first_request);
+        expected_hashes.push(format!("{:x}", hash.finalize()));
+        let mut last_socket_bytes = upstream.traffic.lock().unwrap().socket_read_bytes;
+        let mut socket_bytes_by_turn = vec![last_socket_bytes];
         let rejected = turn(&mut client, &small_request(&model, Some(&first), "window"));
         assert_eq!(rejected["error"]["code"], "previous_response_not_found");
+        rejections += 1;
         client.close();
-        client = connect(&server, "11111111-1111-4111-8111-111111111111");
-        let mut full = small_request(&model, None, "window");
-        full["input"] = json!([{"role":"user","content":"small synthetic input"},{"role":"user","content":"small synthetic input"}]);
-        let mut prior = completed(turn(&mut client, &full));
-        for _ in 0..20 {
-            prior = completed(turn(
-                &mut client,
-                &small_request(&model, Some(&prior), "window"),
-            ));
+        client = connect(&server, thread);
+        for _ in 0..5 {
+            let mut request = small_request(
+                &model,
+                (!prior.is_empty()).then_some(prior.as_str()),
+                "window",
+            );
+            input.push(request["input"][0].clone());
+            let mut result = if prior.is_empty() {
+                request["input"] = json!(input);
+                full_requests += 1;
+                turn(&mut client, &request)
+            } else {
+                turn(&mut client, &request)
+            };
+            if result["error"]["code"] == "previous_response_not_found" {
+                rejections += 1;
+                client.close();
+                client = connect(&server, thread);
+                request["previous_response_id"] = Value::Null;
+                request["input"] = json!(input);
+                full_requests += 1;
+                result = turn(&mut client, &request);
+            }
+            assert_eq!(result["response"]["output"][0]["content"][0]["text"], "OK");
+            prior = completed(result);
+            let mut hash = Sha256::new();
+            append_input(&mut hash, &json!({"input":input}));
+            expected_hashes.push(format!("{:x}", hash.finalize()));
+            let socket_bytes = upstream.traffic.lock().unwrap().socket_read_bytes;
+            socket_bytes_by_turn.push(socket_bytes - last_socket_bytes);
+            last_socket_bytes = socket_bytes;
         }
         client.close();
         let report = server.state.backend.diagnostics.snapshot();
-        assert_eq!(report["continuation_recovery"]["count"], 1);
-        assert_eq!(report["continuation_recovery"]["measured_count"], 1);
         server.shutdown().unwrap();
         let stats = upstream.traffic.lock().unwrap();
+        let journal = crate::tests::internal_events_contract::journal(directory.path());
+        let receipts = receipts(&journal);
+        let mut http_bytes = stats.http_encoded_bytes.iter();
+        let encoded: Vec<_> = receipts
+            .iter()
+            .map(|receipt| {
+                if receipt["http_fallback"] == true {
+                    *http_bytes.next().unwrap() as u64
+                } else {
+                    receipt["upstream_encoded_bytes_sent"].as_u64().unwrap_or(0)
+                }
+            })
+            .collect();
+        let encoded_total: u64 = encoded.iter().sum();
+        eprintln!(
+            "recovery disconnected={} requests={} rejections={rejections} full_resends={full_requests} encoded={encoded:?} encoded_total={encoded_total} socket_by_turn={socket_bytes_by_turn:?} socket_read_bytes={} successful={}",
+            fault == Fault::DisconnectIncremental,
+            receipts.len(),
+            stats.socket_read_bytes,
+            stats.generated_hashes.len()
+        );
+        assert_eq!(stats.generated_hashes, expected_hashes);
+        assert_eq!(rejections, 1);
+        assert_eq!(full_requests, 1);
+        assert_eq!(report["continuation_recovery"]["count"], 1);
+        assert_eq!(report["continuation_recovery"]["measured_count"], 1);
         assert_eq!(stats.ws_connections, 2);
         assert_eq!(stats.http_requests, 0);
-        assert_eq!(stats.generated_hashes.len(), 22);
-        let journal = crate::tests::internal_events_contract::journal(directory.path());
-        let failures: Vec<_> = receipts(&journal)
+        let failures: Vec<_> = receipts
             .into_iter()
             .filter(|r| r["reason"].is_string())
             .collect();

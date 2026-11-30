@@ -153,6 +153,7 @@ pub(super) fn send(
                     .is_some_and(|session| session.token == token)
             {
                 store.session = None;
+                store.sign_in_required = true;
                 team.write(&state.backend.configuration.vault, store)
                     .map_err(|_| Failure::unavailable())?;
                 drop(locked);

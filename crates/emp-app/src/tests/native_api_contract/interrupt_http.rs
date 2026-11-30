@@ -1,4 +1,3 @@
-//! Steering cancels HTTP streams while preserving the downstream WS connection.
 use super::support::*;
 use super::*;
 use emp_transport::{ClientWebSocket, WebSocketPoll};
@@ -31,22 +30,11 @@ fn steering_cancels_native_fallback_and_external_http_then_accepts_the_next_turn
         let (closed_sender, closed) = mpsc::sync_channel(1);
         let worker = thread::spawn(move || {
             let accept = || {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                loop {
-                    assert!(Instant::now() < deadline, "upstream request did not arrive");
-                    match listener.accept() {
-                        Ok((socket, _)) => {
-                            socket
-                                .set_read_timeout(Some(Duration::from_secs(5)))
-                                .unwrap();
-                            return socket;
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5))
-                        }
-                        Err(error) => panic!("{error}"),
-                    }
-                }
+                let stream = accept_fixture_connection(&listener).expect("upstream HTTP request");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
             };
             if native {
                 let mut socket = accept();
@@ -146,20 +134,18 @@ fn steering_cancels_native_fallback_and_external_http_then_accepts_the_next_turn
             closed.recv_timeout(Duration::from_secs(2)).unwrap(),
             "steering retained HTTP inference"
         );
-        // An incremental request must ask Codex for full history rather than
-        // pretending the cancelled HTTP upstream has a resumable WS state.
         client.send_json(&json!({"type":"response.create","model":model,"input":"after","previous_response_id":"resp_steer"})).unwrap();
         assert_eq!(
             event(&mut client, "error")["error"]["code"],
             "previous_response_not_found"
         );
-        client.send_json(&interrupt).unwrap(); // late control, then prefetched next frame.
+        client.send_json(&interrupt).unwrap();
         client
             .send_json(&json!({"type":"response.create","model":model,"input":"after"}))
             .unwrap();
         assert_eq!(
             event(&mut client, "response.completed")["response"]["id"],
-            if native { "resp_after" } else { "" }
+            ""
         );
         if !native {
             client.send_json(&json!({"type":"response.interrupt","response_id":"resp_after","mode":"discard_partial_items"})).unwrap();
