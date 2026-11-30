@@ -342,6 +342,12 @@ EMP v0.9.0 至 v0.9.9 使用同一种加密迁移格式。当前版本可以导�
 
 API Key 模式展示 EMP 收录的 Google 公开模型，选择后可测试项目和区域的访问权限；ADC 和服务账号模式从 Google 获取模型目录。ADC 使用运行 EMP 的系统账户的凭据，更换本机 ADC 后请重启 EMP。服务账号 JSON 会使用 EMP 的凭据存储加密保存。
 
+### OpenAI CPA
+
+在「添加服务 → API → OpenAI CPA」填写自建 Codex 号池的地址和服务 Key，选择
+**Responses** 或 **Chat Completions**，再到「模型设置」更新模型列表。服务提供
+额度观察接口时，可查看号池和各账号的 5h／7d 余量与趋势。[额度接口对接说明](docs/usage-accounting.md#cpa-operator-integration)
+
 ### Claude Code
 
 使用 Claude 时，在 Web UI 中点击 **添加服务**，在 **Claude Code** 分组选择 **本机订阅** 或 **CPA**。两种方式都需要安装 Claude Code CLI。
