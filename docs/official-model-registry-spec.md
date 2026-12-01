@@ -83,11 +83,13 @@ precedence over these flags; non-boolean flags do not declare support.
 Anthropic uses its documented
 Models API, including `capabilities.image_input.supported`.
 
-When an upstream model listing leaves gaps, EMP matches exact model IDs and
+When an upstream list leaves gaps, the EMP management catalog matches exact model IDs and
 documented aliases, including publisher-qualified IDs such as
 `anthropic/claude-opus-5-5`. Relays may use the publisher's documented input,
 context and output limits and modalities as reference values. A reported
-deployment limit takes priority. Unmatched aliases stay unknown.
+deployment limit takes priority. The underlying discovery API keeps the
+publisher's limits separate from relay deployment metadata. Unmatched aliases
+stay unknown.
 
 The model editor separates the upstream limit from Codex's effective window.
 It identifies whether a value comes from the route, official documentation,

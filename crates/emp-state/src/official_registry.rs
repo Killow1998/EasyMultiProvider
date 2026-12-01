@@ -93,7 +93,12 @@ pub fn published_text_models(provider_key: &str) -> Vec<Value> {
         .map(|id| json!({"upstream_id":id,"display_name":id}))
         .collect();
     let reference = json!({"base_url": publisher["api_base_urls"][0]});
-    enrich_models(reference.as_object().unwrap(), models, false, &registry)
+    enrich_models(
+        reference.as_object().unwrap(),
+        models,
+        ModelList::Provider,
+        &registry,
+    )
 }
 
 pub fn identify_provider(provider: &Map<String, Value>) -> Option<String> {
@@ -132,20 +137,32 @@ fn identify_provider_in_registry(
 }
 
 pub fn enrich_discovered_models(provider: &Map<String, Value>, models: Vec<Value>) -> Vec<Value> {
-    enrich_models(provider, models, false, &registry())
+    enrich_models(provider, models, ModelList::Provider, &registry())
 }
 
-/// Refresh known modalities without resetting saved limits or reasoning settings.
+pub fn enrich_catalog_models(provider: &Map<String, Value>, models: Vec<Value>) -> Vec<Value> {
+    enrich_models(provider, models, ModelList::Catalog, &registry())
+}
+
 pub fn enrich_saved_models(provider: &Map<String, Value>, models: Vec<Value>) -> Vec<Value> {
-    enrich_models(provider, models, true, &registry())
+    enrich_models(provider, models, ModelList::Saved, &registry())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelList {
+    Provider,
+    Catalog,
+    Saved,
 }
 
 fn enrich_models(
     provider: &Map<String, Value>,
     models: Vec<Value>,
-    saved: bool,
+    list: ModelList,
     registry: &Map<String, Value>,
 ) -> Vec<Value> {
+    let saved = list == ModelList::Saved;
+    let reference_limits = list == ModelList::Catalog;
     let claude_cli =
         provider.get("execution_backend").and_then(Value::as_str) == Some("claude_cli");
     let provider_key = if claude_cli {
@@ -226,10 +243,8 @@ fn enrich_models(
             let vertex_publisher =
                 provider.contains_key("vertex") && official["provider_key"] == "google_gemini";
             for field in TOP_LEVEL_FIELDS {
-                let limit = matches!(field, "context_window" | "max_input_tokens");
-                if saved && limit && !vertex_publisher {
-                    continue;
-                }
+                let reference_limit =
+                    reference_limits && matches!(field, "context_window" | "max_input_tokens");
                 let publisher_default = vertex_publisher
                     && matches!(
                         field,
@@ -240,14 +255,14 @@ fn enrich_models(
                             | "reasoning_control"
                     );
                 if modalities_only
-                    && !limit
+                    && !reference_limit
                     && !publisher_default
                     && !matches!(field, "input_modalities" | "output_modalities")
                 {
                     continue;
                 }
                 if claude_cli
-                    && !limit
+                    && !reference_limit
                     && !matches!(
                         field,
                         "input_modalities"
@@ -274,10 +289,9 @@ fn enrich_models(
             }
 
             for (registry_field, target, nested) in PROJECTED_FIELDS {
-                if saved && target == "output_limit" && !vertex_publisher {
-                    continue;
-                }
-                if target != "output_limit" && (claude_cli || modalities_only) {
+                let reference_output =
+                    target == "output_limit" && (vertex_publisher || reference_limits);
+                if (claude_cli || modalities_only) && !reference_output {
                     continue;
                 }
                 let official_value = official.get(registry_field).unwrap_or(&Value::Null);

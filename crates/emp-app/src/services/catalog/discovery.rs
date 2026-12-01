@@ -218,12 +218,11 @@ fn discover_provider_models(
 ) -> Result<Vec<Value>, DiscoveryError> {
     let fields = provider.as_object().expect("normalized provider");
     let prices = &state.backend.usage.ledger.prices;
-    let mut models = if provider["execution_backend"] == "claude_cli"
+    let models = if provider["execution_backend"] == "claude_cli"
         && provider["auth_mode"] == "claude_login"
     {
-        let models = crate::services::claude_cli::model_query::discover(state)
-            .map_err(DiscoveryError::LocalCli)?;
-        emp_state::official_registry::enrich_discovered_models(fields, models)
+        crate::services::claude_cli::model_query::discover(state)
+            .map_err(DiscoveryError::LocalCli)?
     } else {
         let vertex_models = if provider.get("vertex").is_some() {
             prices.vertex_models()
@@ -236,6 +235,7 @@ fn discover_provider_models(
             .block_on(discover_models(&transport.client, fields, &vertex_models))
             .map_err(DiscoveryError::Upstream)?
     };
+    let mut models = emp_state::official_registry::enrich_catalog_models(fields, models);
     prices.enrich_models(fields, &mut models);
     Ok(models)
 }

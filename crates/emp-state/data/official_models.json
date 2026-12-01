@@ -1861,6 +1861,7 @@
     {
       "provider_key": "anthropic",
       "model_id": "claude-fable-5-2",
+      "aliases": [],
       "display_name": "Claude Fable 5.2",
       "input_modalities": [
         "text",
@@ -2057,6 +2058,7 @@
     {
       "provider_key": "openai",
       "model_id": "gpt-6.2-astra",
+      "aliases": [],
       "display_name": "GPT-6.2 Astra",
       "input_modalities": [
         "text",
@@ -2087,6 +2089,7 @@
     {
       "provider_key": "openai",
       "model_id": "gpt-6.2-sol",
+      "aliases": [],
       "display_name": "GPT-6.2 Sol",
       "input_modalities": [
         "text",
