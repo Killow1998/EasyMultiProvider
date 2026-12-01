@@ -385,7 +385,8 @@ impl TeamState {
             }) else {
                 continue;
             };
-            let can_reset = store.grant(id).is_some_and(|record| {
+            let record = store.grant(id);
+            let can_reset = record.is_some_and(|record| {
                 record.usable()
                     && store.session.as_ref().is_some_and(|session| {
                         session.can_sync(record) && can_migrate(&session.identity)
@@ -393,6 +394,24 @@ impl TeamState {
             });
             account["team_shared"] = json!(true);
             account["team_reset_allowed"] = json!(can_reset);
+            let status = match (&store.session, record) {
+                (None, _) => Some("sign_in"),
+                (Some(session), Some(record)) if !session.can_sync(record) => Some("permission"),
+                (_, Some(record)) if !record.available => Some("unavailable"),
+                (_, Some(record))
+                    if record.expired
+                        || record
+                            .expires_at
+                            .is_some_and(|at| at <= crate::util::system_now() as i64) =>
+                {
+                    Some("expired")
+                }
+                (_, Some(_)) if account["credential_status"] == "invalid" => Some("invalid"),
+                _ => None,
+            };
+            if let Some(status) = status {
+                account["team_sync_status"] = json!(status);
+            }
         }
     }
 

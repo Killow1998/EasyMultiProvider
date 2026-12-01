@@ -53,6 +53,8 @@ struct Imported {
     share: String,
     version: i64,
     available: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    expired: bool,
     #[serde(default)]
     expires_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -450,6 +452,7 @@ impl TeamState {
 impl Imported {
     fn usable(&self) -> bool {
         self.available
+            && !self.expired
             && self
                 .expires_at
                 .is_none_or(|expiry| expiry > crate::util::system_now() as i64)

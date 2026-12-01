@@ -73,10 +73,13 @@ pub fn project_generic_models(value: &Map<String, Value>) -> Result<Vec<Value>, 
         let Some(model_id) = model_id(item.get("id")) else {
             continue;
         };
-        let context = positive_int(first_truthy(
-            item,
-            &["context_window", "context_length", "inputTokenLimit"],
-        ));
+        let total_context = positive_int(first_truthy(item, &["context_window", "context_length"]));
+        let max_input = positive_int(first_truthy(item, &["max_input_tokens", "inputTokenLimit"]));
+        let context = if total_context > 0 {
+            total_context
+        } else {
+            max_input
+        };
         let architecture = item.get("architecture");
         let mut flag_modalities = vec![json!("text")];
         let mut has_modality_flags = false;
@@ -85,7 +88,7 @@ pub fn project_generic_models(value: &Map<String, Value>) -> Result<Vec<Value>, 
             ("supports_video_in", "video"),
         ] {
             if let Some(supported) = item.get(field).and_then(Value::as_bool) {
-                has_modality_flags = true;
+                has_modality_flags |= modality == "image";
                 if supported {
                     flag_modalities.push(json!(modality));
                 }
@@ -146,7 +149,6 @@ pub fn project_generic_models(value: &Map<String, Value>) -> Result<Vec<Value>, 
                     .map(|provider| positive_int(provider.get("max_completion_tokens")))
                     .unwrap_or(0)
             });
-        let max_input = positive_int(first_truthy(item, &["max_input_tokens", "inputTokenLimit"]));
         let display_value = first_truthy(item, &["display_name", "name"]);
         let display_name = model_text(display_value, &model_id)?;
         let description = model_text(item.get("description"), "")?;
@@ -177,9 +179,7 @@ pub fn project_generic_models(value: &Map<String, Value>) -> Result<Vec<Value>, 
             ),
             ("output_limit".to_owned(), declared_source(output_limit > 0)),
         ]);
-        if context > 0
-            && positive_int(first_truthy(item, &["context_window", "context_length"])) == 0
-        {
+        if context > 0 && total_context == 0 {
             capability_sources.get_mut("context_window").unwrap()["input_only"] = true.into();
         }
         capability_sources.extend(extra_sources);

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.15.14 (2026-11-30)
+
+### 中文
+
+#### 问题修复
+
+- **团队订阅同步会说明哪些账号需要处理。** 「同步」后会列出已更新、无需更新、已过期或停止共享的订阅。凭据过期时请持有者重新上传，权限不足时请联系管理员。断网或清单读取不全时保留本机登录和设置。单个订阅读取失败后，其余有效订阅仍可同步。[#91](https://github.com/Killow1998/EasyMultiProvider/issues/91)
+- **CPA 和自定义线路的模型详情会标明上下文和图像能力的来源。** 在「管理模型」刷新列表，或在模型编辑页点击「检查模型能力」。EMP 优先采用线路报告的限制，缺失时按准确的模型 ID 补充官方参考。可分别查看上游和 Codex 的窗口，刷新保留手动设置。已有模型可点击「测试」检查当前线路是否能识别图像。[#92](https://github.com/Killow1998/EasyMultiProvider/issues/92)
+
+#### 团队空间 0.10.4-beta
+
+先更新 EMP Core，再到「模组 → 团队空间」检查更新。VPS 维护者也需更新团队服务，以便客户端准确区分凭据过期、停止共享和单个订阅读取失败。
+
+### English
+
+#### Fixes
+
+- **See which team subscriptions need attention after a sync.** The result identifies updated, unchanged, expired, and withdrawn subscriptions. Ask the owner to upload fresh credentials when a subscription expires, or ask the administrator about access. Local sign-ins and settings are kept when the network fails or the list is incomplete. Other subscriptions can still sync when one fails to load. [#91](https://github.com/Killow1998/EasyMultiProvider/issues/91)
+- **See where CPA and custom routes get their context and image capabilities.** Refresh **Manage models** or choose **Check model capabilities** in the editor. EMP uses limits reported by the route first and fills missing values from official references for exact model IDs. The editor shows the upstream and usable Codex windows separately. A refresh keeps manual overrides, and saved routes offer an image recognition test. [#92](https://github.com/Killow1998/EasyMultiProvider/issues/92)
+
+#### Team Workspace 0.10.4-beta
+
+Update EMP Core first, then check for updates under **Modules → Team Workspace**. VPS maintainers should also update the Team Workspace server so clients can distinguish expired credentials, withdrawn shares, and individual subscriptions that could not be read.
+
 ## 0.15.13 (2026-11-30)
 
 ### 中文

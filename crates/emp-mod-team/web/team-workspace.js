@@ -1,9 +1,20 @@
 registerUiCopy({
-  "modules.team_sign_in_validity": ["此设备的团队登录有效期为 7 天，到期后需重新登录。", "Team sign-in on this device lasts 7 days. Sign in again when it expires."]
+  "modules.team_sign_in_validity": ["此设备的团队登录有效期为 7 天，到期后需重新登录。", "Team sign-in on this device lasts 7 days. Sign in again when it expires."],
+  "modules.sync_unchanged": ["{count} 个无需更新。", "{count} already up to date."],
+  "modules.sync_updated": ["已更新 {count} 个订阅。", "{count} subscriptions updated."],
+  "modules.sync_removed": ["{count} 个订阅已停止共享。", "{count} subscriptions are no longer shared."],
+  "modules.sync_expired": ["{count} 个共享登录已过期，请联系订阅持有者更新。", "{count} shared logins have expired. Ask their owners to update them."],
+  "modules.sync_invalid": ["{count} 个共享登录无法读取，请联系订阅持有者。", "{count} shared logins could not be read. Contact their owners."],
+  "modules.sync_conflicts": ["{count} 个订阅因本机账号或版本冲突未更新。", "{count} subscriptions could not be updated because of a local account or version conflict."],
+  "modules.sync_connection": ["无法连接团队服务器。请检查网络后重试。", "Could not reach the team server. Check your connection and try again."],
+  "modules.sync_sign_in": ["团队登录已失效。请重新登录，或联系管理员确认成员资格。", "Sign in to Team Workspace again or ask an administrator to confirm your membership."],
+  "modules.sync_permission": ["管理员尚未授予同步权限。", "A team administrator has not enabled syncing for you."],
+  "modules.sync_snapshot": ["暂时无法读取完整的共享订阅清单。请稍后重试。", "The shared subscription list is temporarily unavailable. Try again later."]
 });
 
 function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, memberRemoval, getState, onChange, onSync}) {
   let current = {joined:false}, inviteTick, pendingTick, pendingAccount = null;
+  let lastSync;
   const title = () => tr('modules.team_workspace');
   const changed = () => { watch(); onChange(); };
   let membersView = null;
@@ -180,6 +191,7 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
         </div>
         <div class="team-overview-actions">${actions.join('')}</div>
       </div>
+      <p class="setting-help" data-team-sync-result role="status" ${lastSync?.member === member.id ? '' : 'hidden'}>${lastSync?.member === member.id ? esc(lastSync.message) : ''}</p>
       <section class="team-card team-home-usage" aria-labelledby="team_usage_title">
         <div class="team-card-heading">
           <h3 id="team_usage_title">${tr(manage ? 'modules.team_usage' : 'modules.my_usage')}</h3>
@@ -702,19 +714,35 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
 
   async function sync(button) {
     const label = button.textContent;
+    const member = scope().id;
+    const summary = $('team_home').querySelector('[data-team-sync-result]');
+    const show = message => {
+      lastSync = {member, message};
+      if (summary.isConnected) {
+        summary.hidden = false;
+        summary.textContent = message;
+      }
+    };
     button.disabled = true;
     button.textContent = tr('modules.working');
     $('modal_status').textContent = '';
     try {
       const result = await action('sync');
-      await onSync();
-      if (button.isConnected) {
-        const message = tr('modules.synced_count',{count:number(result.synced)}) +
-          (result.skipped_native ? ' ' + tr('modules.synced_skipped_native',{count:number(result.skipped_native)}) : '');
-        notice(message);
-      }
+      const details = [['unchanged','sync_unchanged'], ['skipped_native','synced_skipped_native'],
+        ['removed','sync_removed'], ['expired','sync_expired'], ['invalid','sync_invalid'],
+        ['conflicts','sync_conflicts']].filter(([field]) => result[field] > 0);
+      const message = [result.synced || !details.length ? tr('modules.synced_count',{count:result.synced}) : tr('modules.sync_updated',{count:0}),
+        ...details.map(([field,key]) => tr('modules.' + key,{count:number(result[field])}))].join(' ');
+      show(message);
+      if (button.isConnected) notice(message);
+      await onSync().catch(error => notice(failure(error), true));
     } catch (error) {
-      showError(button,error);
+      const code = error.payload?.error?.code;
+      const key = {workspace_timeout:'sync_connection',workspace_connection_failed:'sync_connection',
+        workspace_login_required:'sync_sign_in',workspace_authentication_required:'sync_sign_in',
+        workspace_permission_required:'sync_permission',invalid_workspace_reply:'sync_snapshot',
+        workspace_share_unavailable:'sync_snapshot'}[code];
+      show(key ? tr('modules.' + key) : failure(error));
     } finally {
       button.textContent = label;
       button.disabled = false;
