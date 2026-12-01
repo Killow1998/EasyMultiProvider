@@ -2,7 +2,7 @@
 use super::{generated_catalog_path, server_catalog};
 use crate::app::ServerState;
 use crate::services::configuration::ChangeError;
-use emp_state::discovery_merge::merge_selected_models;
+use emp_state::discovery_merge::{merge_selected_models, refresh_configured_models};
 use emp_state::filesystem::write_catalog_json;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ pub(crate) fn select_models(
     state: &ServerState,
     provider_id: &str,
     discovered: &[Value],
-    selected: &Value,
+    selected: Option<&Value>,
     expected_provider: &Value,
 ) -> Result<ModelSelection, ChangeError> {
     let mut config = state
@@ -32,13 +32,13 @@ pub(crate) fn select_models(
             "Service changed; update the model list".into(),
         ));
     }
-    let merged = merge_selected_models(
-        &config,
-        provider_id,
-        discovered,
-        selected,
-        &emp_state::observed_at_now(),
-    )
+    let observed_at = emp_state::observed_at_now();
+    let merged = match selected {
+        Some(selected) => {
+            merge_selected_models(&config, provider_id, discovered, selected, &observed_at)
+        }
+        None => refresh_configured_models(&config, provider_id, discovered, &observed_at),
+    }
     .map_err(ChangeError::invalid)?;
     let catalog_path = generated_catalog_path(state);
     let catalog = config

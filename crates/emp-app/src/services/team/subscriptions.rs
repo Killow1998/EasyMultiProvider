@@ -87,11 +87,6 @@ pub(super) fn stage(
         .as_ref()
         .expect("subscription share");
     let document = auth.auth_document();
-    if subscription(&document).is_none_or(|snapshot| snapshot.expires_at != auth.expires_at)
-        || auth.expires_at <= crate::util::system_now() as i64
-    {
-        return Err(Failure(502, "invalid_workspace_share".into()));
-    }
     let generated = format!("team-{}", share.id);
     let local_id = retained_id.unwrap_or(&generated);
     let path =

@@ -545,6 +545,16 @@ pub fn normalize_model_capability_sources(
         if field == "context_window" && value["input_only"] == true {
             provenance["input_only"] = true.into();
         }
+        if provenance["source"] == "official"
+            && let Some(url) = value["reference_url"].as_str()
+            && let Ok(url) = url::Url::parse(url)
+            && url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+        {
+            provenance["reference_url"] = url.as_str().into();
+        }
         result.insert(field.to_owned(), provenance);
     }
     Ok(Value::Object(result))

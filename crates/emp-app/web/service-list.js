@@ -29,7 +29,9 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
     const label = account.native ? 'Native' : account.name || account.id;
     const refreshError = account.credential_set && refreshErrors[account.id];
     let issue = null;
-    if (!account.credential_set) {
+    if (account.team_sync_status) {
+      issue = {title:tr("services.sign_in_needs_attention"), message:tr("services.team_sync_" + account.team_sync_status)};
+    } else if (!account.credential_set) {
       issue = {title:tr("services.sign_in_needs_attention"), message:tr(account.team_credentials_removed ? "services.team_credentials_removed" : "services.not_signed_in")};
     } else if (refreshError) {
       issue = {title:tr("services.quota_refresh_failed"), message:refreshError};

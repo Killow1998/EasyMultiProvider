@@ -91,7 +91,7 @@ pub(super) fn load(state: &ServerState, provider: &Value) -> Option<SavedModels>
     // An application upgrade must also update previews from older discovery
     // caches, without refetching upstream or discarding advertised restrictions.
     saved.models =
-        emp_state::official_registry::enrich_saved_models(provider.as_object()?, saved.models);
+        emp_state::official_registry::enrich_discovered_models(provider.as_object()?, saved.models);
     state
         .backend
         .usage

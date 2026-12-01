@@ -1725,7 +1725,7 @@
       "provider_key": "anthropic",
       "model_id": "claude-opus-5-5",
       "display_name": "Claude Opus 5.5",
-      "reviewed_at": "2026-10-30",
+      "reviewed_at": "2026-11-30",
       "claude_cli_default_effort": "medium",
       "output_modalities": [
         "text"
@@ -1748,21 +1748,29 @@
       ],
       "sources_by_field": {
         "input_modalities": [
-          "https://platform.claude.com/docs/en/models/overview"
+          "https://platform.claude.com/docs/en/models/opus-5-5/overview"
         ],
         "reasoning_levels": [
           "https://platform.claude.com/docs/en/build-with-claude/effort"
         ],
         "aliases": [
           "https://openrouter.ai/api/v1/models"
+        ],
+        "context_window": [
+          "https://platform.claude.com/docs/en/models/opus-5-5/overview"
+        ],
+        "max_output_tokens": [
+          "https://platform.claude.com/docs/en/models/opus-5-5/overview"
         ]
-      }
+      },
+      "context_window": 1000000,
+      "max_output_tokens": 128000
     },
     {
       "provider_key": "anthropic",
       "model_id": "claude-sonnet-5-5",
       "display_name": "Claude Sonnet 5.5",
-      "reviewed_at": "2026-10-30",
+      "reviewed_at": "2026-11-30",
       "claude_cli_default_effort": "medium",
       "output_modalities": [
         "text"
@@ -1785,21 +1793,29 @@
       ],
       "sources_by_field": {
         "input_modalities": [
-          "https://platform.claude.com/docs/en/models/overview"
+          "https://platform.claude.com/docs/en/models/sonnet-5-5/overview"
         ],
         "reasoning_levels": [
           "https://platform.claude.com/docs/en/build-with-claude/effort"
         ],
         "aliases": [
           "https://openrouter.ai/api/v1/models"
+        ],
+        "context_window": [
+          "https://platform.claude.com/docs/en/models/sonnet-5-5/overview"
+        ],
+        "max_output_tokens": [
+          "https://platform.claude.com/docs/en/models/sonnet-5-5/overview"
         ]
-      }
+      },
+      "context_window": 1000000,
+      "max_output_tokens": 128000
     },
     {
       "provider_key": "anthropic",
       "model_id": "claude-haiku-5-5",
       "display_name": "Claude Haiku 5.5",
-      "reviewed_at": "2026-10-30",
+      "reviewed_at": "2026-11-30",
       "input_modalities": [
         "text",
         "image"
@@ -1828,6 +1844,43 @@
         ],
         "aliases": [
           "https://openrouter.ai/api/v1/models"
+        ],
+        "context_window": [
+          "https://platform.claude.com/docs/en/models/haiku-5-5/overview"
+        ],
+        "max_output_tokens": [
+          "https://platform.claude.com/docs/en/models/haiku-5-5/overview"
+        ],
+        "input_modalities": [
+          "https://platform.claude.com/docs/en/models/haiku-5-5/overview"
+        ]
+      },
+      "context_window": 1000000,
+      "max_output_tokens": 128000
+    },
+    {
+      "provider_key": "anthropic",
+      "model_id": "claude-fable-5-2",
+      "display_name": "Claude Fable 5.2",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reviewed_at": "2026-11-30",
+      "sources_by_field": {
+        "context_window": [
+          "https://platform.claude.com/docs/en/models/fable-5-2/overview"
+        ],
+        "max_output_tokens": [
+          "https://platform.claude.com/docs/en/models/fable-5-2/overview"
+        ],
+        "input_modalities": [
+          "https://platform.claude.com/docs/en/models/fable-5-2/overview"
         ]
       }
     },
@@ -1969,14 +2022,14 @@
     {
       "provider_key": "openai",
       "model_id": "gpt-6.1-terra",
-      "reviewed_at": "2026-10-30",
+      "reviewed_at": "2026-11-30",
       "input_modalities": [
         "text",
         "image"
       ],
       "sources_by_field": {
         "input_modalities": [
-          "https://developers.openai.com/api/docs/models/gpt-6.1-terra.md"
+          "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
         ],
         "output_modalities": [
           "https://developers.openai.com/api/docs/models/gpt-6.1-terra.md"
@@ -1984,6 +2037,12 @@
         "aliases": [
           "https://developers.openai.com/api/docs/models/gpt-6.1-terra.md",
           "https://openrouter.ai/api/v1/models"
+        ],
+        "context_window": [
+          "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
+        ],
+        "max_output_tokens": [
+          "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
         ]
       },
       "output_modalities": [
@@ -1991,7 +2050,69 @@
       ],
       "aliases": [
         "openai/gpt-6.1-terra"
-      ]
+      ],
+      "context_window": 1050000,
+      "max_output_tokens": 128000
+    },
+    {
+      "provider_key": "openai",
+      "model_id": "gpt-6.2-astra",
+      "display_name": "GPT-6.2 Astra",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "context_window": 1050000,
+      "max_output_tokens": 128000,
+      "max_input_tokens": 922000,
+      "reviewed_at": "2026-11-30",
+      "sources_by_field": {
+        "context_window": [
+          "https://developers.openai.com/api/docs/models/gpt-6.2-astra"
+        ],
+        "max_output_tokens": [
+          "https://developers.openai.com/api/docs/models/gpt-6.2-astra"
+        ],
+        "max_input_tokens": [
+          "https://developers.openai.com/api/docs/models/gpt-6.2-astra"
+        ],
+        "input_modalities": [
+          "https://developers.openai.com/api/docs/models/gpt-6.2-astra"
+        ]
+      }
+    },
+    {
+      "provider_key": "openai",
+      "model_id": "gpt-6.2-sol",
+      "display_name": "GPT-6.2 Sol",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "context_window": 1050000,
+      "max_output_tokens": 128000,
+      "max_input_tokens": 922000,
+      "reviewed_at": "2026-11-30",
+      "sources_by_field": {
+        "context_window": [
+          "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+        ],
+        "max_output_tokens": [
+          "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+        ],
+        "max_input_tokens": [
+          "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+        ],
+        "input_modalities": [
+          "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+        ]
+      }
     },
     {
       "provider_key": "openai",

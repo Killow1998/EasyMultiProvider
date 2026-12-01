@@ -1,14 +1,16 @@
 use super::*;
 use emp_modules::{
     team::{ShareMetadata, SyncPlan},
-    workspace::{NATIVE_SHARE, Publish, SharedService},
+    workspace::{NATIVE_SHARE, Publish},
 };
 use std::collections::BTreeSet;
 
 mod cleanup;
+mod snapshot;
 use cleanup::{
     merge_subscription_routes, remove_legacy_providers, remove_private_file, retire_subscriptions,
 };
+use snapshot::SharedSnapshot;
 
 impl TeamState {
     pub(super) fn publish(
@@ -40,7 +42,7 @@ impl TeamState {
         let session = store.session.as_mut().ok_or_else(Failure::signed_out)?;
         let workspace = session.workspace().to_owned();
         let (identity, permissions) = remote_identity(state, session)?;
-        let access_changed = session.identity != identity;
+        let mut access_changed = session.identity != identity;
         session.identity = identity;
         if !permissions.sync_allowed {
             self.apply_permissions(state, store)?;
@@ -57,26 +59,28 @@ impl TeamState {
         if snapshot["workspace_id"] != workspace {
             return Err(Failure(409, "workspace_identity_changed".into()));
         }
-        let shares: Vec<SharedService> = serde_json::from_value(snapshot["shares"].clone())
-            .map_err(|_| Failure(502, "invalid_workspace_reply".into()))?;
+        let SharedSnapshot {
+            shares,
+            expired,
+            present,
+            complete,
+            reports_expiration,
+            invalid,
+        } = SharedSnapshot::parse(&snapshot, crate::util::system_now() as i64)?;
         let native =
             super::super::accounts::native_auth_document(&state.backend.accounts.native_auth_path);
         let metadata: Vec<_> = shares
             .iter()
             .map(|share| {
-                let valid_payload = share.payload.valid();
-                let duplicates_native = valid_payload
-                    && valid_identifier(&share.id)
-                    && share.version > 0
-                    && share.payload.subscription.as_ref().is_some_and(|auth| {
-                        native.as_ref().is_some_and(|native| {
-                            emp_state::same_account_auth(native, &auth.auth_document())
-                        })
-                    });
+                let duplicates_native = share.payload.subscription.as_ref().is_some_and(|auth| {
+                    native.as_ref().is_some_and(|native| {
+                        emp_state::same_account_auth(native, &auth.auth_document())
+                    })
+                });
                 ShareMetadata {
                     id: share.id.clone(),
                     version: share.version,
-                    valid_payload,
+                    valid_payload: true,
                     duplicates_native,
                 }
             })
@@ -115,27 +119,43 @@ impl TeamState {
                 ));
             }
         }
-        let available: BTreeSet<_> = selected
-            .iter()
-            .map(|(share, _)| share.id.as_str())
-            .collect();
-        let mut access_changed = access_changed;
+        let grants = native_usage_grants(session);
+        let mut removed = 0;
+        let mut expired_count = expired.len();
         for record in store
             .imported
             .values_mut()
             .filter(|record| record.workspace == workspace)
         {
-            let current = available.contains(record.share.as_str());
-            access_changed |= current != record.available;
-            record.available = current;
+            if expired.contains(record.share.as_str()) {
+                access_changed |= !record.expired;
+                record.expired = true;
+            } else if complete
+                && !present.contains(record.share.as_str())
+                && let Some(grants) = grants
+            {
+                if grants.iter().any(|grant| grant["share"] == record.share) {
+                    if !reports_expiration {
+                        access_changed |= !record.expired;
+                        record.expired = true;
+                        expired_count += 1;
+                    }
+                } else {
+                    removed += 1;
+                    access_changed |= record.available;
+                    record.available = false;
+                    record.expired = false;
+                }
+            }
         }
         let session = session.clone();
         let settings = &state.backend.configuration;
-        let (changed, refresh) = super::super::accounts::edit_account_credentials(
+        let (changed, conflicts, refresh) = super::super::accounts::edit_account_credentials(
             state,
             |config| -> Result<_> {
                 let mut updated = config.clone();
-                let mut removed_paths = remove_legacy_providers(&mut updated, &store.imported);
+                let mut removed_paths =
+                    remove_legacy_providers(&mut updated, &store.imported, Some(&workspace));
                 let mut retired = BTreeSet::new();
                 for (source, record) in store.imported.iter_mut().filter(|(_, r)| {
                     !r.available && r.workspace == workspace && r.expires_at.is_some()
@@ -145,13 +165,20 @@ impl TeamState {
                         retired.insert(id);
                     }
                 }
+                retired.retain(|id| {
+                    !store
+                        .imported
+                        .values()
+                        .any(|record| record.local_account.as_ref() == Some(id))
+                });
                 removed_paths.extend(retire_subscriptions(state, &mut updated, &retired)?);
                 retired.clear();
-                store
-                    .imported
-                    .retain(|_, record| record.expires_at.is_some());
+                store.imported.retain(|_, record| {
+                    record.workspace != workspace || record.expires_at.is_some()
+                });
                 let mut credentials = Vec::new();
                 let mut changed = 0;
+                let mut conflicts = 0;
                 for (share, install) in selected {
                     let local_id = format!("team-{}", share.id);
                     let metadata = store.imported.get(&local_id);
@@ -168,14 +195,9 @@ impl TeamState {
                         &document,
                         &account_identity,
                     );
-                    if let Some(previous) = metadata.and_then(|r| r.local_account.as_ref())
-                        && (!install || retained.as_ref() != Some(previous))
-                    {
-                        retired.insert(previous.clone());
-                    }
                     let mut binding = None;
                     if install {
-                        let written = super::subscriptions::stage(
+                        let written = match super::subscriptions::stage(
                             state,
                             &mut updated,
                             &session,
@@ -183,7 +205,14 @@ impl TeamState {
                             metadata,
                             share,
                             &mut credentials,
-                        )?;
+                        ) {
+                            Ok(written) => written,
+                            Err(Failure(409, _)) => {
+                                conflicts += 1;
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        };
                         if let Some(id) = retained {
                             if updated["accounts"]
                                 .as_array()
@@ -201,6 +230,7 @@ impl TeamState {
                         if written
                             || metadata.is_none_or(|r| {
                                 !r.available
+                                    || r.expired
                                     || r.version != share.version
                                     || r.local_account != binding
                             })
@@ -210,10 +240,17 @@ impl TeamState {
                     } else if metadata.is_some() {
                         retired.insert(local_id.clone());
                     }
+                    if let Some(previous) = metadata.and_then(|r| r.local_account.as_ref())
+                        && binding.as_ref() != Some(previous)
+                    {
+                        retired.insert(previous.clone());
+                    }
                     access_changed |=
                         metadata.and_then(|r| r.local_account.as_ref()) != binding.as_ref();
                     access_changed |= metadata.is_none_or(|record| {
-                        record.account_identity.as_deref() != Some(account_identity.as_str())
+                        !record.available
+                            || record.expired
+                            || record.account_identity.as_deref() != Some(account_identity.as_str())
                             || record.version != share.version
                             || record.expires_at != Some(auth.expires_at)
                     });
@@ -224,6 +261,7 @@ impl TeamState {
                             share: share.id.clone(),
                             version: share.version,
                             available: true,
+                            expired: false,
                             expires_at: Some(auth.expires_at),
                             account_identity: Some(account_identity),
                             local_account: binding,
@@ -271,24 +309,37 @@ impl TeamState {
                         .map_err(|_| Failure::unavailable())?;
                     *self.store.lock().map_err(|_| Failure::unavailable())? = Some(store);
                 }
-                Ok((changed, refresh))
+                Ok((changed, conflicts, refresh))
             },
-            |r| matches!(r, Ok((_, true))),
+            |r| matches!(r, Ok((_, _, true))),
         )
         .ok_or_else(Failure::unavailable)??;
         if refresh {
             super::super::catalog::refresh_catalog(state).map_err(|_| Failure::unavailable())?;
         }
-        Ok(json!({
+        let mut result = json!({
             "synced": changed,
-            "unchanged": syncable - changed,
+            "unchanged": syncable - changed - conflicts,
             "skipped_native": plan.skipped_native,
-        }))
+        });
+        if expired_count > 0 {
+            result["expired"] = json!(expired_count);
+        }
+        if removed > 0 {
+            result["removed"] = json!(removed);
+        }
+        if invalid > 0 {
+            result["invalid"] = json!(invalid);
+        }
+        if conflicts > 0 {
+            result["conflicts"] = json!(conflicts);
+        }
+        Ok(result)
     }
 
     pub(super) fn apply_permissions(&self, state: &ServerState, mut store: Store) -> Result<()> {
         let session = store.session.as_ref().ok_or_else(Failure::signed_out)?;
-        let grants = session.identity["native_usage"].as_array();
+        let grants = native_usage_grants(session);
         let mut retired = BTreeSet::new();
         for (source, record) in store
             .imported
@@ -299,7 +350,9 @@ impl TeamState {
                 || grants.is_some_and(|grants| {
                     !grants.iter().any(|g| {
                         g["share"] == record.share
-                            && g["account_identity"].as_str() == record.account_identity.as_deref()
+                            && (g["account_identity"].is_null()
+                                || g["account_identity"].as_str()
+                                    == record.account_identity.as_deref())
                     })
                 })
             {
@@ -307,6 +360,7 @@ impl TeamState {
                     retired.insert(source.clone());
                 }
                 record.available = false;
+                record.expired = false;
                 if let Some(id) = record.local_account.take() {
                     retired.insert(id);
                 }
@@ -318,6 +372,12 @@ impl TeamState {
         let settings = &state.backend.configuration;
         super::super::accounts::replacing_account_credentials(state, |config| -> Result<()> {
             let mut updated = config.clone();
+            retired.retain(|id| {
+                !store
+                    .imported
+                    .values()
+                    .any(|record| record.local_account.as_ref() == Some(id))
+            });
             let paths = retire_subscriptions(state, &mut updated, &retired)?;
             config
                 .commit_with(&updated, |_, files| {
@@ -354,25 +414,7 @@ impl TeamState {
                 .map(str::to_owned)
                 .collect();
             let mut paths = retire_subscriptions(state, &mut updated, &managed)?;
-            paths.extend(remove_legacy_providers(&mut updated, &old.imported));
-            let removed = |id: &str| {
-                managed.contains(id)
-                    && !updated["accounts"]
-                        .as_array()
-                        .expect("normalized accounts")
-                        .iter()
-                        .any(|row| row["id"] == id)
-            };
-            let clear_search = updated["subscription_search"]["account_id"]
-                .as_str()
-                .is_some_and(removed);
-            if updated["decision_provider"].as_str().is_some_and(removed) {
-                updated["decision_provider"] = json!("");
-            }
-            if clear_search {
-                updated["subscription_search"]["enabled"] = json!(false);
-                updated["subscription_search"]["account_id"] = json!("");
-            }
+            paths.extend(remove_legacy_providers(&mut updated, &old.imported, None));
             let store = Store {
                 device: old.device,
                 ..Store::default()
@@ -394,4 +436,17 @@ impl TeamState {
         let _ = super::super::catalog::refresh_catalog(state);
         Ok(())
     }
+}
+
+fn native_usage_grants(session: &Session) -> Option<&Vec<Value>> {
+    session.identity["native_usage"]
+        .as_array()
+        .filter(|grants| {
+            grants.iter().all(|grant| {
+                grant["share"].as_str().is_some_and(valid_identifier)
+                    && grant
+                        .get("account_identity")
+                        .is_some_and(|identity| identity.is_string() || identity.is_null())
+            })
+        })
 }

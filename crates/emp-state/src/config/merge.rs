@@ -499,12 +499,22 @@ fn merge_web_update_at_time(
                 if !changed {
                     continue;
                 }
-                let requested_source = incoming_sources
+                let requested = incoming_sources
                     .as_ref()
-                    .and_then(|values| values.get(field))
-                    .and_then(Value::as_object)
-                    .and_then(|value| value.get("source"))
-                    .and_then(Value::as_str);
+                    .and_then(|values| values.get(field));
+                let requested_source = requested.and_then(|value| value["source"].as_str());
+                if let Some(evidence) = requested
+                    && matches!(
+                        requested_source,
+                        Some("advertised" | "official" | "catalog" | "observed")
+                    )
+                    && evidence["observed_at"].is_string()
+                    && old.is_none_or(|model| {
+                        model["capability_sources"][field]["observed_at"] != evidence["observed_at"]
+                    })
+                {
+                    continue;
+                }
                 let provenance = if field == "input_modalities"
                     && requested_source == Some("unknown")
                     && !normalize_input_modalities(model.get(field))

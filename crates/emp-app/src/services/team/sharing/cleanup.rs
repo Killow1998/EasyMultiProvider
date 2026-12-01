@@ -66,6 +66,13 @@ pub(super) fn retire_subscriptions(
                 .remove("workspace_shared");
         } else {
             accounts.remove(index);
+            if config["subscription_search"]["account_id"] == *id {
+                config["subscription_search"]["enabled"] = json!(false);
+                config["subscription_search"]["account_id"] = json!("");
+            }
+            if config["decision_provider"] == *id {
+                config["decision_provider"] = json!("");
+            }
         }
         paths.push(path.with_file_name("config.toml"));
         paths.push(path);
@@ -76,6 +83,7 @@ pub(super) fn retire_subscriptions(
 pub(super) fn remove_legacy_providers(
     config: &mut Value,
     imported: &BTreeMap<String, Imported>,
+    workspace: Option<&str>,
 ) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut removed = BTreeSet::new();
@@ -84,9 +92,9 @@ pub(super) fn remove_legacy_providers(
         .expect("normalized providers")
         .retain(|entry| {
             let Some(id) = entry["id"].as_str().filter(|id| {
-                imported
-                    .get(*id)
-                    .is_some_and(|record| record.expires_at.is_none())
+                imported.get(*id).is_some_and(|record| {
+                    record.expires_at.is_none() && workspace.is_none_or(|id| record.workspace == id)
+                })
             }) else {
                 return true;
             };
