@@ -120,14 +120,21 @@ pub(crate) fn compaction_summary_body(body: &Value) -> Value {
     })
 }
 
-pub(crate) fn response_output_text(value: &Value) -> Option<String> {
+pub(crate) fn summary_output(value: &Value) -> Result<String, &'static str> {
+    if value["status"] == "incomplete" {
+        return Err(match value["incomplete_details"]["reason"].as_str() {
+            Some("max_output_tokens") => "summary_output_limit",
+            Some("content_filter") => "summary_content_filtered",
+            _ => "summary_incomplete",
+        });
+    }
     if let Some(text) = value
         .get("output_text")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty())
     {
-        return Some(text.to_owned());
+        return Ok(text.to_owned());
     }
     let mut parts = Vec::new();
     for item in value
@@ -153,7 +160,9 @@ pub(crate) fn response_output_text(value: &Value) -> Option<String> {
     }
     let text = parts.join("\n");
     let text = text.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    (!text.is_empty())
+        .then(|| text.to_owned())
+        .ok_or("summary_output_missing")
 }
 
 pub(crate) fn external_compaction_from_summary(
@@ -223,9 +232,11 @@ pub(crate) fn external_compaction_response(
             usage,
         ) {
             Ok((result, executed_route)) => {
-                let Some(summary) = response_output_text(&result.body) else {
-                    return Err(CompactionError::InvalidSummary("summary_empty"));
-                };
+                usage.http_status(result.status);
+                usage.upstream_observation(&result.observation);
+                usage.observe(&result.body);
+                let summary =
+                    summary_output(&result.body).map_err(CompactionError::InvalidSummary)?;
                 return external_compaction_from_summary(body, &summary)
                     .map(|compacted| (compacted, executed_route));
             }

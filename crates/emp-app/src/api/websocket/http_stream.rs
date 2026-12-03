@@ -5,11 +5,90 @@ use crate::api::failure_response::{
     websocket_router_error_for_route,
 };
 use crate::app::ServerState;
+use crate::services::compaction::{
+    CompactionError, SummaryExecutionError, external_compaction_response,
+};
 use crate::services::disconnect::DisconnectRace;
 use crate::services::events::{stream_event_activity, terminal_stream_event};
 use crate::services::{activity::ActivityGuard, native};
 use crate::util::random_hex;
 use serde_json::Value;
+
+pub(super) fn serve_compaction(
+    state: &ServerState,
+    turn: &Turn,
+    websocket: &mut super::ObservedWebSocket<'_, '_>,
+    monitor: &mut crate::services::disconnect::DisconnectMonitor,
+) -> TurnResult {
+    let mut usage = crate::services::request_outcome::RequestOutcome::new(
+        state,
+        &turn.route,
+        &turn.body,
+        &turn.headers,
+        None,
+        "compact",
+    )
+    .started_at(websocket.observation.execution_started())
+    .transport("websocket");
+    let (response, candidate) = match external_compaction_response(
+        state,
+        &turn.route,
+        &turn.body,
+        &turn.headers,
+        &turn.ids,
+        Some(monitor),
+        &mut usage,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            let event = match error {
+                CompactionError::Execution(SummaryExecutionError::Disconnected) => {
+                    return if websocket.interrupted() {
+                        TurnResult::Finished
+                    } else {
+                        TurnResult::Closed
+                    };
+                }
+                CompactionError::InvalidSummary(reason) => {
+                    crate::api::failure_response::emp_websocket_error(
+                        502,
+                        "external_compaction_failed",
+                        &format!("external_compaction_failed: reason={reason}"),
+                    )
+                }
+                CompactionError::Route(error) => crate::api::failure_response::emp_websocket_error(
+                    error.status(),
+                    "router_error",
+                    &error.to_string(),
+                ),
+                CompactionError::Execution(SummaryExecutionError::Router(error)) => {
+                    websocket_router_error_for_route(&error, &turn.route)
+                }
+                CompactionError::Execution(SummaryExecutionError::ClaudeCli(error)) => {
+                    crate::api::claude_response::websocket_value_for_route(&error, &turn.route)
+                }
+            };
+            let _ = websocket.send_json(&event);
+            return TurnResult::Finished;
+        }
+    };
+    usage.observe(&response);
+    usage.finish();
+    crate::services::providers::persist_protocol_observation(state, &candidate);
+    let events = match emp_router::response_json_stream_events(response, &turn.ids, false) {
+        Ok(events) => events,
+        Err(error) => {
+            let _ = websocket.send_json(&websocket_router_error_for_route(&error, &turn.route));
+            return TurnResult::Finished;
+        }
+    };
+    for event in events {
+        if websocket.send_json(&event).is_err() {
+            return TurnResult::Closed;
+        }
+    }
+    TurnResult::Finished
+}
 
 pub(super) fn serve_native(
     state: &ServerState,

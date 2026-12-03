@@ -12,27 +12,45 @@ impl TeamState {
         state: &ServerState,
         route: &ResolvedRoute,
     ) -> Result<(), RequestDenied> {
+        if self.route_needs_budget(state, route)? {
+            self.check_budget(state)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn route_needs_budget(
+        &self,
+        state: &ServerState,
+        route: &ResolvedRoute,
+    ) -> Result<bool, RequestDenied> {
         if !state.backend.modules.active(Module::Team) {
-            return Ok(());
+            return Ok(false);
         }
         match route.source {
-            RouteSource::ImplicitNative => self.check_native_budget(state),
+            RouteSource::ImplicitNative => self.native_needs_budget(state),
             RouteSource::SubscriptionAccount => {
                 let account = &route.provider.value()["account"];
                 let source = self.subscription_source(state, &route.provider_id, account);
-                self.check_subscription_budget(state, &source, || {
+                self.subscription_needs_budget(state, &source, || {
                     super::subscriptions::stored_identity(
                         &state.backend.configuration.vault,
                         account,
                     )
                 })
             }
-            _ => Ok(()),
+            _ => Ok(false),
         }
     }
 
     pub(crate) fn check_native_budget(&self, state: &ServerState) -> Result<(), RequestDenied> {
-        self.check_subscription_budget(state, "codex-native", || {
+        if self.native_needs_budget(state)? {
+            self.check_budget(state)?;
+        }
+        Ok(())
+    }
+
+    fn native_needs_budget(&self, state: &ServerState) -> Result<bool, RequestDenied> {
+        self.subscription_needs_budget(state, "codex-native", || {
             let auth = crate::services::accounts::native_auth_document(
                 &state.backend.accounts.native_auth_path,
             )?;
@@ -47,23 +65,31 @@ impl TeamState {
         provider: &str,
         identity: impl FnOnce() -> Option<String>,
     ) -> Result<(), RequestDenied> {
+        if self.subscription_needs_budget(state, provider, identity)? {
+            self.check_budget(state)?;
+        }
+        Ok(())
+    }
+
+    fn subscription_needs_budget(
+        &self,
+        state: &ServerState,
+        provider: &str,
+        identity: impl FnOnce() -> Option<String>,
+    ) -> Result<bool, RequestDenied> {
         let active = state.backend.modules.active(Module::Team);
         if self.shared_subscription(provider) {
             self.check_route(provider, active, None)?;
-        } else {
-            let granted = active
-                && identity().is_some_and(|identity| {
-                    self.store.lock().is_ok_and(|store| {
-                        store
-                            .as_ref()
-                            .is_some_and(|store| store.native_usage_grant(&identity).is_some())
-                    })
-                });
-            if !granted {
-                return Ok(());
-            }
+            return Ok(true);
         }
-        self.check_budget(state)
+        Ok(active
+            && identity().is_some_and(|identity| {
+                self.store.lock().is_ok_and(|store| {
+                    store
+                        .as_ref()
+                        .is_some_and(|store| store.native_usage_grant(&identity).is_some())
+                })
+            }))
     }
 
     fn check_budget(&self, state: &ServerState) -> Result<(), RequestDenied> {

@@ -1,5 +1,5 @@
 //! Selecting discovered models commits their config and generated catalog together.
-use super::{generated_catalog_path, server_catalog};
+use super::{codex_catalog, generated_catalog_path, server_catalog};
 use crate::app::ServerState;
 use crate::services::configuration::ChangeError;
 use emp_state::discovery_merge::{merge_selected_models, refresh_configured_models};
@@ -43,7 +43,7 @@ pub(crate) fn select_models(
     let catalog_path = generated_catalog_path(state);
     let catalog = config
         .commit_with(&merged.config, |saved, transaction| {
-            let catalog = emp_state::config::client_catalog(saved, server_catalog(state, saved));
+            let catalog = codex_catalog(saved, server_catalog(state, saved));
             transaction.remember(&catalog_path)?;
             write_catalog_json(&catalog_path, &catalog)?;
             Ok(catalog)

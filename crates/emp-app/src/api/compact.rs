@@ -158,7 +158,9 @@ fn execute_compact_request(
         &mut usage,
     ) {
         Ok(result) => result,
-        Err(error) => return crate::api::history_response::compaction_error_response(error),
+        Err(error) => {
+            return crate::api::history_response::compaction_error_response(error, &route);
+        }
     };
     usage.observe(&compacted);
     persist_protocol_observation(state, &candidate);

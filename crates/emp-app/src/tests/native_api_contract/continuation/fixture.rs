@@ -21,6 +21,7 @@ pub(super) struct Traffic {
     pub(super) generated_hashes: Vec<String>,
     pub(super) cancelled_prefills: usize,
     pub(super) inline_rejections: usize,
+    pub(super) idle_pong: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -31,6 +32,7 @@ pub(super) enum Fault {
     DisconnectFullOnce,
     ResetConnection,
     ExpireIncremental,
+    IdlePing { after_notices: bool },
     RejectIncremental,
     RejectPrefill,
     GeneratePrefill,
@@ -163,6 +165,8 @@ impl Upstream {
                         stream.shutdown(std::net::Shutdown::Both).unwrap();
                         return;
                     }
+                    let mut idle_peer = matches!(fault, Fault::IdlePing { .. })
+                        .then(|| stream.try_clone().unwrap());
                     let mut socket = CountedSocket { stream: &mut stream, traffic: &traffic };
                     let mut ws = WebSocketConnection::new_with_prefix(&mut socket, &raw.body_prefix).unwrap();
                     if limit > emp_transport::MAX_PROXY_REQUEST_BYTES {
@@ -223,7 +227,7 @@ impl Upstream {
                             Fault::DisconnectFull | Fault::DisconnectFullOnce => !warmup && context_bytes > 512 * 1024,
                             Fault::DisconnectIncremental | Fault::RejectIncremental | Fault::ExpireIncremental => body["previous_response_id"].is_string(),
                             Fault::RejectPrefill | Fault::GeneratePrefill | Fault::SilentPrefill => warmup,
-                            Fault::None | Fault::ResetConnection | Fault::RejectInlineIds(_) | Fault::RejectAllInputs(_) | Fault::RejectAfterCreated(_) => false,
+                            Fault::None | Fault::IdlePing { .. } | Fault::ResetConnection | Fault::RejectInlineIds(_) | Fault::RejectAllInputs(_) | Fault::RejectAfterCreated(_) => false,
                         };
                         if fault_applies && (fault == Fault::DisconnectFull || !fault_used.swap(true, Ordering::AcqRel)) {
                             match fault {
@@ -281,7 +285,7 @@ impl Upstream {
                         last_id = format!("resp_{connection}_{sequence}");
                         ws.send_json(&json!({"type":"response.created","response":{"id":last_id,"status":"in_progress"}})).unwrap();
                         let mut output = Vec::new();
-                        if !warmup && matches!(fault, Fault::RejectInlineIds(_) | Fault::DisconnectFullOnce | Fault::DisconnectIncremental | Fault::RejectIncremental) {
+                        if !warmup && matches!(fault, Fault::IdlePing { .. } | Fault::RejectInlineIds(_) | Fault::DisconnectFullOnce | Fault::DisconnectIncremental | Fault::RejectIncremental) {
                             let item = json!({"id":format!("msg_{connection}_{sequence}"),"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]});
                             ws.send_json(&json!({"type":"response.output_item.added","output_index":0,"item":item})).unwrap();
                             ws.send_json(&json!({"type":"response.output_text.delta","item_id":item["id"],"output_index":0,"content_index":0,"delta":"OK"})).unwrap();
@@ -289,6 +293,32 @@ impl Upstream {
                             output.push(item);
                         }
                         ws.send_json(&json!({"type":"response.completed","response":{"id":last_id,"object":"response","status":"completed","model":"gpt-fixture","output":output,"end_turn":!warmup,"usage":{"input_tokens":41,"output_tokens":if warmup {0}else{1},"total_tokens":if warmup {41}else{42}}}})).unwrap();
+                        if !warmup && let Some(mut peer) = idle_peer.take() {
+                            if fault == (Fault::IdlePing { after_notices: true }) {
+                                for used_percent in [12, 25] {
+                                    ws.send_json(&json!({"type":"codex.rate_limits","rate_limits":{
+                                        "primary":{"used_percent":used_percent}
+                                    }})).unwrap();
+                                }
+                            }
+                            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                            peer.write_all(b"\x89\x04idle").unwrap();
+                            let mut frame = [0u8; 10];
+                            let pong = peer.read_exact(&mut frame).is_ok()
+                                && frame[..2] == [0x8a, 0x84]
+                                && b"idle".iter().enumerate()
+                                    .all(|(i, byte)| frame[6 + i] ^ frame[2 + i] == *byte);
+                            if pong {
+                                traffic.lock().unwrap().socket_read_bytes += frame.len();
+                            }
+                            if !pong {
+                                ws.close(1011, "fixture idle ping timed out");
+                            }
+                            traffic.lock().unwrap().idle_pong = Some(pong);
+                            if !pong {
+                                break;
+                            }
+                        }
                     }
                 }));
             }
@@ -389,6 +419,14 @@ pub(super) fn connect(server: &ServerHandle, thread_id: &str) -> ClientWebSocket
 }
 
 pub(super) fn turn(client: &mut ClientWebSocket, body: &Value) -> Value {
+    turn_observing(client, body, |_| {})
+}
+
+pub(super) fn turn_observing(
+    client: &mut ClientWebSocket,
+    body: &Value,
+    mut observe: impl FnMut(&Value),
+) -> Value {
     client.send_json(body).unwrap();
     let started = Instant::now();
     let deadline = started + Duration::from_secs(30);
@@ -399,6 +437,7 @@ pub(super) fn turn(client: &mut ClientWebSocket, body: &Value) -> Value {
             WebSocketPoll::Pending => continue,
             other => panic!("unexpected fixture frame: {other:?}"),
         };
+        observe(&event);
         if matches!(
             event["type"].as_str(),
             Some("response.completed" | "response.failed" | "response.incomplete" | "error")

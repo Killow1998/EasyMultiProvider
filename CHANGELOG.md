@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.15.15 (2026-12-03)
+
+### 中文
+
+#### 问题修复
+
+- **Codex 闲置后继续聊，可沿用原来的 WebSocket 连接。** EMP 会在两轮之间回应上游心跳，即使上游先发来了额度通知。连接保持有效时，下一轮只发送新增内容，减少长会话和图片附件的重复上传。
+- **Codex 自动审查默认沿用当前对话的模型和来源。** 使用个人来源的会话可以独立完成审批，团队来源仍检查权限和预算。[#95](https://github.com/Killow1998/EasyMultiProvider/issues/95)
+- **修复 DeepSeek 等外部模型的长对话压缩。** WebSocket 和 HTTP 都能返回压缩检查点。模型未指定摘要输出上限时，EMP 会预留更多 Token。达到上限时会显示具体原因。
+
+#### 兼容与升级
+
+- **Codex CLI 维护范围更新为 0.169–0.173。** 左上角显示的运行时低于 0.169 时，WebUI 会提示更新 Codex。安装此版 EMP Core 即可使用以上修复，现有模组可继续使用。
+
+### English
+
+#### Fixes
+
+- **Continue a Codex conversation on the same WebSocket after an idle period.** EMP now answers upstream heartbeats between turns, including when a quota notification arrives first. While the connection remains valid, the next turn uploads only new content, reducing repeated transfers of long histories and image attachments.
+- **Codex Auto Review defaults to the conversation's model and source.** Personal conversations can complete approval independently of Team Workspace. Requests using team sources still enforce team permissions and budgets. [#95](https://github.com/Killow1998/EasyMultiProvider/issues/95)
+- **Fix history compaction for external models such as DeepSeek.** Both WebSocket and HTTP return a compaction checkpoint. Summaries without a configured output limit get more room, and EMP reports when a summary hits its limit.
+
+#### Compatibility and upgrade
+
+- **The Codex CLI maintenance window is now 0.169–0.173.** The WebUI prompts you to update Codex when the runtime shown in the top-left corner is older than 0.169. Updating EMP Core delivers these fixes, and existing modules remain compatible.
+
 ## 0.15.14 (2026-11-30)
 
 ### 中文

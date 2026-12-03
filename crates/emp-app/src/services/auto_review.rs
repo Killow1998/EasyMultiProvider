@@ -5,9 +5,11 @@ use crate::app::ServerState;
 use crate::services::accounts::{native_auth_document, native_subscription_headers};
 use crate::services::subscription_quota::headroom as quota_headroom;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use emp_core::{ResolvedRoute, RouteResolutionError, RouteSource, resolved_route_from_parts};
+use emp_core::{
+    ResolvedRoute, RouteResolutionError, RouteSource, json_truthy, resolved_route_from_parts,
+};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const AUTO_REVIEW_MODEL_ID: &str = "codex-auto-review";
 const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
@@ -23,6 +25,27 @@ struct Candidate {
 
 pub(crate) fn is_auto_review_model(model: &str) -> bool {
     model == AUTO_REVIEW_MODEL_ID || model.ends_with("/codex-auto-review")
+}
+
+pub(super) fn is_guardian_request(incoming: &BTreeMap<String, String>) -> bool {
+    incoming
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("x-openai-subagent") && value == "guardian")
+}
+
+pub(crate) fn with_guardian_metadata(
+    mut incoming: BTreeMap<String, String>,
+    body: &Value,
+) -> BTreeMap<String, String> {
+    let metadata = &body["client_metadata"];
+    if metadata["x-openai-subagent"] == "guardian" || is_guardian_request(&incoming) {
+        for name in ["x-openai-subagent", "x-codex-parent-thread-id"] {
+            if let Some(value) = metadata[name].as_str() {
+                incoming.entry(name.into()).or_insert_with(|| value.into());
+            }
+        }
+    }
+    incoming
 }
 
 pub(crate) fn resolve_auto_review_route(
@@ -83,11 +106,25 @@ pub(crate) fn resolve_auto_review_route(
     config
         .as_object_mut()?
         .insert("_auto_review_candidates".to_owned(), json!(candidates));
-    route_from_candidates(state, config, requested_model).or_else(|| {
+    route_from_candidates(state, config, requested_model, |_| true).or_else(|| {
         Some(Err(RouteResolutionError::ProviderUnavailable(
             "Auto Review requires an eligible subscription; Free and Go are excluded".to_owned(),
         )))
     })
+}
+
+pub(super) fn personal_review_route(
+    state: &ServerState,
+    config: &Value,
+    requested_model: &str,
+    tier: Option<&str>,
+) -> Option<ResolvedRoute> {
+    let team = &state.backend.team;
+    route_from_candidates(state, config, requested_model, |route| {
+        team.check_model_route(state, route, tier).is_ok()
+            && matches!(team.route_needs_budget(state, route), Ok(false))
+    })
+    .and_then(Result::ok)
 }
 
 pub(crate) fn automatic_review_candidates(
@@ -121,7 +158,7 @@ pub(crate) fn automatic_review_candidates(
             };
             if id.is_empty()
                 || account.get("enabled") == Some(&Value::Bool(false))
-                || !account.get("auth_file").is_some_and(is_python_truthy)
+                || !account.get("auth_file").is_some_and(json_truthy)
                 || account.get("credential_status").and_then(Value::as_str) == Some("invalid")
                 || excluded_review_plan(account.get("quota"), || auth_plan(id))
             {
@@ -192,93 +229,42 @@ fn route_from_candidates(
     state: &ServerState,
     config: &Value,
     requested_model: &str,
+    mut accept: impl FnMut(&ResolvedRoute) -> bool,
 ) -> Option<Result<ResolvedRoute, RouteResolutionError>> {
-    if !is_auto_review_model(requested_model) {
-        return None;
-    }
     let config = config.as_object()?;
     let order = config
         .get("_auto_review_candidates")
         .and_then(Value::as_array)?;
     let accounts = config.get("accounts").and_then(Value::as_array);
     for account_id in order.iter().filter_map(Value::as_str) {
-        if account_id == "@native" {
-            let Some(mut model) = crate::services::catalog::subscription_model(
-                state,
-                config,
-                AUTO_REVIEW_MODEL_ID,
-                None,
-            ) else {
+        let account = if account_id == "@native" {
+            None
+        } else {
+            let Some(account) = accounts
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_object)
+                .find(|account| account.get("id").and_then(Value::as_str) == Some(account_id))
+            else {
                 continue;
             };
-            set_review_route_model(&mut model, requested_model);
-            let mut provider = Map::from_iter([
-                ("id".to_owned(), Value::String("codex-native".to_owned())),
-                ("name".to_owned(), Value::String("Native Codex".to_owned())),
-                (
-                    "base_url".to_owned(),
-                    config
-                        .get("codex_base_url")
-                        .cloned()
-                        .unwrap_or_else(|| Value::String(DEFAULT_CODEX_BASE_URL.to_owned())),
-                ),
-                ("protocol".to_owned(), Value::String("responses".to_owned())),
-                ("auth_mode".to_owned(), Value::String("forward".to_owned())),
-                ("implicit_native".to_owned(), Value::Bool(true)),
-            ]);
-            if let Some(path) = config
-                .get("_native_auth_path")
-                .and_then(Value::as_str)
-                .filter(|path| !path.is_empty())
+            if account.get("enabled") == Some(&Value::Bool(false))
+                || !account.get("auth_file").is_some_and(json_truthy)
+                || account.get("credential_status").and_then(Value::as_str) == Some("invalid")
             {
-                provider.insert(
-                    "_native_auth_path".to_owned(),
-                    Value::String(path.to_owned()),
-                );
+                continue;
             }
-            return Some(resolved_route_from_parts(
-                requested_model,
-                provider,
-                model,
-                RouteSource::ImplicitNative,
-            ));
-        }
-        let Some(account) = accounts
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_object)
-            .find(|account| account.get("id").and_then(Value::as_str) == Some(account_id))
-        else {
-            continue;
+            Some(account)
         };
-        if account.get("enabled") == Some(&Value::Bool(false))
-            || !account.get("auth_file").is_some_and(is_python_truthy)
-            || account.get("credential_status").and_then(Value::as_str) == Some("invalid")
-        {
-            continue;
-        }
         let Some(mut model) = crate::services::catalog::subscription_model(
             state,
             config,
             AUTO_REVIEW_MODEL_ID,
-            Some(account),
+            account,
         ) else {
             continue;
         };
-        set_review_route_model(&mut model, requested_model);
-        let account_id = account
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let provider = Map::from_iter([
-            ("id".to_owned(), Value::String(account_id.to_owned())),
-            (
-                "name".to_owned(),
-                account
-                    .get("name")
-                    .cloned()
-                    .unwrap_or_else(|| Value::String(account_id.to_owned())),
-            ),
+        let mut provider = Map::from_iter([
             (
                 "base_url".to_owned(),
                 config
@@ -287,15 +273,41 @@ fn route_from_candidates(
                     .unwrap_or_else(|| Value::String(DEFAULT_CODEX_BASE_URL.to_owned())),
             ),
             ("protocol".to_owned(), Value::String("responses".to_owned())),
-            ("auth_mode".to_owned(), Value::String("account".to_owned())),
-            ("account".to_owned(), Value::Object(account.clone())),
         ]);
-        return Some(resolved_route_from_parts(
-            requested_model,
-            provider,
-            model,
-            RouteSource::SubscriptionAccount,
-        ));
+        let source = if let Some(account) = account {
+            provider.extend([
+                ("id".to_owned(), Value::String(account_id.to_owned())),
+                (
+                    "name".to_owned(),
+                    account
+                        .get("name")
+                        .cloned()
+                        .unwrap_or_else(|| Value::String(account_id.to_owned())),
+                ),
+                ("auth_mode".to_owned(), Value::String("account".to_owned())),
+                ("account".to_owned(), Value::Object(account.clone())),
+            ]);
+            RouteSource::SubscriptionAccount
+        } else {
+            provider.extend([
+                ("id".to_owned(), Value::String("codex-native".to_owned())),
+                ("name".to_owned(), Value::String("Native Codex".to_owned())),
+                ("auth_mode".to_owned(), Value::String("forward".to_owned())),
+                ("implicit_native".to_owned(), Value::Bool(true)),
+            ]);
+            if let Some(path) = config
+                .get("_native_auth_path")
+                .filter(|path| path.as_str().is_some_and(|path| !path.is_empty()))
+            {
+                provider.insert("_native_auth_path".to_owned(), path.clone());
+            }
+            RouteSource::ImplicitNative
+        };
+        set_review_route_model(&mut model, requested_model);
+        match resolved_route_from_parts(requested_model, provider, model, source) {
+            Ok(route) if !accept(&route) => continue,
+            route => return Some(route),
+        }
     }
     None
 }
@@ -328,16 +340,5 @@ fn set_review_route_model(model: &mut Map<String, Value>, requested_model: &str)
             );
         }
         model.insert("capability_sources".to_owned(), Value::Object(sources));
-    }
-}
-
-fn is_python_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(value) => value.as_f64().is_some_and(|value| value != 0.0),
-        Value::String(value) => !value.is_empty(),
-        Value::Array(value) => !value.is_empty(),
-        Value::Object(value) => !value.is_empty(),
     }
 }

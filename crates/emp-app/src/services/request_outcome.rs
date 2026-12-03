@@ -66,7 +66,7 @@ impl<'a> RequestOutcome<'a> {
         } else {
             operation
         };
-        if operation == "responses" {
+        if operation == "responses" && !super::auto_review::is_guardian_request(incoming) {
             state
                 .backend
                 .transport

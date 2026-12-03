@@ -5,6 +5,7 @@ use crate::services::compaction::{CompactionError, SummaryExecutionError};
 use crate::services::history::DestinationPrepareError;
 use crate::services::observation::request::RequestObservation;
 use crate::util::random_hex;
+use emp_core::ResolvedRoute;
 use emp_history::HistoryError;
 use serde_json::Value;
 
@@ -111,15 +112,15 @@ fn external_compaction_error(reason: &str) -> Vec<u8> {
     response("HTTP/1.1 502 Bad Gateway", "application/json", &body, &[])
 }
 
-pub(crate) fn compaction_error_response(error: CompactionError) -> Vec<u8> {
+pub(crate) fn compaction_error_response(error: CompactionError, route: &ResolvedRoute) -> Vec<u8> {
     match error {
         CompactionError::InvalidSummary(reason) => external_compaction_error(reason),
         CompactionError::Route(error) => route_resolution_response(error),
         CompactionError::Execution(SummaryExecutionError::Router(error)) => {
-            router_error_response(error)
+            crate::api::failure_response::router_error_response_for_route(error, route)
         }
         CompactionError::Execution(SummaryExecutionError::ClaudeCli(error)) => {
-            crate::api::claude_response::http_response(&error)
+            crate::api::claude_response::http_response_for_route(&error, route)
         }
         CompactionError::Execution(SummaryExecutionError::Disconnected) => Vec::new(),
     }

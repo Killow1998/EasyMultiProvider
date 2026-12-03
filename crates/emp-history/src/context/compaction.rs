@@ -14,6 +14,7 @@ mod summary;
 mod units;
 
 const MAX_COMPACTION_UNITS: usize = 50_000;
+const DEFAULT_SUMMARY_OUTPUT_TOKENS: u64 = 4096;
 
 pub fn compact_with<F>(
     body: &Value,
@@ -122,7 +123,7 @@ where
         .or_else(|| positive_integer(projected.get("max_tokens")))
         .or_else(|| positive_integer(model.get("max_output_tokens")))
         .or_else(|| positive_integer(model.get("output_limit")))
-        .unwrap_or(1024);
+        .unwrap_or(DEFAULT_SUMMARY_OUTPUT_TOKENS);
     let output_limit = configured_output.min((safe_budget / 8).max(1));
     let placeholder = "x".repeat(usize::try_from(output_limit.saturating_mul(2)).unwrap_or(2048));
     let mut tail = IncrementalEstimate::new(

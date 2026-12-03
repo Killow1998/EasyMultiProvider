@@ -32,16 +32,21 @@ pub(super) fn resolve(
                 .find(|(key, _)| key.eq_ignore_ascii_case(name))
                 .map(|(_, value)| value.as_str())
         };
+        let guardian = super::auto_review::is_guardian_request(incoming);
         let anchor = emp_history::request_history_anchor(body, incoming).ok();
-        let thread = anchor
-            .as_ref()
-            .and_then(|anchor| anchor.thread_id.as_deref())
-            .or_else(|| header("session-id"))
-            .ok_or_else(|| {
-                RouteResolutionError::ProviderUnavailable(format!(
-                    "{requested}: send thread-id or session-id to keep the account fixed"
-                ))
-            })?;
+        let thread = if guardian {
+            header("x-codex-parent-thread-id")
+        } else {
+            anchor
+                .as_ref()
+                .and_then(|anchor| anchor.thread_id.as_deref())
+                .or_else(|| header("session-id"))
+        }
+        .ok_or_else(|| {
+            RouteResolutionError::ProviderUnavailable(format!(
+                "{requested}: send thread-id or session-id to keep the account fixed"
+            ))
+        })?;
         let caller = header("x-emp-caller-id").unwrap_or("local");
         let policy = group["policy"]
             .as_str()
@@ -66,11 +71,12 @@ pub(super) fn resolve(
             }) else {
                 continue;
             };
-            if state
-                .backend
-                .team
-                .check_model_route(state, &route, tier)
-                .is_err()
+            if !guardian
+                && state
+                    .backend
+                    .team
+                    .check_model_route(state, &route, tier)
+                    .is_err()
             {
                 continue;
             }
@@ -160,7 +166,19 @@ pub(super) fn resolve(
             });
             routes.push((route, owner));
         }
-        let plan: BindingPlan = state
+        let index = if guardian {
+            let original_owner = state
+                .backend
+                .usage
+                .ledger
+                .bound_aggregate_owner(caller, thread, requested)
+                .map_err(|_| unavailable())?;
+            original_owner.and_then(|owner| routes.iter().position(|(_, id)| *id == owner))
+                .ok_or_else(|| RouteResolutionError::ProviderUnavailable(format!(
+                    "{requested}: Auto Review requires the conversation's original aggregate source"
+                )))?
+        } else {
+            let plan: BindingPlan = state
             .backend
             .modules
             .call_typed(
@@ -178,23 +196,25 @@ pub(super) fn resolve(
                     unavailable()
                 }
             })?;
-        let mut seen_owners = BTreeSet::new();
-        let owners = plan
-            .candidate_ids
-            .iter()
-            .map(|&id| {
-                let (_, owner) = routes.get(id)?;
-                seen_owners.insert(owner.as_str()).then(|| owner.clone())
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(unavailable)?;
-        let index = state
-            .backend
-            .usage
-            .ledger
-            .bind_aggregate(caller, thread, requested, &owners, plan.rotate)
-            .map_err(|_| unavailable())?;
-        let (mut route, owner) = routes.swap_remove(plan.candidate_ids[index]);
+            let mut seen_owners = BTreeSet::new();
+            let owners = plan
+                .candidate_ids
+                .iter()
+                .map(|&id| {
+                    let (_, owner) = routes.get(id)?;
+                    seen_owners.insert(owner.as_str()).then(|| owner.clone())
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(unavailable)?;
+            let index = state
+                .backend
+                .usage
+                .ledger
+                .bind_aggregate(caller, thread, requested, &owners, plan.rotate)
+                .map_err(|_| unavailable())?;
+            plan.candidate_ids[index]
+        };
+        let (mut route, owner) = routes.swap_remove(index);
         let source = route.requested_model.clone();
         route.requested_model = requested.into();
         let mut model = route.model.value().clone();

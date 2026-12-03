@@ -80,7 +80,7 @@ pub(crate) fn responses_request(
         body.get("client_metadata"),
         body.get("stream"),
     );
-    let incoming = request.incoming();
+    let incoming = crate::services::auto_review::with_guardian_metadata(request.incoming(), &body);
     let incoming = observation.headers(incoming);
     observation.phase(Phase::ResolveRoute);
     if let Some(config) = crate::api::aero::selected_config(state, &body) {
@@ -218,86 +218,24 @@ pub(crate) fn responses_request(
             "responses",
         )
         .started_at(started);
-        let (compacted, candidate) = if crate::services::claude_cli::selected(&route) {
-            let summary_body = crate::services::compaction::compaction_summary_body(&body);
-            let mut monitor = crate::services::disconnect::DisconnectMonitor::start(stream).ok();
-            let _activity_guard = state.backend.activity.begin(
-                crate::services::activity::ActivityIdentity::from_route(&route),
-            );
-            match crate::services::claude_cli::execute_complete(
-                state,
-                &route,
-                &summary_body,
-                &incoming,
-                monitor.as_mut(),
-                &mut usage,
-                &mut |_, _| Ok(()),
-            ) {
-                Ok(completion) => {
-                    let Some(summary) = crate::services::compaction::response_output_text(
-                        &completion.response.body,
-                    ) else {
-                        return ResponsesRequestResult::Buffered(json_error_response(
-                            502,
-                            status_text(502),
-                            "external compaction failed",
-                            Some("external_compaction_failed"),
-                            &[],
-                        ));
-                    };
-                    usage.http_status(completion.response.status);
-                    let compacted =
-                        match crate::services::compaction::external_compaction_from_summary(
-                            &body, &summary,
-                        ) {
-                            Ok(compacted) => compacted,
-                            Err(error) => {
-                                return ResponsesRequestResult::Buffered(
-                                    crate::api::history_response::compaction_error_response(error),
-                                );
-                            }
-                        };
-                    (compacted, completion.route)
-                }
-                Err(crate::services::claude_cli::ClaudeCliError::Disconnected) => {
-                    usage.disconnected();
-                    return ResponsesRequestResult::Streamed;
-                }
-                Err(error) => {
-                    if let crate::services::claude_cli::ClaudeCliError::Router(router_error) =
-                        &error
-                    {
-                        usage.router_error(router_error);
-                    } else if matches!(
-                        &error,
-                        crate::services::claude_cli::ClaudeCliError::ShuttingDown
-                    ) {
-                        usage.http_status(503);
-                    }
-                    return ResponsesRequestResult::Buffered(
-                        crate::api::claude_response::http_response_for_route(&error, &route),
-                    );
-                }
-            }
-        } else {
-            let mut monitor = crate::services::disconnect::DisconnectMonitor::start(stream).ok();
-            match external_compaction_response(
-                state,
-                &route,
-                &body,
-                &incoming,
-                &ids,
-                monitor.as_mut(),
-                &mut usage,
-            ) {
-                Ok(result) => result,
-                Err(error) => {
-                    return ResponsesRequestResult::Buffered(
-                        crate::api::history_response::compaction_error_response(error),
-                    );
-                }
+        let mut monitor = crate::services::disconnect::DisconnectMonitor::start(stream).ok();
+        let (compacted, candidate) = match external_compaction_response(
+            state,
+            &route,
+            &body,
+            &incoming,
+            &ids,
+            monitor.as_mut(),
+            &mut usage,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                return ResponsesRequestResult::Buffered(
+                    crate::api::history_response::compaction_error_response(error, &route),
+                );
             }
         };
+        drop(monitor);
         usage.observe(&compacted);
         usage.finish();
         persist_protocol_observation(state, &candidate);
