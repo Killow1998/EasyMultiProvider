@@ -743,6 +743,76 @@ def verify_local_key_upload(stack, emppy, root, vps, workspace, release, mock, c
     assert list(sole_file.parent.parent.glob('*/'+sole_file.name)) == [sole_file]
 
 
+def verify_auto_review_offline(stack, emppy, root, vps, vps_proc, workspace, release_url, mock, ca, upstream):
+    catalog = root/'review-models.json'
+    catalog.write_text(json.dumps({'models':[
+        {'slug':slug, 'visibility':'list', 'supported_in_api':True, 'context_window':128000}
+        for slug in ('codex-auto-review', 'gpt-6.2-sol')
+    ]}))
+    owner = Emp(stack, emppy, root/'review-emp', {
+        'codex_base_url':mock, 'native_catalog_path':str(catalog),
+    }, release_url, ca)
+    expiry = int(time.time()) + 3600
+    shared_token = subscription_token('shared-review', 'pro', expiry)
+    personal_token = subscription_token('personal-review', 'pro', expiry)
+    owner.auth.write_text(json.dumps({'auth_mode':'chatgpt', 'tokens':{
+        'account_id':'shared-review', 'access_token':shared_token,
+        'id_token':shared_token, 'refresh_token':'synthetic-refresh-token',
+    }}))
+    vps.team('members', {'name':'reviewer', 'role':'team_admin', 'password':PASSWORD,
+                         'publish':True, 'sync':True})
+    owner.install('team')
+    owner.login(workspace, 'reviewer')
+    published = owner.team('publish')
+    vps.team('review_service', {**published, 'shared':True})
+    owner.team('status')
+    personal = owner.api('/api/accounts/import', {'id':'personal-review', 'prefix':'personal-review',
+        'name':'personal-review', 'auth_json':{'auth_mode':'chatgpt', 'tokens':{
+            'account_id':'personal-review', 'access_token':personal_token,
+            'id_token':personal_token, 'refresh_token':'synthetic-refresh-token',
+        }}})['account']
+
+    local = {'Authorization':'Bearer '+shared_token, 'chatgpt-account-id':'shared-review'}
+    review = {'model':'codex-auto-review', 'input':'Synthetic auto review'}
+    endpoint = owner.base+'/v1/responses'
+
+    def complete(body):
+        with contextlib.closing(HTTPConnection('127.0.0.1', urlsplit(owner.base).port, timeout=15)) as connection:
+            connection.request('POST', '/v1/responses', json.dumps({**body, 'stream':True}),
+                               {'Content-Type':'application/json', **local})
+            reply = connection.getresponse()
+            events = reply.read()
+            assert reply.status == 200 and b'response.completed' in events and b'FIXTURE_COMPLETE' in events, (
+                reply.status, events,
+            )
+
+    def assert_review(token):
+        before = len(upstream.requests)
+        complete(review)
+        assert len(upstream.requests) == before+1
+        sent = upstream.requests[-1]
+        assert sent['body']['model'] == 'codex-auto-review'
+        assert {key.lower():value for key, value in sent['headers'].items()}['authorization'] == 'Bearer '+token
+
+    assert_review(shared_token)
+    stop(vps_proc)
+    before = len(upstream.requests)
+    status, denied = request(endpoint, {'model':'gpt-6.2-sol', 'input':'Protected team request'}, local)
+    assert status == 503 and denied['error']['code'] == 'workspace_budget_unavailable', (status, denied)
+    assert len(upstream.requests) == before
+    complete({
+        'model':personal['prefix']+'/gpt-6.2-sol', 'input':'Personal parent turn',
+    })
+    assert_review(personal_token)
+    before = len(upstream.requests)
+    config = owner.api('/api/config')
+    config['auto_review_fallback'] = False
+    owner.api('/api/config', config)
+    status, denied = request(endpoint, review, local)
+    assert status == 503 and denied['error']['code'] == 'workspace_budget_unavailable', (status, denied)
+    assert len(upstream.requests) == before
+
+
 def verify_team_usage(stack, emppy, root, vps, workspace, release, mock, ca, upstream, output, browser_enabled):
     release_url = f'http://127.0.0.1:{release.server_port}'
     upstream.catalog = {'models':[{'slug':'gpt-6.2-sol','display_name':'GPT-6.2 Sol','visibility':'list',
@@ -1195,6 +1265,7 @@ def main():
     selection.add_argument('--vps-signout-only', action='store_true')
     selection.add_argument('--team-usage-only', action='store_true')
     selection.add_argument('--local-key-upload-only', action='store_true')
+    selection.add_argument('--auto-review-offline-only', action='store_true')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--hold-demo', action='store_true', help='keep the synthetic review server open until interrupted')
@@ -1208,7 +1279,8 @@ def main():
     args = parser.parse_args()
     if args.hold_demo and not args.no_browser:
         parser.error('--hold-demo requires --no-browser so the review links are unused')
-    if not (args.vps_signout_only or args.team_usage_only or args.local_key_upload_only) and args.codex is None:
+    if not (args.vps_signout_only or args.team_usage_only or args.local_key_upload_only
+            or args.auto_review_offline_only) and args.codex is None:
         parser.error('--codex is required for the full suite')
     args.output.mkdir(parents=True, exist_ok=True)
     binaries = args.binaries.resolve()
@@ -1241,6 +1313,12 @@ def main():
         vps_proc, vps_url = start_vps(stack,binaries/'empmod-team',root/'vps',workspace_port)
         workspace, ca, overrides = https_workspace(stack, root, workspace_port) if args.lan or args.manual_https else (vps_url, None, None)
         vps = Emp(stack, emppy, root/'deployment-emp', {'codex_base_url':mock}, release_url, ca)
+        if args.auto_review_offline_only:
+            vps.install('team')
+            vps.login(workspace, 'deployment')
+            verify_auto_review_offline(stack, emppy, root, vps, vps_proc, workspace, release_url, mock, ca, upstream)
+            print(json.dumps({'auto_review_offline':'passed'}))
+            return
         if args.local_key_upload_only:
             verify_local_key_upload(stack, emppy, root, vps, workspace, release, mock, ca, upstream,
                                     not args.no_browser)
@@ -2270,6 +2348,8 @@ def main():
         status, other_member = request(vps_url+'/workspace/v1/status',headers=other_admin_bearer)
         assert status == 200 and other_member['member']['role'] == 'member'
         checks.append('Role handover gives an active member the administrator role across devices and signs out the initiating device')
+        verify_auto_review_offline(stack, emppy, root, vps, vps_proc, workspace, release_url, mock, ca, upstream)
+        checks.append('Auto Review uses an eligible personal subscription while the workspace is offline, and ordinary shared requests fail closed')
         report = {'checks':checks,'codex_version':version,'real_provider_calls':0,'browser':not args.no_browser}
         (args.output/'result.json').write_text(json.dumps(report,indent=2)+'\n')
         print(json.dumps(report))

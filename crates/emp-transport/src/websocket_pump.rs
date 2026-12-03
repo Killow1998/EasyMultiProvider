@@ -2,6 +2,7 @@
 
 use crate::websocket::{ClientWebSocket, ClientWebSocketError};
 use crate::{RequestBudget, RequestLimits, TransportKind};
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::JoinHandle;
@@ -235,6 +236,8 @@ struct ParsedFrame {
 pub(crate) struct FrameDecoder {
     buffer: Vec<u8>,
     message: Vec<u8>,
+    deferred: VecDeque<(FramePoll, usize)>,
+    deferred_bytes: usize,
     message_opcode: Option<u8>,
     compressed: bool,
     max_message_bytes: usize,
@@ -247,6 +250,8 @@ impl FrameDecoder {
         Self {
             buffer: Vec::new(),
             message: Vec::new(),
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
             message_opcode: None,
             compressed: false,
             max_message_bytes,
@@ -285,6 +290,36 @@ impl FrameDecoder {
     }
 
     pub(crate) fn poll<R: std::io::Read + ?Sized>(
+        &mut self,
+        stream: &mut R,
+        expect_mask: bool,
+        allow_compression: bool,
+    ) -> Result<FramePoll, FrameDecodeError> {
+        if let Some((event, bytes)) = self.deferred.pop_front() {
+            self.deferred_bytes -= bytes;
+            return Ok(event);
+        }
+        self.poll_frames(stream, expect_mask, allow_compression)
+    }
+
+    pub(crate) fn poll_control(
+        &mut self,
+        stream: &mut impl std::io::Read,
+        allow_compression: bool,
+    ) -> Result<FramePoll, FrameDecodeError> {
+        while self.deferred_bytes < self.max_message_bytes {
+            let event = self.poll_frames(stream, false, allow_compression)?;
+            let FramePoll::Message { payload, .. } = &event else {
+                return Ok(event);
+            };
+            let bytes = payload.capacity() + std::mem::size_of::<(FramePoll, usize)>();
+            self.deferred_bytes += bytes;
+            self.deferred.push_back((event, bytes));
+        }
+        Ok(FramePoll::Pending)
+    }
+
+    fn poll_frames<R: std::io::Read + ?Sized>(
         &mut self,
         stream: &mut R,
         expect_mask: bool,

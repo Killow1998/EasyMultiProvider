@@ -21,7 +21,7 @@ pub(super) use errors::{native_stream_error_value, previous_response_error};
 pub(super) struct NativeSession {
     upstream: Option<NativeUpstreamConnection>,
     http_only_routes: BTreeSet<RouteKey>,
-    missing_connection_reason: Option<ContinuationReason>,
+    missing_connection: Option<(ContinuationReason, Option<u16>)>,
 }
 
 pub(super) enum NativeTurnResult<'a> {
@@ -34,6 +34,19 @@ pub(super) enum NativeTurnResult<'a> {
 }
 
 impl NativeSession {
+    pub(super) fn service_idle_upstream(&mut self) {
+        let Some(upstream) = self.upstream.as_mut() else {
+            return;
+        };
+        if !matches!(upstream.client.service_idle_control(), Ok(true)) {
+            self.missing_connection = Some((
+                ContinuationReason::UpstreamDisconnected,
+                upstream.client.peer_close_code(),
+            ));
+            self.upstream = None;
+        }
+    }
+
     pub(super) fn serve<'a>(
         &mut self,
         state: &'a ServerState,
@@ -346,7 +359,7 @@ impl NativeSession {
         } else {
             (None, None)
         };
-        self.missing_connection_reason = Some(ContinuationReason::IncrementalFallbackUnavailable);
+        self.missing_connection = Some((ContinuationReason::IncrementalFallbackUnavailable, None));
         websocket.observation.native_continuation().http_fallback = true;
         NativeTurnResult::HttpFallback(activity, fallback_usage)
     }

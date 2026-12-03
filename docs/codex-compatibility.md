@@ -8,11 +8,35 @@ independent of the host application's version. This policy does not introduce a
 global version rejection: individual operations still check their interfaces.
 Older series leave routine maintenance; their dated acceptance records remain.
 
-## Current target and acceptance (2026-11-24 UTC)
+## Current target and acceptance (2026-12-03)
 
-The maintenance window is **0.168–0.172** following the stable
+The maintenance window is **0.169–0.173** following the stable
+[Codex 0.173.0 release](https://github.com/openai/codex/releases/tag/rust-v0.173.0).
+The WebUI suggests updating Codex when the selected runtime is older than 0.169.
+Codex 0.173.0 can read an upstream WebSocket rejection while its upload is
+still in progress and flush a pending idle Pong when the socket becomes
+writable. Official Linux x86_64 Codex 0.173.0 passed the Native stream
+interrupt and same-turn continuation check against a simulated upstream.
+
+EMP's Native upstream WebSocket now answers Ping between turns. Complete data
+messages received while idle remain available in order for the next turn.
+The loopback regression covers a standalone Ping and a Ping after two
+`codex.rate_limits` messages. With the earlier idle reader, the standalone Ping
+passed and the two notices prevented a Pong from reaching the peer before its
+deadline. The candidate delivered both notices in order before the next
+`response.created` and completed both turns on one connection in each case.
+Encoded application payload was 65,777 bytes on the initial turn and 268 on the
+incremental turn.
+
+In the historical upload-failure fixture, Codex 0.172.0 and 0.173.0 both
+completed four turns. Both produced zero HTTP fallback requests where the
+fixture expected two, so that exact transport assertion remains unresolved.
+
+## Previous target and acceptance (2026-11-24 UTC)
+
+The maintenance window was **0.168–0.172** following the stable
 [Codex 0.172.0 release](https://github.com/openai/codex/releases/tag/rust-v0.172.0).
-The WebUI suggests updating Codex when the selected runtime is older than 0.168.
+At this checkpoint the WebUI suggested updating runtimes older than 0.168.
 
 The official Linux x86_64 runtime was exercised with isolated homes and
 simulated upstream services. API key, project and organization spending-limit

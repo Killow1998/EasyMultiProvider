@@ -57,7 +57,8 @@ impl HistoryError {
                 "history_compaction_failed", "summary_call_failed", "compaction_unit_too_large",
                 "compaction_budget_invalid", "compaction_result_over_budget", "summary_reduce_unit_too_large",
                 "summary_reduce_not_converging", "summary_result_missing", "summary_request_id_failed",
-                "summary_output_missing", "destination_protocol_missing", "destination_protocol_invalid",
+                "summary_output_missing", "summary_output_limit", "summary_content_filtered",
+                "summary_incomplete", "destination_protocol_missing", "destination_protocol_invalid",
             ],
         }
     }
@@ -91,6 +92,11 @@ impl HistoryDiagnostic {
             "summary_output_missing" | "summary_result_missing" => {
                 "The compaction request produced no usable summary. Check the summary response outcome before retrying."
             }
+            "summary_output_limit" => {
+                "The model reached its output limit before finishing the compaction summary."
+            }
+            "summary_content_filtered" => "The upstream filtered the compaction summary.",
+            "summary_incomplete" => "The upstream returned an incomplete compaction summary.",
             _ => match self.category {
                 "anchor" => {
                     "The task or turn identifiers do not match the available history. Check the request metadata and original task."

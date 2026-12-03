@@ -389,6 +389,28 @@ impl ClientWebSocket {
         self.poll_receive_text_with(true)
     }
 
+    pub fn service_idle_control(&mut self) -> Result<bool, ClientWebSocketError> {
+        while !self.closed {
+            let poll = self
+                .frame_decoder
+                .poll_control(
+                    &mut ReadyReader(&mut *self.stream),
+                    self.compression.is_some(),
+                )
+                .map_err(|error| self.map_frame_error(error))?;
+            match poll {
+                FramePoll::Pending => return Ok(true),
+                FramePoll::Ping(payload) => self.send_pong(&payload)?,
+                FramePoll::Closed { code, .. } => {
+                    self.peer_close_code = code;
+                    return Ok(false);
+                }
+                FramePoll::Message { .. } => unreachable!("control frames only"),
+            }
+        }
+        Ok(false)
+    }
+
     fn poll_receive_text_with(
         &mut self,
         ready: bool,

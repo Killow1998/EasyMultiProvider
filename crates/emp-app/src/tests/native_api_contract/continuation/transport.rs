@@ -2,6 +2,91 @@
 use super::*;
 
 #[test]
+fn native_idle_ping_keeps_the_same_socket_and_only_uploads_the_delta() {
+    for after_notices in [false, true] {
+        check_idle_ping(after_notices);
+    }
+}
+
+fn check_idle_ping(after_notices: bool) {
+    let upstream = Upstream::with_fault(10 * 1024 * 1024, Fault::IdlePing { after_notices });
+    let (directory, server, model) = server(&upstream, true);
+    let mut client = connect(&server, "11111111-1111-4111-8111-111111111111");
+    let mut first = small_request(&model, None, "window");
+    first["input"][0]["content"] = json!("fixture history ".repeat(4_096));
+    let response = turn(&mut client, &first);
+    assert_eq!(
+        response["response"]["output"][0]["content"][0]["text"],
+        "OK"
+    );
+    let response = completed(response);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pong = loop {
+        if let Some(pong) = upstream.traffic.lock().unwrap().idle_pong {
+            break pong;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fixture did not finish its idle Ping"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let delta = small_request(&model, Some(&response), "window");
+    let expected_notices: &[u64] = if after_notices { &[12, 25] } else { &[] };
+    let mut notices = Vec::new();
+    let mut saw_created = false;
+    let second = turn_observing(&mut client, &delta, |event| match event["type"].as_str() {
+        Some("codex.rate_limits") => {
+            notices.push(
+                event["rate_limits"]["primary"]["used_percent"]
+                    .as_u64()
+                    .unwrap(),
+            );
+        }
+        Some("response.created") => {
+            assert_eq!(notices, expected_notices);
+            saw_created = true;
+        }
+        _ => {}
+    });
+    assert!(
+        pong,
+        "EMP failed to reply to idle Ping, after_notices={after_notices}: {second}"
+    );
+    assert!(saw_created);
+    assert_eq!(notices, expected_notices);
+    assert_eq!(second["response"]["output"][0]["content"][0]["text"], "OK");
+    completed(second);
+    client.close();
+    server.shutdown().unwrap();
+    let stats = upstream.traffic.lock().unwrap();
+    assert_eq!(stats.ws_connections, 1);
+    assert_eq!(stats.http_requests, 0);
+    let mut hash = Sha256::new();
+    append_input(&mut hash, &first);
+    assert_eq!(
+        stats.generated_hashes[0],
+        format!("{:x}", hash.clone().finalize())
+    );
+    append_input(&mut hash, &delta);
+    assert_eq!(stats.generated_hashes[1], format!("{:x}", hash.finalize()));
+    let journal = crate::tests::internal_events_contract::journal(directory.path());
+    let receipts = receipts(&journal);
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[1]["connection_reused"], true);
+    assert_eq!(receipts[1]["has_prior"], true);
+    let initial_bytes = receipts[0]["upstream_encoded_bytes_sent"].as_u64().unwrap();
+    let delta_bytes = receipts[1]["upstream_encoded_bytes_sent"].as_u64().unwrap();
+    assert!(
+        delta_bytes * 10 < initial_bytes,
+        "first={initial_bytes}, delta={delta_bytes}"
+    );
+    eprintln!(
+        "Idle Ping: after_notices={after_notices}, notices={notices:?}, encoded bytes first={initial_bytes}, delta={delta_bytes}"
+    );
+}
+
+#[test]
 fn native_failed_upload_recovers_over_http_without_replaying_or_disrupting_healthy_sockets() {
     for imported in [false, true] {
         let upstream = Upstream::with_fault(10 * 1024 * 1024, Fault::DisconnectFull);

@@ -1,7 +1,9 @@
 //! Freeze request, configuration and route before history replay or upstream I/O.
 
 use crate::app::ServerState;
-use crate::services::auto_review::resolve_auto_review_route;
+use crate::services::auto_review::{
+    is_auto_review_model, is_guardian_request, personal_review_route, resolve_auto_review_route,
+};
 use crate::services::providers::hydrate_provider_keys;
 use emp_core::{Dialect, OpaqueJson, Protocol, ResolvedRoute, RouteResolutionError, resolve_route};
 use serde_json::{Map, Value};
@@ -67,6 +69,37 @@ pub(super) fn prepare_with_config(
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or(RequestPreparationError::ModelRequired)?;
+    let guardian =
+        matches!(operation, RequestOperation::Responses) && is_guardian_request(incoming);
+    let prior = if guardian && is_auto_review_model(model) {
+        let unavailable = || {
+            RequestPreparationError::Route(RouteResolutionError::ProviderUnavailable(
+            "Auto Review could not confirm the conversation's source. Refresh the Codex model list and retry the approval. 自动审查无法确认当前对话的来源，请刷新 Codex 模型列表后重试审批。".into(),
+        ))
+        };
+        let parent = incoming
+            .get("x-codex-parent-thread-id")
+            .ok_or_else(unavailable)?;
+        let caller = incoming
+            .get("x-emp-caller-id")
+            .map_or("local", String::as_str);
+        let prior = state
+            .backend
+            .usage
+            .ledger
+            .latest_conversation_call_for(parent, Some(caller))
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        let conversation_model = prior["aggregate_source"]
+            .as_str()
+            .or_else(|| prior["route_model"].as_str())
+            .ok_or_else(unavailable)?;
+        request.insert("model".into(), conversation_model.into());
+        Some(prior)
+    } else {
+        None
+    };
+    let model = request["model"].as_str().expect("validated model");
     if let Some(canonical) = emp_state::config::resolve_client_model(&config, model) {
         request.insert("model".to_owned(), canonical.into());
     }
@@ -99,13 +132,13 @@ pub(super) fn prepare_with_config(
             ),
         );
     }
-    let automatic =
-        super::aggregate_routing::resolve(state, &config, request, incoming).or_else(|| {
-            match operation {
-                RequestOperation::Responses => resolve_auto_review_route(state, &mut config, model),
-                RequestOperation::Compact | RequestOperation::Images => None,
-            }
-        });
+    let aggregate = super::aggregate_routing::resolve(state, &config, request, incoming);
+    let review =
+        (!guardian && aggregate.is_none() && matches!(operation, RequestOperation::Responses))
+            .then(|| resolve_auto_review_route(state, &mut config, model))
+            .flatten();
+    let automatic_review = review.is_some();
+    let automatic = aggregate.or(review);
     let mut route = automatic
         .unwrap_or_else(|| {
             resolve_route(&config, model, |config, slug, account| {
@@ -113,21 +146,27 @@ pub(super) fn prepare_with_config(
             })
         })
         .map_err(RequestPreparationError::Route)?;
-    state
-        .backend
-        .team
-        .check_model_route(
-            state,
-            &route,
-            request.get("service_tier").and_then(Value::as_str),
-        )
-        .map_err(RequestPreparationError::TeamAccess)?;
-    if !matches!(operation, RequestOperation::Images) {
-        state
-            .backend
-            .team
-            .check_route_budget(state, &route)
-            .map_err(RequestPreparationError::TeamAccess)?;
+    if let Some(prior) = prior
+        && (prior["provider_id"] != route.provider_id
+            || prior["upstream_model"] != route.upstream_model)
+    {
+        return Err(RequestPreparationError::Route(RouteResolutionError::ProviderUnavailable(
+            "The conversation's original Auto Review source is unavailable. 自动审查无法使用当前对话原来的服务。".into(),
+        )));
+    }
+    let tier = request.get("service_tier").and_then(Value::as_str);
+    let team = &state.backend.team;
+    let access = team.check_model_route(state, &route, tier).and_then(|()| {
+        if !matches!(operation, RequestOperation::Images) {
+            team.check_route_budget(state, &route)?;
+        }
+        Ok(())
+    });
+    if let Err(denied) = access {
+        route = automatic_review
+            .then(|| personal_review_route(state, &config, model, tier))
+            .flatten()
+            .ok_or(RequestPreparationError::TeamAccess(denied))?;
     }
     prepare_external_request(&config, &mut route, request)?;
     Ok(PreparedRequest {

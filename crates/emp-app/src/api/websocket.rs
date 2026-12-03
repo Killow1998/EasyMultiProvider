@@ -145,6 +145,7 @@ pub(crate) fn serve_responses_websocket(
                     websocket.close(1001, "EMP connection is draining");
                     return;
                 }
+                native_session.service_idle_upstream();
                 match websocket.poll_text_ready() {
                     Ok(WebSocketPoll::Text(text)) => break Ok(Some(text)),
                     Ok(WebSocketPoll::Closed { .. }) => break Ok(None),
@@ -272,6 +273,8 @@ pub(crate) fn serve_responses_websocket(
             continue;
         }
         let mut request_body = Value::Object(request_fields);
+        let incoming =
+            crate::services::auto_review::with_guardian_metadata(incoming.clone(), &request_body);
         let etag = response_catalog_etag(state).unwrap_or_default();
         if websocket.send_json(&serde_json::json!({"type":"codex.response.metadata","headers":{"x-models-etag":etag}})).is_err(){return;}
         websocket.observation.phase(Phase::ResolveRoute);
@@ -297,7 +300,7 @@ pub(crate) fn serve_responses_websocket(
                 return;
             };
             request_body["stream"] = Value::Bool(true);
-            let request_headers = websocket.observation.headers(incoming.clone());
+            let request_headers = websocket.observation.headers(incoming);
             let result = control::run(
                 state,
                 &mut websocket,
@@ -397,7 +400,7 @@ pub(crate) fn serve_responses_websocket(
                 continue;
             }
         };
-        let request_headers = websocket.observation.headers(incoming.clone());
+        let request_headers = websocket.observation.headers(incoming);
         websocket.observation.phase(Phase::PrepareHistory);
         let request_scope = match emp_history::request_history_anchor(
             request_body.as_object().unwrap(),
@@ -574,7 +577,11 @@ pub(crate) fn serve_responses_websocket(
             socket,
             &mut pending_request,
             |websocket, monitor| {
-                if crate::services::claude_cli::selected(&turn.route) {
+                if turn.route.dialect != emp_core::Dialect::CodexNative
+                    && crate::services::compaction::has_trailing_compaction_trigger(&turn.body)
+                {
+                    http_stream::serve_compaction(state, &turn, websocket, monitor)
+                } else if crate::services::claude_cli::selected(&turn.route) {
                     claude::serve(state, &turn, websocket, monitor)
                 } else if turn.route.dialect == emp_core::Dialect::CodexNative {
                     http_stream::serve_native(

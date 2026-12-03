@@ -98,10 +98,15 @@ impl NativeSession {
         facts.route_matches = endpoint_matches;
         facts.identity_matches = identity_matches;
         facts.connection_reused = Some(false);
+        let (missing_reason, peer_close_code) = self
+            .missing_connection
+            .as_mut()
+            .map(|(reason, code)| (*reason, code.take()))
+            .unwrap_or((ContinuationReason::PriorResponseMismatch, None));
         if let Some(id) = previous {
             let reason = if self.upstream.is_none() {
-                self.missing_connection_reason
-                    .unwrap_or(ContinuationReason::PriorResponseMismatch)
+                facts.peer_close_code = peer_close_code;
+                missing_reason
             } else if endpoint_matches == Some(false) {
                 ContinuationReason::RouteMismatch
             } else if identity_matches == Some(false) {
@@ -142,7 +147,8 @@ impl NativeSession {
                 Ok(client) => {
                     facts.connections_opened += 1;
                     facts.handshake_status = Some(101);
-                    self.missing_connection_reason = Some(ContinuationReason::UpstreamDisconnected);
+                    self.missing_connection =
+                        Some((ContinuationReason::UpstreamDisconnected, None));
                     self.upstream = Some(NativeUpstreamConnection {
                         route: route_key.clone(),
                         plaintext_collaboration: plan.plaintext_collaboration,
