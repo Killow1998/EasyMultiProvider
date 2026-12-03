@@ -50,12 +50,25 @@ pub(crate) fn generated_catalog_path(state: &ServerState) -> PathBuf {
 pub(crate) fn response_catalog_etag(state: &ServerState) -> Option<String> {
     let config = state.backend.configuration.read().ok()?.clone();
     // The revision identifies the shared catalog, before client-version projection.
-    let catalog = emp_state::config::client_catalog(&config, server_catalog(state, &config));
+    let catalog = codex_catalog(&config, server_catalog(state, &config));
     emp_state::catalog_etag(&catalog).ok()
 }
 
+pub(crate) fn codex_catalog(config: &Value, catalog: Value) -> Value {
+    let mut catalog = emp_state::config::client_catalog(config, catalog);
+    for model in catalog["models"].as_array_mut().expect("model catalog") {
+        if let Some(slug) = model["slug"]
+            .as_str()
+            .filter(|slug| !slug.is_empty() && !super::auto_review::is_auto_review_model(slug))
+        {
+            model["auto_review_model_override"] = slug.to_owned().into();
+        }
+    }
+    catalog
+}
+
 pub(crate) fn client_catalog(state: &ServerState, config: &Value) -> Value {
-    let catalog = emp_state::config::client_catalog(config, server_catalog(state, config));
+    let catalog = codex_catalog(config, server_catalog(state, config));
     emp_codex::merged_catalog::for_client_version(
         catalog,
         state

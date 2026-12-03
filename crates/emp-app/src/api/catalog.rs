@@ -160,8 +160,8 @@ pub(crate) fn models_request(request: Request<'_>, state: &ServerState) -> Vec<u
             &[],
         );
     }
-    let catalog = emp_state::config::client_catalog(&config, catalog);
     if rich {
+        let catalog = crate::services::catalog::codex_catalog(&config, catalog);
         let etag = emp_state::catalog_etag(&catalog);
         let catalog = emp_codex::merged_catalog::for_client_version(catalog, client_version);
         return match etag {
@@ -174,6 +174,7 @@ pub(crate) fn models_request(request: Request<'_>, state: &ServerState) -> Vec<u
             Err(_) => internal_error(),
         };
     }
+    let catalog = emp_state::config::client_catalog(&config, catalog);
     let models = catalog["models"].as_array().expect("catalog models").iter()
         .filter(|model|model.get("visibility").and_then(Value::as_str).unwrap_or("list")=="list")
         .map(|model|json!({"id":model.get("slug"),"object":"model","created":0,"owned_by":"easy-multi-provider"})).collect::<Vec<_>>();

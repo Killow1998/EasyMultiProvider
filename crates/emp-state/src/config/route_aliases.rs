@@ -258,12 +258,6 @@ pub fn client_catalog(config: &Value, mut catalog: Value) -> Value {
         } else {
             model["slug"] = client_model_id(route).as_ref().into();
         }
-        if let Some(slug) = model["slug"]
-            .as_str()
-            .filter(|slug| !slug.is_empty() && slug.rsplit('/').next() != Some("codex-auto-review"))
-        {
-            model["auto_review_model_override"] = slug.to_owned().into();
-        }
     }
     catalog
 }
