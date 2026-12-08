@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.15.16 (2026-12-07)
+
+### 中文
+
+#### 问题修复
+
+- **额度刷新会区分登录过期和网络超时。** 访问凭据已过期时，EMP 会按账号来源提示重新登录、从原设备导入或同步团队订阅。真实连接超时仍会显示网络提示。
+
+#### 团队空间 0.10.5-beta
+
+- **同步结果更简洁。** 没有变更时只提示一次。重新打开团队空间时会清空上次结果，过期、停止共享和冲突仍会在本次同步后提示。
+- **鼠标悬停可查看每天的用量。** 在「成员资料 → Token 活动」移动到某天的柱子，即可查看当天的 Token 总量和两位小数的 API 等价 USD 估算。团队页省去「N 笔未知」计数，金额仍由已有计价记录汇总。
+
+从 EMP 的「模组 → 团队空间」更新客户端模组。VPS 维护者请更新到同版，开启每日 USD 估算。
+
+### English
+
+#### Fixes
+
+- **Quota refresh distinguishes expired sign-ins from connection timeouts.** When a saved access token expires, EMP tells you whether to sign in again, re-import the subscription, or sync it from Team Workspace. Connection timeouts still show network guidance.
+
+#### Team Workspace 0.10.5-beta
+
+- **Sync results stay in the current window.** When nothing needs updating, EMP shows one short confirmation. Expired, withdrawn, and conflicting subscriptions still appear in the current result.
+- **See daily usage by hovering over a bar.** In **Member profile → Token activity**, hover over a day to see its token total and the estimated API-equivalent cost in USD to two decimals. Cost totals reflect records with a known amount.
+
+Update the client from **Modules → Team Workspace**. VPS maintainers should update the Team Workspace service to the same version to provide daily USD estimates.
+
 ## 0.15.15 (2026-12-03)
 
 ### 中文

@@ -178,7 +178,22 @@ pub(super) fn run_isolated_quota_process<'a>(
 ) -> Result<QuotaProcessResult, QuotaError> {
     let control = control.into();
     control.check()?;
-    sweep_stale_credential_directories(&env::temp_dir(), SystemTime::now());
+    let snapshot = auth["auth_mode"] == "chatgptAuthTokens";
+    let now = SystemTime::now();
+    if snapshot {
+        let seconds = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs() as i64);
+        let expired = auth["tokens"]["access_token"]
+            .as_str()
+            .and_then(emp_state::accounts::local_token_claims)
+            .and_then(|claims| claims["exp"].as_i64())
+            .is_some_and(|expires_at| expires_at <= seconds);
+        if expired {
+            return Err(QuotaError::auth_required());
+        }
+    }
+    sweep_stale_credential_directories(&env::temp_dir(), now);
     let directory = tempfile::Builder::new()
         .prefix(CREDENTIAL_DIRECTORY_PREFIX)
         .tempdir()
@@ -186,7 +201,7 @@ pub(super) fn run_isolated_quota_process<'a>(
     set_private_directory(directory.path())?;
     let auth_path = directory.path().join("auth.json");
     let mut helper_auth = std::borrow::Cow::Borrowed(auth);
-    if auth["auth_mode"] == "chatgptAuthTokens" && auth["last_refresh"].is_null() {
+    if snapshot && auth["last_refresh"].is_null() {
         helper_auth.to_mut()["last_refresh"] = Value::String(emp_state::observed_at_now());
     }
     let auth = helper_auth.as_ref();
@@ -552,10 +567,7 @@ fn wait_for_response(
                 .and_then(Value::as_object)
                 .is_some_and(|result| result.get("account") == Some(&Value::Null))
         {
-            return Err(QuotaError::new(
-                "Codex account needs sign-in; sign in again and re-import the account",
-                "quota_auth_required",
-            ));
+            return Err(QuotaError::auth_required());
         }
         return Ok(());
     }

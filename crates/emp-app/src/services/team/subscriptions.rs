@@ -1,5 +1,4 @@
 use super::*;
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use emp_modules::workspace::{SharedService, SubscriptionSnapshot};
 use emp_state::{ConfigError, filesystem::FileTransaction};
 
@@ -9,10 +8,7 @@ pub(super) use upload::{publish, upload_details};
 pub(super) fn subscription(auth: &Value) -> Option<SubscriptionSnapshot> {
     let headers = emp_codex::account_auth_headers(auth)?;
     let access_token = headers.get("Authorization")?.strip_prefix("Bearer ")?;
-    let claims = URL_SAFE_NO_PAD
-        .decode(access_token.split('.').nth(1)?)
-        .ok()?;
-    let claims: Value = serde_json::from_slice(&claims).ok()?;
+    let claims = emp_state::accounts::local_token_claims(access_token)?;
     let account_id = headers.get("chatgpt-account-id")?;
     let tokens = auth.get("tokens").unwrap_or(auth);
     Some(SubscriptionSnapshot {

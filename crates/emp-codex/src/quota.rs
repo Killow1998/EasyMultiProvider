@@ -83,6 +83,13 @@ pub struct QuotaError {
 }
 
 impl QuotaError {
+    fn auth_required() -> Self {
+        Self::new(
+            "Codex account needs sign-in; sign in again and re-import the account",
+            "quota_auth_required",
+        )
+    }
+
     pub fn new(message: impl Into<String>, code: &'static str) -> Self {
         Self {
             message: message.into(),
