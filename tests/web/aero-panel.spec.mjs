@@ -1,6 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test, expect, moduleProcesses } from './modules-fixture.mjs';
 import { dialog, field, serviceCard } from './ui.mjs';
 
@@ -12,11 +13,19 @@ const aeroEntry = page => page.locator('#aero_open');
 const addPairing = page => dialog(page).getByRole('button', {name:'Add pairing', exact:true});
 
 async function startAero(protocol, page, empFactory) {
-  const worker = protocol === 2 ? 'worker.py' : 'worker_api3.py';
-  const source = await readFile(new URL('../../modules/aero/' + worker, import.meta.url), 'utf8');
-  const version = source.match(/^VERSION = "([^"]+)"/m)[1];
-  const bytes = await readFile(packages[protocol]);
+  const path = resolve(packages[protocol]);
+  const bytes = await readFile(path);
   const digest = createHash('sha256').update(bytes).digest('hex');
+  let version;
+  if (protocol === 2) {
+    const hello = JSON.parse(execFileSync(path, {input:'', timeout:5000}));
+    expect(hello).toMatchObject({module:'aero', protocol:1, host_api:2, module_version:expect.any(String)});
+    version = hello.module_version;
+  } else {
+    const probe = JSON.parse(await readFile(path + '.probe.json', 'utf8'));
+    expect(probe).toMatchObject({id:'aero', host_api:{major:3}, sha256:digest, module_version:expect.any(String)});
+    version = probe.module_version;
+  }
   const emp = await empFactory({
     config:{
       providers:['first', 'second'].map(id => ({id, name:id + ' API', base_url:'http://127.0.0.1:9/v1',
@@ -39,6 +48,7 @@ async function startAero(protocol, page, empFactory) {
     .toMatchObject({active:true, enabled:true, installed_version:version, active_version:version, active_revision:digest});
   const executable = join(emp.root, 'state', 'modules', 'aero-' + digest);
   await expect.poll(() => moduleProcesses(emp, 'aero').map(row => row.command)).toContain(executable);
+  await test.info().attach('aero-worker', {body:JSON.stringify({protocol, version, sha256:digest}), contentType:'application/json'});
   return emp;
 }
 

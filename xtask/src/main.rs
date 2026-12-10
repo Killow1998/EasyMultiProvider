@@ -29,7 +29,8 @@ commands:
   package [--skip-service-smoke]   build and smoke-test this platform's native package
   package-module ID [--host-api 3] [--output DIR]
                                    build one official module and its checksum
-  module-e2e [--skip-aero]          build real modules and run ignored module journeys
+  module-e2e [--skip-aero | --aero-only | --package-aero DIR]
+                                   run real module journeys or package both Aero workers
   cross-check [windows|macos]      clippy the workspace for Windows and macOS from Linux
   loc BASE HEAD [--subtract-merge COMMIT]... [--prefix PATH]...
   core-budget --base REV [--head REV]

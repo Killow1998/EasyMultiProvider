@@ -1,17 +1,23 @@
-use crate::{Result, project_root, temporary_directory};
+use crate::{Result, ci::run_counted_tests, project_root, temporary_directory};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const MODULES: [&str; 4] = ["decision", "gateway", "aggregate", "team"];
-const USAGE: &str = "usage: cargo xtask module-e2e [--skip-aero | --aero-only]";
+const USAGE: &str =
+    "usage: cargo xtask module-e2e [--skip-aero | --aero-only | --package-aero DIR]";
+const IGNORED: [&str; 4] = ["--", "--ignored", "--test-threads=1", "--nocapture"];
 
 pub fn run(args: &[String]) -> Result {
     let (skip_aero, aero_only) = match args {
         [] => (false, false),
         [flag] if flag == "--skip-aero" => (true, false),
         [flag] if flag == "--aero-only" => (false, true),
+        [flag, output] if flag == "--package-aero" => {
+            build_aero_pair(Path::new(output))?;
+            return Ok(());
+        }
         _ => return Err(USAGE.into()),
     };
     if !cfg!(unix) {
@@ -59,20 +65,32 @@ pub fn run(args: &[String]) -> Result {
             .env("EMP_TRANSITION_MANIFEST", &transition);
         test
     };
+    if !aero_only {
+        run_counted_tests(
+            "module-e2e ordinary API3",
+            e2e().args([
+                "--",
+                "--test-threads=1",
+                "--nocapture",
+                "e2e::modules_v3::m01_api3_",
+            ]),
+        )?;
+    }
     if !skip_aero {
-        let api2 = crate::package::build_aero(&temporary.path().join("aero/2"), false)?;
-        let api3 = crate::package::build_aero(&temporary.path().join("aero/3"), true)?;
-        let mut test = e2e();
-        test.env("EMP_E2E_AERO_PACKAGE", &api2)
-            .env("EMP_E2E_AERO_API3_PACKAGE", api3)
-            .env("EMP_E2E_TEAM_PACKAGES", &team_packages);
-        execute(test.args([
-            "--",
-            "--ignored",
-            "--test-threads=1",
-            "--nocapture",
-            "e2e::aero::",
-        ]))?;
+        let (api2, api3) = build_aero_pair(&temporary.path().join("aero"))?;
+        let aero = || {
+            let mut test = e2e();
+            test.env("EMP_E2E_AERO_PACKAGE", &api2)
+                .env("EMP_E2E_AERO_API3_PACKAGE", &api3)
+                .env("EMP_E2E_TEAM_PACKAGES", &team_packages)
+                .args(IGNORED);
+            test
+        };
+        run_counted_tests("module-e2e M04", aero().arg("m04_"))?;
+        run_counted_tests(
+            "module-e2e Aero additional scenarios",
+            aero().args(["e2e::aero::", "--skip", "m04_"]),
+        )?;
         execute(
             Command::new(std::env::var_os("EMP_AERO_PYTHON").unwrap())
                 .arg("-B")
@@ -103,19 +121,47 @@ pub fn run(args: &[String]) -> Result {
     );
     let next = next?;
     removed?;
-    execute(
-        e2e()
-            .env("EMP_E2E_MODULE_NEXT_DIR", &next)
-            .env("EMP_E2E_TEAM_PACKAGES", &team_packages)
-            .args([
-                "--",
-                "--ignored",
-                "--test-threads=1",
-                "--nocapture",
-                "e2e::modules::",
-                "e2e::team::",
-            ]),
-    )
+    for (group, filters) in [
+        (
+            "M01",
+            &[
+                "e2e::modules::m01_",
+                "bundled_upgrade_preserves_every_legacy_field_in_a_dual_gateway_record",
+            ][..],
+        ),
+        ("M02 Decision", &["e2e::modules::m02_decision_"][..]),
+        ("M02 Gateway", &["e2e::modules::m02_gateway_"][..]),
+        ("M02 Aggregate", &["e2e::modules::m02_aggregate_"][..]),
+        ("M03", &["e2e::team::"][..]),
+    ] {
+        run_counted_tests(
+            &format!("module-e2e {group}"),
+            e2e()
+                .env("EMP_E2E_MODULE_NEXT_DIR", &next)
+                .env("EMP_E2E_TEAM_PACKAGES", &team_packages)
+                .args(IGNORED)
+                .args(filters),
+        )?;
+    }
+    Ok(())
+}
+
+fn build_aero_pair(output: &Path) -> Result<(PathBuf, PathBuf)> {
+    let api2 = crate::physical(&crate::package::build_aero(&output.join("2"), false)?)?;
+    let api3 = crate::physical(&crate::package::build_aero(&output.join("3"), true)?)?;
+    let probe = api3.with_added_extension("probe.json");
+    eprintln!(
+        "module-e2e Aero API3 probe: {}",
+        fs::read_to_string(&probe).map_err(|error| format!("{}: {error}", probe.display()))?
+    );
+    println!(
+        "{}",
+        serde_json::json!({
+            "api2": {"asset": api2, "checksum": api2.with_added_extension("sha256"), "sha256": crate::sha256_file(&api2)?},
+            "api3": {"asset": api3, "checksum": api3.with_added_extension("sha256"), "probe": probe},
+        })
+    );
+    Ok((api2, api3))
 }
 
 fn cargo(root: &Path) -> Command {
@@ -169,12 +215,21 @@ fn build_modules(root: &Path, target: Option<&Path>) -> Result<PathBuf> {
             eprint!("{rendered}");
         }
         if message["reason"] == "compiler-artifact"
-            && message["target"]["name"] == "empmod-decision"
+            && let Some(name) = message["target"]["name"].as_str()
+            && name.starts_with("empmod-")
+            && let Some(path) = message["executable"].as_str().map(Path::new)
         {
-            directory = message["executable"]
+            let api = if name.ends_with("-api3") { 3 } else { 2 };
+            let package = message["package_id"]
                 .as_str()
-                .and_then(|path| Path::new(path).parent())
-                .map(Path::to_owned);
+                .ok_or("missing Cargo package ID")?;
+            println!(
+                "module-e2e: {name} API{api} package={package} sha256={}",
+                crate::sha256_file(path)?
+            );
+            if name == "empmod-decision" {
+                directory = path.parent().map(Path::to_owned);
+            }
         }
     }
     if !output.status.success() {

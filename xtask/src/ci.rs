@@ -261,29 +261,34 @@ pub fn run(args: &[String]) -> Result {
     let root = project_root();
     for invocation in profile.invocations {
         let mut command = Command::new(&cargo);
-        command
-            .current_dir(&root)
-            .args(invocation.args())
-            .stdout(Stdio::piped());
-        let description = format!("ci {}: {command:?}", profile.name);
-        println!("{description}");
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("{description}: {error}"))?;
-        let passed = forward_test_output(
-            child.stdout.take().expect("piped cargo stdout"),
-            io::stdout().lock(),
-        );
-        let status = child
-            .wait()
-            .map_err(|error| format!("{description}: {error}"))?;
-        if !status.success() {
-            return Err(format!("{description}: {status}"));
-        }
-        if passed.map_err(|error| format!("{description}: cargo stdout: {error}"))? == 0 {
-            return Err(format!("{description}: 过滤条件或目标没有匹配到任何测试"));
-        }
+        command.current_dir(&root).args(invocation.args());
+        run_counted_tests(&format!("ci {}", profile.name), &mut command)?;
     }
+    Ok(())
+}
+
+pub(crate) fn run_counted_tests(label: &str, command: &mut Command) -> Result {
+    let description = format!("{label}: {command:?}");
+    println!("{description}");
+    let mut child = command
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{description}: {error}"))?;
+    let passed = forward_test_output(
+        child.stdout.take().expect("piped cargo stdout"),
+        io::stdout().lock(),
+    );
+    let status = child
+        .wait()
+        .map_err(|error| format!("{description}: {error}"))?;
+    if !status.success() {
+        return Err(format!("{description}: {status}"));
+    }
+    let passed = passed.map_err(|error| format!("{description}: cargo stdout: {error}"))?;
+    if passed == 0 {
+        return Err(format!("{description}: 过滤条件或目标没有匹配到任何测试"));
+    }
+    println!("{label}: {passed} tests passed");
     Ok(())
 }
 

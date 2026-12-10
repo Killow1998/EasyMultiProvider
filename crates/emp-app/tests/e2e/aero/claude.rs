@@ -1,3 +1,6 @@
+#[path = "fake_claude.rs"]
+mod fake_claude;
+
 use super::api3::{aero_install, save_modules};
 use crate::{
     e2e::modules_v3::fixture,
@@ -7,14 +10,17 @@ use crate::{
     },
 };
 use emp_modules::handshake::OPERATION_HEADER;
-use emp_test_support::{Deadline, DeadlineIo, OwnedChild, test_timeout, write_executable};
+#[cfg(target_os = "linux")]
+use emp_test_support::OwnedChild;
+use emp_test_support::{Deadline, DeadlineIo, test_timeout, write_executable};
 use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
+use std::process::Command;
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     path::PathBuf,
-    process::Command,
     time::Duration,
 };
 
@@ -62,24 +68,17 @@ impl Cli {
         let side = fixture::sideband();
         let bin = workspace.root.join("bin");
         fs::create_dir(&bin).unwrap();
-        let mut interpreter =
-            Command::new(std::env::var_os("EMP_AERO_PYTHON").expect("module-e2e Python"));
-        interpreter.args(["-c", "import sys; print(sys.executable)"]);
-        let output = OwnedChild::output(interpreter, deadline()).unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let python = std::str::from_utf8(&output.stdout).unwrap().trim();
-        let fixture = bin.join("fake_claude.py");
-        fs::write(&fixture, include_str!("fake_claude.py")).unwrap();
-        let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+        let binary = std::env::current_exe().unwrap();
+        let binary = binary.to_str().unwrap().replace('\'', "'\\''");
         write_executable(
             &bin.join("claude"),
             &format!(
                 "#!/bin/sh
-exec {} {} {} \"$@\"
+{port_env}={port} exec '{binary}' --exact {test} --nocapture 3>&1 1>/dev/null -- \"$@\"
 ",
-                quote(python),
-                quote(fixture.to_str().unwrap()),
-                side.local_addr().unwrap().port()
+                port_env = fake_claude::PORT,
+                port = side.local_addr().unwrap().port(),
+                test = fake_claude::TEST,
             ),
         );
         workspace.write_config(json!({
