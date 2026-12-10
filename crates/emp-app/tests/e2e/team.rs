@@ -2,6 +2,179 @@ use crate::support::modules::{BuiltModule, Fault};
 use crate::support::team::{Protocol, SHARED_MODEL, Team, denied, next_event, poll, report, team};
 use serde_json::{Value, json};
 
+fn import_personal_login(fixture: &Team, token: &str) {
+    let response = fixture.devices[1].post(
+        "/api/accounts/import",
+        &json!({"id":"kept","name":"Original subscription","prefix":"kept",
+        "auth_json":{"auth_mode":"chatgpt","tokens":{
+            "access_token":token,"account_id":"m03-subscription",
+            "refresh_token":"personal-refresh","id_token":"personal-id"
+        }}}),
+    );
+    assert_eq!(response.status, 200, "{}", response.text());
+}
+
+fn reused_share(fixture: &Team) -> String {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let route = fixture.share();
+    let mut claims: Value = serde_json::from_slice(
+        &URL_SAFE_NO_PAD
+            .decode(fixture.token.split('.').nth(1).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    claims["exp"] = json!(claims["exp"].as_i64().unwrap() - 3600);
+    let older = format!("e30.{}.fixture", URL_SAFE_NO_PAD.encode(claims.to_string()));
+    import_personal_login(fixture, &older);
+    assert_eq!(
+        team(&fixture.devices[1], "sync", json!({}), 200)["synced"],
+        1
+    );
+    fixture.seed_subscription_catalog("kept");
+    route
+}
+
+fn stop_reused_share(fixture: &Team) {
+    let subscriptions = team(&fixture.devices[0], "subscriptions", json!({}), 200);
+    let share = &subscriptions["subscriptions"][0];
+    team(
+        &fixture.devices[0],
+        "review_service",
+        json!({"id":share["share"],"version":1,"shared":false}),
+        200,
+    );
+}
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_api2_permission_refresh_revokes_reused_share() {
+    permission_refresh_revokes_reused_share(Protocol::Api2);
+}
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_api3_permission_refresh_revokes_reused_share() {
+    permission_refresh_revokes_reused_share(Protocol::Api3);
+}
+
+fn permission_refresh_revokes_reused_share(protocol: Protocol) {
+    let fixture = Team::start(protocol);
+    let old_route = reused_share(&fixture);
+    let emp = &fixture.devices[1];
+    let path = fixture.workspaces[1]
+        .root
+        .join("accounts/kept/auth.json.enc");
+    let credential = std::fs::read(&path).unwrap();
+    fixture.relay.old_status(true);
+    stop_reused_share(&fixture);
+    assert_eq!(
+        team(emp, "status", json!({}), 200)["identity"]["member"]["sync"],
+        true
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), credential);
+    fixture.relay.old_status(false);
+    assert_eq!(
+        team(emp, "status", json!({}), 200)["identity"]["member"]["sync"],
+        true
+    );
+    denied(
+        emp.responses(&json!({"model":old_route,"input":"revoked during status refresh"})),
+        403,
+        "workspace_permission_required",
+    );
+    fixture.subscription.assert_idle();
+    assert!(
+        !path.exists(),
+        "status refresh must remove the shared credential"
+    );
+    let account = &report(emp, "/api/config")["accounts"][0];
+    assert_eq!(account["id"], "kept");
+    assert_ne!(account["workspace_shared"], true);
+    import_personal_login(&fixture, &fixture.token);
+    fixture.call(
+        1,
+        &old_route,
+        "resp_m03_restored_status_route",
+        &fixture.subscription,
+    );
+    fixture.stop();
+}
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_api2_admin_requests_reset_for_reused_share() {
+    admin_requests_reset_for_reused_share(Protocol::Api2);
+}
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_api3_admin_requests_reset_for_reused_share() {
+    admin_requests_reset_for_reused_share(Protocol::Api3);
+}
+
+fn admin_requests_reset_for_reused_share(protocol: Protocol) {
+    let fixture = Team::start(protocol);
+    reused_share(&fixture);
+    fixture.login(1, "deployment", "vps_admin");
+    let emp = &fixture.devices[1];
+    assert_eq!(
+        report(emp, "/api/config")["accounts"][0]["team_reset_allowed"],
+        true
+    );
+    let reset = emp.post(
+        "/api/accounts/kept/quota-reset",
+        &json!({"idempotency_key":"12345678-1234-4123-8123-123456789abc"}),
+    );
+    let audit = team(emp, "audit", json!({}), 200);
+    assert_eq!(
+        audit["entries"][0]["kind"],
+        "reset_requested",
+        "reset did not reach the VPS: HTTP {} {}",
+        reset.status,
+        reset.text(),
+    );
+    fixture.stop();
+}
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_api2_catalog_restores_reimported_personal_login_after_restart() {
+    let mut fixture = Team::start(Protocol::Api2);
+    reused_share(&fixture);
+    fixture.devices.pop().unwrap().stop();
+    fixture
+        .devices
+        .push(fixture.release.start_emp(&fixture.workspaces[1]));
+    let emp = &fixture.devices[1];
+    emp.active(&fixture.current);
+    let model = format!("Original subscription/{SHARED_MODEL}");
+    let listed = || {
+        let reply = emp.codex("GET", "/v1/models", None);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json()["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == model)
+    };
+    assert!(
+        listed(),
+        "the shared login must have a model before withdrawal"
+    );
+    fixture.relay.old_status(true);
+    stop_reused_share(&fixture);
+    fixture.relay.old_status(false);
+    team(emp, "sync", json!({}), 200);
+    import_personal_login(&fixture, &fixture.token);
+    fixture.seed_subscription_catalog("kept");
+    assert!(
+        listed(),
+        "the restored personal model must reappear without a second restart"
+    );
+    fixture.stop();
+}
+
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
 fn m03_api2_sync16b_preserves_account_and_classifies_shares() {

@@ -194,7 +194,7 @@ impl TeamState {
     ) -> Result<IdentityPlan> {
         let mut session = store.session.clone().ok_or_else(Failure::signed_out)?;
         let (identity, plan) = remote_identity((state, worker), &session)?;
-        if session.identity != identity {
+        if session.identity != identity || identity["native_usage"].is_array() {
             session.identity = identity;
             self.profile
                 .apply_legacy(state, &store, session, Vec::new(), false)?;

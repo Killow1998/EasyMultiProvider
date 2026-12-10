@@ -247,18 +247,15 @@ impl Profile {
     }
 
     pub(super) fn shared_subscription(&self, id: &str) -> bool {
-        self.store.lock().map_or_else(
-            |_| self.configured_shares.contains(id) || is_team_service_id(id),
-            |store| {
-                store.as_ref().map_or_else(
-                    || self.configured_shares.contains(id) || is_team_service_id(id),
-                    |store| {
-                        store.grant(id).is_some()
-                            || (store.recovery_required && self.configured_shares.contains(id))
-                    },
-                )
-            },
-        )
+        let stored = self.store.lock();
+        let store = stored.as_ref().ok().and_then(|store| store.as_ref());
+        store.is_some_and(|store| store.grant(id).is_some()) || self.recovery_share(store, id)
+    }
+
+    fn recovery_share(&self, store: Option<&Store>, id: &str) -> bool {
+        (store.is_none() && is_team_service_id(id))
+            || (store.is_none_or(|store| store.recovery_required)
+                && self.configured_shares.contains(id))
     }
 
     pub(super) fn apply_sync(

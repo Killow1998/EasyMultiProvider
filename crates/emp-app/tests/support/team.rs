@@ -139,6 +139,7 @@ pub struct TeamRelay {
     port: u16,
     websocket_port: Arc<AtomicU16>,
     share_snapshot: Arc<Mutex<Option<Value>>>,
+    old_status: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     drop_reply: Arc<AtomicBool>,
     hold_reply: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
@@ -160,6 +161,8 @@ impl TeamRelay {
         let websocket_port = Arc::new(AtomicU16::new(0));
         let share_snapshot = Arc::new(Mutex::new(None::<Value>));
         let snapshot_override = share_snapshot.clone();
+        let old_status = Arc::new(AtomicBool::new(false));
+        let legacy_status = old_status.clone();
         let drop_reply = Arc::new(AtomicBool::new(false));
         let hold_reply = Arc::new(Mutex::new(None::<mpsc::Receiver<()>>));
         let reports = Arc::new(Mutex::new(Vec::new()));
@@ -179,6 +182,7 @@ impl TeamRelay {
                     }
                     let downstream = stream.expect("Team relay connection");
                     let snapshot_override = snapshot_override.clone();
+                    let legacy_status = legacy_status.clone();
                     let discard = Arc::clone(&discard);
                     let hold = Arc::clone(&hold);
                     let observed = Arc::clone(&observed);
@@ -260,6 +264,14 @@ impl TeamRelay {
                         }
                         let (status, headers, mut reply) = super::http::read_message(&mut backend, true)
                             .expect("read Team response");
+                        if path == "/workspace/v1/status"
+                            && status.split_whitespace().nth(1) == Some("200")
+                            && legacy_status.load(Ordering::Acquire)
+                        {
+                            let mut identity: Value = serde_json::from_slice(&reply).expect("Team status");
+                            identity.as_object_mut().unwrap().remove("native_usage");
+                            reply = serde_json::to_vec(&identity).unwrap();
+                        }
                         if path == "/workspace/v1/shares"
                             && status.split_whitespace().nth(1) == Some("200")
                             && let Some(mut snapshot) = snapshot_override.lock().unwrap().clone()
@@ -316,6 +328,7 @@ impl TeamRelay {
             port,
             websocket_port,
             share_snapshot,
+            old_status,
             stopping,
             drop_reply,
             hold_reply,
@@ -340,6 +353,10 @@ impl TeamRelay {
 
     pub fn share_snapshot(&self, snapshot: Option<Value>) {
         *self.share_snapshot.lock().unwrap() = snapshot;
+    }
+
+    pub fn old_status(&self, enabled: bool) {
+        self.old_status.store(enabled, Ordering::Release);
     }
 
     pub fn drop_next_report_reply(&self) {

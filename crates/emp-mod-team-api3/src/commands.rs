@@ -306,7 +306,7 @@ impl Client {
         mut session: Session,
         identity: Value,
     ) -> Result<Option<Session>, Failure> {
-        if session.identity == identity {
+        if session.identity == identity && !identity["native_usage"].is_array() {
             return Ok(None);
         }
         let mut profile = view.profile.clone();

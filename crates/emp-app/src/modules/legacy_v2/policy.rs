@@ -539,9 +539,12 @@ impl<'state> LegacyPolicy<'state> {
             .into_iter()
             .flat_map(|kind| config[kind].as_array().expect("normalized services"))
             .filter_map(|entry| {
-                let record = store.imported.get(entry["id"].as_str()?)?;
+                let record = store.grant(entry["id"].as_str()?)?;
                 record.expires_at.filter(|expiry| {
-                    record.available && session.can_sync(record) && *expiry as f64 > started_at
+                    record.available
+                        && !record.expired
+                        && session.can_sync(record)
+                        && *expiry as f64 > started_at
                 })
             })
             .min()

@@ -261,7 +261,13 @@ fn reset_and_migration_keep_administrator_and_online_authority() {
         );
         assert!(
             decide(&profile_admin, &facts, |actual, _| {
-                assert!(actual == operation);
+                match (actual, operation) {
+                    (RemoteCheck::Reset(record), AccessOperation::Reset) => {
+                        assert_eq!((&*record.share, record.version), ("share", 3));
+                    }
+                    (RemoteCheck::Migration, AccessOperation::Migration) => {}
+                    _ => panic!("unexpected remote authorization"),
+                }
                 Ok(())
             })
             .unwrap()

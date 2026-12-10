@@ -1,4 +1,4 @@
-use crate::rules::{Denied, Profile, Session, administrator};
+use crate::rules::{Denied, Imported, Profile, Session, administrator};
 use crate::{notices::Notices, protocol};
 use emp_modules::{
     peer::{CancellationToken, ErrorCode, PeerHandle, ResponseError},
@@ -438,11 +438,9 @@ impl Client {
         &self,
         peer: &Host<'_>,
         session: &Session,
-        id: &str,
-        profile: &Profile,
+        record: &Imported,
         cancel: &CancellationToken,
     ) -> Result<(), Denied> {
-        let record = &profile.imported[id];
         let reply: Value = self
             .authenticated(
                 peer,

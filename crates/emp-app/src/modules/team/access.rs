@@ -1,6 +1,5 @@
 use super::{Imported, Profile, Result, Session, Store};
 use crate::app::ServerState;
-use emp_state::config::is_team_service_id;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +141,16 @@ impl Profile {
         active: bool,
         tier: Option<&str>,
     ) -> std::result::Result<(), RequestDenied> {
+        self.check_service(provider, false, active, tier)
+    }
+
+    pub(in crate::modules) fn check_service(
+        &self,
+        provider: &str,
+        shared: bool,
+        active: bool,
+        tier: Option<&str>,
+    ) -> std::result::Result<(), RequestDenied> {
         let store = self
             .store
             .lock()
@@ -150,9 +159,7 @@ impl Profile {
             .as_ref()
             .and_then(|store| store.grant(provider).map(|record| (store, record)))
         else {
-            return if self.configured_shares.contains(provider)
-                || (store.is_none() && is_team_service_id(provider))
-            {
+            return if shared || self.recovery_share(store.as_ref(), provider) {
                 Err(RequestDenied::ShareUnavailable)
             } else {
                 Ok(())
@@ -177,8 +184,12 @@ impl Profile {
         ["accounts", "providers"]
             .into_iter()
             .flat_map(|kind| config[kind].as_array().expect("normalized services"))
-            .filter_map(|entry| entry["id"].as_str())
-            .filter(|id| self.check_route(id, active, None).is_err())
+            .filter_map(|entry| {
+                let id = entry["id"].as_str()?;
+                self.check_service(id, entry["workspace_shared"] == true, active, None)
+                    .is_err()
+                    .then_some(id)
+            })
             .collect()
     }
 

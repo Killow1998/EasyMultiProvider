@@ -16,6 +16,37 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Store {
+    fn revoked_shares(&self, session: &Session) -> Vec<String> {
+        let Some(grants) = session.identity["native_usage"]
+            .as_array()
+            .filter(|grants| {
+                session.identity["member"]["sync"] == true
+                    && grants.iter().all(|grant| {
+                        grant["share"].as_str().is_some_and(valid_identifier)
+                            && (grant["account_identity"].is_null()
+                                || grant["account_identity"].is_string())
+                    })
+            })
+        else {
+            return Vec::new();
+        };
+        self.imported
+            .iter()
+            .filter(|(_, record)| {
+                record.workspace == session.workspace()
+                    && record.expires_at.is_some()
+                    && (record.available || record.local_account.is_some())
+                    && !grants.iter().any(|grant| {
+                        grant["share"] == record.share
+                            && (grant["account_identity"].is_null()
+                                || grant["account_identity"].as_str()
+                                    == record.account_identity.as_deref())
+                    })
+            })
+            .map(|(source, _)| source.clone())
+            .collect()
+    }
+
     fn shared_authorization(&self) -> Option<[&Value; 6]> {
         let identity = &self.session.as_ref()?.identity;
         let member = &identity["member"];
@@ -123,6 +154,10 @@ impl Profile {
         next.device.clone_from(&old.device);
         if old.imported != next.imported
             || old.shared_authorization() != next.shared_authorization()
+            || next
+                .session
+                .as_ref()
+                .is_some_and(|session| !old.revoked_shares(session).is_empty())
         {
             return Err(Failure(
                 409,
@@ -294,11 +329,26 @@ impl Profile {
         legacy_client: bool,
     ) -> Result<CommitReceipt> {
         let settings = &state.backend.configuration;
-        let edits_accounts = request.changes.iter().any(|change| {
-            matches!(change, SharedCredentialChange::Upsert { .. })
-                || (request.classified_sync
-                    && matches!(change, SharedCredentialChange::Revoke { .. }))
-        });
+        let next_session: Option<Session> = serde_json::from_value(request.profile_update.session)
+            .map_err(|_| Failure::invalid())?;
+        let withdrawn = if !request.synchronize
+            && request.changes.is_empty()
+            && let Some(session) = &next_session
+        {
+            let stored = self.store.lock().map_err(|_| Failure::unavailable())?;
+            let old = stored.as_ref().ok_or_else(Failure::unavailable)?;
+            old.check_revision(&request.expected_profile)?;
+            old.check_session(Some(session))?;
+            old.revoked_shares(session)
+        } else {
+            Vec::new()
+        };
+        let edits_accounts = !withdrawn.is_empty()
+            || request.changes.iter().any(|change| {
+                matches!(change, SharedCredentialChange::Upsert { .. })
+                    || (request.classified_sync
+                        && matches!(change, SharedCredentialChange::Revoke { .. }))
+            });
         let commit = |config: &mut super::ConfigurationEdit<'_>| {
             if revision(&**config) != request.expected_config {
                 return Err(Failure(409, "workspace_config_revision_conflict".into()));
@@ -307,8 +357,7 @@ impl Profile {
             let old = stored.as_ref().ok_or_else(Failure::unavailable)?;
             old.check_revision(&request.expected_profile)?;
             let mut next = old.clone();
-            next.session = serde_json::from_value(request.profile_update.session)
-                .map_err(|_| Failure::invalid())?;
+            next.session = next_session;
             old.check_session(next.session.as_ref())?;
             let session = old.session.as_ref().ok_or_else(Failure::signed_out)?;
             let workspace = session.workspace();
@@ -333,6 +382,13 @@ impl Profile {
             let mut seen = BTreeSet::new();
             let mut identities = BTreeSet::new();
             let mut retired = BTreeSet::new();
+            for id in withdrawn {
+                revoke(
+                    &mut retired,
+                    &id,
+                    imported.get_mut(&id).expect("shared record"),
+                );
+            }
             let mut counts = SyncCounts {
                 installed: 0,
                 skipped_native: 0,

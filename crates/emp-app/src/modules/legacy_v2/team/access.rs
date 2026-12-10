@@ -86,7 +86,12 @@ impl TeamState {
             || account["workspace_shared"] == true
             || emp_state::config::is_team_service_id(&source)
         {
-            self.profile.check_route(&source, active, tier)?;
+            self.profile.check_service(
+                &source,
+                account["workspace_shared"] == true,
+                active,
+                tier,
+            )?;
         }
         if active
             && tier.is_some()

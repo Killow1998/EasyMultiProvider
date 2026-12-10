@@ -5,7 +5,7 @@ use emp_modules::{
         panel::{Panel, PanelFormat, PanelKind, PanelRequest, PanelUses, ToolbarSlot},
     },
     peer::{CancellationToken, ErrorCode, Handlers, Peer, PeerHandle, ResponseError, Side},
-    team_hooks::{AccessFacts, AccessOperation, AccountsSnapshot, CatalogSnapshot, HookInput},
+    team_hooks::{AccessFacts, AccountsSnapshot, CatalogSnapshot, HookInput},
     team_host::{
         ACTIVATE, BEGIN_OPERATION, COMPLETE_OPERATION, CallbackScope, CompletionReceipt, DRAIN,
         MANAGEMENT_HOOKS, MANAGEMENT_ROUTES, OperationClaim, OperationId, OperationResult,
@@ -173,15 +173,13 @@ fn check_access(
     } else {
         workspace::profile(&stream).map(|profile| {
             rules::access(&profile, &input, |check, session| match check {
-                AccessOperation::Reset => workspace.reset(
-                    &stream,
-                    session,
-                    &input.credential_source.id,
-                    &profile,
-                    &cancel,
-                ),
-                AccessOperation::Migration => workspace.migration(&stream, session, &cancel),
-                _ => workspace.budget(&stream, session, profile.scope_ref.as_deref(), &cancel),
+                rules::RemoteCheck::Reset(record) => {
+                    workspace.reset(&stream, session, record, &cancel)
+                }
+                rules::RemoteCheck::Migration => workspace.migration(&stream, session, &cancel),
+                rules::RemoteCheck::Budget => {
+                    workspace.budget(&stream, session, profile.scope_ref.as_deref(), &cancel)
+                }
             })
         })
     };

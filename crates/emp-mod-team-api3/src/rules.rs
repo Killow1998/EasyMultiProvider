@@ -253,10 +253,16 @@ impl Denied {
     }
 }
 
+pub(super) enum RemoteCheck<'a> {
+    Reset(&'a Imported),
+    Migration,
+    Budget,
+}
+
 pub(super) fn access(
     profile: &Profile,
     facts: &AccessFacts,
-    remote: impl FnOnce(AccessOperation, &Session) -> Result<(), Denied>,
+    remote: impl FnOnce(RemoteCheck<'_>, &Session) -> Result<(), Denied>,
 ) -> AccessDecision {
     match decide(profile, facts, remote) {
         Ok(usage_attachment) => AccessDecision::Allow { usage_attachment },
@@ -269,14 +275,16 @@ pub(super) fn access(
 fn decide(
     profile: &Profile,
     facts: &AccessFacts,
-    remote: impl FnOnce(AccessOperation, &Session) -> Result<(), Denied>,
+    remote: impl FnOnce(RemoteCheck<'_>, &Session) -> Result<(), Denied>,
 ) -> Result<Option<UsageAttachment>, Denied> {
     use AccessOperation::*;
     let operation = facts.operation;
     let source = &facts.credential_source;
     if operation == Migration {
         match &profile.session {
-            Some(session) if administrator(&session.identity) => remote(operation, session)?,
+            Some(session) if administrator(&session.identity) => {
+                remote(RemoteCheck::Migration, session)?;
+            }
             None if !profile.recovery_required && profile.imported.is_empty() => {}
             _ => return Err(Denied::MigrationRequired),
         }
@@ -293,7 +301,7 @@ fn decide(
             Reset
                 if session.workspace() == record.workspace && administrator(&session.identity) =>
             {
-                remote(operation, session)?;
+                remote(RemoteCheck::Reset(record), session)?;
                 return Ok(None);
             }
             Reset => return Err(Denied::ShareUnavailable),
@@ -328,7 +336,7 @@ fn decide(
     if matches!(operation, Candidate | Refresh) {
         return Ok(None);
     }
-    remote(operation, session)?;
+    remote(RemoteCheck::Budget, session)?;
     Ok(Some(UsageAttachment {
         scope: format!(
             "{}:{}:{}",

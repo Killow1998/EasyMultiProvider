@@ -1806,6 +1806,39 @@ const EXPIRY_GROUP: &str = "auto/review";
 #[cfg(unix)]
 const EXPIRY: i64 = 4_102_444_800;
 
+#[test]
+fn catalog_deadline_includes_the_share_bound_to_a_personal_account() {
+    let (_root, server) = image_server_with(
+        "http://127.0.0.1:1",
+        "missing-test-codex",
+        |root, config| {
+            config["accounts"] = json!([
+                {"id":"kept","name":"Kept","prefix":"kept","workspace_shared":true},
+                {"id":SHARED,"name":"Later","prefix":"later","workspace_shared":true},
+            ]);
+            seed_profile(
+                root,
+                json!([]),
+                json!({
+                    "team-2234567890abcdef1234567890abcdef":{
+                        "workspace":WORKSPACE,"share":"2234567890abcdef1234567890abcdef",
+                        "version":1,"available":true,"expires_at":4_102_444_800_i64,"local_account":"kept"},
+                    (SHARED):{"workspace":WORKSPACE,"share":SHARE,"version":1,
+                        "available":true,"expires_at":4_102_444_900_i64},
+                }),
+            );
+        },
+    );
+    let config = server.state.backend.configuration.snapshot().unwrap();
+    let (_, catalog) = crate::modules::legacy_policy(&server.state).execution_catalog(
+        &config,
+        4_102_444_700.0,
+        None,
+    );
+    assert_eq!(catalog.expires_at, Some(4_102_444_800));
+    server.shutdown().unwrap();
+}
+
 /// Shared grant expiring at `EXPIRY`; with `arm` set, the next Team
 /// projection answers from the pre-expiry clock and then crosses `EXPIRY`.
 #[cfg(unix)]
