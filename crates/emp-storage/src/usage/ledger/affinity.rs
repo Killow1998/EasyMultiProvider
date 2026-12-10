@@ -1,6 +1,32 @@
 use super::*;
+use rusqlite::OptionalExtension;
+
+fn aggregate_owner(
+    connection: &Connection,
+    caller: &str,
+    thread: &str,
+    model: &str,
+) -> Result<Option<String>> {
+    Ok(connection
+        .query_row(
+            "SELECT owner FROM aggregate_bindings WHERE caller=? AND thread=? AND model=?",
+            params![caller, thread, model],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
 
 impl UsageLedger {
+    pub fn bound_aggregate_owner(
+        &self,
+        caller: &str,
+        thread: &str,
+        model: &str,
+    ) -> Result<Option<String>> {
+        let _guard = self.lock.lock().map_err(|_| UsageError)?;
+        aggregate_owner(&self.connect()?, caller, thread, model)
+    }
+
     /// Select once per caller/thread/group; the caller supplies currently usable account identities.
     pub fn bind_aggregate(
         &self,
@@ -10,20 +36,13 @@ impl UsageLedger {
         candidates: &[String],
         rotate: bool,
     ) -> Result<usize> {
-        use rusqlite::OptionalExtension;
         if candidates.is_empty() {
             return Err(UsageError);
         }
         let _guard = self.lock.lock().map_err(|_| UsageError)?;
         let mut connection = self.connect()?;
         let tx = connection.transaction()?;
-        let prior: Option<String> = tx
-            .query_row(
-                "SELECT owner FROM aggregate_bindings WHERE caller=? AND thread=? AND model=?",
-                params![caller, thread, model],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let prior = aggregate_owner(&tx, caller, thread, model)?;
         if let Some(index) = prior
             .as_ref()
             .and_then(|owner| candidates.iter().position(|id| id == owner))

@@ -50,7 +50,7 @@ pub(crate) fn execute<'a>(
     state: &'a ServerState,
     observation: &mut RequestObservation,
 ) -> InferenceOutcome {
-    let incoming = request.incoming();
+    let incoming = crate::services::auto_review::with_guardian_metadata(request.incoming(), &body);
     let incoming = observation.headers(incoming);
     let deadline =
         (!body.get("stream").is_some_and(json_truthy)).then(|| native::buffered_deadline(state));
@@ -214,72 +214,18 @@ fn execute_compaction<'a>(
         Some(hooks),
     )
     .started_at(started);
-    let (compacted, candidate) = if crate::services::claude_cli::selected(route) {
-        let summary_body = crate::services::compaction::compaction_summary_body(body);
-        let mut monitor = downstream.upstream_cancel();
-        usage.track_route();
-        match crate::services::claude_cli::execute_complete(
-            state,
-            route,
-            &summary_body,
-            incoming,
-            monitor.as_mut(),
-            &mut usage,
-            |_, _, _| Ok(()),
-        ) {
-            Ok(completion) => {
-                let Some(summary) =
-                    crate::services::compaction::response_output_text(&completion.response.body)
-                else {
-                    return ModelOutcome::Buffered(HttpReply::error(
-                        502,
-                        "external compaction failed",
-                        Some("external_compaction_failed"),
-                    ));
-                };
-                usage.http_status(completion.response.status);
-                let compacted = match crate::services::compaction::external_compaction_from_summary(
-                    body, &summary,
-                ) {
-                    Ok(compacted) => compacted,
-                    Err(error) => {
-                        return crate::api::history_response::compaction_error_response(error)
-                            .into();
-                    }
-                };
-                (compacted, completion.route)
-            }
-            Err(crate::services::claude_cli::ClaudeCliError::Disconnected) => {
-                usage.disconnected();
-                return ModelOutcome::Finished;
-            }
-            Err(error) => {
-                if let crate::services::claude_cli::ClaudeCliError::Router(router_error) = &error {
-                    usage.router_error(router_error);
-                } else if matches!(
-                    &error,
-                    crate::services::claude_cli::ClaudeCliError::ShuttingDown
-                ) {
-                    usage.http_status(503);
-                }
-                return crate::api::claude_response::http_response_for_route(&error, route).into();
-            }
-        }
-    } else {
-        let mut monitor = downstream.upstream_cancel();
-        match external_compaction_response(
-            state,
-            route,
-            body,
-            incoming,
-            ids,
-            monitor.as_mut(),
-            &mut usage,
-        ) {
-            Ok(result) => result,
-            Err(error) => {
-                return crate::api::history_response::compaction_error_response(error).into();
-            }
+    let (compacted, candidate) = match external_compaction_response(
+        state,
+        route,
+        body,
+        incoming,
+        ids,
+        downstream.upstream_cancel().as_mut(),
+        &mut usage,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            return crate::api::history_response::compaction_error_response(error, route).into();
         }
     };
     let learned = LearnedProtocol::from_route(route, candidate.protocol, observed_at_now());

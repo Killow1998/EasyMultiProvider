@@ -17,7 +17,7 @@ use tempfile::TempDir;
 
 pub const PASSWORD: &str = "team-e2e-password";
 pub const SHARED_MODEL: &str = "team-shared-fixture-model";
-const PERSONAL_MODEL: &str = "team-personal-fixture-model";
+pub const PERSONAL_MODEL: &str = "team-personal-fixture-model";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {

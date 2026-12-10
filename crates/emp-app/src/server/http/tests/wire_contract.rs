@@ -530,7 +530,7 @@ fn inference_responses() {
         "Content-Security-Policy: frame-ancestors 'none'\r\n",
         "X-Content-Type-Options: nosniff\r\n",
         "Cache-Control: no-cache\r\n",
-        "X-Models-Etag: \"emp-c06f76a4a5f2e0f1ba43a5d9b87dc25a8bd5544f424041a6df950a3402b776d5\"\r\n",
+        "X-Models-Etag: \"emp-49f2769b35ffbeeab0ffd86addc508c0e10c1c5866568bc8483d41429c053c06\"\r\n",
         "Openai-Model: native/alias\r\n",
         "X-Codex-Turn-State: stream-turn\r\n",
         "Transfer-Encoding: chunked\r\n\r\n",

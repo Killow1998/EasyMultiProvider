@@ -98,7 +98,9 @@ pub(crate) fn execute(
         &mut usage,
     ) {
         Ok(result) => result,
-        Err(error) => return crate::api::history_response::compaction_error_response(error).into(),
+        Err(error) => {
+            return crate::api::history_response::compaction_error_response(error, &route).into();
+        }
     };
     let learned = LearnedProtocol::from_route(&route, candidate.protocol, observed_at_now());
     usage.observe(&compacted);

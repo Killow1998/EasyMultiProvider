@@ -4,6 +4,9 @@ use crate::api::failure_response::{
     websocket_router_error_for_route,
 };
 use crate::app::ServerState;
+use crate::services::compaction::{
+    CompactionError, SummaryExecutionError, external_compaction_response,
+};
 use crate::services::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::services::events::{stream_event_activity, terminal_stream_event};
 use crate::services::providers::save_learned_protocol;
@@ -12,6 +15,99 @@ use crate::util::random_hex;
 use emp_state::{config::LearnedProtocol, observed_at_now};
 use serde_json::Value;
 use tokio::task::block_in_place;
+
+pub(super) async fn serve_compaction(
+    state: &ServerState,
+    turn: &Turn,
+    websocket: &mut super::ObservedWebSocket<'_>,
+    monitor: &mut crate::services::disconnect::DisconnectMonitor,
+) -> TurnResult {
+    let started = websocket.observation.execution_started();
+    let result = block_in_place(|| {
+        let mut usage = RequestGuard::deferred_with_hooks(
+            state,
+            &turn.route,
+            &turn.body,
+            &turn.headers,
+            None,
+            "compact",
+            Some(&turn.hooks),
+        )
+        .started_at(started)
+        .transport("websocket");
+        let (response, candidate) = external_compaction_response(
+            state,
+            &turn.route,
+            &turn.body,
+            &turn.headers,
+            &turn.ids,
+            Some(&mut UpstreamCancel::WebSocketPeer(monitor)),
+            &mut usage,
+        )?;
+        usage.observe(&response);
+        usage.finish();
+        save_learned_protocol(
+            state,
+            LearnedProtocol::from_route(&turn.route, candidate.protocol, observed_at_now()),
+        );
+        Ok(response)
+    });
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => {
+            let event = match error {
+                CompactionError::Execution(SummaryExecutionError::Disconnected) => {
+                    return if monitor.is_interrupted() {
+                        TurnResult::Finished
+                    } else {
+                        TurnResult::Closed
+                    };
+                }
+                CompactionError::InvalidSummary(reason) => {
+                    let mut event = crate::api::failure_response::emp_websocket_error(
+                        502,
+                        "external_compaction_failed",
+                        &format!("external_compaction_failed: reason={reason}"),
+                    );
+                    event["error"]["failure_reason"] = reason.into();
+                    event
+                }
+                CompactionError::Route(error) => crate::api::failure_response::emp_websocket_error(
+                    error.status(),
+                    "router_error",
+                    &error.to_string(),
+                ),
+                CompactionError::Execution(SummaryExecutionError::Router(error)) => {
+                    websocket_router_error_for_route(&error, &turn.route)
+                }
+                CompactionError::Execution(SummaryExecutionError::ClaudeCli(error)) => {
+                    crate::api::claude_response::websocket_value_for_route(&error, &turn.route)
+                }
+            };
+            return if websocket.send_json(&event).await.is_ok() {
+                TurnResult::Finished
+            } else {
+                TurnResult::Closed
+            };
+        }
+    };
+    match emp_router::response_json_stream_events(response, &turn.ids, false) {
+        Ok(events) => {
+            for event in events {
+                if websocket.send_json(&event).await.is_err() {
+                    return TurnResult::Closed;
+                }
+            }
+        }
+        Err(error) => {
+            let event = websocket_router_error_for_route(&error, &turn.route);
+            if websocket.send_json(&event).await.is_err() {
+                return TurnResult::Closed;
+            }
+        }
+    }
+    TurnResult::Finished
+}
 
 pub(super) async fn serve_native(
     state: &ServerState,

@@ -1583,3 +1583,236 @@ fn m03_team_handoff_waits_for_the_old_background_ack() {
         .assert_single_delivery(&reported.events[0]["id"]);
     fixture.stop();
 }
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_api2_guardian_preserves_personal_and_team_access_when_workspace_is_offline() {
+    guardian_preserves_personal_and_team_access_when_workspace_is_offline(Protocol::Api2);
+}
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_api3_guardian_preserves_personal_and_team_access_when_workspace_is_offline() {
+    guardian_preserves_personal_and_team_access_when_workspace_is_offline(Protocol::Api3);
+}
+
+fn guardian_preserves_personal_and_team_access_when_workspace_is_offline(protocol: Protocol) {
+    let mut fixture = Team::start(protocol);
+    let shared = fixture.share();
+    let emp = &fixture.devices[1];
+    let guardian = |model: &str, parent: &str| {
+        json!({
+            "model":model,"input":"Synthetic auto review","stream":false,
+            "client_metadata":{"x-openai-subagent":"guardian","x-codex-parent-thread-id":parent}
+        })
+    };
+    let team_parent = "resp_m03_team_review_parent";
+    let personal_parent = "resp_m03_personal_review_parent";
+    let team_id = fixture.call(1, &shared, team_parent, &fixture.subscription);
+    let personal_id = fixture.call(1, "personal/model", personal_parent, &fixture.personal);
+    fixture.local_call(1, &team_id);
+    fixture.local_call(1, &personal_id);
+
+    let rich = emp.codex("GET", "/v1/models?client_version=0.173.0", None);
+    assert_eq!(rich.status, 200, "{}", rich.text());
+    let personal = rich.json()["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["slug"] == "Personal API/model")
+        .cloned()
+        .unwrap_or_else(|| panic!("personal route missing from {}", rich.text()));
+    assert_eq!(personal["auto_review_model_override"], "Personal API/model");
+
+    let review = guardian("codex-auto-review", team_parent);
+    fixture.subscription.reply_json(&json!({
+        "id":"resp_team_review","object":"response","status":"completed","model":SHARED_MODEL,
+        "output":[],"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}
+    }));
+    let allowed = emp.responses(&review);
+    assert_eq!(allowed.status, 200, "{}", allowed.text());
+    assert_eq!(allowed.json()["id"], "resp_team_review");
+    let forwarded = fixture.subscription.next_forwarded();
+    assert_eq!(forwarded.body.unwrap()["model"], SHARED_MODEL);
+    assert_eq!(
+        forwarded.headers["authorization"],
+        format!("Bearer {}", fixture.token)
+    );
+    fixture.usage(&fixture.member, 2);
+
+    team(
+        &fixture.devices[0],
+        "budget",
+        json!({"member":fixture.member,"daily_usd_nanos":0}),
+        200,
+    );
+    denied(emp.responses(&review), 403, "workspace_budget_reached");
+    fixture.subscription.assert_idle();
+    team(
+        &fixture.devices[0],
+        "budget",
+        json!({"member":fixture.member,"daily_usd_nanos":null}),
+        200,
+    );
+    team(
+        &fixture.devices[0],
+        "member_access",
+        json!({
+            "id":fixture.member,"role":"member","publish":false,"sync":false,"enabled":true
+        }),
+        200,
+    );
+    team(emp, "sync", json!({}), 403);
+    denied(emp.responses(&review), 403, "workspace_permission_required");
+    fixture.subscription.assert_idle();
+    team(
+        &fixture.devices[0],
+        "member_access",
+        json!({
+            "id":fixture.member,"role":"member","publish":false,"sync":true,"enabled":true
+        }),
+        200,
+    );
+    team(emp, "sync", json!({}), 200);
+
+    let owner = &fixture.devices[0];
+    let legacy_review =
+        json!({"model":"codex-auto-review","input":"Synthetic legacy review","stream":true});
+    let owner_bearer = format!("Bearer {}", fixture.token);
+    let send_owner = |body: &Value| {
+        crate::support::http(
+            owner.port,
+            "POST",
+            "/v1/responses",
+            &[
+                ("Authorization", &owner_bearer),
+                ("Content-Type", "application/json"),
+            ],
+            body.to_string().as_bytes(),
+        )
+    };
+    let models = [SHARED_MODEL, "codex-auto-review"].map(|slug| {
+        json!({
+            "slug":slug,"visibility":"list","supported_in_api":true,"context_window":256000
+        })
+    });
+    let catalog = json!({"models":models});
+    let native = fixture.workspaces[0].root.join("native.json");
+    crate::support::write_file(&native, &catalog.to_string());
+    crate::support::write_file(
+        &emp_codex::preserved_native_catalog_path(&serde_json::Map::from_iter([(
+            "native_catalog_path".into(),
+            json!(native),
+        )])),
+        &catalog.to_string(),
+    );
+    team(owner, "status", json!({}), 200);
+    let mut personal_claims = serde_json::from_slice::<Value>(
+        &base64::Engine::decode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            fixture.token.split('.').nth(1).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    personal_claims["https://api.openai.com/auth"]["chatgpt_account_id"] =
+        "m03-personal-review".into();
+    let personal_token = format!(
+        "e30.{}.fixture",
+        base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            personal_claims.to_string(),
+        )
+    );
+    let imported = owner.post("/api/accounts/import", &json!({
+        "id":"personal-review","name":"Personal review","prefix":"personal-review",
+        "auth_json":{"auth_mode":"chatgpt","tokens":{"access_token":personal_token,
+            "id_token":personal_token,"account_id":"m03-personal-review","refresh_token":"personal-review-refresh"}}
+    }));
+    assert_eq!(imported.status, 200, "{}", imported.text());
+
+    let assert_legacy_review = |token: &str| {
+        fixture.subscription.reply_response_script(&[json!({
+            "id":"resp_legacy_review","object":"response","status":"completed","model":"codex-auto-review",
+            "output":[{"id":"msg_review","type":"message","status":"completed","role":"assistant",
+                "content":[{"type":"output_text","text":"FIXTURE_COMPLETE","annotations":[]}]}]
+        })]);
+        let reply = send_owner(&legacy_review);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert!(
+            reply.text().contains("response.completed"),
+            "{}",
+            reply.text()
+        );
+        assert!(
+            reply.text().contains("FIXTURE_COMPLETE"),
+            "{}",
+            reply.text()
+        );
+        let forwarded = fixture.subscription.next_forwarded();
+        assert_eq!(forwarded.body.unwrap()["model"], "codex-auto-review");
+        assert_eq!(
+            forwarded.headers["authorization"],
+            format!("Bearer {token}")
+        );
+        fixture.subscription.assert_idle();
+    };
+    assert_legacy_review(&fixture.token);
+    fixture.server.stop();
+    denied(
+        send_owner(&json!({"model":SHARED_MODEL,"input":"Protected native Team request"})),
+        503,
+        "workspace_budget_unavailable",
+    );
+    assert_legacy_review(&personal_token);
+    let mut config = report(owner, "/api/config");
+    config["auto_review_fallback"] = false.into();
+    let saved = owner.post("/api/config", &config);
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    denied(
+        send_owner(&legacy_review),
+        503,
+        "workspace_budget_unavailable",
+    );
+    denied(
+        emp.responses(&json!({"model":shared,"input":"Protected team request"})),
+        503,
+        "workspace_budget_unavailable",
+    );
+    denied(emp.responses(&review), 503, "workspace_budget_unavailable");
+    fixture.subscription.assert_idle();
+
+    fixture.personal.reply_response_script(&[json!({
+        "id":"resp_personal_review","object":"response","status":"completed",
+        "model":crate::support::team::PERSONAL_MODEL,
+        "output":[{"id":"msg_review","type":"message","status":"completed","role":"assistant",
+            "content":[{"type":"output_text","text":"FIXTURE_COMPLETE","annotations":[]}]}]
+    })]);
+    let mut review = guardian("codex-auto-review", personal_parent);
+    review["stream"] = true.into();
+    let approval = emp.responses(&review);
+    assert_eq!(approval.status, 200, "{}", approval.text());
+    assert!(
+        approval.text().contains("response.completed"),
+        "{}",
+        approval.text()
+    );
+    assert!(
+        approval.text().contains("FIXTURE_COMPLETE"),
+        "{}",
+        approval.text()
+    );
+    let forwarded = fixture.personal.next_forwarded();
+    assert_eq!(
+        forwarded.body.unwrap()["model"],
+        crate::support::team::PERSONAL_MODEL
+    );
+    assert_eq!(
+        forwarded.headers["authorization"],
+        "Bearer m03-personal-key"
+    );
+    fixture.personal.assert_idle();
+    fixture.subscription.assert_idle();
+    fixture.server.restart();
+    fixture.stop();
+}

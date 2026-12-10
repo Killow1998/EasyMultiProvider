@@ -9,39 +9,93 @@ impl LegacyPolicy<'_> {
         route: &ResolvedRoute,
         owner: &BudgetOwner,
     ) -> Result<(), RequestDenied> {
+        if self.route_needs_budget(route, owner)? {
+            self.check_subscription_budget(owner)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn route_needs_budget(
+        &self,
+        route: &ResolvedRoute,
+        owner: &BudgetOwner,
+    ) -> Result<bool, RequestDenied> {
         let state = self.0;
+        if owner.api3 {
+            use crate::modules::{AccessOperation, team_access};
+            let identity = self.review_budget_identity(route);
+            let facts =
+                team_access::route_facts(state, route, AccessOperation::Responses, identity, None);
+            return Ok(team_access::requires_team_budget(state, &facts));
+        }
         if owner.legacy.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         match route.source {
-            RouteSource::ImplicitNative => self.native_budget(owner),
+            RouteSource::ImplicitNative => {
+                self.subscription_needs_budget("codex-native", owner, || {
+                    self.native_budget_identity()
+                })
+            }
             RouteSource::SubscriptionAccount => {
                 let account = &route.provider.value()["account"];
                 let source = state.backend.team.legacy_team_state.subscription_source(
                     state,
                     &route.provider_id,
                     account,
-                    owner.legacy.is_some(),
+                    true,
                 );
-                self.subscription_budget(&source, owner, || {
+                self.subscription_needs_budget(&source, owner, || {
                     crate::modules::team::stored_identity(
                         &state.backend.configuration.vault,
                         account,
                     )
                 })
             }
-            _ => Ok(()),
+            _ => Ok(false),
         }
     }
 
+    pub(crate) fn review_budget_available(
+        &self,
+        route: &ResolvedRoute,
+        tier: Option<&str>,
+        context: crate::modules::AccessContext<'_, '_>,
+    ) -> bool {
+        self.0
+            .backend
+            .transport
+            .runtime
+            .block_on(self.check_outbound(
+                route,
+                crate::modules::AccessOperation::Responses,
+                self.review_budget_identity(route),
+                tier,
+                context,
+            ))
+            .is_ok()
+    }
+
+    fn review_budget_identity(&self, route: &ResolvedRoute) -> Option<String> {
+        match route.source {
+            RouteSource::ImplicitNative => self.native_budget_identity(),
+            RouteSource::SubscriptionAccount => crate::modules::team::stored_identity(
+                &self.0.backend.configuration.vault,
+                &route.provider.value()["account"],
+            ),
+            _ => None,
+        }
+    }
+
+    fn native_budget_identity(&self) -> Option<String> {
+        let auth =
+            crate::services::accounts::native_auth_document(&self.0.backend.codex.auth_path)?;
+        emp_codex::account_auth_headers(&auth)?;
+        Some(emp_state::accounts::account_auth_identity(&auth))
+    }
+
     pub(crate) fn native_budget(&self, owner: &BudgetOwner) -> Result<(), RequestDenied> {
-        let state = self.0;
-        self.subscription_budget("codex-native", owner, || {
-            let auth =
-                crate::services::accounts::native_auth_document(&state.backend.codex.auth_path)?;
-            emp_codex::account_auth_headers(&auth)?;
-            Some(emp_state::accounts::account_auth_identity(&auth))
-        })
+        self.subscription_budget("codex-native", owner, || self.native_budget_identity())
     }
 
     pub(crate) fn subscription_budget(
@@ -50,18 +104,28 @@ impl LegacyPolicy<'_> {
         owner: &BudgetOwner,
         identity: impl FnOnce() -> Option<String>,
     ) -> Result<(), RequestDenied> {
-        let state = self.0;
-        let team = &state.backend.team.legacy_team_state;
+        if self.subscription_needs_budget(provider, owner, identity)? {
+            self.check_subscription_budget(owner)?;
+        }
+        Ok(())
+    }
+
+    fn subscription_needs_budget(
+        &self,
+        provider: &str,
+        owner: &BudgetOwner,
+        identity: impl FnOnce() -> Option<String>,
+    ) -> Result<bool, RequestDenied> {
+        let team = &self.0.backend.team.legacy_team_state;
         let active = owner.legacy.is_some();
         if self.shared_subscription(provider) {
             team.profile.check_route(provider, active, None)?;
-        } else {
-            let granted =
-                active && identity().is_some_and(|id| team.profile.has_native_usage_grant(&id));
-            if !granted {
-                return Ok(());
-            }
+            return Ok(true);
         }
+        Ok(active && identity().is_some_and(|id| team.profile.has_native_usage_grant(&id)))
+    }
+
+    fn check_subscription_budget(&self, owner: &BudgetOwner) -> Result<(), RequestDenied> {
         let worker = owner.legacy.as_ref().and_then(|worker| worker.upgrade());
         self.check_budget(&worker.ok_or(RequestDenied::BudgetUnavailable)?, owner)
     }

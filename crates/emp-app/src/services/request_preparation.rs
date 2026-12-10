@@ -1,7 +1,7 @@
 //! Freeze request, configuration and route before history replay or upstream I/O.
 
 use crate::app::ServerState;
-use crate::services::auto_review::resolve_auto_review_route;
+use crate::services::auto_review::{self, resolve_auto_review_route};
 use crate::services::providers::hydrate_provider_keys;
 use emp_domain::{
     Dialect, OpaqueJson, Protocol, ResolvedRoute, RouteResolutionError, resolve_route,
@@ -69,9 +69,22 @@ pub(crate) fn prepare_with_config(
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or(RequestPreparationError::ModelRequired)?;
-    if let Some(canonical) = emp_state::config::resolve_client_model(&config, model) {
-        request.insert("model".to_owned(), canonical.into());
-    }
+    let guardian = matches!(operation, RequestOperation::Responses)
+        && context
+            .incoming
+            .is_some_and(auto_review::is_guardian_request);
+    let prior = if guardian {
+        let prior =
+            auto_review::conversation_route(state, context.incoming.expect("guardian headers"))
+                .map_err(RequestPreparationError::Route)?;
+        request.insert("model".into(), prior["route_model"].clone());
+        Some(prior)
+    } else {
+        if let Some(canonical) = emp_state::config::resolve_client_model(&config, model) {
+            request.insert("model".to_owned(), canonical.into());
+        }
+        None
+    };
     let model = request["model"].as_str().expect("validated model");
     let modules = crate::modules::legacy_policy(state);
     let hooks = context.captured_hooks(state);
@@ -84,7 +97,7 @@ pub(crate) fn prepare_with_config(
                 && *index.config == config
                 && index.is_current(state)
         });
-    let context = context.reborrow().with_hooks(&hooks);
+    let mut context = context.reborrow().with_hooks(&hooks);
     modules.project_credentials(&mut config, &context);
     hydrate_provider_keys(&mut config, &state.backend.configuration.vault);
     if let Some(config) = config.as_object_mut() {
@@ -103,9 +116,11 @@ pub(crate) fn prepare_with_config(
         );
     }
     let budget_owner = context.budget_owner(state);
+    let legacy_review_model = !guardian
+        && matches!(operation, RequestOperation::Responses)
+        && auto_review::is_auto_review_model(model);
     let resolve = |config: &Value| {
-        if matches!(operation, RequestOperation::Responses)
-            && let Some(result) = resolve_auto_review_route(state, config, model)
+        if legacy_review_model && let Some(result) = resolve_auto_review_route(state, config, model)
         {
             return result;
         }
@@ -116,7 +131,7 @@ pub(crate) fn prepare_with_config(
     let selected = modules.select_source(
         &config,
         request,
-        context,
+        context.reborrow(),
         catalog.as_ref().map(|index| &index.catalog),
     );
     if budget_owner.deadline_elapsed() {
@@ -124,6 +139,7 @@ pub(crate) fn prepare_with_config(
             crate::modules::TeamRequestDenied::Deadline,
         ));
     }
+    let legacy_review = legacy_review_model && selected.is_none();
     let mut route = match selected {
         Some(result) => result.map_err(RequestPreparationError::Route)?,
         None => resolve(&config).map_err(|error| {
@@ -135,14 +151,46 @@ pub(crate) fn prepare_with_config(
             RequestPreparationError::Route(error)
         })?,
     };
-    modules
-        .check_route(
-            &route,
-            request.get("service_tier").and_then(Value::as_str),
-            !matches!(operation, RequestOperation::Images),
-            &budget_owner,
-        )
-        .map_err(RequestPreparationError::TeamAccess)?;
+    if let Some(prior) = prior
+        && (prior["provider_id"] != route.provider_id
+            || prior["upstream_model"] != route.upstream_model
+            || prior.get("aggregate_source") != route.model.value().get("_emp_aggregate_source"))
+    {
+        return Err(RequestPreparationError::Route(RouteResolutionError::ProviderUnavailable(
+            "The conversation's original Auto Review source is unavailable. 自动审查无法使用当前对话原来的服务。".into(),
+        )));
+    }
+    let tier = request.get("service_tier").and_then(Value::as_str);
+    let access = modules.check_route(
+        &route,
+        tier,
+        !matches!(operation, RequestOperation::Images),
+        &budget_owner,
+    );
+    if legacy_review {
+        let personal = || {
+            auto_review::review_route(state, &config, model, |candidate| {
+                matches!(
+                    modules.route_needs_budget(candidate, &budget_owner),
+                    Ok(false)
+                ) && modules
+                    .check_route(candidate, tier, false, &budget_owner)
+                    .is_ok()
+            })
+            .and_then(Result::ok)
+        };
+        if let Err(denial) = access {
+            route = personal().ok_or(RequestPreparationError::TeamAccess(denial))?;
+        } else if context.team_owns_budget(state)
+            && matches!(modules.route_needs_budget(&route, &budget_owner), Ok(true))
+            && let Some(personal) = personal()
+            && !modules.review_budget_available(&route, tier, context)
+        {
+            route = personal;
+        }
+    } else {
+        access.map_err(RequestPreparationError::TeamAccess)?;
+    }
     prepare_external_request(&config, &mut route, request)?;
     Ok(PreparedRequest {
         config,

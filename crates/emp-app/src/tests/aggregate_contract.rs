@@ -165,3 +165,69 @@ fn subscription_balance_keeps_affinity_and_follows_actual_account_after_native_l
     );
     server.shutdown().unwrap();
 }
+
+#[test]
+fn guardian_uses_the_parent_aggregate_binding_without_binding_the_review_thread() {
+    use super::{
+        OneShotUpstream, configured_protocol_server_in, post, recorded_calls, session_header,
+    };
+
+    let upstream = OneShotUpstream::start_repeated_wire(
+        200,
+        "application/json",
+        None,
+        2,
+        vec![br#"{"id":"upstream","object":"response","status":"completed","output":[]}"#.to_vec()],
+    );
+    let directory = emp_test_support::fixture_dir().unwrap();
+    super::install_legacy_planners(directory.path(), &["aggregate"]);
+    let (_directory, server) =
+        configured_protocol_server_in(directory, &upstream.base_url(), "responses", "api_key");
+    let configuration = server.state.backend.configuration.test_config();
+    {
+        let mut config = configuration.lock().unwrap();
+        let mut second = config["models"][0].clone();
+        second["id"] = json!("demo/another");
+        second["upstream_id"] = json!("another-upstream-model");
+        config["models"].as_array_mut().unwrap().push(second);
+        config["model_groups"] = json!([{
+            "id":"auto/group","name":"Group","policy":"priority","sources":["demo/model","demo/another"]
+        }]);
+    }
+    let send = |request: Value| {
+        post(
+            &server,
+            "/v1/responses",
+            request.to_string().as_bytes(),
+            &[&session_header(&server)],
+        )
+    };
+    let parent = send(json!({"model":"auto/group","input":"parent",
+        "metadata":{"session_id":"aggregate-parent"},"stream":false,
+        "client_metadata":{"x-codex-turn-metadata":"{\"thread_id\":\"aggregate-parent\"}"}
+    }));
+    assert!(parent.starts_with("HTTP/1.1 200 OK"), "{parent}");
+    assert_eq!(upstream.observed().2["model"], "upstream-model");
+    let calls = recorded_calls(&server, &session_header(&server));
+    assert_eq!(calls["records"][0]["aggregate_source"], "demo/model");
+    configuration.lock().unwrap()["model_groups"][0]["sources"] =
+        json!(["demo/another", "demo/model"]);
+    let review = send(json!({
+        "model":"codex-auto-review", "input":"approve", "stream":false,
+        "metadata":{"session_id":"aggregate-review"},
+        "client_metadata":{
+            "x-openai-subagent":"guardian","x-codex-parent-thread-id":"aggregate-parent",
+            "x-codex-turn-metadata":"{\"thread_id\":\"aggregate-review\"}"
+        }
+    }));
+    assert!(review.starts_with("HTTP/1.1 200 OK"), "{review}");
+    assert_eq!(upstream.observed().2["model"], "upstream-model");
+    let ledger = &server.state.backend.usage.ledger;
+    assert!(
+        ledger
+            .bound_aggregate_owner("local", "aggregate-review", "auto/group")
+            .unwrap()
+            .is_none()
+    );
+    server.shutdown().unwrap();
+}

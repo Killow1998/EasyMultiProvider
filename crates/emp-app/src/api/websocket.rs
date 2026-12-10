@@ -495,7 +495,13 @@ async fn responses_turns(
             &mut websocket,
             std::mem::take(&mut native_session.pending_request),
         );
-        let route_headers = websocket.observation.headers(incoming.clone());
+        let route_headers =
+            websocket
+                .observation
+                .headers(crate::services::auto_review::with_guardian_metadata(
+                    incoming.clone(),
+                    &request_body,
+                ));
         let resolved = block_in_place(|| {
             let mut cancel =
                 crate::server::disconnect::UpstreamCancel::WebSocketPeer(&mut preparation);
@@ -659,7 +665,15 @@ async fn responses_turns(
             &mut websocket,
             std::mem::take(&mut native_session.pending_request),
         );
-        let result = if crate::services::claude_cli::selected(&turn.route) {
+        let result = if turn.route.dialect != emp_domain::Dialect::CodexNative
+            && crate::services::compaction::has_trailing_compaction_trigger(&turn.body)
+        {
+            let result =
+                http_stream::serve_compaction(state, &turn, &mut websocket, &mut monitor).await;
+            control
+                .finish(&mut websocket, &mut native_session.pending_request, result)
+                .await
+        } else if crate::services::claude_cli::selected(&turn.route) {
             claude::serve(
                 state,
                 turn,

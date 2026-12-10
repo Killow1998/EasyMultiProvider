@@ -45,7 +45,7 @@ pub(crate) fn response_catalog_etag(state: &ServerState) -> Option<String> {
 
 impl BackendRoutes {
     pub(crate) fn etag(&self) -> Option<String> {
-        let catalog = emp_codex::merged_catalog::client_catalog(&self.config, self.catalog.clone());
+        let catalog = codex_catalog(&self.config, self.catalog.clone());
         emp_state::catalog_etag(&catalog).ok()
     }
 }
@@ -60,12 +60,25 @@ pub(crate) fn client_view(
     version: Option<&str>,
     with_etag: bool,
 ) -> (Value, Option<emp_state::ConfigResult<String>>) {
-    let catalog = emp_codex::merged_catalog::client_catalog(config, server);
+    let catalog = codex_catalog(config, server);
     let etag = with_etag.then(|| emp_state::catalog_etag(&catalog));
     (
         emp_codex::merged_catalog::for_client_version(catalog, version),
         etag,
     )
+}
+
+fn codex_catalog(config: &Value, server: Value) -> Value {
+    let mut catalog = emp_codex::merged_catalog::client_catalog(config, server);
+    for model in catalog["models"].as_array_mut().expect("model catalog") {
+        if let Some(slug) = model["slug"]
+            .as_str()
+            .filter(|slug| !slug.is_empty() && !super::auto_review::is_auto_review_model(slug))
+        {
+            model["auto_review_model_override"] = slug.to_owned().into();
+        }
+    }
+    catalog
 }
 
 fn selected_client_view(state: &ServerState, config: &Value, server: Value) -> Value {

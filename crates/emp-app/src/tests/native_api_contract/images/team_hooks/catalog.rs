@@ -2105,6 +2105,7 @@ fn catalog_etag_preserves_aero_before_ordinary_contributions() {
     expected["models"].as_array_mut().unwrap().push(json!({
         "slug":CONTRIBUTED,"visibility":"list","display_name":"Contribution",
         "family_id":FAMILY,"input_modalities":["text","audio"],
+        "auto_review_model_override":CONTRIBUTED,
     }));
     let team = catalog_contract(&server, root.path(), json!("host_reply"), move |_| {
         Ok(claim(json!({"hide":[],"add":[contribution]})))

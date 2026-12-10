@@ -206,6 +206,83 @@ fn external_compaction_trigger_streams_one_emp_owned_checkpoint() {
 }
 
 #[test]
+fn external_compaction_websocket_streams_one_emp_owned_checkpoint() {
+    let upstream = chat_summary_upstream("websocket checkpoint");
+    let (_directory, server) = configured_server(&upstream.base_url());
+    let headers = BTreeMap::from([(
+        "x-emp-session".to_owned(),
+        session_header(&server)
+            .trim_start_matches("X-EMP-Session: ")
+            .to_owned(),
+    )]);
+    let timeout = test_timeout(Duration::from_secs(5));
+    let mut socket = emp_test_support::websocket::ClientWebSocket::connect(
+        &format!("ws://{}/v1/responses", server.local_addr()),
+        &headers,
+        timeout.duration(),
+    )
+    .unwrap();
+    socket.send_json(&json!({
+        "type":"response.create","model":"demo/model",
+        "input":[{"type":"message","role":"user","content":"history"},{"type":"compaction_trigger"}]
+    })).unwrap();
+    let deadline = Deadline::after(timeout);
+    let mut checkpoints = Vec::new();
+    loop {
+        let event = websocket_event_before(&mut socket, &deadline);
+        assert_ne!(event["type"], "error", "{event}");
+        match event["type"].as_str() {
+            Some("response.output_item.done") => checkpoints.push(event["item"].clone()),
+            Some("response.completed") => {
+                assert_eq!(event["response"]["output"], json!(checkpoints));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(checkpoints.len(), 1);
+    assert_eq!(checkpoints[0]["type"], "compaction");
+    let encoded = checkpoints[0]["encrypted_content"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("emp1:")
+        .unwrap();
+    assert_eq!(URL_SAFE.decode(encoded).unwrap(), b"websocket checkpoint");
+    let (path, _, forwarded) = upstream.observed();
+    assert_eq!(path, "/v1/chat/completions");
+    assert_eq!(forwarded["stream"], false);
+    assert_eq!(
+        forwarded["messages"].as_array().unwrap().last().unwrap()["content"],
+        COMPACTION_PROMPT
+    );
+    socket.close();
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn external_compaction_rejects_a_truncated_summary_with_the_output_limit_reason() {
+    let upstream = OneShotUpstream::start(json!({
+        "id":"limited", "model":"upstream-model", "object":"chat.completion",
+        "choices":[{"index":0,"message":{"role":"assistant","content":"partial summary"},
+                    "finish_reason":"length"}]
+    }));
+    let (_directory, server) = configured_server(&upstream.base_url());
+    let reply = post(
+        &server,
+        "/v1/responses/compact",
+        br#"{"model":"demo/model","input":"history"}"#,
+        &[&session_header(&server)],
+    );
+    assert!(reply.starts_with("HTTP/1.1 502 Bad Gateway"), "{reply}");
+    let body: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["error"]["code"], "external_compaction_failed");
+    assert_eq!(body["error"]["failure_reason"], "summary_output_limit");
+    assert!(body.get("output").is_none());
+    assert_eq!(upstream.observed().2["stream"], false);
+    server.shutdown().unwrap();
+}
+
+#[test]
 fn native_checkpoint_switch_to_external_rebuilds_visible_codex_history() {
     let upstream = OneShotUpstream::start(json!({
         "id": "chat_upstream", "model": "upstream-model",

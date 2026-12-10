@@ -1,7 +1,7 @@
 use crate::app::ServerState;
 use crate::services::compaction::compaction_summary_body;
 use crate::services::compaction::has_trailing_compaction_trigger;
-use crate::services::compaction::response_output_text;
+use crate::services::compaction::summary_output;
 use crate::util::projection_ids;
 use emp_context::HistoryError;
 use emp_domain::ResolvedRoute;
@@ -188,9 +188,8 @@ pub(crate) fn prepare_destination_context(
                     usage.http_status(result.status);
                     usage.upstream_observation(&result.observation);
                     usage.observe(&result.body);
-                    response_output_text(&result.body).ok_or_else(|| {
-                        summary_failure =
-                            Some(DestinationPrepareError::History("summary_output_missing"));
+                    summary_output(&result.body).map_err(|reason| {
+                        summary_failure = Some(DestinationPrepareError::History(reason));
                     })
                 }
                 Err(error) => {

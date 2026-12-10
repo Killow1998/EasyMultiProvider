@@ -1,5 +1,6 @@
 use crate::api::failure_response::{
     request_router_error_response, route_resolution_response, router_error_reply,
+    router_error_response_for_route,
 };
 use crate::api::streaming::ObservedSse;
 use crate::app::ServerState;
@@ -191,15 +192,18 @@ fn external_compaction_error(reason: &str) -> HttpReply {
     HttpReply::new(502, body)
 }
 
-pub(crate) fn compaction_error_response(error: CompactionError) -> Option<HttpReply> {
+pub(crate) fn compaction_error_response(
+    error: CompactionError,
+    route: &emp_domain::ResolvedRoute,
+) -> Option<HttpReply> {
     Some(match error {
         CompactionError::InvalidSummary(reason) => external_compaction_error(reason),
         CompactionError::Route(error) => route_resolution_response(error),
         CompactionError::Execution(SummaryExecutionError::Router(error)) => {
-            router_error_reply(error)
+            router_error_response_for_route(error, route)
         }
         CompactionError::Execution(SummaryExecutionError::ClaudeCli(error)) => {
-            return crate::api::claude_response::http_response(&error);
+            return crate::api::claude_response::http_response_for_route(&error, route);
         }
         CompactionError::Execution(SummaryExecutionError::Disconnected) => return None,
     })

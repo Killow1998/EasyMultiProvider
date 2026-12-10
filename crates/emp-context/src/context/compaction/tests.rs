@@ -4,6 +4,31 @@ use crate::context::assess;
 use serde_json::json;
 
 #[test]
+fn summaries_reserve_more_output_by_default_and_keep_configured_and_context_caps() {
+    for (model, budget, expected) in [
+        (Map::new(), 40_000, 4096),
+        (
+            Map::from_iter([("output_limit".to_owned(), json!(200))]),
+            40_000,
+            200,
+        ),
+        (Map::new(), 2_400, 300),
+    ] {
+        let mut input = vec![message(&"history ".repeat(100)); budget as usize / 100];
+        input.push(message("active"));
+        let body = json!({"model":"m","input":input});
+        let mut requests = 0;
+        compact_with(&body, &model, budget, |summary| {
+            requests += 1;
+            assert_eq!(summary["max_output_tokens"], expected);
+            Ok("checkpoint".into())
+        })
+        .expect("compaction succeeds");
+        assert!(requests > 0, "compaction must request a summary");
+    }
+}
+
+#[test]
 fn assessment_and_compaction_preserve_the_active_turn() {
     let provider = Map::from_iter([
         ("context_window".to_owned(), json!(1200)),

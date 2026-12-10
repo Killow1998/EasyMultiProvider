@@ -145,7 +145,9 @@ pub(super) fn facts(
     let model = body["model"].as_str().unwrap_or("");
     let session_kind = if memory_kind == Some("memory_consolidation") {
         json!("memory_consolidation")
-    } else if model == "codex-auto-review" || model.ends_with("/codex-auto-review") {
+    } else if super::auto_review::is_guardian_request(headers)
+        || super::auto_review::is_auto_review_model(model)
+    {
         json!("review")
     } else if text(&metadata["forked_from_thread_id"]).is_some() {
         json!("sidechat")

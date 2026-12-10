@@ -66,16 +66,31 @@ pub(super) fn resolve(
                 .map(|(_, value)| value.as_str())
         };
         let anchor = emp_context::request_history_anchor(body, incoming).ok();
-        let thread = anchor
-            .as_ref()
-            .and_then(|anchor| anchor.thread_id.as_deref())
-            .or_else(|| header("session-id"))
-            .ok_or_else(|| {
-                RouteResolutionError::ProviderUnavailable(format!(
-                    "{requested}: send thread-id or session-id to keep the account fixed"
-                ))
-            })?;
+        let guardian = crate::services::auto_review::is_guardian_request(incoming);
+        let thread = if guardian {
+            header("x-codex-parent-thread-id")
+        } else {
+            anchor
+                .as_ref()
+                .and_then(|anchor| anchor.thread_id.as_deref())
+                .or_else(|| header("session-id"))
+        }
+        .ok_or_else(|| {
+            RouteResolutionError::ProviderUnavailable(format!(
+                "{requested}: send thread-id or session-id to keep the account fixed"
+            ))
+        })?;
         let caller = header("x-emp-caller-id").unwrap_or("local");
+        let ledger = &state.backend.usage.ledger;
+        let original_owner = if guardian {
+            Some(ledger.bound_aggregate_owner(caller, thread, requested)
+                .map_err(|_| unavailable())?
+                .ok_or_else(|| RouteResolutionError::ProviderUnavailable(format!(
+                    "{requested}: Auto Review requires the conversation's original aggregate source"
+                )))?)
+        } else {
+            None
+        };
         let policy = group["policy"]
             .as_str()
             .and_then(Policy::parse)
@@ -93,7 +108,8 @@ pub(super) fn resolve(
             }) else {
                 continue;
             };
-            if !legacy_policy(state).route_candidate(&route, tier, context.reborrow()) {
+            if !guardian && !legacy_policy(state).route_candidate(&route, tier, context.reborrow())
+            {
                 continue;
             }
             let (owner, quota, kind) = match route.source {
@@ -166,6 +182,12 @@ pub(super) fn resolve(
                     Source::Provider,
                 ),
             };
+            if let Some(original) = &original_owner {
+                if &owner == original {
+                    routes.insert(source, (route, owner));
+                }
+                continue;
+            }
             let next_owner_id = owner_ids.len();
             let owner_id = *owner_ids.entry(owner.clone()).or_insert(next_owner_id);
             candidates.push(Candidate {
@@ -180,48 +202,61 @@ pub(super) fn resolve(
             });
             routes.insert(source, (route, owner));
         }
-        let (plan, owners) = planner
-            .call_until(
-                PLAN,
-                Request { policy, candidates },
-                context.deadline,
-                |worker, input| {
-                    worker.plan_aggregate(input, context.deadline, &state.backend.transport.runtime)
-                },
-            )
-            .and_then(std::convert::identity)
-            .and_then(|plan| {
-                let mut seen_owners = BTreeSet::new();
-                let owners = plan
-                    .candidate_ids
-                    .iter()
-                    .map(|id| {
-                        let (_, owner) = routes.get(id.as_str())?;
-                        seen_owners.insert(owner.as_str()).then(|| owner.clone())
-                    })
-                    .collect::<Option<Vec<_>>>()
-                    .filter(|owners| !owners.is_empty())
-                    .ok_or("invalid_module_reply")?;
-                Ok((plan, owners))
-            })
-            .map_err(|error| {
-                if error == "mixed_subscription_plans" {
-                    RouteResolutionError::ProviderUnavailable(format!(
-                        "{requested}: quota balance requires accounts on the same subscription plan"
-                    ))
-                } else {
-                    unavailable()
-                }
-            })?;
-        let index = state
-            .backend
-            .usage
-            .ledger
-            .bind_aggregate(caller, thread, requested, &owners, plan.rotate)
-            .map_err(|_| unavailable())?;
-        let (mut route, owner) = routes
-            .remove(plan.candidate_ids[index].as_str())
-            .expect("validated candidate");
+        let (mut route, owner) = if guardian {
+            let original = if routes.len() > 1 {
+                let prior = crate::services::auto_review::conversation_route(state, incoming)?;
+                prior["aggregate_source"]
+                    .as_str()
+                    .and_then(|source| routes.remove(source))
+            } else {
+                routes.into_values().next()
+            };
+            original.ok_or_else(|| {
+                RouteResolutionError::ProviderUnavailable(format!(
+                    "{requested}: Auto Review requires the conversation's original aggregate source"
+                ))
+            })?
+        } else {
+            let (plan, owners) = planner
+                .call_until(
+                    PLAN,
+                    Request { policy, candidates },
+                    context.deadline,
+                    |worker, input| {
+                        worker.plan_aggregate(input, context.deadline, &state.backend.transport.runtime)
+                    },
+                )
+                .and_then(std::convert::identity)
+                .and_then(|plan| {
+                    let mut seen_owners = BTreeSet::new();
+                    let owners = plan
+                        .candidate_ids
+                        .iter()
+                        .map(|id| {
+                            let (_, owner) = routes.get(id.as_str())?;
+                            seen_owners.insert(owner.as_str()).then(|| owner.clone())
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .filter(|owners| !owners.is_empty())
+                        .ok_or("invalid_module_reply")?;
+                    Ok((plan, owners))
+                })
+                .map_err(|error| {
+                    if error == "mixed_subscription_plans" {
+                        RouteResolutionError::ProviderUnavailable(format!(
+                            "{requested}: quota balance requires accounts on the same subscription plan"
+                        ))
+                    } else {
+                        unavailable()
+                    }
+                })?;
+            let index = ledger
+                .bind_aggregate(caller, thread, requested, &owners, plan.rotate)
+                .map_err(|_| unavailable())?;
+            routes
+                .remove(plan.candidate_ids[index].as_str())
+                .expect("validated candidate")
+        };
         let source = route.requested_model.clone();
         route.requested_model = requested.into();
         let mut model = route.model.value().clone();
