@@ -645,9 +645,8 @@ for (const protocol of [2, 3]) {
     await page.keyboard.press('Escape');
     await expect(dialog(page)).toHaveAccessibleName('Modules');
     for (const gate of [overviewGate, activePoll]) {
+      expect((await gate.cancelled).errorText).toMatch(/ABORTED|CANCELLED/i);
       gate.release();
-      const failure = await Promise.race([gate.cancelled, gate.finished.then(() => null)]);
-      expect(failure?.errorText).toMatch(/ABORTED|CANCELLED/i);
     }
 
     await page.clock.runFor(1500);
@@ -844,7 +843,7 @@ for (const protocol of [2, 3]) {
     const emp = await teamReviewDevice(page, teamDevice, teamServer, protocol);
     await signInTeam(page, teamServer, 'manager');
     await addPendingMember(teamServer);
-    await page.clock.runFor(1500);
+    await page.clock.resume();
     await expect(approvalButtons(page)).toHaveCount(1);
     const before = await emp.json('/api/team/list_members', {});
     const openMembers = () => dialog(page).getByRole('button', {name:'Manage', exact:true}).click();
