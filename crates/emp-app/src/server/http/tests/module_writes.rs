@@ -124,6 +124,22 @@ async fn clients(fixture: &Fixture) -> Value {
 }
 
 #[test]
+fn check_updates_without_installed_modules_ignores_extra_fields() {
+    Fixture::new().run_wire(async |fixture, _| {
+        assert_eq!(
+            MODULE
+                .submit(
+                    fixture,
+                    br#"{"action":"check_updates","id":false,"revision":[],"ignored":true}"#,
+                    200,
+                )
+                .await,
+            json!({"updates":[]}),
+        );
+    });
+}
+
+#[test]
 fn module_and_gateway_writes_preserve_drain_order() {
     fixture_with_decision().run_wire(async |fixture, _| {
         let registry = fixture.directory.path().join("state/modules/modules.json");
@@ -259,16 +275,6 @@ fn module_and_gateway_writes_preserve_drain_order() {
             remaining
         );
 
-        assert_eq!(
-            MODULE
-                .submit(
-                    fixture,
-                    br#"{"action":"check_updates","id":false,"revision":[],"ignored":true}"#,
-                    200,
-                )
-                .await,
-            json!({"updates":[]}),
-        );
         for body in [b"{}".as_slice(), br#"{"name":false}"#] {
             assert_eq!(
                 ISSUE.submit(fixture, body, 400).await["error"]["message"],
