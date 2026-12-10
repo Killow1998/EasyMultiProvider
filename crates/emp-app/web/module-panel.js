@@ -167,7 +167,7 @@ function modulePanelContext(row, reads, current, host, onAction, onSaved) {
           break;
         case 'presentation.update':
           presented = true;
-          host.present(payload);
+          host.present(payload, row);
       }
     }
   });

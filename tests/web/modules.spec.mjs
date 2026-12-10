@@ -1424,6 +1424,22 @@ test('SYNC16d1 API3 Team toolbar uses the background sign-in status without anot
   expect(requests.filter(request => request.method() === 'GET')).toHaveLength(1);
 });
 
+test('SYNC16d1 API3 Team toolbar asks to sign in again after a closed-panel member poll loses the session', async ({page, teamDevice, teamServer}) => {
+  await teamReviewDevice(page, teamDevice, teamServer, 3);
+  await signInTeam(page, teamServer, 'manager');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('emp-module-panel')).toHaveCount(0);
+  const toolbar = page.locator('#team_workspace_open');
+  await expect(toolbar).not.toHaveAttribute('data-sign-in-required', '');
+  const statusReads = teamRequests(page, 'status');
+  await page.route('**/api/team/list_members', route =>
+    route.fulfill({status:401, json:{error:{code:'workspace_authentication_required', message:'Team sign-in required'}}}));
+  await page.clock.runFor(12000);
+  await expect(toolbar).toHaveAttribute('data-sign-in-required', '');
+  await expect(toolbar).toHaveAccessibleName('Team Workspace · Sign in to Team Workspace again');
+  expect(statusReads.filter(request => request.method() === 'GET')).toHaveLength(0);
+});
+
 test('S11e API3 Team first mount shares the pending background identity', async ({page, teamDevice, teamServer, responseGates}) => {
   await teamReviewDevice(page, teamDevice, teamServer, 3);
   await signInTeam(page, teamServer, 'manager');

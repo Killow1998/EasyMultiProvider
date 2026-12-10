@@ -481,9 +481,12 @@ async function moduleManagementWritten(row, request, value) {
 function panelRefreshFailed(error) {
   notice(tr("core.refresh_failed") + ': ' + error.message, true);
 }
-function presentModule({logo, tutorials}) {
+function presentModule({logo, tutorials, sign_in_required}, row) {
   setLogoWord(logo);
   tutorialGuide.setVisibility(tutorials || []);
+  if (row && typeof sign_in_required === 'boolean' && workspaceSignIn?.key === modulePanelKey(row)) {
+    applyWorkspaceStatus(workspaceSignIn, {sign_in_required});
+  }
 }
 const panelCopy = Object.freeze(Object.fromEntries(Object.entries(uiCopy).map(([key, pair]) => [key, Object.freeze([...pair])])));
 function moduleProps() { return {language, copy:panelCopy}; }

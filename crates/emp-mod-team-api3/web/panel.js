@@ -278,7 +278,8 @@ export function startBackground(context, initialProps) {
     front?.initialize(status);
     void context.request('presentation.update', {
       logo:current.joined ? 'EMPT' : 'EMP',
-      tutorials:current.joined ? workspaceLessons : []
+      tutorials:current.joined ? workspaceLessons : [],
+      sign_in_required:current.sign_in_required === true
     }).catch(() => {});
     reschedule();
   }
