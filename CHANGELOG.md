@@ -2,6 +2,174 @@
 
 ## Unreleased
 
+## 0.15.16 (2026-12-07)
+
+### 中文
+
+#### 问题修复
+
+- **额度刷新会区分登录过期和网络超时。** 访问凭据已过期时，EMP 会按账号来源提示重新登录、从原设备导入或同步团队订阅。真实连接超时仍会显示网络提示。
+
+#### 团队空间 0.10.5-beta
+
+- **同步结果更简洁。** 没有变更时只提示一次。重新打开团队空间时会清空上次结果，过期、停止共享和冲突仍会在本次同步后提示。
+- **鼠标悬停可查看每天的用量。** 在「成员资料 → Token 活动」移动到某天的柱子，即可查看当天的 Token 总量和两位小数的 API 等价 USD 估算。团队页省去「N 笔未知」计数，金额仍由已有计价记录汇总。
+
+从 EMP 的「模组 → 团队空间」更新客户端模组。VPS 维护者请更新到同版，开启每日 USD 估算。
+
+### English
+
+#### Fixes
+
+- **Quota refresh distinguishes expired sign-ins from connection timeouts.** When a saved access token expires, EMP tells you whether to sign in again, re-import the subscription, or sync it from Team Workspace. Connection timeouts still show network guidance.
+
+#### Team Workspace 0.10.5-beta
+
+- **Sync results stay in the current window.** When nothing needs updating, EMP shows one short confirmation. Expired, withdrawn, and conflicting subscriptions still appear in the current result.
+- **See daily usage by hovering over a bar.** In **Member profile → Token activity**, hover over a day to see its token total and the estimated API-equivalent cost in USD to two decimals. Cost totals reflect records with a known amount.
+
+Update the client from **Modules → Team Workspace**. VPS maintainers should update the Team Workspace service to the same version to provide daily USD estimates.
+
+## 0.15.15 (2026-12-03)
+
+### 中文
+
+#### 问题修复
+
+- **Codex 闲置后继续聊，可沿用原来的 WebSocket 连接。** EMP 会在两轮之间回应上游心跳，即使上游先发来了额度通知。连接保持有效时，下一轮只发送新增内容，减少长会话和图片附件的重复上传。
+- **Codex 自动审查默认沿用当前对话的模型和来源。** 使用个人来源的会话可以独立完成审批，团队来源仍检查权限和预算。[#95](https://github.com/Killow1998/EasyMultiProvider/issues/95)
+- **修复 DeepSeek 等外部模型的长对话压缩。** WebSocket 和 HTTP 都能返回压缩检查点。模型未指定摘要输出上限时，EMP 会预留更多 Token。达到上限时会显示具体原因。
+
+#### 兼容与升级
+
+- **Codex CLI 维护范围更新为 0.169–0.173。** 左上角显示的运行时低于 0.169 时，WebUI 会提示更新 Codex。安装此版 EMP Core 即可使用以上修复，现有模组可继续使用。
+
+### English
+
+#### Fixes
+
+- **Continue a Codex conversation on the same WebSocket after an idle period.** EMP now answers upstream heartbeats between turns, including when a quota notification arrives first. While the connection remains valid, the next turn uploads only new content, reducing repeated transfers of long histories and image attachments.
+- **Codex Auto Review defaults to the conversation's model and source.** Personal conversations can complete approval independently of Team Workspace. Requests using team sources still enforce team permissions and budgets. [#95](https://github.com/Killow1998/EasyMultiProvider/issues/95)
+- **Fix history compaction for external models such as DeepSeek.** Both WebSocket and HTTP return a compaction checkpoint. Summaries without a configured output limit get more room, and EMP reports when a summary hits its limit.
+
+#### Compatibility and upgrade
+
+- **The Codex CLI maintenance window is now 0.169–0.173.** The WebUI prompts you to update Codex when the runtime shown in the top-left corner is older than 0.169. Updating EMP Core delivers these fixes, and existing modules remain compatible.
+
+## 0.15.14 (2026-11-30)
+
+### 中文
+
+#### 问题修复
+
+- **团队订阅同步会说明哪些账号需要处理。** 「同步」后会列出已更新、无需更新、已过期或停止共享的订阅。凭据过期时请持有者重新上传，权限不足时请联系管理员。断网或清单读取不全时保留本机登录和设置。单个订阅读取失败后，其余有效订阅仍可同步。[#91](https://github.com/Killow1998/EasyMultiProvider/issues/91)
+- **CPA 和自定义线路的模型详情会标明上下文和图像能力的来源。** 在「管理模型」刷新列表，或在模型编辑页点击「检查模型能力」。EMP 优先采用线路报告的限制，缺失时按准确的模型 ID 补充官方参考。可分别查看上游和 Codex 的窗口，刷新保留手动设置。已有模型可点击「测试」检查当前线路是否能识别图像。[#92](https://github.com/Killow1998/EasyMultiProvider/issues/92)
+
+#### 团队空间 0.10.4-beta
+
+先更新 EMP Core，再到「模组 → 团队空间」检查更新。VPS 维护者也需更新团队服务，以便客户端准确区分凭据过期、停止共享和单个订阅读取失败。
+
+### English
+
+#### Fixes
+
+- **See which team subscriptions need attention after a sync.** The result identifies updated, unchanged, expired, and withdrawn subscriptions. Ask the owner to upload fresh credentials when a subscription expires, or ask the administrator about access. Local sign-ins and settings are kept when the network fails or the list is incomplete. Other subscriptions can still sync when one fails to load. [#91](https://github.com/Killow1998/EasyMultiProvider/issues/91)
+- **See where CPA and custom routes get their context and image capabilities.** Refresh **Manage models** or choose **Check model capabilities** in the editor. EMP uses limits reported by the route first and fills missing values from official references for exact model IDs. The editor shows the upstream and usable Codex windows separately. A refresh keeps manual overrides, and saved routes offer an image recognition test. [#92](https://github.com/Killow1998/EasyMultiProvider/issues/92)
+
+#### Team Workspace 0.10.4-beta
+
+Update EMP Core first, then check for updates under **Modules → Team Workspace**. VPS maintainers should also update the Team Workspace server so clients can distinguish expired credentials, withdrawn shares, and individual subscriptions that could not be read.
+
+## 0.15.13 (2026-11-30)
+
+### 中文
+
+#### 新增功能
+
+- **在 EMP 里查看 OpenAI CPA 号池余量。** 打开「添加服务 → API → OpenAI CPA」，填入 CPA 地址和服务 Key，再到「管理模型」更新列表。默认使用 Responses，也可选 Chat Completions。
+- 服务端提供 [额度查询接口](https://github.com/Killow1998/EasyMultiProvider/blob/main/docs/usage-accounting.md#cpa-operator-integration) 时，服务列表会显示号池的 5 小时和 7 天余量。悬停可查看各账号的余量和重置时间，点「趋势」可查看整个号池或单个账号的变化。服务端尚未提供额度接口时，模型仍可调用。
+
+### English
+
+#### New
+
+- **Check OpenAI CPA pool quota in EMP.** Go to **Add service → API → OpenAI CPA**, enter the CPA address and service key, then refresh the list in **Manage models**. EMP uses Responses by default and also supports Chat Completions.
+- With a compatible [quota endpoint](https://github.com/Killow1998/EasyMultiProvider/blob/main/docs/usage-accounting.md#cpa-operator-integration), the service row shows the pool's 5-hour and 7-day quota. Hover to see each account's remaining quota and reset time, or open **Trend** to view the pool or an individual account over time. Model calls still work without the quota endpoint.
+
+## 0.15.12 (2026-11-29)
+
+### 中文
+
+#### 问题修复
+
+- **Codex 续接时减少重复上传。** Native 请求的 WebSocket 临时断开后，EMP 可以新建连接恢复会话，之后继续只发送新增内容。请求临时走 HTTP 时，Codex 会收到正确的续接状态，避免下一轮先报错再重发历史。
+- **订阅缺少登录凭据时给出正确提示。** 删去本机共享登录后，旧的网络错误不会一直留在服务列表。EMP 会提示到「团队空间」同步订阅，或重新导入个人登录凭据。
+
+#### 团队空间 0.10.3-beta
+
+- 加入团队和登录时会说明本机登录有效期为七天。会话失效后，「团队空间」按钮会亮起红点，并引导你重新登录。
+
+先在 EMP 检查更新并安装 Core 0.15.12，再到「模组 → 团队空间」检查更新。现有团队 VPS 可继续运行。
+
+### English
+
+#### Fixes
+
+- **Upload less repeated history when Codex resumes.** After a temporary WebSocket disconnect on a Native route, EMP can open a new connection for recovery and resume sending only new input afterward. HTTP fallback communicates the correct continuation state so the next turn avoids a failed resume before resending history.
+- **Get the right guidance when a subscription lacks credentials.** An old network error no longer stays on a subscription after its local shared credentials are removed. EMP directs you to sync it in Team Workspace or re-import personal credentials.
+
+#### Team Workspace 0.10.3-beta
+
+- The join and sign-in screens explain that sign-in on this device lasts seven days. When the session expires, a red dot on **Team Workspace** directs you to sign in again.
+
+Update EMP Core to 0.15.12 first, then check for updates under **Modules → Team Workspace**. Your existing team VPS can stay running.
+
+## 0.15.11 (2026-11-23)
+
+### 中文
+
+- 团队同步遇到与本机 Other 身份相同的订阅时，会复用原有账号，并清除旧版重复生成的团队账号和凭据。本机名称、模型设置、历史用量和历史路由名均会保留。同一账号多次同步也只保留一份凭据。
+- 如果团队登录有效且更新，同步会替换本地登录。个人登录仍有效且到期时间相同或更晚时，继续使用个人登录。收到共享撤销或退出时，仅清除团队所给的登录，原有个人账号条目保留，可重新导入个人登录。
+
+在出现重复账号的每台电脑上更新桌面 EMP Core，然后到「团队空间」点一次「同步」即可。
+
+### English
+
+- When team sync finds a subscription that matches a local Other identity, it now reuses the existing account and removes duplicate team accounts and credentials created by earlier versions. Your local name, model settings, usage history and historical route names are kept. Syncing the same account multiple times keeps only one credential.
+- A newer valid team login can replace an existing login. A valid personal login that remains valid at least as long is kept. When a share is revoked or you exit it, only the team-provided login is removed. Your existing personal account entry stays, and you can re-import your personal login.
+
+On each computer showing duplicates, update desktop EMP Core, open Team Workspace and click Sync once.
+
+## 0.15.10 (2026-11-24)
+
+### 中文
+
+#### 问题修复
+
+- **订阅额度可以通过系统代理刷新。** 只设置桌面系统代理时，Codex 登录、查询和重置额度、本机 Claude 登录，以及 EMP 更新包下载都沿用 EMP 的代理设置。显式代理优先，本机回环地址直连。若上游拒绝已过期的登录，额度查询会提示重新认证。
+- **在 Linux 上使用 Vertex AI。** 使用 Google Cloud 用户 ADC 登录时，续期与读取模型目录走相同的网络设置。连续刷新目录可以复用有效令牌。
+- **订阅模型的上下文设置可以正常保存。** 在 Native 或 Other 订阅中打开「管理模型」，列表读取完成后即可编辑。手动刷新会保留已填的值，刷新失败后也可以继续编辑和保存。
+
+#### Codex 兼容性
+
+- 维护范围更新为 **0.168–0.172**。选用低于 0.168 的引擎时，WebUI 会提示更新 Codex。针对 0.172.0，已用模拟服务验证支出上限错误提示、生图工具按需启动、Code Mode 子代理，以及连接器结果正文不会写入 EMP 日志。
+
+从 0.15.9 升级只需更新桌面端 EMP Core。
+
+### English
+
+#### Fixes
+
+- **Refresh subscription quotas through your system proxy.** When only a desktop proxy is configured, Codex sign-in, quota checks and resets, local Claude sign-in and EMP update downloads follow EMP’s proxy settings. Explicit proxies take precedence and loopback connections stay direct. If the upstream service rejects an expired login, quota checks prompt you to sign in again.
+- **Use Vertex AI through a proxy on Linux.** Google Cloud user ADC token renewal now follows the same network settings as the model catalog request. Repeated catalog refreshes reuse a valid token.
+- **Keep custom context limits when editing subscription models.** In Manage models for a Native or Other subscription, editing starts after the list loads. A manual refresh preserves your draft, including when the refresh fails.
+
+#### Codex compatibility
+
+- The maintenance window is now **0.168–0.172**. The WebUI suggests updating Codex when the selected runtime is older than 0.168. Targeted 0.172.0 checks with simulated services covered spending-limit errors, on-demand image tool startup, Code Mode subagents and keeping connector result bodies out of EMP logs.
+
+To upgrade from 0.15.9, update desktop EMP Core only.
+
 ## 0.15.9 (2026-11-23)
 
 ### 中文
