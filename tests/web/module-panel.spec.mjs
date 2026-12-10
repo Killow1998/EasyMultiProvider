@@ -488,9 +488,8 @@ test.describe('Team management operations', () => {
     const {request} = await gate.arrived;
     expect(request.postDataJSON()).toEqual({member:'fixture'});
     await dialog(page).getByRole('button', {name:'Back to previous dialog'}).click();
+    expect((await gate.cancelled).errorText).toMatch(/ABORTED|CANCELLED/i);
     gate.release();
-    const failure = await Promise.race([gate.cancelled, gate.finished.then(() => null)]);
-    expect(failure?.errorText).toMatch(/ABORTED|CANCELLED/i);
     expect(await page.evaluate(() => window.profileRead)).toBe('AbortError');
   });
 });
