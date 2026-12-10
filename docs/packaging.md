@@ -163,3 +163,16 @@ and the compatibility manifest. The workflow
 rejects missing or unexpected artifacts, bad checksums, and an existing tag
 that targets another commit. macOS downloads remain unsigned until Developer
 ID signing and notarization are configured.
+
+The `module-version` rule in `cargo xtask check` reads the published API2
+versions from local Git tags. It uses the highest `emp-mod-team-api2-v*` tag
+for Team and the versions in the latest Core release tag's `Cargo.toml`
+files for Decision, Gateway, and Aggregate. Each module must meet its
+published version. Reusing that version requires its crate directory to
+match the corresponding tag. Changes to shared dependencies such as
+`emp-modules` can keep the API2 versions. The rule reports a skip when the
+release tags are unavailable.
+
+API3 source changes still require a version increase against the merge
+base of the configured target. Shared Aero packaging inputs such as
+`peer.py` also require an Aero API3 version increase.

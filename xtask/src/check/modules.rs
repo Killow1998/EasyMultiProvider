@@ -1,13 +1,8 @@
 use super::*;
 use emp_updater::release::module_version;
-use quote::ToTokens as _;
-use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 const AERO_BUILD: &str = include_str!("../../../modules/aero/build.py");
-const API2_FREEZE: &str = "3cb480da2bb7d63bcbc45509f94f9a3ae3f78432";
-const PACKAGE_SOURCE: &str = "xtask/src/package.rs";
 
 pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
     let merge_target = std::env::var("EMP_MERGE_TARGET")
@@ -19,38 +14,13 @@ pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
                 .map(|branch| format!("origin/{branch}"))
         })
         .unwrap_or_else(|| "origin/main".to_owned());
-    check_since(root, API2_FREEZE, &merge_target, errors)
+    check_since(root, &merge_target, errors)
 }
 
-fn check_since(root: &Path, freeze: &str, merge_target: &str, errors: &mut Vec<String>) -> Result {
-    let mut test_scopes = None;
-    let freeze = match git(
-        root,
-        &["rev-parse", "--verify", &format!("{freeze}^{{commit}}")],
-    ) {
-        Ok(commit) => Some(commit.trim().to_owned()),
-        Err(reason) => {
-            println!(
-                "[module-version] 跳过冻结基点检查：{reason}；在 CI checkout 设置 fetch-depth 为 0"
-            );
-            None
-        }
-    };
-    if let Some(freeze) = &freeze {
-        check_at(root, freeze, true, &mut test_scopes, errors)?;
-    }
+fn check_since(root: &Path, merge_target: &str, errors: &mut Vec<String>) -> Result {
+    check_api2_release_floor(root, errors)?;
     match git(root, &["merge-base", "HEAD", merge_target]) {
-        Ok(base) => {
-            let base = base.trim();
-            check_at(root, base, false, &mut test_scopes, errors)?;
-            let predates_freeze = freeze.as_ref().is_some_and(|freeze| {
-                git(root, &["merge-base", base, freeze])
-                    .is_ok_and(|ancestor| ancestor.trim() == base)
-            });
-            if !predates_freeze {
-                check_at(root, base, true, &mut test_scopes, errors)?;
-            }
-        }
+        Ok(base) => check_at(root, base.trim(), errors)?,
         Err(reason) => println!(
             "[module-version] 跳过分叉点检查：{reason}；在 CI checkout 设置 fetch-depth 为 0"
         ),
@@ -58,13 +28,108 @@ fn check_since(root: &Path, freeze: &str, merge_target: &str, errors: &mut Vec<S
     Ok(())
 }
 
-fn check_at(
-    root: &Path,
-    base: &str,
-    api2: bool,
-    test_scopes: &mut Option<test_scope::Index>,
-    errors: &mut Vec<String>,
-) -> Result {
+fn latest_release_tag(root: &Path, prefix: &str) -> Option<String> {
+    let tags = git(root, &["tag", "--list", &format!("{prefix}*")])
+        .and_then(|tags| {
+            tags.lines()
+                .filter_map(|tag| Some((module_version(tag.strip_prefix(prefix)?)?, tag)))
+                .max()
+                .map(|(_, tag)| tag.to_owned())
+                .ok_or_else(|| format!("无 {prefix}* 发布标签"))
+        })
+        .and_then(|tag| {
+            let reference = format!("refs/tags/{tag}");
+            git(root, &["cat-file", "-e", &format!("{reference}^{{tree}}")])?;
+            Ok(reference)
+        });
+    match tags {
+        Ok(tag) => Some(tag),
+        Err(reason) => {
+            println!(
+                "[module-version] 跳过 API2 发布版本下限检查：{reason}；在 CI checkout 设置 fetch-depth 为 0"
+            );
+            None
+        }
+    }
+}
+
+fn check_api2_release_floor(root: &Path, errors: &mut Vec<String>) -> Result {
+    const TEAM_PREFIX: &str = "emp-mod-team-api2-v";
+    let core = latest_release_tag(root, "v");
+    let team = latest_release_tag(root, TEAM_PREFIX);
+    for (name, tag) in [
+        ("decision", &core),
+        ("gateway", &core),
+        ("aggregate", &core),
+        ("team", &team),
+    ] {
+        let Some(tag) = tag else {
+            continue;
+        };
+        let directory = format!("crates/emp-mod-{name}");
+        let manifest = format!("{directory}/Cargo.toml");
+        let before;
+        let published = if name == "team" {
+            tag.strip_prefix(&format!("refs/tags/{TEAM_PREFIX}"))
+        } else {
+            before = git(root, &["show", &format!("{tag}:{manifest}")])?;
+            version(&before, "version")
+        };
+        let Some((published, minimum)) =
+            published.and_then(|v| module_version(v).map(|parsed| (v, parsed)))
+        else {
+            return Err(format!(
+                "[module-version] {tag}:{manifest}: 缺少合法的已发布模组版本"
+            ));
+        };
+        let current = read(root, &manifest)?;
+        let current = version(&current, "version");
+        let Some(parsed) = current.and_then(module_version) else {
+            errors.push(format!(
+                "[module-version] {manifest}: 缺少合法的 API2 模组版本"
+            ));
+            continue;
+        };
+        if parsed < minimum {
+            errors.push(format!(
+                "[module-version] {manifest}: API2 版本 {current:?} 低于已发布版本 {published}（{tag}）"
+            ));
+        } else if parsed == minimum
+            && (!git(
+                root,
+                &[
+                    "diff",
+                    "--name-only",
+                    "--no-renames",
+                    "-z",
+                    tag,
+                    "--",
+                    &directory,
+                ],
+            )?
+            .is_empty()
+                || !git(
+                    root,
+                    &[
+                        "ls-files",
+                        "--others",
+                        "--exclude-standard",
+                        "-z",
+                        "--",
+                        &directory,
+                    ],
+                )?
+                .is_empty())
+        {
+            errors.push(format!(
+                "[module-version] {directory}: 源码与 {tag} 不同，API2 版本必须高于已发布版本 {published}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_at(root: &Path, base: &str, errors: &mut Vec<String>) -> Result {
     let mut changed = git_paths(root, &["diff", "--name-only", "--no-renames", "-z", base])?;
     let list_untracked = ["ls-files", "--others", "--exclude-standard", "-z"];
     changed.extend(git_paths(root, &list_untracked)?);
@@ -94,80 +159,15 @@ fn check_at(
         inputs.push(path);
     }
     let mut modules = BTreeMap::new();
-    if api2 && root.join("Cargo.toml").is_file() {
-        let current_inputs = cargo_inputs(root)?;
-        if test_scopes.is_none()
-            && inputs.iter().any(|path| {
-                path.ends_with(".rs") && current_inputs.values().any(|input| input.contains(path))
-            })
-        {
-            let tracked = git_paths(
-                root,
-                &[
-                    "ls-files",
-                    "--cached",
-                    "--others",
-                    "--exclude-standard",
-                    "-z",
-                ],
-            )?;
-            let (index, _) =
-                arch::check(root, &tracked.iter().map(Path::new).collect(), &mut vec![])?;
-            *test_scopes = Some(index);
-        }
-        let workspace = if inputs.iter().any(|path| path == "Cargo.toml") {
-            let (before, after) = contents("Cargo.toml")?;
-            workspace_build_inputs(&before) != workspace_build_inputs(&after)
-        } else {
-            false
-        };
-        let packaging = if inputs.iter().any(|path| path == PACKAGE_SOURCE) {
-            let (before, after) = contents(PACKAGE_SOURCE)?;
-            package_build_inputs(&before)? != package_build_inputs(&after)?
-        } else {
-            false
-        };
-        let previous = if inputs.iter().any(|path| path == "Cargo.lock") {
-            Some(cargo_inputs_at(root, base)?)
-        } else {
-            None
-        };
-        for (module, current) in current_inputs {
-            let before = previous.as_ref().and_then(|previous| previous.get(&module));
-            if let Some(source) = inputs.iter().find(|path| match path.as_str() {
-                "Cargo.toml" => workspace,
-                "Cargo.lock" => before.is_none_or(|before| current.locked != before.locked),
-                PACKAGE_SOURCE => packaging,
-                "rust-toolchain"
-                | "rust-toolchain.toml"
-                | ".cargo/config"
-                | ".cargo/config.toml" => true,
-                _ => {
-                    current.contains(path)
-                        && !test_scopes
-                            .as_ref()
-                            .is_some_and(|index| index.get(path).entire_file())
-                }
-            }) {
-                modules.insert((module, "Cargo.toml", "version"), source.clone());
-            }
-        }
-    }
     for path in inputs {
-        if let Some(file) = path.strip_prefix("modules/aero/") {
-            let file = file.split('/').next().unwrap();
-            let api3_entry = version(AERO_BUILD, "API3_ENTRY").expect("Aero API3 entry");
-            let api3_web = version(AERO_BUILD, "API3_WEB").expect("Aero API3 assets");
-            if !api2 || (file != api3_entry && file != api3_web) {
-                let entry = if api2 { "worker.py" } else { api3_entry };
-                modules
-                    .entry(("modules/aero".into(), entry, "VERSION"))
-                    .or_insert(path);
-            }
-        } else if !api2
-            && let Some((name, _)) = path
-                .strip_prefix("crates/")
-                .and_then(|path| path.split_once('/'))
+        if path.starts_with("modules/aero/") {
+            let entry = version(AERO_BUILD, "API3_ENTRY").expect("Aero API3 entry");
+            modules
+                .entry(("modules/aero".into(), entry, "VERSION"))
+                .or_insert(path);
+        } else if let Some((name, _)) = path
+            .strip_prefix("crates/")
+            .and_then(|path| path.split_once('/'))
             && name.starts_with("emp-mod-")
             && name.ends_with("-api3")
         {
@@ -198,168 +198,6 @@ fn check_at(
         }
     }
     Ok(())
-}
-
-fn package_build_inputs(source: &str) -> Result<Vec<String>> {
-    let file = syn::parse_file(source).map_err(|error| format!("{PACKAGE_SOURCE}: {error}"))?;
-    Ok(file
-        .items
-        .iter()
-        .filter(|item| {
-            matches!(item, syn::Item::Fn(function) if matches!(
-                function.sig.ident.to_string().as_str(),
-                "module_build_command" | "append_package_path_remaps"
-                | "package_path_remap_flags" | "user_home_directory" | "merge_rustflags"
-            ))
-        })
-        .map(|item| item.to_token_stream().to_string())
-        .collect())
-}
-
-#[derive(Default)]
-struct CargoInputs {
-    directories: BTreeSet<PathBuf>,
-    locked: BTreeMap<String, BTreeSet<String>>,
-}
-
-impl CargoInputs {
-    fn contains(&self, path: &str) -> bool {
-        self.directories.iter().any(|directory| {
-            Path::new(path).strip_prefix(directory).is_ok_and(|inside| {
-                !["tests", "benches", "examples"]
-                    .iter()
-                    .any(|excluded| inside.starts_with(excluded))
-            })
-        }) || (self.directories.contains(Path::new("crates/emp-storage"))
-            && matches!(
-                path,
-                "contracts/call-outcomes.sql" | "contracts/usage-owners.sql"
-            ))
-    }
-}
-
-fn workspace_build_inputs(manifest: &str) -> Vec<&str> {
-    let mut build_section = false;
-    manifest
-        .lines()
-        .map(str::trim)
-        .filter(|line| {
-            if let Some(section) = line.strip_prefix('[') {
-                build_section = section.starts_with("workspace.package")
-                    || section.starts_with("workspace.dependencies")
-                    || section.starts_with("profile.release")
-                    || section.starts_with("patch.")
-                    || section == "replace]";
-            }
-            (build_section || line.starts_with("resolver"))
-                && !line.is_empty()
-                && !line.starts_with('#')
-        })
-        .collect()
-}
-
-fn cargo_inputs_at(root: &Path, base: &str) -> Result<BTreeMap<String, CargoInputs>> {
-    let snapshot = crate::temporary_directory("emp-module-baseline-")?;
-    let archive = Command::new("git")
-        .current_dir(root)
-        .args(["archive", "--format=tar", base])
-        .output()
-        .map_err(|error| format!("git archive {base}: {error}"))?;
-    if !archive.status.success() {
-        return Err(format!(
-            "git archive {base}: {}",
-            String::from_utf8_lossy(&archive.stderr)
-        ));
-    }
-    tar::Archive::new(archive.stdout.as_slice())
-        .unpack(snapshot.path())
-        .map_err(|error| format!("extract {base}: {error}"))?;
-    cargo_inputs(snapshot.path())
-}
-
-fn cargo_inputs(root: &Path) -> Result<BTreeMap<String, CargoInputs>> {
-    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .current_dir(root)
-        .args(["metadata", "--locked", "--format-version", "1"])
-        .output()
-        .map_err(|error| format!("[module-version] cargo metadata: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "[module-version] cargo metadata: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let metadata: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("[module-version] cargo metadata JSON: {error}"))?;
-    let workspace = Path::new(metadata["workspace_root"].as_str().unwrap());
-    let packages: BTreeMap<_, _> = metadata["packages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|package| {
-            let id = package["id"].as_str().unwrap();
-            let directory = Path::new(package["manifest_path"].as_str().unwrap())
-                .parent()
-                .unwrap();
-            let local = directory.strip_prefix(workspace).ok();
-            (id, (package, local))
-        })
-        .collect();
-    let nodes: BTreeMap<_, _> = metadata["resolve"]["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|node| {
-            (
-                node["id"].as_str().unwrap(),
-                node["deps"].as_array().unwrap(),
-            )
-        })
-        .collect();
-    let identity = |id: &str| {
-        let (package, directory) = packages[id];
-        directory.map_or_else(
-            || format!("{id} {}", package["source"]),
-            |path| path.to_string_lossy().into_owned(),
-        )
-    };
-    let mut modules = BTreeMap::new();
-    for (&id, &(package, directory)) in &packages {
-        let Some(directory) = directory else {
-            continue;
-        };
-        let name = package["name"].as_str().unwrap();
-        if !name.starts_with("emp-mod-") || name.ends_with("-api3") {
-            continue;
-        }
-        let mut inputs = CargoInputs::default();
-        let mut pending = vec![id];
-        while let Some(id) = pending.pop() {
-            let key = identity(id);
-            if inputs.locked.contains_key(&key) {
-                continue;
-            }
-            if let Some(path) = packages[id].1 {
-                inputs.directories.insert(path.to_owned());
-            }
-            let dependencies = nodes[id]
-                .iter()
-                .filter(|dependency| {
-                    dependency["dep_kinds"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|kind| kind["kind"] != "dev")
-                })
-                .map(|dependency| dependency["pkg"].as_str().unwrap());
-            pending.extend(dependencies.clone());
-            inputs
-                .locked
-                .insert(key, dependencies.map(identity).collect());
-        }
-        modules.insert(directory.to_string_lossy().replace('\\', "/"), inputs);
-    }
-    Ok(modules)
 }
 
 fn without_lints(manifest: &str) -> Vec<&str> {
@@ -452,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn aero_peer_changes_require_both_package_versions() {
+    fn aero_peer_changes_require_the_api3_version() {
         let fixture = emp_test_support::fixture_dir().unwrap();
         let root = fixture.path();
         let aero = root.join("modules/aero");
@@ -468,16 +306,14 @@ mod tests {
         git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
 
         fs::write(aero.join("peer.py"), "import socket\n").unwrap();
-        write_version("worker_api3.py", "0.10.14-beta");
         let mut errors = Vec::new();
-        let baseline = git(root, &["rev-parse", "HEAD"]).unwrap();
-        check_since(root, baseline.trim(), "origin/main", &mut errors).unwrap();
+        check_since(root, "origin/main", &mut errors).unwrap();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].starts_with("[module-version] modules/aero/peer.py:"));
-        assert!(errors[0].contains("modules/aero/worker.py"));
-        write_version("worker.py", "0.10.13-beta");
+        assert!(errors[0].contains("modules/aero/worker_api3.py"));
+        write_version("worker_api3.py", "0.10.14-beta");
         errors.clear();
-        check_since(root, baseline.trim(), "origin/main", &mut errors).unwrap();
+        check_since(root, "origin/main", &mut errors).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
     }
 
@@ -500,276 +336,150 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn api2_freeze_does_not_count_a_pre_freeze_aero_version_bump() {
+    const API2_FIXTURES: [&str; 4] = [
+        "crates/emp-mod-decision",
+        "crates/emp-mod-gateway",
+        "crates/emp-mod-aggregate",
+        "crates/emp-mod-team",
+    ];
+
+    fn write_manifest(root: &Path, directory: &str, version: &str) {
+        fs::write(
+            root.join(directory).join("Cargo.toml"),
+            format!("[package]\nversion = \"{version}\"\n"),
+        )
+        .unwrap();
+    }
+
+    fn module_fixture() -> tempfile::TempDir {
         let fixture = emp_test_support::fixture_dir().unwrap();
         let root = fixture.path();
-        let aero = root.join("modules/aero");
-        fs::create_dir_all(&aero).unwrap();
-        let write = |file, contents| fs::write(aero.join(file), contents).unwrap();
-        write("worker.py", "VERSION = \"0.10.0-beta\"\n");
+        for directory in API2_FIXTURES
+            .into_iter()
+            .chain(["crates/emp-mod-gateway-api3"])
+        {
+            let source = root.join(directory).join("src");
+            fs::create_dir_all(&source).unwrap();
+            fs::write(source.join("main.rs"), "fn main() {}\n").unwrap();
+            write_manifest(root, directory, "0.10.2-beta");
+        }
+        let sdk = root.join("crates/emp-modules/src");
+        fs::create_dir_all(&sdk).unwrap();
+        fs::write(sdk.join("lib.rs"), "pub const LIMIT: usize = 1;\n").unwrap();
         git(root, &["init"]).unwrap();
         commit_fixture(root);
         git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
-
-        write("worker.py", "VERSION = \"0.10.12-beta\"\n");
-        write("worker_api3.py", "VERSION = \"0.10.13-beta\"\n");
-        for input in ["peer.py", "gateway.py", "build.py"] {
-            write(input, "original\n");
-        }
-        commit_fixture(root);
-        let freeze = git(root, &["rev-parse", "HEAD"]).unwrap();
-
-        write("worker_api3.py", "VERSION = \"0.10.14-beta\"\n");
-        let mut errors = Vec::new();
-        check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
-        assert!(errors.is_empty(), "{errors:?}");
-        for input in ["peer.py", "gateway.py", "build.py"] {
-            write(input, "modified\n");
-            check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
-            assert_eq!(errors.len(), 1, "{input}: {errors:?}");
-            assert!(errors[0].contains(&format!("modules/aero/{input}:")));
-            assert!(errors[0].contains("基线 Some(\"0.10.12-beta\")"));
-            write(input, "original\n");
-            errors.clear();
-        }
-        write("peer.py", "modified\n");
-        write("worker.py", "VERSION = \"0.10.13-beta\"\n");
-        check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
-        assert!(errors.is_empty(), "{errors:?}");
+        fixture
     }
 
-    fn api2_fixture() -> tempfile::TempDir {
-        let directory = emp_test_support::fixture_dir().unwrap();
-        let root = directory.path();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
-        )
-        .unwrap();
-        let mut lock = String::from("version = 4\n");
-        for (name, dependencies, source, contents) in [
-            (
-                "emp-domain",
-                &[][..],
-                "lib.rs",
-                "mod usage; pub use usage::*;",
-            ),
-            (
-                "emp-files",
-                &[][..],
-                "lib.rs",
-                "#[cfg(windows)] mod private_windows;",
-            ),
-            (
-                "emp-state",
-                &["emp-domain", "emp-files"],
-                "lib.rs",
-                "pub use emp_domain::*;",
-            ),
-            (
-                "emp-mod-team",
-                &["emp-state"],
-                "main.rs",
-                "fn main() { assert!(emp_state::LIMIT > 0); }",
-            ),
-        ] {
-            let package = root.join("crates").join(name);
-            fs::create_dir_all(package.join("src")).unwrap();
-            fs::write(package.join("src").join(source), contents).unwrap();
-            let mut manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.10.2-beta\"\n");
-            lock.push_str(&format!(
-                "\n[[package]]\nname = \"{name}\"\nversion = \"0.10.2-beta\"\n"
-            ));
-            if !dependencies.is_empty() {
-                manifest.push_str("[dependencies]\n");
-                lock.push_str("dependencies = [\n");
-                for dependency in dependencies {
-                    manifest.push_str(&format!(
-                        "{dependency} = {{ path = \"../{dependency}\" }}\n"
-                    ));
-                    lock.push_str(&format!(" \"{dependency}\",\n"));
-                }
-                lock.push_str("]\n");
-            }
-            fs::write(package.join("Cargo.toml"), manifest).unwrap();
+    fn tagged_module_fixture() -> tempfile::TempDir {
+        let fixture = module_fixture();
+        let root = fixture.path();
+        git(root, &["tag", "v0.15.9"]).unwrap();
+        git(root, &["tag", "emp-mod-team-api2-v0.10.2-beta"]).unwrap();
+        for directory in &API2_FIXTURES[..3] {
+            write_manifest(root, directory, "0.10.10-beta");
         }
-        fs::write(root.join("Cargo.lock"), lock).unwrap();
-        fs::write(
-            root.join("crates/emp-domain/src/usage.rs"),
-            "pub const LIMIT: usize = 512;\n",
-        )
-        .unwrap();
-        let windows = root.join("crates/emp-files/src/private_windows");
-        fs::create_dir(&windows).unwrap();
-        fs::write(
-            windows.with_extension("rs"),
-            "#[cfg(test)]\n#[path = \"private_windows/tests.rs\"]\nmod tests;",
-        )
-        .unwrap();
-        fs::write(
-            windows.join("tests.rs"),
-            "#[test] fn run() { assert_eq!(1, 1); }",
-        )
-        .unwrap();
-        git(root, &["init"]).unwrap();
         commit_fixture(root);
+        git(root, &["tag", "v0.15.10"]).unwrap();
+        write_manifest(root, "crates/emp-mod-team", "0.10.10-beta");
+        commit_fixture(root);
+        git(root, &["tag", "emp-mod-team-api2-v0.10.10-beta"]).unwrap();
         git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
-        directory
+        fixture
     }
 
     #[test]
-    fn api2_freeze_requires_team_version_for_transitive_usage_constant() {
-        let directory = api2_fixture();
-        let root = directory.path();
-        let freeze = git(root, &["rev-parse", "HEAD"]).unwrap();
-        let usage = root.join("crates/emp-domain/src/usage.rs");
-        fs::write(usage, "pub const LIMIT: usize = 1024;\n").unwrap();
+    fn api2_shared_sdk_changes_do_not_require_a_bump() {
+        let fixture = tagged_module_fixture();
+        let root = fixture.path();
+        fs::write(
+            root.join("crates/emp-modules/src/lib.rs"),
+            "pub const LIMIT: usize = 2;\n",
+        )
+        .unwrap();
         let mut errors = Vec::new();
-        check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("crates/emp-domain/src/usage.rs"));
-        assert!(errors[0].contains("crates/emp-mod-team/Cargo.toml"));
-    }
-
-    #[test]
-    fn api2_freeze_checks_packaging_arguments_and_hello_version_environment() {
-        let directory = api2_fixture();
-        let root = directory.path();
-        let package = root.join(PACKAGE_SOURCE);
-        fs::create_dir_all(package.parent().unwrap()).unwrap();
-        let original = read(&crate::project_root(), PACKAGE_SOURCE).unwrap();
-        fs::write(&package, &original).unwrap();
-        commit_fixture(root);
-        let freeze = git(root, &["rev-parse", "HEAD"]).unwrap();
-        let freeze = freeze.trim();
-        let assert_rejected = |previous: &str| {
-            git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
-            for (before, after) in [
-                (
-                    r#"command.env_remove("EMP_LEGACY_CORE_VERSION")"#,
-                    r#"command.env("EMP_LEGACY_CORE_VERSION", VERSION)"#,
-                ),
-                (
-                    r#".args(["build", "--locked", "--release", "--bins"])"#,
-                    r#".args(["build", "--locked", "--bins"])"#,
-                ),
-            ] {
-                let source = original.replacen(before, after, 1);
-                assert_ne!(source, original);
-                fs::write(&package, source).unwrap();
-                let mut errors = Vec::new();
-                check_since(root, freeze, "origin/main", &mut errors).unwrap();
-                assert_eq!(errors.len(), 1, "{errors:?}");
-                assert!(errors[0].contains(PACKAGE_SOURCE));
-                assert!(errors[0].contains("crates/emp-mod-team/Cargo.toml"));
-                assert!(errors[0].contains(&format!("基线 Some(\"{previous}\")")));
-            }
-            fs::write(&package, &original).unwrap();
-        };
-        assert_rejected("0.10.2-beta");
-        let team = root.join("crates/emp-mod-team/Cargo.toml");
-        let team_manifest = fs::read_to_string(&team).unwrap();
-        fs::write(team, team_manifest.replace("0.10.2-beta", "0.10.3-beta")).unwrap();
-        let lock = root.join("Cargo.lock");
-        let contents = fs::read_to_string(&lock).unwrap().replace(
-            "name = \"emp-mod-team\"\nversion = \"0.10.2-beta\"",
-            "name = \"emp-mod-team\"\nversion = \"0.10.3-beta\"",
-        );
-        fs::write(lock, contents).unwrap();
-        commit_fixture(root);
-        assert_rejected("0.10.3-beta");
-    }
-
-    #[test]
-    fn api2_freeze_ignores_a_file_included_only_by_cfg_test() {
-        let directory = api2_fixture();
-        let root = directory.path();
-        let test = root.join("crates/emp-files/src/private_windows/tests.rs");
-        let freeze = git(root, &["rev-parse", "HEAD"]).unwrap();
-        fs::write(test, "#[test] fn run() { assert_eq!(2, 2); }").unwrap();
-        let mut errors = Vec::new();
-        check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
+        check_since(root, "origin/main", &mut errors).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
-    fn api2_version_must_increase_again_after_a_post_freeze_release() {
-        let directory = emp_test_support::fixture_dir().unwrap();
-        let root = directory.path();
-        let aero = root.join("modules/aero");
-        fs::create_dir_all(&aero).unwrap();
-        fs::write(aero.join("worker.py"), "VERSION = \"0.10.12-beta\"\n").unwrap();
-        fs::write(aero.join("worker_api3.py"), "VERSION = \"0.10.13-beta\"\n").unwrap();
-        fs::write(aero.join("peer.py"), "import io\n").unwrap();
-        git(root, &["init"]).unwrap();
-        commit_fixture(root);
-        let freeze = git(root, &["rev-parse", "HEAD"]).unwrap();
-        fs::write(aero.join("worker.py"), "VERSION = \"0.10.13-beta\"\n").unwrap();
-        fs::write(aero.join("worker_api3.py"), "VERSION = \"0.10.14-beta\"\n").unwrap();
-        fs::write(aero.join("peer.py"), "import socket\n").unwrap();
-        commit_fixture(root);
-        git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
-
-        fs::write(aero.join("worker_api3.py"), "VERSION = \"0.10.15-beta\"\n").unwrap();
-        fs::write(aero.join("peer.py"), "import json\n").unwrap();
+    fn api2_rejects_versions_below_the_latest_release() {
+        let fixture = tagged_module_fixture();
+        let root = fixture.path();
+        for directory in API2_FIXTURES {
+            write_manifest(root, directory, "0.10.9-beta");
+        }
         let mut errors = Vec::new();
-        check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("modules/aero/peer.py"));
-        assert!(errors[0].contains("基线 Some(\"0.10.13-beta\")"));
+        check_since(root, "origin/main", &mut errors).unwrap();
+        assert_eq!(errors.len(), API2_FIXTURES.len(), "{errors:?}");
+        for directory in API2_FIXTURES {
+            assert!(
+                errors.iter().any(|error| error.contains(directory)
+                    && error.contains("低于已发布版本 0.10.10-beta")),
+                "{errors:?}"
+            );
+        }
     }
 
     #[test]
-    fn api2_version_must_increase_against_the_merge_target_branch() {
-        let directory = emp_test_support::fixture_dir().unwrap();
-        let root = directory.path();
-        let aero = root.join("modules/aero");
-        fs::create_dir_all(&aero).unwrap();
-        fs::write(aero.join("worker.py"), "VERSION = \"0.10.11-beta\"\n").unwrap();
-        fs::write(aero.join("worker_api3.py"), "VERSION = \"0.10.12-beta\"\n").unwrap();
-        fs::write(aero.join("peer.py"), "import os\n").unwrap();
-        git(root, &["init"]).unwrap();
-        commit_fixture(root);
-        git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
-        fs::write(aero.join("worker.py"), "VERSION = \"0.10.12-beta\"\n").unwrap();
-        fs::write(aero.join("worker_api3.py"), "VERSION = \"0.10.13-beta\"\n").unwrap();
-        fs::write(aero.join("peer.py"), "import io\n").unwrap();
-        commit_fixture(root);
-        let freeze = git(root, &["rev-parse", "HEAD"]).unwrap();
-        fs::write(aero.join("worker.py"), "VERSION = \"0.10.13-beta\"\n").unwrap();
-        fs::write(aero.join("worker_api3.py"), "VERSION = \"0.10.14-beta\"\n").unwrap();
-        fs::write(aero.join("peer.py"), "import socket\n").unwrap();
-        commit_fixture(root);
-        git(root, &["update-ref", "refs/heads/structure", "HEAD"]).unwrap();
-
-        fs::write(aero.join("worker_api3.py"), "VERSION = \"0.10.15-beta\"\n").unwrap();
-        fs::write(aero.join("peer.py"), "import json\n").unwrap();
+    fn api2_equal_versions_require_matching_source() {
+        let fixture = tagged_module_fixture();
+        let root = fixture.path();
         let mut errors = Vec::new();
-        check_since(root, freeze.trim(), "structure", &mut errors).unwrap();
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("modules/aero/peer.py"));
-        assert!(errors[0].contains("基线 Some(\"0.10.13-beta\")"));
+        check_since(root, "origin/main", &mut errors).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let gateway = "crates/emp-mod-gateway";
+        let team = "crates/emp-mod-team";
+        fs::write(
+            root.join(gateway).join("src/main.rs"),
+            "fn main() { run(); }\n",
+        )
+        .unwrap();
+        fs::write(root.join(team).join("src/new.rs"), "pub fn run() {}\n").unwrap();
+        check_since(root, "origin/main", &mut errors).unwrap();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        for directory in [gateway, team] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains(directory) && error.contains("源码与")),
+                "{errors:?}"
+            );
+            write_manifest(root, directory, "0.10.11-beta");
+        }
+        errors.clear();
+        check_since(root, "origin/main", &mut errors).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
-    fn api2_freeze_checks_aero_without_origin_main() {
-        let directory = emp_test_support::fixture_dir().unwrap();
-        let root = directory.path();
-        let aero = root.join("modules/aero");
-        fs::create_dir_all(&aero).unwrap();
-        fs::write(aero.join("worker.py"), "VERSION = \"0.10.12-beta\"\n").unwrap();
-        fs::write(aero.join("peer.py"), "import io\n").unwrap();
-        git(root, &["init"]).unwrap();
-        commit_fixture(root);
-        let freeze = git(root, &["rev-parse", "HEAD"]).unwrap();
-
-        fs::write(aero.join("peer.py"), "import socket\n").unwrap();
+    fn api2_skips_the_release_floor_without_tags() {
+        let fixture = module_fixture();
+        let root = fixture.path();
+        write_manifest(root, "crates/emp-mod-gateway", "0.10.1-beta");
         let mut errors = Vec::new();
-        check_since(root, freeze.trim(), "origin/main", &mut errors).unwrap();
+        check_since(root, "origin/main", &mut errors).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn api3_source_changes_still_require_a_bump() {
+        let fixture = module_fixture();
+        let root = fixture.path();
+        let gateway = "crates/emp-mod-gateway-api3";
+        let source = format!("{gateway}/src/main.rs");
+        fs::write(root.join(&source), "fn main() { run(); }\n").unwrap();
+        let mut errors = Vec::new();
+        check_since(root, "origin/main", &mut errors).unwrap();
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("modules/aero/peer.py"));
-        assert!(errors[0].contains("modules/aero/worker.py"));
+        assert!(errors[0].contains(&source));
+        assert!(errors[0].contains("改源码必须同时升版本"));
+        write_manifest(root, gateway, "0.10.3-beta");
+        errors.clear();
+        check_since(root, "origin/main", &mut errors).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
