@@ -1,6 +1,6 @@
 [package]
 name = "emp-mod-gateway"
-version = "0.10.8-beta"
+version = "0.10.9-beta"
 edition.workspace = true
 license.workspace = true
 publish = false
