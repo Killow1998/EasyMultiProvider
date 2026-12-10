@@ -189,7 +189,7 @@ struct Relay {
 
 impl V2Handle {
     fn aero(&self, state: &ServerState, config: &Value) -> Result<Relay, String> {
-        let worker = self.worker().expect("Aero worker").clone();
+        let worker = &self.worker;
         let mut endpoint = worker.aero.lock().map_err(|_| "module_unavailable")?;
         let mut profiles = BTreeMap::new();
         for profile in config["aero_profiles"].as_array().into_iter().flatten() {

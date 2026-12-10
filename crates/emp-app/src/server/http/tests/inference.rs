@@ -242,6 +242,12 @@ pub(super) fn fixture(base: &str) -> Fixture {
     Fixture::with_directory(fixture_directory(base))
 }
 
+pub(super) fn decision_fixture(base: &str) -> Fixture {
+    let directory = fixture_directory(base);
+    crate::tests::install_legacy_planners(directory.path(), &["decision"]);
+    Fixture::with_directory(directory)
+}
+
 pub(super) fn fixture_directory(base: &str) -> tempfile::TempDir {
     let directory = emp_test_support::fixture_dir().unwrap();
     let root = directory.path();
@@ -482,7 +488,13 @@ fn inference_buffered_routes_preserve_wire_bytes_and_headers() {
                 upstream_reply(socket, 200, "application/json", raw.len(), extra);
                 socket.write_all(raw).unwrap();
             });
-            fixture(&upstream.base_url()).run_wire(async |fixture, address| {
+            let is_decision = matches!(path, "/v1/decisions" | "/v1/systemone");
+            let fixture = if is_decision {
+                decision_fixture(&upstream.base_url())
+            } else {
+                fixture(&upstream.base_url())
+            };
+            fixture.run_wire(async |fixture, address| {
                 let session = fixture.session();
                 let mut headers = vec![session.as_str(), "Authorization: Bearer fixture-caller"];
                 if path.contains("/images/") {
@@ -507,7 +519,7 @@ fn inference_buffered_routes_preserve_wire_bytes_and_headers() {
                         ["image-fixture"]
                     );
                 }
-                if matches!(path, "/v1/decisions" | "/v1/systemone") {
+                if is_decision {
                     assert_eq!(head.headers["retry-after"], ["7"]);
                 }
             });
@@ -518,7 +530,7 @@ fn inference_buffered_routes_preserve_wire_bytes_and_headers() {
 
 #[test]
 fn inference_gate_and_body_errors_match_before_upstream_dispatch() {
-    Fixture::new().run_wire(async |fixture, address| {
+    Fixture::with_legacy_planners(&["decision"]).run_wire(async |fixture, address| {
         for path in [
             "/v1/responses",
             "/v1/responses/compact",
@@ -625,7 +637,7 @@ fn inference_projects_upstream_4xx_5xx_and_connection_failure() {
                 1,
                 vec![raw.to_vec()],
             );
-            fixture(&upstream.base_url()).run_wire(async |fixture, address| {
+            decision_fixture(&upstream.base_url()).run_wire(async |fixture, address| {
                 let wire = json_request(
                     address.port(),
                     "/v1/decisions",
@@ -641,7 +653,7 @@ fn inference_projects_upstream_4xx_5xx_and_connection_failure() {
     let listener = TcpListener::bind(LOOPBACK).unwrap();
     let unavailable = listener.local_addr().unwrap();
     drop(listener);
-    fixture(&format!("http://{unavailable}/v1")).run_wire(async |fixture, address| {
+    decision_fixture(&format!("http://{unavailable}/v1")).run_wire(async |fixture, address| {
         let wire = json_request(
             fixture.port(),
             "/v1/decisions",

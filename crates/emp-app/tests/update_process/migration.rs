@@ -494,6 +494,15 @@ fn finish_update(
 
 #[test]
 fn migration_cancels_an_incomplete_http_body_during_core_update() {
+    cancel_held_migration_during_core_update(true);
+}
+
+#[test]
+fn migration_cancels_an_incomplete_release_list_during_core_update() {
+    cancel_held_migration_during_core_update(false);
+}
+
+fn cancel_held_migration_during_core_update(hold_package: bool) {
     let (fixture, _) = seed(empty_workspace(), false);
     let gateway = package(&fixture.workspace.root, "gateway", "3.1.0", false);
     let release = ModuleRelease::start(std::slice::from_ref(&gateway));
@@ -502,27 +511,33 @@ fn migration_cancels_an_incomplete_http_body_during_core_update() {
         &candidate_version(),
         core_package(&fixture.workspace.root, &restarted),
     );
-    let held = release.hold_module_download(&gateway);
+    let held = if hold_package {
+        release.hold_module_download(&gateway)
+    } else {
+        release.hold_release_list()
+    };
     let old = start_updatable(&fixture, &release, false);
     let deadline = deadline();
     let mut held = held.recv_timeout(deadline.remaining()).unwrap();
-    eventually(
-        &deadline,
-        "background downloader wrote the incomplete body",
-        || {
-            fs::read_dir(&fixture.modules)
-                .ok()?
-                .filter_map(Result::ok)
-                .any(|entry| {
-                    entry
-                        .path()
-                        .join("module")
-                        .metadata()
-                        .is_ok_and(|file| file.len() > 0)
-                })
-                .then_some(())
-        },
-    );
+    if hold_package {
+        eventually(
+            &deadline,
+            "background downloader wrote the incomplete body",
+            || {
+                fs::read_dir(&fixture.modules)
+                    .ok()?
+                    .filter_map(Result::ok)
+                    .any(|entry| {
+                        entry
+                            .path()
+                            .join("module")
+                            .metadata()
+                            .is_ok_and(|file| file.len() > 0)
+                    })
+                    .then_some(())
+            },
+        );
+    }
     start_update(&old, &deadline);
     assert!(
         held.disconnected(&deadline)
@@ -547,7 +562,7 @@ fn migration_during_core_preflight(fail_ready: bool) {
         &candidate_version(),
         core_package(&fixture.workspace.root, &restarted),
     );
-    let core_hold = release.hold_download(core_path);
+    let core_hold = release.hold_response(core_path);
     let gateway_hold = release.hold_module_download(&gateway);
     let old = start_updatable(&fixture, &release, fail_ready);
     let deadline = deadline();

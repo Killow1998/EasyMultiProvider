@@ -22,7 +22,10 @@ fn with_server(server: ServerHandle, exercise: impl AsyncFnOnce(&ServerHandle, S
 #[test]
 fn catalog_reads_preserve_visibility_etag_and_auth() {
     let upstream = CatalogUpstream::start(200);
-    let (_directory, server) = catalog_server(&upstream);
+    let directory = emp_test_support::fixture_dir().unwrap();
+    #[cfg(unix)]
+    crate::tests::install_legacy_planners(directory.path(), &["gateway"]);
+    let (_directory, server) = catalog_server_in(directory, &upstream);
     with_server(server, async |server, endpoint| {
         let port = endpoint.port();
         let session = session_header(server);
@@ -173,6 +176,7 @@ fn catalog_reads_preserve_visibility_etag_and_auth() {
             &["Host: outside.invalid", &bearer],
             b"",
         );
+        #[cfg(unix)]
         assert_eq!(assert_wire(endpoint, &gateway, false, 200).await, reply);
         server
             .state

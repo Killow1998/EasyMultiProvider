@@ -260,12 +260,16 @@ impl Asset {
         }
     }
 
-    fn metadata(&self, base: &str, tag: &str) -> Value {
-        let name = self.release_name();
-        let digest = match self.fault {
+    fn digest(&self) -> String {
+        match self.fault {
             Fault::Digest => "0".repeat(64),
             _ => format!("{:x}", Sha256::digest(self.bytes())),
-        };
+        }
+    }
+
+    fn metadata(&self, base: &str, tag: &str) -> Value {
+        let name = self.release_name();
+        let digest = self.digest();
         json!({"name":name, "size":self.bytes().len(), "digest":format!("sha256:{digest}"),
             "browser_download_url":format!("{base}/releases/download/{tag}/{name}")})
     }
@@ -295,7 +299,7 @@ fn compatibility(tag: &str, assets: &[Asset]) -> Option<Vec<u8>> {
             "host_api":{"major":3,"min_minor":u16::from(matches!(asset.fault, Fault::RequiresNewerHost))},
             "capabilities":capabilities,"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
             "name":asset.release_name(),"size":asset.bytes().len(),
-            "sha256":format!("{:x}",Sha256::digest(asset.bytes()))})
+            "sha256":asset.digest()})
     }).collect();
     (!assets.is_empty()).then(|| {
         serde_json::to_vec(&json!({
@@ -309,7 +313,7 @@ struct Releases {
     entries: BTreeMap<String, Vec<Asset>>,
     downloads: Vec<String>,
     core: Option<CoreRelease>,
-    holds: BTreeMap<String, mpsc::Sender<HeldDownload>>,
+    holds: BTreeMap<String, mpsc::Sender<HeldResponse>>,
 }
 
 struct CoreRelease {
@@ -322,18 +326,24 @@ struct CoreRelease {
 
 #[allow(
     dead_code,
-    reason = "Only the update_process target controls held downloads"
+    reason = "Integration test targets use different subsets of held responses"
 )]
-pub struct HeldDownload {
+pub struct HeldResponse {
     stream: DeadlineIo<TcpStream>,
     remaining: Vec<u8>,
 }
 
 #[allow(
     dead_code,
-    reason = "Only the update_process target controls held downloads"
+    reason = "Integration test targets use different subsets of held responses"
 )]
-impl HeldDownload {
+impl HeldResponse {
+    pub fn await_migration(arrival: mpsc::Receiver<Self>) -> Self {
+        arrival
+            .recv_timeout(io_timeout().duration())
+            .expect("background migration requested the release list")
+    }
+
     pub fn resume(mut self) {
         self.stream.write_all(&self.remaining).unwrap();
     }
@@ -349,18 +359,11 @@ pub struct ModuleRelease {
     state: Arc<Mutex<Releases>>,
     stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
-    manual_changes: bool,
 }
 
 impl ModuleRelease {
     pub fn start(modules: &[BuiltModule]) -> Self {
         Self::start_intercept(modules, |_| None)
-    }
-
-    pub fn manual(modules: &[BuiltModule]) -> Self {
-        let mut release = Self::start(modules);
-        release.manual_changes = true;
-        release
     }
 
     pub fn start_intercept(
@@ -498,7 +501,7 @@ impl ModuleRelease {
                 if let Some(hold) = hold {
                     let split = body.len() / 2;
                     stream.write_all(&body[..split]).unwrap();
-                    let _ = hold.send(HeldDownload {
+                    let _ = hold.send(HeldResponse {
                         stream,
                         remaining: body[split..].to_vec(),
                     });
@@ -512,7 +515,6 @@ impl ModuleRelease {
             state,
             stopping,
             worker: Some(worker),
-            manual_changes: false,
         }
     }
 
@@ -551,11 +553,11 @@ impl ModuleRelease {
         path
     }
 
-    #[allow(
-        dead_code,
-        reason = "Only the update_process target controls held downloads"
-    )]
-    pub fn hold_download(&self, path: String) -> mpsc::Receiver<HeldDownload> {
+    pub fn hold_release_list(&self) -> mpsc::Receiver<HeldResponse> {
+        self.hold_response("/releases?per_page=100".into())
+    }
+
+    pub fn hold_response(&self, path: String) -> mpsc::Receiver<HeldResponse> {
         let (sender, receiver) = mpsc::channel();
         assert!(
             self.state
@@ -570,10 +572,10 @@ impl ModuleRelease {
 
     #[allow(
         dead_code,
-        reason = "Only the update_process target controls held downloads"
+        reason = "Integration test targets use different subsets of held responses"
     )]
-    pub fn hold_module_download(&self, module: &BuiltModule) -> mpsc::Receiver<HeldDownload> {
-        self.hold_download(format!(
+    pub fn hold_module_download(&self, module: &BuiltModule) -> mpsc::Receiver<HeldResponse> {
+        self.hold_response(format!(
             "/releases/download/{}/{}",
             module.tag(),
             api3_asset(&module.id, std::env::consts::OS, std::env::consts::ARCH)
@@ -612,9 +614,6 @@ impl ModuleRelease {
             "EMP_UPDATE_TEST_API_URL",
             format!("{base}/releases?per_page=100"),
         );
-        if self.manual_changes {
-            command.env("EMP_TEST_MANUAL_MODULE_CHANGES", "1");
-        }
     }
 
     pub fn finish(mut self) -> thread::Result<()> {

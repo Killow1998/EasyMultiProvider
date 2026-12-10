@@ -293,33 +293,10 @@ impl LegacyRuntime {
     }
 }
 
-type TestModuleHandler = fn(Command) -> Result<Value, &'static str>;
-
-#[cfg(test)]
-fn test_module_handler(module: Module) -> Option<TestModuleHandler> {
-    match module {
-        Module::Decision => Some(emp_mod_decision::handle),
-        Module::Gateway => Some(emp_mod_gateway::handle),
-        Module::Aggregate => Some(emp_mod_aggregate::handle),
-        Module::Team | Module::Aero => None,
-    }
-}
-
-#[cfg(not(test))]
-fn test_module_handler(_: Module) -> Option<TestModuleHandler> {
-    None
-}
-
 #[derive(Clone)]
-pub(crate) struct V2Handle(V2Instance);
-
-#[derive(Clone)]
-enum V2Instance {
-    Worker {
-        worker: Arc<ActiveWorker>,
-        _lease: Arc<GenerationLease>,
-    },
-    Fixture(TestModuleHandler),
+pub(crate) struct V2Handle {
+    pub(super) worker: Arc<ActiveWorker>,
+    _lease: Arc<GenerationLease>,
 }
 
 #[derive(Clone)]
@@ -338,17 +315,10 @@ impl V2Ref {
 impl V2Handle {
     fn admit(worker: Arc<ActiveWorker>) -> Option<Self> {
         let lease = worker.admission.acquire()?;
-        Some(Self(V2Instance::Worker {
+        Some(Self {
             worker,
             _lease: lease,
-        }))
-    }
-
-    pub(super) fn worker(&self) -> Option<&Arc<ActiveWorker>> {
-        match &self.0 {
-            V2Instance::Worker { worker, .. } => Some(worker),
-            V2Instance::Fixture(_) => None,
-        }
+        })
     }
 
     pub(in crate::modules) fn plan_gateway<T: DeserializeOwned>(
@@ -385,16 +355,14 @@ impl V2Handle {
         let Some(deadline) = deadline else {
             return self.call_typed(command);
         };
-        let worker = self.clone();
+        let handle = self.clone();
         runtime.block_on(async move {
             if std::time::Instant::now() >= deadline {
                 return Err("module_timeout".into());
             }
-            let call = tokio::task::spawn_blocking(move || match worker.0 {
-                V2Instance::Worker { worker, _lease } => {
-                    worker.call_until(&command, Some(deadline))
-                }
-                V2Instance::Fixture(run) => run(command).map_err(str::to_owned),
+            let call = tokio::task::spawn_blocking(move || {
+                let Self { worker, _lease } = handle;
+                worker.call_until(&command, Some(deadline))
             });
             let reply = tokio::time::timeout_at(deadline.into(), call)
                 .await
@@ -405,10 +373,7 @@ impl V2Handle {
     }
 
     pub(super) fn call_typed<T: DeserializeOwned>(&self, command: Command) -> Result<T, String> {
-        let reply = match &self.0 {
-            V2Instance::Worker { worker, .. } => worker.call(&command),
-            V2Instance::Fixture(run) => run(command).map_err(str::to_owned),
-        }?;
+        let reply = self.worker.call(&command)?;
         serde_json::from_value(reply).map_err(|_| "invalid_module_reply".into())
     }
 }
@@ -420,14 +385,11 @@ impl Modules {
 
     pub(in crate::modules) fn v2_in(
         &self,
-        module: Module,
+        _: Module,
         slot: crate::modules::registry::Selection,
     ) -> Option<V2Handle> {
         match slot.runtime {
             Some(Runtime::V2(worker)) => V2Handle::admit(worker),
-            None if slot.error.is_none() && self.registry_error().is_none() => {
-                Some(V2Handle(V2Instance::Fixture(test_module_handler(module)?)))
-            }
             _ => None,
         }
     }

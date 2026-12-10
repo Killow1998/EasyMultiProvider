@@ -1,4 +1,4 @@
-use super::auto_review_contract::{make_review_server, write_owned_subscription_catalog};
+use super::auto_review_contract::{make_review_server_in, write_owned_subscription_catalog};
 use crate::services::{
     request_outcome::RequestGuard,
     request_preparation::{RequestOperation, prepare_request},
@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 #[test]
 fn subscription_balance_keeps_affinity_and_follows_actual_account_after_native_login_changes() {
     let endpoint = "http://127.0.0.1:9/v1";
-    let (_directory, server, config) = make_review_server(
+    let directory = emp_test_support::fixture_dir().unwrap();
+    super::install_legacy_planners(directory.path(), &["aggregate"]);
+    let (_directory, server, config) = make_review_server_in(
+        directory,
         endpoint,
         &[
             json!({"id":"a","prefix":"a","enabled":true}),

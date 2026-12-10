@@ -860,7 +860,6 @@ dependencies = [
  "emp-domain",
  "emp-files",
  "emp-mod-aggregate",
- "emp-mod-decision",
  "emp-mod-gateway",
  "emp-mod-team-api3",
  "emp-modules",

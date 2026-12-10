@@ -164,7 +164,10 @@ impl Drop for CatalogUpstream {
     }
 }
 pub(super) fn catalog_server(upstream: &CatalogUpstream) -> (TempDir, ServerHandle) {
-    let directory = emp_test_support::fixture_dir().expect("temp dir");
+    catalog_server_in(emp_test_support::fixture_dir().expect("temp dir"), upstream)
+}
+
+fn catalog_server_in(directory: TempDir, upstream: &CatalogUpstream) -> (TempDir, ServerHandle) {
     let root = canonical_root(&directory);
     let config_path = root.join("config.json");
     let native_path = root.join("codex").join("models_cache.json");

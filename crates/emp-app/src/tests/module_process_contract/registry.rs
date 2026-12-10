@@ -23,6 +23,104 @@ use std::{io::Write, path::Path, sync::Mutex, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
+pub(crate) fn install_legacy_planners(root: &Path, ids: &[&str]) {
+    use std::fs;
+    let installs = root.join("state/modules/modules.json");
+    let mut records = match fs::read(&installs) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => panic!("{installs:?}: {error}"),
+    };
+    let executable = std::env::current_exe().unwrap();
+    let executable = shlex::try_quote(executable.to_str().unwrap()).unwrap();
+    let mode = super::CHILD_MODE;
+    for &id in ids {
+        let module = emp_modules::Module::ALL
+            .into_iter()
+            .find(|module| module.id() == id)
+            .unwrap();
+        let handler = format!(
+            "{mode}=legacy-{id} exec {executable} --exact tests::module_process_contract::module_fixture --nocapture 3>&1 1>&2"
+        );
+        let digest = install_worker_fixture(root, module, "export default {}", &handler);
+        records[id] = json!({"enabled":true,"versions":{},
+            "artifact":{"digest":digest,"version":module.version()}});
+    }
+    fs::write(installs, records.to_string()).unwrap();
+}
+
+fn decision_fixture(command: emp_modules::Command) -> Result<Value, &'static str> {
+    use emp_modules::{
+        Command,
+        decision_plan::{
+            ModelChoice, ModelInput, PlanError, Protocol, ProtocolPreference, ServiceAccess,
+        },
+        legacy_v2::decision::Request,
+    };
+    Ok(match command {
+        Command::Decision {
+            request:
+                Request::Plan {
+                    default_service,
+                    override_service,
+                    model,
+                    context,
+                },
+        } => {
+            let Some(service) = override_service.or(default_service) else {
+                return Ok(json!({"Err":PlanError::ProviderRequired}));
+            };
+            let ServiceAccess::ApiKey {
+                protocol,
+                default_model,
+                ..
+            } = service.access
+            else {
+                return Ok(json!({"Err":PlanError::ApiServiceRequired}));
+            };
+            let protocol = match protocol {
+                ProtocolPreference::Explicit(protocol) => protocol,
+                _ => Protocol::OpenRouter,
+            };
+            let model = match (model, default_model) {
+                (ModelInput::Explicit, _) => ModelChoice::Explicit,
+                (ModelInput::Omitted, Some(model)) => ModelChoice::Default(model),
+                _ => return Ok(json!({"Err":PlanError::ModelRequired})),
+            };
+            json!({"Ok":{"provider":service.id,"protocol":protocol,"model":model,"headers":context}})
+        }
+        Command::Decision {
+            request: Request::Discover { protocol, .. },
+        } => {
+            json!({"check_key":false,"filter_decisions":protocol == Protocol::OpenRouter})
+        }
+        _ => return Err("invalid_module_command"),
+    })
+}
+
+pub(super) fn legacy_planner(id: &str, mut output: impl Write) {
+    use emp_modules::legacy_v2::Reply;
+    use std::io::{self, BufRead};
+    let handle = match id {
+        "gateway" => emp_mod_gateway::handle,
+        "aggregate" => emp_mod_aggregate::handle,
+        "decision" => decision_fixture,
+        _ => panic!("unexpected legacy planner: {id}"),
+    };
+    for line in io::stdin().lock().lines() {
+        let command = serde_json::from_str(&line.unwrap()).unwrap();
+        let result = handle(command);
+        let reply = match result {
+            Ok(value) => Reply { value, error: None },
+            Err(error) => Reply {
+                value: Value::Null,
+                error: Some(error.into()),
+            },
+        };
+        writeln!(output, "{}", json!(reply)).unwrap();
+    }
+}
+
 const AERO_MODULE: emp_modules::Module = emp_modules::Module::Aero;
 pub(super) fn install_api2_aero_fixture(root: &Path) {
     install_worker_fixture(
@@ -121,7 +219,9 @@ fn official_candidates_require_lifecycle_v1_in_probe() {
 
 #[test]
 fn decision_exit_before_enqueue_returns_module_stopped() {
-    with_registry_server(async |server, root| {
+    let dir = fixture_dir().unwrap();
+    crate::tests::install_legacy_planners(dir.path(), &["gateway"]);
+    with_runtime_fixture(dir, async |server, root| {
         let (process, manifest) = start(root, "decision", json!([{"type":"decision_plan"}])).await;
         let state = &server.state;
         let address = server.local_addr();
@@ -160,7 +260,9 @@ fn decision_exit_before_enqueue_returns_module_stopped() {
 
 #[test]
 fn module_routes_match_literal_paths_and_authorize_before_handoff() {
-    with_registry_server(check_routes);
+    let dir = fixture_dir().unwrap();
+    crate::tests::install_legacy_planners(dir.path(), &["gateway"]);
+    with_runtime_fixture(dir, check_routes);
 }
 
 #[test]
@@ -205,6 +307,7 @@ fn half_closed_requests_receive_complete_module_route_errors() {
 fn v3_slots_close_legacy_urls_policies_and_writers() {
     let dir = fixture_dir().unwrap();
     seed_team_profile(dir.path(), json!({}));
+    crate::tests::install_legacy_planners(dir.path(), &["gateway"]);
     with_runtime_fixture(dir, async |server, state_dir| {
         let state = &server.state;
         let backend = &state.backend;
@@ -247,6 +350,12 @@ fn v3_slots_close_legacy_urls_policies_and_writers() {
             {"type":"hook","phase":"check_access"}, {"type":"catalog"},
             {"type":"panel","id":"settings","entry":"status.js","revision":"1","format":"esm","uses":{"settings":true},"requests":[]},
         ]);
+        registry.installs().remove(&emp_modules::Module::Gateway);
+        let gateway_drain = {
+            let claim = registry.claim("gateway").unwrap();
+            claim.select_protocol(crate::modules::registry::Protocol::V3);
+            claim.pause().unwrap()
+        };
         let mut processes = Vec::new();
         for id in ["decision", "gateway", "team", "aero"] {
             let (process, manifest) = start(state_dir, id, contributions.clone()).await;
@@ -255,6 +364,7 @@ fn v3_slots_close_legacy_urls_policies_and_writers() {
                 .unwrap();
             processes.push(process);
         }
+        drop(gateway_drain);
 
         for (method, path, body) in [
             ("GET", "/api/gateway/clients", b"".as_slice()),

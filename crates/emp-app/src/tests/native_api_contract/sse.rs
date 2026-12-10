@@ -122,21 +122,16 @@ fn assert_native_sse_activity_settlement(subscription: bool) {
     let root = canonical_root(&directory);
     let mut db = settlement_db(&root, &server);
     let session = session_header(&server);
-    let authorization = if subscription {
-        format!("Authorization: Bearer {}", server.state.backend.gateway_key)
-    } else {
-        "Authorization: Bearer caller".to_owned()
-    };
     let body = json!({"model":model,"input":"hello","stream":true}).to_string();
     let thread_id = "activity-settlement";
     let thread_header = format!("thread-id: {thread_id}");
     let mut headers = vec![
-        authorization.as_str(),
+        session.as_str(),
         "chatgpt-account-id: caller-owner",
         &thread_header,
     ];
     if !subscription {
-        headers.push(&session);
+        headers.push("Authorization: Bearer caller");
     }
     let socket = open_post_stream(&server, "/v1/responses", body.as_bytes(), &headers);
     let deadline = Deadline::after(response_timeout());

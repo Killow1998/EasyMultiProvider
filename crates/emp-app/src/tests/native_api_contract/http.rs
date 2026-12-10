@@ -286,14 +286,12 @@ fn native_responses_endpoint_forwards_zstd_owner_credentials_and_codex_metadata(
         &cookie,
     ];
     let forward = post(&server, "/v1/responses", &body("upstream"), &context);
-    let gateway = format!("Authorization: Bearer {}", server.state.backend.gateway_key);
     let account = post(
         &server,
         "/v1/responses",
         &body("%E5%B7%A5%E4%BD%9C/upstream"),
         &[
-            &gateway,
-            "Host: localhost:14200",
+            &cookie,
             "thread-id: thread-fixture",
             "x-openai-subagent: subagent-fixture",
             "x-codex-routing-hint: model=%E5%B7%A5%E4%BD%9C/upstream;tier=priority",
@@ -365,10 +363,12 @@ fn native_responses_endpoint_forwards_zstd_owner_credentials_and_codex_metadata(
     server.shutdown().expect("shutdown Rust EMP");
 }
 
+#[cfg(unix)]
 #[test]
 fn gateway_requests_use_native_api_keys_and_subscription_credentials_separately() {
     let upstream = NativeUpstream::start(2);
     let root = emp_test_support::fixture_dir().unwrap();
+    crate::tests::install_legacy_planners(root.path(), &["gateway"]);
     let catalog = root.path().join("models_cache.json");
     std::fs::write(
         &catalog,

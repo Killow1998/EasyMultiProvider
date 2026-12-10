@@ -5,15 +5,10 @@ use super::{
 };
 use crate::support::{
     Emp, Upstream, Workspace,
-    modules::{BuiltModule, Fault, ModuleRelease},
-};
-use axum::{
-    Router,
-    http::{StatusCode, Uri},
+    modules::{BuiltModule, Fault, HeldResponse, ModuleRelease},
 };
 use emp_updater::release::{MODULE_COMPAT, api3_asset, api3_channel};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -21,7 +16,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -85,7 +80,7 @@ fn serving_api3_quotes_api3_and_replaces_previous_with_the_serving_artifact() {
     let mut record = install(Some(&api2), Some(&failed));
     record["by_host_api"]["3"]["previous"] = serving.clone();
     save(&workspace, &json!({"gateway":record}));
-    let release = ModuleRelease::manual(&[next]);
+    let release = ModuleRelease::start(&[next]);
     release.publish(&api2_update(&workspace), Fault::None);
     let (emp, _side) = launch(&workspace, &release);
     assert_eq!(
@@ -129,9 +124,13 @@ fn api2_quotes_and_installs_an_api3_migration_without_comparing_versions() {
     let api2 = v2(&workspace, "gateway", false);
     save(&workspace, &json!({"gateway":install(Some(&api2), None)}));
     let (candidate, artifact) = api3(&Workspace::new(), "valid", "1.0.0");
-    let release = ModuleRelease::manual(&[candidate]);
+    let release = ModuleRelease::start(&[candidate]);
     release.publish(&api2_update(&workspace), Fault::None);
+    let background = release.hold_release_list();
     let (emp, _side) = launch(&workspace, &release);
+    let mut background = HeldResponse::await_migration(background);
+    assert_eq!(status(&emp, "gateway")["active_revision"], api2["digest"]);
+    assert_eq!(release.downloads(), 0);
     let offer = offer(&emp);
     assert_eq!(offer["current_version"], "2.0.0");
     assert_eq!(offer["latest_version"], "1.0.0");
@@ -146,6 +145,8 @@ fn api2_quotes_and_installs_an_api3_migration_without_comparing_versions() {
     assert_eq!(saved["by_host_api"]["3"], json!({"artifact":artifact}));
     assert_eq!(release.downloads(), 1);
     emp.stop();
+    let deadline = emp_test_support::Deadline::after(crate::support::io_timeout());
+    assert!(background.disconnected(&deadline).unwrap());
 }
 
 #[test]
@@ -157,7 +158,7 @@ fn api2_fallback_quotes_api2_after_the_api3_revision_failed() {
         &workspace,
         &json!({"gateway":install(Some(&api2), Some(&artifact))}),
     );
-    let release = ModuleRelease::manual(&[failed]);
+    let release = ModuleRelease::start(&[failed]);
     let api2_update = api2_update(&workspace);
     release.publish(&api2_update, Fault::None);
     let (emp, _side) = launch(&workspace, &release);
@@ -191,9 +192,11 @@ fn api3_offer_requires_capabilities_and_a_supported_host_minor() {
     let api2 = v2(&workspace, "gateway", false);
     save(&workspace, &json!({"gateway":install(Some(&api2), None)}));
     let (candidate, _) = api3(&workspace, "valid", "3.1.0");
-    let release = ModuleRelease::manual(&[]);
+    let release = ModuleRelease::start(&[]);
     release.publish(&api2_update(&workspace), Fault::None);
+    let background = release.hold_release_list();
     let (emp, _side) = launch(&workspace, &release);
+    let _background = HeldResponse::await_migration(background);
     for fault in [Fault::MissingCapability, Fault::RequiresNewerHost] {
         release.publish(&candidate, fault);
         assert_eq!(offer(&emp)["latest_version"], "2.1.0");
@@ -208,8 +211,10 @@ fn changed_api3_revision_is_rejected_before_download() {
     let api2 = v2(&workspace, "gateway", false);
     save(&workspace, &json!({"gateway":install(Some(&api2), None)}));
     let (candidate, _) = api3(&workspace, "valid", "3.1.0");
-    let release = ModuleRelease::manual(std::slice::from_ref(&candidate));
+    let release = ModuleRelease::start(std::slice::from_ref(&candidate));
+    let background = release.hold_release_list();
     let (emp, _side) = launch(&workspace, &release);
+    let _background = HeldResponse::await_migration(background);
     let quote = offer(&emp);
     release.publish(&candidate, Fault::Executable);
     assert_ne!(offer(&emp)["revision"], quote["revision"]);
@@ -231,7 +236,7 @@ fn disabled_api3_update_saves_the_candidate_without_publishing() {
     record["enabled"] = json!(false);
     save(&workspace, &json!({"gateway":record}));
     let (candidate, artifact) = api3(&Workspace::new(), "valid", "3.1.0");
-    let release = ModuleRelease::manual(&[candidate]);
+    let release = ModuleRelease::start(&[candidate]);
     let (emp, _side) = launch(&workspace, &release);
     let response = emp.post(MODS, &json!({"id":"gateway","action":"update"}));
     assert_eq!(response.status, 200, "{}", response.text());
@@ -249,8 +254,10 @@ fn api3_package_that_lied_about_capabilities_leaves_the_old_worker_serving() {
     let record = install(Some(&api2), None);
     save(&workspace, &json!({"gateway":record}));
     let (candidate, artifact) = api3(&Workspace::new(), "missing-capability", "3.1.0");
-    let release = ModuleRelease::manual(&[candidate]);
+    let release = ModuleRelease::start(&[candidate]);
+    let background = release.hold_release_list();
     let (emp, _side) = launch(&workspace, &release);
+    let _background = HeldResponse::await_migration(background);
     let quote = offer(&emp);
     let response = emp.post(
         MODS,
@@ -277,7 +284,7 @@ fn s13cfix_cold_api3_failure_still_quotes_a_newer_api3() {
     let (_, failed) = api3(&workspace, "missing-capability", "3.2.0");
     save(&workspace, &json!({"gateway":install(None, Some(&failed))}));
     let (next, _) = api3(&workspace, "valid", "3.3.0");
-    let release = ModuleRelease::manual(&[next]);
+    let release = ModuleRelease::start(&[next]);
     let (emp, _side) = launch(&workspace, &release);
     assert_eq!(status(&emp, "gateway")["active"], false);
     let quote = offer(&emp);
@@ -292,7 +299,7 @@ fn s13cfix_cold_api3_failure_cannot_reinstall_an_older_api3() {
     let (_, failed) = api3(&workspace, "missing-capability", "3.2.0");
     save(&workspace, &json!({"gateway":install(None, Some(&failed))}));
     let (older, _) = api3(&workspace, "valid", "3.1.0");
-    let release = ModuleRelease::manual(&[older]);
+    let release = ModuleRelease::start(&[older]);
     let (emp, _side) = launch(&workspace, &release);
     assert_eq!(status(&emp, "gateway")["active"], false);
     let response = emp.post(MODS, &json!({"id":"gateway","action":"install"}));
@@ -320,7 +327,7 @@ fn s13cfix_api2_fallback_can_redownload_an_api3_missing_from_cache() {
         &workspace,
         &json!({"gateway":install(Some(&api2), Some(&artifact))}),
     );
-    let release = ModuleRelease::manual(&[candidate]);
+    let release = ModuleRelease::start(&[candidate]);
     let (emp, _side) = launch(&workspace, &release);
     assert_eq!(status(&emp, "gateway")["active_revision"], api2["digest"]);
     let response = emp.post(MODS, &json!({"id":"gateway","action":"install"}));
@@ -351,109 +358,18 @@ fn api2_record(base: &str, id: &str, version: &str, digest: &str) -> Value {
     release_record(base, &tag, &[(&name, 1, Some(digest))])
 }
 
-struct Api3Release {
-    base: String,
-    unavailable: Arc<AtomicBool>,
-    downloads: Arc<AtomicUsize>,
-}
-
-impl Api3Release {
-    async fn start(workspace: &Workspace, wrong_digest: bool) -> Self {
-        use std::env::consts::{ARCH, OS};
-        let artifact = v3_release(workspace, "gateway", "valid", "3.1.0");
-        let actual = artifact["digest"].as_str().unwrap();
-        let package = fs::read(
-            workspace
-                .root
-                .join(format!("state/modules/gateway-{actual}")),
-        )
-        .unwrap();
-        let digest = if wrong_digest {
-            "0".repeat(64)
-        } else {
-            actual.into()
-        };
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let tag = format!("{}3.1.0", api3_channel("gateway"));
-        let name = api3_asset("gateway", OS, ARCH);
-        let capabilities: BTreeMap<_, _> = emp_modules::handshake::required_capabilities("gateway")
-            .iter()
-            .copied()
-            .collect();
-        let manifest = json!({"schema":1,"release_tag":tag,"assets":[{
-            "id":"gateway","module_version":"3.1.0","host_api":{"major":3,"min_minor":0},
-            "capabilities":capabilities,"os":OS,"arch":ARCH,"name":name,"size":package.len(),"sha256":digest
-        }]}).to_string().into_bytes();
-        let metadata = json!([
-            release_record(
-                &base,
-                &tag,
-                &[
-                    (&name, package.len(), Some(&digest)),
-                    (
-                        MODULE_COMPAT,
-                        manifest.len(),
-                        Some(&format!("{:x}", Sha256::digest(&manifest)))
-                    ),
-                ]
-            ),
-            api2_record(&base, "gateway", "2.1.0", &digest),
-        ])
-        .to_string()
-        .into_bytes();
-        let manifest_path = format!("/releases/download/{tag}/{MODULE_COMPAT}");
-        let package_path = format!("/releases/download/{tag}/{name}");
-        let unavailable = Arc::new(AtomicBool::new(false));
-        let downloads = Arc::new(AtomicUsize::new(0));
-        let manifest_unavailable = Arc::clone(&unavailable);
-        let package_requests = Arc::clone(&downloads);
-        let router = Router::new().fallback(move |uri: Uri| {
-            let response = match uri.path() {
-                "/releases" => (StatusCode::OK, metadata.clone()),
-                path if path == manifest_path && manifest_unavailable.load(Ordering::Acquire) => {
-                    (StatusCode::SERVICE_UNAVAILABLE, Vec::new())
-                }
-                path if path == manifest_path => (StatusCode::OK, manifest.clone()),
-                path if path == package_path => {
-                    package_requests.fetch_add(1, Ordering::Relaxed);
-                    (StatusCode::OK, package.clone())
-                }
-                _ => (StatusCode::NOT_FOUND, Vec::new()),
-            };
-            async move { response }
-        });
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        Self {
-            base,
-            unavailable,
-            downloads,
-        }
-    }
-
-    fn launch(&self, workspace: &Workspace) -> (Emp, TcpListener) {
-        launch_with(workspace, |command| {
-            command
-                .env("EMP_TEST_MANUAL_MODULE_CHANGES", "1")
-                .env("EMP_UPDATE_TEST_REPOSITORY_URL", &self.base)
-                .env("EMP_UPDATE_TEST_API_URL", format!("{}/releases", self.base));
-        })
-    }
-
-    fn downloads(&self) -> usize {
-        self.downloads.load(Ordering::Relaxed)
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s13cfix_official_api3_checksum_failure_exposes_the_api2_update() {
+#[test]
+fn s13cfix_official_api3_checksum_failure_exposes_the_api2_update() {
     let workspace = Workspace::new();
     let api2 = v2(&workspace, "gateway", false);
     save(&workspace, &json!({"gateway":install(Some(&api2), None)}));
-    let release = Api3Release::start(&workspace, true).await;
-    let (emp, _side) = release.launch(&workspace);
+    let (candidate, _) = api3(&workspace, "valid", "3.1.0");
+    let release = ModuleRelease::start(&[]);
+    release.publish(&candidate, Fault::Digest);
+    release.publish(&api2_update(&workspace), Fault::None);
+    let background = release.hold_release_list();
+    let (emp, _side) = launch(&workspace, &release);
+    let _background = HeldResponse::await_migration(background);
     let quote = offer(&emp);
     assert_eq!(quote["latest_version"], "3.1.0");
     let response = emp.post(
@@ -467,7 +383,9 @@ async fn s13cfix_official_api3_checksum_failure_exposes_the_api2_update() {
     assert_eq!(offer(&emp)["latest_version"], "2.1.0");
     assert_eq!(release.downloads(), 1);
     emp.stop();
-    let (emp, _side) = release.launch(&workspace);
+    let background = release.hold_release_list();
+    let (emp, _side) = launch(&workspace, &release);
+    let _background = HeldResponse::await_migration(background);
     assert_eq!(offer(&emp)["latest_version"], "2.1.0");
     assert_eq!(release.downloads(), 1);
     emp.stop();
@@ -571,7 +489,7 @@ fn s13cfix_update_without_revision_downloads_the_quoted_protocol() {
     let mut record = install(Some(&api2), Some(&api3));
     record["enabled"] = json!(false);
     save(&workspace, &json!({"gateway":record}));
-    let release = ModuleRelease::manual(&[same]);
+    let release = ModuleRelease::start(&[same]);
     release.publish(&api2_update(&workspace), Fault::None);
     let (emp, _side) = launch(&workspace, &release);
     assert_eq!(offer(&emp)["latest_version"], "2.1.0");
@@ -587,26 +505,37 @@ fn s13cfix_update_without_revision_downloads_the_quoted_protocol() {
     emp.stop();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s13cfix_api3_confirmation_reports_a_temporary_manifest_failure() {
+#[test]
+fn s13cfix_api3_confirmation_reports_a_temporary_manifest_failure() {
     let workspace = Workspace::new();
     let api2 = v2(&workspace, "gateway", false);
     save(&workspace, &json!({"gateway":install(Some(&api2), None)}));
-    let release = Api3Release::start(&workspace, false).await;
-    let (emp, _side) = release.launch(&workspace);
+    let (candidate, _) = api3(&workspace, "valid", "3.1.0");
+    let manifest = format!(
+        "/releases/download/{}3.1.0/{MODULE_COMPAT}",
+        api3_channel("gateway")
+    );
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let fail = Arc::clone(&unavailable);
+    let release = ModuleRelease::start_intercept(&[candidate], move |path| {
+        (path == manifest && fail.load(Ordering::Acquire)).then_some(503)
+    });
+    let background = release.hold_release_list();
+    let (emp, _side) = launch(&workspace, &release);
+    let _background = HeldResponse::await_migration(background);
     let quote = offer(&emp);
-    release.unavailable.store(true, Ordering::Release);
+    unavailable.store(true, Ordering::Release);
     let confirm = || {
         emp.post(
             MODS,
             &json!({"id":"gateway","action":"update","revision":quote["revision"]}),
         )
     };
-    let unavailable = confirm();
-    assert_eq!(unavailable.status, 409, "{}", unavailable.text());
-    assert_eq!(unavailable.json()["error"]["code"], "check_failed");
+    let failed = confirm();
+    assert_eq!(failed.status, 409, "{}", failed.text());
+    assert_eq!(failed.json()["error"]["code"], "check_failed");
     assert_eq!(release.downloads(), 0);
-    release.unavailable.store(false, Ordering::Release);
+    unavailable.store(false, Ordering::Release);
     let recovered = confirm();
     assert_eq!(recovered.status, 200, "{}", recovered.text());
     emp.stop();

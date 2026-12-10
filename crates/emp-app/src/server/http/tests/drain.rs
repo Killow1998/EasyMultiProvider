@@ -1711,6 +1711,9 @@ fn drain_external_protocol_learning(
         "id": "auto/learning", "policy": "priority", "sources": ["demo/model", "native/alias"]
     }]);
     std::fs::write(&path, config.to_string()).unwrap();
+    if requested_model == "auto/learning" {
+        crate::tests::install_legacy_planners(directory.path(), &["aggregate"]);
+    }
     let mut body: Value = serde_json::from_slice(STREAM_REQUEST).unwrap();
     body["model"] = json!(requested_model);
 

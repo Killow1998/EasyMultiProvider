@@ -59,6 +59,7 @@ use tempfile::TempDir;
 
 mod activity_contract;
 mod activity_websocket_contract;
+#[cfg(unix)]
 mod aggregate_contract;
 mod auto_review_contract;
 mod cancellation_contract;
@@ -71,6 +72,7 @@ mod config_api_contract;
 mod conversation_http_contract;
 mod conversation_switch_contract;
 mod diagnostics;
+#[cfg(unix)]
 mod gateway_attribution;
 mod gateway_contract;
 mod history_diagnostic_contract;
@@ -83,6 +85,8 @@ mod memory_routing_contract;
 mod module_disconnect_contract;
 #[cfg(unix)]
 mod module_process_contract;
+#[cfg(unix)]
+pub(crate) use module_process_contract::install_legacy_planners;
 
 #[cfg(unix)]
 pub(crate) const TEAM_WRITE_VALIDATION_ERRORS: &[(&str, &str, u16, &str)] = &[
@@ -841,7 +845,20 @@ fn configured_protocol_server(
     protocol: &str,
     auth_mode: &str,
 ) -> (TempDir, ServerHandle) {
-    let directory = emp_test_support::fixture_dir().expect("temporary directory");
+    configured_protocol_server_in(
+        emp_test_support::fixture_dir().expect("temporary directory"),
+        base_url,
+        protocol,
+        auth_mode,
+    )
+}
+
+fn configured_protocol_server_in(
+    directory: TempDir,
+    base_url: &str,
+    protocol: &str,
+    auth_mode: &str,
+) -> (TempDir, ServerHandle) {
     let config = canonical_root(&directory).join("config.json");
     std::fs::write(
         &config,

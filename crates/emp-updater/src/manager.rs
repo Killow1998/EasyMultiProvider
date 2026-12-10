@@ -261,9 +261,6 @@ impl UpdateManager {
         mut stage: impl FnMut(&Self, &T) -> std::result::Result<Option<A>, String>,
         mut commit: impl FnMut(&T, A) -> std::result::Result<Option<A>, String>,
     ) {
-        if cfg!(debug_assertions) && std::env::var_os("EMP_TEST_MANUAL_MODULE_CHANGES").is_some() {
-            return;
-        }
         let mut updater = Self::with_endpoints(
             self.0.executable.clone(),
             Vec::new(),

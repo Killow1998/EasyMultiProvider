@@ -428,9 +428,8 @@ fn call<T: DeserializeOwned>(planner: &Planner, request: Request) -> io::Result<
 
 #[cfg(test)]
 mod tests {
-    use crate::{error::AppError, startup_recovery::open_vault};
-    use emp_state::{FilesystemError, VaultStore, filesystem::create_private_directory};
-    use serde_json::json;
+    use crate::error::AppError;
+    use emp_state::{FilesystemError, VaultStore};
     use std::fs;
 
     #[test]
@@ -476,9 +475,15 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn saved_device_keys_use_credential_recovery_without_rotating_the_master_key() {
+        use crate::startup_recovery::open_vault;
+        use emp_state::filesystem::create_private_directory;
+        use serde_json::json;
+
         let dir = emp_test_support::fixture_dir().unwrap();
+        crate::tests::install_legacy_planners(dir.path(), &["gateway"]);
         let state = dir.path().join("state");
         create_private_directory(&state).unwrap();
         let path = state.join("gateway-clients.json");
@@ -486,21 +491,24 @@ mod tests {
         let config = json!({"providers": [], "accounts": []});
         let vault = open_vault(&config, &state, false).unwrap();
         let (clients, _) = super::super::GatewayClientsHandle::open(path.clone(), &vault).unwrap();
-        use crate::services::modules::{Modules, Startup};
-        let modules = Modules::open(state.join("modules"))
-            .activate(
-                Startup::Normal,
-                &config,
-                super::super::GatewayClientsHandle::open(path.clone(), &vault),
-                None,
-            )
-            .unwrap();
+        let server = crate::lifecycle::ServerHandle::start_with_config(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            0,
+            &dir.path().join("config.json"),
+        )
+        .unwrap();
         let saved = serde_json::to_value(
             clients
-                .issue("Test PC", None, &vault, &super::active(&modules).unwrap())
+                .issue(
+                    "Test PC",
+                    None,
+                    &vault,
+                    &super::active(&server.state.backend.modules).unwrap(),
+                )
                 .unwrap(),
         )
         .unwrap();
+        server.shutdown().unwrap();
         fs::remove_file(state.join("master.key")).unwrap();
         assert!(matches!(
             open_vault(&config, &state, false),

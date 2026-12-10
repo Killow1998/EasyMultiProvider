@@ -65,7 +65,6 @@ emp-modules = { path = "../emp-modules", features = ["test-support"] }
 emp-storage = { path = "../emp-storage", features = ["test-support"] }
 emp-test-support = { path = "../emp-test-support", features = ["websocket"] }
 emp-state = { path = "../emp-state", features = ["test-support"] }
-emp-mod-decision = { path = "../emp-mod-decision" }
 emp-mod-gateway = { path = "../emp-mod-gateway" }
 emp-mod-aggregate = { path = "../emp-mod-aggregate" }
 emp-mod-team-api3 = { path = "../emp-mod-team-api3" }

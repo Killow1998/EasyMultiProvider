@@ -432,6 +432,13 @@ impl Fixture {
         Self::with_directory(emp_test_support::fixture_dir().unwrap())
     }
 
+    #[cfg(unix)]
+    fn with_legacy_planners(ids: &[&str]) -> Self {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        crate::tests::install_legacy_planners(directory.path(), ids);
+        Self::with_directory(directory)
+    }
+
     fn with_directory(directory: tempfile::TempDir) -> Self {
         let root = emp_state::config::resolve_user_path(directory.path());
         let server = RunningServer::start_for_test(
@@ -541,15 +548,17 @@ impl Fixture {
     }
 }
 
+#[cfg(unix)]
 fn issue_gateway_fixture(state: &crate::app::ServerState, name: &str) -> Value {
     let reply = crate::modules::gateway_http::issue_gateway_client(state, name, None).encode();
     assert_status(&reply, 200);
     json_body(&reply)
 }
 
+#[cfg(unix)]
 #[test]
 fn update_module_and_gateway_reads_keep_json_and_auth() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_legacy_planners(&["gateway", "decision"]);
     let device = issue_gateway_fixture(&fixture.server.state, "Parity device");
     let routes = [
         ("/api/updates", 1),
@@ -590,11 +599,12 @@ fn update_module_and_gateway_reads_keep_json_and_auth() {
                         .map(|module| module["id"].as_str().unwrap())
                         .collect::<Vec<_>>();
                     assert_eq!(ids, ["decision", "gateway", "aggregate", "team", "aero"]);
-                    assert!(
-                        modules
-                            .iter()
-                            .all(|module| module["enabled"] == false && module["active"] == false)
-                    );
+                    for module in modules {
+                        let installed =
+                            matches!(module["id"].as_str(), Some("gateway" | "decision"));
+                        assert_eq!(module["enabled"], installed);
+                        assert_eq!(module["active"], installed);
+                    }
                     assert_eq!(body["migration_allowed"], true);
                 }
                 "/api/gateway/clients" => {
@@ -1923,9 +1933,10 @@ fn proxy_identity_rebuilds_headers_and_requires_live_delegation() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn public_origins_and_models_keep_their_route_policies() {
-    Fixture::new().run(async |fixture, address| {
+    Fixture::with_legacy_planners(&["gateway"]).run(async |fixture, address| {
         for (method, path, message) in [
             ("HEAD", "/", "cross-origin Web UI request rejected"),
             (
@@ -1985,12 +1996,34 @@ fn public_origins_and_models_keep_their_route_policies() {
             );
             assert_eq!(body, "catalog upstream");
         }
+        fixture
+            .post(
+                "/api/modules",
+                br#"{"id":"gateway","action":"disable"}"#,
+                200,
+            )
+            .await;
+        let wire = request(
+            fixture.port(),
+            "GET",
+            "/v1/models",
+            &["Host: outside.invalid", &auth],
+            b"",
+        );
+        let reply = exchange_wire(address, &wire, false).await;
+        wire_contract::assert_json_reply(
+            "/v1/models",
+            &reply,
+            "403 Forbidden",
+            &json!({"error":{"message":"cross-origin model catalog request rejected"}}),
+        );
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn route_access_precedes_identity_and_preserves_management_exceptions() {
-    Fixture::new().run(async |fixture, address| {
+    Fixture::with_legacy_planners(&["decision"]).run(async |fixture, address| {
         let decisions = request(
             fixture.port(),
             "POST",
@@ -2003,12 +2036,7 @@ fn route_access_precedes_identity_and_preserves_management_exceptions() {
             "/v1/decisions", &reply, "401 Unauthorized",
             &json!({"error":{"message":"EMP gateway authentication is required","origin":"emp"}}),
         );
-        fixture
-            .server
-            .state
-            .backend
-            .modules
-            .mark_unavailable(emp_modules::Module::Decision, "test");
+        fixture.post("/api/modules", br#"{"id":"decision","action":"disable"}"#, 200).await;
         let reply = exchange_wire(address, &decisions, false).await;
         wire_contract::assert_json_reply(
             "/v1/decisions", &reply, "404 Not Found",

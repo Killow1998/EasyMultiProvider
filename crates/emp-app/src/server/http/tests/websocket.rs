@@ -461,7 +461,7 @@ fn slow_device_revalidation_leaves_other_websockets_responsive() {
         .enable_all()
         .build()
         .unwrap();
-    Fixture::new().run_wire(async |fixture, _| {
+    Fixture::with_legacy_planners(&["gateway"]).run_wire(async |fixture, _| {
         let state = &fixture.server.state;
         let issued = issue_gateway_fixture(state, "slow device");
         let key = format!(

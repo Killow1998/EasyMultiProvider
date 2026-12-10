@@ -1694,13 +1694,14 @@ fn packaged_api3_rejects_recursive_callbacks_and_unbound_capabilities() {
 #[test]
 #[ignore = "needs packaged API2 and API3 Aero; run cargo xtask module-e2e"]
 fn m04_handoff_waits_for_an_old_stream_and_continues_its_history() {
-    use crate::support::modules::{ModuleRelease, eventually};
+    use crate::support::modules::{HeldResponse, ModuleRelease, eventually};
 
     let upstream = Upstream::start();
     let workspace = inference_fixture(&upstream);
     let old = super::packaged_module(false);
     let next = super::packaged_module(true);
-    let release = ModuleRelease::manual(std::slice::from_ref(&next));
+    let release = ModuleRelease::start(std::slice::from_ref(&next));
+    let background = release.hold_release_list();
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
     let record = old.stage(&directory);
@@ -1708,6 +1709,7 @@ fn m04_handoff_waits_for_an_old_stream_and_continues_its_history() {
     let before = json!({"aero":{"enabled":true,"versions":{},"artifact":record}}).to_string();
     fs::write(&installs, &before).unwrap();
     let emp = release.start_emp(&workspace);
+    let _background = HeldResponse::await_migration(background);
     let old_workers = emp.active_processes(&old);
     let item = super::message("msg_old_generation", "Committed by the old generation");
     let first = json!({"type":"response.output_item.added","output_index":0,"item":item});

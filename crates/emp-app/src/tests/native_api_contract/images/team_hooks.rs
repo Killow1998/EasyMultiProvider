@@ -707,7 +707,8 @@ fn api3_buffered_responses_candidate_uses_request_deadline() {
         &upstream.base_url(),
         "missing-test-codex",
         Some(client),
-        |_, config| {
+        |root, config| {
+            crate::tests::install_legacy_planners(root, &["aggregate"]);
             config["model_groups"] = json!([{"id":"auto/fixture","name":"Fixture","policy":"priority",
                 "sources":["selected/gpt-6.1-sol","other/gpt-6.1-sol"]}]);
         },
@@ -1186,7 +1187,8 @@ fn websocket_aggregate_cancellation(queue_next: bool) {
     let (root, server) = image_server_with(
         &upstream.base_url(),
         "missing-test-codex",
-        |_, config| {
+        |root, config| {
+            crate::tests::install_legacy_planners(root, &["aggregate"]);
             config["model_groups"] = json!([{"id":"auto/fixture","name":"Fixture","policy":"priority",
             "sources":["selected/gpt-6.1-sol","other/gpt-6.1-sol"]}]);
         },

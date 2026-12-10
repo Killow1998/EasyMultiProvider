@@ -1115,17 +1115,19 @@ fn rejects_both_catalog_collision_types_and_keeps_aero_sources(protocol: Protoco
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
 fn m03_team_handoff_waits_for_the_old_background_ack() {
-    use crate::support::modules::ModuleRelease;
+    use crate::support::modules::{HeldResponse, ModuleRelease};
     use std::fs;
 
     let mut fixture = Team::start(Protocol::Api2);
     let shared = fixture.share();
     let next = BuiltModule::team_package(3);
-    let release = ModuleRelease::manual(std::slice::from_ref(&next));
+    let release = ModuleRelease::start(std::slice::from_ref(&next));
+    let background = release.hold_release_list();
     fixture.devices.pop().unwrap().stop();
     fixture
         .devices
         .push(release.start_emp(&fixture.workspaces[1]));
+    let _background = HeldResponse::await_migration(background);
     let emp = &fixture.devices[1];
     let core = emp.pid();
     let pid = emp.active(&fixture.current);

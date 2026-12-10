@@ -110,7 +110,10 @@ fn agent_calls_keep_client_and_session_attribution_through_http_and_billing() {
         }
         ids
     });
-    let (_directory, server) = configured_server(&endpoint);
+    let directory = emp_test_support::fixture_dir().unwrap();
+    install_legacy_planners(directory.path(), &["gateway"]);
+    let (_directory, server) =
+        configured_protocol_server_in(directory, &endpoint, "chat_completions", "api_key");
     let management = session_header(&server);
     let issue = |name: &str| -> Value {
         let body = serde_json::to_vec(&json!({"name":name})).unwrap();

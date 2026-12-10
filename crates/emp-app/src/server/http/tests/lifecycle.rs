@@ -219,7 +219,7 @@ fn unknown_provider_read_returns_not_found() {
 #[cfg(unix)]
 #[test]
 fn wrong_methods_keep_status_before_and_during_update_drain() {
-    Fixture::new().run_wire(async |fixture, endpoint| {
+    Fixture::with_legacy_planners(&["gateway", "decision"]).run_wire(async |fixture, endpoint| {
         let port = fixture.port();
         let session = fixture.session();
         for (method, path) in [

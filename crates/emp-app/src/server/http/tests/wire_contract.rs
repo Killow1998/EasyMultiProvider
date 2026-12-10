@@ -499,7 +499,7 @@ fn management_sse_and_update_drain() {
 #[cfg(unix)]
 #[test]
 fn inference_responses() {
-    use super::inference::{SseClient, fixture};
+    use super::inference::{SseClient, decision_fixture, fixture};
     use crate::tests::OneShotUpstream;
 
     // H05.0 accepts Hyper's header order for proxy replies and chunked framing for SSE.
@@ -555,7 +555,7 @@ fn inference_responses() {
                 1,
                 vec![raw.to_vec()],
             );
-            fixture(&upstream.base_url()).run_wire(async |fixture, address| {
+            decision_fixture(&upstream.base_url()).run_wire(async |fixture, address| {
                 let wire = json_request(
                     fixture.port(),
                     "/v1/decisions",

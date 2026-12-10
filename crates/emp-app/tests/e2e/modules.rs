@@ -1,4 +1,6 @@
-use crate::support::modules::{BuiltModule, Fault, IDS, ModuleEmp, ModuleRelease, eventually};
+use crate::support::modules::{
+    BuiltModule, Fault, HeldResponse, IDS, ModuleEmp, ModuleRelease, eventually,
+};
 use crate::support::{
     Emp, NATIVE_TOKEN, Response, Upstream, UpstreamRequest, Workspace, http, write_file,
 };
@@ -1717,7 +1719,8 @@ fn assert_aggregate_account(routes: &Routes, account: &str) {
 fn m02_gateway_switches_protocol_without_rewriting_the_device_store() {
     let old = BuiltModule::current("gateway");
     let next = BuiltModule::gateway_api3();
-    let release = ModuleRelease::manual(std::slice::from_ref(&next));
+    let release = ModuleRelease::start(std::slice::from_ref(&next));
+    let background = release.hold_release_list();
     let routes = Routes::new();
     let workspace = routes.configured_workspace("priority");
     let path = workspace.root.join("state/modules/modules.json");
@@ -1727,6 +1730,7 @@ fn m02_gateway_switches_protocol_without_rewriting_the_device_store() {
         "versions":{"0.14.2":old.digest},"module_versions":{"0.14.2":old.version}}});
     fs::write(&path, before.to_string()).unwrap();
     let emp = release.start_emp(&workspace);
+    let mut background = HeldResponse::await_migration(background);
     let core = emp.pid();
     let pid = emp.active(&old);
     let device = gateway_client(&emp, &json!({"name":"Carry device through update"}));
@@ -1761,7 +1765,13 @@ fn m02_gateway_switches_protocol_without_rewriting_the_device_store() {
     for field in ["artifact", "previous", "versions", "module_versions"] {
         assert_eq!(after["gateway"][field], before["gateway"][field]);
     }
+    assert_eq!(release.downloads(), 1);
     emp.stop();
+    assert!(
+        background
+            .disconnected(&Deadline::after(crate::support::io_timeout()))
+            .unwrap()
+    );
 }
 
 #[cfg(target_os = "linux")]

@@ -59,7 +59,6 @@ const NORMAL_BUILD: &[(&str, &str)] = &[
 const DEV: &[(&str, &str)] = &[
     ("emp-app", "emp-files"),
     ("emp-app", "emp-mod-aggregate"),
-    ("emp-app", "emp-mod-decision"),
     ("emp-app", "emp-mod-gateway"),
     ("emp-app", "emp-mod-team-api3"),
     ("emp-app", "emp-test-support"),
@@ -458,7 +457,6 @@ mod tests {
             ("emp-app", "emp-domain", Value::Null, true),
             ("emp-app", "emp-domain", json!("build"), true),
             ("emp-modules", "emp-config", json!("build"), false),
-            ("emp-app", "emp-mod-decision", json!("dev"), true),
             ("emp-domain", "emp-app", Value::Null, false),
             ("emp-app", "emp-mod-decision", Value::Null, false),
             ("emp-app", "emp-state", json!("dev"), true),

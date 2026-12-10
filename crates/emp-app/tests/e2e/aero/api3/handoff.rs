@@ -1,6 +1,6 @@
 use super::*;
 use crate::e2e::modules_v3::fixture::{Observation, sideband};
-use crate::support::modules::{Fault, ModuleRelease};
+use crate::support::modules::{Fault, HeldResponse, ModuleRelease};
 use std::io::Read;
 use std::net::SocketAddrV4;
 
@@ -336,8 +336,9 @@ fn check_handoff(action: u8, same_generation: bool) {
         address,
     );
     let candidate_digest = candidate.digest.clone();
-    let release = ModuleRelease::manual(&[]);
+    let release = ModuleRelease::start(&[]);
     release.publish(&candidate, Fault::None);
+    let background = (!same_generation).then(|| release.hold_release_list());
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
     let old_artifact = old.stage(&directory);
@@ -361,6 +362,7 @@ fn check_handoff(action: u8, same_generation: bool) {
         .args(workspace.serve_arguments());
     release.configure_command(&mut command);
     let emp = ModuleEmp::spawn(&workspace, command);
+    let _background = background.map(HeldResponse::await_migration);
     assert_eq!(emp.status("aero")["active"], true);
     let wait = Deadline::after(io_timeout());
     let timed_out = std::thread::scope(|scope| {
@@ -502,7 +504,8 @@ fn aero_can_change_again_after_a_concurrent_control_failure_reaps_its_worker() {
     let address = gate.local_addr().unwrap();
     let old = worker(&workspace, "broken-control", address);
     let candidate = worker(&workspace, "staged", address);
-    let release = ModuleRelease::manual(&[candidate]);
+    let release = ModuleRelease::start(&[candidate]);
+    let background = release.hold_release_list();
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
     let artifact = old.stage(&directory);
@@ -514,6 +517,7 @@ fn aero_can_change_again_after_a_concurrent_control_failure_reaps_its_worker() {
     command.args(workspace.serve_arguments());
     release.configure_command(&mut command);
     let emp = ModuleEmp::spawn(&workspace, command);
+    let _background = HeldResponse::await_migration(background);
 
     for first in [true, false] {
         std::thread::scope(|scope| {
@@ -737,7 +741,8 @@ fn packaged_handoff(fail: bool) {
     } else {
         super::super::packaged_module(true)
     };
-    let release = ModuleRelease::manual(&[candidate]);
+    let release = ModuleRelease::start(&[candidate]);
+    let background = release.hold_release_list();
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
     let (installs, starts) = if fail {
@@ -754,6 +759,7 @@ fn packaged_handoff(fail: bool) {
     command.args(workspace.serve_arguments());
     release.configure_command(&mut command);
     let emp = ModuleEmp::spawn(&workspace, command);
+    let _background = HeldResponse::await_migration(background);
     let first = post_inference(
         &emp,
         "/v1/responses",

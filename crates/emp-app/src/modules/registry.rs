@@ -215,7 +215,6 @@ impl ModuleSlot {
         Selection {
             protocol: self.protocol,
             runtime: self.runtime.clone(),
-            error: self.error,
         }
     }
 
@@ -331,7 +330,6 @@ impl ModuleSlot {
 pub(crate) struct Selection {
     pub(crate) protocol: Option<Protocol>,
     pub(crate) runtime: Option<Runtime>,
-    pub(crate) error: Option<&'static str>,
 }
 
 pub(crate) struct Status {

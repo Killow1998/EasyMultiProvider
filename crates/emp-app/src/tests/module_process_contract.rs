@@ -45,6 +45,8 @@ pub(super) fn fixture(mode: &str) -> Command {
     command
 }
 
+pub(crate) use registry::install_legacy_planners;
+
 fn sideband() -> std::net::TcpStream {
     let deadline = Deadline::after(test_timeout(Duration::from_secs(20)));
     deadline
@@ -80,6 +82,10 @@ fn module_fixture() {
         return;
     }
     let mut output = OpenOptions::new().write(true).open("/dev/fd/3").unwrap();
+    if let Some(id) = mode.strip_prefix("legacy-") {
+        registry::legacy_planner(id, output);
+        return;
+    }
     if let Some(close) = mode.strip_prefix("diagnostics-") {
         diagnostics::child(output, close);
         return;
@@ -164,22 +170,13 @@ fn module_fixture() {
             write_response(&mut output, &inspection["id"], &state_dir.to_string());
         }
         if serde_json::from_str::<Value>(&manifest).unwrap()["id"] == "decision" {
-            use emp_modules::decision_plan::{DISCOVERY_PLAN, PLAN, Plan, PlanRequest};
+            use emp_modules::decision_plan::{DISCOVERY_PLAN, PLAN};
             let probe = read_control_request(&mut input, PLAN);
-            let request: PlanRequest = serde_json::from_value(probe["params"].clone()).unwrap();
-            let plan = emp_mod_decision::plan_request(
-                request.default_service,
-                request.model,
-                &request.context,
-            )
-            .map(|request| Plan {
-                request,
-                endpoint: "decisions".into(),
-            });
+            assert_eq!(probe["params"]["default_service"]["id"], "decision-probe");
             write_response(
                 &mut output,
                 &probe["id"],
-                &serde_json::to_string(&plan).unwrap(),
+                r#"{"Ok":{"provider":"decision-probe","protocol":"openai","model":{"default":"decision-probe-model"},"headers":[],"endpoint":"decisions"}}"#,
             );
             let discovery = read_request(&mut input, DISCOVERY_PLAN);
             write_response(

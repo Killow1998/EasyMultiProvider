@@ -33,7 +33,20 @@ pub(super) fn make_review_server(
     accounts: &[Value],
     native_auth: Option<&str>,
 ) -> (tempfile::TempDir, ServerHandle, Value) {
-    let directory = emp_test_support::fixture_dir().expect("auto-review tempdir");
+    make_review_server_in(
+        emp_test_support::fixture_dir().expect("auto-review tempdir"),
+        base_url,
+        accounts,
+        native_auth,
+    )
+}
+
+pub(super) fn make_review_server_in(
+    directory: tempfile::TempDir,
+    base_url: &str,
+    accounts: &[Value],
+    native_auth: Option<&str>,
+) -> (tempfile::TempDir, ServerHandle, Value) {
     let root = credential_root(&directory);
     let catalog = root.join("models_cache.json");
     std::fs::write(

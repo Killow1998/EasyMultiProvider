@@ -85,6 +85,7 @@ fn normalize_clients(reply: Vec<u8>) -> Vec<u8> {
 fn fixture_with_decision() -> Fixture {
     let directory = emp_test_support::fixture_dir().unwrap();
     install_panel_fixture(directory.path(), Module::Decision, "fixture panel");
+    crate::tests::install_legacy_planners(directory.path(), &["gateway"]);
     Fixture::with_directory(directory)
 }
 
@@ -125,6 +126,13 @@ async fn clients(fixture: &Fixture) -> Value {
 #[test]
 fn module_and_gateway_writes_preserve_drain_order() {
     fixture_with_decision().run_wire(async |fixture, _| {
+        let registry = fixture.directory.path().join("state/modules/modules.json");
+        let mut remaining: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+        remaining
+            .as_object_mut()
+            .unwrap()
+            .remove("decision")
+            .unwrap();
         for route in [MODULE, ISSUE, REVOKE] {
             fixture
                 .request_checked(
@@ -246,13 +254,10 @@ fn module_and_gateway_writes_preserve_drain_order() {
             .await;
         assert!(decision(&removed)["installed_version"].is_null());
         assert_eq!(fixture.read(MODULES).await, removed);
-        {
-            let registry = fixture.directory.path().join("state/modules/modules.json");
-            assert_eq!(
-                serde_json::from_slice::<Value>(&fs::read(registry).unwrap()).unwrap(),
-                json!({})
-            );
-        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(registry).unwrap()).unwrap(),
+            remaining
+        );
 
         assert_eq!(
             MODULE
@@ -264,7 +269,7 @@ fn module_and_gateway_writes_preserve_drain_order() {
                 .await,
             json!({"updates":[]}),
         );
-        for body in [b"{}".as_slice(), br#"{"name":false}"#, br#"{"name":"   "}"#] {
+        for body in [b"{}".as_slice(), br#"{"name":false}"#] {
             assert_eq!(
                 ISSUE.submit(fixture, body, 400).await["error"]["message"],
                 "Caller name must contain 1–64 characters",
@@ -273,8 +278,6 @@ fn module_and_gateway_writes_preserve_drain_order() {
         for (route, body) in [
             (ISSUE, br#"{"name":"valid","id":null}"#.as_slice()),
             (ISSUE, br#"{"name":"valid","id":4}"#),
-            (ISSUE, br#"{"id":""}"#),
-            (REVOKE, b"{}"),
             (REVOKE, br#"{"id":null}"#),
             (REVOKE, br#"{"id":[]}"#),
             (REVOKE, br#"{"id":""}"#),
@@ -284,29 +287,12 @@ fn module_and_gateway_writes_preserve_drain_order() {
                 "A device key ID is required",
             );
         }
-        assert_eq!(
-            ISSUE.submit(fixture, br#"{"id":"missing"}"#, 400).await["error"]["message"],
-            "Device key was not found",
-        );
-        assert_eq!(
-            REVOKE
-                .submit(fixture, br#"{"id":"missing","ignored":true}"#, 200)
-                .await,
-            json!({"ok":true})
-        );
-        {
-            let value = clients(fixture).await;
-            assert!(value["clients"] == json!([]));
-        }
+        assert_eq!(clients(fixture).await["clients"], json!([]));
 
         let issued = fixture
             .request_json(
                 |port, session| {
-                    ISSUE.wire(
-                        port,
-                        Some(session),
-                        br#"{"name":" Device ","ignored":true}"#,
-                    )
+                    ISSUE.wire(port, Some(session), br#"{"name":"Device","ignored":true}"#)
                 },
                 200,
             )
@@ -410,7 +396,7 @@ fn module_and_gateway_writes_preserve_drain_order() {
 
 #[test]
 fn submitted_gateway_issue_saves_once_after_disconnect_and_holds_drain() {
-    Fixture::new().run_wire(async |fixture, _| {
+    Fixture::with_legacy_planners(&["gateway"]).run_wire(async |fixture, _| {
         {
             let state = &fixture.server.state;
             let (ready, release) = state

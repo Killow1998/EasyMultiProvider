@@ -220,6 +220,7 @@ fn run_with(
         &json!({"tokens":{"access_token":"callback-account-token","account_id":"callback-owner"}}),
     ).unwrap();
     let codex = configure(&root, &mut contents);
+    crate::tests::install_legacy_planners(root.path(), &["gateway"]);
     std::fs::write(&config, contents.to_string()).unwrap();
     let limits = SlotLimits {
         initial: slots,
