@@ -36,7 +36,8 @@ commands:
   core-budget --base REV [--head REV]
   server-bench --bin PATH [--label NAME] [--out JSON]
   server-bench --compare BASELINE.json CANDIDATE.json
-  package-smoke                    run update/install smoke tests against artifacts/
+  package-smoke [--legacy-core PACKAGE --legacy-sha256 SHA256]
+                                   run update/install smoke tests against artifacts/
   validate-release --tag TAG --artifacts DIR [--matrix DIR] [--public-manifest FILE]
   release-notes TAG                print this version's CHANGELOG section";
 

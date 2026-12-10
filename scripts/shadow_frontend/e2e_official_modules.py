@@ -219,77 +219,6 @@ def start_vps(stack, binary, root, port):
     return proc, base
 
 
-def bundled_transition(stack, root, old, current, release, url, suff):
-    release.delay_download = True
-    release.delayed_requests = 0
-    elapsed = []
-    for corrupt in [False, True]:
-        folder = root / ('bundled-rollback' if corrupt else 'bundled-upgrade')
-        folder.mkdir()
-        installed = folder/'EMP'
-        shutil.copy2(old, installed)
-        expected = hashlib.sha256(old.read_bytes()).digest()
-        listener = free_port()
-        instance = Emp(stack, installed, folder/'profile', {}, url)
-        stop(instance.process)
-        job = folder/'.emp-update-fixture'
-        job.mkdir()
-        candidate = job/'candidate'
-        shutil.copy2(current, candidate)
-        if corrupt:
-            payload = (current.parent/f'EMP-mod-gateway-{suff}').read_bytes()
-            executable = candidate.read_bytes()
-            offset = executable.find(payload)
-            assert offset >= 0, 'packaged Core lacks the transitional Gateway payload'
-            with candidate.open('r+b') as file:
-                file.seek(offset + 32)
-                file.write(bytes([payload[32] ^ 1]))
-        manifest = {'target':str(installed), 'candidate':str(candidate),'relative_binary':'',
-                    'parents':[],'args':['serve','--config',str(instance.config),'--port',str(listener)],
-                    'version':release.version,'nonce':'fixture-bundled-update'}
-        plan = job/'plan.json'
-        plan.write_text(json.dumps(manifest))
-        worker = job/'worker'
-        shutil.copy2(old, worker)
-        paths = instance.root/'state/modules/modules.json'
-        assert not paths.exists()
-        if not corrupt:
-            paths.parent.mkdir(exist_ok=True)
-            paths.write_text(json.dumps({module:{'enabled':True,'versions':{'0.14.2':'0'*64}}
-                                         for module in ('gateway','decision','aggregate')}))
-        try:
-            start = time.monotonic()
-            outcome = subprocess.run([str(worker),'--emp-apply-update',str(plan)],env=instance.env,
-                                     cwd=instance.root,timeout=95,stdout=subprocess.DEVNULL)
-            elapsed.append(round(time.monotonic() - start, 2))
-            assert outcome.returncode == int(corrupt), outcome.returncode
-            assert elapsed[-1] < 60 and release.delayed_requests == 0, elapsed
-            instance.base = f'http://127.0.0.1:{listener}'
-            def healthy():
-                try:
-                    return request(instance.base+'/healthz',timeout=1)[0] == 200
-                except OSError:
-                    return False
-            wait_for(healthy)
-            if corrupt:
-                assert hashlib.sha256(installed.read_bytes()).digest() == expected
-                assert not paths.exists()
-            else:
-                rows = instance.api('/api/modules')['modules']
-                assert {row['id'] for row in rows if row['active']} == {'gateway','decision','aggregate'}
-                assert all(row['installed_version'] == row['version'] != release.version
-                           for row in rows if row['active'])
-        finally:
-            release.corrupt = None
-            try:
-                instance.api('/api/quit',{})
-            except (OSError, AssertionError):
-                pass
-    release.delay_download = False
-    return elapsed
-
-
-
 def codex_session(stack, codex, emp, log):
     version = subprocess.check_output([str(codex), '--version'], env=emp.env, text=True).strip().split()[-1]
     def published_model():
@@ -1269,8 +1198,6 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--hold-demo', action='store_true', help='keep the synthetic review server open until interrupted')
-    parser.add_argument('--bundled-core',type=Path,help='official Linux EMP 0.14.3 binary for the update handoff test')
-    parser.add_argument('--transition-core',type=Path,help='packaged Core with adjacent transition module assets')
     parser.add_argument('--decision-update',type=Path,help='independent Decision worker with a newer beta version')
     parser.add_argument('--decision-update-next',type=Path,help='third Decision worker for artifact retention')
     enrollment = parser.add_mutually_exclusive_group()
@@ -1300,10 +1227,6 @@ def main():
         release.assets = {f'EMP-mod-{name}-{suffix}': (binaries / f'empmod-{name}').read_bytes() for name in KINDS}
         release.corrupt = None
         release_url = f'http://127.0.0.1:{release.server_port}'
-        if args.bundled_core:
-            transition = args.transition_core.resolve() if args.transition_core else emppy
-            elapsed = bundled_transition(stack,root,args.bundled_core.resolve(),transition,release,release_url,suffix)
-            checks.append(f'Official v0.14.3 update worker activates three verified local modules in {elapsed[0]}s with 65s-stalled downloads, and rolls back a corrupt embedded module in {elapsed[1]}s')
         upstream = http_server(stack, Upstream)
         upstream.requests, upstream.sequence = [], itertools.count(1)
         upstream.catalog = {'data': []}

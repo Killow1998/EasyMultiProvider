@@ -1,6 +1,7 @@
 //! Smoke tests for a freshly built package in `artifacts/`: the in-app update
 //! worker replaces or restores a synthetic installation, and on Linux the
 //! archive installer sets up a desktop user. No real Codex state is touched.
+mod legacy;
 mod parent;
 
 use crate::package::{KillOnDrop, Os, Target, http, reserve_loopback_port};
@@ -10,13 +11,29 @@ use emp_updater::worker::{MACOS_BUNDLE_BINARY, MACOS_LEGACY_BINARY, installation
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub fn run(args: &[String]) -> Result {
-    if !args.is_empty() {
-        return Err("usage: cargo xtask package-smoke".to_owned());
-    }
+    let legacy_core =
+        match args {
+            [] => None,
+            [core_flag, core, sha_flag, sha]
+                if core_flag == "--legacy-core" && sha_flag == "--legacy-sha256" =>
+            {
+                let actual = sha256_file(Path::new(core))?;
+                if !actual.eq_ignore_ascii_case(sha) {
+                    return Err(format!(
+                        "legacy Core SHA-256 mismatch: expected {sha}, got {actual}"
+                    ));
+                }
+                Some(Path::new(core))
+            }
+            _ => return Err(
+                "usage: cargo xtask package-smoke [--legacy-core PACKAGE --legacy-sha256 SHA256]"
+                    .into(),
+            ),
+        };
     let target = Target::current()?;
     let artifacts = crate::package::artifacts(&project_root());
     let package = artifacts.join(target.update_package());
@@ -37,6 +54,9 @@ pub fn run(args: &[String]) -> Result {
         println!("Linux archive install smoke passed");
         launcher_preserves_arguments_config_and_update_target(target)?;
         println!("Linux launcher smoke passed");
+    }
+    if let Some(core) = legacy_core {
+        legacy::run(target, core, &package, &binary)?;
     }
     Ok(())
 }
@@ -68,17 +88,22 @@ fn hash_tree(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
     Ok(hashes)
 }
 
-fn update_scenario(target: Target, package: &Path, binary: &Path, fails_startup: bool) -> Result {
+fn binary_version(binary: &Path) -> Result<String> {
     let version_output = Command::new(binary)
         .arg("--version")
         .output()
         .map_err(|error| error.to_string())?;
     let reported = String::from_utf8_lossy(&version_output.stdout);
-    let version = reported
+    reported
         .trim()
         .strip_prefix("EMP ")
-        .ok_or("packaged binary reported an unexpected version")?
-        .to_owned();
+        .filter(|_| version_output.status.success())
+        .map(str::to_owned)
+        .ok_or_else(|| "packaged binary reported an unexpected version".into())
+}
+
+fn update_scenario(target: Target, package: &Path, binary: &Path, fails_startup: bool) -> Result {
+    let version = binary_version(binary)?;
     let temporary = temporary_directory("emp-update-smoke-")?;
     let root = physical(temporary.path())?;
     let result = update_in(target, package, binary, fails_startup, &version, &root);
@@ -201,24 +226,12 @@ fn update_in(
     let output_path = root.join("worker-output.txt");
     let output = fs::File::create(&output_path).map_err(error)?;
     let mut command = Command::new(&helper);
+    parent::environment(&mut command, root, &config);
     command
         .arg("--emp-apply-update")
         .arg(&plan_path)
-        .current_dir(root)
-        .env("CODEX_HOME", &codex_home)
-        .env("EASY_MULTI_PROVIDER_CONFIG", &config)
-        .env("EASY_MULTI_PROVIDER_MASTER_KEY", "")
-        .env(
-            "EASY_MULTI_PROVIDER_MASTER_KEY_FILE",
-            root.join("master.key"),
-        )
-        .env_remove("EMP_UPDATE_READY")
-        .env_remove("EMP_UPDATE_RESULT")
-        .stdin(Stdio::null())
         .stdout(output.try_clone().map_err(error)?)
         .stderr(output);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
     let mut worker = KillOnDrop(
         command
             .spawn()

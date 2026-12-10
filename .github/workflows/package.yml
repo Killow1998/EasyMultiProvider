@@ -111,8 +111,18 @@ jobs:
         run: cargo +1.93.1 xtask ci large-http-admission
 
       - name: Verify native background update and rollback
-        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
+        if: ${{ matrix.name != 'Linux x64' && !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
         run: cargo +1.93.1 xtask package-smoke
+
+      - name: Verify v0.14.3 upgrade and rollback
+        if: ${{ matrix.name == 'Linux x64' && !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
+        shell: bash
+        run: |
+          legacy="$RUNNER_TEMP/EMP-linux-x86_64.tar.gz"
+          curl --fail --location --output "$legacy" \
+            https://github.com/Killow1998/EasyMultiProvider/releases/download/v0.14.3/EMP-linux-x86_64.tar.gz
+          cargo +1.93.1 xtask package-smoke --legacy-core "$legacy" \
+            --legacy-sha256 de574ba492f22828b27edfb28806ebc099ed825143196dff9fec7eca53581a89
 
       - name: Select classic console for Windows close-event tests
         if: runner.os == 'Windows' && !startsWith(env.RELEASE_TAG, 'emp-mod-')
