@@ -5,7 +5,7 @@ use crate::support::{
 use emp_modules::{
     handshake::{INITIALIZE, Initialize, Initialized},
     manifest::HOST_API_V3,
-    peer::{CallError, Handlers, Peer, Side},
+    peer::{Handlers, Peer, Side},
 };
 use emp_test_support::{Deadline, OwnedChild};
 use serde_json::{Value, json};
@@ -15,9 +15,10 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Mutex, mpsc},
 };
 
+#[cfg(unix)]
+use emp_modules::peer::CallError;
 #[cfg(unix)]
 mod handoff;
 
@@ -776,117 +777,6 @@ fn packaged_api3_preserves_fixed_diagnostics_for_invalid_request_ids() {
 fn rejects_message(body: &str, error: &str) {
     let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
     rejects_frame(frame.as_bytes(), false, error);
-}
-
-fn peer_fixture() -> Command {
-    let mut command = Command::new(std::env::var_os("EMP_AERO_PYTHON").unwrap());
-    command
-        .args([
-            "-B",
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/e2e/aero/peer_fixture.py"
-            ),
-        ])
-        .env(
-            "PYTHONPATH",
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../modules/aero"),
-        );
-    command
-}
-
-#[test]
-#[ignore = "needs the Aero packager Python; run cargo xtask module-e2e"]
-fn api3_peer_disconnects_on_reply_without_a_result_or_error() {
-    let (mut child, reader, mut writer) = launch(peer_fixture());
-    let (sent, observed) = mpsc::channel();
-    let (release, held) = mpsc::channel::<()>();
-    let held = Mutex::new(held);
-    let deadline = Deadline::after(io_timeout());
-    let mut handlers = Handlers::default();
-    handlers.register("test.event", move |value, _, _| {
-        sent.send(value.clone()).unwrap();
-        let _ = held.lock().unwrap().recv_timeout(deadline.remaining());
-        Ok(value)
-    });
-    let peer = Peer::connect(Side::Host, reader, writer.try_clone().unwrap(), handlers).unwrap();
-    let pending = peer
-        .handle()
-        .start_request("test.roundtrip", json!("held"))
-        .unwrap();
-    assert_eq!(observed.recv_timeout(deadline.remaining()).unwrap(), "held");
-    let frame = br#"{"jsonrpc":"2.0","id":"m:1"}"#;
-    write!(writer, "Content-Length: {}\r\n\r\n", frame.len()).unwrap();
-    writer.write_all(frame).unwrap();
-    let result = pending.wait(deadline.remaining());
-    drop(release);
-    assert!(matches!(result, Err(CallError::Disconnected)), "{result:?}");
-    let output = child.wait_until(deadline).unwrap();
-    assert!(!output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("invalid reply"),
-        "{output:?}"
-    );
-    peer.wait().unwrap();
-}
-
-#[test]
-#[ignore = "needs the Aero packager Python; run cargo xtask module-e2e"]
-fn api3_peer_correlates_concurrent_requests_and_cancels_the_running_handler() {
-    let (mut child, reader, writer) = launch(peer_fixture());
-    let (send, events) = mpsc::channel();
-    let (release, held) = mpsc::channel();
-    let held = Mutex::new(held);
-    let deadline = Deadline::after(io_timeout());
-    let mut handlers = Handlers::default();
-    handlers.register("test.event", move |value, _, _| {
-        send.send(value.clone()).unwrap();
-        if value == "held" {
-            let _ = held.lock().unwrap().recv_timeout(deadline.remaining());
-        }
-        Ok(value)
-    });
-    let peer = Peer::connect(Side::Host, reader, writer, handlers).unwrap();
-    let handle = peer.handle();
-    let pending = handle
-        .start_request("test.roundtrip", json!("held"))
-        .unwrap();
-    assert_eq!(events.recv_timeout(deadline.remaining()).unwrap(), "held");
-    assert_eq!(
-        handle
-            .call("test.roundtrip", json!("并发"), deadline.remaining())
-            .unwrap(),
-        "并发"
-    );
-    assert_eq!(events.recv_timeout(deadline.remaining()).unwrap(), "并发");
-    release.send(()).unwrap();
-    assert_eq!(pending.wait(deadline.remaining()).unwrap(), "held");
-    let first = handle.start_request("test.wait", json!("first")).unwrap();
-    assert_eq!(events.recv_timeout(deadline.remaining()).unwrap(), "first");
-    let second = handle.start_request("test.wait", json!("second")).unwrap();
-    assert_eq!(events.recv_timeout(deadline.remaining()).unwrap(), "second");
-    second.canceller().cancel();
-    assert!(matches!(
-        second.wait(deadline.remaining()),
-        Err(CallError::Cancelled)
-    ));
-    assert_eq!(
-        events.recv_timeout(deadline.remaining()).unwrap(),
-        "cancelled:second"
-    );
-    first.canceller().cancel();
-    assert!(matches!(
-        first.wait(deadline.remaining()),
-        Err(CallError::Cancelled)
-    ));
-    assert_eq!(
-        events.recv_timeout(deadline.remaining()).unwrap(),
-        "cancelled:first"
-    );
-    handle.close_output();
-    let output = child.wait_until(deadline).unwrap();
-    assert!(output.status.success(), "{output:?}");
-    peer.wait().unwrap();
 }
 
 fn inference_fixture(upstream: &Upstream) -> Workspace {

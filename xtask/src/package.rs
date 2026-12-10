@@ -281,19 +281,54 @@ pub(crate) fn build_aero(output: &Path, api3: bool) -> Result<PathBuf> {
 fn build_aero_binary(output: &Path, api3: bool) -> Result<PathBuf> {
     let python = std::env::var_os("EMP_AERO_PYTHON")
         .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
-    let mut build = Command::new(python);
-    build
-        .arg("-B")
-        .arg(project_root().join("modules/aero/build.py"))
-        .arg("--output")
-        .arg(output);
+    let root = project_root();
+    let aero = root.join("modules/aero");
+    let mut build = Command::new(&python);
+    build.arg("-B").arg(aero.join("build.py")).arg("--output");
+    let asset = output.join(Module::Aero.asset());
     if api3 {
-        build
-            .args(["--host-api", "3"])
-            .stdout(Stdio::from(io::stderr()));
+        run_command(
+            Command::new(&python)
+                .arg("-B")
+                .arg(root.join("xtask/aero/peer_fixture.py"))
+                .env("PYTHONPATH", &aero),
+        )?;
+        run_command(
+            build
+                .arg(output)
+                .args(["--host-api", "3"])
+                .stdout(Stdio::from(io::stderr())),
+        )?;
+        return Ok(asset);
     }
-    run_command(&mut build)?;
-    Ok(output.join(Module::Aero.asset()))
+    let staging = crate::temporary_directory("emp-aero-api2-package-")?;
+    let built = build
+        .arg(staging.path())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| format!("could not run {python:?}: {error}"))?;
+    if !built.status.success() {
+        return Err(format!("{python:?} failed with {}", built.status));
+    }
+    let mut report: serde_json::Value = serde_json::from_slice(&built.stdout)
+        .map_err(|error| format!("Aero build report: {error}"))?;
+    let candidate = staging.path().join(Module::Aero.asset());
+    run_command(
+        Command::new(&python)
+            .arg("-B")
+            .arg(aero.join("verify_worker.py"))
+            .arg("--binary")
+            .arg(&candidate)
+            .stdout(Stdio::from(io::stderr())),
+    )?;
+    fs::create_dir_all(output).map_err(|error| format!("{}: {error}", output.display()))?;
+    copy(&candidate, &asset)?;
+    let checksum = asset.with_added_extension("sha256");
+    copy(&candidate.with_added_extension("sha256"), &checksum)?;
+    report["asset"] = serde_json::json!(crate::physical(&asset)?);
+    report["checksum"] = serde_json::json!(crate::physical(&checksum)?);
+    println!("{report}");
+    Ok(asset)
 }
 
 type PackageProbe = (ModuleManifest, Capabilities);
@@ -1494,41 +1529,18 @@ mod tests {
         manifest: &emp_modules::manifest::ModuleManifest,
         panel: &str,
     ) -> Result {
-        let mut python = Command::new("python3");
-        python
-            .args([
-                "-B",
-                "-c",
-                r#"
-import json, sys
-source, sink = sys.stdin.buffer, sys.stdout.buffer
-manifest, panel = json.loads(sys.argv[1]), sys.argv[2]
-while header := source.readline():
-    length = int(header.split(b":", 1)[1])
-    assert source.readline() == b"\r\n"
-    request = json.loads(source.read(length))
-    result = {"manifest": manifest} if request["method"] == "module.initialize" else panel
-    reply = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
-    sink.write(f"Content-Length: {len(reply)}\r\n\r\n".encode() + reply)
-    sink.flush()
-"#,
-            ])
-            .arg(
-                Initialized {
-                    manifest: manifest.clone(),
-                    data_port: None,
-                }
-                .with_capabilities(&[("lifecycle", 1)])["manifest"]
-                    .to_string(),
-            )
-            .arg(panel);
+        let initialized = Initialized {
+            manifest: manifest.clone(),
+            data_port: None,
+        }
+        .with_capabilities(&[("lifecycle", 1)]);
         let source = fs::read_to_string(root.join("Cargo.toml")).unwrap();
         let version = crate::check::modules::version(&source, "version").unwrap();
         probe_rust_api3(
             Module::Decision,
             root,
             version,
-            python,
+            package_probe_worker(&initialized, panel),
             Path::new("probe-fixture"),
         )
         .map(drop)
@@ -1555,6 +1567,7 @@ while header := source.readline():
         let (dir, mut manifest) = decision_probe_fixture();
         let panel = "export function mount() {}\n";
         fs::write(dir.path().join("web/panel.js"), panel).unwrap();
+        run_decision_probe(dir.path(), &manifest, panel).unwrap();
         let Contribution::EsmPanel(declaration) = &mut manifest.contributions[1] else {
             unreachable!()
         };
@@ -1567,38 +1580,38 @@ while header := source.readline():
     }
 
     #[cfg(unix)]
-    #[test]
-    fn aero_source_exposes_the_packaged_panel_contract() {
-        let worker = project_root().join("modules/aero/worker_api3.py");
-        let mut python = Command::new("python3");
-        python.arg("-B").arg(&worker);
-        probe_aero_api3(python, &worker).unwrap();
+    fn package_probe_worker(initialized: &serde_json::Value, panel: &str) -> Command {
+        let mut worker = Command::new("/bin/sh");
+        worker
+            .args(["-c", "exec 3>&1 1>&2; exec \"$@\"", "fixture"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "package::tests::probe_worker", "--nocapture"])
+            .env("EMP_TEST_PACKAGE_INITIALIZED", initialized.to_string())
+            .env("EMP_TEST_PACKAGE_PANEL", panel);
+        worker
     }
 
     #[cfg(unix)]
     #[test]
-    fn aero_package_probe_fixture() {
-        let Ok(manifest) = std::env::var("EMP_TEST_AERO_PACKAGE_MANIFEST") else {
+    fn probe_worker() {
+        let Ok(initialized) = std::env::var("EMP_TEST_PACKAGE_INITIALIZED") else {
             return;
         };
-        let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let mut initialized: serde_json::Value = serde_json::from_str(&initialized).unwrap();
+        let _listener = initialized.get_mut("data_port").map(|port| {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            *port = serde_json::json!(listener.local_addr().unwrap().port());
+            listener
+        });
+        let panel = std::env::var("EMP_TEST_PACKAGE_PANEL").unwrap();
         let mut handlers = Handlers::default();
-        handlers.register(INITIALIZE, move |_, _, _| {
-            Ok(serde_json::json!({"manifest":manifest,"data_port":port}))
-        });
-        handlers.register(READ_PANEL, |_, _, _| {
-            Ok(serde_json::json!(
-                include_str!("../../modules/aero/web-api3/panel.js").replace("\r\n", "\n")
-            ))
-        });
+        handlers.register(INITIALIZE, move |_, _, _| Ok(initialized.clone()));
+        handlers.register(READ_PANEL, move |_, _, _| Ok(serde_json::json!(panel)));
         let output = File::options().write(true).open("/dev/fd/3").unwrap();
         Peer::connect(Side::Module, BufReader::new(io::stdin()), output, handlers)
             .unwrap()
             .wait()
             .unwrap();
-        drop(listener);
     }
 
     #[cfg(unix)]
@@ -1619,17 +1632,12 @@ while header := source.readline():
                     "requests":[{"kind":"settings.read"},{"kind":"settings.write"},{"kind":"notification.show"}]}
             ]
         });
+        let panel = include_str!("../../modules/aero/web-api3/panel.js").replace("\r\n", "\n");
         let run = |manifest: &serde_json::Value| {
-            let mut worker = Command::new("/bin/sh");
-            worker
-                .args(["-c", "exec 3>&1 1>&2; exec \"$@\"", "fixture"])
-                .arg(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "package::tests::aero_package_probe_fixture",
-                    "--nocapture",
-                ])
-                .env("EMP_TEST_AERO_PACKAGE_MANIFEST", manifest.to_string());
+            let worker = package_probe_worker(
+                &serde_json::json!({"manifest": manifest, "data_port": null}),
+                &panel,
+            );
             probe_aero_api3(worker, Path::new("Aero package fixture"))
         };
         let capabilities = serde_json::json!({

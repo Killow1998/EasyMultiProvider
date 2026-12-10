@@ -25,8 +25,6 @@ pub fn run(args: &[String]) -> Result {
     }
     if skip_aero {
         println!("module-e2e: 显式跳过 M04 Aero (--skip-aero)");
-    } else if std::env::var_os("EMP_AERO_PYTHON").is_none_or(|value| value.is_empty()) {
-        return Err("设置 EMP_AERO_PYTHON 指向装有 PyInstaller 的 Python".into());
     }
     let root = project_root();
     let temporary = temporary_directory("emp-module-e2e-")?;
@@ -90,13 +88,6 @@ pub fn run(args: &[String]) -> Result {
         run_counted_tests(
             "module-e2e Aero additional scenarios",
             aero().args(["e2e::aero::", "--skip", "m04_"]),
-        )?;
-        execute(
-            Command::new(std::env::var_os("EMP_AERO_PYTHON").unwrap())
-                .arg("-B")
-                .arg(root.join("modules/aero/verify_worker.py"))
-                .arg("--binary")
-                .arg(api2),
         )?;
     }
     if aero_only {
