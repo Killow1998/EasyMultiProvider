@@ -706,15 +706,11 @@ for (const protocol of [2, 3]) {
     await page.clock.runFor(1500);
     await expect(approvalButtons(page)).toHaveCount(1);
     await expect(page.getByRole('heading', {name:'EMPT', exact:true})).toBeVisible();
+    const status = await emp.json('/api/modules');
+    status.modules.find(row => row.id === 'team').ui.panel.generation++;
     const script = await responseGates('/assets/module-team.js');
-    const swap = async route => {
-      if (route.request().method() !== 'GET') return route.fallback();
-      const response = await route.fetch();
-      const status = await response.json();
-      status.modules.find(row => row.id === 'team').ui.panel.generation++;
-      await route.fulfill({response, json:status});
-    };
-    await page.route('**/api/modules', swap);
+    await page.route('**/api/modules', route => route.request().method() === 'GET'
+      ? route.fulfill({json:status}) : route.fallback());
     await signalModulesChanged(page);
     expect((await script.arrived).response.status()).toBe(200);
     await expect(approvalButtons(page)).toHaveCount(0);
@@ -1205,21 +1201,24 @@ test('S11d 06 API2 sign-out cancels budget history from the signed-out identity'
 
 for (const protocol of [2, 3]) {
   test(`S11d 07 API${protocol} retries a failed first identity read on the minute refresh`, async ({page, teamDevice, teamServer}) => {
-    await teamReviewDevice(page, teamDevice, teamServer, protocol);
+    const emp = await teamReviewDevice(page, teamDevice, teamServer, protocol);
     await signInTeam(page, teamServer, 'manager');
     await addPendingMember(teamServer);
+    await page.goto('about:blank');
     await page.route('**/api/team/status', route => route.fulfill({
       status:503, json:{error:{message:'Temporary identity read failure'}}
     }), {times:1});
     const first = teamResponse(page, 'status');
-    await page.reload();
+    await page.goto(emp.baseURL);
     const rejected = await first;
     expect(rejected.status()).toBe(503);
     await rejected.finished();
     await browserTurn(page);
     await expect(approvalButtons(page)).toHaveCount(0);
+    const recovered = teamResponse(page, 'status');
     const budget = teamResponse(page, 'notices');
     await page.clock.runFor(60000);
+    expect((await recovered).status()).toBe(200);
     expect((await budget).status()).toBe(200);
     await expect(page.getByRole('heading', {name:'EMPT', exact:true})).toBeVisible();
     await page.clock.runFor(1500);

@@ -324,28 +324,37 @@ test('SYNC16c CPA quota and history stay separate when the same connection chang
   }
 });
 
-test('SYNC16c model editor keeps the official source and preserves a manual override on refresh', async ({ page, emp, upstream }) => {
+test('SYNC16c model editor keeps the official source and preserves a manual override on refresh', async ({ page, emp, upstream, responseGates }) => {
   upstream.models = ['gpt-5.6-sol'];
   await emp.login(page);
   await addAPIService(page, 'Model evidence', upstream.url + '/v1');
   await serviceCard(page, 'Model evidence').getByRole('button', {name:'Manage models',exact:true}).click();
   const editor = dialog(page);
-  await editor.getByRole('button', {name:'Update model list', exact:true}).click();
+  const refresh = editor.getByRole('button', {name:'Update model list', exact:true});
+  await refresh.click();
+  await expect(refresh).toBeEnabled();
   await editor.getByRole('button', {name:'Show model', exact:true}).click();
+  await expect(editor.getByRole('button', {name:'Hide model', exact:true})).toBeVisible();
   await editor.getByRole('button', {name:'Edit model', exact:true}).click();
   const context = editor.locator('#modal_model_context');
   await expect(context).toHaveValue('1050000');
-  const metadata = page.waitForResponse(response => new URL(response.url()).pathname === '/api/models/metadata');
+  const metadata = await responseGates('/api/models/metadata', 'POST');
   await editor.getByRole('button', {name:'Check model capabilities',exact:true}).click();
-  expect(await (await metadata).json()).toMatchObject({
+  const {response} = await metadata.arrived;
+  expect(await response.json()).toMatchObject({
     context_window:1050000,capability_sources:{context_window:{source:'official'}},
   });
-  await expect(editor.getByRole('link', {name:'Official model reference',exact:true}).first()).toHaveAttribute(
+  await expect(editor.locator('#modal_model_context_evidence').getByRole('link', {name:'Official model reference',exact:true})).toHaveAttribute(
     'href', 'https://developers.openai.com/api/docs/models/gpt-5.6-sol',
   );
   await context.fill('110000');
+  metadata.release();
+  await expect(page.locator('#notification')).toContainText('Model metadata checked. Manual settings were kept.');
+  await expect(context).toHaveValue('110000');
+  const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/config'
+    && response.request().method() === 'POST');
   await editor.getByRole('button', {name:'Save model',exact:true}).click();
-  const refresh = editor.getByRole('button', {name:'Update model list',exact:true});
+  expect((await saved).status()).toBe(200);
   await refresh.click();
   await expect(refresh).toBeEnabled();
   await editor.getByRole('button', {name:'Edit model',exact:true}).click();
