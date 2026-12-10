@@ -105,13 +105,20 @@ function createSubscriptionSettings({draftFor,$,tr,esc,api,services,closeModal,n
     candidate.controller.abort();
     const controller=candidate.controller=new AbortController();
     const button=$('subscription_model_refresh');
+    const list=$('subscription_model_list');
+    const save=$('modal_submit');
+    const saveDisabled=save.disabled;
     button.disabled=true;
+    list.inert=true;
+    save.disabled=true;
     let result;
     try{
       result=await api('/api/accounts/'+encodeURIComponent(candidate.account.id)+'/models'+(refresh?'/refresh':''),{...(refresh?{method:'POST',body:'{}'}:{}),signal:controller.signal});
     }catch(error){if(current(candidate)&&!controller.signal.aborted)$('modal_status').textContent=error.message;}
     if(!current(candidate)||controller.signal.aborted)return;
     button.disabled=false;
+    list.inert=false;
+    save.disabled=saveDisabled;
     if(result){
       capture(candidate);
       candidate.models=result.models;
@@ -136,7 +143,11 @@ function createSubscriptionSettings({draftFor,$,tr,esc,api,services,closeModal,n
       }
       capture(candidate);const windows=Object.fromEntries(Object.entries(candidate.windows).map(([model,value])=>[model,Number(value)]));
       const updated=applySubscriptionPreferences(config.copy(),{id,native:candidate.native,hidden:candidate.hidden,windows,syncModels:candidate.syncModels});
-      await config.save(tr("models.account_saved"),updated);if(current(candidate))closeModal();
+      const refresh=$('subscription_model_refresh');
+      refresh.disabled=true;
+      try{await config.save(tr("models.account_saved"),updated);}
+      finally{if(current(candidate))refresh.disabled=false;}
+      if(current(candidate))closeModal();
     },navigation);
     editor=candidate;
     $('modal_submit').disabled=true;

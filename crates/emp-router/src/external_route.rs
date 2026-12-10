@@ -462,7 +462,7 @@ impl<'a> ExternalRouter<'a> {
             self.check_cancelled()?;
             Ok((
                 vertex::endpoint(route, stream)?,
-                vertex::headers(provider, incoming).await?,
+                vertex::headers(self.client, provider, incoming).await?,
             ))
         } else {
             Ok((

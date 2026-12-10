@@ -5,6 +5,15 @@ use emp_domain::model_values::trim_whitespace;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+pub fn local_token_claims(token: &str) -> Option<Value> {
+    let payload = token.split('.').nth(1)?;
+    if payload.len() > MAX_AUTH_BYTES {
+        return None;
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    serde_json::from_slice(&decoded).ok()
+}
+
 fn auth_identities(auth: &Value) -> BTreeSet<(String, String)> {
     let Some(auth) = auth.as_object() else {
         return BTreeSet::new();
@@ -40,10 +49,7 @@ fn auth_identities(auth: &Value) -> BTreeSet<(String, String)> {
         let claims = tokens
             .get(token)
             .and_then(Value::as_str)
-            .and_then(|jwt| jwt.split('.').nth(1))
-            .filter(|payload| payload.len() <= MAX_AUTH_BYTES)
-            .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            .and_then(local_token_claims);
         if let Some(claims) =
             claims.and_then(|claims| claims.get("https://api.openai.com/auth").cloned())
         {

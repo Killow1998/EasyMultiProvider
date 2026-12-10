@@ -31,14 +31,6 @@ const INHERITED_ENVIRONMENT: &[&str] = &[
     "LANG",
     "LC_ALL",
     "TERM",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "CODEX_CA_CERTIFICATE",
@@ -117,6 +109,13 @@ pub struct QuotaError {
 }
 
 impl QuotaError {
+    fn auth_required() -> Self {
+        Self::new(
+            "Codex account needs sign-in; sign in again and re-import the account",
+            "quota_auth_required",
+        )
+    }
+
     pub fn new(message: impl Into<String>, code: &'static str) -> Self {
         Self {
             message: message.into(),

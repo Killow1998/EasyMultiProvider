@@ -61,10 +61,7 @@ fn classify_rpc_error(method: &str, error: &Value) -> QuotaError {
             .contains("authentication required"));
     let status = rpc_http_status(message);
     if auth_required || status == Some(401) {
-        return QuotaError::new(
-            "Codex account needs sign-in; sign in again and re-import the account",
-            "quota_auth_required",
-        );
+        return QuotaError::auth_required();
     }
     if status == Some(403) {
         return QuotaError::new(

@@ -93,7 +93,7 @@ test.describe('U01 订阅导入与偏好', () => {
     config: { native_model_context_windows: { 'gpt-retained': 180000 } },
   } });
 
-  test('U01 auth.json 文件与粘贴合并到 Other；偏好取消、同步、保存并重读', async ({ page, emp }) => {
+  test('U01 auth.json 文件与粘贴合并到 Other；偏好取消、同步、保存并重读', async ({ page, emp, responseGates }) => {
     await emp.login(page);
     const authPath = join(emp.codexHome, 'auth.json');
     const nativeBefore = await readFile(authPath, 'utf8');
@@ -120,7 +120,16 @@ test.describe('U01 订阅导入与偏好', () => {
     await context.fill('100000');
     await dialog(page).getByRole('button', { name: 'Sync visibility and context to other subscriptions', exact: true }).click();
     await dialog(page).getByRole('button', { name: 'Hide model', exact: true }).click();
+    const refresh = dialog(page).getByRole('button', { name: 'Refresh model list', exact: true });
+    const saving = await responseGates('/api/config', 'POST');
     await dialog(page).getByRole('button', { name: 'Save changes', exact: true }).click();
+    const {response} = await saving.arrived;
+    try {
+      expect(response.status()).toBe(200);
+      await expect(refresh).toBeDisabled();
+    } finally {
+      saving.release();
+    }
     await expect(dialog(page)).toBeHidden();
     const config = await emp.config();
     expect(config.native_hidden_models).toContain('gpt-fixture');
@@ -134,4 +143,70 @@ test.describe('U01 订阅导入与偏好', () => {
     await expect(context).toHaveValue('100000');
     await expect(dialog(page).getByRole('button', { name: 'Show model', exact: true })).toBeVisible();
   });
+
+  for (const status of [200, 503]) {
+    test(`U01 订阅刷新返回 ${status} 时保留草稿并冻结保存`, async ({ page, emp }) => {
+      await emp.login(page);
+      const native = serviceCard(page, 'Native');
+      const initial = page.waitForResponse(response => /\/api\/accounts\/[^/]+\/models$/.test(new URL(response.url()).pathname));
+      await native.getByRole('button', { name: 'Manage models', exact: true }).click();
+      const catalog = await (await initial).json();
+      const editor = dialog(page);
+      const context = editor.getByRole('spinbutton', { name: 'Maximum context window (tokens)', exact: true });
+      const refresh = editor.getByRole('button', { name: 'Refresh model list', exact: true });
+      const save = editor.getByRole('button', { name: 'Save changes', exact: true });
+      await context.fill('120000');
+      await editor.getByRole('button', { name: 'Hide model', exact: true }).click();
+
+      const refreshPath = /\/api\/accounts\/[^/]+\/models\/refresh$/;
+      let releaseRefresh;
+      const refreshHeld = new Promise(resolve => { releaseRefresh = resolve; });
+      await page.route(refreshPath, async route => {
+        await refreshHeld;
+        await route.fulfill({status, json:status === 200 ? {
+          models: catalog.models.map(model => model.id === 'gpt-fixture'
+            ? {...model, display_name: 'Refreshed GPT'} : model),
+        } : {error:{message:'Fixture catalog unavailable'}}});
+      }, {times:1});
+      let refreshes = 0, saves = 0;
+      page.on('request', request => {
+        if (request.method() !== 'POST') return;
+        const path = new URL(request.url()).pathname;
+        if (refreshPath.test(path)) refreshes++;
+        if (path === '/api/config') saves++;
+      });
+      try {
+        const started = page.waitForRequest(request => refreshPath.test(new URL(request.url()).pathname));
+        await refresh.click();
+        await started;
+        await expect(save).toBeDisabled();
+        await expect(refresh).toBeDisabled();
+        expect(await editor.locator('input[name="subscription_context"]').evaluate(input => {
+          input.focus();
+          return document.activeElement === input;
+        })).toBe(false);
+        await save.evaluate(button => button.click());
+        expect((await emp.config()).native_model_context_windows).toEqual({'gpt-retained':180000});
+        expect(saves).toBe(0);
+      } finally {
+        releaseRefresh();
+      }
+      await expect(save).toBeEnabled();
+      await expect(context).toHaveValue('120000');
+      await expect(editor.getByRole('button', { name: 'Show model', exact: true })).toBeVisible();
+      if (status === 200) {
+        await expect(editor.getByText('Refreshed GPT', {exact:true})).toBeVisible();
+      } else {
+        await expect(editor.getByText('Fixture catalog unavailable', {exact:true})).toBeVisible();
+      }
+
+      await save.click();
+      await expect(editor).toBeHidden();
+      expect(saves).toBe(1);
+      expect(refreshes).toBe(1);
+      const stored = await emp.storedConfig();
+      expect(stored.native_model_context_windows).toEqual({'gpt-retained':180000,'gpt-fixture':120000});
+      expect(stored.native_hidden_models).toContain('gpt-fixture');
+    });
+  }
 });

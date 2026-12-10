@@ -88,6 +88,7 @@ impl UpdateState {
             restart_args.push("--open-browser".to_owned());
         }
         let executable = std::env::current_exe().unwrap_or_default();
+        let proxy_policy = emp_transport::ProxyPolicy::dynamic_environment();
         let manager = UpdateManager::with_startup_hooks(
             executable,
             restart_args,
@@ -95,6 +96,16 @@ impl UpdateState {
             endpoints,
             installation_rolled_back,
             UpdateHooks::new(begin_handoff, reopen_handoff, handoff)
+                .with_proxy_selection(move |url| {
+                    proxy_policy
+                        .proxy_for_endpoint(
+                            url.scheme(),
+                            url.host_str()
+                                .expect("validated update host")
+                                .trim_matches(['[', ']']),
+                        )
+                        .map_err(|_| UpdateError("update_failed"))
+                })
                 .with_observer(move |event, fields| {
                     diagnostics.journal.event("info", event, fields)
                 })

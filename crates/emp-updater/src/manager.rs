@@ -64,6 +64,7 @@ struct Inner {
     dpkg_query: PathBuf,
     restart_args: Vec<String>,
     endpoints: UpdateEndpoints,
+    select_proxy: Option<Arc<SelectProxy>>,
     begin_handoff: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     reopen_handoff: Arc<dyn Fn() + Send + Sync>,
     handoff: Arc<dyn Fn() -> Result<()> + Send + Sync>,
@@ -77,6 +78,7 @@ type ShutdownRace =
     dyn Fn(Option<Duration>, Pin<&mut (dyn Future<Output = ()> + Send)>) -> bool + Send + Sync;
 
 type UpdateObserver = dyn Fn(&str, &serde_json::Value) + Send + Sync;
+type SelectProxy = dyn Fn(&Url) -> Result<Option<String>> + Send + Sync;
 type PrepareModules = dyn Fn(&UpdateManager, &str) -> Result<PreparedModules> + Send + Sync;
 type ModuleHandoff = dyn FnOnce(&dyn Fn() -> Result<()>) -> Result<()>;
 
@@ -91,6 +93,7 @@ pub struct UpdateHooks {
     handoff: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     observe: Arc<UpdateObserver>,
     prepare_modules: Option<Arc<PrepareModules>>,
+    select_proxy: Option<Arc<SelectProxy>>,
 }
 
 impl UpdateHooks {
@@ -106,6 +109,7 @@ impl UpdateHooks {
             handoff: Arc::new(handoff),
             observe: Arc::new(|_, _| {}),
             prepare_modules: None,
+            select_proxy: None,
         }
     }
 
@@ -123,6 +127,14 @@ impl UpdateHooks {
         F: Fn(&UpdateManager, &str) -> Result<PreparedModules> + Send + Sync + 'static,
     {
         self.prepare_modules = Some(Arc::new(prepare));
+        self
+    }
+
+    pub fn with_proxy_selection<F>(mut self, select_proxy: F) -> Self
+    where
+        F: Fn(&Url) -> Result<Option<String>> + Send + Sync + 'static,
+    {
+        self.select_proxy = Some(Arc::new(select_proxy));
         self
     }
 
@@ -241,6 +253,7 @@ impl UpdateManager {
             dpkg_query: super::linux::default_query().to_owned(),
             restart_args,
             endpoints,
+            select_proxy: hooks.select_proxy,
             begin_handoff: hooks.begin_handoff,
             reopen_handoff: hooks.reopen_handoff,
             handoff: hooks.handoff,
@@ -271,6 +284,7 @@ impl UpdateManager {
         .expect("module update client configuration is valid");
         let inner = Arc::get_mut(&mut updater.0).unwrap();
         inner.observe = Arc::clone(&self.0.observe);
+        inner.select_proxy = self.0.select_proxy.clone();
         inner.stop_background = Some(Box::new(stop));
         let mut pending: Vec<_> = pending.into_iter().map(|item| (item, None)).collect();
         while !pending.is_empty() {
@@ -308,7 +322,7 @@ impl UpdateManager {
             .is_some_and(|stop| stop(Some(wait), pin!(pending())))
     }
 
-    fn client_builder(&self) -> reqwest::ClientBuilder {
+    fn client_builder(&self, url: &Url) -> Result<reqwest::ClientBuilder> {
         let mut client_builder = reqwest::Client::builder()
             .https_only(!self.0.endpoints.allow_loopback_http)
             .redirect(reqwest::redirect::Policy::none())
@@ -317,8 +331,14 @@ impl UpdateManager {
             .user_agent(format!("EMP/{}", self.snapshot().current_version));
         if self.0.endpoints.allow_loopback_http {
             client_builder = client_builder.no_proxy();
+        } else if let Some(select_proxy) = &self.0.select_proxy {
+            client_builder = client_builder.no_proxy();
+            if let Some(proxy) = select_proxy(url)? {
+                client_builder = client_builder
+                    .proxy(reqwest::Proxy::all(proxy).map_err(|_| UpdateError("update_failed"))?);
+            }
         }
-        client_builder
+        Ok(client_builder)
     }
 
     pub fn startup_pending(&self) -> bool {

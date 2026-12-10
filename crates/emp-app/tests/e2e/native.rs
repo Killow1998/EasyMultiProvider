@@ -68,13 +68,13 @@ fn gemini_and_vertex_complete_and_sse_keep_paths_auth_models_text_and_usage() {
     let workspace = Workspace::new();
     std::fs::create_dir(workspace.root.join("empty-certs"))
         .expect("isolated certificate directory");
-    let proxy = HttpsProxy::start(&workspace.root, &upstream);
+    let proxy = HttpsProxy::start(&workspace.root, &upstream, &oauth);
     let credentials = workspace.root.join("fake-adc.json");
     write_file(
         &credentials,
         &json!({
             "type": "authorized_user", "client_id": "fixture-id", "client_secret": "fixture-secret",
-            "refresh_token": "fixture-refresh", "token_uri": format!("{}/token", oauth.base_url()),
+            "refresh_token": "fixture-refresh", "token_uri": "https://oauth2.googleapis.com/token",
         })
         .to_string(),
     );
@@ -145,7 +145,7 @@ fn gemini_and_vertex_complete_and_sse_keep_paths_auth_models_text_and_usage() {
         .args(workspace.serve_arguments())
         .env("PATH", workspace.root.join("empty-bin"))
         .env_remove("NVM_DIR")
-        .env("HTTPS_PROXY", proxy.url())
+        .env("wss_proxy", proxy.url())
         .env("SSL_CERT_FILE", &proxy.certificate)
         .env("SSL_CERT_DIR", workspace.root.join("empty-certs"))
         .env("GOOGLE_APPLICATION_CREDENTIALS", &credentials)
@@ -167,6 +167,22 @@ fn gemini_and_vertex_complete_and_sse_keep_paths_auth_models_text_and_usage() {
                 "{id}/{streaming}: {}",
                 response.text()
             );
+            if mode == "vertex_adc" && !streaming {
+                assert_eq!(proxy.next_connect(), "oauth2.googleapis.com:443");
+                let refresh = oauth.next_forwarded();
+                assert_eq!(refresh.method, "POST");
+                assert_eq!(refresh.path, "/token");
+                assert_eq!(
+                    refresh.body.unwrap(),
+                    json!({
+                        "grant_type": "refresh_token",
+                        "client_id": "fixture-id",
+                        "client_secret": "fixture-secret",
+                        "refresh_token": "fixture-refresh",
+                        "scopes": "https://www.googleapis.com/auth/cloud-platform",
+                    })
+                );
+            }
             assert_eq!(proxy.next_connect(), host);
             let request = upstream.next_forwarded();
             let suffix = match (wire, streaming) {
@@ -236,4 +252,5 @@ fn gemini_and_vertex_complete_and_sse_keep_paths_auth_models_text_and_usage() {
             upstream.assert_idle();
         }
     }
+    oauth.assert_idle();
 }

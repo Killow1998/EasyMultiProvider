@@ -789,20 +789,20 @@ impl UpdateManager {
         if self.background_stopped(Duration::ZERO) {
             return Err(UpdateError("module_migration_stopped"));
         }
-        let builder = self.client_builder();
-        let client = match self.0.stop_background.as_deref() {
-            Some(stop) => builder
-                .build()
-                .map(|client| Client::Background(client, stop)),
-            None => reqwest::blocking::ClientBuilder::from(builder)
-                .timeout(Duration::from_secs(600))
-                .build()
-                .map(Client::Blocking),
-        }
-        .map_err(|_| UpdateError("update_failed"))?;
         let mut url = Url::parse(raw_url).map_err(|_| UpdateError("invalid_download_url"))?;
         for redirect in 0..=MAX_REDIRECTS {
             self.validate_url(&url)?;
+            let builder = self.client_builder(&url)?;
+            let client = match self.0.stop_background.as_deref() {
+                Some(stop) => builder
+                    .build()
+                    .map(|client| Client::Background(client, stop)),
+                None => reqwest::blocking::ClientBuilder::from(builder)
+                    .timeout(Duration::from_secs(600))
+                    .build()
+                    .map(Client::Blocking),
+            }
+            .map_err(|_| UpdateError("update_failed"))?;
             let etag = (url.as_str() == raw_url)
                 .then_some(etag)
                 .flatten()

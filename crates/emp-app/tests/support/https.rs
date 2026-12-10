@@ -28,7 +28,7 @@ pub struct HttpsProxy {
 }
 
 impl HttpsProxy {
-    pub fn start(root: &Path, upstream: &Upstream) -> Self {
+    pub fn start(root: &Path, upstream: &Upstream, oauth: &Upstream) -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut ca = CertificateParams::new(Vec::<String>::new()).expect("CA parameters");
         ca.not_before = date_time_ymd(2025, 1, 1);
@@ -46,6 +46,7 @@ impl HttpsProxy {
         let mut leaf = CertificateParams::new(vec![
             "aiplatform.googleapis.com".to_owned(),
             "us-central1-aiplatform.googleapis.com".to_owned(),
+            "oauth2.googleapis.com".to_owned(),
         ])
         .expect("leaf parameters");
         leaf.not_before = date_time_ymd(2025, 1, 1);
@@ -73,6 +74,10 @@ impl HttpsProxy {
             .expect("upstream URL")
             .port()
             .expect("upstream port");
+        let oauth_port = url::Url::parse(&oauth.base_url())
+            .expect("OAuth URL")
+            .port()
+            .expect("OAuth port");
         let (connected, connects) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
@@ -100,16 +105,16 @@ impl HttpsProxy {
                         .strip_prefix("CONNECT ")
                         .and_then(|line| line.strip_suffix(" HTTP/1.1"))
                         .expect("CONNECT request");
-                    // Background egress such as the pricing table download is refused.
-                    if !matches!(
-                        authority,
+                    let destination_port = match authority {
                         "aiplatform.googleapis.com:443"
-                            | "us-central1-aiplatform.googleapis.com:443"
-                    ) {
-                        let _ = stream
-                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
-                        return;
-                    }
+                        | "us-central1-aiplatform.googleapis.com:443" => upstream_port,
+                        "oauth2.googleapis.com:443" => oauth_port,
+                        _ => {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                            return;
+                        }
+                    };
                     connected
                         .send(authority.to_owned())
                         .expect("record CONNECT");
@@ -131,7 +136,7 @@ impl HttpsProxy {
                         })
                         .map(|(name, value)| (name.as_str(), value.as_str()))
                         .collect();
-                    let response = http(upstream_port, method, path, &headers, &body);
+                    let response = http(destination_port, method, path, &headers, &body);
                     stream
                         .sock
                         .set_deadline(&Deadline::after(test_timeout(Duration::from_secs(5))));
