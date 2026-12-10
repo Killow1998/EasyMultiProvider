@@ -8,7 +8,7 @@ use emp_domain::{
     normalize_output_modalities, normalize_supported_protocols, output_modalities_metadata_source,
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const SCALAR_FIELDS: [&str; 7] = [
     "supports_reasoning",
@@ -63,7 +63,7 @@ pub fn merge_selected_models(
         config,
         provider_id,
         discovered,
-        &SelectedModels::parse(selected)?,
+        Some(&SelectedModels::parse(selected)?),
         observed_at,
         official_registry::snapshot,
     )
@@ -90,11 +90,13 @@ pub fn merge_model_selection(
     config: &Value,
     provider_id: &str,
     discovered: &[Value],
-    selected: &SelectedModels,
+    selected: Option<&SelectedModels>,
     observed_at: &str,
     registry: RegistrySource,
 ) -> Result<DiscoveryMerge, ConfigError> {
-    let selected = &selected.0;
+    let Some(SelectedModels(selected)) = selected else {
+        return refresh_configured_models(config, provider_id, discovered, observed_at, registry);
+    };
     let available = discovered
         .iter()
         .filter_map(|item| item.get("upstream_id").and_then(Value::as_str))
@@ -155,7 +157,39 @@ pub fn merge_model_selection(
     })
 }
 
+fn refresh_configured_models(
+    config: &Value,
+    provider: &str,
+    discovered: &[Value],
+    observed_at: &str,
+    registry: RegistrySource,
+) -> Result<DiscoveryMerge, ConfigError> {
+    let by_id: BTreeMap<_, _> = discovered
+        .iter()
+        .filter_map(|item| item["upstream_id"].as_str().map(|id| (id, item)))
+        .collect();
+    let mut updated = config.clone();
+    for model in updated["models"].as_array_mut().expect("normalized models") {
+        if model["provider"] == provider
+            && let Some(item) = model["upstream_id"].as_str().and_then(|id| by_id.get(id))
+        {
+            merge_existing(model, item, observed_at);
+        }
+    }
+    Ok(DiscoveryMerge {
+        config: normalize_configuration_with_registry(Some(&updated), registry)?,
+        available: discovered.len(),
+        added: 0,
+        hidden: 0,
+    })
+}
+
 fn merge_existing(existing: &mut Value, item: &Value, observed_at: &str) {
+    if existing["image_input"]["source"] != "observed"
+        && let Some(image_input) = advertised_image_input(item)
+    {
+        existing["image_input"] = image_input;
+    }
     for field in SCALAR_FIELDS.into_iter().chain(LIST_FIELDS) {
         let Some(value) = meaningful_field(item, field) else {
             continue;
@@ -170,10 +204,11 @@ fn merge_existing(existing: &mut Value, item: &Value, observed_at: &str) {
             "supported_protocols" => json!(normalize_supported_protocols(Some(value))),
             _ => value.clone(),
         };
-        set_source(existing, field, incoming, observed_at);
-        if field == "context_window" && item["capability_sources"][field]["input_only"] == true {
-            existing["capability_sources"][field]["input_only"] = true.into();
-        }
+        set_source(
+            existing,
+            field,
+            discovery_provenance(item, field, incoming, observed_at),
+        );
     }
     for field in NESTED_FIELDS {
         let Some(value) = item
@@ -195,7 +230,11 @@ fn merge_existing(existing: &mut Value, item: &Value, observed_at: &str) {
             existing["capabilities"] = json!({});
         }
         existing["capabilities"][field] = value.clone();
-        set_source(existing, field, incoming, observed_at);
+        set_source(
+            existing,
+            field,
+            discovery_provenance(item, field, incoming, observed_at),
+        );
     }
     if let Some(efforts) = item.get("catalog_efforts") {
         existing["catalog_efforts"] = efforts.clone();
@@ -228,21 +267,19 @@ pub fn build_new_model(item: &Value, provider: &str, observed_at: &str) -> Value
             } else {
                 "advertised"
             };
-            sources.insert(field.to_owned(), provenance(source, observed_at));
+            sources.insert(
+                field.to_owned(),
+                discovery_provenance(item, field, source, observed_at),
+            );
         }
     }
     for field in SCALAR_FIELDS.into_iter().chain(LIST_FIELDS) {
         if meaningful_field(item, field).is_some() {
             sources.insert(
                 field.to_owned(),
-                provenance(incoming_source(item, field), observed_at),
+                discovery_provenance(item, field, incoming_source(item, field), observed_at),
             );
         }
-    }
-    if let Some(window) = sources.get_mut("context_window")
-        && item["capability_sources"]["context_window"]["input_only"] == true
-    {
-        window["input_only"] = true.into();
     }
     let mut model = json!({
         "id": format!("{provider}/{upstream}"), "provider": provider, "upstream_id": upstream,
@@ -266,10 +303,24 @@ pub fn build_new_model(item: &Value, provider: &str, observed_at: &str) -> Value
     if let Some(efforts) = item.get("catalog_efforts") {
         model["catalog_efforts"] = efforts.clone();
     }
+    if let Some(image_input) = advertised_image_input(item) {
+        model["image_input"] = image_input;
+    }
     if !capabilities.is_empty() {
         model["capabilities"] = Value::Object(capabilities);
     }
     model
+}
+
+fn advertised_image_input(item: &Value) -> Option<Value> {
+    if field_source(item, "input_modalities") != "advertised" {
+        return None;
+    }
+    let inputs = item["input_modalities"].as_array()?;
+    Some(json!({
+        "supported": inputs.iter().any(|value| value == "image"),
+        "source": "advertised",
+    }))
 }
 
 fn integer(value: Option<&Value>) -> i64 {
@@ -341,15 +392,26 @@ fn source_rank(source: &str) -> usize {
         .position(|(known, _)| *known == source)
         .unwrap_or(0)
 }
-fn provenance(source: &str, observed_at: &str) -> Value {
-    json!({"source": source, "confidence": SOURCES[source_rank(source)].1, "observed_at": observed_at})
+fn discovery_provenance(item: &Value, field: &str, source: &str, observed_at: &str) -> Value {
+    let evidence = &item["capability_sources"][field];
+    let mut provenance = json!({
+        "source": source, "confidence": SOURCES[source_rank(source)].1,
+        "observed_at": evidence["observed_at"].as_str().unwrap_or(observed_at),
+    });
+    if field == "context_window" && evidence["input_only"] == true {
+        provenance["input_only"] = true.into();
+    }
+    if source == "official" && evidence["reference_url"].is_string() {
+        provenance["reference_url"] = evidence["reference_url"].clone();
+    }
+    provenance
 }
-fn set_source(model: &mut Value, field: &str, source: &str, observed_at: &str) {
+fn set_source(model: &mut Value, field: &str, provenance: Value) {
     if !model
         .get("capability_sources")
         .is_some_and(Value::is_object)
     {
         model["capability_sources"] = json!({});
     }
-    model["capability_sources"][field] = provenance(source, observed_at);
+    model["capability_sources"][field] = provenance;
 }

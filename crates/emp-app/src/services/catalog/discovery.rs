@@ -32,7 +32,16 @@ pub(crate) fn metadata(
         &state.backend.diagnostics,
         request_id,
         "model_metadata",
-        |receipt| metadata_inner(state, body, receipt),
+        |receipt| {
+            let mut metadata = metadata_inner(state, body, receipt)?;
+            if let Some(Value::Object(sources)) = metadata.get_mut("capability_sources") {
+                let checked_at = emp_state::observed_at_now();
+                for evidence in sources.values_mut() {
+                    evidence["observed_at"] = json!(checked_at);
+                }
+            }
+            Ok(metadata)
+        },
     )
 }
 
@@ -41,40 +50,72 @@ fn metadata_inner(
     body: &Value,
     receipt: &mut OperationObservation,
 ) -> Result<Value, DiscoveryError> {
-    let Some(provider_id) = body.get("provider").and_then(Value::as_str) else {
-        return Err(DiscoveryError::Invalid(
-            "provider and model are required".into(),
-        ));
-    };
-    let Some(mut model) = body.get("model").and_then(Value::as_str).map(str::to_owned) else {
+    let (Some(provider_id), Some(model)) = (body["provider"].as_str(), body["model"].as_str())
+    else {
         return Err(DiscoveryError::Invalid(
             "provider and model are required".into(),
         ));
     };
     let provider = configured_provider(state, provider_id)?;
-    if let Some(upstream) = model.strip_prefix(&format!("{provider_id}/")) {
-        model = upstream.to_owned();
+    let model = model
+        .strip_prefix(&format!("{provider_id}/"))
+        .unwrap_or(model);
+    if model.trim().is_empty() {
+        return Err(DiscoveryError::Invalid(
+            "provider and model are required".into(),
+        ));
     }
-    let Some(provider) = provider.as_object() else {
-        return Err(DiscoveryError::Unavailable);
-    };
-    let result = receipt.step("fetch_metadata", || {
-        state
-            .backend
-            .transport
-            .runtime
-            .block_on(emp_router::discovery::model_metadata(
-                &state.backend.transport.client,
-                provider,
-                &model,
-            ))
-    });
-    result.map_err(DiscoveryError::Upstream)
+    receipt.step("fetch_metadata", || {
+        let fields = provider.as_object().expect("normalized provider");
+        let transport = &state.backend.transport;
+        let include_evidence = body["include_evidence"] == true;
+        if !include_evidence
+            || provider["base_url"]
+                .as_str()
+                .and_then(|base| url::Url::parse(base).ok())
+                .is_some_and(|base| base.host_str() == Some("generativelanguage.googleapis.com"))
+        {
+            let mut metadata = transport
+                .runtime
+                .block_on(emp_router::discovery::model_metadata(
+                    &transport.client,
+                    fields,
+                    model,
+                ))
+                .map_err(DiscoveryError::Upstream)?;
+            if include_evidence {
+                metadata["capability_sources"]["context_window"] =
+                    json!({"source":"advertised","input_only":true});
+                metadata["capability_sources"]["max_input_tokens"] = json!({"source":"advertised"});
+                metadata["capability_sources"]["output_limit"] = json!({"source":"advertised"});
+            }
+            return Ok(metadata);
+        }
+        let models = if provider.get("vertex").is_some() {
+            super::provider_models::load(state, &provider)
+                .ok_or_else(|| {
+                    DiscoveryError::Invalid(
+                        "Update the model list before checking model capabilities".into(),
+                    )
+                })?
+                .models
+        } else {
+            discover_provider_models(state, &provider)?
+        };
+        let Some(mut metadata) = models.into_iter().find(|row| row["upstream_id"] == model) else {
+            return Ok(json!({"model": model}));
+        };
+        metadata["model"] = json!(model);
+        metadata["input_token_limit"] = metadata["max_input_tokens"].clone();
+        metadata["output_token_limit"] = metadata["output_limit"].clone();
+        Ok(metadata)
+    })
 }
 
 pub(crate) struct ProviderDiscovery {
     provider_id: String,
     cached: bool,
+    refresh_configured: bool,
     selected: Option<Result<SelectedModels, emp_state::ConfigError>>,
 }
 
@@ -87,6 +128,7 @@ impl ProviderDiscovery {
         Ok(Self {
             provider_id: provider_id.to_owned(),
             cached: body["cached"] == true,
+            refresh_configured: body["refresh_configured"] == true,
             selected: body
                 .get("selected")
                 .filter(|value| !value.is_null())
@@ -119,6 +161,7 @@ fn discover_inner(
     let ProviderDiscovery {
         provider_id,
         cached,
+        refresh_configured,
         selected,
     } = operation;
     let provider_id = provider_id.as_str();
@@ -143,40 +186,9 @@ fn discover_inner(
         receipt.check("reuse_verified_models", Some(true));
         saved
     } else {
-        let fields = provider.as_object().expect("normalized provider");
-        let prices = &state.backend.usage.ledger.prices;
-        let claude_cli = provider["execution_backend"] == "claude_cli"
-            && provider["auth_mode"] == "claude_login";
-        let mut models = receipt.step("discover_models", || {
-            if claude_cli {
-                crate::services::claude_cli::model_query::discover(state)
-                    .map_err(DiscoveryError::LocalCli)
-            } else {
-                let vertex_models = if provider.get("vertex").is_some() {
-                    prices.vertex_models()
-                } else {
-                    Vec::new()
-                };
-                state
-                    .backend
-                    .transport
-                    .runtime
-                    .block_on(discover_models(
-                        &state.backend.transport.client,
-                        fields,
-                        &vertex_models,
-                        &(state.backend.configuration.official_models)(),
-                    ))
-                    .map_err(DiscoveryError::Upstream)
-            }
+        let models = receipt.step("discover_models", || {
+            discover_provider_models(state, &provider)
         })?;
-        prices.enrich_models(
-            fields,
-            (state.backend.configuration.official_models)()
-                .identify_provider(fields)
-                .as_deref(),
-            &mut models,
-        );
         let config = state
             .backend
             .configuration
@@ -193,11 +205,11 @@ fn discover_inner(
             })
             .map_err(|_| DiscoveryError::Unavailable)?
     };
-    let Some(selected) = selected else {
+    if selected.is_none() && !refresh_configured {
         return Ok(
             json!({"provider":provider_id,"protocol":provider["protocol"],"available":saved.models.len(),"models":saved.models,"updated_at":saved.updated_at,"added":0}),
         );
-    };
+    }
     match receipt.step("commit_selection", || {
         super::selection::select_models(state, provider_id, &saved.models, selected, &provider)
     }) {
@@ -211,6 +223,44 @@ fn discover_inner(
         }
         Err(error) => Err(error),
     }
+}
+
+fn discover_provider_models(
+    state: &ServerState,
+    provider: &Value,
+) -> Result<Vec<Value>, DiscoveryError> {
+    let fields = provider.as_object().expect("normalized provider");
+    let prices = &state.backend.usage.ledger.prices;
+    let registry = (state.backend.configuration.official_models)();
+    let models = if provider["execution_backend"] == "claude_cli"
+        && provider["auth_mode"] == "claude_login"
+    {
+        crate::services::claude_cli::model_query::discover(state)
+            .map_err(DiscoveryError::LocalCli)?
+    } else {
+        let vertex_models = if provider.get("vertex").is_some() {
+            prices.vertex_models()
+        } else {
+            Vec::new()
+        };
+        let transport = &state.backend.transport;
+        transport
+            .runtime
+            .block_on(discover_models(
+                &transport.client,
+                fields,
+                &vertex_models,
+                &registry,
+            ))
+            .map_err(DiscoveryError::Upstream)?
+    };
+    let mut models = registry.enrich_catalog_models(fields, models);
+    prices.enrich_models(
+        fields,
+        registry.identify_provider(fields).as_deref(),
+        &mut models,
+    );
+    Ok(models)
 }
 
 fn configured_provider(state: &ServerState, provider_id: &str) -> Result<Value, DiscoveryError> {

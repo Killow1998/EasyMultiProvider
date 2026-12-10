@@ -22,11 +22,11 @@ pub(super) fn select_models(
     state: &ServerState,
     provider_id: &str,
     discovered: &[Value],
-    selected: Result<SelectedModels, emp_state::ConfigError>,
+    selected: Option<Result<SelectedModels, emp_state::ConfigError>>,
     expected_provider: &Value,
 ) -> Result<ModelSelection, DiscoveryError> {
     let configuration = &state.backend.configuration;
-    let selected = selected.map_err(ChangeError::invalid)?;
+    let selected = selected.transpose().map_err(ChangeError::invalid)?;
     let catalog_path = generated_catalog_path(state);
     for _ in 0..3 {
         let publication = CatalogPublication::begin(state)
@@ -44,7 +44,7 @@ pub(super) fn select_models(
             &snapshot,
             provider_id,
             discovered,
-            &selected,
+            selected.as_ref(),
             &emp_state::observed_at_now(),
             configuration.official_models,
         )

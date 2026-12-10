@@ -59,7 +59,12 @@ impl OfficialModels {
             .map(|id| json!({"upstream_id":id,"display_name":id}))
             .collect();
         let reference = json!({"base_url": publisher["api_base_urls"][0]});
-        enrich_models(reference.as_object().unwrap(), models, false, registry)
+        enrich_models(
+            reference.as_object().unwrap(),
+            models,
+            ModelList::Provider,
+            registry,
+        )
     }
 
     pub fn identify_provider(&self, provider: &Map<String, Value>) -> Option<String> {
@@ -71,7 +76,15 @@ impl OfficialModels {
         provider: &Map<String, Value>,
         models: Vec<Value>,
     ) -> Vec<Value> {
-        enrich_models(provider, models, false, &self.registry)
+        enrich_models(provider, models, ModelList::Provider, &self.registry)
+    }
+
+    pub fn enrich_catalog_models(
+        &self,
+        provider: &Map<String, Value>,
+        models: Vec<Value>,
+    ) -> Vec<Value> {
+        enrich_models(provider, models, ModelList::Catalog, &self.registry)
     }
 
     /// Refresh known modalities without resetting saved limits or reasoning settings.
@@ -80,7 +93,7 @@ impl OfficialModels {
         provider: &Map<String, Value>,
         models: Vec<Value>,
     ) -> Vec<Value> {
-        enrich_models(provider, models, true, &self.registry)
+        enrich_models(provider, models, ModelList::Saved, &self.registry)
     }
 
     pub fn published_reasoning_levels(&self, publisher: &str, id: &str) -> Option<Value> {
@@ -142,14 +155,21 @@ fn identify_provider_in_registry(
         .map(str::to_owned)
 }
 
-/// Relays inherit published modalities, not the publisher's deployment limits;
-/// Claude CLI has its own published reasoning defaults.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelList {
+    Provider,
+    Catalog,
+    Saved,
+}
+
 fn enrich_models(
     provider: &Map<String, Value>,
     models: Vec<Value>,
-    saved: bool,
+    list: ModelList,
     registry: &Map<String, Value>,
 ) -> Vec<Value> {
+    let saved = list == ModelList::Saved;
+    let reference_limits = list == ModelList::Catalog;
     let claude_cli =
         provider.get("execution_backend").and_then(Value::as_str) == Some("claude_cli");
     let provider_key = if claude_cli {
@@ -202,7 +222,7 @@ fn enrich_models(
                 .and_then(|aliases| aliases.get(model_id))
                 .and_then(Value::as_str)
                 .unwrap_or(model_id);
-            let Some(official) = registry_models
+            let mut matches = registry_models
                 .iter()
                 .filter_map(Value::as_object)
                 .filter(|entry| {
@@ -210,10 +230,13 @@ fn enrich_models(
                         || entry.get("provider_key").and_then(Value::as_str)
                             == provider_key.as_deref()
                 })
-                .find(|entry| model_matches(entry, registry_id))
-            else {
+                .filter(|entry| model_matches(entry, registry_id));
+            let Some(official) = matches.next() else {
                 return Value::Object(model);
             };
+            if matches.next().is_some() {
+                return Value::Object(model);
+            }
             let mut sources = model
                 .get("capability_sources")
                 .and_then(Value::as_object)
@@ -227,6 +250,8 @@ fn enrich_models(
             let vertex_publisher =
                 provider.contains_key("vertex") && official["provider_key"] == "google_gemini";
             for field in TOP_LEVEL_FIELDS {
+                let reference_limit =
+                    reference_limits && matches!(field, "context_window" | "max_input_tokens");
                 let publisher_default = vertex_publisher
                     && matches!(
                         field,
@@ -237,12 +262,14 @@ fn enrich_models(
                             | "reasoning_control"
                     );
                 if modalities_only
+                    && !reference_limit
                     && !publisher_default
                     && !matches!(field, "input_modalities" | "output_modalities")
                 {
                     continue;
                 }
                 if claude_cli
+                    && !reference_limit
                     && !matches!(
                         field,
                         "input_modalities"
@@ -261,14 +288,17 @@ fn enrich_models(
                 let current = model.get(field).unwrap_or(&Value::Null);
                 if can_override(current, &sources, field) {
                     model.insert(field.to_owned(), official_value.clone());
-                    sources.insert(field.to_owned(), provenance.clone());
+                    sources.insert(
+                        field.to_owned(),
+                        official_source(&provenance, official, field, saved, sources.get(field)),
+                    );
                 }
             }
 
             for (registry_field, target, nested) in PROJECTED_FIELDS {
-                if claude_cli
-                    || (modalities_only && !(vertex_publisher && target == "output_limit"))
-                {
+                let reference_output =
+                    target == "output_limit" && (vertex_publisher || reference_limits);
+                if (claude_cli || modalities_only) && !reference_output {
                     continue;
                 }
                 let official_value = official.get(registry_field).unwrap_or(&Value::Null);
@@ -282,7 +312,8 @@ fn enrich_models(
                 } else {
                     model.get(target)
                 };
-                if !can_override(current.unwrap_or(&Value::Null), &sources, target) {
+                let current = current.unwrap_or(&Value::Null);
+                if !can_override(current, &sources, target) {
                     continue;
                 }
                 if nested {
@@ -294,7 +325,16 @@ fn enrich_models(
                 } else {
                     model.insert(target.to_owned(), official_value.clone());
                 }
-                sources.insert(target.to_owned(), provenance.clone());
+                sources.insert(
+                    target.to_owned(),
+                    official_source(
+                        &provenance,
+                        official,
+                        registry_field,
+                        saved,
+                        sources.get(target),
+                    ),
+                );
             }
 
             if !sources.is_empty() {
@@ -303,6 +343,31 @@ fn enrich_models(
             Value::Object(model)
         })
         .collect()
+}
+
+fn official_source(
+    provenance: &Value,
+    model: &Map<String, Value>,
+    field: &str,
+    saved: bool,
+    previous: Option<&Value>,
+) -> Value {
+    let mut provenance = provenance.clone();
+    if saved {
+        if let Some(url) = previous.and_then(|source| source.get("reference_url")) {
+            provenance["reference_url"] = url.clone();
+        }
+        return provenance;
+    }
+    if let Some(url) = model.get("sources_by_field").and_then(|links| {
+        links
+            .get(field)
+            .or_else(|| links.get("all"))
+            .and_then(|links| links[0].as_str())
+    }) {
+        provenance["reference_url"] = json!(url);
+    }
+    provenance
 }
 
 fn model_matches(model: &Map<String, Value>, candidate: &str) -> bool {
@@ -341,6 +406,7 @@ fn can_override(current: &Value, sources: &Map<String, Value>, field: &str) -> b
 
 fn is_missing(value: &Value) -> bool {
     value.is_null()
+        || value.as_u64() == Some(0)
         || value.as_str().is_some_and(str::is_empty)
         || value.as_array().is_some_and(Vec::is_empty)
 }

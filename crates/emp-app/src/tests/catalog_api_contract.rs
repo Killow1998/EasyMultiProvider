@@ -1094,3 +1094,118 @@ fn selection_rolls_back_config_and_keys_if_catalog_destination_is_unsafe() {
     drop(config);
     server.shutdown().expect("shutdown server");
 }
+
+fn discovered_capabilities(item: Value) -> Value {
+    let upstream = CatalogUpstream::start_with_payload(200, json!({"data":[item]}));
+    let (_directory, server) = catalog_server(&upstream);
+    let cookie = session_header(&server);
+    let wire = post(
+        &server,
+        "/api/providers/discover",
+        br#"{"provider":"demo"}"#,
+        &[&cookie],
+    );
+    assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+    upstream.observed();
+    parsed_body(&wire)["models"][0].clone()
+}
+
+#[test]
+fn sync16c_advertised_limits_and_text_only_beat_official_reference() {
+    let model = discovered_capabilities(json!({
+        "id":"gpt-5.6-sol",
+        "max_input_tokens":48000,
+        "max_output_tokens":4000,
+        "input_modalities":["text"],
+    }));
+    assert_eq!(model["context_window"], 48000);
+    assert_eq!(model["output_limit"], 4000);
+    assert_eq!(model["input_modalities"], json!(["text"]));
+    let sources = &model["capability_sources"];
+    for field in ["context_window", "output_limit", "input_modalities"] {
+        assert_eq!(sources[field]["source"], "advertised", "{field}");
+    }
+    assert_eq!(sources["context_window"]["input_only"], true);
+}
+
+#[test]
+fn sync16c_official_limits_require_an_exact_model_id() {
+    let exact = discovered_capabilities(json!({"id":"gpt-5.6-sol"}));
+    assert_eq!(exact["context_window"], 1_050_000);
+    assert_eq!(exact["output_limit"], 128000);
+    assert_eq!(
+        exact["capability_sources"]["context_window"]["source"],
+        "official"
+    );
+    assert_eq!(
+        exact["capability_sources"]["context_window"]["reference_url"],
+        "https://developers.openai.com/api/docs/models/gpt-5.6-sol"
+    );
+
+    let alias = discovered_capabilities(json!({"id":"gpt-5.6-sol-custom-deployment"}));
+    assert_eq!(alias["context_window"], 0);
+    assert_eq!(
+        alias["capability_sources"]["context_window"]["source"],
+        "unknown"
+    );
+}
+
+#[test]
+fn sync16c_video_flag_alone_leaves_image_capability_unknown() {
+    let model = discovered_capabilities(json!({"id":"deployment","supports_video_in":false}));
+    assert_eq!(
+        model["capability_sources"]["input_modalities"]["source"],
+        "unknown"
+    );
+    assert!(model["image_input"].is_null());
+}
+
+#[test]
+fn sync16c_refresh_commits_advertised_evidence_while_preserving_manual_context() {
+    let upstream = CatalogUpstream::start_with_payload(
+        200,
+        json!({"data":[
+            {"id":"old","context_window":128000,"max_output_tokens":8000,"input_modalities":["text"]},
+            {"id":"new","context_window":64000}
+        ]}),
+    );
+    let (_directory, server) = catalog_server(&upstream);
+    let cookie = session_header(&server);
+    let mut config = parsed_body(&request(&server, "/api/config", &[&cookie]));
+    config["models"][0]["context_window"] = json!(76000);
+    let saved = post(
+        &server,
+        "/api/config",
+        config.to_string().as_bytes(),
+        &[&cookie],
+    );
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    let wire = post(
+        &server,
+        "/api/providers/discover",
+        br#"{"provider":"demo","refresh_configured":true}"#,
+        &[&cookie],
+    );
+    assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+    upstream.observed();
+
+    let config = parsed_body(&request(&server, "/api/config", &[&cookie]));
+    let models = config["models"].as_array().expect("configured models");
+    assert_eq!(models.len(), 1);
+    let model = &models[0];
+    assert_eq!(model["id"], "demo/old");
+    assert_eq!(model["context_window"], 76000);
+    assert_eq!(
+        model["capability_sources"]["context_window"]["source"],
+        "manual"
+    );
+    assert_eq!(model["output_limit"], 8000);
+    assert_eq!(
+        model["capability_sources"]["output_limit"]["source"],
+        "advertised"
+    );
+    assert_eq!(
+        model["image_input"],
+        json!({"supported":false,"source":"advertised"})
+    );
+}

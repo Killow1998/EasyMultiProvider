@@ -88,12 +88,10 @@ pub(super) fn load(state: &ServerState, provider: &Value) -> Option<SavedModels>
     }
     let registry = (state.backend.configuration.official_models)();
     let provider = provider.as_object()?;
-    saved.models = registry.enrich_saved_models(provider, saved.models);
+    saved.models = registry.enrich_catalog_models(provider, saved.models);
     state.backend.usage.ledger.prices.enrich_models(
         provider,
-        (state.backend.configuration.official_models)()
-            .identify_provider(provider)
-            .as_deref(),
+        registry.identify_provider(provider).as_deref(),
         &mut saved.models,
     );
     Some(saved)

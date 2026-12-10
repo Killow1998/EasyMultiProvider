@@ -103,7 +103,7 @@ fn append_anthropic_models(
             projected_capabilities.insert("structured_output".to_owned(), supported.into());
             extra_sources.insert("structured_output".to_owned(), source("advertised"));
         }
-        let modality_evidence = image.is_some() || pdf.is_some();
+        let modality_evidence = image.is_some();
         let mut raw_input = vec!["text"];
         if image == Some(true) {
             raw_input.push("image");

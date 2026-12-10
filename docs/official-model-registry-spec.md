@@ -83,13 +83,19 @@ precedence over these flags; non-boolean flags do not declare support.
 Anthropic uses its documented
 Models API, including `capabilities.image_input.supported`.
 
-Missing/unknown fields on an official endpoint are filled from its exact registry
-model ID. Relays and aggregators also inherit published input/output modalities
-for exact IDs and documented aliases, including publisher-qualified IDs such as
-`anthropic/claude-opus-5-5`. This does not identify a relay as the official API or
-copy the publisher's context, output, protocol or reasoning limits onto it.
-Arbitrary deployment names and family-name matches remain unknown. Explicit
-advertised, manual or observed restrictions always win.
+When an upstream list leaves gaps, the EMP management catalog matches exact model IDs and
+documented aliases, including publisher-qualified IDs such as
+`anthropic/claude-opus-5-5`. Relays may use the publisher's documented input,
+context and output limits and modalities as reference values. A reported
+deployment limit takes priority. The underlying discovery API keeps the
+publisher's limits separate from relay deployment metadata. Unmatched aliases
+stay unknown.
+
+The model editor separates the upstream limit from Codex's effective window.
+It identifies whether a value comes from the route, official documentation,
+an EMP check or a manual setting. Publisher image support and route image
+support are tracked separately. For a saved route, the image test records
+observed support when the model correctly identifies the test image.
 
 Vertex API Key discovery is an explicit reference-catalog exception: Google does
 not expose Model Garden listing to API keys, so EMP builds that list from the
@@ -105,11 +111,11 @@ Provider `model_aliases` resolves the official redirect before enrichment while
 preserving the requested upstream ID. Published model aliases remain independent
 from these endpoint redirects.
 
-Saved HTTP models and cached discovery previews receive the same modality
-backfill when read after an upgrade. Saved limits and reasoning settings remain
-unchanged. Loading a cached preview does not refetch upstream, rewrite its file
-or change its discovery timestamp. The existing Claude CLI reasoning-default
-merge remains specific to that execution backend.
+Saved HTTP models keep their existing limits on upgrade. Opening a cached
+discovery list can show the latest bundled reference. An explicit model list
+refresh merges current metadata into configured models while preserving
+manual values, observations and visibility. Loading a cached list preserves
+the discovery timestamp and uses no upstream requests.
 
 The registry never causes EMP to call a generation endpoint, spend model quota,
 or send user content. Updating the bundled registry is a maintainer/release
@@ -164,9 +170,9 @@ in use. Normal installations need no override.
 - Unrecognized deployment aliases remain conservative and receive no family-name
   inference.
 - Live advertised values beat bundled values.
-- Bundled deployment limits fill missing/unknown fields only for exact official
-  routes and model IDs; the Vertex API Key reference catalog is the explicit
-  exception described above. Published modalities also fill exact IDs on relays.
+- Bundled model limits and modalities fill missing values for exact IDs or
+  documented aliases. Provider-specific protocol and routing defaults apply
+  at the endpoints documented by that provider.
 - Manual and observed values survive discovery refreshes.
 - Text, image, audio, video, file/PDF and output modalities remain distinct.
 - Provider protocols and model capabilities remain separate.

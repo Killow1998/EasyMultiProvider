@@ -1,4 +1,4 @@
-function createProviderModelManager({getState,draftFor,$,tr,esc,api,openModal,notice,modelSort,compactContext,capabilitySummary,uiIcon,testModel,createEditor,isPreview}) {
+function createProviderModelManager({getState,draftFor,$,tr,esc,api,openModal,notice,modelSort,compactContext,capabilitySummary,uiIcon,testModel,createEditor,isPreview,onRefresh}) {
   let active=null, editor=null;
   function stop(){active?.controller.abort();active=null;editor?.stop();editor=null;}
   function current(view){return active===view && $('shadow_model_manager')===view.node;}
@@ -44,7 +44,19 @@ function createProviderModelManager({getState,draftFor,$,tr,esc,api,openModal,no
     view.node.onclick=async event=>{
       const control=event.target.closest('[data-manager-action]');if(!control||!current(view)||control.disabled)return;
       const action=control.dataset.managerAction;
-      if(action==='refresh'){control.disabled=true;try{await api('/api/providers/discover',{method:'POST',body:JSON.stringify({provider:id,cache_refresh:true}),signal:view.controller.signal});return await load(view);}catch(error){if(current(view))$('modal_status').textContent=error.message;}finally{if(control.isConnected)control.disabled=false;}return;}
+      if(action==='refresh'){
+        control.disabled=true;
+        try {
+          await api('/api/providers/discover',{method:'POST',body:JSON.stringify({provider:id,cache_refresh:true,refresh_configured:true}),signal:view.controller.signal});
+          if (current(view)) await onRefresh?.(view.controller.signal);
+          if (current(view)) await load(view);
+        } catch(error) {
+          if(current(view))$('modal_status').textContent=error.message;
+        } finally {
+          if(control.isConnected)control.disabled=false;
+        }
+        return;
+      }
       if(action==='add')return edit(view,null);
       const model=rows(view).find(item=>item.upstream_id===control.dataset.upstream);if(!model)return;
       if(action==='test'){if(isPreview()){notice(tr("models.the_shadow_page_does_not_send_real_model_requests"));return;}const route=(getState().models||[]).find(item=>item.provider===id&&item.upstream_id===model.upstream_id);if(!route){notice(tr("models.add_the_model_before_testing_its_connection"),true);return;}return testModel(route.id);}

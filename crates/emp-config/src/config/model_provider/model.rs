@@ -133,5 +133,12 @@ pub fn normalize_model(raw: &Value) -> ConfigResult<Value> {
         &model,
         Some(&explicit_fields),
     )?;
+    if let Some(supported) = raw
+        .get("image_input")
+        .and_then(|value| value["supported"].as_bool())
+        && let Some(source @ ("advertised" | "observed")) = raw["image_input"]["source"].as_str()
+    {
+        model["image_input"] = serde_json::json!({"supported": supported, "source": source});
+    }
     Ok(model)
 }
