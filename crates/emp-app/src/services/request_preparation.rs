@@ -73,7 +73,7 @@ pub(crate) fn prepare_with_config(
         && context
             .incoming
             .is_some_and(auto_review::is_guardian_request);
-    let prior = if guardian {
+    let prior = if guardian && auto_review::is_auto_review_model(model) {
         let prior =
             auto_review::conversation_route(state, context.incoming.expect("guardian headers"))
                 .map_err(RequestPreparationError::Route)?;
@@ -133,6 +133,7 @@ pub(crate) fn prepare_with_config(
         request,
         context.reborrow(),
         catalog.as_ref().map(|index| &index.catalog),
+        prior.as_ref(),
     );
     if budget_owner.deadline_elapsed() {
         return Err(RequestPreparationError::TeamAccess(
@@ -141,7 +142,7 @@ pub(crate) fn prepare_with_config(
     }
     let legacy_review = legacy_review_model && selected.is_none();
     let mut route = match selected {
-        Some(result) => result.map_err(RequestPreparationError::Route)?,
+        Some(result) => result?,
         None => resolve(&config).map_err(|error| {
             if matches!(operation, RequestOperation::Responses)
                 && let Some(denial) = modules.projected_route_denial(&config, &error, resolve)

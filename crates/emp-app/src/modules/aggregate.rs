@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     app::ServerState,
-    services::{accounts, catalog, current_headroom},
+    services::{accounts, catalog, current_headroom, request_preparation::RequestPreparationError},
 };
 use emp_domain::{ResolvedRoute, RouteResolutionError, RouteSource, resolve_route};
 use emp_modules::{
@@ -44,7 +44,8 @@ pub(super) fn resolve(
     body: &serde_json::Map<String, Value>,
     mut context: super::AccessContext<'_, '_>,
     catalog: Option<&Value>,
-) -> Option<Result<ResolvedRoute, RouteResolutionError>> {
+    prior: Option<&Value>,
+) -> Option<Result<ResolvedRoute, RequestPreparationError>> {
     let empty = BTreeMap::new();
     let incoming = context.incoming.unwrap_or(&empty);
     let requested = body["model"].as_str()?;
@@ -53,12 +54,22 @@ pub(super) fn resolve(
         .iter()
         .find(|group| group["id"] == requested)?;
     let Some(planner) = Planner::active(&state.backend.modules, Module::Aggregate, false) else {
-        return Some(Err(RouteResolutionError::ProviderUnavailable(format!(
-            "{requested}: Aggregate Routing is disabled"
-        ))));
+        return Some(Err(RequestPreparationError::Route(
+            RouteResolutionError::ProviderUnavailable(format!(
+                "{requested}: Aggregate Routing is disabled"
+            )),
+        )));
     };
     Some((|| {
-        let unavailable = || RouteResolutionError::ProviderUnavailable(requested.into());
+        let route_unavailable = |message| {
+            RequestPreparationError::Route(RouteResolutionError::ProviderUnavailable(message))
+        };
+        let unavailable = || route_unavailable(requested.into());
+        let original_unavailable = || {
+            route_unavailable(format!(
+                "{requested}: Auto Review requires the conversation's original aggregate source"
+            ))
+        };
         let header = |name: &str| {
             incoming
                 .iter()
@@ -67,30 +78,33 @@ pub(super) fn resolve(
         };
         let anchor = emp_context::request_history_anchor(body, incoming).ok();
         let guardian = crate::services::auto_review::is_guardian_request(incoming);
-        let thread = if guardian {
-            header("x-codex-parent-thread-id")
-        } else {
-            anchor
-                .as_ref()
-                .and_then(|anchor| anchor.thread_id.as_deref())
-                .or_else(|| header("session-id"))
-        }
-        .ok_or_else(|| {
-            RouteResolutionError::ProviderUnavailable(format!(
-                "{requested}: send thread-id or session-id to keep the account fixed"
-            ))
-        })?;
+        let thread = guardian
+            .then(|| header("x-codex-parent-thread-id"))
+            .flatten()
+            .or_else(|| {
+                anchor
+                    .as_ref()
+                    .and_then(|anchor| anchor.thread_id.as_deref())
+                    .or_else(|| header("session-id"))
+            })
+            .ok_or_else(|| {
+                route_unavailable(format!(
+                    "{requested}: send thread-id or session-id to keep the account fixed"
+                ))
+            })?;
         let caller = header("x-emp-caller-id").unwrap_or("local");
         let ledger = &state.backend.usage.ledger;
         let original_owner = if guardian {
-            Some(ledger.bound_aggregate_owner(caller, thread, requested)
+            ledger
+                .bound_aggregate_owner(caller, thread, requested)
                 .map_err(|_| unavailable())?
-                .ok_or_else(|| RouteResolutionError::ProviderUnavailable(format!(
-                    "{requested}: Auto Review requires the conversation's original aggregate source"
-                )))?)
         } else {
             None
         };
+        if prior.is_some() && original_owner.is_none() {
+            return Err(original_unavailable());
+        }
+        let prior_source = prior.and_then(|call| call["aggregate_source"].as_str());
         let policy = group["policy"]
             .as_str()
             .and_then(Policy::parse)
@@ -101,14 +115,45 @@ pub(super) fn resolve(
         let cooling = state.backend.aggregate_availability.0.cooling();
         let native_quota = state.backend.quota.with_native_quota(Value::clone);
         let tier = body.get("service_tier").and_then(Value::as_str);
+        let modules = legacy_policy(state);
+        let vault = &state.backend.configuration.vault;
+        let mut original_denial = None;
         for source in group["sources"].as_array().expect("normalized sources") {
             let source = source.as_str().expect("normalized source");
-            let Ok(route) = resolve_route(config, source, |config, slug, account| {
-                catalog::subscription_model(state, config, slug, account)
-            }) else {
+            if prior_source.is_some_and(|prior| prior != source) {
                 continue;
+            }
+            let resolve = |config: &Value| {
+                resolve_route(config, source, |config, slug, account| {
+                    catalog::subscription_model(state, config, slug, account)
+                })
             };
-            if !guardian && !legacy_policy(state).route_candidate(&route, tier, context.reborrow())
+            let route = match resolve(config) {
+                Ok(route) => route,
+                Err(error) => {
+                    if let Some(original) = original_owner.as_deref() {
+                        original_denial = original_denial.or_else(|| {
+                            modules.projected_route_denial(config, &error, |config| {
+                                let route = resolve(config)?;
+                                let account = &route.provider.value()["account"];
+                                let identity = super::team::stored_identity(vault, account);
+                                if identity
+                                    .as_deref()
+                                    .or_else(|| account["retained_identity"].as_str())
+                                    == Some(original)
+                                {
+                                    Ok(route)
+                                } else {
+                                    Err(error.clone())
+                                }
+                            })
+                        });
+                    }
+                    continue;
+                }
+            };
+            if original_owner.is_none()
+                && !modules.route_candidate(&route, tier, context.reborrow())
             {
                 continue;
             }
@@ -151,17 +196,7 @@ pub(super) fn resolve(
                     if account["credential_status"] == "invalid" {
                         continue;
                     }
-                    let Some(path) = account["auth_file"].as_str() else {
-                        continue;
-                    };
-                    let Some(auth) = state
-                        .backend
-                        .configuration
-                        .vault
-                        .read_encrypted_json(std::path::Path::new(path))
-                        .ok()
-                        .filter(|auth| emp_codex::account_auth_headers(auth).is_some())
-                    else {
+                    let Some(owner) = super::team::stored_identity(vault, account) else {
                         continue;
                     };
                     let quota = config["accounts"]
@@ -170,11 +205,7 @@ pub(super) fn resolve(
                         .flatten()
                         .find(|item| item["id"] == account["id"])
                         .and_then(|account| account.get("quota"));
-                    (
-                        emp_state::accounts::account_auth_identity(&auth),
-                        quota,
-                        Source::Subscription,
-                    )
+                    (owner, quota, Source::Subscription)
                 }
                 _ => (
                     format!("provider:{}:{}", route.provider_id, route.upstream_model),
@@ -185,6 +216,7 @@ pub(super) fn resolve(
             if let Some(original) = &original_owner {
                 if &owner == original {
                     routes.insert(source, (route, owner));
+                    break;
                 }
                 continue;
             }
@@ -202,19 +234,10 @@ pub(super) fn resolve(
             });
             routes.insert(source, (route, owner));
         }
-        let (mut route, owner) = if guardian {
-            let original = if routes.len() > 1 {
-                let prior = crate::services::auto_review::conversation_route(state, incoming)?;
-                prior["aggregate_source"]
-                    .as_str()
-                    .and_then(|source| routes.remove(source))
-            } else {
-                routes.into_values().next()
-            };
-            original.ok_or_else(|| {
-                RouteResolutionError::ProviderUnavailable(format!(
-                    "{requested}: Auto Review requires the conversation's original aggregate source"
-                ))
+        let (mut route, owner) = if original_owner.is_some() {
+            routes.into_values().next().ok_or_else(|| {
+                original_denial
+                    .map_or_else(original_unavailable, RequestPreparationError::TeamAccess)
             })?
         } else {
             let (plan, owners) = planner
@@ -243,7 +266,7 @@ pub(super) fn resolve(
                 })
                 .map_err(|error| {
                     if error == "mixed_subscription_plans" {
-                        RouteResolutionError::ProviderUnavailable(format!(
+                        route_unavailable(format!(
                             "{requested}: quota balance requires accounts on the same subscription plan"
                         ))
                     } else {

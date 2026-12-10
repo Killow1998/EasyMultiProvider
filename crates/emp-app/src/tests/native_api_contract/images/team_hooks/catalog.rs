@@ -1126,7 +1126,7 @@ fn projected_routes_case(api3: bool, stages: std::ops::RangeInclusive<usize>) ->
         let mut context = crate::modules::AccessContext::default();
         context.incoming = Some(&headers);
         let route = crate::modules::legacy_policy(&server.state)
-            .select_source(&config, body.as_object().unwrap(), context, None)
+            .select_source(&config, body.as_object().unwrap(), context, None, None)
             .unwrap();
         let planned = candidates
             .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
@@ -1144,7 +1144,11 @@ fn projected_routes_case(api3: bool, stages: std::ops::RangeInclusive<usize>) ->
         } else {
             assert!(matches!(
                 route,
-                Err(emp_domain::RouteResolutionError::ProviderUnavailable(_))
+                Err(
+                    crate::services::request_preparation::RequestPreparationError::Route(
+                        emp_domain::RouteResolutionError::ProviderUnavailable(_)
+                    )
+                )
             ));
         }
         assert_eq!(etag, emp_state::catalog_etag(&rich).unwrap());
@@ -1379,6 +1383,7 @@ fn aggregate_catalog_reread_uses_the_captured_team_and_parent_deadline() {
             crate::modules::AccessContext::new(&headers, None)
                 .with_hooks(&hooks)
                 .with_deadline(Some(deadline)),
+            None,
             None,
         )
         .unwrap()

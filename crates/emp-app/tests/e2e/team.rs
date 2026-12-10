@@ -1586,6 +1586,77 @@ fn m03_team_handoff_waits_for_the_old_background_ack() {
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_api3_guardian_reports_revoked_aggregate_source_as_permission_denied() {
+    let mut fixture = Team::start(Protocol::Api3);
+    let shared = fixture.share();
+    fixture.devices.pop().unwrap().stop();
+    let workspace = &fixture.workspaces[1];
+    let directory = workspace.root.join("state/modules");
+    let installs = directory.join("modules.json");
+    let mut modules: Value = serde_json::from_slice(&std::fs::read(&installs).unwrap()).unwrap();
+    let aggregate = BuiltModule::aggregate_api3();
+    modules["aggregate"] = json!({"enabled":true,"versions":{},
+        "by_host_api":{"3":{"artifact":aggregate.stage(&directory)}}});
+    crate::support::write_file(&installs, &modules.to_string());
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(&workspace.config_path).unwrap()).unwrap();
+    config["model_groups"] = json!([{"id":"auto/team","name":"Team and personal",
+        "policy":"priority","sources":[shared,"personal/model"]}]);
+    workspace.write_config(config);
+    fixture.devices.push(fixture.release.start_emp(workspace));
+    let emp = &fixture.devices[1];
+    emp.active(&aggregate);
+    let parent = "resp_revoked_aggregate_parent";
+    fixture
+        .subscription
+        .reply_json(&json!({"id":parent,"object":"response",
+        "status":"completed","model":SHARED_MODEL,"output":[],
+        "usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}));
+    let reply = emp.responses(&json!({"model":"auto/team","input":"parent","stream":false,
+        "client_metadata":{"x-codex-turn-metadata":json!({"thread_id":parent}).to_string()}}));
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["id"], parent);
+    let forwarded = fixture.subscription.next_forwarded();
+    assert_eq!(forwarded.body.unwrap()["model"], SHARED_MODEL);
+    assert_eq!(
+        forwarded.headers["authorization"],
+        format!("Bearer {}", fixture.token)
+    );
+    let call = fixture.local_call(1, &forwarded.headers["x-emp-request-id"]);
+    assert_eq!(call["session_id"], parent);
+    assert_eq!(call["aggregate_source"], shared);
+
+    team(
+        &fixture.devices[0],
+        "member_access",
+        json!({
+            "id":fixture.member,"role":"member","publish":false,"sync":false,"enabled":true
+        }),
+        200,
+    );
+    team(emp, "sync", json!({}), 403);
+    denied(
+        emp.responses(&json!({"model":shared,"input":"direct subscription","stream":false})),
+        403,
+        "workspace_permission_required",
+    );
+    let guardian = |model: &str| {
+        emp.responses(&json!({"model":model,"input":"approve","stream":false,
+            "client_metadata":{"x-openai-subagent":"guardian","x-codex-parent-thread-id":parent}}))
+    };
+    denied(
+        guardian("codex-auto-review"),
+        403,
+        "workspace_permission_required",
+    );
+    denied(guardian("auto/team"), 403, "workspace_permission_required");
+    fixture.subscription.assert_idle();
+    fixture.personal.assert_idle();
+    fixture.stop();
+}
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
 fn m03_api2_guardian_preserves_personal_and_team_access_when_workspace_is_offline() {
     guardian_preserves_personal_and_team_access_when_workspace_is_offline(Protocol::Api2);
 }

@@ -15,6 +15,31 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+#[test]
+fn guardian_explicit_personal_model_works_before_parent_completion() {
+    let upstream = OneShotUpstream::start(json!({
+        "id":"resp_personal_approval","object":"response","status":"completed","output":[]
+    }));
+    let (_directory, server) =
+        super::configured_protocol_server(&upstream.base_url(), "responses", "api_key");
+    let reply = post(
+        &server,
+        "/v1/responses",
+        json!({
+            "model":"Demo/model","input":"approve","stream":false,
+            "client_metadata":{"x-openai-subagent":"guardian","x-codex-parent-thread-id":"first-turn"}
+        })
+        .to_string()
+        .as_bytes(),
+        &[&session_header(&server)],
+    );
+    assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+    let (_, headers, body) = upstream.observed();
+    assert_eq!(body["model"], "upstream-model");
+    assert_eq!(headers["authorization"], "Bearer upstream-secret");
+    server.shutdown().unwrap();
+}
+
 fn resolve_shared_route(
     server: &ServerHandle,
     config: &mut Value,

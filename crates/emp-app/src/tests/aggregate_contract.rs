@@ -231,3 +231,84 @@ fn guardian_uses_the_parent_aggregate_binding_without_binding_the_review_thread(
     );
     server.shutdown().unwrap();
 }
+
+#[test]
+fn guardian_explicit_aggregate_uses_parent_binding_before_completion() {
+    guardian_explicit_aggregate(true);
+}
+
+#[test]
+fn guardian_explicit_aggregate_selects_a_source_without_parent_binding() {
+    guardian_explicit_aggregate(false);
+}
+
+fn guardian_explicit_aggregate(bound: bool) {
+    use super::{OneShotUpstream, configured_protocol_server_in, post, session_header};
+
+    let upstream = OneShotUpstream::start(json!({
+        "id":"resp_aggregate_approval","object":"response","status":"completed","output":[]
+    }));
+    let directory = emp_test_support::fixture_dir().unwrap();
+    super::install_legacy_planners(directory.path(), &["aggregate"]);
+    let (_directory, server) =
+        configured_protocol_server_in(directory, &upstream.base_url(), "responses", "api_key");
+    let configuration = server.state.backend.configuration.test_config();
+    {
+        let mut config = configuration.lock().unwrap();
+        let mut second = config["models"][0].clone();
+        second["id"] = json!("demo/another");
+        second["upstream_id"] = json!("another-upstream-model");
+        config["models"].as_array_mut().unwrap().push(second);
+        config["model_groups"] = json!([{
+            "id":"auto/group","name":"Group","policy":"priority","sources":["demo/model","demo/another"]
+        }]);
+    }
+    let ledger = &server.state.backend.usage.ledger;
+    if bound {
+        let headers = BTreeMap::from([("thread-id".into(), "aggregate-parent".into())]);
+        let parent = prepare_request(
+            &server.state,
+            json!({"model":"auto/group","input":"parent"}),
+            RequestOperation::Responses,
+            crate::modules::AccessContext::new(&headers, None),
+        )
+        .unwrap();
+        assert_eq!(parent.route.upstream_model, "upstream-model");
+    }
+    configuration.lock().unwrap()["model_groups"][0]["sources"] =
+        json!(["demo/another", "demo/model"]);
+    let reply = post(
+        &server,
+        "/v1/responses",
+        json!({
+            "model":"auto/group","input":"approve","stream":false,
+            "client_metadata":{
+                "x-openai-subagent":"guardian","x-codex-parent-thread-id":"aggregate-parent",
+                "x-codex-turn-metadata":"{\"thread_id\":\"aggregate-review\"}"
+            }
+        })
+        .to_string()
+        .as_bytes(),
+        &[&session_header(&server)],
+    );
+    assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+    let expected = if bound {
+        "upstream-model"
+    } else {
+        "another-upstream-model"
+    };
+    assert_eq!(upstream.observed().2["model"], expected);
+    assert_eq!(
+        ledger
+            .bound_aggregate_owner("local", "aggregate-parent", "auto/group")
+            .unwrap(),
+        Some(format!("provider:demo:{expected}"))
+    );
+    assert!(
+        ledger
+            .bound_aggregate_owner("local", "aggregate-review", "auto/group")
+            .unwrap()
+            .is_none()
+    );
+    server.shutdown().unwrap();
+}

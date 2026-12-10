@@ -6,6 +6,7 @@ use crate::modules::{
 };
 use crate::server::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::services::catalog::{CatalogOutcome, CatalogSources};
+use crate::services::request_preparation::RequestPreparationError;
 use crate::{app::ServerState, server::http::error::HttpReply, services::modules::Action};
 use emp_codex::merged_catalog::CatalogOrigin;
 use emp_domain::{Dialect, ResolvedRoute, RouteResolutionError};
@@ -67,8 +68,9 @@ impl<'state> LegacyPolicy<'state> {
         request: &Map<String, Value>,
         context: AccessContext<'_, '_>,
         catalog: Option<&Value>,
-    ) -> Option<Result<ResolvedRoute, RouteResolutionError>> {
-        super::super::aggregate::resolve(self.0, config, request, context, catalog)
+        prior: Option<&Value>,
+    ) -> Option<Result<ResolvedRoute, RequestPreparationError>> {
+        super::super::aggregate::resolve(self.0, config, request, context, catalog, prior)
     }
 
     pub(crate) fn check_route(
