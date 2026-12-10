@@ -453,6 +453,7 @@ function renderModuleEntries(rows) {
   }
   syncModulePanel();
   moduleSettings.renderEntries();
+  $('shadow_migration_open').hidden = !moduleSettings.migrationAllowed();
   renderWorkspaceSignInHint();
   if (rows) void refreshWorkspaceSignInHint();
 }
