@@ -611,6 +611,37 @@ fn bundled_update_preserves_newer_api2_selection_and_previous() {
 }
 
 #[test]
+#[ignore = "requires a Core build with the update_process transition.inc fixture"]
+fn bundled_update_replaces_newer_api2_selection_after_failed_handshake() {
+    let workspace = Workspace::new();
+    workspace.write_config(json!({}));
+    let mut fixture = UpdateFixture::new(workspace);
+    let newer = fixture.stage("gateway", true);
+    fixture.required.clear();
+    let settings = fixture.modules.join("modules.json");
+    write_file(
+        &settings,
+        &json!({"gateway":{"enabled":true,"versions":{},"artifact":newer}}).to_string(),
+    );
+    let _core = fixture.start_candidate();
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+    fixture.validated_ready(&deadline);
+    assert_eq!(fixture.starts("gateway").len(), 1);
+    fs::write(fixture.job.join("success"), []).unwrap();
+    eventually(&deadline, "confirmed update cleans up its job", || {
+        (!fixture.job.exists()).then_some(())
+    });
+    let saved: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
+    let artifact = &saved["gateway"]["artifact"];
+    assert_eq!(artifact["version"], "0.10.8-beta");
+    assert_ne!(artifact["digest"], newer["digest"]);
+    assert_eq!(
+        saved["gateway"]["versions"][env!("CARGO_PKG_VERSION")],
+        artifact["digest"]
+    );
+}
+
+#[test]
 #[ignore = "requires a Core build with EMP_TRANSITION_MANIFEST"]
 fn legacy_plan_persists_empty_install_table_after_success() {
     let workspace = Workspace::new();

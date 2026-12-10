@@ -296,6 +296,7 @@ impl Packages {
         module: Module,
         install: &Install,
         previous: bool,
+        start_newer: impl FnOnce() -> bool,
     ) -> Result<Option<Install>, &'static str> {
         let Some(&(_, bytes, digest, version)) = BUNDLED_ARTIFACTS
             .iter()
@@ -312,6 +313,7 @@ impl Packages {
                 module_version_rank(installed) > module_version_rank(version)
                     && self.verified_path(module.id(), digest).is_ok()
             })
+            && start_newer()
         {
             return Ok(None);
         }

@@ -1145,19 +1145,25 @@ impl<'a> Probe<'a> {
         let recorded_api2 = enabled.is_some_and(|install| {
             install.selected_digest().is_some() || previous && install.previous.is_some()
         });
+        let mut started_v2 = None;
         let bundled = if startup == Some(Startup::BundledUpdate)
             && let Some(install) = enabled
             && !(install.has_v3() && recorded_api2)
         {
             modules
                 .packages
-                .bundled_fallback(self.module, install, previous)
+                .bundled_fallback(self.module, install, previous, || {
+                    started_v2 = self.start_v2(install, previous).ok();
+                    started_v2.is_some()
+                })
                 .map_err(StartError::change)?
         } else {
             None
         };
         let (next, rollback) = if let Some(install) = bundled.as_ref().or(enabled) {
-            match self.start_v2(install, previous && bundled.is_none()) {
+            let started = started_v2
+                .map_or_else(|| self.start_v2(install, previous && bundled.is_none()), Ok);
+            match started {
                 Ok((worker, _))
                     if planned
                         && install.selected_version() != Some(&worker.artifact().version) =>

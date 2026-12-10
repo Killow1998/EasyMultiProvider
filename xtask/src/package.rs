@@ -949,14 +949,22 @@ fn build_binary(
 }
 
 fn append_package_path_remaps(command: &mut Command, root: &Path, target: Option<&Path>) -> Result {
-    let remap_flags = package_path_remap_flags(root, target)?;
+    let mut package_flags = package_path_remap_flags(root, target)?;
+    package_flags.extend(reproducible_link_flags(cfg!(windows)));
     let rustflags = merge_rustflags(
         std::env::var_os("CARGO_ENCODED_RUSTFLAGS").as_deref(),
         std::env::var_os("RUSTFLAGS").as_deref(),
-        &remap_flags,
+        &package_flags,
     )?;
     command.env("CARGO_ENCODED_RUSTFLAGS", rustflags);
     Ok(())
+}
+
+fn reproducible_link_flags(windows_packages_link_with_msvc: bool) -> Vec<String> {
+    windows_packages_link_with_msvc
+        .then(|| "-Clink-arg=/Brepro".to_owned())
+        .into_iter()
+        .collect()
 }
 
 fn package_path_remap_flags(root: &Path, target: Option<&Path>) -> Result<Vec<String>> {
@@ -2324,6 +2332,12 @@ echo created"#,
                 .iter()
                 .all(|flag| flag.starts_with("--remap-path-prefix="))
         );
+    }
+
+    #[test]
+    fn msvc_package_builds_link_without_a_build_timestamp() {
+        assert_eq!(reproducible_link_flags(true), ["-Clink-arg=/Brepro"]);
+        assert!(reproducible_link_flags(false).is_empty());
     }
 
     #[test]
