@@ -1586,17 +1586,35 @@ fn m03_team_handoff_waits_for_the_old_background_ack() {
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_api2_guardian_reports_revoked_aggregate_source_as_permission_denied() {
+    guardian_reports_revoked_aggregate_source_as_permission_denied(Protocol::Api2);
+}
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
 fn m03_api3_guardian_reports_revoked_aggregate_source_as_permission_denied() {
-    let mut fixture = Team::start(Protocol::Api3);
+    guardian_reports_revoked_aggregate_source_as_permission_denied(Protocol::Api3);
+}
+
+fn guardian_reports_revoked_aggregate_source_as_permission_denied(protocol: Protocol) {
+    let mut fixture = Team::start(protocol);
     let shared = fixture.share();
     fixture.devices.pop().unwrap().stop();
     let workspace = &fixture.workspaces[1];
     let directory = workspace.root.join("state/modules");
     let installs = directory.join("modules.json");
     let mut modules: Value = serde_json::from_slice(&std::fs::read(&installs).unwrap()).unwrap();
-    let aggregate = BuiltModule::aggregate_api3();
-    modules["aggregate"] = json!({"enabled":true,"versions":{},
-        "by_host_api":{"3":{"artifact":aggregate.stage(&directory)}}});
+    let aggregate = match protocol {
+        Protocol::Api2 => BuiltModule::current("aggregate"),
+        Protocol::Api3 => BuiltModule::aggregate_api3(),
+    };
+    let artifact = aggregate.stage(&directory);
+    modules["aggregate"] = match protocol {
+        Protocol::Api2 => json!({"enabled":true,"versions":{},"artifact":artifact}),
+        Protocol::Api3 => {
+            json!({"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}})
+        }
+    };
     crate::support::write_file(&installs, &modules.to_string());
     let mut config: Value =
         serde_json::from_slice(&std::fs::read(&workspace.config_path).unwrap()).unwrap();

@@ -118,6 +118,7 @@ pub(super) fn resolve(
         let modules = legacy_policy(state);
         let vault = &state.backend.configuration.vault;
         let mut original_denial = None;
+        let mut originals = Vec::new();
         for source in group["sources"].as_array().expect("normalized sources") {
             let source = source.as_str().expect("normalized source");
             if prior_source.is_some_and(|prior| prior != source) {
@@ -193,10 +194,20 @@ pub(super) fn resolve(
                 }
                 RouteSource::SubscriptionAccount => {
                     let account = &route.provider.value()["account"];
-                    if account["credential_status"] == "invalid" {
-                        continue;
-                    }
-                    let Some(owner) = super::team::stored_identity(vault, account) else {
+                    let Some(owner) = (account["credential_status"] != "invalid")
+                        .then(|| super::team::stored_identity(vault, account))
+                        .flatten()
+                    else {
+                        let revoked_original_share = original_owner.is_some()
+                            && account["retained_identity"].as_str() == original_owner.as_deref();
+                        if revoked_original_share {
+                            let budget_owner = context.budget_owner(state);
+                            original_denial = original_denial.or_else(|| {
+                                modules
+                                    .check_route(&route, tier, false, &budget_owner)
+                                    .err()
+                            });
+                        }
                         continue;
                     };
                     let quota = config["accounts"]
@@ -215,8 +226,7 @@ pub(super) fn resolve(
             };
             if let Some(original) = &original_owner {
                 if &owner == original {
-                    routes.insert(source, (route, owner));
-                    break;
+                    originals.push((source, route, owner));
                 }
                 continue;
             }
@@ -235,10 +245,24 @@ pub(super) fn resolve(
             routes.insert(source, (route, owner));
         }
         let (mut route, owner) = if original_owner.is_some() {
-            routes.into_values().next().ok_or_else(|| {
-                original_denial
-                    .map_or_else(original_unavailable, RequestPreparationError::TeamAccess)
-            })?
+            if originals.is_empty() {
+                return Err(original_denial
+                    .map_or_else(original_unavailable, RequestPreparationError::TeamAccess));
+            }
+            let parent_record_for_shared_account = (originals.len() > 1)
+                .then(|| crate::services::auto_review::conversation_route(state, incoming).ok())
+                .flatten();
+            let index = parent_record_for_shared_account
+                .as_ref()
+                .and_then(|call| call["aggregate_source"].as_str())
+                .and_then(|recorded| {
+                    originals
+                        .iter()
+                        .position(|(source, ..)| *source == recorded)
+                })
+                .unwrap_or(0);
+            let (_, route, owner) = originals.swap_remove(index);
+            (route, owner)
         } else {
             let (plan, owners) = planner
                 .call_until(

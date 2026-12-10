@@ -312,3 +312,130 @@ fn guardian_explicit_aggregate(bound: bool) {
     );
     server.shutdown().unwrap();
 }
+
+#[test]
+fn guardian_explicit_aggregate_keeps_the_parent_alias_on_a_shared_upstream() {
+    use super::{
+        OneShotUpstream, configured_protocol_server_in, post, recorded_calls, session_header,
+    };
+
+    let upstream = OneShotUpstream::start_repeated_wire(
+        200,
+        "application/json",
+        None,
+        2,
+        vec![br#"{"id":"upstream","object":"response","status":"completed","output":[]}"#.to_vec()],
+    );
+    let directory = emp_test_support::fixture_dir().unwrap();
+    super::install_legacy_planners(directory.path(), &["aggregate"]);
+    let (_directory, server) =
+        configured_protocol_server_in(directory, &upstream.base_url(), "responses", "api_key");
+    let configuration = server.state.backend.configuration.test_config();
+    {
+        let mut config = configuration.lock().unwrap();
+        let mut alias = config["models"][0].clone();
+        alias["id"] = json!("demo/alias");
+        config["models"].as_array_mut().unwrap().push(alias);
+        config["model_groups"] = json!([{
+            "id":"auto/group","name":"Group","policy":"priority","sources":["demo/model","demo/alias"]
+        }]);
+    }
+    let send = |request: Value| {
+        post(
+            &server,
+            "/v1/responses",
+            request.to_string().as_bytes(),
+            &[&session_header(&server)],
+        )
+    };
+    let parent = send(json!({"model":"auto/group","input":"parent",
+        "metadata":{"session_id":"alias-parent"},"stream":false,
+        "client_metadata":{"x-codex-turn-metadata":"{\"thread_id\":\"alias-parent\"}"}
+    }));
+    assert!(parent.starts_with("HTTP/1.1 200 OK"), "{parent}");
+    configuration.lock().unwrap()["model_groups"][0]["sources"] =
+        json!(["demo/alias", "demo/model"]);
+    let review = send(json!({
+        "model":"auto/group", "input":"approve", "stream":false,
+        "metadata":{"session_id":"alias-review"},
+        "client_metadata":{
+            "x-openai-subagent":"guardian","x-codex-parent-thread-id":"alias-parent",
+            "x-codex-turn-metadata":"{\"thread_id\":\"alias-review\"}"
+        }
+    }));
+    assert!(review.starts_with("HTTP/1.1 200 OK"), "{review}");
+    let calls = recorded_calls(&server, &session_header(&server));
+    let sources = calls["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| call["aggregate_source"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sources,
+        [json!("demo/model"), json!("demo/model")],
+        "{calls}"
+    );
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn guardian_reports_a_revoked_api2_share_bound_to_the_parent_as_permission_denied() {
+    let endpoint = "http://127.0.0.1:9/v1";
+    let directory = emp_test_support::fixture_dir().unwrap();
+    super::install_legacy_planners(directory.path(), &["aggregate"]);
+    let (_directory, server, config) = make_review_server_in(
+        directory,
+        endpoint,
+        &[json!({"id":"a","prefix":"a","enabled":true})],
+        Some("regular"),
+    );
+    let models =
+        vec![json!({"slug":"gpt-6-astra","supported_in_api":true,"context_window":128000})];
+    write_owned_subscription_catalog(&server, &config["accounts"][0], endpoint, models);
+    let preferences = server.state.backend.configuration.test_config();
+    preferences.lock().unwrap()["model_groups"] = json!([
+        {"id":"auto/team","name":"team","policy":"priority","sources":["a/gpt-6-astra"]}
+    ]);
+    let prepare = |incoming: BTreeMap<String, String>| {
+        prepare_request(
+            &server.state,
+            json!({"model":"auto/team","input":"public fixture"}),
+            RequestOperation::Responses,
+            crate::modules::AccessContext::new(&incoming, None),
+        )
+    };
+    let parent = prepare(BTreeMap::from([
+        ("session-id".into(), "parent".into()),
+        ("Thread-Id".into(), "parent".into()),
+        ("X-EMP-Caller-ID".into(), "desktop".into()),
+    ]))
+    .unwrap()
+    .route;
+    assert_eq!(parent.provider_id, "a");
+    let owner = parent.model.value()["_emp_aggregate_owner"].clone();
+    {
+        let mut preferences = preferences.lock().unwrap();
+        let account = &mut preferences["accounts"][0];
+        account["retained_identity"] = owner;
+        account["auth_file"] = json!("");
+        account["credential_status"] = json!("invalid");
+        account["workspace_shared"] = json!(true);
+    }
+    let review = prepare(BTreeMap::from([
+        ("x-openai-subagent".into(), "guardian".into()),
+        ("x-codex-parent-thread-id".into(), "parent".into()),
+        ("X-EMP-Caller-ID".into(), "desktop".into()),
+    ]));
+    match review {
+        Err(crate::services::request_preparation::RequestPreparationError::TeamAccess(
+            crate::modules::TeamRequestDenied::ShareUnavailable,
+        )) => {}
+        Err(error) => panic!("expected the share denial, got {error:?}"),
+        Ok(prepared) => panic!(
+            "revoked share still routed to {}",
+            prepared.route.provider_id
+        ),
+    }
+    server.shutdown().unwrap();
+}
