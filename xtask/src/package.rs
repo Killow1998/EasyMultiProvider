@@ -285,13 +285,13 @@ fn build_aero_binary(output: &Path, api3: bool) -> Result<PathBuf> {
     let aero = root.join("modules/aero");
     let mut build = Command::new(&python);
     build.arg("-B").arg(aero.join("build.py")).arg("--output");
-    let asset = output.join(Module::Aero.asset());
     if api3 {
         run_command(
             Command::new(&python)
                 .arg("-B")
                 .arg(root.join("xtask/aero/peer_fixture.py"))
-                .env("PYTHONPATH", &aero),
+                .env("PYTHONPATH", &aero)
+                .env_remove("PYTHONOPTIMIZE"),
         )?;
         run_command(
             build
@@ -299,7 +299,7 @@ fn build_aero_binary(output: &Path, api3: bool) -> Result<PathBuf> {
                 .args(["--host-api", "3"])
                 .stdout(Stdio::from(io::stderr())),
         )?;
-        return Ok(asset);
+        return Ok(output.join(Module::Aero.asset()));
     }
     let staging = crate::temporary_directory("emp-aero-api2-package-")?;
     let built = build
@@ -312,13 +312,23 @@ fn build_aero_binary(output: &Path, api3: bool) -> Result<PathBuf> {
     }
     let mut report: serde_json::Value = serde_json::from_slice(&built.stdout)
         .map_err(|error| format!("Aero build report: {error}"))?;
-    let candidate = staging.path().join(Module::Aero.asset());
+    let candidate = PathBuf::from(
+        report["asset"]
+            .as_str()
+            .ok_or("Aero build report has no asset path")?,
+    );
+    let asset = output.join(
+        candidate
+            .file_name()
+            .ok_or("Aero build report asset has no file name")?,
+    );
     run_command(
         Command::new(&python)
             .arg("-B")
             .arg(aero.join("verify_worker.py"))
             .arg("--binary")
             .arg(&candidate)
+            .env_remove("PYTHONOPTIMIZE")
             .stdout(Stdio::from(io::stderr())),
     )?;
     fs::create_dir_all(output).map_err(|error| format!("{}: {error}", output.display()))?;
