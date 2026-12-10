@@ -18,10 +18,13 @@ function panelOptions({requests = settingsRequests, uses = {settings:true}, back
     async prepareModules(directory) {
       const version = '3.1.0';
       const id = 'decision';
-      const manifest = {id, module_version:version, host_api:{major:3,min_minor:0}, contributions:[{
-        type:'panel', id:'settings', format:'esm', entry:'panel.js', revision:'one',
-        uses:{...uses, background}, requests
-      }]};
+      const manifest = {
+        id, module_version:version, host_api:{major:3,min_minor:0}, capabilities:{lifecycle:1},
+        contributions:[{
+          type:'panel', id:'settings', format:'esm', entry:'panel.js', revision:'one',
+          uses:{...uses, background}, requests
+        }]
+      };
       const worker = `#!${process.execPath}\nconst manifest = ${JSON.stringify(manifest)};\nconst panelSource = ${JSON.stringify(panelSource)};\n${workerSource}`;
       const digest = createHash('sha256').update(worker).digest('hex');
       await mkdir(directory, {recursive:true, mode:0o700});

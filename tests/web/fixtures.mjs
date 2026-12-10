@@ -352,6 +352,8 @@ export const test = base.extend({
   emp: async ({ empFactory, empOptions }, use) => { await use(await empFactory(empOptions)); },
   responseGates: async ({ page }, use) => {
     const gates = [];
+    const deliveries = [];
+    let closing = false;
     await use(async (path, method = 'GET', target = page, json) => {
       const arrived = deferred(), released = deferred(), finished = deferred(), cancelled = deferred();
       let request, used = false;
@@ -361,28 +363,31 @@ export const test = base.extend({
       const onFailure = failed => { if (failed === request) cancelled.resolve(failed.failure()); };
       target.on('requestfailed', onFailure);
       gate.dispose = () => target.off('requestfailed', onFailure);
-      gate.target = target;
       await target.route(url => url.pathname === path, async route => {
-        if (used || route.request().method() !== method) return route.fallback();
+        if (closing || used || route.request().method() !== method) return route.fallback();
         used = true;
         request = route.request();
-        const response = await route.fetch();
-        arrived.resolve({ request, response });
-        await released.promise;
-        // Always settle the route: an aborted request still goes through fulfill (which throws), otherwise unrouteAll waits forever.
-        try { await route.fulfill(json === undefined ? { response } : { response, json }); }
-        catch (error) {
-          if (!request.failure()) throw error;
-          return;
+        const settled = deferred();
+        deliveries.push(settled.promise);
+        try {
+          const response = await route.fetch();
+          arrived.resolve({ request, response });
+          await released.promise;
+          try { await route.fulfill(json === undefined ? { response } : { response, json }); }
+          catch (error) {
+            if (!request.failure()) throw error;
+            return;
+          }
+          finished.resolve();
+        } finally {
+          settled.resolve();
         }
-        finished.resolve();
       });
       return gate;
     });
+    closing = true;
     for (const gate of gates) gate.release();
-    for (const target of new Set(gates.map(gate => gate.target))) {
-      if (!target.isClosed()) await target.unrouteAll({behavior:'wait'});
-    }
+    await Promise.all(deliveries);
     gates.forEach(gate => gate.dispose());
   },
 });
