@@ -1,0 +1,25 @@
+{
+  "commit": "c8f2989c2a03f4e2301e9b6a10ab994d3049ea18",
+  "assets": {
+    "EMP-mod-decision-windows-x86_64.exe": "pending",
+    "EMP-mod-gateway-windows-x86_64.exe": "pending",
+    "EMP-mod-aggregate-windows-x86_64.exe": "pending",
+    "EMP-mod-team-windows-x86_64.exe": "pending",
+    "EMP-mod-decision-linux-x86_64": "pending",
+    "EMP-mod-gateway-linux-x86_64": "pending",
+    "EMP-mod-aggregate-linux-x86_64": "pending",
+    "EMP-mod-team-linux-x86_64": "pending",
+    "EMP-mod-decision-linux-aarch64": "pending",
+    "EMP-mod-gateway-linux-aarch64": "pending",
+    "EMP-mod-aggregate-linux-aarch64": "pending",
+    "EMP-mod-team-linux-aarch64": "pending",
+    "EMP-mod-decision-macos-x86_64": "pending",
+    "EMP-mod-gateway-macos-x86_64": "pending",
+    "EMP-mod-aggregate-macos-x86_64": "pending",
+    "EMP-mod-team-macos-x86_64": "pending",
+    "EMP-mod-decision-macos-aarch64": "pending",
+    "EMP-mod-gateway-macos-aarch64": "pending",
+    "EMP-mod-aggregate-macos-aarch64": "pending",
+    "EMP-mod-team-macos-aarch64": "pending"
+  }
+}

@@ -135,14 +135,14 @@ impl Install {
     }
 }
 
-const BUNDLED_ARTIFACTS: &[(Module, &[u8], &str)] =
+const BUNDLED_ARTIFACTS: &[(Module, &[u8], &str, &str)] =
     include!(concat!(env!("OUT_DIR"), "/module-transition.rs"));
 
 pub(super) fn bundled_intact() -> Result<(), &'static str> {
     if BUNDLED_ARTIFACTS.len() != 3
         || BUNDLED_ARTIFACTS
             .iter()
-            .any(|&(_, bytes, digest)| format!("{:x}", Sha256::digest(bytes)) != digest)
+            .any(|&(_, bytes, digest, _)| format!("{:x}", Sha256::digest(bytes)) != digest)
     {
         return Err("legacy_module_transition_missing");
     }
@@ -266,7 +266,7 @@ impl Packages {
         bundled_intact()?;
         emp_state::filesystem::create_private_directory(&self.root)
             .map_err(|_| "module_directory_unavailable")?;
-        for &(module, _, _) in BUNDLED_ARTIFACTS {
+        for &(module, _, _, _) in BUNDLED_ARTIFACTS {
             let configured = match module {
                 Module::Decision => {
                     config["decision_provider"]
@@ -295,11 +295,26 @@ impl Packages {
         &self,
         module: Module,
         install: &Install,
+        previous: bool,
     ) -> Result<Option<Install>, &'static str> {
-        let Some(&(_, bytes, digest)) = BUNDLED_ARTIFACTS.iter().find(|&&(id, _, _)| id == module)
+        let Some(&(_, bytes, digest, version)) = BUNDLED_ARTIFACTS
+            .iter()
+            .find(|&&(id, _, _, _)| id == module)
         else {
             return Ok(None);
         };
+        let selected = install.selected_version().zip(install.selected_digest());
+        let previous = install.previous.as_ref().filter(|_| previous);
+        if selected
+            .into_iter()
+            .chain(previous.map(|artifact| (artifact.version.as_str(), artifact.digest.as_str())))
+            .any(|(installed, digest)| {
+                module_version_rank(installed) > module_version_rank(version)
+                    && self.verified_path(module.id(), digest).is_ok()
+            })
+        {
+            return Ok(None);
+        }
         if self.verified_path(module.id(), digest).is_err() {
             let path = self.root.join(Self::filename(module.id(), digest));
             emp_state::filesystem::atomic_write_private_state(&path, bytes)
@@ -317,7 +332,7 @@ impl Packages {
             .insert(crate::VERSION.into(), digest.into());
         install.artifact = Some(Artifact {
             digest: digest.into(),
-            version: module.version().into(),
+            version: version.into(),
         });
         Ok(Some(install))
     }

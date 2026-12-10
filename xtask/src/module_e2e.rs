@@ -51,11 +51,13 @@ pub fn run(args: &[String]) -> Result {
     }
     let transition = temporary.path().join("transition.rs");
     crate::package::write_transition_manifest(&transition, |module| {
-        current.join(format!(
+        let path = current.join(format!(
             "empmod-{}{}",
             module.id(),
             std::env::consts::EXE_SUFFIX
-        ))
+        ));
+        let (_, version) = crate::package::probe_api2(&path, module)?;
+        Ok((path, version))
     })?;
     let e2e = || {
         let mut test = cargo(&root);

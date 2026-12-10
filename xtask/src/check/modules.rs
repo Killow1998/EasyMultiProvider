@@ -229,10 +229,15 @@ fn without_lints(manifest: &str) -> Vec<&str> {
 }
 
 pub(crate) fn version<'a>(contents: &'a str, key: &str) -> Option<&'a str> {
+    let (section_name, key) = if key == "workspace.version" {
+        ("workspace.package]", "version")
+    } else {
+        ("package]", key)
+    };
     let mut package = key != "version";
     for line in contents.lines().map(str::trim) {
         if let Some(section) = line.strip_prefix('[') {
-            package = section == "package]";
+            package = section == section_name;
         }
         if package
             && let Some((name, value)) = line.split_once('=')

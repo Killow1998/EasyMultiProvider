@@ -64,6 +64,42 @@ fn module_artifacts() -> impl Iterator<Item = String> {
         .flat_map(|(os, arch)| Module::STANDARD.map(|module| module.asset_for(os, arch)))
 }
 
+const API2_FREEZE: &str = "packaging/api2-freeze.json";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FrozenApi2 {
+    pub(crate) commit: String,
+    assets: BTreeMap<String, Api2Reference>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Api2Reference {
+    Pending,
+    Ready { sha256: String, size: u64 },
+}
+
+impl FrozenApi2 {
+    pub(crate) fn read(root: &Path) -> Result<Self> {
+        let input: Self = read_json(&root.join(API2_FREEZE))?;
+        if input.commit.len() != 40 || !input.commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!(
+                "{API2_FREEZE}: expected a full 40-character Git commit SHA"
+            ));
+        }
+        if input.assets.len() > module_artifacts().count() {
+            return Err(format!("{API2_FREEZE}: unexpected API2 references"));
+        }
+        for name in module_artifacts() {
+            if !input.assets.contains_key(&name) {
+                return Err(format!("{API2_FREEZE}: missing API2 reference for {name}"));
+            }
+        }
+        Ok(input)
+    }
+}
+
 pub(crate) fn api3_version(root: &Path, module: Module) -> Result<String> {
     let (path, key) = if module == Module::Aero {
         (root.join("modules/aero/worker_api3.py"), "VERSION")
@@ -148,6 +184,7 @@ fn core_required_capabilities(core: bool) -> Option<BTreeMap<String, Capabilitie
 
 struct ReleaseAssets {
     core: bool,
+    frozen_api2: Option<FrozenApi2>,
     modules: BTreeMap<String, (Module, String, &'static str, &'static str)>,
 }
 
@@ -177,7 +214,11 @@ impl ReleaseAssets {
                 "release tag {tag:?} does not match source version \"v{version}\" or an API3 module tag"
             ));
         }
-        Ok(Self { core, modules })
+        Ok(Self {
+            core,
+            frozen_api2: core.then(|| FrozenApi2::read(root)).transpose()?,
+            modules,
+        })
     }
 
     fn binaries(&self) -> impl Iterator<Item = String> + '_ {
@@ -421,6 +462,27 @@ fn validate_assets(tag: &str, artifacts: &Path, release: &ReleaseAssets) -> Resu
         if sha256_file(&path)? != digest {
             return Err(format!("checksum mismatch: {name}"));
         }
+        if let Some(reference) = release
+            .frozen_api2
+            .as_ref()
+            .and_then(|input| input.assets.get(&name))
+        {
+            match reference {
+                Api2Reference::Pending => {
+                    return Err(format!(
+                        "{API2_FREEZE}: {name} is pending; generate the frozen API2 reference digests first"
+                    ));
+                }
+                Api2Reference::Ready { sha256, size }
+                    if sha256 != digest || *size != asset_size(&path)? =>
+                {
+                    return Err(format!(
+                        "frozen API2 reference mismatch: {name} ({API2_FREEZE})"
+                    ));
+                }
+                Api2Reference::Ready { .. } => {}
+            }
+        }
         if let Some((module, version, os, arch)) = release.modules.get(&name) {
             let asset = &records[&name];
             if asset.id != module.id()
@@ -470,6 +532,7 @@ fn release_notes<'a>(changelog: &'a str, tag: &str) -> Result<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
 
     const CHANGELOG: &str = "# Changelog\n\n## Unreleased\n\n- next\n\n## 0.12.2 (2026-09-28)\n\n- first\n- second\n\n## 0.12.1 (2026-09-25)\n\n- older\n";
 
@@ -537,14 +600,28 @@ mod tests {
         .unwrap();
     }
 
-    fn complete_core_set(directory: &Path) {
-        let release = ReleaseAssets::for_tag(&project_root(), "v0.12.2", "0.12.2").unwrap();
+    fn with_fixture_references(mut release: ReleaseAssets) -> ReleaseAssets {
+        let input = release.frozen_api2.as_mut().unwrap();
+        for (name, reference) in &mut input.assets {
+            *reference = Api2Reference::Ready {
+                sha256: format!("{:x}", sha2::Sha256::digest(name.as_bytes())),
+                size: name.len() as u64,
+            };
+        }
+        release
+    }
+
+    fn complete_core_set(directory: &Path) -> ReleaseAssets {
+        let release = with_fixture_references(
+            ReleaseAssets::for_tag(&project_root(), "v0.12.2", "0.12.2").unwrap(),
+        );
         write_compatibility(
             directory,
             "v0.12.2",
             &release,
             complete_set(directory, &release),
         );
+        release
     }
 
     fn validate(tag: &str, directory: &Path, version: &str) -> Result {
@@ -555,14 +632,55 @@ mod tests {
     #[test]
     fn validation_accepts_a_complete_matching_set() {
         let directory = emp_test_support::fixture_dir().unwrap();
-        complete_core_set(directory.path());
-        validate("v0.12.2", directory.path(), "0.12.2").unwrap();
+        let release = complete_core_set(directory.path());
+        validate_assets("v0.12.2", directory.path(), &release).unwrap();
+    }
+
+    #[test]
+    fn core_tag_rejects_pending_api2_reference() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let root = directory.path();
+        let tag = "v0.12.2";
+        let mut release = complete_core_set(root);
+        let name = Module::Gateway.asset_for("linux", "x86_64");
+        release
+            .frozen_api2
+            .as_mut()
+            .unwrap()
+            .assets
+            .insert(name, Api2Reference::Pending);
+        assert!(
+            validate_assets(tag, root, &release)
+                .unwrap_err()
+                .contains("generate the frozen API2 reference digests")
+        );
+    }
+
+    #[test]
+    fn core_tag_rejects_api2_with_new_sidecar_for_changed_bytes() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let root = directory.path();
+        let tag = "v0.12.2";
+        let release = complete_core_set(root);
+        let name = Module::Gateway.asset_for("linux", "x86_64");
+        let asset = root.join(&name);
+        fs::write(&asset, vec![b'x'; name.len()]).unwrap();
+        fs::write(
+            asset.with_added_extension("sha256"),
+            format!("{}  {name}\n", sha256_file(&asset).unwrap()),
+        )
+        .unwrap();
+        assert!(
+            validate_assets(tag, root, &release)
+                .unwrap_err()
+                .contains(&format!("frozen API2 reference mismatch: {name}"))
+        );
     }
 
     #[test]
     fn validation_fails_closed() {
         let directory = emp_test_support::fixture_dir().unwrap();
-        complete_core_set(directory.path());
+        let release = complete_core_set(directory.path());
         assert!(
             validate("v0.12.1", directory.path(), "0.12.2")
                 .unwrap_err()
@@ -571,7 +689,7 @@ mod tests {
 
         fs::write(directory.path().join("EMP.exe"), "tampered").unwrap();
         assert!(
-            validate("v0.12.2", directory.path(), "0.12.2")
+            validate_assets("v0.12.2", directory.path(), &release)
                 .unwrap_err()
                 .contains("checksum mismatch")
         );
@@ -579,7 +697,7 @@ mod tests {
         complete_core_set(directory.path());
         fs::write(directory.path().join("extra.txt"), "").unwrap();
         assert!(
-            validate("v0.12.2", directory.path(), "0.12.2")
+            validate_assets("v0.12.2", directory.path(), &release)
                 .unwrap_err()
                 .contains("unexpected: extra.txt")
         );
@@ -587,7 +705,7 @@ mod tests {
         fs::remove_file(directory.path().join("extra.txt")).unwrap();
         fs::remove_file(directory.path().join("EMP.zip.sha256")).unwrap();
         assert!(
-            validate("v0.12.2", directory.path(), "0.12.2")
+            validate_assets("v0.12.2", directory.path(), &release)
                 .unwrap_err()
                 .contains("missing: EMP.zip.sha256")
         );
@@ -600,7 +718,9 @@ mod tests {
         let platform = matrix.join("native");
         fs::create_dir_all(&platform).unwrap();
         let tag = "v0.12.2";
-        let release = ReleaseAssets::for_tag(&project_root(), tag, "0.12.2").unwrap();
+        let release = with_fixture_references(
+            ReleaseAssets::for_tag(&project_root(), tag, "0.12.2").unwrap(),
+        );
         for probe in complete_set(&platform, &release) {
             write_json(&platform.join(format!("{}.probe.json", probe.name)), &probe).unwrap();
         }
@@ -777,7 +897,7 @@ mod tests {
     fn validate_release_rejects_an_incompatible_asset_capability() {
         let directory = emp_test_support::fixture_dir().unwrap();
         let root = directory.path();
-        complete_core_set(root);
+        let release = complete_core_set(root);
         let path = root.join(MODULE_COMPAT);
         let mut manifest: serde_json::Value = read_json(&path).unwrap();
         let asset = manifest["assets"]
@@ -788,7 +908,7 @@ mod tests {
             .unwrap();
         asset["capabilities"]["aero_history"] = serde_json::json!(2);
         write_json(&path, &manifest).unwrap();
-        let error = validate("v0.12.2", root, "0.12.2").unwrap_err();
+        let error = validate_assets("v0.12.2", root, &release).unwrap_err();
         assert!(
             error.contains("module aero requires aero_history=1"),
             "{error}"

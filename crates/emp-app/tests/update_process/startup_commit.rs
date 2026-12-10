@@ -8,7 +8,6 @@ mod migration;
 
 const DEVICE_KEY: &str =
     "emp-client-0000000000000000000000000000000000000000000000000000000000000001";
-const API2_VERSION: &str = "0.10.8-beta";
 const TEAM_VERSION: &str = "0.1.14";
 const TEAM_WORKSPACE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TEAM_MEMBER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -27,11 +26,12 @@ fn candidate_process() {
     if mode == "team" {
         return emp_mod_team_api3::run(input, output).unwrap();
     }
+    let version = api2_version(&mode);
     writeln!(
         output,
         "{}",
-        json!({"module":mode,"version":API2_VERSION,
-        "module_version":API2_VERSION,"protocol":1,"host_api":2})
+        json!({"module":mode,"version":version,
+        "module_version":version,"protocol":1,"host_api":2})
     )
     .unwrap();
     for line in input.lines() {
@@ -52,6 +52,18 @@ fn candidate_process() {
         .unwrap();
         writeln!(output).unwrap();
     }
+}
+
+fn api2_version(id: &str) -> &'static str {
+    let manifest = match id {
+        "gateway" => include_str!("../../../emp-mod-gateway/Cargo.toml"),
+        "aggregate" => include_str!("../../../emp-mod-aggregate/Cargo.toml"),
+        _ => panic!("unexpected API2 fixture candidate {id}"),
+    };
+    manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
+        .expect("API2 package version")
 }
 
 struct UpdateFixture {
@@ -110,7 +122,7 @@ impl UpdateFixture {
         let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
         emp_test_support::write_executable(&self.modules.join(format!("{id}-{digest}")), &script);
         let api3 = id == "team";
-        let version = if api3 { TEAM_VERSION } else { API2_VERSION };
+        let version = if api3 { TEAM_VERSION } else { api2_version(id) };
         self.required.push(
             json!({"id":id,"host_api":if api3 {3} else {2},"version":version,"digest":digest}),
         );
@@ -515,7 +527,7 @@ fn confirmation_timeout_retires_candidate_and_keeps_previous() {
 }
 
 #[test]
-#[ignore = "requires a Core build with EMP_TRANSITION_MANIFEST"]
+#[ignore = "requires a Core build with the update_process transition.inc fixture"]
 fn original_v0143_plan_waits_for_success_before_saving_bundled_gateway() {
     let workspace = Workspace::new();
     workspace.write_config(json!({}));
@@ -551,7 +563,12 @@ fn original_v0143_plan_waits_for_success_before_saving_bundled_gateway() {
     });
     assert_eq!(body_json(&response)["clients"][0]["id"], "device");
     let settings: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
-    assert!(settings["gateway"]["artifact"]["digest"].is_string());
+    let artifact = &settings["gateway"]["artifact"];
+    assert_eq!(artifact["version"], "0.10.8-beta");
+    assert_eq!(
+        settings["gateway"]["versions"][env!("CARGO_PKG_VERSION")],
+        artifact["digest"].as_str().unwrap()
+    );
     assert_eq!(
         status(&request(
             fixture.port,
@@ -562,6 +579,35 @@ fn original_v0143_plan_waits_for_success_before_saving_bundled_gateway() {
         )),
         200
     );
+}
+
+#[test]
+#[ignore = "requires a Core build with the update_process transition.inc fixture"]
+fn bundled_update_preserves_newer_api2_selection_and_previous() {
+    let mut preserved = Vec::new();
+    for slot in ["artifact", "previous"] {
+        let workspace = Workspace::new();
+        workspace.write_config(json!({}));
+        let mut fixture = UpdateFixture::new(workspace);
+        let artifact = fixture.stage("gateway", false);
+        fixture.required.clear();
+        let settings = fixture.modules.join("modules.json");
+        let before = json!({"gateway":{"enabled":true,"versions":{}, (slot):artifact}});
+        write_file(&settings, &before.to_string());
+        let _core = fixture.start_candidate();
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+        fixture.validated_ready(&deadline);
+        fs::write(fixture.job.join("success"), []).unwrap();
+        eventually(&deadline, "confirmed update cleans up its job", || {
+            (!fixture.job.exists()).then_some(())
+        });
+        let after: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
+        preserved.push((
+            slot,
+            after == before && fixture.starts("gateway").len() == 1,
+        ));
+    }
+    assert_eq!(preserved, [("artifact", true), ("previous", true)]);
 }
 
 #[test]

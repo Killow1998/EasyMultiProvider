@@ -1151,7 +1151,7 @@ impl<'a> Probe<'a> {
         {
             modules
                 .packages
-                .bundled_fallback(self.module, install)
+                .bundled_fallback(self.module, install, previous)
                 .map_err(StartError::change)?
         } else {
             None

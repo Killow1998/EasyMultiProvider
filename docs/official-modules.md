@@ -123,6 +123,15 @@ python3 -B scripts/shadow_frontend/e2e_official_modules.py \
 
 在验收命令后加 `--manual-https --no-browser --hold-demo`，可保留十人演示。命令输出成员、团队管理员、VPS 维护者与未入组页面的本机地址，以及入组表单使用的团队 HTTPS 地址。演示使用三个 Pro、一个 Pro Lite 和六个 Free 的合成账号。完成检阅后按 Ctrl+C 退出演示。
 
+## Core 同标签 API2 打包
+
+Core 同标签发行包的四个 API2 资产使用 [`packaging/api2-freeze.json`](../packaging/api2-freeze.json) 指定的冻结源。Decision、Gateway 和 Aggregate 的同一份资产同时内嵌到 Core。Core 和独立 API3 频道使用候选源码。
+
+1. R 发布前最后一次上游同步收口后，把 `commit` 改成该提交的完整 SHA，将二十项资产设为 `"pending"`，并确保原生打包环境的 Git 历史包含该提交。
+2. 在 Windows x64、Linux x64、Linux ARM64、macOS Intel 和 macOS Apple Silicon 上按 [打包工作流](../.github/workflows/package.yml) 的工具链及 release 环境分别执行 `cargo xtask package` 和 `cargo xtask package-smoke`。记录冻结提交、Rust 及链接器或 SDK 版本、打包参数，以及各平台四个资产的 `Hello.version`、`module_version`、字节数和 SHA-256。
+3. 用空的 `CARGO_TARGET_DIR` 和新的 `EMP_PACKAGE_OUTPUT_DIR` 再构建一次。每次打包都会创建干净的冻结构建目录。确认两次资产逐项一致后，将 `assets` 中相应文件名的 `"pending"` 替换为 `{"ready":{"sha256":"完整的小写 SHA-256","size":字节数}}`。
+4. 用候选五平台实物运行 `cargo xtask validate-release --tag <R> --artifacts <输出目录> --matrix <矩阵目录>`。存在待定或不匹配的 API2 摘要时，Core 发布校验会失败。
+
 ## 模组契约（阶段 5 基线）
 
 - 通用管理入口为 `GET/POST /api/modules`，要求同源管理会话。启用、停用和换版的选择写入 `state/modules/modules.json`，同目录存放按 SHA-256 命名的制品。已启用制品在启动时校验并握手，普通启动失败时尝试上个版本。更新先验证候选再切换，卸载前须停用，卸载移除注册项及闲置制品。参见 [HTTP 管理入口](../crates/emp-app/src/server/http/modules.rs#L78)、[鉴权](../crates/emp-app/src/server/http/management.rs#L139)、[启动](../crates/emp-app/src/services/modules.rs#L124)、[生命周期操作](../crates/emp-app/src/services/modules.rs#L357)及[制品存储](../crates/emp-app/src/services/modules/packages.rs#L99)。

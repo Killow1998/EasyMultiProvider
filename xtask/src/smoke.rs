@@ -163,6 +163,7 @@ fn update_in(
     let mut installs = serde_json::Map::new();
     for module in emp_modules::Module::STANDARD {
         let asset = package.with_file_name(module.asset());
+        let (_, version) = crate::package::probe_api2(&asset, module)?;
         let digest = sha256_file(&asset)?;
         let destination = modules.join(format!(
             "{}-{digest}{}",
@@ -171,9 +172,12 @@ fn update_in(
         ));
         copy(&asset, &destination)?;
         crate::make_executable(&destination)?;
-        installs.insert(module.id().into(), serde_json::json!({
-            "enabled": true, "versions": {}, "artifact": {"digest":digest, "version":module.version()},
-        }));
+        installs.insert(
+            module.id().into(),
+            serde_json::json!({
+                "enabled": true, "versions": {}, "artifact": {"digest":digest, "version":version},
+            }),
+        );
     }
     fs::write(
         modules.join("modules.json"),
