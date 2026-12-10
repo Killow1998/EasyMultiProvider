@@ -117,12 +117,14 @@ function modulePanelContext(row, reads, current, host, onAction, onSaved) {
             : request.operation === 'gateway.rotate_client' ? {id:payload.data?.id} : payload.data;
           const options = method === 'GET' ? {} : {method, body:JSON.stringify(data ?? {})};
           const query = method === 'GET' && data ? '?' + new URLSearchParams(data) : '';
-          if (kind === 'management.read') options.signal = payload.signal
-            ? AbortSignal.any([reads.signal, payload.signal]) : reads.signal;
+          const read = kind === 'management.read';
+          if (read) options.signal = payload.signal ? AbortSignal.any([reads.signal, payload.signal]) : reads.signal;
+          const observeStatus = read ? host.observeWorkspaceStatus?.(row, request.operation) : undefined;
           const value = await host.api(path + query, options);
-          if (kind === 'management.write') await host.managementWritten(row, request, value);
+          if (!read) await host.managementWritten(row, request, value);
           options.signal?.throwIfAborted();
           ensureCurrent();
+          observeStatus?.(value);
           return value;
         }
         case 'settings.read': {

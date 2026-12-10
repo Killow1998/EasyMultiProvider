@@ -1400,6 +1400,30 @@ test('S11efix a retried device receipt reaches the parent even when configuratio
   expect(claims).toBe(2);
 });
 
+test('SYNC16d1 API3 Team toolbar uses the background sign-in status without another read', async ({page, teamDevice, responseGates}) => {
+  const {emp} = await teamDevice(3);
+  await page.clock.install();
+  const identity = await responseGates('/api/team/status', 'GET', page, {joined:false, sign_in_required:true});
+  const requests = teamRequests(page, 'status');
+  const backgroundStarted = teamResponse(page, 'notices');
+  await emp.login(page);
+  expect((await identity.arrived).response.status()).toBe(200);
+  expect((await backgroundStarted).status()).toBe(200);
+  const toolbar = page.locator('#team_workspace_open');
+  await expect(toolbar).toHaveAccessibleName('Team Workspace');
+  await expect(dialog(page)).toBeHidden();
+  expect(requests.filter(request => request.method() === 'GET')).toHaveLength(1);
+
+  identity.release();
+  await expect(toolbar).toHaveAccessibleName('Team Workspace · Sign in to Team Workspace again');
+  await expect(toolbar).toHaveAttribute('data-sign-in-required', '');
+  const backgroundRefreshed = teamResponse(page, 'notices');
+  await page.clock.runFor(60000);
+  expect((await backgroundRefreshed).status()).toBe(200);
+  await expect(toolbar).toHaveAccessibleName('Team Workspace · Sign in to Team Workspace again');
+  expect(requests.filter(request => request.method() === 'GET')).toHaveLength(1);
+});
+
 test('S11e API3 Team first mount shares the pending background identity', async ({page, teamDevice, teamServer, responseGates}) => {
   await teamReviewDevice(page, teamDevice, teamServer, 3);
   await signInTeam(page, teamServer, 'manager');

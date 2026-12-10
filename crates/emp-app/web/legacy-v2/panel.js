@@ -12,7 +12,7 @@ const legacyTeamAccountWrites = new Set(['sync', 'logout', 'handover']);
 const workspaceTutorials = ['team_overview','team_share','team_approve','team_members'];
 const tutorials = {setTeam:joined => tutorialGuide.setVisibility(joined ? workspaceTutorials : [])};
 
-function createLegacyModulePanels({current, show, accountsChanged, present, rememberNotices, props}) {
+function createLegacyModulePanels({current, show, accountsChanged, present, rememberNotices, props, observeWorkspaceStatus}) {
   const scripts = new Map();
   let workspace;
   const hasBackground = row => row.id === 'team' && row.ui.panel?.format === 'api2';
@@ -78,10 +78,12 @@ function createLegacyModulePanels({current, show, accountsChanged, present, reme
         const approval = operation === 'member_access' || operation === 'reject_member';
         const signal = session.reads.signal, budgetSignal = session.backgroundReads.signal, owner = session.owner;
         const deliver = () => live() && (read ? !signal.aborted : approval || session.owner === owner);
+        const observeStatus = operation === 'status' ? observeWorkspaceStatus(row, row.id + '.status') : undefined;
         api(path, read ? {...options, signal} : options).then(async value => {
           if (operation === 'login' && live()) session.resetBudgetReads();
           if (operation === 'status' && deliver()) {
             session.statusKnown = true;
+            observeStatus?.(value);
             if (!value.joined) session.resetBudgetReads();
           }
           if (approval && live()) answered.set(JSON.parse(options.body).id, Date.now() + 30000);

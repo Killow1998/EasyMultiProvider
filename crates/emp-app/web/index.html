@@ -232,9 +232,10 @@ const moduleSettings = createModuleSettings({api,openModal,notice,$,esc,tr,icon:
 const currentPanelRow = row => modulePanelKey(row) === modulePanelKey(moduleSettings.rowFor(row.id));
 const legacyPanels = createLegacyModulePanels({current:currentPanelRow, show:showLegacyModulePanel,
   accountsChanged:moduleAccountsChanged, present:presentModule, props:moduleProps,
+  observeWorkspaceStatus,
   rememberNotices:entries => notifications.remember(entries)});
 const moduleBackgrounds = createModuleBackgrounds({
-  api, managementWritten:moduleManagementWritten, props:moduleProps, present:presentModule,
+  api, observeWorkspaceStatus, managementWritten:moduleManagementWritten, props:moduleProps, present:presentModule,
   readSettings:readPanelConfiguration, settingsSelection:() => undefined,
   writeSettings:writePanelSettings,
   settingsSaved:(stamp, confirmed) => applyPanelWrite(stamp, undefined, confirmed),
@@ -416,17 +417,20 @@ function movePresentation(oldRoute, newRoute, target = state) {
   }
 }
 
-async function refreshWorkspaceSignInHint() {
+function observeWorkspaceStatus(row, operation) {
   const owner = workspaceSignIn;
-  if (!owner || document.visibilityState !== 'visible') return;
-  const read = owner.read = api(owner.path);
-  try {
-    const status = await read;
-    if (owner === workspaceSignIn && owner.read === read) {
-      owner.required = status.sign_in_required === true;
-      renderWorkspaceSignInHint();
-    }
-  } catch {}
+  if (operation !== row.id + '.status' && operation !== row.id + '.refresh_status') return;
+  if (!owner || owner.key !== modulePanelKey(row)) return;
+  const revision = ++owner.revision;
+  return value => {
+    if (owner === workspaceSignIn && owner.revision === revision) applyWorkspaceStatus(owner, value);
+  };
+}
+
+function applyWorkspaceStatus(owner, value) {
+  owner.revision++;
+  owner.required = value?.sign_in_required === true;
+  renderWorkspaceSignInHint();
 }
 
 function renderWorkspaceSignInHint() {
@@ -441,21 +445,17 @@ function renderWorkspaceSignInHint() {
 
 function renderModuleEntries(rows) {
   if (rows) {
-    moduleBackgrounds.sync(rows);
     const workspace = rows.find(row => row.active && row.ui.toolbar?.slot === 'workspace');
     const key = modulePanelKey(workspace);
     if (key !== workspaceSignIn?.key) {
-      const status = workspace?.ui.panel?.requests?.find(request =>
-        request.kind === 'management.read' && request.operation === workspace.id + '.status');
-      const path = status?.path ?? (workspace && legacyPanels.hasBackground(workspace) ? '/api/team/status' : null);
-      workspaceSignIn = path ? {key, path, toolbar:workspace.ui.toolbar, required:false} : null;
+      workspaceSignIn = key ? {key, toolbar:workspace.ui.toolbar, required:false, revision:0} : null;
     }
+    moduleBackgrounds.sync(rows);
   }
   syncModulePanel();
   moduleSettings.renderEntries();
   $('shadow_migration_open').hidden = !moduleSettings.migrationAllowed();
   renderWorkspaceSignInHint();
-  if (rows) void refreshWorkspaceSignInHint();
 }
 function moduleCommitted(ui, action) {
   if (action === 'uninstall' && ui.uninstall_impact === 'signs_out_and_removes_synced_credentials') {
@@ -469,9 +469,7 @@ function moduleAccountsChanged() {
 }
 async function moduleManagementWritten(row, request, value) {
   if (workspaceSignIn?.key === modulePanelKey(row) && currentPanelRow(row) && typeof value?.joined === 'boolean') {
-    workspaceSignIn.read = null;
-    workspaceSignIn.required = value.sign_in_required === true;
-    renderWorkspaceSignInHint();
+    applyWorkspaceStatus(workspaceSignIn, value);
   }
   try {
     await moduleBackgrounds.written(row, request.operation, value);
@@ -508,7 +506,7 @@ async function load() {
       fill();
       managementEvents.start();
       void checkUpdateHint();
-      if (quotaStateTimer === null) quotaStateTimer = setInterval(() => { refreshResetCountdowns(); moduleBackgrounds.refresh(); void refreshWorkspaceSignInHint(); if (document.visibilityState === 'visible') void moduleSettings.checkHint(); if (!managementEvents.connected()) { requestQuotaSync(); void integrationUpdated(); } }, 60 * 1000);
+      if (quotaStateTimer === null) quotaStateTimer = setInterval(() => { refreshResetCountdowns(); moduleBackgrounds.refresh(); if (document.visibilityState === 'visible') void moduleSettings.checkHint(); if (!managementEvents.connected()) { requestQuotaSync(); void integrationUpdated(); } }, 60 * 1000);
     } catch (error) { renderError = error; }
     await integration;
     if (renderError) { reportWebClientPhase('window_error', 'failed', renderError); throw renderError; }
@@ -1418,6 +1416,7 @@ async function openModulePanel(row, use, back, {draft, serviceId, ...data} = {})
       settingsSelection:() => modulePanel?.selection,
       readSettings:readPanelConfiguration,
       refreshSettings:refreshPanelSettings,
+      observeWorkspaceStatus,
       managementWritten:moduleManagementWritten,
       showNotice:(...args) => notifications.show(...args),
       withdrawNotice:id => notifications.withdraw(id)
@@ -1603,7 +1602,7 @@ document.addEventListener('click', handleDynamicUiClick);
 document.addEventListener('change', handleDynamicUiChange);
 document.addEventListener('keydown', handleModalKeydown);
 
-document.addEventListener('visibilitychange', () => { if (!management.isStopped() && document.visibilityState === 'visible') { managementEvents.start(); requestQuotaSync(); void refreshWorkspaceSignInHint(); void checkUpdateHint(); void moduleSettings.refresh().then(moduleSettings.checkHint).catch(() => {}); } });
+document.addEventListener('visibilitychange', () => { if (!management.isStopped() && document.visibilityState === 'visible') { managementEvents.start(); requestQuotaSync(); void checkUpdateHint(); void moduleSettings.refresh().then(moduleSettings.checkHint).catch(() => {}); } });
 if (window.addEventListener) {
   window.addEventListener('focus', () => { if (!management.isStopped() && management.isSignedIn()) void integrationUpdated(); });
   window.addEventListener('storage', event => {
