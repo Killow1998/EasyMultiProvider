@@ -1,3 +1,4 @@
+pub(super) use super::support::accept_fixture_connection;
 use super::support::*;
 use super::*;
 
@@ -62,35 +63,6 @@ impl NativeTooLargeFallbackUpstream {
 
     fn base_url(&self) -> String {
         format!("http://{}/v1", self.address)
-    }
-}
-
-pub(super) fn accept_fixture_connection(listener: &TcpListener) -> Option<TcpStream> {
-    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream
-                    .set_nonblocking(true)
-                    .expect("nonblocking accepted native stream");
-                stream
-                    .set_nonblocking(false)
-                    .expect("blocking accepted native stream");
-                return deadline
-                    .accept(stream, "accept oversized fixture connection")
-                    .ok();
-            }
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock && !deadline.is_expired() =>
-            {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
-                )]
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => return None,
-        }
     }
 }
 

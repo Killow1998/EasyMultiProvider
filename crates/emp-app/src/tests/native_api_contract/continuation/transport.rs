@@ -2,6 +2,84 @@
 use super::*;
 
 #[test]
+fn native_idle_ping_keeps_the_same_socket_and_only_uploads_the_delta() {
+    for after_notices in [false, true] {
+        check_idle_ping(after_notices);
+    }
+}
+
+fn check_idle_ping(after_notices: bool) {
+    let upstream = Upstream::with_fault(10 * 1024 * 1024, Fault::IdlePing { after_notices });
+    let (directory, server, model) = server(&upstream, true);
+    let mut client = connect(&server, "11111111-1111-4111-8111-111111111111");
+    let mut first = small_request(&model, None, "window");
+    first["input"][0]["content"] = json!("fixture history ".repeat(4_096));
+    let response = turn(&mut client, &first);
+    assert_eq!(
+        response["response"]["output"][0]["content"][0]["text"],
+        "OK"
+    );
+    let response = completed(response);
+    let pong = upstream
+        .idle_pong
+        .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
+        .expect("the fixture did not finish its idle Ping");
+    let delta = small_request(&model, Some(&response), "window");
+    let expected_notices: &[u64] = if after_notices { &[12, 25] } else { &[] };
+    let mut notices = Vec::new();
+    let mut saw_created = false;
+    let second = turn_observing(&mut client, &delta, |event| match event["type"].as_str() {
+        Some("codex.rate_limits") => {
+            notices.push(
+                event["rate_limits"]["primary"]["used_percent"]
+                    .as_u64()
+                    .unwrap(),
+            );
+        }
+        Some("response.created") => {
+            assert_eq!(notices, expected_notices);
+            saw_created = true;
+        }
+        _ => {}
+    });
+    assert!(
+        pong,
+        "EMP failed to reply to idle Ping, after_notices={after_notices}: {second}"
+    );
+    assert!(saw_created);
+    assert_eq!(notices, expected_notices);
+    assert_eq!(second["response"]["output"][0]["content"][0]["text"], "OK");
+    completed(second);
+    client.close();
+    server.shutdown().unwrap();
+    let stats = upstream.traffic.lock().unwrap();
+    assert_eq!(stats.ws_connections, 1);
+    assert_eq!(stats.http_requests, 0);
+    let mut hash = Sha256::new();
+    append_input(&mut hash, &first);
+    assert_eq!(
+        stats.generated_hashes[0],
+        format!("{:x}", hash.clone().finalize())
+    );
+    append_input(&mut hash, &delta);
+    assert_eq!(stats.generated_hashes[1], format!("{:x}", hash.finalize()));
+    let journal = crate::tests::internal_events_contract::final_journal(directory.path());
+    let receipts = receipts(&journal);
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[1]["connection_reused"], true);
+    assert_eq!(receipts[1]["has_prior"], true);
+    let initial_bytes = receipts[0]["upstream_encoded_bytes_sent"].as_u64().unwrap();
+    let delta_bytes = receipts[1]["upstream_encoded_bytes_sent"].as_u64().unwrap();
+    assert!(
+        delta_bytes * 10 < initial_bytes,
+        "first={initial_bytes}, delta={delta_bytes}"
+    );
+    eprintln!(
+        "Idle Ping: after_notices={after_notices}, notices={notices:?}, encoded bytes first={initial_bytes}, delta={delta_bytes}"
+    );
+}
+
+#[test]
 fn native_failed_upload_recovers_over_http_without_replaying_or_disrupting_healthy_sockets() {
     for imported in [false, true] {
         let upstream = Upstream::with_fault(10 * 1024 * 1024, Fault::DisconnectFull);
@@ -26,10 +104,11 @@ fn native_failed_upload_recovers_over_http_without_replaying_or_disrupting_healt
         client.close();
         client = connect(&server, "failed-upload-fixture");
         let recovered_id = completed(turn(&mut client, &full));
+        assert!(recovered_id.is_empty());
         let delta = json!({"role":"user","content":"continue after HTTP recovery"});
         let recovery = turn(
             &mut client,
-            &json!({"type":"response.create","model":model,"previous_response_id":recovered_id,"input":[delta]}),
+            &json!({"type":"response.create","model":model,"previous_response_id":"resp_http_1","input":[delta]}),
         );
         assert_eq!(recovery["error"]["code"], "previous_response_not_found");
         input.push(delta);
@@ -138,11 +217,10 @@ fn native_http_fallback_recovers_on_the_same_connection_after_cooldown() {
             completed(turn(&mut client, &full));
         }
         let http_id = completed(turn(&mut client, &full));
+        assert!(http_id.is_empty());
         assert_eq!(upstream.traffic.lock().unwrap().ws_connections, 1);
         assert_eq!(upstream.traffic.lock().unwrap().http_requests, 2);
-        cases.push((
-            upstream, directory, server, model, client, full, http_id, fault,
-        ));
+        cases.push((upstream, directory, server, model, client, full, fault));
     }
     // Exercise the real cooldown without a test clock or production test hooks.
     #[expect(
@@ -150,10 +228,10 @@ fn native_http_fallback_recovers_on_the_same_connection_after_cooldown() {
         reason = "等待真实的三十秒冷却期结束，保留既有续接验收时序"
     )]
     thread::sleep(Duration::from_secs(30));
-    for (upstream, directory, server, model, mut client, mut full, http_id, fault) in cases {
+    for (upstream, directory, server, model, mut client, mut full, fault) in cases {
         let stale = turn(
             &mut client,
-            &small_request(&model, Some(&http_id), "window"),
+            &small_request(&model, Some("resp_http_2"), "window"),
         );
         assert_eq!(stale["error"]["code"], "previous_response_not_found");
         assert_eq!(

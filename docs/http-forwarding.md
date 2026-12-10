@@ -43,13 +43,16 @@ RFC 7692 section 7.2.3.4 permits a final deflate block with only the synthetic
 empty-block tail, optionally preceded by `0x00`; other trailing bytes are rejected
 and the decoder resets before the next message.
 
-Native WebSocket failures can temporarily use HTTP/SSE. The affected route waits
-30 seconds before a later full-history request may try WebSocket again. An
-incremental request that cannot reuse its continuation asks Codex to resend full
-history; EMP does not forward its delta as a complete conversation. A failed
-probe does not automatically repeat inference. The implementation is in
-`crates/emp-app/src/services/native_connections.rs` and the native continuation
-path.
+The upstream WebSocket owns its response ID and conversation scope. If an
+incremental request cannot reuse that continuation, EMP asks Codex to resend
+full history. An ordinary incremental disconnect leaves that recovery free to
+open a new WebSocket. A failed handshake, a peer size rejection, or a failure
+sending or streaming a full request can defer WebSocket on that route for
+30 seconds. A failed probe does not automatically repeat inference. HTTP/SSE
+fallback returns an empty completion ID over the downstream WebSocket so Codex
+can continue without trying to resume that HTTP response. Between turns, EMP
+answers upstream Ping frames on the same connection and delivers queued
+notifications in order with the next turn.
 
 ## Protocol negotiation and terminal results
 

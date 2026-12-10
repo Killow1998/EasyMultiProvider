@@ -26,7 +26,15 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
     }
     const busy = refreshingAccounts.has(account.id), duplicate = account.duplicate && account.duplicate_of === '当前 Codex 登录';
     const label = account.native ? 'Native' : account.name || account.id;
-    const status = !account.credential_set ? tr("services.not_signed_in") : account.credential_status === 'invalid' ? tr("services.sign_in_expired") : '';
+    const refreshError = account.credential_set && refreshErrors[account.id];
+    let issue = null;
+    if (!account.credential_set) {
+      issue = {title:tr("services.sign_in_needs_attention"), message:tr(account.team_credentials_removed ? "services.team_credentials_removed" : "services.not_signed_in")};
+    } else if (refreshError) {
+      issue = {title:tr("services.quota_refresh_failed"), message:refreshError};
+    } else if (account.credential_status === 'invalid') {
+      issue = {title:tr("services.sign_in_needs_attention"), message:tr("services.sign_in_expired")};
+    }
     const duplicateText = account.duplicate ? (duplicate ? tr("services.models_managed_by_native") : tr("services.duplicate_account") + ' · ' + account.duplicate_of) : '';
     const detail = [duplicateText,settingsConflict(account)?tr("services.review_model_visibility_and_context_settings"):''].filter(Boolean).map(esc).join(' · ');
     const actions = loginAction
@@ -34,7 +42,7 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
       + action('account-quota-history', account.id, tr("services.trend"), 'chart')
       + action('account-edit', account.id, tr("models.manage_models"), 'settings', duplicate);
     return `<article class="entity-card service-card service-account${duplicate ? ' account-duplicate' : ''}" data-service="account:${esc(account.id)}">
-      <div class="service-main">${serviceIcon('account', account.native ? '@native' : account.id, label, 'codex', false, refreshErrors[account.id] ? {title:tr("services.quota_refresh_failed"),message:refreshErrors[account.id]} : status ? {title:tr("services.sign_in_needs_attention"),message:status} : null)}<div class="service-identity">${accountSummary(account, account.quota?.account_label || label)}${detail ? `<small class="service-note">${detail}</small>` : ''}</div></div>
+      <div class="service-main">${serviceIcon('account', account.native ? '@native' : account.id, label, 'codex', false, issue)}<div class="service-identity">${accountSummary(account, account.quota?.account_label || label)}${detail ? `<small class="service-note">${detail}</small>` : ''}</div></div>
       <div class="service-actions">${actions}</div>
       <div class="service-quota">${quotaMeters(account, busy, quotaAnimationAccounts.has(account.id))}</div>
     </article>`;

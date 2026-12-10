@@ -214,6 +214,7 @@ const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const management = createManagementClient({tr, fetch: (...args) => fetch(...args), storage:() => localStorage, window});
 const {request:api, fetch:managementFetch, establish:establishSession, errorText:upstreamErrorText} = management;
+let workspaceSignIn = null;
 const managementEvents = createManagementEvents({management,isRunning:()=>!management.isStopped(),onEvent:(type,data)=>processManagementEvent(type,data),
   onStart:()=>{updateActivityDots();rescheduleActivityExpiry();void accountDetails.refresh();},
   onConnect:()=>{void moduleSettings.refresh().catch(() => {});},onDisconnect:clearActivityConfidence});
@@ -415,11 +416,45 @@ function movePresentation(oldRoute, newRoute, target = state) {
   }
 }
 
+async function refreshWorkspaceSignInHint() {
+  const owner = workspaceSignIn;
+  if (!owner || document.visibilityState !== 'visible') return;
+  const read = owner.read = api(owner.path);
+  try {
+    const status = await read;
+    if (owner === workspaceSignIn && owner.read === read) {
+      owner.required = status.sign_in_required === true;
+      renderWorkspaceSignInHint();
+    }
+  } catch {}
+}
+
+function renderWorkspaceSignInHint() {
+  if (!workspaceSignIn) return;
+  const {toolbar, required} = workspaceSignIn;
+  const button = $(toolbar.id);
+  if (!button) return;
+  button.toggleAttribute('data-sign-in-required', required);
+  button.title = required ? tr('modules.team_toolbar_sign_in_required') : '';
+  button.ariaLabel = required ? `${tr(toolbar.label)} · ${button.title}` : null;
+}
+
 function renderModuleEntries(rows) {
-  if (rows) moduleBackgrounds.sync(rows);
+  if (rows) {
+    moduleBackgrounds.sync(rows);
+    const workspace = rows.find(row => row.active && row.ui.toolbar?.slot === 'workspace');
+    const key = modulePanelKey(workspace);
+    if (key !== workspaceSignIn?.key) {
+      const status = workspace?.ui.panel?.requests?.find(request =>
+        request.kind === 'management.read' && request.operation === workspace.id + '.status');
+      const path = status?.path ?? (workspace && legacyPanels.hasBackground(workspace) ? '/api/team/status' : null);
+      workspaceSignIn = path ? {key, path, toolbar:workspace.ui.toolbar, required:false} : null;
+    }
+  }
   syncModulePanel();
   moduleSettings.renderEntries();
-  $('shadow_migration_open').hidden = !moduleSettings.migrationAllowed();
+  renderWorkspaceSignInHint();
+  if (rows) void refreshWorkspaceSignInHint();
 }
 function moduleCommitted(ui, action) {
   if (action === 'uninstall' && ui.uninstall_impact === 'signs_out_and_removes_synced_credentials') {
@@ -432,6 +467,11 @@ function moduleAccountsChanged() {
   return Promise.all([moduleSettings.refresh(), refreshImportedAccounts()]).catch(panelRefreshFailed);
 }
 async function moduleManagementWritten(row, request, value) {
+  if (workspaceSignIn?.key === modulePanelKey(row) && currentPanelRow(row) && typeof value?.joined === 'boolean') {
+    workspaceSignIn.read = null;
+    workspaceSignIn.required = value.sign_in_required === true;
+    renderWorkspaceSignInHint();
+  }
   try {
     await moduleBackgrounds.written(row, request.operation, value);
   } catch (error) {
@@ -467,7 +507,7 @@ async function load() {
       fill();
       managementEvents.start();
       void checkUpdateHint();
-      if (quotaStateTimer === null) quotaStateTimer = setInterval(() => { refreshResetCountdowns(); moduleBackgrounds.refresh(); if (document.visibilityState === 'visible') void moduleSettings.checkHint(); if (!managementEvents.connected()) { requestQuotaSync(); void integrationUpdated(); } }, 60 * 1000);
+      if (quotaStateTimer === null) quotaStateTimer = setInterval(() => { refreshResetCountdowns(); moduleBackgrounds.refresh(); void refreshWorkspaceSignInHint(); if (document.visibilityState === 'visible') void moduleSettings.checkHint(); if (!managementEvents.connected()) { requestQuotaSync(); void integrationUpdated(); } }, 60 * 1000);
     } catch (error) { renderError = error; }
     await integration;
     if (renderError) { reportWebClientPhase('window_error', 'failed', renderError); throw renderError; }
@@ -1562,7 +1602,7 @@ document.addEventListener('click', handleDynamicUiClick);
 document.addEventListener('change', handleDynamicUiChange);
 document.addEventListener('keydown', handleModalKeydown);
 
-document.addEventListener('visibilitychange', () => { if (!management.isStopped() && document.visibilityState === 'visible') { managementEvents.start(); requestQuotaSync(); void checkUpdateHint(); void moduleSettings.refresh().then(moduleSettings.checkHint).catch(() => {}); } });
+document.addEventListener('visibilitychange', () => { if (!management.isStopped() && document.visibilityState === 'visible') { managementEvents.start(); requestQuotaSync(); void refreshWorkspaceSignInHint(); void checkUpdateHint(); void moduleSettings.refresh().then(moduleSettings.checkHint).catch(() => {}); } });
 if (window.addEventListener) {
   window.addEventListener('focus', () => { if (!management.isStopped() && management.isSignedIn()) void integrationUpdated(); });
   window.addEventListener('storage', event => {

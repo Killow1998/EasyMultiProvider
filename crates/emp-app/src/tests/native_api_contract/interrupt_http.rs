@@ -1,4 +1,3 @@
-//! Steering cancels HTTP streams while preserving the downstream WS connection.
 use super::support::*;
 use super::*;
 use emp_test_support::websocket::ClientWebSocket;
@@ -186,14 +185,12 @@ fn steering_cancels_native_fallback_and_external_http_then_accepts_the_next_turn
         assert_eq!(call["error_origin"], "client", "{call}");
         assert_eq!(call["input_tokens"], Value::Null, "{call}");
         assert_eq!(call["output_tokens"], Value::Null, "{call}");
-        // An incremental request must ask Codex for full history rather than
-        // pretending the cancelled HTTP upstream has a resumable WS state.
         client.send_json(&json!({"type":"response.create","model":model,"input":"after","previous_response_id":"resp_steer"})).unwrap();
         assert_eq!(
             event(&mut client, "error")["error"]["code"],
             "previous_response_not_found"
         );
-        client.send_json(&interrupt).unwrap(); // late control, then prefetched next frame.
+        client.send_json(&interrupt).unwrap();
         let next = upstream.begin(
             Deadline::after(test_timeout(Duration::from_secs(5))),
             "next interrupt fixture request",
@@ -203,7 +200,7 @@ fn steering_cancels_native_fallback_and_external_http_then_accepts_the_next_turn
             .unwrap();
         assert_eq!(
             event(&mut client, "response.completed")["response"]["id"],
-            if native { "resp_after" } else { "" }
+            ""
         );
         assert!(next.wait().unwrap());
         if !native {

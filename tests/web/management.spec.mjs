@@ -81,6 +81,33 @@ test('U01 bootstrap、键盘添加服务、模型请求、上游 401 与移除',
   expect(stored.models.some(item => item.provider === provider.id)).toBe(false);
 });
 
+test('U01 缺少订阅凭据时优先显示登录与恢复提示', async ({ page, empFactory }) => {
+  const emp = await empFactory({config:{accounts:[
+    {id:'personal', name:'Personal subscription', prefix:'personal'},
+    {id:'shared', name:'Former Team subscription', prefix:'shared'},
+  ]}});
+  await page.route('**/api/accounts', async route => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    snapshot.accounts = snapshot.accounts.map(account => ({
+      ...account, team_credentials_removed:account.id === 'shared',
+    }));
+    snapshot.refresh_errors = {personal:'quota_query_failed', shared:'quota_query_failed'};
+    await route.fulfill({response, json:snapshot});
+  });
+  await emp.login(page);
+  await page.evaluate(() => requestQuotaSync());
+
+  const personal = serviceCard(page, 'Personal subscription');
+  const shared = serviceCard(page, 'Former Team subscription');
+  await expect(personal.getByRole('button', {name:/Sign-in needs attention: Not signed in/})).toBeVisible();
+  await expect(shared.getByRole('button', {name:/Sign-in needs attention: This device no longer has credentials.*Sync from Team Workspace or import your own credentials/})).toBeVisible();
+  for (const card of [personal, shared]) {
+    await expect(card.getByRole('button', {name:'Refresh', exact:true})).toBeDisabled();
+    await expect(card.getByRole('button', {name:/Quota refresh failed/})).toHaveCount(0);
+  }
+});
+
 test.describe('U01 订阅导入与偏好', () => {
   test.use({ empOptions: {
     nativeAuth: { tokens: { account_id: 'native-owner', access_token: 'synthetic-native-token' } },

@@ -1,9 +1,13 @@
-//! Bounded retry suppression shared by downstream WebSocket connections.
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-pub(crate) type RouteKey = (String, Option<String>, BTreeMap<String, String>);
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct RouteKey {
+    pub(crate) endpoint: String,
+    pub(crate) proxy: Option<String>,
+    pub(crate) identity: BTreeMap<String, String>,
+}
 
 #[derive(Default)]
 pub(crate) struct NativeConnections {
@@ -13,7 +17,8 @@ pub(crate) struct NativeConnections {
 impl NativeConnections {
     pub(crate) fn allowed(&self, route: &RouteKey) -> bool {
         let mut cooldowns = self.cooldowns.lock().expect("native connection cooldowns");
-        cooldowns.retain(|_, deadline| *deadline > Instant::now());
+        let now = Instant::now();
+        cooldowns.retain(|_, deadline| *deadline > now);
         !cooldowns.contains_key(route)
     }
 

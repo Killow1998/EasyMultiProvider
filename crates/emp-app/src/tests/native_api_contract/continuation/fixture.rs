@@ -18,6 +18,8 @@ pub(super) struct Traffic {
     pub(super) warmups: usize,
     pub(super) rejected_large: usize,
     pub(super) application_bytes: usize,
+    pub(super) http_encoded_bytes: Vec<usize>,
+    pub(super) socket_read_bytes: usize,
     pub(super) generated_hashes: Vec<String>,
     pub(super) cancelled_prefills: usize,
     pub(super) inline_rejections: usize,
@@ -31,6 +33,7 @@ pub(super) enum Fault {
     DisconnectFullOnce,
     ResetConnection,
     ExpireIncremental,
+    IdlePing { after_notices: bool },
     RejectIncremental,
     RejectPrefill,
     GeneratePrefill,
@@ -43,8 +46,36 @@ pub(super) enum Fault {
 pub(super) struct Upstream {
     pub(super) address: SocketAddr,
     pub(super) traffic: Arc<Mutex<Traffic>>,
+    pub(super) idle_pong: mpsc::Receiver<bool>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+struct CountedSocket<'a> {
+    stream: &'a mut TcpStream,
+    traffic: &'a Mutex<Traffic>,
+}
+
+impl Read for CountedSocket<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_nonblocking(true)?;
+        let count = self.stream.read(buffer);
+        self.stream.set_nonblocking(false)?;
+        if let Ok(count) = count {
+            self.traffic.lock().unwrap().socket_read_bytes += count;
+        }
+        count
+    }
+}
+
+impl Write for CountedSocket<'_> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 pub(super) fn append_input(hash: &mut Sha256, body: &Value) {
@@ -69,6 +100,7 @@ impl Upstream {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let fault_used = Arc::new(AtomicBool::new(false));
+        let (pong_observed, idle_pong) = mpsc::channel();
         let worker = thread::spawn(move || {
             let mut workers = Vec::new();
             while !stopping.load(Ordering::Acquire) {
@@ -87,6 +119,7 @@ impl Upstream {
                 let traffic = Arc::clone(&observed);
                 let stop = Arc::clone(&stopping);
                 let fault_used = Arc::clone(&fault_used);
+                let pong_observed = pong_observed.clone();
                 workers.push(thread::spawn(move || {
                     // Exercise macOS's inherited mode on Linux before blocking fixture reads.
                     stream.set_nonblocking(true).unwrap();
@@ -112,9 +145,11 @@ impl Upstream {
                         append_input(&mut hash, &body);
                         let mut stats = traffic.lock().unwrap();
                         stats.http_requests += 1;
+                        stats.http_encoded_bytes.push(size);
+                        stats.socket_read_bytes += raw.head.len() + size;
                         stats.application_bytes += bytes.len();
                         stats.generated_hashes.push(format!("{:x}", hash.finalize()));
-                        let output = if matches!(fault, Fault::DisconnectFull | Fault::DisconnectFullOnce) {
+                        let output = if matches!(fault, Fault::DisconnectFull | Fault::DisconnectFullOnce | Fault::DisconnectIncremental | Fault::RejectIncremental) {
                             json!([{"id":format!("msg_http_{}",stats.http_requests),"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]}])
                         } else {
                             json!([])
@@ -131,13 +166,17 @@ impl Upstream {
                     let connection = {
                         let mut stats = traffic.lock().unwrap();
                         stats.ws_connections += 1;
+                        stats.socket_read_bytes += raw.head.len() + raw.body_prefix.len();
                         stats.ws_connections
                     };
                     if fault == Fault::ResetConnection {
                         stream.shutdown(std::net::Shutdown::Both).unwrap();
                         return;
                     }
-                    let mut ws = WebSocketConnection::new(&mut stream);
+                    let mut idle_peer = matches!(fault, Fault::IdlePing { .. })
+                        .then(|| stream.try_clone().unwrap());
+                    let mut socket = CountedSocket { stream: &mut stream, traffic: &traffic };
+                    let mut ws = WebSocketConnection::new_with_prefix(&mut socket, &raw.body_prefix).unwrap();
                     if limit > emp_transport::MAX_PROXY_REQUEST_BYTES {
                         ws.set_max_message_bytes(limit).unwrap();
                     }
@@ -146,7 +185,7 @@ impl Upstream {
                     let mut sequence = 0;
                     let mut context_bytes = 0;
                     while !stop.load(Ordering::Acquire) {
-                        let text = match ws.poll_text_ready() {
+                        let text = match ws.poll_text() {
                             Ok(WebSocketPoll::Text(text)) => text,
                             Ok(WebSocketPoll::Pending) => {
                                 #[expect(
@@ -200,7 +239,7 @@ impl Upstream {
                             Fault::DisconnectFull | Fault::DisconnectFullOnce => !warmup && context_bytes > 512 * 1024,
                             Fault::DisconnectIncremental | Fault::RejectIncremental | Fault::ExpireIncremental => body["previous_response_id"].is_string(),
                             Fault::RejectPrefill | Fault::GeneratePrefill | Fault::SilentPrefill => warmup,
-                            Fault::None | Fault::ResetConnection | Fault::RejectInlineIds(_) | Fault::RejectAllInputs(_) | Fault::RejectAfterCreated(_) => false,
+                            Fault::None | Fault::IdlePing { .. } | Fault::ResetConnection | Fault::RejectInlineIds(_) | Fault::RejectAllInputs(_) | Fault::RejectAfterCreated(_) => false,
                         };
                         if fault_applies && (fault == Fault::DisconnectFull || !fault_used.swap(true, Ordering::AcqRel)) {
                             match fault {
@@ -209,7 +248,7 @@ impl Upstream {
                                     ws.send_json(&json!({"type":"error","status":400,"error":{"code":"websocket_connection_limit_reached","message":"Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."}})).unwrap();
                                     continue;
                                 }
-                                Fault::DisconnectIncremental => { ws.close(1001, "synthetic disconnect"); break; }
+                                Fault::DisconnectIncremental => { ws.close(1011, "synthetic disconnect"); break; }
                                 Fault::RejectIncremental => {
                                     ws.send_json(&json!({"type":"error","status":400,"error":{"code":"previous_response_not_found","message":"synthetic state loss"}})).unwrap();
                                     last_id.clear();
@@ -226,7 +265,7 @@ impl Upstream {
                                 Fault::SilentPrefill => {
                                     traffic.lock().unwrap().warmups += 1;
                                     while !stop.load(Ordering::Acquire) {
-                                        match ws.poll_text_ready() {
+                                        match ws.poll_text() {
                                             Ok(WebSocketPoll::Pending) => {
                                                 #[expect(
                                                     clippy::disallowed_methods,
@@ -264,7 +303,7 @@ impl Upstream {
                         last_id = format!("resp_{connection}_{sequence}");
                         ws.send_json(&json!({"type":"response.created","response":{"id":last_id,"status":"in_progress"}})).unwrap();
                         let mut output = Vec::new();
-                        if !warmup && matches!(fault, Fault::RejectInlineIds(_) | Fault::DisconnectFullOnce) {
+                        if !warmup && matches!(fault, Fault::IdlePing { .. } | Fault::RejectInlineIds(_) | Fault::DisconnectFullOnce | Fault::DisconnectIncremental | Fault::RejectIncremental) {
                             let item = json!({"id":format!("msg_{connection}_{sequence}"),"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]});
                             ws.send_json(&json!({"type":"response.output_item.added","output_index":0,"item":item})).unwrap();
                             ws.send_json(&json!({"type":"response.output_text.delta","item_id":item["id"],"output_index":0,"content_index":0,"delta":"OK"})).unwrap();
@@ -272,6 +311,33 @@ impl Upstream {
                             output.push(item);
                         }
                         ws.send_json(&json!({"type":"response.completed","response":{"id":last_id,"object":"response","status":"completed","model":"gpt-fixture","output":output,"end_turn":!warmup,"usage":{"input_tokens":41,"output_tokens":if warmup {0}else{1},"total_tokens":if warmup {41}else{42}}}})).unwrap();
+                        if !warmup && let Some(mut peer) = idle_peer.take() {
+                            if fault == (Fault::IdlePing { after_notices: true }) {
+                                for used_percent in [12, 25] {
+                                    ws.send_json(&json!({"type":"codex.rate_limits","rate_limits":{
+                                        "primary":{"used_percent":used_percent}
+                                    }})).unwrap();
+                                }
+                            }
+                            let deadline = Deadline::after(test_timeout(Duration::from_secs(2)));
+                            let mut peer = deadline.io(&mut peer);
+                            peer.write_all(b"\x89\x04idle").unwrap();
+                            let mut frame = [0u8; 10];
+                            let pong = peer.read_exact(&mut frame).is_ok()
+                                && frame[..2] == [0x8a, 0x84]
+                                && b"idle".iter().enumerate()
+                                    .all(|(i, byte)| frame[6 + i] ^ frame[2 + i] == *byte);
+                            if pong {
+                                traffic.lock().unwrap().socket_read_bytes += frame.len();
+                            }
+                            if !pong {
+                                ws.close(1011, "fixture idle ping timed out");
+                            }
+                            let _ = pong_observed.send(pong);
+                            if !pong {
+                                break;
+                            }
+                        }
                     }
                 }));
             }
@@ -282,6 +348,7 @@ impl Upstream {
         Self {
             address,
             traffic,
+            idle_pong,
             stop,
             worker: Some(worker),
         }
@@ -371,6 +438,14 @@ pub(super) fn large_context_turn() -> TestBudget {
 }
 
 pub(super) fn turn(client: &mut ClientWebSocket, body: &Value) -> Value {
+    turn_observing(client, body, |_| {})
+}
+
+pub(super) fn turn_observing(
+    client: &mut ClientWebSocket,
+    body: &Value,
+    mut observe: impl FnMut(&Value),
+) -> Value {
     let started = Instant::now();
     let deadline = Deadline::starting_at(started, large_context_turn());
     client.send_json_before(body, &deadline).unwrap();
@@ -384,6 +459,7 @@ pub(super) fn turn(client: &mut ClientWebSocket, body: &Value) -> Value {
             WebSocketPoll::Pending => continue,
             other => panic!("unexpected fixture frame: {other:?}"),
         };
+        observe(&event);
         if matches!(
             event["type"].as_str(),
             Some("response.completed" | "response.failed" | "response.incomplete" | "error")

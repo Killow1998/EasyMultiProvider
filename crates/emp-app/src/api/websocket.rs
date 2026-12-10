@@ -245,6 +245,10 @@ async fn responses_turns(
                         let event = tokio::select! {
                             biased;
                             _ = wait_for_drain(state) => break,
+                            event = native_session.read_idle_upstream() => {
+                                native_session.finish_idle_read(event).await;
+                                continue;
+                            }
                             event = websocket.read() => event,
                         };
                         match websocket.finish_read(event).await {

@@ -7,7 +7,10 @@ use super::{ClientWebSocketError, WebSocketTraffic, websocket_accept};
 use crate::MAX_PROXY_REQUEST_BYTES;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 use url::Url;
 
 pub struct AsyncClientWebSocket {
@@ -18,6 +21,8 @@ pub struct AsyncClientWebSocket {
     pub(super) compression: Option<PerMessageDeflate>,
     pub(super) max_message_bytes: usize,
     pub(super) frame_decoder: FrameDecoder,
+    deferred: VecDeque<(FramePoll, usize)>,
+    deferred_bytes: usize,
     traffic: WebSocketTraffic,
     write_timeout: Duration,
     protocol_close: Option<(u16, &'static str)>,
@@ -73,6 +78,8 @@ impl AsyncClientWebSocket {
             compression,
             max_message_bytes: MAX_PROXY_REQUEST_BYTES,
             frame_decoder: FrameDecoder::new(MAX_PROXY_REQUEST_BYTES),
+            deferred: VecDeque::new(),
+            deferred_bytes: 0,
             traffic: Default::default(),
             write_timeout,
             protocol_close: None,
@@ -187,19 +194,44 @@ impl AsyncClientWebSocket {
         }
     }
 
+    pub async fn read_idle(&mut self) -> Result<WebSocketEvent, ClientWebSocketError> {
+        while self.deferred_bytes < self.max_message_bytes {
+            let frame = self.read_frame().await?;
+            let FramePoll::Message { payload, .. } = &frame else {
+                return self.decode_event(frame);
+            };
+            let bytes = payload.capacity() + std::mem::size_of::<(FramePoll, usize)>();
+            self.deferred.push_back((frame, bytes));
+            self.deferred_bytes += bytes;
+        }
+        std::future::pending().await
+    }
+
     pub async fn read(&mut self) -> Result<WebSocketEvent, ClientWebSocketError> {
+        let frame = if let Some((frame, bytes)) = self.deferred.pop_front() {
+            self.deferred_bytes -= bytes;
+            frame
+        } else {
+            self.read_frame().await?
+        };
+        self.decode_event(frame)
+    }
+
+    async fn read_frame(&mut self) -> Result<FramePoll, ClientWebSocketError> {
         if self.closed {
-            return Ok(WebSocketEvent::Closed {
+            return Ok(FramePoll::Closed {
                 code: self.peer_close_code,
                 payload: Vec::new(),
             });
         }
-        let poll = self
-            .frame_decoder
+        self.frame_decoder
             .read(&mut self.stream, false, self.compression.is_some())
             .await
-            .map_err(|error| self.map_frame_error(error))?;
-        match poll {
+            .map_err(|error| self.map_frame_error(error))
+    }
+
+    fn decode_event(&mut self, frame: FramePoll) -> Result<WebSocketEvent, ClientWebSocketError> {
+        match frame {
             FramePoll::Pending => unreachable!("async frame reads wait for I/O"),
             FramePoll::Ping(payload) => Ok(WebSocketEvent::Ping(payload)),
             FramePoll::Closed { code, payload } => {
