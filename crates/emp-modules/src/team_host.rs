@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 pub const NATIVE_SHARE: &str = "subscription:@native";
 pub const WRITER_PROBE: &str = "team.writer_probe";
@@ -133,6 +134,15 @@ pub fn joined_status(base: &str, mut identity: Value) -> Value {
         .remove("native_usage");
     serde_json::json!({"joined":true,"base":base,"identity":identity})
 }
+#[must_use]
+pub fn signed_out_status(recovery_required: bool, sign_in_required: bool) -> Value {
+    let mut status = json!({"joined":false,"recovery_required":recovery_required});
+    if sign_in_required && !recovery_required {
+        status["sign_in_required"] = Value::Bool(true);
+    }
+    status
+}
+
 pub const STATE_LOGIN: &str = "host.state.login";
 pub const STATE_CLEAR: &str = "host.state.clear";
 pub const STATE_LOGOUT: &str = "host.state.logout";
@@ -150,6 +160,8 @@ pub const USAGE_READY: &str = "host.usage.ready";
 pub struct VersionedProfile {
     #[serde(default)]
     pub english: bool,
+    #[serde(default)]
+    pub supports_expire: bool,
     pub revision: String,
     pub config_revision: String,
     pub profile: Value,
@@ -190,6 +202,8 @@ pub struct SharedCredentialsChange {
     pub changes: Vec<SharedCredentialChange>,
     #[serde(default)]
     pub synchronize: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub classified_sync: bool,
     pub profile_update: ProfileUpdate,
 }
 
@@ -212,6 +226,19 @@ pub enum SharedCredentialChange {
     Revoke {
         share_ref: String,
     },
+    Expire {
+        share_ref: String,
+    },
+}
+
+impl SharedCredentialChange {
+    pub fn share_ref(&self) -> &str {
+        match self {
+            Self::Upsert { share_ref, .. }
+            | Self::Revoke { share_ref }
+            | Self::Expire { share_ref } => share_ref,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -227,6 +254,32 @@ pub struct CommitReceipt {
 pub struct SyncCounts {
     pub installed: usize,
     pub skipped_native: usize,
+    #[serde(default)]
+    pub conflicts: usize,
+    #[serde(default)]
+    pub invalid: usize,
+}
+
+impl SyncCounts {
+    pub fn result(self, valid: usize, expired: usize, removed: usize, invalid: usize) -> Value {
+        let invalid = invalid + self.invalid;
+        let mut result = json!({
+            "synced": self.installed,
+            "unchanged": valid - self.installed - self.skipped_native - self.conflicts - self.invalid,
+            "skipped_native": self.skipped_native,
+        });
+        for (key, count) in [
+            ("expired", expired),
+            ("removed", removed),
+            ("invalid", invalid),
+            ("conflicts", self.conflicts),
+        ] {
+            if count > 0 {
+                result[key] = json!(count);
+            }
+        }
+        result
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -356,6 +409,164 @@ pub struct SharedService {
     pub payload: SharePayload,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+}
+
+pub struct SharedSnapshot<'a> {
+    pub shares: Vec<SharedService>,
+    pub invalid: usize,
+    expired: BTreeSet<&'a str>,
+    present: BTreeSet<&'a str>,
+    complete: bool,
+    reports_expiration: bool,
+}
+
+impl<'a> SharedSnapshot<'a> {
+    pub fn parse(snapshot: &'a Value, now: i64) -> Result<Self, &'static str> {
+        fn ids<'a>(
+            snapshot: &'a Value,
+            field: &str,
+            seen: &mut BTreeSet<String>,
+        ) -> Option<BTreeSet<&'a str>> {
+            let Some(values) = snapshot.get(field) else {
+                return Some(BTreeSet::new());
+            };
+            values
+                .as_array()?
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|id| share_identifier(id) && seen.insert(id.to_ascii_lowercase()))
+                })
+                .collect()
+        }
+
+        let mut seen = BTreeSet::new();
+        let invalid_reply = "invalid_workspace_reply";
+        let mut expired = ids(snapshot, "expired", &mut seen).ok_or(invalid_reply)?;
+        let mut present = ids(snapshot, "invalid", &mut seen).ok_or(invalid_reply)?;
+        let mut complete = true;
+        let mut shares = Vec::new();
+        let mut invalid = present.len();
+        for row in snapshot["shares"].as_array().ok_or(invalid_reply)? {
+            let Some(id) = row["id"].as_str().filter(|id| share_identifier(id)) else {
+                complete = false;
+                invalid += 1;
+                continue;
+            };
+            if !seen.insert(id.to_ascii_lowercase()) {
+                return Err(invalid_reply);
+            }
+            present.insert(id);
+            if let Ok(share) = serde_json::from_value::<SharedService>(row.clone())
+                && share.version > 0
+                && share.payload.valid()
+            {
+                if share
+                    .payload
+                    .subscription
+                    .as_ref()
+                    .expect("validated share")
+                    .expires_at
+                    <= now
+                {
+                    expired.insert(id);
+                } else {
+                    shares.push(share);
+                }
+            } else {
+                invalid += 1;
+            }
+        }
+        if !complete
+            && present.is_empty()
+            && snapshot.get("expired").is_none()
+            && snapshot.get("invalid").is_none()
+        {
+            return Err("invalid_workspace_share");
+        }
+        Ok(Self {
+            shares,
+            invalid,
+            expired,
+            present,
+            complete,
+            reports_expiration: snapshot.get("expired").is_some(),
+        })
+    }
+
+    pub fn inactive_changes<'b>(
+        &self,
+        shares: impl Iterator<Item = (&'b str, bool)>,
+        grants: &Value,
+        supports_expire: bool,
+    ) -> (Vec<SharedCredentialChange>, usize, usize) {
+        let mut changes = Vec::new();
+        let mut expired = self.expired.len();
+        let mut removed = 0;
+        for (share, was_available) in shares {
+            match self.inactive_change(share, grants) {
+                Some(change @ SharedCredentialChange::Expire { .. }) => {
+                    expired += usize::from(!self.expired.contains(share));
+                    if supports_expire && was_available {
+                        changes.push(change);
+                    }
+                }
+                Some(change @ SharedCredentialChange::Revoke { .. }) => {
+                    removed += usize::from(was_available);
+                    if supports_expire || was_available {
+                        changes.push(change);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (changes, expired, removed)
+    }
+
+    fn inactive_change(&self, share: &str, grants: &Value) -> Option<SharedCredentialChange> {
+        if self.expired.contains(share) {
+            return Some(SharedCredentialChange::Expire {
+                share_ref: share.into(),
+            });
+        }
+        if self.complete && !self.present.contains(share) {
+            let grants = grants.as_array()?;
+            if !grants
+                .iter()
+                .all(|grant| grant["share"].as_str().is_some_and(share_identifier))
+            {
+                return None;
+            }
+            let granted = grants.iter().any(|grant| grant["share"] == share);
+            if !granted {
+                return Some(SharedCredentialChange::Revoke {
+                    share_ref: share.into(),
+                });
+            }
+            if !self.reports_expiration {
+                return Some(SharedCredentialChange::Expire {
+                    share_ref: share.into(),
+                });
+            }
+        }
+        None
+    }
+}
+
+fn share_identifier(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+impl From<SharedService> for SharedCredentialChange {
+    fn from(share: SharedService) -> Self {
+        Self::Upsert {
+            share_ref: share.id,
+            version: share.version,
+            owner: share.owner,
+            payload: share.payload,
+        }
+    }
 }
 
 pub const MAX_BACKUP_WIRE_BYTES: usize = 96 * 1024 * 1024;

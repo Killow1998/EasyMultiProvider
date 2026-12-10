@@ -71,7 +71,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
   const compactSpend = row => escapeHtml(money(spend(row)));
   const subscriptionHead = last => `<div class="team-subscription-head"><span>${tr('modules.subscription_column')}</span><span>${tr('modules.subscription_usage')} ${shadowHelp(tr('modules.subscription_usage_help'))}</span><span>${tr(last)}</span></div>`;
   const planTag = plan => plan ? `<span class="team-plan">${escapeHtml(subscriptionPlanLabel(plan))}</span>` : '';
-  const profiles = createTeamProfiles({action,renderView,element,escapeHtml,tr,scope,number,tokens,roleName,roleBadge,date,compact,compactSpend,planTag,failure,subscriptionHead});
+  const profiles = createTeamProfiles({action,renderView,element,escapeHtml,tr,scope,number,money,tokens,roleName,roleBadge,date,compact,compactSpend,planTag,failure,subscriptionHead});
   const summaryCell = (label, value) => `<div><dt>${tr(label)}</dt><dd>${value}</dd></div>`;
 
   function load(status) {
@@ -80,7 +80,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
   }
 
   function open(back) {
-    if (!current.joined) return pendingAccount ? pending(back, pendingAccount) : join(back);
+    if (!current.joined) return pendingAccount ? pending(back, pendingAccount) : join(back, current.sign_in_required || current.recovery_required);
     remember(current.base, current.identity?.workspace?.name);
     const member = scope();
     const workspace = current.identity.workspace.name;
@@ -111,6 +111,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
         </div>
         <div class="team-overview-actions">${actions.join('')}</div>
       </div>
+      <p class="setting-help" data-team-sync-result role="status" hidden></p>
       <section class="team-card team-home-usage" aria-labelledby="team_usage_title">
         <div class="team-card-heading">
           <h3 id="team_usage_title">${tr(manage ? 'modules.team_usage' : 'modules.my_usage')}</h3>
@@ -165,7 +166,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
       const prior = scope();
       current = result;
       if (!current.joined) {
-        if (view.isConnected) join(back);
+        if (view.isConnected) join(back, current.sign_in_required || current.recovery_required);
         return;
       }
       if (prior.role !== scope().role || prior.publish !== scope().publish || prior.sync !== scope().sync) {
@@ -174,7 +175,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
     }).catch(error => {
       if (!view.isConnected) return;
       if (identityLost(error)) {
-        current = {joined:false,base:current.base};
+        current = {joined:false,base:current.base,sign_in_required:true};
         join(back, true);
       } else showError(view,error);
     });
@@ -199,7 +200,6 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
       const renderBudget = (target, day) => {
         target.parentElement.previousElementSibling.textContent = tr(activeWeek ? 'modules.weekly_usd_usage' : 'modules.today_spend_limit');
         target.innerHTML = activeWeek ? `${escapeHtml(money(activeWeek.used,false))} / ${budgetDisplay(activeWeek.limit,dashboardMoney)}` : spendLimit(day,budget_nanos);
-        target.title = !activeWeek && day.unknown_cost_requests ? tr('modules.unknown_count',{count:number(day.unknown_cost_requests)}) : '';
       };
       view.querySelector('[data-team-created]').textContent = date(created_at);
       view.querySelector('[data-team-joined]').textContent = date(joined_at);
@@ -237,12 +237,12 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
     }
   }
 
-  const idle = {requests:0,input_tokens:0,output_tokens:0,spend_nanos:0,unknown_cost_requests:0,models:[]};
+  const idle = {requests:0,input_tokens:0,output_tokens:0,spend_nanos:0,models:[]};
   function usageFor(rows, member, only = false) {
     if (member.role === 'member' || only) return rows.find(row => row.member === member.id) || idle;
     const totals = {member:'workspace',models:[]};
     const models = new Map();
-    const fields = ['input_tokens','output_tokens','spend_nanos','unknown_cost_requests'];
+    const fields = ['input_tokens','output_tokens','spend_nanos'];
     const add = (target, values) => {
       for (const key of fields) if (Number.isFinite(values[key])) target[key] = (target[key] ?? 0) + values[key];
     };
@@ -370,7 +370,8 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
     const field = (id, label, input, help = '') => `<div class="team-field"><div class="team-field-label"><label for="${id}">${label}</label>${help ? shadowHelp(help) : ''}</div>${input}</div>`;
     const iconButton = (id, icon, label, extra = '') => `<button type="button" class="secondary team-icon-button" id="${id}" data-icon="${icon}" title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}" ${extra}></button>`;
     renderView(tr(signingIn ? 'modules.sign_in' : 'modules.join_workspace'), `<form id="team_login" class="team-form" novalidate>
-      ${current.recovery_required ? `<p class="setting-help">${tr('modules.recover_team_services')}</p>` : ''}
+      ${current.recovery_required ? `<p class="setting-help">${tr('modules.recover_team_services')}</p>`
+        : current.sign_in_required ? `<p class="setting-help">${tr('modules.team_sign_in_required')}</p>` : ''}
       <div class="team-origin">
         <div class="team-origin-head"><span>${tr('modules.workspace')}</span>
           <span class="team-origin-tools">${iconButton('team_discover','refresh',tr('modules.find_nearby_workspace'))}${iconButton('team_origin_settings','settings',tr('modules.enter_address'),'aria-expanded="false" aria-controls="team_base_field"')}</span></div>
@@ -391,6 +392,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
           signingIn ? '<input id="team_password" type="password" autocomplete="current-password" required>' : '<input id="team_password" type="password" minlength="12" maxlength="256" autocomplete="new-password" required>',
           signingIn ? '' : tr('modules.password_help'))}
       </div>
+      <p class="setting-help">${tr('modules.team_sign_in_validity')}</p>
       <p class="team-form-switch">${tr(signingIn ? 'modules.no_account_yet' : 'modules.already_member')}<button type="button" id="team_switch_entry">${tr(signingIn ? 'modules.join_workspace' : 'modules.sign_in')}</button></p>
       <button type="submit" hidden></button>
     </form>`, tr(signingIn ? 'modules.sign_in' : 'modules.request_to_join'), async () => {
@@ -614,18 +616,34 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
 
   async function sync(button) {
     const label = button.textContent;
+    const summary = button.closest('#team_home').querySelector('[data-team-sync-result]');
+    const show = (message, important, error = false) => {
+      if (summary.isConnected) {
+        summary.hidden = false;
+        summary.textContent = message;
+      } else if (important) notice(message,error);
+    };
+    summary.hidden = true;
     button.disabled = true;
     button.textContent = tr('modules.working');
     element('modal_status').textContent = '';
     try {
-      const result = await action('sync');
-      if (button.isConnected) {
-        const message = tr('modules.synced_count',{count:number(result.synced)}) +
-          (result.skipped_native ? ' ' + tr('modules.synced_skipped_native',{count:number(result.skipped_native)}) : '');
-        notice(message);
+      const result = await writeForGeneration('sync');
+      const details = [];
+      if (result.synced > 0) details.push(tr('modules.synced_count',{count:number(result.synced)}));
+      for (const [field,key] of [['removed','sync_removed'], ['expired','sync_expired'],
+        ['invalid','sync_invalid'], ['conflicts','sync_conflicts']]) {
+        if (result[field] > 0) details.push(tr('modules.' + key,{count:number(result[field])}));
       }
+      show(details.join(' ') || tr('modules.synced_count.zero'),details.length > 0);
     } catch (error) {
-      showError(button,error);
+      if (error.name === 'AbortError') return;
+      const code = error.payload?.error?.code;
+      const key = {workspace_timeout:'sync_connection',workspace_connection_failed:'sync_connection',
+        workspace_login_required:'sync_sign_in',workspace_authentication_required:'sync_sign_in',
+        workspace_permission_required:'sync_permission',invalid_workspace_reply:'sync_snapshot',
+        workspace_share_unavailable:'sync_snapshot'}[code];
+      show(key ? tr('modules.' + key) : failure(error),true,true);
     } finally {
       button.textContent = label;
       button.disabled = false;
@@ -649,10 +667,9 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
 
   function modelUsage(row) {
     const models = [...row.models].sort((left, right) => (tokens(right) ?? 0) - (tokens(left) ?? 0));
-    const unknown = value => value ? `<small>${escapeHtml(tr('modules.unknown_count',{count:number(value)}))}</small>` : '';
     return `<table>
       <thead><tr><th scope="col">${tr('modules.model')}</th><th scope="col">Token</th><th scope="col">${tr('modules.spend')}</th></tr></thead>
-      <tbody>${models.map(model => `<tr><th scope="row">${escapeHtml(model.model)}</th><td>${escapeHtml(number(tokens(model)))}</td><td>${escapeHtml(money(spend(model)))}${unknown(model.unknown_cost_requests)}</td></tr>`).join('')}</tbody>
+      <tbody>${models.map(model => `<tr><th scope="row">${escapeHtml(model.model)}</th><td>${escapeHtml(number(tokens(model)))}</td><td>${escapeHtml(money(spend(model)))}</td></tr>`).join('')}</tbody>
       <tfoot><tr><th scope="row">${tr('modules.total')}</th><td>${escapeHtml(number(tokens(row)))}</td><td>${escapeHtml(money(spend(row)))}</td></tr></tfoot>
     </table>`;
   }

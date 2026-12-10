@@ -1,13 +1,8 @@
 use super::{Failure, Imported, Result, Session, owns_credential, stored_auth};
 use crate::app::ServerState;
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use emp_modules::team_host::{SharedService, SubscriptionSnapshot};
-use emp_state::VaultStore;
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-};
+use std::path::PathBuf;
 
 mod upload;
 pub(in crate::modules) use upload::{PublishSelection, export, publish, upload_details};
@@ -15,10 +10,7 @@ pub(in crate::modules) use upload::{PublishSelection, export, publish, upload_de
 pub(in crate::modules) fn subscription(auth: &Value) -> Option<SubscriptionSnapshot> {
     let headers = emp_codex::account_auth_headers(auth)?;
     let access_token = headers.get("Authorization")?.strip_prefix("Bearer ")?;
-    let claims = URL_SAFE_NO_PAD
-        .decode(access_token.split('.').nth(1)?)
-        .ok()?;
-    let claims: Value = serde_json::from_slice(&claims).ok()?;
+    let claims = emp_state::accounts::local_token_claims(access_token)?;
     let account_id = headers.get("chatgpt-account-id")?;
     let tokens = auth.get("tokens").unwrap_or(auth);
     Some(SubscriptionSnapshot {
@@ -44,39 +36,6 @@ fn plan(value: &str) -> Option<String> {
     Some(plan.to_owned())
 }
 
-pub(in crate::modules) fn mark_expired_private(
-    vault: &VaultStore,
-    config: &mut Value,
-    workspace: &str,
-    imported: &BTreeMap<String, Imported>,
-) {
-    let shared_identities = imported
-        .values()
-        .filter(|record| {
-            record.workspace == workspace && record.expires_at.is_some() && record.usable()
-        })
-        .filter_map(|record| record.account_identity.as_deref())
-        .collect::<BTreeSet<_>>();
-    if shared_identities.is_empty() {
-        return;
-    }
-    let now = crate::util::system_now() as i64;
-    for account in config["accounts"]
-        .as_array_mut()
-        .expect("normalized accounts")
-    {
-        if account["workspace_shared"] != true
-            && account["credential_status"] != "invalid"
-            && let Some(auth) = stored_auth(vault, account)
-            && subscription(&auth).is_some_and(|subscription| subscription.expires_at <= now)
-            && shared_identities
-                .contains(emp_state::accounts::account_auth_identity(&auth).as_str())
-        {
-            account["credential_status"] = json!("invalid");
-        }
-    }
-}
-
 pub(in crate::modules) fn imported(workspace: &str, share: &SharedService) -> Result<Imported> {
     let auth = share
         .payload
@@ -88,6 +47,8 @@ pub(in crate::modules) fn imported(workspace: &str, share: &SharedService) -> Re
         share: share.id.clone(),
         version: share.version,
         available: true,
+        expired: false,
+        local_account: None,
         expires_at: Some(auth.expires_at),
         account_identity: Some(emp_state::accounts::account_auth_identity(
             &auth.auth_document(),
@@ -116,7 +77,7 @@ pub(in crate::modules) fn stage(
     state: &ServerState,
     updated: &mut Value,
     session: &Session,
-    local_id: &str,
+    retained_id: Option<&str>,
     existing: Option<&Imported>,
     share: &SharedService,
     credentials: &mut Vec<(PathBuf, Value)>,
@@ -132,6 +93,8 @@ pub(in crate::modules) fn stage(
     {
         return Err(Failure(502, "invalid_workspace_share".into()));
     }
+    let generated = format!("team-{}", share.id);
+    let local_id = retained_id.unwrap_or(&generated);
     let path =
         emp_state::account_auth_path(updated, local_id, &state.backend.configuration.config_path)
             .map_err(|_| Failure::unavailable())?;
@@ -144,7 +107,16 @@ pub(in crate::modules) fn stage(
         .expect("normalized providers")
         .iter()
         .any(|provider| provider["id"] == local_id)
-        || index.is_some_and(|index| !owns_credential(&accounts[index], &path))
+        || index.is_some_and(|index| {
+            let account = &accounts[index];
+            if account["workspace_shared"] == true || retained_id.is_none() {
+                !owns_credential(account, &path)
+            } else {
+                account["auth_file"].as_str().is_some_and(|configured| {
+                    !configured.is_empty() && std::path::Path::new(configured) != path
+                }) || (account["auth_file"] == "" && path.symlink_metadata().is_ok())
+            }
+        })
         || (index.is_none() && path.symlink_metadata().is_ok())
     {
         return Err(Failure(409, "workspace_share_collision".into()));
@@ -160,14 +132,15 @@ pub(in crate::modules) fn stage(
     .chars()
     .take(54)
     .collect::<String>();
-    let renamed = index.is_none_or(|index| {
-        let name = accounts[index]["name"].as_str().expect("normalized name");
-        name == old_default
-            || name
-                .strip_prefix(&old_default)
-                .and_then(|suffix| suffix.strip_prefix(' '))
-                .is_some_and(|suffix| suffix.parse::<u32>().is_ok())
-    });
+    let renamed = retained_id.is_none()
+        && index.is_none_or(|index| {
+            let name = accounts[index]["name"].as_str().expect("normalized name");
+            name == old_default
+                || name
+                    .strip_prefix(&old_default)
+                    .and_then(|suffix| suffix.strip_prefix(' '))
+                    .is_some_and(|suffix| suffix.parse::<u32>().is_ok())
+        });
     let new_name = renamed.then(|| {
         let preferred = label.replace(['/', '\\'], " ");
         let preferred = preferred.trim();
@@ -197,6 +170,22 @@ pub(in crate::modules) fn stage(
             updated["accounts"][index]["name"] = json!(name);
         }
         return Ok(false);
+    }
+    if let Some(index) = index.filter(|_| retained_id.is_some()) {
+        let account = &mut updated["accounts"][index];
+        if account["workspace_shared"] != true
+            && account["credential_status"] != "invalid"
+            && stored_auth(&state.backend.configuration.vault, account)
+                .and_then(|old| subscription(&old))
+                .is_some_and(|old| old.expires_at >= auth.expires_at)
+        {
+            return Ok(false);
+        }
+        account["retained_identity"] = json!(emp_state::accounts::account_auth_identity(&document));
+        account
+            .as_object_mut()
+            .expect("account")
+            .remove("credential_source");
     }
     let accounts = updated["accounts"]
         .as_array_mut()

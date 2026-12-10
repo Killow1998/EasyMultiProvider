@@ -58,6 +58,7 @@ pub fn public_accounts(config: &Value, duplicate_accounts: &BTreeMap<String, Str
         accounts.iter().map(|account| {
             let id = account["id"].as_str().expect("normalized account ID");
             let duplicate_of = duplicate_accounts.get(id).map_or("", String::as_str);
+            let credential_set = !account["auth_file"].as_str().expect("normalized auth path").is_empty();
             let credential_source = if account["workspace_shared"] == true || account["_emp_shared_source"].is_string() {
                 "team"
             } else if account["credential_source"] == "emp_login" {
@@ -72,7 +73,8 @@ pub fn public_accounts(config: &Value, duplicate_accounts: &BTreeMap<String, Str
                 "enabled": account["enabled"],
                 "hidden_models": account["hidden_models"],
                 "model_context_windows": account["model_context_windows"],
-                "credential_set": !account["auth_file"].as_str().expect("normalized auth path").is_empty(),
+                "credential_set": credential_set,
+                "team_credentials_removed": !credential_set && account["retained_identity"].is_string(),
                 "credential_status": account["credential_status"],
                 "credential_source": credential_source,
                 "quota": account["quota"],

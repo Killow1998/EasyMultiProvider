@@ -309,6 +309,56 @@ test(`U06 API${protocol} Team 加入、管理员审核入口与成员同步获�
     expect((await syncedCatalog).status()).toBe(200);
     const shownCatalog = () => memberPage.evaluate(() => state.catalog_models);
     await expect.poll(shownCatalog).toEqual((await member.config()).catalog_models);
+    const syncResult = () => dialog(memberPage).locator('[data-team-sync-result]');
+    const syncButton = () => dialog(memberPage).getByRole('button', { name: 'Sync', exact: true });
+    await syncButton().click();
+    await expect(syncResult()).toHaveText('Sync complete. No shared subscriptions need updating.');
+    await expect(memberPage.getByText('Sync complete. No shared subscriptions need updating.', {exact:true})).toHaveCount(1);
+
+    const partial = async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...await response.json(), invalid: 1 } });
+    };
+    await memberPage.route('**/api/team/sync', partial);
+    await syncButton().click();
+    await expect(syncResult()).toContainText('shared logins could not be read');
+    await memberPage.unroute('**/api/team/sync', partial);
+    await memberPage.keyboard.press('Escape');
+    await expect(dialog(memberPage)).toHaveAccessibleName('Modules');
+    await teamGear(memberPage).click();
+    await expect(syncResult()).toBeHidden();
+    await expect(syncResult()).toBeEmpty();
+
+    const openProfile = async () => {
+      await dialog(memberPage).getByRole('button', {name:'Profiles', exact:true}).click();
+      await dialog(memberPage).locator('[data-team-profile-member]').click();
+    };
+    await openProfile();
+    await expect(dialog(memberPage).getByRole('listitem', {name:/Token · 0 · API estimate · USD · .?0\.00$/})).toBeVisible();
+    const back = () => dialog(memberPage).getByRole('button', {name:'Back to previous dialog', exact:true});
+    await back().click();
+    await back().click();
+    let reportsEstimate = true;
+    const dailyProfile = async route => {
+      const response = await route.fetch();
+      const profile = await response.json();
+      const activity = profile.activity.map(({day, online_at}) => ({day, online_at,
+        input_tokens:7, output_tokens:3,
+        ...(reportsEstimate ? {requests:1, estimated_usd_nanos:420_000_000} : {})}));
+      await route.fulfill({response, json:{...profile, activity}});
+    };
+    await memberPage.route('**/api/team/profile', dailyProfile);
+    await openProfile();
+    await expect(dialog(memberPage).getByRole('listitem', {name:/Token · 10 · API estimate · USD · .?0\.42$/})).toBeVisible();
+    await back().click();
+    await back().click();
+    reportsEstimate = false;
+    await openProfile();
+    await expect(dialog(memberPage).getByRole('listitem', {name:/Token · 10 · API estimate · USD · —$/})).toBeVisible();
+    await memberPage.unroute('**/api/team/profile', dailyProfile);
+    await back().click();
+    await back().click();
+
     const usage = await responseGates('/api/team/usage', 'POST', memberPage);
     await dialog(memberPage).locator('[data-team-usage-toggle]').click();
     expect((await usage.arrived).response.status()).toBe(200);

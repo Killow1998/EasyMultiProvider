@@ -151,6 +151,7 @@ impl TeamState {
                     identity,
                 });
                 store.recovery_required = false;
+                store.sign_in_required = false;
                 self.save_store(state, store)?;
                 self.transition.events.notify_one();
                 let _ = after_commit(state, CommittedChange::Team);

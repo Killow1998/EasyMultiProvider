@@ -3,7 +3,6 @@ use super::{RequestDenied, Store, TeamState, can_migrate, subscriptions, transpo
 use crate::app::ServerState;
 use crate::modules::team::{Imported, access::check_tier};
 use emp_modules::{Module, team::Operation};
-use emp_state::config::is_team_service_id;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
@@ -13,6 +12,7 @@ impl Store {
             .iter()
             .filter(|(_, record)| {
                 record.workspace == workspace
+                    && record.available
                     && record.account_identity.as_deref() == Some(identity)
             })
             .max_by_key(|(_, record)| (record.usable(), record.expires_at))
@@ -78,8 +78,16 @@ impl TeamState {
             .value()
             .get("account")
             .unwrap_or(&Value::Null);
+        if account["retained_identity"].is_string() && account["auth_file"] == "" {
+            return Err(RequestDenied::ShareUnavailable);
+        }
         let source = self.subscription_source(state, &route.provider_id, account, active);
-        self.profile.check_route(&source, active, tier)?;
+        if source != route.provider_id
+            || account["workspace_shared"] == true
+            || emp_state::config::is_team_service_id(&source)
+        {
+            self.profile.check_route(&source, active, tier)?;
+        }
         if active
             && tier.is_some()
             && !self.profile.shared_subscription(&source)
@@ -174,15 +182,11 @@ impl LegacyPolicy<'_> {
                         .map(|(id, _)| id.as_str())
                 })
                 .unwrap_or(&route.provider_id);
-            if is_team_service_id(provider)
-                && (store.imported.contains_key(provider)
-                    || profile.configured_shares.contains(provider))
-            {
-                &store
-                    .imported
-                    .get(provider)
-                    .filter(|source| source.usable() && session.can_sync(source))?
-                    .share
+            if let Some(record) = store.grant(provider) {
+                if !record.usable() || !session.can_sync(record) {
+                    return None;
+                }
+                &record.share
             } else {
                 store.native_usage_grant(identity?)?.1
             }
@@ -197,12 +201,13 @@ impl LegacyPolicy<'_> {
         };
         let Some(store) = store.as_ref() else { return };
         for account in accounts.as_array_mut().expect("public account list") {
-            let Some(id) = account["id"].as_str().filter(|id| {
-                store.imported.contains_key(*id) || team.profile.configured_shares.contains(*id)
-            }) else {
+            let Some(id) = account["id"]
+                .as_str()
+                .filter(|_| account["credential_source"] == "team")
+            else {
                 continue;
             };
-            let can_reset = store.imported.get(id).is_some_and(|record| {
+            let can_reset = store.grant(id).is_some_and(|record| {
                 record.usable()
                     && store.session.as_ref().is_some_and(|session| {
                         session.can_sync(record) && can_migrate(&session.identity)
@@ -222,10 +227,10 @@ impl LegacyPolicy<'_> {
         let Ok(store) = team.profile.snapshot() else {
             return false;
         };
-        let Some(record) = store.imported.get(id) else {
+        let Some(record) = store.grant(id) else {
             return false;
         };
-        let Some(session) = store.session.filter(|session| {
+        let Some(session) = store.session.as_ref().filter(|session| {
             record.usable()
                 && session.workspace() == record.workspace
                 && can_migrate(&session.identity)

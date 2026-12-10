@@ -27,18 +27,41 @@ pub(super) struct Imported {
     pub(super) available: bool,
     pub(super) expires_at: Option<i64>,
     account_identity: Option<String>,
+    #[serde(default)]
+    local_account: Option<String>,
+    #[serde(default)]
+    expired: bool,
 }
 
 #[derive(Deserialize)]
 pub(super) struct Profile {
     pub session: Option<Session>,
     pub imported: BTreeMap<String, Imported>,
+    #[serde(default)]
+    pub sign_in_required: bool,
     #[serde(skip)]
     pub device: String,
     #[serde(skip)]
     pub scope_ref: Option<String>,
     #[serde(skip)]
     pub recovery_required: bool,
+}
+
+impl Profile {
+    fn grant(&self, id: &str) -> Option<&Imported> {
+        self.imported.get(id).or_else(|| {
+            self.imported
+                .values()
+                .filter(|record| record.local_account.as_deref() == Some(id))
+                .max_by_key(|record| {
+                    let current = self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.workspace() == record.workspace);
+                    (current, record.usable(), record.expires_at)
+                })
+        })
+    }
 }
 
 impl Session {
@@ -59,7 +82,7 @@ impl Imported {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        self.available && self.expires_at.is_none_or(|expiry| expiry > now)
+        self.available && !self.expired && self.expires_at.is_none_or(|expiry| expiry > now)
     }
 }
 
@@ -85,8 +108,7 @@ pub(super) fn project_catalog(profile: &Profile, snapshot: CatalogSnapshot) -> C
                 _ => return None,
             };
             (!profile
-                .imported
-                .get(&id)
+                .grant(&id)
                 .is_some_and(|record| available(profile, record)))
             .then_some(entry.id)
         })
@@ -109,8 +131,7 @@ pub(super) fn project(profile: &Profile, snapshot: AccountsSnapshot) -> AccountP
     for (id, account) in &snapshot.accounts {
         if account.shared {
             let available = profile
-                .imported
-                .get(id)
+                .grant(id)
                 .is_some_and(|record| available(profile, record));
             projection.permissions.insert(
                 id.clone(),
@@ -147,10 +168,13 @@ pub(super) fn project(profile: &Profile, snapshot: AccountsSnapshot) -> AccountP
                     .is_some_and(|(personal, shared)| personal < shared))
             && snapshot
                 .accounts
-                .get(source)
+                .get(record.local_account.as_deref().unwrap_or(source))
                 .is_some_and(|source| source.shared && source.enabled && !source.invalid)
         {
-            projection.credentials.insert(id.clone(), source.clone());
+            projection.credentials.insert(
+                id.clone(),
+                record.local_account.as_ref().unwrap_or(source).clone(),
+            );
         }
     }
     projection
@@ -262,7 +286,7 @@ fn decide(
         let (session, record) = profile
             .session
             .as_ref()
-            .zip(profile.imported.get(&source.id))
+            .zip(profile.grant(&source.id))
             .filter(|(_, record)| record.usable())
             .ok_or(Denied::ShareUnavailable)?;
         match operation {

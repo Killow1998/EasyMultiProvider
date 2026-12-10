@@ -1,10 +1,9 @@
 use super::*;
-use crate::modules::team::remove_team_entries;
 use emp_modules::{
     team::{ShareMetadata, SyncPlan},
-    workspace::{NATIVE_SHARE, Publish, SharedService},
+    team_host::SharedSnapshot,
+    workspace::{NATIVE_SHARE, Publish},
 };
-use std::collections::BTreeSet;
 
 impl TeamState {
     pub(super) fn publish(
@@ -42,16 +41,15 @@ impl TeamState {
     pub(super) fn sync(
         &self,
         (state, worker): (&ServerState, &V2Handle),
-        mut store: Store,
+        store: Store,
     ) -> Result<Value> {
-        let session = store.session.as_mut().ok_or_else(Failure::signed_out)?;
+        let mut session = store.session.clone().ok_or_else(Failure::signed_out)?;
         let workspace = session.workspace().to_owned();
-        let (identity, permissions) = remote_identity((state, worker), session)?;
-        let access_changed = session.identity != identity;
+        let (identity, permissions) = remote_identity((state, worker), &session)?;
         session.identity = identity;
         if !permissions.sync_allowed {
-            self.save_store(state, store)?;
-            after_commit(state, CommittedChange::Team).map_err(|_| Failure::unavailable())?;
+            self.profile
+                .apply_legacy(state, &store, session, Vec::new(), false)?;
             return Err(Failure(403, "workspace_permission_required".into()));
         }
         let snapshot = request(
@@ -64,28 +62,22 @@ impl TeamState {
         if snapshot["workspace_id"] != workspace {
             return Err(Failure(409, "workspace_identity_changed".into()));
         }
-        let shares: Vec<SharedService> = serde_json::from_value(snapshot["shares"].clone())
-            .map_err(|_| Failure(502, "invalid_workspace_reply".into()))?;
+        let list = SharedSnapshot::parse(&snapshot, crate::util::system_now() as i64)
+            .map_err(|code| Failure(502, code.into()))?;
         let native =
             crate::services::accounts::native_auth_document(&state.backend.codex.auth_path);
-        let metadata: Vec<_> = shares
+        let metadata: Vec<_> = list
+            .shares
             .iter()
-            .map(|share| {
-                let valid_payload = share.payload.valid();
-                let duplicates_native = valid_payload
-                    && valid_identifier(&share.id)
-                    && share.version > 0
-                    && share.payload.subscription.as_ref().is_some_and(|auth| {
-                        native.as_ref().is_some_and(|native| {
-                            emp_state::same_account_auth(native, &auth.auth_document())
-                        })
-                    });
-                ShareMetadata {
-                    id: share.id.clone(),
-                    version: share.version,
-                    valid_payload,
-                    duplicates_native,
-                }
+            .map(|share| ShareMetadata {
+                id: share.id.clone(),
+                version: share.version,
+                valid_payload: true,
+                duplicates_native: share.payload.subscription.as_ref().is_some_and(|auth| {
+                    native.as_ref().is_some_and(|native| {
+                        emp_state::same_account_auth(native, &auth.auth_document())
+                    })
+                }),
             })
             .collect();
         let native_duplicates = metadata
@@ -95,93 +87,29 @@ impl TeamState {
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         let plan: SyncPlan = policy_v2(worker, Request::SyncShares { shares: metadata })?;
-        let syncable = plan.selected.len();
-        let selected = plan
-            .selected
-            .into_iter()
-            .map(|index| (index, true))
-            .chain(native_duplicates.into_iter().map(|index| (index, false)))
-            .map(|(index, install)| {
-                shares
-                    .get(index)
-                    .map(|share| (share, install))
-                    .ok_or_else(|| Failure(400, "invalid_module_reply".into()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let available: BTreeSet<_> = selected
-            .iter()
-            .map(|(share, _)| share.id.as_str())
-            .collect();
-        let mut access_changed = access_changed;
-        for record in store
+        let imported = store
             .imported
-            .values_mut()
-            .filter(|record| record.workspace == workspace)
-        {
-            let current = available.contains(record.share.as_str());
-            access_changed |= current != record.available;
-            record.available = current;
+            .values()
+            .filter(|record| record.workspace == workspace && record.expires_at.is_some())
+            .map(|record| (record.share.as_str(), record.available));
+        let (mut changes, expired, removed) =
+            list.inactive_changes(imported, &session.identity["native_usage"], true);
+        let mut shares: Vec<_> = list.shares.into_iter().map(Some).collect();
+        let valid = plan.selected.len() + native_duplicates.len();
+        for index in plan.selected.into_iter().chain(native_duplicates) {
+            let share = shares
+                .get_mut(index)
+                .and_then(Option::take)
+                .ok_or_else(|| Failure(400, "invalid_module_reply".into()))?;
+            changes.push(share.into());
         }
-        let settings = &state.backend.configuration;
-        let mut config = settings.edit().map_err(|_| Failure::unavailable())?;
-        let mut updated = config.clone();
-        let legacy_paths =
-            remove_team_entries(&settings.config_path, &mut updated, &store.imported, false)?;
-        store
-            .imported
-            .retain(|_, record| record.expires_at.is_some());
-        let mut credentials = Vec::new();
-        let mut changed = 0;
-        for (share, install) in selected {
-            let local_id = format!("team-{}", share.id);
-            let metadata = store.imported.get(&local_id);
-            if install
-                && super::subscriptions::stage(
-                    state,
-                    &mut updated,
-                    session,
-                    &local_id,
-                    metadata,
-                    share,
-                    &mut credentials,
-                )?
-            {
-                changed += 1;
-            }
-            let next = subscriptions::imported(&workspace, share)?;
-            access_changed |= metadata.is_none_or(|record| {
-                record.account_identity != next.account_identity
-                    || record.version != next.version
-                    || record.expires_at != next.expires_at
-            });
-            store.imported.insert(local_id, next);
-        }
-        super::subscriptions::mark_expired_private(
-            &settings.vault,
-            &mut updated,
-            &workspace,
-            &store.imported,
-        );
-        if changed > 0 || access_changed || !legacy_paths.is_empty() || *config != updated {
-            emp_state::config::preserve_service_route_names(&config, &mut updated);
-            emp_state::config::validate_service_names(&config, &updated)
-                .map_err(|_| Failure(409, "workspace_service_name_conflict".into()))?;
-            self.profile.apply_sync(
-                &mut config,
-                &updated,
-                &legacy_paths,
-                credentials,
-                store,
-                &state.backend.modules.registry.probes,
-            )?;
-            drop(config);
-            after_commit(state, CommittedChange::Team).map_err(|_| Failure::unavailable())?;
-        }
-        Ok(json!({
-            "synced": changed,
-            "unchanged": syncable - changed,
-            "skipped_native": plan.skipped_native,
-        }))
+        let receipt = self
+            .profile
+            .apply_legacy(state, &store, session, changes, true)?;
+        Ok(receipt
+            .sync
+            .expect("synchronized")
+            .result(valid, expired, removed, list.invalid))
     }
 
     pub(in crate::modules::legacy_v2) fn purge_local(&self, state: &ServerState) -> Result<()> {

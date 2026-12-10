@@ -1,3 +1,16 @@
+registerUiCopy({
+  "modules.team_sign_in_required": ["此设备的团队登录已过期，请重新登录。", "Team sign-in on this device has expired. Sign in again."],
+  "modules.team_sign_in_validity": ["此设备的团队登录有效期为 7 天，到期后需重新登录。", "Team sign-in on this device lasts 7 days. Sign in again when it expires."],
+  "modules.sync_removed": ["{count} 个订阅已停止共享。", "{count} subscriptions are no longer shared."],
+  "modules.sync_expired": ["{count} 个共享登录已过期，请联系订阅持有者更新。", "{count} shared logins have expired. Ask their owners to update them."],
+  "modules.sync_invalid": ["{count} 个共享登录无法读取，请联系订阅持有者。", "{count} shared logins could not be read. Contact their owners."],
+  "modules.sync_conflicts": ["{count} 个订阅因本机账号或版本冲突未更新。", "{count} subscriptions could not be updated because of a local account or version conflict."],
+  "modules.sync_connection": ["无法连接团队服务器。请检查网络后重试。", "Could not reach the team server. Check your connection and try again."],
+  "modules.sync_sign_in": ["团队登录已失效。请重新登录，或联系管理员确认成员资格。", "Sign in to Team Workspace again or ask an administrator to confirm your membership."],
+  "modules.sync_permission": ["管理员尚未授予同步权限。", "A team administrator has not enabled syncing for you."],
+  "modules.sync_snapshot": ["暂时无法读取完整的共享订阅清单。请稍后重试。", "The shared subscription list is temporarily unavailable. Try again later."]
+});
+
 function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, memberRemoval, getState, onChange, onSync}) {
   let current = {joined:false}, inviteTick, pendingTick, pendingAccount = null;
   const title = () => tr('modules.team_workspace');
@@ -67,12 +80,15 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
   const compactSpend = row => esc(money(spend(row)));
   const subscriptionHead = last => `<div class="team-subscription-head"><span>${tr('modules.subscription_column')}</span><span>${tr('modules.subscription_usage')} ${shadowHelp(tr('modules.subscription_usage_help'))}</span><span>${tr(last)}</span></div>`;
   const planTag = plan => plan ? `<span class="team-plan">${esc(subscriptionPlanLabel(plan))}</span>` : '';
-  const profiles = createTeamProfiles({action,openModal,$,esc,tr,scope,number,tokens,roleName,roleBadge,date,compact,compactSpend,planTag,failure,subscriptionHead});
+  const profiles = createTeamProfiles({action,openModal,$,esc,tr,scope,number,money,tokens,roleName,roleBadge,date,compact,compactSpend,planTag,failure,subscriptionHead});
   const summaryCell = (label, value) => `<div><dt>${tr(label)}</dt><dd>${value}</dd></div>`;
 
-  async function refresh() {
-    current = await api('/api/team/status');
-    changed();
+  async function refresh({quiet = false} = {}) {
+    const previous = current;
+    const status = await api('/api/team/status');
+    if (previous !== current) return;
+    current = status;
+    if (!quiet || JSON.stringify(previous) !== JSON.stringify(status)) changed();
   }
 
   // Background duties of a joined EMP: the EMPT wordmark, and for administrators, join requests that
@@ -142,7 +158,7 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
 
   function open(back) {
     stopPending();
-    if (!current.joined) return pendingAccount ? pending(back, pendingAccount) : join(back);
+    if (!current.joined) return pendingAccount ? pending(back, pendingAccount) : join(back, current.sign_in_required || current.recovery_required);
     remember(current.base, current.identity?.workspace?.name);
     const member = scope();
     const workspace = current.identity.workspace.name;
@@ -173,6 +189,7 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
         </div>
         <div class="team-overview-actions">${actions.join('')}</div>
       </div>
+      <p class="setting-help" data-team-sync-result role="status" hidden></p>
       <section class="team-card team-home-usage" aria-labelledby="team_usage_title">
         <div class="team-card-heading">
           <h3 id="team_usage_title">${tr(manage ? 'modules.team_usage' : 'modules.my_usage')}</h3>
@@ -230,7 +247,7 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
       current = result;
       if (!current.joined) {
         changed();
-        if (view.isConnected) join(back);
+        if (view.isConnected) join(back, current.sign_in_required || current.recovery_required);
         return;
       }
       if (prior.role !== scope().role || prior.publish !== scope().publish || prior.sync !== scope().sync) {
@@ -240,7 +257,7 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
     }).catch(error => {
       if (!view.isConnected) return;
       if (error.status === 401 || error.payload?.error?.code === 'workspace_authentication_required') {
-        current = {joined:false,base:current.base};
+        current = {joined:false,base:current.base,sign_in_required:true};
         changed();
         join(back, true);
       } else showError(view,error);
@@ -266,7 +283,6 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
       const renderBudget = (target, day) => {
         target.parentElement.previousElementSibling.textContent = tr(activeWeek ? 'modules.weekly_usd_usage' : 'modules.today_spend_limit');
         target.innerHTML = activeWeek ? `${esc(money(activeWeek.used,false))} / ${budgetDisplay(activeWeek.limit,dashboardMoney)}` : spendLimit(day,budget_nanos);
-        target.title = !activeWeek && day.unknown_cost_requests ? tr('modules.unknown_count',{count:number(day.unknown_cost_requests)}) : '';
       };
       view.querySelector('[data-team-created]').textContent = date(created_at);
       view.querySelector('[data-team-joined]').textContent = date(joined_at);
@@ -304,12 +320,12 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
     }
   }
 
-  const idle = {requests:0,input_tokens:0,output_tokens:0,spend_nanos:0,unknown_cost_requests:0,models:[]};
+  const idle = {requests:0,input_tokens:0,output_tokens:0,spend_nanos:0,models:[]};
   function usageFor(rows, member, only = false) {
     if (member.role === 'member' || only) return rows.find(row => row.member === member.id) || idle;
     const totals = {member:'workspace',models:[]};
     const models = new Map();
-    const fields = ['input_tokens','output_tokens','spend_nanos','unknown_cost_requests'];
+    const fields = ['input_tokens','output_tokens','spend_nanos'];
     const add = (target, values) => {
       for (const key of fields) if (Number.isFinite(values[key])) target[key] = (target[key] ?? 0) + values[key];
     };
@@ -439,7 +455,8 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
     const field = (id, label, input, help = '') => `<div class="team-field"><div class="team-field-label"><label for="${id}">${label}</label>${help ? shadowHelp(help) : ''}</div>${input}</div>`;
     const iconButton = (id, icon, label, extra = '') => `<button type="button" class="secondary team-icon-button" id="${id}" data-icon="${icon}" title="${esc(label)}" aria-label="${esc(label)}" ${extra}></button>`;
     openModal(tr(signingIn ? 'modules.sign_in' : 'modules.join_workspace'), `<form id="team_login" class="team-form" novalidate>
-      ${current.recovery_required ? `<p class="setting-help">${tr('modules.recover_team_services')}</p>` : ''}
+      ${current.recovery_required ? `<p class="setting-help">${tr('modules.recover_team_services')}</p>`
+        : current.sign_in_required ? `<p class="setting-help">${tr('modules.team_sign_in_required')}</p>` : ''}
       <div class="team-origin">
         <div class="team-origin-head"><span>${tr('modules.workspace')}</span>
           <span class="team-origin-tools">${iconButton('team_discover','refresh',tr('modules.find_nearby_workspace'))}${iconButton('team_origin_settings','settings',tr('modules.enter_address'),'aria-expanded="false" aria-controls="team_base_field"')}</span></div>
@@ -460,6 +477,7 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
           signingIn ? '<input id="team_password" type="password" autocomplete="current-password" required>' : '<input id="team_password" type="password" minlength="12" maxlength="256" autocomplete="new-password" required>',
           signingIn ? '' : tr('modules.password_help'))}
       </div>
+      <p class="setting-help">${tr('modules.team_sign_in_validity')}</p>
       <p class="team-form-switch">${tr(signingIn ? 'modules.no_account_yet' : 'modules.already_member')}<button type="button" id="team_switch_entry">${tr(signingIn ? 'modules.join_workspace' : 'modules.sign_in')}</button></p>
       <button type="submit" hidden></button>
     </form>`, tr(signingIn ? 'modules.sign_in' : 'modules.request_to_join'), async () => {
@@ -693,19 +711,38 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
 
   async function sync(button) {
     const label = button.textContent;
+    const summary = button.closest('#team_home').querySelector('[data-team-sync-result]');
+    const show = (message, important, error = false) => {
+      if (summary.isConnected) {
+        summary.hidden = false;
+        summary.textContent = message;
+      } else if (important) notice(message,error);
+    };
+    summary.hidden = true;
     button.disabled = true;
     button.textContent = tr('modules.working');
     $('modal_status').textContent = '';
     try {
       const result = await action('sync');
-      await onSync();
-      if (button.isConnected) {
-        const message = tr('modules.synced_count',{count:number(result.synced)}) +
-          (result.skipped_native ? ' ' + tr('modules.synced_skipped_native',{count:number(result.skipped_native)}) : '');
-        notice(message);
+      const details = [];
+      if (result.synced > 0) details.push(tr('modules.synced_count',{count:number(result.synced)}));
+      for (const [field,key] of [['removed','sync_removed'], ['expired','sync_expired'],
+        ['invalid','sync_invalid'], ['conflicts','sync_conflicts']]) {
+        if (result[field] > 0) details.push(tr('modules.' + key,{count:number(result[field])}));
+      }
+      show(details.join(' ') || tr('modules.synced_count.zero'),details.length > 0);
+      try {
+        await onSync();
+      } catch (error) {
+        notice(failure(error), true);
       }
     } catch (error) {
-      showError(button,error);
+      const code = error.payload?.error?.code;
+      const key = {workspace_timeout:'sync_connection',workspace_connection_failed:'sync_connection',
+        workspace_login_required:'sync_sign_in',workspace_authentication_required:'sync_sign_in',
+        workspace_permission_required:'sync_permission',invalid_workspace_reply:'sync_snapshot',
+        workspace_share_unavailable:'sync_snapshot'}[code];
+      show(key ? tr('modules.' + key) : failure(error),true,true);
     } finally {
       button.textContent = label;
       button.disabled = false;
@@ -729,10 +766,9 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
 
   function modelUsage(row) {
     const models = [...row.models].sort((left, right) => (tokens(right) ?? 0) - (tokens(left) ?? 0));
-    const unknown = value => value ? `<small>${esc(tr('modules.unknown_count',{count:number(value)}))}</small>` : '';
     return `<dl class="team-model-usage">
       <dt class="team-model-head">${tr('modules.model')}</dt><dd class="team-model-head">Token</dd><dd class="team-model-head">${tr('modules.spend')}</dd>
-      ${models.map(model => `<dt title="${esc(model.model)}">${esc(model.model)}</dt><dd>${esc(number(tokens(model)))}</dd><dd>${esc(money(spend(model)))}${unknown(model.unknown_cost_requests)}</dd>`).join('')}
+      ${models.map(model => `<dt title="${esc(model.model)}">${esc(model.model)}</dt><dd>${esc(number(tokens(model)))}</dd><dd>${esc(money(spend(model)))}</dd>`).join('')}
       <dt class="team-breakdown-total">${tr('modules.total')}</dt><dd class="team-breakdown-total">${esc(number(tokens(row)))}</dd><dd class="team-breakdown-total">${esc(money(spend(row)))}</dd>
     </dl>`;
   }

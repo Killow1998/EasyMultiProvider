@@ -235,11 +235,7 @@ pub(super) fn project_accounts(
             .collect(),
     };
     let find = |id: &str| accounts.iter().find(|account| account["id"] == id);
-    let shared = |id: &str| {
-        find(id).filter(|account| {
-            emp_state::config::is_team_service_id(id) && account["workspace_shared"] == true
-        })
-    };
+    let shared = |id: &str| find(id).filter(|account| account["workspace_shared"] == true);
     let projection = hooks.dispatch_until(
         HookPhase::ProjectAccounts,
         || json!(snapshot()),
@@ -284,10 +280,12 @@ pub(super) fn project_accounts(
     let mut denied = false;
     for account in accounts {
         let id = account["id"].as_str().expect("normalized id");
-        if account["workspace_shared"] == true {
-            if permissions
-                .get(id)
-                .is_none_or(|permission| !permission.available)
+        let retained = account["retained_identity"].is_string() && account["auth_file"] == "";
+        if account["workspace_shared"] == true || retained {
+            if retained
+                || permissions
+                    .get(id)
+                    .is_none_or(|permission| !permission.available)
             {
                 if account["enabled"] != false {
                     denied = true;
@@ -387,6 +385,7 @@ fn facts(
             id: source.into(),
             shared: shared.is_some()
                 || (route_source != RouteSource::ImplicitNative
+                    && (account.is_null() || emp_state::config::is_team_service_id(source))
                     && state.backend.team.profile().shared_subscription(source)),
             projected: account[PROJECTED] == true,
             identity,

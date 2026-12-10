@@ -169,16 +169,16 @@ impl Workspace {
             let mut rows = query.query(params![NATIVE_SHARE, who.member])?;
             while let Some(row) = rows.next()? {
                 let bytes: Vec<u8> = row.get(1)?;
-                let snapshot = decode_vault(&self.key, &bytes)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<SharePayload>(&bytes).ok())
-                    .and_then(|payload| payload.subscription);
-                if let Some(snapshot) = snapshot {
-                    grants.push(json!({
-                        "share":row.get::<_,String>(0)?,
-                        "account_identity":emp_state::accounts::account_auth_identity(&snapshot.auth_document()),
-                    }));
-                }
+                let account_identity = self
+                    .read_native_share(&bytes)
+                    .and_then(|(payload, _)| payload.subscription)
+                    .map(|snapshot| {
+                        emp_state::accounts::account_auth_identity(&snapshot.auth_document())
+                    });
+                grants.push(json!({
+                    "share":row.get::<_,String>(0)?,
+                    "account_identity":account_identity,
+                }));
             }
         }
         Ok(Value::Array(grants))
@@ -196,20 +196,25 @@ impl Workspace {
         )?;
         let mut rows = stmt.query([NATIVE_SHARE])?;
         let mut shares = Vec::new();
+        let mut expired = Vec::new();
+        let mut invalid = Vec::new();
+        let at = now();
         let mut size = 0;
         while let Some(row) = rows.next()? {
             let bytes: Vec<u8> = row.get(2)?;
-            let plaintext = decode_vault(&self.key, &bytes)
-                .map_err(|_| Failure(503, "workspace_share_unavailable"))?;
-            let payload: SharePayload = parse(&plaintext)?;
+            let Some((payload, bytes_read)) = self.read_native_share(&bytes) else {
+                invalid.push(row.get::<_, String>(0)?);
+                continue;
+            };
             if payload
                 .subscription
                 .as_ref()
-                .is_some_and(|auth| auth.expires_at <= now())
+                .is_some_and(|auth| auth.expires_at <= at)
             {
+                expired.push(row.get::<_, String>(0)?);
                 continue;
             }
-            size += plaintext.len();
+            size += bytes_read;
             if size > MAX_BODY * 4 {
                 return Err(Failure(413, "workspace_snapshot_too_large"));
             }
@@ -224,7 +229,13 @@ impl Workspace {
                 payload,
             });
         }
-        as_json(json!({"workspace_id":self.id,"shares":shares}))
+        as_json(json!({"workspace_id":self.id,"shares":shares,"expired":expired,"invalid":invalid}))
+    }
+
+    fn read_native_share(&self, bytes: &[u8]) -> Option<(SharePayload, usize)> {
+        let plaintext = decode_vault(&self.key, bytes).ok()?;
+        let payload: SharePayload = parse(&plaintext).ok()?;
+        payload.valid().then_some((payload, plaintext.len()))
     }
 
     pub(super) fn reviewable_shares(&self, who: &Identity) -> Result<Value> {

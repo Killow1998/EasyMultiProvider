@@ -1,6 +1,202 @@
 use crate::support::modules::{BuiltModule, Fault};
 use crate::support::team::{Protocol, SHARED_MODEL, Team, denied, next_event, poll, report, team};
-use serde_json::json;
+use serde_json::{Value, json};
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_api2_sync16b_preserves_account_and_classifies_shares() {
+    sync16b_preserves_account_and_classifies_shares(Protocol::Api2);
+}
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_api3_sync16b_preserves_account_and_classifies_shares() {
+    sync16b_preserves_account_and_classifies_shares(Protocol::Api3);
+}
+
+fn sync16b_preserves_account_and_classifies_shares(protocol: Protocol) {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use std::fs;
+
+    let fixture = Team::start(protocol);
+    let emp = &fixture.devices[1];
+    let manager = &fixture.devices[0];
+    let workspace = &fixture.workspaces[1];
+    assert_eq!(report(emp, "/api/team/status")["joined"], true);
+    let access = |enabled| {
+        json!({"id":fixture.member,"role":"member","enabled":enabled,
+        "publish":false,"sync":true})
+    };
+    team(manager, "member_access", access(false), 200);
+    team(emp, "sync", json!({}), 401);
+    let status = report(emp, "/api/team/status");
+    assert_eq!(status["sign_in_required"], true);
+    assert_eq!(status["recovery_required"], false);
+    team(manager, "member_access", access(true), 200);
+    fixture.login(1, "researcher", "member");
+    assert_ne!(report(emp, "/api/team/status")["sign_in_required"], true);
+
+    let old_route = fixture.share();
+    let old_id = old_route.split_once('/').unwrap().0;
+    let share = old_id.strip_prefix("team-").unwrap();
+    let old_auth = workspace
+        .root
+        .join("accounts")
+        .join(old_id)
+        .join("auth.json.enc");
+    let auth_path = workspace.root.join("accounts/kept/auth.json.enc");
+    let rows = || -> Vec<Value> {
+        let config: Value =
+            serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
+        config["accounts"].as_array().unwrap().clone()
+    };
+    let auth = |access_token: &str| {
+        json!({"auth_mode":"chatgpt","tokens":{
+            "access_token":access_token,"account_id":"m03-subscription",
+            "refresh_token":"personal-refresh","id_token":"personal-id"
+        }})
+    };
+    let import = |body: Value| {
+        let response = emp.post("/api/accounts/import", &body);
+        assert_eq!(response.status, 200, "{}", response.text());
+    };
+    import(
+        json!({"id":"kept","name":"Original subscription","prefix":"kept",
+        "model_context_windows":{SHARED_MODEL:192000},"auth_json":auth(&fixture.token)}),
+    );
+    let personal = fs::read(&auth_path).unwrap();
+    assert_eq!(team(emp, "sync", json!({}), 200)["synced"], 1);
+    assert_eq!(rows().len(), 1);
+    assert_eq!(rows()[0]["id"], "kept");
+    assert_ne!(rows()[0]["workspace_shared"], true);
+    assert_eq!(fs::read(&auth_path).unwrap(), personal);
+    assert!(!old_auth.exists());
+
+    let mut claims: Value = serde_json::from_slice(
+        &URL_SAFE_NO_PAD
+            .decode(fixture.token.split('.').nth(1).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    claims["exp"] = json!(claims["exp"].as_i64().unwrap() - 172800);
+    let older = format!("e30.{}.fixture", URL_SAFE_NO_PAD.encode(claims.to_string()));
+    import(
+        json!({"id":"kept","name":"Original subscription","prefix":"kept",
+        "model_context_windows":{SHARED_MODEL:192000},"auth_json":auth(&older)}),
+    );
+    assert_eq!(team(emp, "sync", json!({}), 200)["synced"], 1);
+    let kept = &rows()[0];
+    assert_eq!(kept["id"], "kept");
+    assert_eq!(kept["workspace_shared"], true);
+    assert_eq!(kept["model_context_windows"][SHARED_MODEL], 192000);
+    assert!(
+        kept["route_names"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(old_id))
+    );
+    fixture.seed_subscription_catalog("kept");
+    let request = fixture.call(
+        1,
+        &old_route,
+        "resp_m03_preserved_route",
+        &fixture.subscription,
+    );
+    assert_eq!(fixture.local_call(1, &request)["account_id"], "kept");
+    fixture.usage(&fixture.member, 1);
+    let profile = team(emp, "profile", json!({"member":fixture.member}), 200);
+    let today = &profile["activity"][0];
+    assert_eq!(today["requests"], 1);
+    assert_eq!(today["input_tokens"], 7);
+    assert_eq!(today["output_tokens"], 3);
+    assert!(today.get("estimated_usd_nanos").is_some());
+
+    let credential = fs::read(&auth_path).unwrap();
+    assert_eq!(team(emp, "sync", json!({}), 200)["unchanged"], 1);
+    assert_eq!(fs::read(&auth_path).unwrap(), credential);
+    for snapshot in [
+        json!({"shares":[]}),
+        json!({"shares":[],"expired":[share],"invalid":[]}),
+    ] {
+        fixture.relay.share_snapshot(Some(snapshot));
+        assert_eq!(team(emp, "sync", json!({}), 200)["expired"], 1);
+        assert_eq!(fs::read(&auth_path).unwrap(), credential);
+        fixture.relay.share_snapshot(None);
+        assert_eq!(team(emp, "sync", json!({}), 200)["synced"], 1);
+    }
+
+    team(
+        manager,
+        "review_service",
+        json!({"id":share,"version":1,"shared":false}),
+        200,
+    );
+    for snapshot in [
+        json!({"shares":[{"id":"unreadable"}],"expired":[],"invalid":[]}),
+        json!({"shares":[],"expired":[],"invalid":[share]}),
+    ] {
+        fixture.relay.share_snapshot(Some(snapshot));
+        let result = team(emp, "sync", json!({}), 200);
+        assert_eq!(result["invalid"], 1);
+        assert!(result.get("removed").is_none());
+        assert_eq!(fs::read(&auth_path).unwrap(), credential);
+        assert_eq!(rows()[0]["workspace_shared"], true);
+    }
+    fixture.relay.share_snapshot(None);
+    assert_eq!(team(emp, "sync", json!({}), 200)["removed"], 1);
+    assert!(!auth_path.exists());
+    denied(
+        emp.responses(&json!({"model":old_route,"input":"revoked subscription"})),
+        403,
+        "workspace_permission_required",
+    );
+    fixture.subscription.assert_idle();
+    let retained = &rows()[0];
+    assert_eq!(retained["id"], "kept");
+    assert_eq!(retained["auth_file"], "");
+    assert_eq!(retained["route_names"], kept["route_names"]);
+    import(json!({"name":"Original subscription","auth_json":auth(&fixture.token)}));
+    assert_eq!(rows().len(), 1);
+    assert_eq!(rows()[0]["id"], "kept");
+    assert_eq!(rows()[0]["route_names"], kept["route_names"]);
+    assert!(auth_path.is_file());
+    assert_eq!(fixture.local_call(1, &request)["account_id"], "kept");
+    team(
+        manager,
+        "review_service",
+        json!({"id":share,"version":1,"shared":true}),
+        200,
+    );
+    fixture.login(0, "deployment", "vps_admin");
+    claims["exp"] = json!(claims["exp"].as_i64().unwrap() + 176400);
+    let latest = format!("e30.{}.fixture", URL_SAFE_NO_PAD.encode(claims.to_string()));
+    fs::write(
+        fixture.workspaces[0].codex_home.join("auth.json"),
+        auth(&latest).to_string(),
+    )
+    .unwrap();
+    let next = team(manager, "publish", json!({}), 200);
+    team(
+        manager,
+        "review_service",
+        json!({"id":next["id"],"version":next["version"],"shared":true}),
+        200,
+    );
+    assert_eq!(team(emp, "sync", json!({}), 200)["synced"], 1);
+    assert_eq!(team(emp, "sync", json!({}), 200)["synced"], 0);
+    assert_eq!(rows().len(), 1);
+    let vault = emp_state::VaultStore::from_sources(None, &workspace.root.join("state/master.key"))
+        .unwrap();
+    let saved = vault.read_encrypted_json(&auth_path).unwrap();
+    assert_eq!(saved["tokens"]["access_token"], latest);
+    assert_eq!(saved["tokens"]["refresh_token"], "");
+    assert!(!old_auth.exists());
+    team(emp, "logout", json!({}), 200);
+    assert!(!auth_path.exists());
+    assert_eq!(rows()[0]["id"], "kept");
+    assert_eq!(rows()[0]["route_names"], kept["route_names"]);
+    fixture.stop();
+}
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
@@ -695,6 +891,24 @@ fn sync_files_survive_restart_and_failed_commit(protocol: Protocol) {
     let foreign = "team-cccccccccccccccccccccccccccccccc";
     let mut config: serde_json::Value =
         serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
+    let stopped = "team-dddddddddddddddddddddddddddddddd";
+    let stopped_auth = workspace
+        .root
+        .join("accounts")
+        .join(stopped)
+        .join("auth.json.enc");
+    let document = vault.read_encrypted_json(&paths[0]).unwrap();
+    vault
+        .write_encrypted_json(&stopped_auth, &document)
+        .unwrap();
+    let mut stopped_record = profile["imported"][account].clone();
+    stopped_record["share"] = json!(stopped.trim_start_matches("team-"));
+    stopped_record["available"] = json!(false);
+    profile["imported"][stopped] = stopped_record;
+    config["accounts"].as_array_mut().unwrap().push(json!({
+        "id":stopped,"prefix":stopped,"name":"Stopped subscription",
+        "workspace_shared":true,"auth_file":stopped_auth,
+    }));
     for (id, workspace_id) in [(current, current_workspace), (foreign, foreign_workspace)] {
         profile["imported"][id] = json!({"workspace":workspace_id,"share":id.trim_start_matches("team-"),
             "available":true,"version":1});
@@ -726,6 +940,9 @@ fn sync_files_survive_restart_and_failed_commit(protocol: Protocol) {
     };
     assert!(after["imported"].get(current).is_none());
     assert!(!has_provider(current));
+    assert!(!stopped_auth.exists());
+    assert_eq!(after["imported"][stopped]["available"], false);
+    assert!(team(emp, "sync", json!({}), 200).get("removed").is_none());
     assert_eq!(
         after["imported"].get(foreign).is_some(),
         protocol == Protocol::Api3

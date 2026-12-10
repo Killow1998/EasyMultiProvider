@@ -4,10 +4,23 @@ const teamReads = new Set([
 ]);
 const workspaceLessons = ['team_overview', 'team_share', 'team_approve', 'team_members'];
 
+const teamCopy = {
+  "modules.team_sign_in_required": ["此设备的团队登录已过期，请重新登录。", "Team sign-in on this device has expired. Sign in again."],
+  "modules.team_sign_in_validity": ["此设备的团队登录有效期为 7 天，到期后需重新登录。", "Team sign-in on this device lasts 7 days. Sign in again when it expires."],
+  "modules.sync_removed": ["{count} 个订阅已停止共享。", "{count} subscriptions are no longer shared."],
+  "modules.sync_expired": ["{count} 个共享登录已过期，请联系订阅持有者更新。", "{count} shared logins have expired. Ask their owners to update them."],
+  "modules.sync_invalid": ["{count} 个共享登录无法读取，请联系订阅持有者。", "{count} shared logins could not be read. Contact their owners."],
+  "modules.sync_conflicts": ["{count} 个订阅因本机账号或版本冲突未更新。", "{count} subscriptions could not be updated because of a local account or version conflict."],
+  "modules.sync_connection": ["无法连接团队服务器。请检查网络后重试。", "Could not reach the team server. Check your connection and try again."],
+  "modules.sync_sign_in": ["团队登录已失效。请重新登录，或联系管理员确认成员资格。", "Sign in to Team Workspace again or ask an administrator to confirm your membership."],
+  "modules.sync_permission": ["管理员尚未授予同步权限。", "A team administrator has not enabled syncing for you."],
+  "modules.sync_snapshot": ["暂时无法读取完整的共享订阅清单。请稍后重试。", "The shared subscription list is temporarily unavailable. Try again later."]
+};
+
 function translator({copy}) {
   return (key, values = {}) => {
     const zero = values.count === 0 || values.count === '0';
-    const pair = (zero && copy[key + '.zero']) || copy[key];
+    const pair = (zero && copy[key + '.zero']) || teamCopy[key] || copy[key];
     const text = pair?.[document.documentElement.lang === 'en' ? 1 : 0] ?? key;
     return text.replace(/\{([A-Za-z][A-Za-z0-9_]*)\}/g, (match, name) =>
       Object.hasOwn(values, name) ? String(values[name]) : match);
@@ -161,7 +174,7 @@ export function startBackground(context, initialProps) {
     };
     const value = await request.catch(error => {
       ensureSession();
-      if (identityLost(error)) setStatus({joined:false}, true);
+      if (identityLost(error)) setStatus({joined:false,sign_in_required:true}, true);
       throw error;
     });
     ensureSession();

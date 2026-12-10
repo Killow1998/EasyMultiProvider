@@ -1,6 +1,6 @@
 [package]
 name = "emp-mod-team"
-version = "0.10.11-beta"
+version = "0.10.12-beta"
 edition.workspace = true
 license.workspace = true
 publish = false

@@ -34,6 +34,10 @@ pub(super) struct Imported {
     pub(super) expires_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) account_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) local_account: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) expired: bool,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize, Default)]
@@ -42,6 +46,8 @@ pub(super) struct Store {
     pub(super) device: String,
     pub(super) session: Option<Session>,
     pub(super) imported: BTreeMap<String, Imported>,
+    #[serde(default)]
+    pub(super) sign_in_required: bool,
     #[serde(skip)]
     pub(super) recovery_required: bool,
     #[serde(skip)]
@@ -71,6 +77,7 @@ impl Session {
 impl Imported {
     pub(super) fn usable(&self) -> bool {
         self.available
+            && !self.expired
             && self
                 .expires_at
                 .is_none_or(|expiry| expiry > crate::util::system_now() as i64)
@@ -240,13 +247,18 @@ impl Profile {
     }
 
     pub(super) fn shared_subscription(&self, id: &str) -> bool {
-        is_team_service_id(id)
-            && (self.configured_shares.contains(id)
-                || self.store.lock().map_or(true, |store| {
-                    store
-                        .as_ref()
-                        .is_none_or(|store| store.imported.contains_key(id))
-                }))
+        self.store.lock().map_or_else(
+            |_| self.configured_shares.contains(id) || is_team_service_id(id),
+            |store| {
+                store.as_ref().map_or_else(
+                    || self.configured_shares.contains(id) || is_team_service_id(id),
+                    |store| {
+                        store.grant(id).is_some()
+                            || (store.recovery_required && self.configured_shares.contains(id))
+                    },
+                )
+            },
+        )
     }
 
     pub(super) fn apply_sync(
@@ -255,7 +267,7 @@ impl Profile {
         updated: &Value,
         legacy_paths: &[PathBuf],
         credentials: Vec<(PathBuf, Value)>,
-        store: Store,
+        store: &Store,
         probes: &crate::server::ModuleHooks,
     ) -> Result<()> {
         let vault = config.vault();
@@ -265,15 +277,13 @@ impl Profile {
                     remove_private_file(files, path)?;
                 }
                 persist(vault, files, credentials)?;
-                self.write_transactional(vault, files, &store)?;
+                self.write_transactional(vault, files, store)?;
                 if probes.team_commit_fails() {
                     return Err(FilesystemError::ManagedFileUnavailable.into());
                 }
                 Ok::<_, ConfigError>(())
             })
-            .map_err(|_| Failure::unavailable())?;
-        *self.store.lock().map_err(|_| Failure::unavailable())? = Some(store);
-        Ok(())
+            .map_err(|_| Failure::unavailable())
     }
 
     pub(super) fn purge_local(
@@ -373,37 +383,7 @@ pub(super) fn remove_team_entries(
                 .is_some_and(|id| removed.contains(id))
         });
     if subscriptions {
-        for entry in config["accounts"].as_array().expect("normalized accounts") {
-            let Some(id) = entry["id"]
-                .as_str()
-                .filter(|id| entry["workspace_shared"] == true && is_team_service_id(id))
-            else {
-                continue;
-            };
-            let auth = emp_state::account_auth_path(config, id, config_path)
-                .map_err(|_| Failure::unavailable())?;
-            if !owns_credential(entry, &auth) {
-                continue;
-            }
-            paths.push(auth.with_file_name("config.toml"));
-            paths.push(auth);
-            removed.insert(id.to_owned());
-        }
-        config["accounts"]
-            .as_array_mut()
-            .expect("normalized accounts")
-            .retain(|account| {
-                !account["id"]
-                    .as_str()
-                    .is_some_and(|id| removed.contains(id))
-            });
-        if config["subscription_search"]["account_id"]
-            .as_str()
-            .is_some_and(|id| removed.contains(id))
-        {
-            config["subscription_search"]["enabled"] = json!(false);
-            config["subscription_search"]["account_id"] = json!("");
-        }
+        paths.extend(retire_subscriptions(config_path, config, None)?);
     }
     if config["decision_provider"]
         .as_str()
@@ -411,6 +391,76 @@ pub(super) fn remove_team_entries(
     {
         config["decision_provider"] = json!("");
     }
+    Ok(unreferenced_files(config, paths))
+}
+
+fn retire_subscriptions(
+    config_path: &Path,
+    config: &mut Value,
+    ids: Option<&BTreeSet<String>>,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let mut removed = BTreeSet::new();
+    let mut retained = Vec::new();
+    let accounts = config["accounts"].as_array().expect("normalized accounts");
+    for (index, entry) in accounts.iter().enumerate() {
+        let Some(id) = entry["id"].as_str().filter(|id| {
+            entry["workspace_shared"] == true
+                && ids.map_or_else(
+                    || is_team_service_id(id) || entry["retained_identity"].is_string(),
+                    |ids| ids.contains(*id),
+                )
+        }) else {
+            continue;
+        };
+        let auth = emp_state::account_auth_path(config, id, config_path)
+            .map_err(|_| Failure::unavailable())?;
+        if !owns_credential(entry, &auth) {
+            continue;
+        }
+        paths.push(auth.with_file_name("config.toml"));
+        paths.push(auth);
+        if entry["retained_identity"].is_string() {
+            retained.push(index);
+        } else {
+            removed.insert(id.to_owned());
+        }
+    }
+    for index in retained {
+        let account = &mut config["accounts"][index];
+        account["auth_file"] = json!("");
+        account["credential_status"] = json!("invalid");
+        account["quota"] = Value::Null;
+        account
+            .as_object_mut()
+            .expect("account")
+            .remove("workspace_shared");
+    }
+    config["accounts"]
+        .as_array_mut()
+        .expect("normalized accounts")
+        .retain(|account| {
+            !account["id"]
+                .as_str()
+                .is_some_and(|id| removed.contains(id))
+        });
+    if config["subscription_search"]["account_id"]
+        .as_str()
+        .is_some_and(|id| removed.contains(id))
+    {
+        config["subscription_search"]["enabled"] = json!(false);
+        config["subscription_search"]["account_id"] = json!("");
+    }
+    if config["decision_provider"]
+        .as_str()
+        .is_some_and(|id| removed.contains(id))
+    {
+        config["decision_provider"] = json!("");
+    }
+    Ok(unreferenced_files(config, paths))
+}
+
+fn unreferenced_files(config: &Value, mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let retained: BTreeSet<_> = [("accounts", "auth_file"), ("providers", "api_key_file")]
         .into_iter()
         .flat_map(|(kind, field)| {
@@ -426,7 +476,7 @@ pub(super) fn remove_team_entries(
             && (path.file_name().and_then(|name| name.to_str()) != Some("config.toml")
                 || !retained.iter().any(|auth| auth.parent() == path.parent()))
     });
-    Ok(paths)
+    paths
 }
 
 fn remove_private_file(

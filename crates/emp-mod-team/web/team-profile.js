@@ -1,4 +1,4 @@
-function createTeamProfiles({action, openModal, $, esc, tr, scope, number, tokens, roleName, roleBadge, date, compact, compactSpend, planTag, failure, subscriptionHead}) {
+function createTeamProfiles({action, openModal, $, esc, tr, scope, number, money, tokens, roleName, roleBadge, date, compact, compactSpend, planTag, failure, subscriptionHead}) {
   const error = (panel, reason) => {
     if (panel.isConnected) $('modal_status').textContent = failure(reason);
   };
@@ -44,9 +44,19 @@ function createTeamProfiles({action, openModal, $, esc, tr, scope, number, token
       const values = Array.from({length:30},(_,index) => day-(29-index)*86400);
       const peak = Math.max(1,...activity.map(row => tokens(row) || 0));
       const html = values.map(value => {
-        const row = rows.get(value), used = tokens(row);
-        const label = date(value) + ' · ' + (row ? number(used ?? 0) : tr('modules.activity_offline'));
-        return `<div role="listitem" class="${row ? 'seen' : ''}" title="${esc(label)}" aria-label="${esc(label)}"><i style="--bar-height:${Math.max(3,(used || 0)*100/peak)}%"></i></div>`;
+        const row = rows.get(value);
+        const label = [date(value)];
+        let height = 0;
+        if (row) {
+          const idle = row.requests === 0;
+          const used = idle ? 0 : tokens(row);
+          const exact = number(used);
+          const short = compactUsage(used).text;
+          label.push(`Token · ${short === exact ? exact : `${short} (${exact})`}`,
+            `${tr('reports.api_estimate_usd')} · ${money(idle ? 0 : row.estimated_usd_nanos)}`);
+          height = Math.max(3,(used ?? 0)*100/peak);
+        } else label.push(tr('modules.activity_offline'));
+        return `<div role="listitem" ${row ? 'class="seen" tabindex="0"' : ''} data-shadow-help="${esc(label.join('\n'))}" aria-label="${esc(label.join(' · '))}"><i style="--bar-height:${height}%"></i></div>`;
       }).join('');
       panel.innerHTML = `<div class="team-identity">
           ${role ? roleBadge(role) : ''}
@@ -56,7 +66,6 @@ function createTeamProfiles({action, openModal, $, esc, tr, scope, number, token
           <div><dt>${tr('modules.lifetime_tokens')}</dt><dd title="${esc(number(tokens(lifetime)))}">${compact(lifetime)}</dd></div>
           <div><dt>${tr('modules.lifetime_spend')}</dt><dd>${compactSpend(lifetime)}</dd></div>
         </dl>
-        ${lifetime.unknown_cost_requests ? `<p class="setting-help">${tr('modules.unknown_count',{count:number(lifetime.unknown_cost_requests)})}</p>` : ''}
         <section class="team-card"><div class="team-card-heading"><h3>${tr('modules.token_activity')}</h3></div>
           <div class="team-token-activity" role="list" aria-label="${esc(tr('modules.token_activity'))}">${html}</div>
           <div class="team-activity-axis setting-help"><span>${date(values[0])}</span><span>${date(day)}</span></div></section>`;

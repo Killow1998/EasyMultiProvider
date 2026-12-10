@@ -9,12 +9,12 @@ use emp_modules::{
         CREDENTIALS_APPLY, CREDENTIALS_EXPORT, ClearSession, CommitReceipt, ExportRequest,
         ExportResult, ExportSelection, LoginState, NATIVE_SHARE, Operation, ProfileUpdate,
         STATE_LOGIN, STATE_LOGOUT, STATE_SAVE, SaveState, SharedCredentialChange,
-        SharedCredentialsChange, SharedService, VersionedProfile, joined_status,
+        SharedCredentialsChange, SharedSnapshot, VersionedProfile, joined_status,
     },
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn invalid() -> Failure {
     failure(400, "invalid_workspace_request")
@@ -61,7 +61,8 @@ impl Client {
         Ok(if let Some(session) = profile.session {
             joined_status(&session.base, session.identity)
         } else {
-            json!({"joined":false,"recovery_required":profile.recovery_required || !profile.imported.is_empty()})
+            let recovery_required = profile.recovery_required || !profile.imported.is_empty();
+            emp_modules::team_host::signed_out_status(recovery_required, profile.sign_in_required)
         })
     }
 
@@ -351,6 +352,7 @@ impl Client {
                 profile_update: ProfileUpdate { session },
                 changes,
                 synchronize,
+                classified_sync: view.supports_expire,
             },
         )
         .map_err(host_failure)
@@ -374,47 +376,28 @@ impl Client {
         if snapshot["workspace_id"] != session.workspace() {
             return Err(failure(409, "workspace_identity_changed"));
         }
-        let shares: Vec<SharedService> =
-            serde_json::from_value(snapshot["shares"].clone()).map_err(|_| invalid_reply())?;
-        if shares.iter().any(|share| !identifier(&share.id)) {
-            return Err(failure(502, "invalid_workspace_share"));
-        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let list = SharedSnapshot::parse(&snapshot, now).map_err(|code| failure(502, code))?;
         let profile: Profile =
             serde_json::from_value(view.profile.clone()).map_err(|_| invalid_reply())?;
-        let available = shares
-            .iter()
-            .map(|share| share.id.as_str())
-            .collect::<BTreeSet<_>>();
-        let mut changes = profile
+        let imported = profile
             .imported
             .values()
-            .filter(|entry| {
-                entry.workspace == session.workspace()
-                    && entry.available
-                    && !available.contains(entry.share.as_str())
-            })
-            .map(|entry| SharedCredentialChange::Revoke {
-                share_ref: entry.share.clone(),
-            })
-            .collect::<Vec<_>>();
-        let count = shares.len();
-        changes.extend(
-            shares
-                .into_iter()
-                .map(|share| SharedCredentialChange::Upsert {
-                    share_ref: share.id,
-                    version: share.version,
-                    owner: share.owner,
-                    payload: share.payload,
-                }),
+            .filter(|record| record.workspace == session.workspace() && record.expires_at.is_some())
+            .map(|record| (record.share.as_str(), record.available));
+        let (mut changes, expired, removed) = list.inactive_changes(
+            imported,
+            &session.identity["native_usage"],
+            view.supports_expire,
         );
+        let valid = list.shares.len();
+        changes.extend(list.shares.into_iter().map(SharedCredentialChange::from));
         let receipt = self.apply(peer, view, json!(session), changes, true)?;
         let sync = receipt.sync.ok_or_else(invalid_reply)?;
-        Ok(json!({
-            "synced":sync.installed,
-            "unchanged": count - sync.installed - sync.skipped_native,
-            "skipped_native": sync.skipped_native,
-        }))
+        Ok(sync.result(valid, expired, removed, list.invalid))
     }
 }
 

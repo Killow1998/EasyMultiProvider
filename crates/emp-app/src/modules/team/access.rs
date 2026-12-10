@@ -91,6 +91,21 @@ impl Session {
 }
 
 impl Store {
+    pub(in crate::modules) fn grant(&self, id: &str) -> Option<&Imported> {
+        self.imported.get(id).or_else(|| {
+            self.imported
+                .values()
+                .filter(|record| record.local_account.as_deref() == Some(id))
+                .max_by_key(|record| {
+                    let current = self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.workspace() == record.workspace);
+                    (current, record.usable(), record.expires_at)
+                })
+        })
+    }
+
     pub(in crate::modules) fn native_usage_grant(
         &self,
         identity: &str,
@@ -127,16 +142,17 @@ impl Profile {
         active: bool,
         tier: Option<&str>,
     ) -> std::result::Result<(), RequestDenied> {
-        if !is_team_service_id(provider) {
-            return Ok(());
-        }
         let store = self
             .store
             .lock()
             .map_err(|_| RequestDenied::ShareUnavailable)?;
-        let store = store.as_ref().ok_or(RequestDenied::ShareUnavailable)?;
-        let Some(record) = store.imported.get(provider) else {
-            return if self.configured_shares.contains(provider) {
+        let Some((store, record)) = store
+            .as_ref()
+            .and_then(|store| store.grant(provider).map(|record| (store, record)))
+        else {
+            return if self.configured_shares.contains(provider)
+                || (store.is_none() && is_team_service_id(provider))
+            {
                 Err(RequestDenied::ShareUnavailable)
             } else {
                 Ok(())

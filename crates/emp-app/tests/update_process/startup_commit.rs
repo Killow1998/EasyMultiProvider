@@ -9,7 +9,7 @@ mod migration;
 const DEVICE_KEY: &str =
     "emp-client-0000000000000000000000000000000000000000000000000000000000000001";
 const API2_VERSION: &str = "0.10.8-beta";
-const TEAM_VERSION: &str = "0.1.12";
+const TEAM_VERSION: &str = "0.1.13";
 const TEAM_WORKSPACE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TEAM_MEMBER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const NONCE: &str = "startup-commit-fixture";

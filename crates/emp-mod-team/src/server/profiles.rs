@@ -121,13 +121,15 @@ impl Workspace {
         )?;
         let day = pst_day(now());
         let mut query = self.db.prepare(
-            "SELECT d.day,d.online_at,SUM(u.input_tokens),SUM(u.output_tokens) FROM member_days d
+            "SELECT d.day,d.online_at,SUM(u.input_tokens),SUM(u.output_tokens),
+                    COUNT(u.id),SUM(u.estimate_nanos) FROM member_days d
              LEFT JOIN usage u ON u.member=d.member AND u.finished_at>=d.day AND u.finished_at<d.day+86400
              WHERE d.member=? AND d.day>=? GROUP BY d.day,d.online_at ORDER BY d.day DESC",
         )?;
         let activity = query.query_map(params![request.member,day-29*DAY], |row| {
             Ok(json!({"day":row.get::<_,i64>(0)?,"online_at":row.get::<_,i64>(1)?,
-                "input_tokens":row.get::<_,Option<i64>>(2)?,"output_tokens":row.get::<_,Option<i64>>(3)?}))
+                "input_tokens":row.get::<_,Option<i64>>(2)?,"output_tokens":row.get::<_,Option<i64>>(3)?,
+                "requests":row.get::<_,i64>(4)?,"estimated_usd_nanos":row.get::<_,Option<i64>>(5)?}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(
             json!({"member":request.member,"name":name,"joined_at":joined,"created_at":created,

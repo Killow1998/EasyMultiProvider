@@ -138,6 +138,7 @@ pub struct Report {
 pub struct TeamRelay {
     port: u16,
     websocket_port: Arc<AtomicU16>,
+    share_snapshot: Arc<Mutex<Option<Value>>>,
     stopping: Arc<AtomicBool>,
     drop_reply: Arc<AtomicBool>,
     hold_reply: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
@@ -157,6 +158,8 @@ impl TeamRelay {
         let port = socket.local_addr().expect("relay address").port();
         let stopping = Arc::new(AtomicBool::new(false));
         let websocket_port = Arc::new(AtomicU16::new(0));
+        let share_snapshot = Arc::new(Mutex::new(None::<Value>));
+        let snapshot_override = share_snapshot.clone();
         let drop_reply = Arc::new(AtomicBool::new(false));
         let hold_reply = Arc::new(Mutex::new(None::<mpsc::Receiver<()>>));
         let reports = Arc::new(Mutex::new(Vec::new()));
@@ -175,6 +178,7 @@ impl TeamRelay {
                         break;
                     }
                     let downstream = stream.expect("Team relay connection");
+                    let snapshot_override = snapshot_override.clone();
                     let discard = Arc::clone(&discard);
                     let hold = Arc::clone(&hold);
                     let observed = Arc::clone(&observed);
@@ -254,8 +258,16 @@ impl TeamRelay {
                             let _ = std::io::copy(&mut backend, &mut stream);
                             return;
                         }
-                        let (status, headers, reply) = super::http::read_message(&mut backend, true)
+                        let (status, headers, mut reply) = super::http::read_message(&mut backend, true)
                             .expect("read Team response");
+                        if path == "/workspace/v1/shares"
+                            && status.split_whitespace().nth(1) == Some("200")
+                            && let Some(mut snapshot) = snapshot_override.lock().unwrap().clone()
+                        {
+                            let real: Value = serde_json::from_slice(&reply).expect("share snapshot");
+                            snapshot["workspace_id"] = real["workspace_id"].clone();
+                            reply = serde_json::to_vec(&snapshot).expect("fixture snapshot");
+                        }
                         let mut lose_reply = false;
                         if path == "/workspace/v1/report"
                             && status.split_whitespace().nth(1) == Some("200")
@@ -303,6 +315,7 @@ impl TeamRelay {
         Self {
             port,
             websocket_port,
+            share_snapshot,
             stopping,
             drop_reply,
             hold_reply,
@@ -323,6 +336,10 @@ impl TeamRelay {
             .port()
             .unwrap();
         self.websocket_port.store(port, Ordering::Release);
+    }
+
+    pub fn share_snapshot(&self, snapshot: Option<Value>) {
+        *self.share_snapshot.lock().unwrap() = snapshot;
     }
 
     pub fn drop_next_report_reply(&self) {
@@ -673,6 +690,12 @@ impl Team {
             .expect("shared account");
         let prefix = account["prefix"].as_str().expect("shared route prefix");
         let route = format!("{prefix}/{SHARED_MODEL}");
+        self.seed_subscription_catalog(&id);
+        self.assert_shared_model_listed(true);
+        route
+    }
+
+    pub fn seed_subscription_catalog(&self, id: &str) {
         let auth = json!({"tokens":{
             "access_token":self.token,"account_id":"m03-subscription"
         }});
@@ -688,8 +711,6 @@ impl Team {
                 .join("models_cache.json"),
             &cached.to_string(),
         );
-        self.assert_shared_model_listed(true);
-        route
     }
 
     pub fn assert_shared_model_listed(&self, expected: bool) {

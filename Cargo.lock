@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "emp-mod-aggregate"
-version = "0.10.10-beta"
+version = "0.10.11-beta"
 dependencies = [
  "emp-modules",
  "serde_json",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "emp-mod-decision"
-version = "0.10.10-beta"
+version = "0.10.11-beta"
 dependencies = [
  "emp-modules",
  "serde_json",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "emp-mod-gateway"
-version = "0.10.10-beta"
+version = "0.10.11-beta"
 dependencies = [
  "emp-modules",
  "serde_json",
@@ -1051,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "emp-mod-team"
-version = "0.10.11-beta"
+version = "0.10.12-beta"
 dependencies = [
  "base64 0.22.1",
  "emp-modules",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "emp-mod-team-api3"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "axum",
  "emp-files",

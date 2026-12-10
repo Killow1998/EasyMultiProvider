@@ -130,6 +130,14 @@ pub(super) fn replacing_account_credentials<T>(
     state: &ServerState,
     replace: impl FnOnce(&mut super::configuration::ConfigurationEdit<'_>) -> T,
 ) -> Option<T> {
+    edit_account_credentials(state, replace, |_| true)
+}
+
+pub(crate) fn edit_account_credentials<T>(
+    state: &ServerState,
+    replace: impl FnOnce(&mut super::configuration::ConfigurationEdit<'_>) -> T,
+    changed: impl FnOnce(&T) -> bool,
+) -> Option<T> {
     let configured_ids = |config: &Value| {
         let mut ids = config
             .get("accounts")
@@ -168,6 +176,9 @@ pub(super) fn replacing_account_credentials<T>(
             .collect::<Vec<_>>();
         let previous_ids = configured_ids(&config);
         let result = replace(&mut config);
+        if !changed(&result) {
+            return Some(result);
+        }
         let current_ids = configured_ids(&config);
         if let Ok(mut cancellations) = state.backend.accounts.quota_refresh_cancellations.lock() {
             for id in current_ids.iter().filter(|id| !previous_ids.contains(id)) {
@@ -203,19 +214,19 @@ pub(crate) struct AccountState {
 
 impl AccountState {
     pub(crate) fn refresh_errors(&self, config: &Value) -> Option<Map<String, Value>> {
-        let mut errors = self.quota_refresh_errors.lock().ok().map(|errors| {
-            errors
-                .iter()
-                .map(|(key, value)| (key.clone(), Value::String(value.clone())))
-                .collect::<Map<_, _>>()
-        })?;
+        let last_errors = self.quota_refresh_errors.lock().ok()?;
+        let mut errors = Map::new();
+        if let Some(error) = last_errors.get("@native") {
+            errors.insert("@native".into(), Value::String(error.clone()));
+        }
         for account in config["accounts"].as_array().expect("normalized accounts") {
-            if let Some(source) = account["_emp_shared_source"].as_str() {
-                let id = account["id"].as_str().expect("normalized account ID");
-                errors.remove(id);
-                if let Some(error) = errors.get(source).cloned() {
-                    errors.insert(id.to_owned(), error);
-                }
+            if account["auth_file"] == "" {
+                continue;
+            }
+            let id = account["id"].as_str().expect("normalized account ID");
+            let source = account["_emp_shared_source"].as_str().unwrap_or(id);
+            if let Some(error) = last_errors.get(source) {
+                errors.insert(id.to_owned(), Value::String(error.clone()));
             }
         }
         Some(errors)

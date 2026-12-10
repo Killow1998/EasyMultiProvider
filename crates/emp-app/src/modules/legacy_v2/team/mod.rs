@@ -171,7 +171,8 @@ impl TeamState {
                 json!({"joined":true,"base":session.base,"identity":identity})
             }
             None => {
-                json!({"joined":false,"recovery_required":store.recovery_required || !store.imported.is_empty()})
+                let recovery_required = store.recovery_required || !store.imported.is_empty();
+                emp_modules::team_host::signed_out_status(recovery_required, store.sign_in_required)
             }
         })
     }
@@ -189,18 +190,14 @@ impl TeamState {
     fn refresh_status(
         &self,
         (state, worker): (&ServerState, &V2Handle),
-        mut store: Store,
+        store: Store,
     ) -> Result<IdentityPlan> {
-        let session = store.session.as_mut().ok_or_else(Failure::signed_out)?;
-        let (identity, plan) = remote_identity((state, worker), session)?;
+        let mut session = store.session.clone().ok_or_else(Failure::signed_out)?;
+        let (identity, plan) = remote_identity((state, worker), &session)?;
         if session.identity != identity {
-            let membership_changed = session.identity["workspace"] != identity["workspace"]
-                || session.identity["member"] != identity["member"];
             session.identity = identity;
-            self.save_store(state, store)?;
-            if membership_changed {
-                after_commit(state, CommittedChange::Team).map_err(|_| Failure::unavailable())?;
-            }
+            self.profile
+                .apply_legacy(state, &store, session, Vec::new(), false)?;
         }
         Ok(plan)
     }
