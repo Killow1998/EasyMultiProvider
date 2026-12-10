@@ -152,6 +152,11 @@ For an API Provider, pull the upstream model list, choose the models you want, a
 For Mercury 3, choose **Inception / Mercury**, enter your Inception API key, then
 open **Model settings → Update model list** and select `mercury-3`.
 
+For a self-hosted Codex account pool, choose **Add service → API → OpenAI CPA**.
+Enter the CPA Base URL and service key, select **Responses** or **Chat Completions**,
+and update the model list. A compatible quota observer adds 5h/7d quota and trends
+for the pool and its accounts. [CPA observer contract](docs/usage-accounting.md#cpa-operator-integration)
+
 For Claude, open **Add service** and choose **Local subscription** or **CPA**
 in the **Claude Code** section. Both routes require the installed Claude Code CLI.
 

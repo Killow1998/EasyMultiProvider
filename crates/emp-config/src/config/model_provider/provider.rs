@@ -145,6 +145,18 @@ pub fn normalize_provider(raw: &Value) -> ConfigResult<Value> {
         "protocol_observation": protocol_observation,
         "capabilities": capabilities,
     });
+    if let Some(cpa) = raw.get("cpa") {
+        if cpa != "codex"
+            || execution_backend != "http"
+            || auth_mode != "api_key"
+            || !matches!(protocol.as_str(), "responses" | "chat_completions")
+        {
+            return Err(ConfigError::new(
+                "OpenAI CPA requires HTTP Bearer API Key authentication and Responses or Chat Completions",
+            ));
+        }
+        normalized["cpa"] = cpa.clone();
+    }
     if let Some(vertex) = vertex {
         let vertex = vertex
             .as_object()

@@ -53,9 +53,10 @@ Service rows show the 5h/7d remaining percentage and each window's nearest futur
 reset. Hover or focus the quota to see anonymous accounts, their 5h/7d quotas,
 resets and stale/disabled/unknown states.
 
-Each summary window uses the arithmetic mean of enabled, fresh, known account
-percentages; valid zero is included. Disabled, stale and missing values do not
-enter the mean or the nearest reset. No known values means unknown.
+Each summary window averages known percentages from enabled, fresh accounts.
+A known exhausted 7d window makes that account's contribution to the usable 5h
+pool zero, while its individual 5h observation stays unchanged. Disabled, stale
+and missing values do not enter the mean or the nearest reset.
 These subscription percentages are separate from token usage and money balances.
 
 Queries read the observer snapshot separately from inference and cache it for
@@ -67,15 +68,16 @@ An unsupported quota endpoint leaves the service's model connection unchanged.
 
 ### CPA operator integration
 
-In EMP, choose **Add service → Claude Code / CPA → CPA**, then enter the CPA Base
-URL and its service Key. The question mark beside Base URL links to this contract.
-The Key must authorize both model calls and quota reads. EMP uses no separate
-management Key or account-list endpoint.
+In EMP, choose **Add service → API → OpenAI CPA** for a Codex pool, or
+**Add service → Claude Code → CPA** for a Claude pool. Enter the CPA Base URL and
+its service key. For OpenAI CPA, choose the inference protocol the server exposes.
+Responses is the default. The question mark beside Base URL links to this contract.
+The service key authorizes both model calls and quota reads.
 
 The CPA service or its observer must expose `GET /v1/quota` and return HTTP 200
-with `Content-Type: application/json`. An API compatible with Anthropic Messages
-does not automatically include this quota endpoint; the operator implements it
-using its own account-quota observations.
+with `Content-Type: application/json`. This is an observer contract independent of
+the inference protocol. Publish only the anonymous account observations authorized
+for the calling service key.
 
 EMP strips one trailing `/v1` and appends `/v1/quota`, preserving any earlier path:
 
@@ -90,7 +92,8 @@ curl -H "Authorization: Bearer $CPA_API_KEY" \
   https://cpa.example.com/cpa/v1/quota
 ```
 
-Example snapshot; the operator supplies current observations and reset times:
+Example Claude CPA snapshot. Use `"provider": "codex"` with the same account and
+window fields for OpenAI CPA.
 
 ```json
 {
@@ -126,7 +129,7 @@ Example snapshot; the operator supplies current observations and reset times:
 
 | Field | Contract |
 |---|---|
-| `scope`, `provider` | Required strings, exactly `shared_pool` and `claude`. |
+| `scope`, `provider` | Required strings. Scope is `shared_pool`. Provider is `codex` for OpenAI CPA or `claude` for Claude CPA. |
 | `accounts` | Required array; return only accounts visible to the calling service Key. |
 | Account `id` | Required stable anonymous string; EMP uses it to join trend history. |
 | `enabled`, `stale` | Required booleans. Disabled or stale accounts do not enter the summary. |
@@ -136,23 +139,18 @@ Example snapshot; the operator supplies current observations and reset times:
 | `resets_at` | RFC 3339 timestamp with a timezone, or `null` if unknown. |
 | `checked_at`, `as_of` | Snapshot/account timestamps or `null`; both may be omitted. |
 
-The example displays 40% for 5h and 20% for 7d. A known exhausted 7d window makes
-that account's contribution to the usable 5h pool zero; the individual account's
-5h observation stays unchanged. EMP averages these known percentages from
-enabled, fresh accounts, rounds the displayed percentage upward, and uses
-the nearest future reset for each window. Raw trend samples retain fractional
-precision. The selected pool or account shows its 5h, 7d and 30d series together
-with fixed colors. Missing values stay unknown; do not substitute zero for failed reads.
-Return anonymous IDs and quota observations, without account credentials.
+The example displays 40% for 5h and 20% for 7d. EMP rounds the displayed
+percentage upward and retains fractional precision in trend samples. The
+selected pool or account shows both windows together.
 
 Serve a cached observer snapshot rather than querying every account during each
 EMP read. EMP reads at most 2 MiB and waits up to five seconds. Its background
 sampler refreshes every five minutes; manual refresh reads immediately. Trend
 queries use EMP's local fifteen-day history, so the CPA needs no history API.
-HTTP 404/405 hides the service's quota Refresh, Trend and both meters while
-retaining model calls; HTTP 401/403 means
-the service Key lacks access. After enabling the endpoint, use the global
-Refresh quota in EMP to read it immediately and restore those controls.
+HTTP 404/405 means the quota endpoint is unavailable; model calls remain
+available. OpenAI CPA displays this status in its service row. HTTP 401/403
+means the service key lacks quota access. After enabling the endpoint, use
+Refresh quota in EMP to load the meters and trend.
 
 ## Call outcomes and quota observations
 

@@ -14,9 +14,7 @@ function providerNameTaken(name) {
   return (getState().providers || []).some(provider => normalizedIdentity(provider.name || provider.id) === identity)
     || accounts.some(account => normalizedIdentity(account.name || account.id) === identity);
 }
-function defaultClaudeProviderIdentity(connection) {
-  const idBase = connection === 'local' ? 'claude' : 'claude-cpa';
-  const nameBase = connection === 'local' ? 'Claude Subscription' : 'Claude CPA';
+function defaultProviderIdentity(idBase, nameBase) {
   for (let suffix = 1; ; suffix++) {
     const id = suffix === 1 ? idBase : `${idBase}-${suffix}`;
     const name = suffix === 1 ? nameBase : `${nameBase} ${suffix}`;
@@ -52,39 +50,48 @@ async function refreshClaudeCliAvailability() {
 function apiKeyField(id, saved) {
   return `<label>${tr("common.api_key")}<input id="${id}" type="text" placeholder="${saved ? '******' : ''}" onfocus="this.placeholder=''" autocomplete="off" spellcheck="false" autocapitalize="off"></label>`;
 }
-function openClaudeCpaForm(existing = {}, serviceContext = null, navigation = {}) {
+function openCpaForm(family, existing = {}, serviceContext = null, navigation = {}) {
   serviceContext ||= existing.id ? {id:existing.id, kind:'provider', active:'edit'} : null;
   const editing = Boolean(existing.id);
-  const identity = editing ? {} : defaultClaudeProviderIdentity('cpa');
-  const config = draftFor(reopenProvider(existing, openClaudeCpaForm, serviceContext, navigation));
+  const codex = family === 'codex';
+  const identity = editing ? {} : defaultProviderIdentity(codex ? 'openai-cpa' : 'claude-cpa', codex ? 'OpenAI CPA' : 'Claude CPA');
+  const config = draftFor(reopenProvider(existing, openCpaForm.bind(null, family), serviceContext, navigation));
   const switchingFromLocal = existing.auth_mode === 'claude_login';
-  const switchButton = editing ? `<button type="button" class="secondary" data-ui-action="claude-change-connection" data-id="${esc(existing.id)}">${tr("services.change_connection_method")}</button>` : '';
-  const quotaHelp = `<button type="button" class="shadow-help" data-cpa-quota-help data-shadow-help="" data-shadow-help-template="cpa_quota_help" aria-label="${esc(tr('services.cpa_quota_integration'))}" aria-haspopup="dialog" aria-expanded="false" aria-controls="shadow_feedback">?</button><template id="cpa_quota_help"><div class="collaboration-comparison"><strong>${tr('services.cpa_quota_integration')}</strong>${tr('services.cpa_quota_api_help').split('\n\n').map(text=>`<p>${esc(text)}</p>`).join('')}<a href="https://github.com/Killow1998/EasyMultiProvider/blob/main/docs/usage-accounting.md#cpa-operator-integration" target="_blank" rel="noopener">${tr('services.cpa_quota_api_docs')}</a></div></template>`;
-  const body = `<p class="muted">${tr("services.connect_cpa_models_through_local_claude_code")}</p><div class="grid"><div><label>${tr("services.name")}<input id="modal_cpa_name" value="${esc(existing.name || identity.name)}" placeholder="${tr("services.leave_blank_to_use_the_default_name")}"></label></div><div class="wide"><label>CPA Base URL ${quotaHelp}<input id="modal_cpa_base" type="url" value="${esc(existing.base_url || '')}" placeholder="https://cpa.example.com" required></label></div><div class="wide">${apiKeyField('modal_cpa_key', existing.api_key_set)}</div><div class="wide"><p id="modal_claude_cli_status" class="muted" role="status" aria-live="polite">${tr("services.checking_claude_code_cli")}</p>${switchButton}</div></div>`;
-  openModal(editing ? tr("services.edit_claude_cpa") : tr("services.add_claude_cpa"), body, tr("services.save_service"), async () => {
+  const switchButton = editing && !codex ? `<button type="button" class="secondary" data-ui-action="claude-change-connection" data-id="${esc(existing.id)}">${tr("services.change_connection_method")}</button>` : '';
+  const quotaHelp = `<button type="button" class="shadow-help" data-cpa-quota-help data-shadow-help="" data-shadow-help-template="cpa_quota_help" aria-label="${esc(tr('services.cpa_quota_integration'))}" aria-haspopup="dialog" aria-expanded="false" aria-controls="shadow_feedback">?</button><template id="cpa_quota_help"><div class="collaboration-comparison"><strong>${tr('services.cpa_quota_integration')}</strong>${tr('services.cpa_quota_api_help', {family}).split('\n\n').map(text=>`<p>${esc(text)}</p>`).join('')}<a href="https://github.com/Killow1998/EasyMultiProvider/blob/main/docs/usage-accounting.md#cpa-operator-integration" target="_blank" rel="noopener">${tr('services.cpa_quota_api_docs')}</a></div></template>`;
+  const connectionSettings = codex
+    ? `<div><label>${tr("reports.protocol")}<select id="modal_cpa_protocol"><option value="responses">Responses</option><option value="chat_completions" ${existing.protocol === 'chat_completions' ? 'selected' : ''}>Chat Completions</option></select></label></div>`
+    : `<div class="wide"><p id="modal_claude_cli_status" class="muted" role="status" aria-live="polite">${tr("services.checking_claude_code_cli")}</p>${switchButton}</div>`;
+  const body = `<p class="muted">${tr(codex ? "services.connect_openai_cpa" : "services.connect_cpa_models_through_local_claude_code")}</p><div class="grid"><div><label>${tr("services.name")}<input id="modal_cpa_name" value="${esc(existing.name || identity.name || '')}" placeholder="${tr("services.leave_blank_to_use_the_default_name")}"></label></div><div class="wide"><label>CPA Base URL ${quotaHelp}<input id="modal_cpa_base" type="url" value="${esc(existing.base_url || '')}" placeholder="https://cpa.example.com/v1" required></label></div><div class="wide">${apiKeyField('modal_cpa_key', existing.api_key_set)}</div>${connectionSettings}</div>`;
+  const title = codex
+    ? tr(editing ? "services.edit_openai_cpa" : "services.add_openai_cpa")
+    : tr(editing ? "services.edit_claude_cpa" : "services.add_claude_cpa");
+  openModal(title, body, tr("services.save_service"), async () => {
     const id = existing.id || identity.id;
     const baseUrl = $('modal_cpa_base').value.trim();
     const apiKey = $('modal_cpa_key').value.trim();
     if (!id || !baseUrl) throw new Error(tr("services.cpa_base_url_is_required"));
     if (!editing && providerIdentityTaken(id)) throw new Error(tr("services.service_reference_conflict_reopen_this_dialog"));
     if (!apiKey && !existing.api_key_set) throw new Error(tr("services.enter_the_cpa_api_key"));
+    const protocol = codex ? $('modal_cpa_protocol').value : existing.protocol || 'anthropic_messages';
     await saveAndClose(config, {
       id,
       name:$('modal_cpa_name').value.trim() || existing.name || identity.name,
       base_url:baseUrl,
-      protocol:editing && !switchingFromLocal ? existing.protocol : existing.protocol || 'anthropic_messages',
-      auth_mode:editing && !switchingFromLocal ? existing.auth_mode : 'api_key',
-      execution_backend:'claude_cli',
-      api_key:apiKey
+      protocol,
+      auth_mode:!codex && editing && !switchingFromLocal ? existing.auth_mode : 'api_key',
+      execution_backend:codex ? 'http' : 'claude_cli',
+      api_key:apiKey,
+      ...(codex ? {cpa:family} : {})
     }, navigation.done);
   }, serviceContext, navigation);
-  void refreshClaudeCliAvailability();
+  if (!codex) void refreshClaudeCliAvailability();
 }
 function openLocalClaudeSubscriptionForm(existing = {}, serviceContext = null, navigation = {}) {
   serviceContext ||= existing.id ? {id:existing.id, kind:'provider', active:'edit'} : null;
   const editing = Boolean(existing.id);
   const config = draftFor(reopenProvider(existing, openLocalClaudeSubscriptionForm, serviceContext, navigation));
-  const identity = editing ? {} : defaultClaudeProviderIdentity('local');
+  const identity = editing ? {} : defaultProviderIdentity('claude', 'Claude Subscription');
   const protocol = ['auto', 'anthropic_messages'].includes(existing.protocol) ? existing.protocol : 'anthropic_messages';
   const switchButton = editing ? `<button type="button" class="secondary" data-ui-action="claude-change-connection" data-id="${esc(existing.id)}">${tr("services.change_connection_method")}</button>` : '';
   const body = `<p class="muted">${tr("services.connect_your_local_claude_code_subscription")}</p><p class="muted">${tr("services.update_the_list_and_select_models_in_model_settings")}</p><div class="grid"><div><label>${tr("services.name")}<input id="modal_local_claude_name" value="${esc(existing.name || identity.name)}" placeholder="${tr("services.leave_blank_to_use_the_default_name")}"></label></div><div class="wide"><p id="modal_claude_cli_status" class="muted" role="status" aria-live="polite">${tr("services.checking_claude_code_cli")}</p>${switchButton}</div></div>`;
@@ -108,7 +115,7 @@ function openLocalClaudeSubscriptionForm(existing = {}, serviceContext = null, n
 function editClaudeProvider(provider, serviceContext = null, navigation = {}) {
   return provider.auth_mode === 'claude_login'
     ? openLocalClaudeSubscriptionForm(provider, serviceContext, navigation)
-    : openClaudeCpaForm(provider, serviceContext, navigation);
+    : openCpaForm('claude', provider, serviceContext, navigation);
 }
 function chooseOfficialProvider(key, serviceContext = null, navigation = {}) {
   const preset = presets[key]; const existing = (getState().providers || []).find(p => p.id === preset.id);
@@ -204,6 +211,7 @@ function editProvider(id, navigation = {}) {
   const provider = (getState().providers || []).find(p => p.id === id); if (!provider) return false;
   const context = {id, kind:'provider', active:'edit'};
   if (provider.vertex) openVertexProvider(provider, context, navigation);
+  else if (provider.cpa === 'codex') openCpaForm('codex', provider, context, navigation);
   else if (provider.execution_backend === 'claude_cli') editClaudeProvider(provider, context, navigation);
   else openCustomProviderForm(provider, context, navigation);
   return true;
@@ -239,5 +247,5 @@ async function removeProvider(id, config) {
 }
 
 
-return {openClaudeConnectionChooser,openClaudeCpaForm,openLocalClaudeSubscriptionForm,chooseOfficialProvider,openVertexProvider,openCustomProviderForm,editProvider,removeProvider};
+return {openClaudeConnectionChooser,openCpaForm,openLocalClaudeSubscriptionForm,chooseOfficialProvider,openVertexProvider,openCustomProviderForm,editProvider,removeProvider};
 }

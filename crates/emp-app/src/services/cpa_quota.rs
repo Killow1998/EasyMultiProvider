@@ -55,18 +55,28 @@ struct Observation {
 #[derive(Default)]
 pub(crate) struct PoolQuotas(Mutex<BTreeMap<String, Observation>>);
 
-fn supported(provider: &Value) -> bool {
-    provider["execution_backend"] == "claude_cli" && provider["auth_mode"] != "claude_login"
+fn pool_provider(provider: &Value) -> Option<&'static str> {
+    if provider["cpa"] == "codex" {
+        Some("codex")
+    } else if provider["execution_backend"] == "claude_cli"
+        && provider["auth_mode"] != "claude_login"
+    {
+        Some("claude")
+    } else {
+        None
+    }
 }
 
-fn identity(provider: &Value, key: &str) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(
-            serde_json::to_vec(&(&provider["id"], &provider["base_url"], key,))
-                .expect("CPA quota identity")
-        )
-    )
+fn identity(provider: &Value, key: &str, family: &str) -> String {
+    let mut hash = Sha256::new();
+    if family == "codex" {
+        hash.update(b"codex:");
+    }
+    hash.update(
+        serde_json::to_vec(&(&provider["id"], &provider["base_url"], key))
+            .expect("CPA quota identity"),
+    );
+    format!("{:x}", hash.finalize())
 }
 
 pub(crate) fn snapshot(state: &ServerState, config: &Value) -> Value {
@@ -77,18 +87,23 @@ pub(crate) fn snapshot(state: &ServerState, config: &Value) -> Value {
         .lock()
         .expect("CPA quota cache");
     Value::Object(config["providers"].as_array().expect("normalized providers").iter()
-        .filter(|provider| supported(provider))
-        .map(|provider| {
+        .filter_map(|provider| {
+            let family = pool_provider(provider)?;
             let key = provider_api_key(provider, &state.backend.configuration.vault);
-            let identity = identity(provider, &key);
-            (provider["id"].as_str().expect("provider ID").into(), json!({
+            let identity = identity(provider, &key, family);
+            Some((provider["id"].as_str().expect("provider ID").into(), json!({
                 "identity":identity,"refreshable":provider["enabled"] != false && !key.is_empty(),
                 "observation":cache.get(&identity),
-            }))
+            })))
         }).collect())
 }
 
-async fn query(client: &HttpClient, base: &str, key: &str) -> Result<Quota, &'static str> {
+async fn query(
+    client: &HttpClient,
+    base: &str,
+    key: &str,
+    family: &'static str,
+) -> Result<Quota, &'static str> {
     let base = base.trim_end_matches('/');
     let base = base.strip_suffix("/v1").unwrap_or(base);
     let url = Url::parse(&format!("{base}/v1/quota")).map_err(|_| "cpa_quota_invalid_response")?;
@@ -118,7 +133,7 @@ async fn query(client: &HttpClient, base: &str, key: &str) -> Result<Quota, &'st
         .map_err(|_| "cpa_quota_connection_failed")?;
     let mut reply: Reply =
         serde_json::from_slice(&bytes).map_err(|_| "cpa_quota_invalid_response")?;
-    if reply.scope != "shared_pool" || reply.provider != "claude" {
+    if reply.scope != "shared_pool" || reply.provider != family {
         return Err("cpa_quota_invalid_response");
     }
     for window in reply
@@ -185,7 +200,7 @@ async fn query(client: &HttpClient, base: &str, key: &str) -> Result<Quota, &'st
     Ok(Quota {
         checked_at: reply.checked_at,
         accounts: reply.accounts,
-        rate_limits_by_limit_id: BTreeMap::from([("claude", Value::Object(limits))]),
+        rate_limits_by_limit_id: BTreeMap::from([(family, Value::Object(limits))]),
     })
 }
 
@@ -193,12 +208,11 @@ pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Valu
     let provider = state.backend.configuration.read().ok()?["providers"]
         .as_array()?
         .iter()
-        .find(|provider| {
-            provider["id"] == id && provider["enabled"] != false && supported(provider)
-        })?
+        .find(|provider| provider["id"] == id && provider["enabled"] != false)?
         .clone();
+    let family = pool_provider(&provider)?;
     let key = provider_api_key(&provider, &state.backend.configuration.vault);
-    let identity = identity(&provider, &key);
+    let identity = identity(&provider, &key, family);
     let now = crate::util::system_now();
     if !force
         && let Some(cached) = state
@@ -222,6 +236,7 @@ pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Valu
                     &state.backend.transport.client,
                     provider["base_url"].as_str().expect("provider URL"),
                     &key,
+                    family,
                 ),
             )
             .await
@@ -262,7 +277,7 @@ pub(crate) fn sample_due(state: &ServerState) {
             .as_array()
             .expect("normalized providers")
             .iter()
-            .filter(|provider| provider["enabled"] != false && supported(provider))
+            .filter(|provider| provider["enabled"] != false && pool_provider(provider).is_some())
             .map(|provider| provider["id"].as_str().expect("provider ID").to_owned())
             .collect(),
         Err(_) => return,
@@ -289,10 +304,11 @@ pub(crate) fn history(
         .as_array()
         .expect("normalized providers")
         .iter()
-        .find(|provider| provider["id"] == id && supported(provider))?
+        .find(|provider| provider["id"] == id)?
         .clone();
+    let family = pool_provider(&provider)?;
     let key = provider_api_key(&provider, &state.backend.configuration.vault);
-    let identity = identity(&provider, &key);
+    let identity = identity(&provider, &key, family);
     let mut result = history::query(&state.backend.quota, &identity, start, end);
     if let Ok(payload) = &mut result {
         let cache = state
@@ -313,6 +329,7 @@ pub(crate) fn history(
             })
             .unwrap_or_default();
         payload["account_ids"] = json!(accounts);
+        payload["pool_limit_id"] = json!(family);
     }
     Some(result)
 }

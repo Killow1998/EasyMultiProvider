@@ -5,16 +5,13 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
   let detailsController = null, detailsDraft;
   function stop() { detailsController?.abort(); detailsController = null; detailsDraft = undefined; }
   function providerBrand(provider) {
+    if (provider.cpa === 'codex') return 'openai';
     if (provider.execution_backend === 'claude_cli') return 'claudecode';
     if (provider.vertex) return 'gemini';
     try {
       const origin = new URL(provider.base_url).origin;
       return Object.entries(presets).find(([key, preset]) => key !== 'chatgpt' && new URL(preset.base_url).origin === origin)?.[0] || 'custom';
     } catch (_) { return 'custom'; }
-  }
-  function providerType(provider) {
-    if (provider.execution_backend !== 'claude_cli') return 'API';
-    return provider.auth_mode === 'claude_login' ? 'Native' : 'CPA';
   }
   function action(name, id, label, glyph, disabled = false, extra = '') {
     const description = label ? `aria-label="${esc(label)}" title="${esc(label)}"` : '';
@@ -44,24 +41,30 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
   }
   function providerRow(provider, models) {
     const local = provider.execution_backend === 'claude_cli' && provider.auth_mode === 'claude_login';
-    const cpa = provider.execution_backend === 'claude_cli' && !local;
+    const openaiCpa = provider.cpa === 'codex';
+    const cpa = openaiCpa || provider.execution_backend === 'claude_cli' && !local;
+    const type = local ? 'Native' : cpa ? 'CPA' : 'API';
     const label = provider.name || provider.id;
     const brand = providerBrand(provider);
     const defaults = [provider.id, brand, presets[brand]?.name, ...(local ? ['Claude Code','Claude Subscription'] : cpa ? ['CPA','Claude CPA','Claude Code CPA'] : [])];
-    const alias = brand === 'custom' || !defaults.some(name => name && name.toLowerCase() === label.toLowerCase()) ? label : '';
-    const summary = `<button type="button" class="account-summary service-summary" data-ui-action="provider-details" data-id="${esc(provider.id)}" aria-haspopup="dialog" aria-label="${esc(label + ' · ' + providerType(provider) + ' · Model: ' + models.length)}" title="${esc(label)}">${alias ? `<span class="account-segment account-name"><span>${esc(alias)}</span></span>` : ''}<span class="account-segment ${alias ? 'service-type' : 'account-name'}">${providerType(provider)}</span><span class="account-segment service-model-count">Model: ${models.length}</span>${balances.segment(provider.id)}</button>`;
+    const alias = openaiCpa || brand === 'custom' || !defaults.some(name => name && name.toLowerCase() === label.toLowerCase()) ? label : '';
+    const summary = `<button type="button" class="account-summary service-summary" data-ui-action="provider-details" data-id="${esc(provider.id)}" aria-haspopup="dialog" aria-label="${esc(label + ' · ' + type + ' · Model: ' + models.length)}" title="${esc(label)}">${alias ? `<span class="account-segment account-name"><span>${esc(alias)}</span></span>` : ''}<span class="account-segment ${alias ? 'service-type' : 'account-name'}">${type}</span><span class="account-segment service-model-count">Model: ${models.length}</span>${balances.segment(provider.id)}</button>`;
     const modelActions = action('provider-model-settings', provider.id, tr("models.manage_models"), 'settings');
+    const canRefreshPool = poolQuotas.canRefresh(provider.id);
+    const canViewPoolHistory = canRefreshPool && poolQuotas.canViewHistory(provider.id);
     const actions = local ? action('provider-quota-refresh', provider.id, refreshing.has(provider.id) ? tr("services.refreshing") : tr("refresh"), 'refresh', refreshing.has(provider.id))
       + action('provider-quota-history', provider.id, tr("services.trend"), 'chart')
       + modelActions
-      : (poolQuotas.canRefresh(provider.id) && poolQuotas.canViewHistory(provider.id)?action('provider-quota-refresh',provider.id,tr('refresh'),'refresh',poolQuotas.busy.has(provider.id))
-        + action('provider-quota-history',provider.id,tr('services.trend'),'chart'):'')
+      : ((canViewPoolHistory || openaiCpa && canRefreshPool)
+          ? action('provider-quota-refresh',provider.id,tr('refresh'),'refresh',poolQuotas.busy.has(provider.id)) : '')
+        + (canViewPoolHistory
+          ? action('provider-quota-history',provider.id,tr('services.trend'),'chart') : '')
         + (balances.canRefresh(provider.id)?action('provider-balance-refresh',provider.id,tr('services.refresh_balance'),'refresh',balances.busy.has(provider.id)):'') + modelActions;
     return `<article class="entity-card service-card" data-service="provider:${esc(provider.id)}">
       <div class="service-main">${serviceIcon('provider', provider.id, label, brand, cpa, errors.has(provider.id) ? {title:tr("services.quota_refresh_failed"),message:errors.get(provider.id)} : null)}<div class="service-identity">${summary}</div></div>
       <div class="service-actions">${actions}</div>
       ${local ? `<div class="service-quota" title="${esc(getState().claude_quota?.observed_at ? tr("services.updated") + new Date(getState().claude_quota.observed_at * 1000).toLocaleString() : tr("services.quota_updates_after_model_use"))}">${quotaMeters({quota:getState().claude_quota, quota_pending:true}, refreshing.has(provider.id))}</div>` : ''}
-      ${poolQuotas.markup(provider.id)}
+      ${poolQuotas.markup(provider.id, {showUnsupported:openaiCpa})}
     </article>`;
   }
   function mount(context) {

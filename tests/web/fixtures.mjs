@@ -41,6 +41,7 @@ async function fakeUpstream() {
     requests,
     models: ['fixture-model', 'spare-model'],
     modelArchitecture: undefined,
+    poolQuota: undefined,
     rejectResponses: false,
     omitUsage: false,
     gate(method, path) {
@@ -76,6 +77,8 @@ async function fakeUpstream() {
     if (request.method === 'GET' && path.endsWith('/models')) {
       result = { object: 'list', data: upstream.models.map(id => ({ id, object: 'model', owned_by: 'fixture',
         architecture: upstream.modelArchitecture })) };
+    } else if (request.method === 'GET' && path === '/v1/quota' && upstream.poolQuota) {
+      result = upstream.poolQuota;
     } else if (request.method === 'POST' && (path.endsWith('/responses') || path.endsWith('/decisions'))) {
       if (upstream.rejectResponses) {
         status = 401;

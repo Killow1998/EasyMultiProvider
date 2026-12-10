@@ -210,3 +210,89 @@ test.describe('U01 订阅导入与偏好', () => {
     });
   }
 });
+
+test('SYNC16c OpenAI CPA routes model calls without a quota endpoint', async ({ page, emp, upstream }) => {
+  upstream.models = ['fixture-model'];
+  await emp.login(page);
+  await page.getByRole('button', { name: 'Add service', exact: true }).click();
+  await dialog(page).getByRole('button', { name: /^OpenAI CPA/ }).click();
+  await dialog(page).locator('#modal_cpa_base').fill(upstream.url + '/v1');
+  await dialog(page).locator('#modal_cpa_key').fill('fixture-upstream-key');
+  await dialog(page).getByRole('button', { name: 'Save service', exact: true }).click();
+  await expect(dialog(page)).toBeHidden();
+
+  const provider = (await emp.config()).providers.find(provider => provider.name === 'OpenAI CPA');
+  expect(provider).toMatchObject({ cpa:'codex', protocol:'responses', auth_mode:'api_key', execution_backend:'http' });
+  const quota = await emp.json('/api/providers/' + provider.id + '/quota', {force:true});
+  expect(quota.observation.error_code).toBe('cpa_quota_unsupported');
+  const card = serviceCard(page, 'OpenAI CPA');
+  await expect(card.getByRole('button', { name:'Trend', exact:true })).toHaveCount(0);
+  await card.getByRole('button', { name:'Manage models', exact:true }).click();
+  await dialog(page).getByRole('button', { name:'Update model list', exact:true }).click();
+  await dialog(page).getByRole('button', { name:'Show model', exact:true }).click();
+  const pending = page.waitForResponse(response => new URL(response.url()).pathname === '/v1/responses');
+  await dialog(page).getByRole('button', { name:'Test model', exact:true }).click();
+  const response = await pending;
+  expect(response.status()).toBe(200);
+  expect(await response.json()).toMatchObject({status:'completed'});
+  expect(upstream.requests).toContainEqual(expect.objectContaining({
+    method:'POST',path:'/v1/responses',authorization:'Bearer fixture-upstream-key',model:'fixture-model',
+  }));
+});
+
+test('SYNC16c CPA quota and history stay separate when the same connection changes family', async ({ page, emp, upstream }) => {
+  const legacyProvider = {
+    id:'same-cpa', name:'Fixture CPA', base_url:upstream.url+'/v1',
+    execution_backend:'claude_cli', protocol:'anthropic_messages', auth_mode:'api_key', api_key:'fixture-upstream-key',
+  };
+  const codexProvider = {...legacyProvider, execution_backend:'http', protocol:'responses', cpa:'codex'};
+  await emp.login(page);
+  const saveProvider = async provider => {
+    const config = await emp.config();
+    await emp.json('/api/config', {...config,providers:[provider]});
+  };
+  const quotaPath = '/api/providers/same-cpa/quota';
+  const historyPath = '/api/providers/same-cpa/quota-history?end=' + (Math.floor(Date.now()/1000) + 60);
+  const resets = new Date(Date.now() + 3600_000).toISOString();
+  const quotaReply = (family, account, remaining) => ({
+    provider:family,scope:'shared_pool',accounts:[{id:account,enabled:true,stale:false,status:'ok',
+      windows:{five_hour:{remaining_percent:remaining,resets_at:resets}}}],
+  });
+
+  upstream.poolQuota = quotaReply('claude','claude-fixture',70);
+  await saveProvider(legacyProvider);
+  const claude = await emp.json(quotaPath, {force:true});
+  expect(claude.observation.quota.rate_limits_by_limit_id.claude.primary).toMatchObject({
+    used_percent:30, resets_at:Math.floor(Date.parse(resets)/1000),
+  });
+
+  await saveProvider(codexProvider);
+  expect((await emp.json(historyPath)).series).toEqual([]);
+  upstream.poolQuota = quotaReply('codex','codex-fixture',40);
+  const codex = await emp.json(quotaPath, {force:true});
+  expect(codex.identity).not.toBe(claude.identity);
+  expect(codex.observation.quota.rate_limits_by_limit_id.codex.primary).toMatchObject({
+    used_percent:60, resets_at:Math.floor(Date.parse(resets)/1000),
+  });
+  const codexHistory = await emp.json(historyPath);
+  expect(codexHistory).toMatchObject({pool_limit_id:'codex', account_ids:['codex-fixture']});
+  expect(codexHistory.series.map(series => series.limit_id).sort()).toEqual(['account:codex-fixture','codex']);
+  for (const series of codexHistory.series) {
+    expect(series.points.at(-1)).toMatchObject({remaining_percent:40});
+  }
+
+  await page.reload();
+  await serviceCard(page, 'Fixture CPA').getByRole('button', {name:'Trend',exact:true}).click();
+  const pool = dialog(page).getByRole('combobox', {name:'Account',exact:true});
+  await expect(pool).toHaveValue('codex');
+  await pool.selectOption('account:codex-fixture');
+  await expect(dialog(page).locator('#quota_history_legend')).toContainText('40%');
+
+  await saveProvider(legacyProvider);
+  const claudeHistory = await emp.json(historyPath);
+  expect(claudeHistory).toMatchObject({pool_limit_id:'claude', account_ids:['claude-fixture']});
+  expect(claudeHistory.series.map(series => series.limit_id).sort()).toEqual(['account:claude-fixture','claude']);
+  for (const series of claudeHistory.series) {
+    expect(series.points.at(-1)).toMatchObject({remaining_percent:70});
+  }
+});
