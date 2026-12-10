@@ -125,7 +125,7 @@ def https_workspace(stack, root, upstream_port):
 
 
 class Emp:
-    def __init__(self, stack, binary, root, config, release, ca=None):
+    def __init__(self, stack, binary, root, config, release, ca=None, *, guide_source=None):
         self.stack, self.binary, self.root = stack, binary, root
         root.mkdir()
         self.config = root / 'config.json'
@@ -148,6 +148,8 @@ class Emp:
                     'EMP_UPDATE_TEST_API_URL': release + '/releases?per_page=100'}
         if ca:
             self.env['SSL_CERT_FILE'] = str(ca)
+        if guide_source:
+            self.env['EMP_GUIDE_TEST_SOURCE'] = guide_source
         if os.environ.get('EMP_E2E_DESKTOP_NOTICE_LOG'):
             self.env['DBUS_SESSION_BUS_ADDRESS'] = os.environ['DBUS_SESSION_BUS_ADDRESS']
         self.restarts = 0
@@ -593,11 +595,13 @@ def verify_local_key_upload(stack, emppy, root, vps, workspace, release, mock, c
     assert member.team('sync')['synced'] == 1
     shared_id = 'team-'+published['id']
     records = {row['id']:row for row in member.api('/api/accounts')['accounts']}
-    assert records[shared_id]['team_shared'] and records[shared_id]['duplicate_of']=='existing-owner'
-    assert records['existing-owner']['name']=='owner' and not records['existing-owner']['duplicate']
+    assert list(records) == ['existing-owner'] and records['existing-owner']['name'] == 'owner'
+    assert not records['existing-owner'].get('team_shared'), 'An equally fresh personal login stays personal'
 
     owner.auth.write_text(json.dumps({'auth_mode':'apikey','OPENAI_API_KEY':LOCAL_KEY}))
     assert owner.team('sync')['synced'] == 1
+    old_shared_path = Path(next(row['auth_file'] for row in json.loads(owner.config.read_text())['accounts']
+                               if row['id'] == shared_id))
     local_id = 'remembered-subscription'
     metadata = {'id':local_id,'prefix':local_id,'name':'Kept subscription',
         'hidden_models':['model-to-hide'], 'model_context_windows':{'gpt-6.1-sol':192000}}
@@ -635,7 +639,8 @@ def verify_local_key_upload(stack, emppy, root, vps, workspace, release, mock, c
 
     assert owner.team('sync')['synced'] == 1
     owner.api('/api/accounts/'+local_id+'/models/refresh',{})
-    owner.api('/api/accounts/team-'+published['id']+'/models/refresh',{})
+    assert not old_shared_path.exists(), 'Removed legacy row left a second credential on disk'
+    assert [row['id'] for row in json.loads(owner.config.read_text())['accounts']] == [local_id]
     def picker():
         return owner.api('/v1/models?client_version=0.169.0')['models']
     model = 'Kept subscription/gpt-6.1-sol'
@@ -650,11 +655,15 @@ def verify_local_key_upload(stack, emppy, root, vps, workspace, release, mock, c
     for private, expected in [(original, newer), (latest, latest)]:
         owner.api('/api/accounts/import', {**metadata,'auth_json':private})
         before = private_path.read_bytes()
+        owner.team('sync')
+        current = private_path.read_bytes()
         for _ in range(10):
             assert owner.team('sync') == {'synced':0,'unchanged':1,'skipped_native':0}
+        assert (current == before) == (private == expected)
+        assert private_path.read_bytes() == current and not old_shared_path.exists()
         accounts = owner.api('/api/accounts')['accounts']
         assert [(row['id'], row['name']) for row in accounts if not row['duplicate']] == [(local_id, metadata['name'])]
-        assert len(accounts) == 2 and private_path.read_bytes() == before
+        assert len(accounts) == 1 and len(json.loads(owner.config.read_text())['accounts']) == 1
         assert wait_for(own_model)['context_window']==192000
         websocket_request(owner.base, auth_header, {'model':model,'input':'Use the freshest authorized login '*6})
         headers = {key.lower():value for key,value in upstream.requests[-1]['headers'].items()}
@@ -664,7 +673,7 @@ def verify_local_key_upload(stack, emppy, root, vps, workspace, release, mock, c
     expired_private = private_path.read_bytes()
     assert owner.team('publish', expected=409)['error']['code']=='workspace_subscription_sign_in_required'
     owner.team('sync')
-    assert private_path.read_bytes() == expired_private
+    assert private_path.read_bytes() != expired_private
     assert owner.auth.read_bytes() == local_key
     assert wait_for(own_model)['context_window']==192000
     websocket_request(owner.base, auth_header,
@@ -705,9 +714,103 @@ def verify_local_key_upload(stack, emppy, root, vps, workspace, release, mock, c
     assert owner.team('publish_source')=={}
     assert owner.team('publish',{'account_id':local_id},409)['error']['code']=='workspace_subscription_sign_in_required'
     assert owner.team('shared_services')['services'][0]['version']==2
+    member_file = Path(json.loads(member.config.read_text())['accounts'][0]['auth_file'])
+    assert member_file.is_file()
+    member.team('logout')
+    rows = json.loads(member.config.read_text())['accounts']
+    assert [(r['id'],r['name'],r['auth_file']) for r in rows] == [('existing-owner','owner','')]
+    assert not member_file.exists()
+    member.api('/api/accounts/import', {'name':'owner','auth_json':original})
+    assert member_file.is_file() and len(json.loads(member.config.read_text())['accounts']) == 1
+    assert any(row['owner_local_id']=='existing-owner' for row in
+               member.api('/api/usage?lifetime=true&account=existing-owner')['groups'])
     owner.auth.write_text(json.dumps(login_auth('different',expiry)))
     changed = owner.team('publish')
     assert changed == {'id':published['id'],'version':3,'review_required':True}, changed
+
+    owner.team('review_service', {'id':changed['id'],'version':3,'shared':True})
+    vps.auth.write_text(json.dumps(login_auth('different', expiry+900)))
+    other_share = vps.team('publish')
+    vps.team('review_service', {'id':other_share['id'],'version':other_share['version'],'shared':True})
+    reader = Emp(stack, emppy, root/'multi-publisher-reader', {'codex_base_url':mock}, release_url, ca)
+    reader.install('team')
+    reader.login(workspace, 'reader')
+    assert reader.team('sync')['synced'] == 1
+    assert reader.team('sync')['synced'] == 0
+    rows = json.loads(reader.config.read_text())['accounts']
+    assert [r['id'] for r in rows] == ['team-'+other_share['id']]
+    sole_file = Path(rows[0]['auth_file'])
+    assert list(sole_file.parent.parent.glob('*/'+sole_file.name)) == [sole_file]
+
+
+def verify_auto_review_offline(stack, emppy, root, vps, vps_proc, workspace, release_url, mock, ca, upstream):
+    catalog = root/'review-models.json'
+    catalog.write_text(json.dumps({'models':[
+        {'slug':slug, 'visibility':'list', 'supported_in_api':True, 'context_window':128000}
+        for slug in ('codex-auto-review', 'gpt-6.2-sol')
+    ]}))
+    owner = Emp(stack, emppy, root/'review-emp', {
+        'codex_base_url':mock, 'native_catalog_path':str(catalog),
+    }, release_url, ca)
+    expiry = int(time.time()) + 3600
+    shared_token = subscription_token('shared-review', 'pro', expiry)
+    personal_token = subscription_token('personal-review', 'pro', expiry)
+    owner.auth.write_text(json.dumps({'auth_mode':'chatgpt', 'tokens':{
+        'account_id':'shared-review', 'access_token':shared_token,
+        'id_token':shared_token, 'refresh_token':'synthetic-refresh-token',
+    }}))
+    vps.team('members', {'name':'reviewer', 'role':'team_admin', 'password':PASSWORD,
+                         'publish':True, 'sync':True})
+    owner.install('team')
+    owner.login(workspace, 'reviewer')
+    published = owner.team('publish')
+    vps.team('review_service', {**published, 'shared':True})
+    owner.team('status')
+    personal = owner.api('/api/accounts/import', {'id':'personal-review', 'prefix':'personal-review',
+        'name':'personal-review', 'auth_json':{'auth_mode':'chatgpt', 'tokens':{
+            'account_id':'personal-review', 'access_token':personal_token,
+            'id_token':personal_token, 'refresh_token':'synthetic-refresh-token',
+        }}})['account']
+
+    local = {'Authorization':'Bearer '+shared_token, 'chatgpt-account-id':'shared-review'}
+    review = {'model':'codex-auto-review', 'input':'Synthetic auto review'}
+    endpoint = owner.base+'/v1/responses'
+
+    def complete(body):
+        with contextlib.closing(HTTPConnection('127.0.0.1', urlsplit(owner.base).port, timeout=15)) as connection:
+            connection.request('POST', '/v1/responses', json.dumps({**body, 'stream':True}),
+                               {'Content-Type':'application/json', **local})
+            reply = connection.getresponse()
+            events = reply.read()
+            assert reply.status == 200 and b'response.completed' in events and b'FIXTURE_COMPLETE' in events, (
+                reply.status, events,
+            )
+
+    def assert_review(token):
+        before = len(upstream.requests)
+        complete(review)
+        assert len(upstream.requests) == before+1
+        sent = upstream.requests[-1]
+        assert sent['body']['model'] == 'codex-auto-review'
+        assert {key.lower():value for key, value in sent['headers'].items()}['authorization'] == 'Bearer '+token
+
+    assert_review(shared_token)
+    stop(vps_proc)
+    before = len(upstream.requests)
+    status, denied = request(endpoint, {'model':'gpt-6.2-sol', 'input':'Protected team request'}, local)
+    assert status == 503 and denied['error']['code'] == 'workspace_budget_unavailable', (status, denied)
+    assert len(upstream.requests) == before
+    complete({
+        'model':personal['prefix']+'/gpt-6.2-sol', 'input':'Personal parent turn',
+    })
+    assert_review(personal_token)
+    before = len(upstream.requests)
+    config = owner.api('/api/config')
+    config['auto_review_fallback'] = False
+    owner.api('/api/config', config)
+    status, denied = request(endpoint, review, local)
+    assert status == 503 and denied['error']['code'] == 'workspace_budget_unavailable', (status, denied)
+    assert len(upstream.requests) == before
 
 
 def verify_team_usage(stack, emppy, root, vps, workspace, release, mock, ca, upstream, output, browser_enabled):
@@ -820,7 +923,8 @@ def verify_team_usage(stack, emppy, root, vps, workspace, release, mock, ca, ups
     member.api('/api/config',member.api('/api/config'))
     persisted = next(row for row in json.loads(member.config.read_text())['accounts']
                      if row['id'] == account['id'])
-    assert persisted['credential_status'] == 'invalid'
+    assert persisted['credential_status'] != 'invalid' and persisted['workspace_shared']
+    assert len(json.loads(member.config.read_text())['accounts']) == 1
     shared_auth = auth(expiry+180)
     admin.auth.write_text(json.dumps(shared_auth))
     published = admin.team('publish')
@@ -922,7 +1026,7 @@ def verify_team_usage(stack, emppy, root, vps, workspace, release, mock, ca, ups
     assert upstream.requests[-1]['body']['model'] == 'gpt-6.2-sol'
     headers = {key.lower(): value for key, value in upstream.requests[-1]['headers'].items()}
     assert headers['authorization'] == 'Bearer ' + shared_auth['tokens']['access_token']
-    assert Path(saved).read_bytes() == private_auth
+    assert Path(saved).read_bytes() != private_auth
     def usage():
         row = member.team('usage', {'period':'lifetime'})['rows'][0]
         return row if row['requests'] else None
@@ -1082,7 +1186,9 @@ def verify_team_usage(stack, emppy, root, vps, workspace, release, mock, ca, ups
     admin.team('review_service', {**review,'shared':False})
     member.team('sync')
     calls = len(upstream.requests)
-    assert request(member.base+'/v1/responses', body, local)[0] == 403
+    status, error = request(member.base+'/v1/responses', body, local)
+    assert (status,error.get('error',{}).get('code')) == (403,'workspace_permission_required'), (status,error)
+    assert not Path(saved).exists()
     assert len(upstream.requests) == calls
     removal = {'id':published['id'],'version':published['version']}
     member.team('remove_service', removal, 403)
@@ -1111,7 +1217,8 @@ def verify_team_usage(stack, emppy, root, vps, workspace, release, mock, ca, ups
     assert not member.team('subscriptions')['subscriptions']
     assert usage()['requests'] == request_count
     member.team('sync')
-    assert request(member.base+'/v1/responses', body, local)[0] == 403
+    status, error = request(member.base+'/v1/responses', body, local)
+    assert (status,error.get('error',{}).get('code')) == (403,'workspace_permission_required'), (status,error)
     renewed = admin.team('publish')
     assert renewed['review_required'] and renewed['version'] == published['version']+2
     member.team('remove_member', {'id':identity['id']}, 403)
@@ -1141,7 +1248,11 @@ def verify_team_usage(stack, emppy, root, vps, workspace, release, mock, ca, ups
         browser.navigate(member.url)
         wait_for(lambda: browser.execute('return document.querySelector("#emp_logo circle.on") && document.querySelector("#emp_logo").closest("h1").ariaLabel === "EMP";'))
         (output/'emp-wordmark.png').write_bytes(base64.b64decode(request(browser.base+'/screenshot')[1]['value']))
-    assert Path(saved).read_bytes() == private_auth
+    assert not Path(saved).exists()
+    member.api('/api/accounts/import', {'name':'Personal copy','auth_json':auth(expiry+400)})
+    restored = json.loads(member.config.read_text())['accounts']
+    assert len(restored)==1 and restored[0]['id']==account['id'] and restored[0]['auth_file']==saved
+    assert restored[0]['model_context_windows']=={'gpt-6.2-sol':192000}
     websocket_request(member.base, local, body)
     assert len(upstream.requests) == calls+1
 
@@ -1154,6 +1265,7 @@ def main():
     selection.add_argument('--vps-signout-only', action='store_true')
     selection.add_argument('--team-usage-only', action='store_true')
     selection.add_argument('--local-key-upload-only', action='store_true')
+    selection.add_argument('--auto-review-offline-only', action='store_true')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--hold-demo', action='store_true', help='keep the synthetic review server open until interrupted')
@@ -1167,7 +1279,8 @@ def main():
     args = parser.parse_args()
     if args.hold_demo and not args.no_browser:
         parser.error('--hold-demo requires --no-browser so the review links are unused')
-    if not (args.vps_signout_only or args.team_usage_only or args.local_key_upload_only) and args.codex is None:
+    if not (args.vps_signout_only or args.team_usage_only or args.local_key_upload_only
+            or args.auto_review_offline_only) and args.codex is None:
         parser.error('--codex is required for the full suite')
     args.output.mkdir(parents=True, exist_ok=True)
     binaries = args.binaries.resolve()
@@ -1200,6 +1313,12 @@ def main():
         vps_proc, vps_url = start_vps(stack,binaries/'empmod-team',root/'vps',workspace_port)
         workspace, ca, overrides = https_workspace(stack, root, workspace_port) if args.lan or args.manual_https else (vps_url, None, None)
         vps = Emp(stack, emppy, root/'deployment-emp', {'codex_base_url':mock}, release_url, ca)
+        if args.auto_review_offline_only:
+            vps.install('team')
+            vps.login(workspace, 'deployment')
+            verify_auto_review_offline(stack, emppy, root, vps, vps_proc, workspace, release_url, mock, ca, upstream)
+            print(json.dumps({'auto_review_offline':'passed'}))
+            return
         if args.local_key_upload_only:
             verify_local_key_upload(stack, emppy, root, vps, workspace, release, mock, ca, upstream,
                                     not args.no_browser)
@@ -2229,6 +2348,8 @@ def main():
         status, other_member = request(vps_url+'/workspace/v1/status',headers=other_admin_bearer)
         assert status == 200 and other_member['member']['role'] == 'member'
         checks.append('Role handover gives an active member the administrator role across devices and signs out the initiating device')
+        verify_auto_review_offline(stack, emppy, root, vps, vps_proc, workspace, release_url, mock, ca, upstream)
+        checks.append('Auto Review uses an eligible personal subscription while the workspace is offline, and ordinary shared requests fail closed')
         report = {'checks':checks,'codex_version':version,'real_provider_calls':0,'browser':not args.no_browser}
         (args.output/'result.json').write_text(json.dumps(report,indent=2)+'\n')
         print(json.dumps(report))
