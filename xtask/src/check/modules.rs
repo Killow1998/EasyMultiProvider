@@ -197,6 +197,20 @@ fn check_at(root: &Path, base: &str, errors: &mut Vec<String>) -> Result {
             ));
         }
     }
+    let worker = "modules/aero/worker.py";
+    if root.join(worker).is_file() {
+        let (before, after) = contents(worker)?;
+        let old = version(&before, "VERSION");
+        let new = version(&after, "VERSION");
+        let lower = old
+            .and_then(module_version)
+            .is_some_and(|old| new.and_then(module_version).is_none_or(|new| new < old));
+        if lower || new.and_then(module_version).is_none() {
+            errors.push(format!(
+                "[module-version] {worker}: Aero API2 版本不能缺失或低于基线（基线 {old:?}，当前 {new:?}）"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -312,6 +326,16 @@ mod tests {
         assert!(errors[0].starts_with("[module-version] modules/aero/peer.py:"));
         assert!(errors[0].contains("modules/aero/worker_api3.py"));
         write_version("worker_api3.py", "0.10.14-beta");
+        errors.clear();
+        check_since(root, "origin/main", &mut errors).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+
+        write_version("worker.py", "0.10.0-beta");
+        errors.clear();
+        check_since(root, "origin/main", &mut errors).unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("[module-version] modules/aero/worker.py:"));
+        write_version("worker.py", "0.10.12-beta");
         errors.clear();
         check_since(root, "origin/main", &mut errors).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
