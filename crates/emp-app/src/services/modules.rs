@@ -134,10 +134,13 @@ fn check_aero_queries(
 fn aero_database_error(error: rusqlite::Error) -> std::io::Error {
     use rusqlite::ffi::{SQLITE_CORRUPT, SQLITE_ERROR, SQLITE_NOTADB};
     use std::io::{Error, ErrorKind};
-    let kind = match error
-        .sqlite_error()
-        .map(|failure| failure.extended_code & 0xff)
-    {
+    let primary_code = match &error {
+        rusqlite::Error::SqliteFailure(error, _) | rusqlite::Error::SqlInputError { error, .. } => {
+            Some(error.extended_code & 0xff)
+        }
+        _ => None,
+    };
+    let kind = match primary_code {
         Some(SQLITE_ERROR | SQLITE_CORRUPT | SQLITE_NOTADB) => ErrorKind::InvalidData,
         _ => ErrorKind::Other,
     };

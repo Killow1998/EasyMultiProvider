@@ -215,6 +215,61 @@ fn sideband_without_native_subscription_is_rejected_after_caller_auth() {
 }
 
 #[test]
+fn sideband_reconnect_forwards_control_only_after_confirmation() {
+    let (_fixture, _app_directory, idle_upstream, server) = server_fixture(true);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    server
+        .state
+        .test_sideband_address
+        .set(listener.local_addr().unwrap())
+        .unwrap();
+    let connected = Arc::new(AtomicBool::new(false));
+    let observed = Observation::spawn({
+        let connected = Arc::clone(&connected);
+        move |probe| {
+            probe.observe(|deadline| {
+                let mut upstream = deadline.io(accept_before(&listener, deadline));
+                connected.store(true, Ordering::Release);
+                let head = read_http_head(&mut upstream);
+                let request = parse_request(&head).unwrap();
+                assert_eq!(request.target, "/v1/live/rtc_existing");
+                let accept = websocket_accept(request.header("Sec-WebSocket-Key").unwrap()).unwrap();
+                write!(upstream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+                read_ws_frame(&mut upstream)
+            });
+        }
+    });
+    let manager = &server.state.lifecycle.updates().manager;
+    manager.set_startup_pending(true);
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+    let control = br#"{"type":"session.update","session":{"instructions":"fixture"}}"#;
+    let reconnect = || {
+        let address = server.local_addr();
+        let cookie = session_header(&server);
+        let headers = upgrade_headers(&cookie).join("\r\n");
+        let mut wire =
+            format!("GET /v1/live/rtc_existing HTTP/1.1\r\nHost: {address}\r\n{headers}\r\n\r\n")
+                .into_bytes();
+        wire.extend_from_slice(&masked_frame(1, control));
+        let mut client = deadline.io(deadline.connect(address).unwrap());
+        client.write_all(&wire).unwrap();
+        let response = read_http_head(&mut client);
+        (client, response)
+    };
+    let forwarded = observed.begin(deadline, "upstream receives the reconnected control frame");
+    let (_pending, response) = reconnect();
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert!(!connected.load(Ordering::Acquire));
+    manager.set_startup_pending(false);
+    let (_client, response) = reconnect();
+    assert!(response.starts_with("HTTP/1.1 101"), "{response}");
+    assert_eq!(forwarded.wait().unwrap(), (1, control.to_vec()));
+    server.shutdown().unwrap();
+    idle_upstream.assert_no_more_requests();
+}
+
+#[test]
 fn sideband_relays_raw_frames_ping_close_and_coalesced_first_frame() {
     let (_fixture, app_directory, idle_upstream, server) = server_fixture(true);
     let fake = FakeSideband::start();

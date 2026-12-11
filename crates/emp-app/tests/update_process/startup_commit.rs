@@ -60,14 +60,24 @@ fn candidate_process() {
 }
 
 fn api2_version(id: &str) -> &'static str {
-    let manifest = match id {
-        "gateway" => include_str!("../../../emp-mod-gateway/Cargo.toml"),
-        "aggregate" => include_str!("../../../emp-mod-aggregate/Cargo.toml"),
+    let (source, prefix) = match id {
+        "aero" => (
+            include_str!("../../../../modules/aero/worker.py"),
+            "VERSION = \"",
+        ),
+        "gateway" => (
+            include_str!("../../../emp-mod-gateway/Cargo.toml"),
+            "version = \"",
+        ),
+        "aggregate" => (
+            include_str!("../../../emp-mod-aggregate/Cargo.toml"),
+            "version = \"",
+        ),
         _ => panic!("unexpected API2 fixture candidate {id}"),
     };
-    manifest
+    source
         .lines()
-        .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
+        .find_map(|line| line.strip_prefix(prefix)?.strip_suffix('"'))
         .expect("API2 package version")
 }
 
@@ -77,6 +87,7 @@ struct UpdateFixture {
     job: PathBuf,
     modules: PathBuf,
     port: Cell<Option<u16>>,
+    legacy_prepared: bool,
     required: Vec<Value>,
     pending: Vec<&'static str>,
 }
@@ -103,6 +114,7 @@ impl UpdateFixture {
             job,
             modules,
             port: Cell::new(None),
+            legacy_prepared: false,
             required: Vec::new(),
             pending: Vec::new(),
         }
@@ -188,7 +200,9 @@ impl UpdateFixture {
             "target":self.target,"candidate":self.job.join("candidate"),"relative_binary":"",
             "parents":[],"args":self.workspace.serve_arguments(),"version":env!("CARGO_PKG_VERSION"),"nonce":NONCE
         });
-        if !self.required.is_empty() || !self.pending.is_empty() {
+        if self.legacy_prepared {
+            plan["modules_prepared"] = json!(true);
+        } else if !self.required.is_empty() || !self.pending.is_empty() {
             plan["modules_prepared"] = json!(true);
             plan["module_preparation"] =
                 json!({"required":self.required,"pending_restore":self.pending});
@@ -255,6 +269,118 @@ fn read_session(config: &Path) -> String {
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+#[test]
+fn rich_catalog_preserves_native_bytes_only_after_confirmation() {
+    let workspace = Workspace::new();
+    workspace.write_config(json!({}));
+    let source = workspace.root.join("native.json");
+    let native = json!({"models":[{"slug":"native-fixture","context_window":128000}]});
+    write_file(&source, &native.to_string());
+    let preserved = workspace
+        .root
+        .join("easy-multi-provider/native-catalog.json");
+    let original = " {\"models\":[],\"etag\":\"emp-old\"}\n";
+    write_file(&preserved, original);
+    let mut fixture = UpdateFixture::new(workspace);
+    fixture.legacy_prepared = true;
+    let _core = fixture.start_candidate();
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+    fixture.validated_ready(&deadline);
+    assert_eq!(fs::read(&preserved).unwrap(), original.as_bytes());
+    let get_catalog = || {
+        let response = http(
+            fixture.port(),
+            "GET",
+            "/v1/models?client_version=0.166.0",
+            &[(
+                "Authorization",
+                &format!("Bearer {}", support::NATIVE_TOKEN),
+            )],
+            b"",
+        );
+        assert_eq!(response.status, 200, "{}", response.text());
+        assert!(response.header("etag").is_some());
+        response.json()
+    };
+    let pending = get_catalog();
+    assert!(pending["models"].is_array());
+    assert_eq!(fs::read(&preserved).unwrap(), original.as_bytes());
+    fs::write(fixture.job.join("success"), []).unwrap();
+    eventually(
+        &deadline,
+        "rich catalog preserves the native source",
+        || {
+            get_catalog();
+            let saved: Value = serde_json::from_slice(&fs::read(&preserved).unwrap()).unwrap();
+            (saved == native).then_some(())
+        },
+    );
+    assert_eq!(fs::read(&source).unwrap(), native.to_string().as_bytes());
+}
+
+#[test]
+fn missing_aero_column_is_isolated_during_update_confirmation() {
+    let upstream = Upstream::start();
+    upstream.reply_json(&json!({"id":"resp_confirmed","object":"response","status":"completed","model":"upstream-model","output":[]}));
+    let mut fixture = UpdateFixture::new(Workspace::with_routes(&upstream));
+    fixture.legacy_prepared = true;
+    let aero = fixture.stage("aero", false);
+    let gateway = fixture.stage("gateway", false);
+    let installs = json!({
+        "aero":{"enabled":true,"versions":{},"artifact":aero},
+        "gateway":{"enabled":true,"versions":{},"artifact":gateway}
+    });
+    write_file(&fixture.modules.join("modules.json"), &installs.to_string());
+    let database = fixture.workspace.root.join("aero/sessions.sqlite3");
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)", [])
+        .unwrap();
+    let original = fs::read(&database).unwrap();
+
+    let mut core = fixture.start_candidate();
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+    eventually(&deadline, "Core reaches ready with damaged Aero", || {
+        assert_eq!(core.0.try_wait().unwrap(), None, "Core exited before ready");
+        fixture.job.join("ready.json").is_file().then_some(())
+    });
+    fixture.validated_ready(&deadline);
+    let session = fixture.session();
+    assert_eq!(fs::read(&database).unwrap(), original);
+    fs::write(fixture.job.join("success"), []).unwrap();
+    let modules = eventually(&deadline, "Gateway publishes after success", || {
+        let rows = body_json(&request(
+            fixture.port(),
+            "GET",
+            "/api/modules",
+            Some(&session),
+            None,
+        ));
+        let modules = rows["modules"].as_array().unwrap();
+        modules
+            .iter()
+            .any(|row| row["id"] == "gateway" && row["active"] == true)
+            .then_some(rows)
+    });
+    let aero = modules["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "aero")
+        .unwrap();
+    assert_eq!(aero["active"], false);
+    assert_eq!(aero["error"], "aero_runtime_unavailable");
+    assert_eq!(fs::read(&database).unwrap(), original);
+    let generated = emp_state::generated_catalog_path(Some(&fixture.workspace.codex_home));
+    eventually(&deadline, "confirmed Core publishes its catalog", || {
+        generated.is_file().then_some(())
+    });
+    let response = fixture.inference(support::NATIVE_TOKEN, "responses/model");
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(upstream.next_forwarded().path, "/v1/responses");
 }
 
 #[test]

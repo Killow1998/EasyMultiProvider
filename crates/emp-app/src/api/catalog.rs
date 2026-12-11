@@ -56,7 +56,7 @@ pub(crate) fn models_request(
         .find(|version| !version.is_empty())
         .map(String::as_str);
     let rich = request.raw_path() == "/v1/models" && client_version.is_some();
-    if rich {
+    if rich && let Some(_permit) = state.lifecycle.updates().enter() {
         let config = state
             .backend
             .configuration

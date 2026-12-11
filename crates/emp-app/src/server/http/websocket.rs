@@ -143,6 +143,11 @@ async fn sideband(
     })
     .await
     .map_err(|_| EntryError::internal().reply())??;
+    let _work = state
+        .lifecycle
+        .updates()
+        .enter()
+        .ok_or_else(|| EntryError::Updating.reply())?;
     let mut upstream = prepared.connect().await?;
     let response = switching_protocols(&prepared.accept);
     let maximum = prepared.max_message_bytes;
