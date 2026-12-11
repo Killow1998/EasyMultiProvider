@@ -1008,7 +1008,16 @@ impl<'a> Probe<'a> {
                     };
                     legacy_policy(&state)
                         .prepare_team(api2)
-                        .map_err(|error| StartError::state(error, unavailable, storage))?;
+                        .map_err(|error| {
+                            if api2 && error.kind() != io::ErrorKind::InvalidData {
+                                state.backend.diagnostics.journal.event(
+                                    "warning",
+                                    "module_start_failed",
+                                    &json!({"module":"team","stage":"private_state","error":error.to_string()}),
+                                );
+                            }
+                            StartError::state(error, unavailable, storage)
+                        })?;
                 }
                 Ok(())
             }

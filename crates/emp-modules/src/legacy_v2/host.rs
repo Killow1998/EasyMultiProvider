@@ -40,6 +40,16 @@ impl Worker {
         activating: bool,
         manage: impl FnOnce(&Child) -> io::Result<Option<Box<dyn ChildMonitor>>>,
     ) -> Result<Self, &'static str> {
+        let start_failed = |stage: &str, error: &dyn std::fmt::Debug| {
+            if let Some(log) = &diagnostics {
+                log.identified(None, false);
+                log.event(
+                    "module_start_failed",
+                    json!({"stage":stage,"error":format!("{error:?}")}),
+                );
+            }
+            "module_start_failed"
+        };
         process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -48,15 +58,17 @@ impl Worker {
             .as_ref()
             .map(|log| capture_stderr(log, &mut process))
             .transpose()
-            .map_err(|_| "module_start_failed")?;
-        let mut child = process.spawn().map_err(|_| "module_start_failed")?;
+            .map_err(|error| start_failed("capture_stderr", &error))?;
+        let mut child = process
+            .spawn()
+            .map_err(|error| start_failed("spawn", &error))?;
         drop(process);
         let monitor = match manage(&child) {
             Ok(wait) => wait,
-            Err(_) => {
+            Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("module_start_failed");
+                return Err(start_failed("attach_process_tree", &error));
             }
         };
         let mut writer = child.stdin.take().expect("piped stdin");
@@ -71,7 +83,7 @@ impl Worker {
             child: Arc::new(Mutex::new(Some(child))),
             commands: Some(commands),
             replies,
-            diagnostics,
+            diagnostics: diagnostics.clone(),
             stderr,
             monitor,
         };
@@ -102,11 +114,11 @@ impl Worker {
                     log.event("module_control_closed", json!({"reason":reason}));
                 }
             })
-            .map_err(|_| "module_start_failed")?;
+            .map_err(|error| start_failed("start_control_thread", &error))?;
         let line = worker
             .replies
             .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "module_start_failed")?;
+            .map_err(|error| start_failed("receive_hello", &error))?;
         let hello: Hello = serde_json::from_slice(&line)
             .map_err(|_| worker.bad_frame("invalid_module_handshake"))?;
         if hello.module != module || hello.protocol != PROTOCOL || hello.host_api != Some(HOST_API)

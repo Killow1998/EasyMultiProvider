@@ -29,7 +29,10 @@ fn worker(workspace: &Workspace, mode: &str, gate: SocketAddr) -> BuiltModule {
 }
 
 fn is_api2(mode: &str) -> bool {
-    matches!(mode, "previous" | "candidate-v2" | "broken-control")
+    matches!(
+        mode,
+        "previous" | "candidate-v2" | "broken-control" | "broken-hello"
+    )
 }
 
 fn candidate_version(mode: &str) -> &'static str {
@@ -51,7 +54,6 @@ fn child_process() {
         .open("/dev/fd/3")
         .unwrap();
     let input = BufReader::new(io::stdin());
-    let deadline = Deadline::after(io_timeout());
     let gate: SocketAddrV4 = std::env::var(GATE).unwrap().parse().unwrap();
     let db = PathBuf::from(std::env::var_os(DB).unwrap());
     let version = if mode == "previous" {
@@ -63,6 +65,9 @@ fn child_process() {
     };
     if is_api2(&mode) {
         use std::io::BufRead;
+        if mode == "broken-hello" && db.parent().unwrap().exists() {
+            std::process::exit(7);
+        }
         writeln!(
             output,
             "{}",
@@ -91,8 +96,9 @@ fn child_process() {
         }
         fs::write(marker, []).unwrap();
         writeln!(io::stderr(), "API2 Aero retiring").unwrap();
-        let mut barrier = deadline.io(deadline.connect(gate.into()).unwrap());
-        writeln!(barrier, "{}", json!({"retiring":true})).unwrap();
+        let deadline = Deadline::after(io_timeout());
+        let mut barrier = deadline.connect(gate.into()).unwrap();
+        writeln!(deadline.io(&barrier), "{}", json!({"retiring":true})).unwrap();
         let mut action = [0];
         barrier.read_exact(&mut action).unwrap();
         match action[0] {
@@ -112,6 +118,7 @@ fn child_process() {
         return;
     }
 
+    let deadline = Deadline::after(io_timeout());
     let mut handlers = Handlers::default();
     let data = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = data.local_addr().unwrap().port();
@@ -393,7 +400,12 @@ fn check_handoff(action: u8, same_generation: bool) {
             response.text()
         );
         if action == b't' {
-            assert_eq!(response.json()["error"]["code"], "module exit unavailable");
+            assert_eq!(
+                response.json()["error"]["code"],
+                "module exit unavailable",
+                "{:?}",
+                journal_records(&workspace)
+            );
         }
         (action == b't').then_some(exiting)
     });
@@ -494,6 +506,41 @@ fn journal_records(workspace: &Workspace) -> Vec<Value> {
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+#[test]
+fn aero_start_failure_reports_the_hello_error_and_exit_status() {
+    let workspace = Workspace::new();
+    workspace.write_config(json!({}));
+    let gate = sideband();
+    let broken = worker(&workspace, "broken-hello", gate.local_addr().unwrap());
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    fs::create_dir(workspace.root.join("aero")).unwrap();
+    let emp = start_with_modules(
+        &workspace,
+        &json!({"aero":{"enabled":false,"versions":{},"artifact":broken.stage(&directory)}}),
+    );
+
+    let response = emp.post("/api/modules", &json!({"id":"aero","action":"enable"}));
+    assert_eq!(response.status, 409, "{}", response.text());
+    assert_eq!(response.json()["error"]["code"], "module_start_failed");
+    emp.stop();
+
+    let records = journal_records(&workspace);
+    let failed = records
+        .iter()
+        .find(|entry| entry["event"] == "module_start_failed")
+        .expect("Core must record the API2 startup error");
+    let fields = &failed["fields"];
+    assert_eq!(fields["module"], "aero");
+    assert_eq!(fields["stage"], "receive_hello");
+    assert_eq!(fields["error"], "Disconnected");
+    assert!(records.iter().any(|entry| {
+        entry["event"] == "module_process_exit"
+            && entry["fields"]["generation"] == fields["generation"]
+            && entry["fields"]["exit_code"] == 7
+    }));
 }
 
 #[test]
