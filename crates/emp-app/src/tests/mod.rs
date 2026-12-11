@@ -10,7 +10,7 @@ use emp_test_support::{
 
 use crate::cli::Cli;
 use crate::cli::parse_cli;
-use crate::http::auth::valid_caller_authorization;
+use crate::http::auth::valid_caller_token;
 use crate::http::request::RequestHead;
 use crate::http::request::parse_request;
 use crate::http::response::status_text;

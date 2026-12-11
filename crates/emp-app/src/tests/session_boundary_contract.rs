@@ -494,36 +494,18 @@ fn caller_authorization_tracks_the_live_native_token() {
     let directory = emp_test_support::fixture_dir().expect("temporary directory");
     let auth = directory.path().join("auth.json");
     std::fs::write(&auth, br#"{"tokens":{"access_token":"native-secret"}}"#).expect("write auth");
-    assert!(valid_caller_authorization(
-        Some("Bearer native-secret"),
-        &auth
-    ));
-    assert!(!valid_caller_authorization(
-        Some("bearer native-secret"),
-        &auth
-    ));
-    assert!(!valid_caller_authorization(Some("Bearer wrong"), &auth));
+    assert!(valid_caller_token("native-secret", &auth));
+    assert!(!valid_caller_token("wrong", &auth));
     std::fs::write(&auth, br#"{"access_token":"rotated"}"#).expect("rotate auth");
-    assert!(valid_caller_authorization(Some("Bearer rotated"), &auth));
-    assert!(!valid_caller_authorization(
-        Some("Bearer native-secret"),
-        &auth
-    ));
-    // Scheme is case-sensitive (native Codex behavior); junk never matches.
-    assert!(!valid_caller_authorization(Some("bearer rotated"), &auth));
-    assert!(!valid_caller_authorization(Some("Bearer "), &auth));
-    assert!(!valid_caller_authorization(Some(""), &auth));
-    assert!(!valid_caller_authorization(None, &auth));
+    assert!(valid_caller_token("rotated", &auth));
+    assert!(!valid_caller_token("native-secret", &auth));
     std::fs::write(
         &auth,
         br#"{"tokens":{"access_token":null},"OPENAI_API_KEY":"emp-local-example"}"#,
     )
     .expect("write API authentication");
-    assert!(valid_caller_authorization(
-        Some("Bearer emp-local-example"),
-        &auth
-    ));
-    assert!(!valid_caller_authorization(Some("Bearer rotated"), &auth));
+    assert!(valid_caller_token("emp-local-example", &auth));
+    assert!(!valid_caller_token("rotated", &auth));
 }
 
 #[test]

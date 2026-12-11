@@ -214,14 +214,7 @@ fn native_access_token(path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(crate) fn valid_caller_authorization(value: Option<&str>, auth_path: &Path) -> bool {
-    let Some(supplied) = value
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return false;
-    };
+pub(crate) fn valid_caller_token(supplied: &str, auth_path: &Path) -> bool {
     native_access_token(auth_path)
         .is_some_and(|candidate| constant_time_eq(supplied.as_bytes(), candidate.as_bytes()))
 }

@@ -2,15 +2,13 @@ use super::{
     body::{BodyError, MANAGEMENT_BODY_LIMIT, body_size_error, read_frame, request_length},
     error::{EntryError, JsonReply, insert_security_headers},
     management::ManagementSession,
-    proxy::{
-        RequestAccess, local_caller, local_key_matches, request_source, require_local_proxy,
-        require_proxy,
-    },
+    proxy::{RequestAccess, local_caller, request_source, require_local_proxy, require_proxy},
 };
 use crate::{
     app::ServerState,
     http::request::{module_runtime_target, request_body_timeout},
     modules::{
+        gateway::is_local_key,
         identity::CallerDelegation,
         process::DataEndpoint,
         registry::{Admission, HttpRoute},
@@ -168,7 +166,7 @@ async fn dispatch(
             let (state, value) = (Arc::clone(&state), value.to_owned());
             run_blocking(move || {
                 (!bearer_token(&value).is_some_and(|token| {
-                    local_key_matches(Some(token), &state)
+                    is_local_key(&state, token)
                         || state.backend.modules.gateway_clients.holds(token)
                 }))
                 .then_some(value)

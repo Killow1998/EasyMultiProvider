@@ -44,17 +44,25 @@ pub(super) fn active(modules: &Modules) -> Option<Planner> {
     Planner::active(modules, Module::Gateway, false)
 }
 
+pub(crate) fn is_local_key(state: &ServerState, token: &str) -> bool {
+    constant_time_eq(token.as_bytes(), state.backend.gateway_key.as_bytes())
+}
+
+pub(crate) fn owns_device_key(state: &ServerState, token: &str) -> bool {
+    !is_local_key(state, token) && state.backend.modules.gateway_clients.holds(token)
+}
+
 pub(crate) fn identity(state: &ServerState, token: &str) -> Option<Caller> {
-    let backend = &state.backend;
-    let planner = active(&backend.modules)?;
-    if constant_time_eq(token.as_bytes(), backend.gateway_key.as_bytes()) {
+    let modules = &state.backend.modules;
+    let planner = active(modules)?;
+    if is_local_key(state, token) {
         Some(Caller {
             id: "shared".into(),
             name: String::new(),
             used_device_key: false,
         })
     } else {
-        backend.modules.gateway_clients.identify(token, &planner)
+        modules.gateway_clients.identify(token, &planner)
     }
 }
 

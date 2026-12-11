@@ -1,6 +1,7 @@
 //! Native credential selection; imported-account rotation stays in the quota owner.
 use crate::app::ServerState;
 use crate::modules::callbacks::CallbackCancel;
+use crate::modules::gateway;
 use crate::services::accounts::account_allows_refresh;
 use crate::services::accounts::native_auth_document;
 use crate::services::quota::refresh_account_serialized;
@@ -8,6 +9,7 @@ use emp_codex::account_auth_headers;
 use emp_domain::ResolvedRoute;
 use emp_router::native_http::NativeHttpError;
 use emp_router::native_request::{NativeAuth, request_headers};
+use emp_transport::bearer_token;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -145,6 +147,16 @@ pub(super) fn resolve_headers(
     };
     let mut headers = request_headers(auth, incoming, stream)
         .map_err(|error| NativeHttpError::router(error.status(), error.to_string()))?;
+    if headers
+        .get("Authorization")
+        .and_then(|value| bearer_token(value))
+        .is_some_and(|token| gateway::owns_device_key(state, token))
+    {
+        return Err(NativeHttpError::router(
+            401,
+            "native Codex login credentials are unavailable",
+        ));
+    }
     if let Some(hint) = headers.get_mut("x-codex-routing-hint") {
         let suffix = hint.find(';').map(|index| &hint[index..]).unwrap_or("");
         *hint = format!(

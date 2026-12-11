@@ -147,6 +147,147 @@ fn gateway_rechecks_websocket_identification_after_rotation() {
     gateway_delayed_identification("gateway-gated-ws", "POST");
 }
 
+const LOCAL_KEY: &str =
+    "emp-local-0000000000000000000000000000000000000000000000000000000000000001";
+
+fn credential_gateway(workspace: &Workspace, active: bool) -> Emp {
+    let artifact = v2(workspace, "gateway", false);
+    save(workspace, &json!({"gateway":install(Some(&artifact),None)}));
+    let state = workspace.root.join("state");
+    let clients = [DEVICE_TOKEN, LOCAL_KEY].map(|key| {
+        json!({
+            "id":key,"name":"Fixture device","created_at":1.0,
+            "digest":format!("{:x}", Sha256::digest(key.as_bytes()))
+        })
+    });
+    let clients_path = state.join("gateway-clients.json");
+    write_file(&clients_path, &json!(clients).to_string());
+    write_file(&state.join("gateway-key"), LOCAL_KEY);
+    let emp = if active {
+        workspace.start_without_path_cli()
+    } else {
+        let executable = workspace.root.join("EMP.app/Contents/MacOS/EMP");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_EMP"), &executable).unwrap();
+        let (target, relative) = emp_updater::worker::installation_target(&executable).unwrap();
+        let job = target.parent().unwrap().join(".emp-update-credentials");
+        let args = workspace.serve_arguments();
+        let plan = json!({
+            "target":target,"candidate":job.join("candidate"),"relative_binary":relative,
+            "args":args,"parents":[],"version":env!("CARGO_PKG_VERSION"),"nonce":"credentials",
+            "module_preparation":{"required":[],"pending_restore":["gateway"]}
+        });
+        write_file(&job.join("plan.json"), &plan.to_string());
+        write_file(&job.join("success"), "");
+        let mut command = workspace.command_for(&executable);
+        command
+            .args(args)
+            .env("EMP_UPDATE_READY", job.join("ready.json"));
+        Emp::spawn(command)
+    };
+    let gateway = status(&emp, "gateway");
+    assert_eq!(gateway["active"], active, "{gateway}");
+    if !active {
+        assert_eq!(gateway["error"], "module_migration_pending", "{gateway}");
+    }
+    emp
+}
+
+fn credential_ws(emp: &Emp, header: (&str, &str), model: &str) -> (u16, Value) {
+    let wait = deadline();
+    let mut socket = match ClientWebSocket::connect(
+        &format!("ws://127.0.0.1:{}/v1/responses", emp.port),
+        &BTreeMap::from([(header.0.into(), header.1.into())]),
+        wait.remaining(),
+    ) {
+        Ok(socket) => socket,
+        Err(error) if error.is_upgrade_rejection() => return (error.status(), Value::Null),
+        Err(error) => panic!("Responses upgrade: {error}"),
+    };
+    let turn = json!({"type":"response.create","model":model,"input":"credential fixture"});
+    socket.send_json_before(&turn, &wait).unwrap();
+    loop {
+        let frame = socket
+            .poll_receive_text_with_timeout(wait.remaining())
+            .unwrap();
+        let WebSocketPoll::Text(payload) = frame else {
+            panic!("Responses frame: {frame:?}")
+        };
+        let event: Value = serde_json::from_str(&payload).unwrap();
+        match event["type"].as_str() {
+            Some("response.completed") => return (200, event),
+            Some("error") => return (event["status"].as_u64().unwrap().try_into().unwrap(), event),
+            _ => wait.accept((), "Responses completion").unwrap(),
+        }
+    }
+}
+
+#[test]
+fn gateway_bearer_variants_share_credential_ownership() {
+    let upstream = Upstream::start();
+    let response = json!({"id":"resp-device","object":"response","status":"completed","model":"upstream-model","output":[]});
+    let provider = format!("Bearer {PROVIDER_KEY}");
+    let body = br#"{"model":"responses/model","input":"credential fixture"}"#;
+    upstream.reply_json(&response);
+    for active in [false, true] {
+        let workspace = Workspace::with_routes(&upstream);
+        write_file(
+            &workspace.codex_home.join("auth.json"),
+            &json!({"OPENAI_API_KEY":DEVICE_TOKEN}).to_string(),
+        );
+        let emp = credential_gateway(&workspace, active);
+        let device_status = if active { 200 } else { 401 };
+        for (bearer, expected) in [
+            (format!("Bearer \u{a0}{DEVICE_TOKEN}"), 401),
+            (format!("bearer {DEVICE_TOKEN}"), device_status),
+            (format!("Bearer  {DEVICE_TOKEN}"), device_status),
+            (format!("Bearer {LOCAL_KEY}"), device_status),
+        ] {
+            let header = ("Authorization", bearer.as_str());
+            let headers = [header, ("Content-Type", "application/json")];
+            let reply = http(emp.port, "POST", "/v1/responses", &headers, body);
+            if expected == 200 {
+                upstream.reply_response_script(std::slice::from_ref(&response));
+            }
+            let (ws, event) = credential_ws(&emp, header, "responses/model");
+            assert_eq!([reply.status, ws], [expected; 2], "{bearer:?}: {event}");
+            for _ in 0..if expected == 200 { 2 } else { 0 } {
+                assert_eq!(upstream.next_forwarded().headers["authorization"], provider);
+            }
+            upstream.assert_idle();
+        }
+        emp.stop();
+    }
+}
+
+#[test]
+fn gateway_blocks_implicit_native_device_credentials() {
+    let upstream = Upstream::start();
+    upstream.reply_json(&json!({"id":"resp-native","object":"response","status":"completed","model":"native-model","output":[]}));
+    let workspace = Workspace::new();
+    workspace
+        .write_config(json!({"codex_base_url":upstream.base_url(),"providers":[],"models":[]}));
+    write_file(&workspace.root.join("native.json"), &json!({"models":[{"slug":"native-model","display_name":"Native fixture","supported_in_api":true,"visibility":"list","context_window":256000}]}).to_string());
+    let auth = workspace.codex_home.join("auth.json");
+    let set_key = |key| write_file(&auth, &json!({"OPENAI_API_KEY":key}).to_string());
+    set_key(DEVICE_TOKEN);
+    let emp = credential_gateway(&workspace, true);
+    let body = json!({"model":"native-model","input":"credential fixture"});
+    let response = emp.post("/v1/responses", &body);
+    let (ws, event) = credential_ws(&emp, ("X-EMP-Session", &emp.session), "native-model");
+    assert_eq!([response.status, ws], [401; 2], "{event}");
+    upstream.assert_idle();
+    let native = crate::support::NATIVE_TOKEN;
+    set_key(native);
+    let reply = emp.post("/v1/responses", &body);
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(
+        upstream.next_forwarded().headers["authorization"],
+        format!("Bearer {native}")
+    );
+    emp.stop();
+}
+
 fn gateway_delayed_identification(mode: &str, method: &str) {
     let upstream = Upstream::start();
     upstream.reply_json(&json!({"id":"resp-stale-device","object":"response",

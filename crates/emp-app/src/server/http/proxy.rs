@@ -2,7 +2,7 @@ use super::{error::EntryError, management::same_origin, raw_head};
 use crate::{
     app::ServerState,
     http::{
-        auth::{constant_time_eq, valid_caller_authorization},
+        auth::valid_caller_token,
         request::{Request, RequestMethod, RequestSource},
     },
     modules::{
@@ -103,9 +103,8 @@ pub(crate) fn proxy_identity(
     if request.header_count("Authorization") > 1 {
         return None;
     }
-    let token = request
-        .header("Authorization")
-        .and_then(|value| value.strip_prefix("Bearer "));
+    let authorization = request.header("Authorization");
+    let token = authorization.and_then(bearer_token);
     let gateway = token.and_then(|token| gateway::identity(state, token));
     if gateway.is_some() && request.header("Origin").is_none() {
         return gateway;
@@ -117,16 +116,16 @@ pub(crate) fn proxy_identity(
     if gateway.is_some() {
         return gateway;
     }
-    if request
-        .header("Authorization")
-        .and_then(bearer_token)
-        .filter(|&core_owned| !local_key_matches(Some(core_owned), state))
-        .is_some_and(|token| state.backend.modules.gateway_clients.holds(token))
-    {
+    if token.is_some_and(|token| gateway::owns_device_key(state, token)) {
         return None;
     }
+    let local_scheme = authorization.is_some_and(|value| value.starts_with("Bearer "));
+    let local_key = local_scheme
+        && authorization.zip(token).is_some_and(|(value, token)| {
+            value.len() == "Bearer ".len() + token.len() && gateway::is_local_key(state, token)
+        });
     let local_decision = decision::proxy_path(request.raw_path())
-        && local_key_matches(token, state)
+        && local_key
         && decision::require_active(state, request.raw_path()).is_ok();
     let local_image = request.method == RequestMethod::Post
         && matches!(
@@ -134,25 +133,18 @@ pub(crate) fn proxy_identity(
             "/v1/images/generations" | "/v1/images/edits"
         )
         && local_proxy_origin(request, peer)
-        && local_key_matches(token, state);
+        && local_key;
     (local_decision
         || local_image
         || state.sessions.contains(supplied_session.as_deref(), now)
-        || valid_caller_authorization(
-            request.header("Authorization"),
-            &state.backend.codex.auth_path,
-        ))
+        || (local_scheme
+            && token
+                .is_some_and(|token| valid_caller_token(token, &state.backend.codex.auth_path))))
     .then(local_caller)
 }
 
 fn local_proxy_origin(request: Request<'_>, peer: Option<IpAddr>) -> bool {
     peer.is_some_and(|peer| peer.is_loopback()) && request.header("Origin").is_none()
-}
-
-pub(super) fn local_key_matches(token: Option<&str>, state: &ServerState) -> bool {
-    token.is_some_and(|value| {
-        constant_time_eq(value.as_bytes(), state.backend.gateway_key.as_bytes())
-    })
 }
 
 pub(super) fn local_caller() -> Caller {
@@ -174,7 +166,9 @@ pub(super) fn require_local_proxy(
     let token = request
         .header("Authorization")
         .and_then(|value| value.strip_prefix("Bearer "));
-    if request.header_count("Authorization") != 1 || !local_key_matches(token, state) {
+    if request.header_count("Authorization") != 1
+        || !token.is_some_and(|token| gateway::is_local_key(state, token))
+    {
         return Err(EntryError::Json(
             401,
             "local proxy authentication is required",
