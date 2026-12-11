@@ -306,6 +306,7 @@ test('catalog display keeps record order and edits the clicked record when a fam
   };
   const display = feature('catalog-display.js', 'createCatalogDisplay')({
     getState:() => state, $:id => elements[id] ??= element(), tr, t:key => key, esc, openModal:(...args) => opened.push(['modal', ...args]),
+    draftFor:() => ({snapshot:structuredClone(state)}),
     activityIndicatorHtml:() => '', updateActivityDots() {},
     editModuleModel:(type, family) => { opened.push([type, family]); return type === 'aero'; },
   });

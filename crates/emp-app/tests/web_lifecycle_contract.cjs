@@ -138,11 +138,12 @@ test('account details retain shared reads without updating another service after
 
 test('account removal finishes before catalog sync and never closes a replacement dialog', async () => {
   let state={accounts:[{id:'first',name:'First'},{id:'second',name:'Second'}]}, nodes={}, details, closed=0, synced=0;
-  const q=queries(), catalog=deferred(), notices=[];
+  const q=queries(), refreshStarted=deferred(), configuration=deferred(), catalog=deferred(), notices=[];
   const services={open(){details.stop();nodes={account_usage:{innerHTML:''}};}};
   details=feature('account-details.js','createAccountDetails')({...q,getState:()=>state,$:id=>nodes[id],tr,esc,services,
     serviceUsage:{loading:node=>{node.innerHTML='Loading';},render:()=>''},uiIcon:()=>'',renderInfo:()=>'',
-    draftFor:() => configDraft(state)(),confirmRemoval:()=>true,notice:text=>notices.push(text),onRemoved:value=>{state=value;},
+    draftFor:() => configDraft(state)(),confirmRemoval:()=>true,notice:text=>notices.push(text),
+    async onRemoved() { refreshStarted.resolve(); state=await configuration.promise; },
     closeModal(){closed++;details.stop();},syncSavedCatalog(){synced++;return catalog.promise;}});
   const opening=details.open('first');q.calls[0].resolve({});await opening;
   const button={disabled:false,textContent:'Remove',isConnected:true};
@@ -151,8 +152,10 @@ test('account removal finishes before catalog sync and never closes a replacemen
   await details.remove('first',button);
   assert.equal(q.calls.filter(call=>call.options.method==='DELETE').length,1);
   const replacement=details.open('second');q.calls[2].resolve({});await replacement;
-  q.calls[1].resolve({});await tick();
-  q.calls[3].resolve({accounts:[{id:'second',name:'Second'}]});await removing;
+  assert.equal(synced,0);
+  q.calls[1].resolve({});await refreshStarted.promise;
+  assert.equal(synced,0);
+  configuration.resolve({accounts:[{id:'second',name:'Second'}]});await removing;
   assert.equal(synced,1);assert.equal(closed,0);assert.deepEqual(state.accounts,[{id:'second',name:'Second'}]);
   assert.equal(button.disabled,false);assert.equal(notices[0],'Account removed');
   catalog.resolve();
