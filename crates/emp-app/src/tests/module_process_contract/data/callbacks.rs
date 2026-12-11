@@ -772,11 +772,10 @@ fn inference_backend_end_chunk_disconnect_cancels_an_admitted_callback() {
 fn assert_inference_backend_disconnect_cancels(gate: u8, marker: &'static [u8]) {
     run(2, async |server, root, upstream, auth, _| {
         let (process, listener, _) = start_inference(server, root, true).await;
-        let (writing, resume) = server
-            .state
-            .lifecycle
-            .test_hooks
-            .pause_response_write(RESPONSES, marker);
+        let hooks = &server.state.lifecycle.test_hooks;
+        let (capture, parent_socket) = oneshot::channel();
+        *hooks.paused_response_socket.lock().unwrap() = Some(capture);
+        let (writing, resume) = hooks.pause_response_write(RESPONSES, marker);
         let body = json!({"input":"fixture","stream":gate == b'f'});
         let (mut client, mut side, credentials) =
             inference_parent(server, &listener, auth, body.to_string().as_bytes()).await;
@@ -786,8 +785,15 @@ fn assert_inference_backend_disconnect_cancels(gate: u8, marker: &'static [u8]) 
         side.write_u8(gate).await.unwrap();
         writing.await.unwrap();
         credentials.reject(&credentials.headers(), 403).await;
+        let parent_socket = tokio::io::unix::AsyncFd::with_interest(
+            parent_socket.await.unwrap(),
+            tokio::io::Interest::READABLE,
+        )
+        .unwrap();
         client.get_mut().set_zero_linger().unwrap();
         drop(client);
+        let _ = parent_socket.readable().await.unwrap();
+        drop(parent_socket);
         let _ = resume.send(());
         assert_closed(&mut socket).await;
         settled(server).await;

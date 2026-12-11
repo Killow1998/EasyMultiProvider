@@ -519,6 +519,8 @@ mod implementation {
         pub(in crate::server) report_gate: Mutex<Option<ReportGate>>,
         pub(crate) upgrade_handoff: Mutex<Option<UpgradeHandoffGate>>,
         pub(in crate::server) request: Mutex<Option<RequestProbe>>,
+        #[cfg(unix)]
+        pub(crate) paused_response_socket: Mutex<Option<oneshot::Sender<std::net::TcpStream>>>,
         pub(in crate::server) health_handler: Mutex<Option<HandlerProbe>>,
         pub(crate) on_stream_handoff: Mutex<Option<OutputProbe>>,
         pub(in crate::server) on_stream_close: Mutex<Option<OutputProbe>>,
@@ -638,6 +640,10 @@ mod implementation {
                 let probe = armed.take().unwrap();
                 if let Some(write) = probe.write {
                     *io.write_hook.0.lock().unwrap() = Some(write);
+                    #[cfg(unix)]
+                    if let Some(socket) = self.paused_response_socket.lock().unwrap().take() {
+                        let _ = socket.send(io.probe().expect("paused response socket"));
+                    }
                 }
                 let _ = probe.id.send(observation.request_id().unwrap().to_owned());
             }
