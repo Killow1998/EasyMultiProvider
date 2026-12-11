@@ -1461,14 +1461,11 @@ fn team_drain_keeps_aero_callable(drain_after_hooks: bool) {
             }
             let drain = drain.unwrap();
             assert_eq!(drain.wait(std::time::Instant::now()), Err("module_busy"));
-            let mut backend = tokio::select! {
-                backend = accept_sideband(&side) => backend,
-                reply = read_head(&mut client) => panic!("Aero route returned before reaching its backend: {reply:?}"),
-            };
+            assert_status(&read_head(&mut client).await.unwrap(), 200);
+            let mut backend = accept_sideband(&side).await;
             let head = read_head(&mut backend).await.unwrap();
             assert_eq!(fields(&head, OPERATION_HEADER).len(), 1);
             backend.write_all(PARENT_COMPLETE).await.unwrap();
-            assert_status(&read_head(&mut client).await.unwrap(), 200);
             assert_eq!(
                 std::fs::read(calls).unwrap(),
                 if drain_after_hooks {

@@ -3044,9 +3044,14 @@ fn cancelled_access_keeps_its_inherited_lease_through_usage_ack() {
 
 #[test]
 fn admitted_team_hook_can_read_its_profile_after_drain_starts() {
-    fixture(true, false, async |server, _, _, _| {
+    fixture(true, false, async |server, _, workspace, _| {
+        let report = workspace.gate("report");
+        queue(server, SCOPE, "held-background-report");
+        crate::modules::host::usage_ready(&active(server));
+        let report = observed(report).await;
+        let (projected, projection_ready) = oneshot::channel();
         let state = server.state.clone();
-        tokio::task::spawn_blocking(move || {
+        let hook = tokio::task::spawn_blocking(move || {
             let hooks = crate::modules::legacy_policy(&state).call_hooks(None, None);
             let claim = state.backend.modules.registry.claim("team").unwrap();
             let mut drain = None;
@@ -3063,10 +3068,15 @@ fn admitted_team_hook_can_read_its_profile_after_drain_starts() {
                 )
                 .expect("the admitted hook can read during drain");
             assert!(projection.is_some());
-            drain.unwrap().wait(std::time::Instant::now()).unwrap();
-        })
-        .await
-        .unwrap();
+            projected.send(()).unwrap();
+            drain
+                .unwrap()
+                .wait(std::time::Instant::now() + budget())
+                .unwrap();
+        });
+        observed(projection_ready).await;
+        report.reply.send(Reply::Default).ok().unwrap();
+        hook.await.unwrap();
     });
 }
 

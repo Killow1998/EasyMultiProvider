@@ -1600,6 +1600,12 @@ fn disable_waits_for_admitted_host_writes_and_rejects_new_ones() {
         let (writing, release) = pause(&probes.before_team_host_write);
         let (started, draining) = oneshot::channel();
         *probes.team_drain_started.lock().unwrap() = Some(started);
+        let profile_path = root.join(PROFILE);
+        let (saving, before_disable_save) = oneshot::channel();
+        let path = profile_path.clone();
+        *probes.before_install_save.lock().unwrap() = Some(Box::new(move || {
+            saving.send(fs::read(path).unwrap()).unwrap();
+        }));
         let write = call(peer, STATE_SAVE, save(&view, "completed"));
         let disable = async {
             observed(writing).await;
@@ -1619,32 +1625,36 @@ fn disable_waits_for_admitted_host_writes_and_rejects_new_ones() {
             .expect("a usage lease must not admit a profile write");
             error(&leased, "module_generation_stopping");
             let reply = call(peer, STATE_SAVE, save(&view, "late")).await;
-            release.send(()).unwrap();
+            error(&reply, "module_generation_stopping");
             assert!(
                 call(peer, END_OPERATION, json!(lease))
                     .await
                     .get("value")
                     .is_some()
             );
-            error(&reply, "module_generation_stopping");
         };
         let disabled = async {
             tokio::pin!(disable);
             tokio::select! {
                 biased;
-                () = during_stop => {}
                 _ = &mut disable => panic!("disable returned before the admitted write finished"),
+                () = during_stop => {}
             }
+            release.send(()).unwrap();
             disable.await
         };
         let (reply, _) = tokio::join!(write, disabled);
         assert!(reply["value"].is_string(), "{reply}");
+        assert!(
+            observed(before_disable_save).await == fs::read(&profile_path).unwrap(),
+            "disable saved before the admitted profile write"
+        );
         let profile = server
             .state
             .backend
             .configuration
             .vault
-            .read_encrypted_json(&root.join(PROFILE))
+            .read_encrypted_json(&profile_path)
             .unwrap();
         assert_eq!(profile["session"]["token"], "completed");
         process.stop().await.unwrap();
