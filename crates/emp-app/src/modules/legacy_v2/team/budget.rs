@@ -1,18 +1,25 @@
-use super::super::{super::BudgetOwner, policy::LegacyPolicy, runtime::V2Handle};
+use super::super::{super::BudgetOwner, policy::LegacyPolicy};
 use super::{Failure, RequestDenied, transport::request_with_worker};
+use crate::modules::{UsageAttachment, team_access::NativeUsage};
 use emp_domain::{ResolvedRoute, RouteSource};
 use emp_modules::team::{BudgetKind, BudgetStatuses, Operation};
+use std::sync::Arc;
 
 impl LegacyPolicy<'_> {
     pub(crate) fn model_budget(
         &self,
         route: &ResolvedRoute,
         owner: &BudgetOwner,
-    ) -> Result<(), RequestDenied> {
-        if self.route_needs_budget(route, owner)? {
-            self.check_subscription_budget(owner)?;
+    ) -> Result<Option<Arc<NativeUsage>>, RequestDenied> {
+        if route.source == RouteSource::ImplicitNative && owner.legacy.is_some() {
+            let required = self.subscription_needs_budget("codex-native", owner, || None)?;
+            return self.check_subscription_budget(owner, self.native_budget_identity(), required);
         }
-        Ok(())
+        if self.route_needs_budget(route, owner)? {
+            self.check_subscription_budget(owner, None, true)
+        } else {
+            Ok(None)
+        }
     }
 
     pub(crate) fn route_needs_budget(
@@ -105,7 +112,7 @@ impl LegacyPolicy<'_> {
         identity: impl FnOnce() -> Option<String>,
     ) -> Result<(), RequestDenied> {
         if self.subscription_needs_budget(provider, owner, identity)? {
-            self.check_subscription_budget(owner)?;
+            self.check_subscription_budget(owner, None, true)?;
         }
         Ok(())
     }
@@ -125,14 +132,33 @@ impl LegacyPolicy<'_> {
         Ok(active && identity().is_some_and(|id| team.profile.has_native_usage_grant(&id)))
     }
 
-    fn check_subscription_budget(&self, owner: &BudgetOwner) -> Result<(), RequestDenied> {
-        let worker = owner.legacy.as_ref().and_then(|worker| worker.upgrade());
-        self.check_budget(&worker.ok_or(RequestDenied::BudgetUnavailable)?, owner)
-    }
-
-    fn check_budget(&self, worker: &V2Handle, owner: &BudgetOwner) -> Result<(), RequestDenied> {
+    fn check_subscription_budget(
+        &self,
+        owner: &BudgetOwner,
+        identity: Option<String>,
+        required: bool,
+    ) -> Result<Option<Arc<NativeUsage>>, RequestDenied> {
         let state = self.0;
         let team = &state.backend.team.legacy_team_state;
+        let snapshot = team.profile.store.lock().ok().and_then(|store| {
+            let store = store.as_ref()?;
+            let session = store.session.as_ref()?;
+            let share = identity
+                .as_deref()
+                .and_then(|identity| Some(store.native_usage_grant(identity)?.1.to_owned()));
+            (required || share.is_some())
+                .then(|| (session.clone(), session.scope(&store.device), share))
+        });
+        let (session, scope, share) = match snapshot {
+            Some(snapshot) => snapshot,
+            None if !required => return Ok(None),
+            None => return Err(RequestDenied::BudgetUnavailable),
+        };
+        let worker = owner
+            .legacy
+            .as_ref()
+            .and_then(|worker| worker.upgrade())
+            .ok_or(RequestDenied::BudgetUnavailable)?;
         if !state.backend.modules.team_recovered() {
             return Err(RequestDenied::BudgetUnavailable);
         }
@@ -145,23 +171,12 @@ impl LegacyPolicy<'_> {
                 RequestDenied::BudgetUnavailable
             }
         };
-        let (session, scope) = team
-            .profile
-            .store
-            .lock()
-            .ok()
-            .and_then(|store| {
-                let store = store.as_ref()?;
-                let session = store.session.as_ref()?;
-                Some((session.clone(), session.scope(&store.device)))
-            })
-            .ok_or(RequestDenied::BudgetUnavailable)?;
         loop {
             if owner.deadline_elapsed() {
                 return Err(RequestDenied::Deadline);
             }
             if !team
-                .flush_batch(state, &session, &scope, worker, owner.deadline)
+                .flush_batch(state, &session, &scope, &worker, owner.deadline)
                 .map_err(unavailable)?
             {
                 break;
@@ -169,7 +184,7 @@ impl LegacyPolicy<'_> {
         }
         let reply = request_with_worker(
             state,
-            (worker, owner.deadline),
+            (&worker, owner.deadline),
             &session.base,
             Some(&session.token),
             Operation::BudgetStatus,
@@ -186,7 +201,7 @@ impl LegacyPolicy<'_> {
             .limit
             .is_some_and(|limit| active.used.unwrap_or(0) >= limit);
         let kind = active.kind;
-        team.observe_budget(state, &session, budgets, (worker, owner.deadline));
+        team.observe_budget(state, &session, budgets, (&worker, owner.deadline));
         if owner.deadline_elapsed() {
             return Err(RequestDenied::Deadline);
         }
@@ -196,6 +211,11 @@ impl LegacyPolicy<'_> {
                 BudgetKind::WeeklyUsd => RequestDenied::WeeklyBudgetReached,
             });
         }
-        Ok(())
+        Ok(identity.zip(share).map(|(identity, share)| {
+            Arc::new(NativeUsage {
+                identity,
+                attachment: UsageAttachment { scope, share },
+            })
+        }))
     }
 }

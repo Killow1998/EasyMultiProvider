@@ -1,5 +1,5 @@
 //! Refresh one subscription's entitlements, checking ownership before persistence.
-use super::{DiscoveryError, generated_catalog_path, server_catalog_with_routes};
+use super::{DiscoveryError, generated_catalog_path};
 use crate::app::ServerState;
 use crate::services::configuration::ConfigurationEdit;
 use emp_state::filesystem::write_catalog_json;
@@ -68,6 +68,10 @@ impl CatalogState {
 }
 
 impl BackendRoutes {
+    pub(crate) fn incomplete(&self) -> bool {
+        self.retained.is_some() || self.routes.outcome != CatalogOutcome::Complete(())
+    }
+
     fn published(self: &Arc<Self>) -> Option<&Arc<Self>> {
         self.retained
             .as_ref()
@@ -105,10 +109,17 @@ pub(crate) fn refresh_backend_routes(state: &ServerState) -> Option<Arc<BackendR
 }
 
 pub(crate) fn effective_catalog(state: &ServerState) -> Result<Arc<BackendRoutes>, ()> {
+    effective_catalog_until(state, None)
+}
+
+pub(crate) fn effective_catalog_until(
+    state: &ServerState,
+    deadline: Option<Instant>,
+) -> Result<Arc<BackendRoutes>, ()> {
     let registry = &state.backend.modules.registry;
     let cached_routes = &state.catalog.routes;
     let policy = crate::modules::legacy_policy(state);
-    loop {
+    while deadline.is_none_or(|deadline| Instant::now() < deadline) {
         let generation = registry.catalog_generation();
         let previous = state.catalog.cached_view();
         let authorization = policy.authorization_revision();
@@ -120,7 +131,12 @@ pub(crate) fn effective_catalog(state: &ServerState) -> Result<Arc<BackendRoutes
         {
             return Ok(view.clone());
         }
-        let (catalog, routes) = server_catalog_with_routes(state, &config);
+        let (catalog, routes) = policy.execution_catalog(
+            &config,
+            state.lifecycle.test_hooks.catalog_now(),
+            None,
+            deadline,
+        );
         let mut built = BackendRoutes {
             config,
             generation,
@@ -139,7 +155,8 @@ pub(crate) fn effective_catalog(state: &ServerState) -> Result<Arc<BackendRoutes
             let published = cached.as_ref().and_then(BackendRoutes::published);
             let retained = published
                 .filter(|routes| routes.matches(state, current.published(), &authorization));
-            if !registry.catalog_projection_current(generation) {
+            let current_generation = registry.catalog_projection_current(generation);
+            if !current_generation {
                 built.routes.outcome = CatalogOutcome::Unavailable;
             }
             if built.routes.outcome == CatalogOutcome::Complete(()) {
@@ -160,6 +177,12 @@ pub(crate) fn effective_catalog(state: &ServerState) -> Result<Arc<BackendRoutes
                     built.routes = built
                         .routes
                         .retain_published(&retained.routes, &mut built.catalog);
+                } else {
+                    built.routes.mark_unpublished(
+                        published
+                            .filter(|_| current_generation)
+                            .map(|view| &view.routes),
+                    );
                 }
                 built.retained = published.cloned();
             }
@@ -173,6 +196,7 @@ pub(crate) fn effective_catalog(state: &ServerState) -> Result<Arc<BackendRoutes
             return Ok(view);
         }
     }
+    Err(())
 }
 
 pub(crate) fn request_refresh(state: &ServerState, force: bool) {
@@ -217,7 +241,7 @@ fn publish_catalog(state: &ServerState) -> Result<CatalogOutcome<(PathBuf, usize
     let projection = policy.account_projection(&snapshot);
     let projection = projection.as_ref();
     let config = projection.map_or(&snapshot, |projection| &projection.effective);
-    let (catalog, routes) = policy.execution_catalog(config, started_at, None);
+    let (catalog, routes) = policy.execution_catalog(config, started_at, None, None);
     let current = configuration.read()?;
     if projection.map_or(*current != snapshot, |projection| {
         !projection.unchanged(state, &current)

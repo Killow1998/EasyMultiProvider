@@ -25,14 +25,14 @@ pub(crate) fn execute(
 ) -> Result<NativeCompleteResponse, NativeHttpError> {
     let mut cancel = monitor.as_deref_mut().map(UpstreamCancel::WebSocketPeer);
     let team = legacy_policy(state);
-    let hooks = team.call_hooks_for(incoming);
+    let mut hooks = team.call_hooks_for(incoming);
     let mut context = AccessContext::new(incoming, cancel.as_mut()).with_hooks(&hooks);
     let route = state
         .backend
         .transport
         .image_routes
         .resolve(state, body, context.reborrow())?;
-    team.image_budget(&route, &context)?;
+    hooks.native_usage = team.image_budget(&route, &context)?;
     let base = route
         .provider
         .value()

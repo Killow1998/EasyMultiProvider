@@ -87,7 +87,7 @@ pub(crate) fn prepare_with_config(
     };
     let model = request["model"].as_str().expect("validated model");
     let modules = crate::modules::legacy_policy(state);
-    let hooks = context.captured_hooks(state);
+    let mut hooks = context.captured_hooks(state);
     let catalog = model
         .starts_with("auto/")
         .then(|| state.catalog.backend_routes())
@@ -168,30 +168,35 @@ pub(crate) fn prepare_with_config(
         !matches!(operation, RequestOperation::Images),
         &budget_owner,
     );
-    if legacy_review {
-        let personal = || {
-            auto_review::review_route(state, &config, model, |candidate| {
-                matches!(
-                    modules.route_needs_budget(candidate, &budget_owner),
-                    Ok(false)
-                ) && modules
-                    .check_route(candidate, tier, false, &budget_owner)
-                    .is_ok()
-            })
-            .and_then(Result::ok)
-        };
-        if let Err(denial) = access {
+    let personal = || {
+        auto_review::review_route(state, &config, model, |candidate| {
+            matches!(
+                modules.route_needs_budget(candidate, &budget_owner),
+                Ok(false)
+            ) && modules
+                .check_route(candidate, tier, false, &budget_owner)
+                .is_ok()
+        })
+        .and_then(Result::ok)
+    };
+    hooks.native_usage = match access {
+        Err(denial) if legacy_review => {
             route = personal().ok_or(RequestPreparationError::TeamAccess(denial))?;
-        } else if context.team_owns_budget(state)
-            && matches!(modules.route_needs_budget(&route, &budget_owner), Ok(true))
-            && let Some(personal) = personal()
-            && !modules.review_budget_available(&route, tier, context)
-        {
-            route = personal;
+            None
         }
-    } else {
-        access.map_err(RequestPreparationError::TeamAccess)?;
-    }
+        Err(denial) => return Err(RequestPreparationError::TeamAccess(denial)),
+        Ok(attachment) => {
+            if legacy_review
+                && context.team_owns_budget(state)
+                && matches!(modules.route_needs_budget(&route, &budget_owner), Ok(true))
+                && let Some(personal) = personal()
+                && !modules.review_budget_available(&route, tier, context)
+            {
+                route = personal;
+            }
+            attachment
+        }
+    };
     prepare_external_request(&config, &mut route, request)?;
     Ok(PreparedRequest {
         config,

@@ -79,10 +79,10 @@ impl<'state> LegacyPolicy<'state> {
         tier: Option<&str>,
         budget: bool,
         owner: &BudgetOwner,
-    ) -> Result<(), RequestDenied> {
+    ) -> Result<Option<Arc<super::super::team_access::NativeUsage>>, RequestDenied> {
         if owner.api3 {
             if route.dialect == Dialect::CodexNative {
-                return Ok(());
+                return Ok(None);
             }
             let source = route
                 .provider
@@ -95,7 +95,8 @@ impl<'state> LegacyPolicy<'state> {
                 .backend
                 .team
                 .profile()
-                .check_route(source, false, tier);
+                .check_route(source, false, tier)
+                .map(|()| None);
         }
         self.check_legacy_route(route, tier, owner, budget)
     }
@@ -136,11 +137,18 @@ impl<'state> LegacyPolicy<'state> {
         tier: Option<&str>,
         context: AccessContext<'_, '_>,
     ) -> Result<Option<Option<UsageAttachment>>, NativeHttpError> {
-        self.check_access(
-            team_hooks::route_facts(self.0, route, operation, identity, tier),
-            context,
-        )
-        .await
+        let facts = team_hooks::route_facts(self.0, route, operation, identity, tier);
+        if operation == AccessOperation::Images
+            && facts.credential_source.shared
+            && !context.team_owns_budget(self.0)
+        {
+            let active = context.budget_owner(self.0).legacy.is_some();
+            let profile = self.0.backend.team.profile();
+            profile
+                .check_service(&facts.credential_source.id, true, active, tier)
+                .map_err(|denial| denial.public_error(self.0))?;
+        }
+        self.check_access(facts, context).await
     }
 
     pub(crate) async fn check_access(
@@ -238,18 +246,19 @@ impl<'state> LegacyPolicy<'state> {
     pub(crate) fn catalog_credentials<T>(
         &self,
         config: &mut Value,
-        request: Option<(&CallHooks, Option<std::time::Instant>)>,
+        request: Option<&CallHooks>,
+        deadline: Option<std::time::Instant>,
         read: impl FnOnce(&Value) -> T,
     ) -> T {
         if config.get(team_hooks::PERMISSIONS).is_some() {
             return read(config);
         }
         let captured;
-        let (hooks, deadline) = match request {
+        let hooks = match request {
             Some(request) => request,
             None => {
-                captured = self.call_hooks(None, None);
-                (&captured, None)
+                captured = self.call_hooks(None, deadline);
+                &captured
             }
         };
         let projected = team_hooks::project_accounts(self.0, config, hooks, deadline);
@@ -268,10 +277,10 @@ impl<'state> LegacyPolicy<'state> {
         &self,
         route: &ResolvedRoute,
         context: &AccessContext<'_, '_>,
-    ) -> Result<(), NativeHttpError> {
+    ) -> Result<Option<Arc<super::super::team_access::NativeUsage>>, NativeHttpError> {
         let owner = context.budget_owner(self.0);
         if owner.api3 {
-            return Ok(());
+            return Ok(None);
         }
         self.model_budget(route, &owner)
             .map_err(|error| error.public_error(self.0))
@@ -494,31 +503,28 @@ impl<'state> LegacyPolicy<'state> {
         &self,
         config: &Value,
         started_at: f64,
-        request: Option<(&CallHooks, Option<std::time::Instant>)>,
+        request: Option<&CallHooks>,
+        deadline: Option<std::time::Instant>,
     ) -> (Value, catalog_hook::CatalogDelta) {
         let expires_at = self.catalog_expiry(config, started_at);
         let operation = request.map_or_else(
             || self.capture_catalog(),
-            |(hooks, _)| {
+            |hooks| {
                 hooks
                     .operation
                     .clone()
                     .filter(|operation| operation.has_phase(ProjectCatalog))
             },
         );
-        let mut visible = self.visible_sources(
-            config,
-            operation.as_deref(),
-            request.map(|(hooks, _)| hooks),
-        );
-        let mut sources = CatalogSources::load(self.0, &mut visible, request);
+        let mut visible = self.visible_sources(config, operation.as_deref(), request);
+        let mut sources = CatalogSources::load(self.0, &mut visible, request, deadline);
         let (mut catalog, mut delta) = self.project_catalog(
             config,
             &mut visible,
             &mut sources,
             operation.as_deref(),
             None,
-            request.and_then(|(_, deadline)| deadline),
+            deadline,
         );
         delta.expires_at = expires_at;
         match visible[team_hooks::PERMISSIONS].get(team_hooks::PROJECTION_INCOMPLETE) {
@@ -715,7 +721,7 @@ impl<'state> LegacyPolicy<'state> {
         aero::validate_update(current, updated, || {
             let operation = self.capture_catalog();
             let mut visible = self.visible_sources(updated, operation.as_deref(), None);
-            CatalogSources::load(self.0, &mut visible, None).merged(&visible, None)
+            CatalogSources::load(self.0, &mut visible, None, None).merged(&visible, None)
         })
     }
 
@@ -852,6 +858,7 @@ impl<'state> LegacyPolicy<'state> {
                 deadline,
             ),
             legacy_team: super::runtime::V2Ref::capture(team),
+            native_usage: None,
         }
     }
 

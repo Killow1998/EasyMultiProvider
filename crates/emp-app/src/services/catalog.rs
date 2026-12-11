@@ -17,9 +17,9 @@ pub(crate) use accounts::tests::{
 };
 pub(crate) use accounts::{
     BackendRoutes, CatalogOutcome, CatalogRefreshError, CatalogState, account_source_changed,
-    effective_catalog, publish_after_commit, refresh_backend_routes, refresh_catalog,
-    refresh_subscription, request_publication, request_refresh, retry_catalog_publication,
-    run_refresh_worker, stop_refresh_worker,
+    effective_catalog, effective_catalog_until, publish_after_commit, refresh_backend_routes,
+    refresh_catalog, refresh_subscription, request_publication, request_refresh,
+    retry_catalog_publication, run_refresh_worker, stop_refresh_worker,
 };
 pub(crate) use discovery::{
     DiscoveryError, ProviderDiscovery, discover, metadata as model_metadata,
@@ -103,12 +103,13 @@ pub(crate) fn server_catalog_with_routes(
         config,
         state.lifecycle.test_hooks.catalog_now(),
         None,
+        None,
     )
 }
 
 pub(crate) fn public_configuration(state: &ServerState, config: &Value) -> Value {
     let mut effective = config.clone();
-    let mut sources = CatalogSources::load(state, &mut effective, None);
+    let mut sources = CatalogSources::load(state, &mut effective, None, None);
     let mut public = sources.public_configuration(state, &effective);
     let policy = crate::modules::legacy_policy(state);
     policy.augment_public(config, &effective, &mut public, &mut sources);

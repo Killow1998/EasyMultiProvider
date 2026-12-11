@@ -167,34 +167,36 @@ impl LegacyPolicy<'_> {
         identity: Option<&str>,
     ) -> Option<Value> {
         hooks.legacy_team.as_ref()?;
+        if route.source == emp_domain::RouteSource::ImplicitNative {
+            return hooks
+                .native_usage
+                .as_ref()
+                .filter(|grant| Some(grant.identity.as_str()) == identity)
+                .map(|grant| json!(grant.attachment));
+        }
         let profile = &self.0.backend.team.legacy_team_state.profile;
         let store = profile.store.lock().ok()?;
         let store = store.as_ref()?;
         let session = store.session.as_ref()?;
-        let account = route.provider.value().get("account");
-        let share = if route.source == emp_domain::RouteSource::ImplicitNative {
-            store.native_usage_grant(identity?)?.1
-        } else {
-            let account = account?;
-            let provider = account["_emp_shared_source"]
-                .as_str()
-                .or_else(|| {
-                    if account["workspace_shared"] == true {
-                        return None;
-                    }
-                    store
-                        .matching_share(session.workspace(), identity?)
-                        .map(|(id, _)| id.as_str())
-                })
-                .unwrap_or(&route.provider_id);
-            if let Some(record) = store.grant(provider) {
-                if !record.usable() || !session.can_sync(record) {
+        let account = route.provider.value().get("account")?;
+        let provider = account["_emp_shared_source"]
+            .as_str()
+            .or_else(|| {
+                if account["workspace_shared"] == true {
                     return None;
                 }
-                &record.share
-            } else {
-                store.native_usage_grant(identity?)?.1
+                store
+                    .matching_share(session.workspace(), identity?)
+                    .map(|(id, _)| id.as_str())
+            })
+            .unwrap_or(&route.provider_id);
+        let share = if let Some(record) = store.grant(provider) {
+            if !record.usable() || !session.can_sync(record) {
+                return None;
             }
+            &record.share
+        } else {
+            store.native_usage_grant(identity?)?.1
         };
         Some(json!({"scope":session.scope(&store.device),"share":share}))
     }

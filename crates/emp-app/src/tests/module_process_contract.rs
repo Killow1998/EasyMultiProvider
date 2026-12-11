@@ -256,6 +256,12 @@ fn read_request(input: &mut impl BufRead, method: &str) -> Value {
 }
 
 fn read_control_request(input: &mut impl BufRead, method: &str) -> Value {
+    let request = read_control_message(input);
+    assert_eq!(request["method"], method);
+    request
+}
+
+fn read_control_message(input: &mut impl BufRead) -> Value {
     let mut header = String::new();
     input.read_line(&mut header).unwrap();
     let length = header
@@ -268,9 +274,7 @@ fn read_control_request(input: &mut impl BufRead, method: &str) -> Value {
     header.clear();
     input.read_line(&mut header).unwrap();
     assert_eq!(header, "\r\n");
-    let request: Value = serde_json::from_reader(input.take(length)).unwrap();
-    assert_eq!(request["method"], method);
-    request
+    serde_json::from_reader(input.take(length)).unwrap()
 }
 
 fn write_initialize(output: &mut impl Write, id: &Value, manifest: &str) {

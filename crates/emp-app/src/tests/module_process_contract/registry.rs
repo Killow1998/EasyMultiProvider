@@ -906,7 +906,7 @@ fn with_runtime_fixture(dir: tempfile::TempDir, check: impl AsyncFnOnce(&ServerH
     server.shutdown().unwrap();
 }
 
-fn seed_team_profile(root: &Path, imported: Value) {
+pub(super) fn seed_team_profile(root: &Path, imported: Value) {
     let state_dir = root.join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
     let vault = emp_state::VaultStore::from_sources(None, &state_dir.join("master.key")).unwrap();
@@ -3526,11 +3526,13 @@ fn native_budget_fixture(workspace: &OneShotUpstream, notice: Option<Value>) -> 
     let base = base.trim_end_matches("/v1");
     let endpoint = json!({"value":{"url":format!("{base}/workspace/v1/budget-status"),
         "method":"get","announcement_origin":null},"error":null});
+    let logout = json!({"value":{"url":format!("{base}/workspace/v1/logout"),
+        "method":"post","announcement_origin":null},"error":null});
     let notice = notice.map_or_else(|| endpoint.clone(), |value| json!({"value":value}));
     seed_disabled_team_with(
         root,
         &format!(
-            r#"while read -r line; do case "$line" in *budget_notice*) printf '%s\n' '{notice}';; *) printf '%s\n' '{endpoint}';; esac; done"#
+            r#"while read -r line; do case "$line" in *budget_notice*) printf '%s\n' '{notice}';; *logout*) printf '%s\n' '{logout}';; *) printf '%s\n' '{endpoint}';; esac; done"#
         ),
     );
     let auth = json!({"tokens":{"access_token":"native-token","account_id":"native-owner"}});
@@ -3846,43 +3848,73 @@ fn personal_images_and_realtime_reach_upstream_during_team_drain() {
 
 #[test]
 fn implicit_native_usage_reaches_the_api2_outbox_after_team_stops() {
-    let workspace = OneShotUpstream::start(json!({"day":1,"used":2,"limit":10}));
+    implicit_native_usage_reaches_the_api2_outbox(false);
+}
+
+#[test]
+fn implicit_native_usage_keeps_the_budget_scope_after_logout() {
+    implicit_native_usage_reaches_the_api2_outbox(true);
+}
+
+fn implicit_native_usage_reaches_the_api2_outbox(logout: bool) {
+    use crate::services::request_preparation::{RequestOperation, prepare_request};
+
+    let workspace = OneShotUpstream::start_repeated_wire(
+        200,
+        "application/json",
+        None,
+        if logout { 2 } else { 1 },
+        vec![br#"{"day":1,"used":2,"limit":10}"#.to_vec()],
+    );
     let upstream = OneShotUpstream::start(json!({
         "id":"fixture","object":"response","status":"completed","model":"fixture",
         "output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}
     }));
     let dir = native_budget_fixture(&workspace, None);
+    let catalog = dir.path().join("models_cache.json");
+    std::fs::write(&catalog, br#"{"models":[{"slug":"gpt-6.1-sol"}]}"#).unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        json!({"codex_base_url":upstream.base_url(),"native_catalog_path":catalog}).to_string(),
+    )
+    .unwrap();
     with_runtime_fixture(dir, async |server, _| {
         let state = &server.state;
         let policy = crate::modules::legacy_policy(state);
         policy.isolate_team_for_test();
         change_module(server, "team", "enable", 200).await;
-        let route = native_fixture_route(&upstream.base_url());
-        let hooks = policy.call_hooks(None, None);
-        let (route, hooks) = tokio::task::spawn_blocking({
+        let prepared = tokio::task::spawn_blocking({
             let state = state.clone();
             move || {
-                let owner = crate::modules::AccessContext::default()
-                    .with_hooks(&hooks)
-                    .budget_owner(&state);
-                crate::modules::legacy_policy(&state)
-                    .check_route(&route, None, true, &owner)
-                    .unwrap();
-                (route, hooks)
+                prepare_request(
+                    &state,
+                    json!({"model":"gpt-6.1-sol","input":[]}),
+                    RequestOperation::Responses,
+                    crate::modules::AccessContext::default(),
+                )
+                .unwrap()
             }
         })
         .await
         .unwrap();
         assert_eq!(workspace.observed().0, "/workspace/v1/budget-status");
-        change_module(server, "team", "disable", 200).await;
+        if logout {
+            let address = server.local_addr();
+            let session = format!("X-EMP-Session: {}", server.session_token());
+            let wire = json_request(address.port(), "/api/team/logout", &[&session], b"{}");
+            assert_wire(address, &wire, false, 200).await;
+            assert_eq!(workspace.observed().0, "/workspace/v1/logout");
+        } else {
+            change_module(server, "team", "disable", 200).await;
+        }
         let state = state.clone();
         tokio::task::spawn_blocking(move || {
             let result = crate::services::native::buffered(
                 &state,
-                &route,
-                &json!({}),
-                &json!({"model":"fixture","input":[]}),
-                (&Default::default(), &hooks),
+                &prepared.route,
+                &prepared.config,
+                &prepared.body,
+                (&Default::default(), &prepared.hooks),
                 false,
                 (crate::services::native::buffered_deadline(&state), None),
             )

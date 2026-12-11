@@ -29,7 +29,7 @@ impl LegacyPolicy<'_> {
         tier: Option<&str>,
         owner: &BudgetOwner,
         budget: bool,
-    ) -> Result<(), RequestDenied> {
+    ) -> Result<Option<Arc<crate::modules::team_access::NativeUsage>>, RequestDenied> {
         if owner.deadline_elapsed() {
             return Err(RequestDenied::Deadline);
         }
@@ -40,9 +40,9 @@ impl LegacyPolicy<'_> {
             owner.legacy.is_some(),
         )?;
         if budget {
-            self.model_budget(route, owner)?;
+            return self.model_budget(route, owner);
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn replacement_account(&self, id: &str) -> Option<String> {

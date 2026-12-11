@@ -319,7 +319,8 @@ pub(super) fn resolve(
                     .execution_catalog(
                         config,
                         state.lifecycle.test_hooks.catalog_now(),
-                        Some((&hooks, context.deadline)),
+                        Some(&hooks),
+                        context.deadline,
                     )
                     .0;
                 &fallback

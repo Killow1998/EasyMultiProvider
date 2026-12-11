@@ -1333,17 +1333,12 @@ fn projects_the_credential_used_by_responses_and_images(protocol: Protocol) {
     assert_eq!(saved.status, 200, "{}", saved.text());
     bind_turn("m03-follow-image");
     assert_image("m03-follow-image", "default");
-    match protocol {
-        Protocol::Api2 => assert_image("m03-follow-image", "fast"),
-        Protocol::Api3 => {
-            denied(
-                images("m03-follow-image", "fast"),
-                403,
-                "workspace_fast_forbidden",
-            );
-            fixture.subscription.assert_idle();
-        }
-    }
+    denied(
+        images("m03-follow-image", "fast"),
+        403,
+        "workspace_fast_forbidden",
+    );
+    fixture.subscription.assert_idle();
     fixture.stop();
 }
 

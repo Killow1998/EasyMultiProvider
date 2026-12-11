@@ -1839,6 +1839,7 @@ fn catalog_deadline_includes_the_share_bound_to_a_personal_account() {
         &config,
         4_102_444_700.0,
         None,
+        None,
     );
     assert_eq!(catalog.expires_at, Some(4_102_444_800));
     server.shutdown().unwrap();

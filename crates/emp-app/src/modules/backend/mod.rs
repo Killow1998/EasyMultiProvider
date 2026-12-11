@@ -11,7 +11,7 @@ use crate::{
         http::{error::HttpReply, inference::InferenceOutcome, stream::BodyOutput},
     },
     services::{
-        catalog::{BackendRoutes, CatalogOutcome, effective_catalog},
+        catalog::{BackendRoutes, CatalogOutcome, effective_catalog_until},
         connection_admission::BusinessToken,
         disconnect::{DisconnectMonitor, DisconnectRace},
         observation::request::{Phase, RequestObservation},
@@ -61,10 +61,8 @@ pub(crate) fn lookup_backend<'a>(
     }) else {
         return CatalogOutcome::Unavailable;
     };
-    match routes.outcome {
-        CatalogOutcome::Complete(()) => {}
-        CatalogOutcome::Pending => return CatalogOutcome::Pending,
-        CatalogOutcome::Unavailable => return CatalogOutcome::Unavailable,
+    if routes.unpublished_backend(model) {
+        return CatalogOutcome::Pending;
     }
     let backend_id = route_id.split_once('/').map_or(route_id, |(id, _)| id);
     let Some((responses, compactions)) = module.backends.get(backend_id) else {
@@ -92,16 +90,20 @@ pub(crate) fn relay_http<'a>(
 ) -> Option<InferenceOutcome> {
     let model = body["model"].as_str()?;
     let previous = state.catalog.cached_view();
+    let known = |view: &BackendRoutes| {
+        view.routes.route(model).is_some() || view.routes.unpublished_backend(model)
+    };
     if !state.backend.modules.registry.has_inference_backends()
-        && previous.as_ref().is_none_or(|snapshot| {
-            snapshot.routes.route(model).is_none() && !snapshot.routes.unpublished_backend(model)
-        })
+        && previous.as_deref().is_none_or(|view| !known(view))
     {
         return None;
     }
     let snapshot = previous
-        .filter(|view| view.is_current(state))
-        .or_else(|| effective_catalog(state).ok())?;
+        .filter(|view| view.is_current(state) && (!view.incomplete() || known(view)))
+        .or_else(|| {
+            let deadline = crate::services::native::buffered_deadline(state);
+            effective_catalog_until(state, Some(deadline)).ok()
+        })?;
     let target = match lookup_backend(state, &snapshot, model, compact) {
         CatalogOutcome::Complete(target) => target?,
         CatalogOutcome::Pending | CatalogOutcome::Unavailable => {

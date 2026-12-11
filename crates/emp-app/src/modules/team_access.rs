@@ -21,6 +21,13 @@ pub(crate) struct CallHooks {
     pub(crate) operation: Option<Arc<HookOperation>>,
     pub(crate) catalog_generation: u64,
     pub(super) legacy_team: Option<super::legacy_v2::V2Ref>,
+    pub(crate) native_usage: Option<Arc<NativeUsage>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct NativeUsage {
+    pub(super) identity: String,
+    pub(super) attachment: UsageAttachment,
 }
 
 impl CallHooks {

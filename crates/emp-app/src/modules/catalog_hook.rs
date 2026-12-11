@@ -51,8 +51,26 @@ impl CatalogDelta {
 
     pub(crate) fn unpublished_backend(&self, name: &str) -> bool {
         self.unpublished.contains(name)
-            || self.outcome != CatalogOutcome::Complete(())
-                && matches!(self.route(name), Some(entry) if entry.backend_route_id.is_some())
+    }
+
+    pub(crate) fn mark_unpublished(&mut self, published: Option<&Self>) {
+        self.unpublished = self
+            .routes
+            .iter()
+            .filter_map(|(name, index)| {
+                let entry = &self.added[*index];
+                entry.backend_route_id.as_ref()?;
+                let prior = published.and_then(|published| {
+                    let route = published.route(name)?;
+                    let (old, _) = published.backend(&route.owner)?;
+                    let (current, _) = self.backend(&entry.owner)?;
+                    (std::ptr::eq(old, current) && route.model.is_some()).then_some(route)
+                });
+                let confirmed = entry.model.is_some()
+                    && prior.is_some_and(|route| entry.backend_route_id == route.backend_route_id);
+                (!confirmed).then(|| name.clone())
+            })
+            .collect();
     }
 
     pub(crate) fn retain_published(self, published: &Self, catalog: &mut Value) -> Self {

@@ -178,12 +178,13 @@ pub(super) async fn child(
 }
 
 fn run(slots: usize, check: impl AsyncFnOnce(&ServerHandle, &Path, &TcpListener, &str, &str)) {
-    run_with(slots, false, |_, _| None, check);
+    run_with(slots, false, budget(), |_, _| None, check);
 }
 
 fn run_with(
     slots: usize,
     isolated_gateway: bool,
+    case_budget: std::time::Duration,
     configure: impl FnOnce(&tempfile::TempDir, &mut Value) -> Option<std::path::PathBuf>,
     check: impl AsyncFnOnce(&ServerHandle, &Path, &TcpListener, &str, &str),
 ) {
@@ -285,7 +286,7 @@ fn run_with(
             device["api_key"].as_str().unwrap()
         );
         timeout(
-            budget(),
+            case_budget,
             check(
                 &server,
                 root.path(),
@@ -854,6 +855,170 @@ async fn inference_parent(
 }
 
 #[test]
+fn catalog_http_keeps_an_independent_published_backend_after_grant_expiry() {
+    use crate::tests::module_process_contract::registry::seed_team_profile;
+    use crate::tests::native_api_contract::images::team_hooks::install_contract;
+    use emp_modules::manifest::HookPhase::ProjectCatalog;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const SHARED: &str = "team-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const EXPIRY: i64 = 4_102_444_800;
+    run_with(
+        2,
+        false,
+        budget(),
+        |root, config| {
+            seed_team_profile(
+                root.path(),
+                json!({
+                    (SHARED):{"workspace":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "share":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":1,
+                        "available":true,"expires_at":EXPIRY},
+                }),
+            );
+            config["providers"].as_array_mut().unwrap().push(json!({
+                "id":SHARED,"base_url":"https://example.test/v1","protocol":"responses","api_key":"fixture",
+            }));
+            config["models"].as_array_mut().unwrap().push(json!({
+                "id":"shared/model","provider":SHARED,"upstream_id":"model",
+            }));
+            None
+        },
+        async |server, root, _, auth, _| {
+            let expired = std::sync::Arc::new(AtomicBool::new(false));
+            let (team, broken) = std::thread::scope(|thread| {
+                thread.spawn(|| {
+                    let grant = expired.clone();
+                    let team = install_contract(
+                        server, root, "team", 1,
+                        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+                        json!({(ProjectCatalog.method()):"host_reply"}),
+                        move |_| Ok(json!({"status":"claimed","value":{
+                            "hide":if grant.load(Ordering::Acquire) { vec!["shared/model"] } else { vec![] },
+                            "add":[],
+                        }})),
+                    );
+                    let fail = expired.clone();
+                    let broken = install_contract(
+                        server, root, "catalog-fixture", 1,
+                        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+                        json!({(ProjectCatalog.method()):"host_reply"}),
+                        move |_| Ok(if fail.load(Ordering::Acquire) {
+                            json!({"status":"invalid"})
+                        } else {
+                            json!({"status":"declined"})
+                        }),
+                    );
+                    (team, broken)
+                }).join().unwrap()
+            });
+            let (process, listener, _) = start_inference(server, root, true).await;
+            let published = server.state.catalog.backend_routes().unwrap();
+            assert_eq!(published.routes.expires_at, Some(EXPIRY));
+            assert!(
+                published.catalog["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|model| model["slug"] == "shared/model")
+            );
+            expired.store(true, Ordering::Release);
+            *server
+                .state
+                .lifecycle
+                .test_hooks
+                .catalog_clock
+                .lock()
+                .unwrap() = Some(EXPIRY as f64);
+
+            let wire = json_request(
+                server.local_addr().port(),
+                RESPONSES,
+                &[auth],
+                br#"{"model":"fixture/inference","input":"fixture","stream":true}"#,
+            );
+            let mut client = send(server, &wire).await;
+            let mut side = tokio::select! {
+                side = accept_sideband(&listener) => side,
+                reply = read_head(&mut client) => panic!("published backend did not dispatch: {reply:?}"),
+            };
+            assert_eq!(
+                fields(&read_head(&mut side).await.unwrap(), OPERATION_HEADER).len(),
+                1
+            );
+            side.write_u8(b'f').await.unwrap();
+            assert_status(&read_head(&mut client).await.unwrap(), 200);
+            let cached = server.state.catalog.cached_view().unwrap();
+            assert!(
+                cached.catalog["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|model| model["slug"] != "shared/model")
+            );
+            process.stop().await.unwrap();
+            drop((team, broken));
+        },
+    );
+}
+
+#[test]
+fn catalog_http_rechecks_a_backend_missing_from_the_cold_incomplete_view() {
+    use crate::tests::native_api_contract::images::team_hooks::install_contract;
+    use emp_modules::manifest::HookPhase::ProjectCatalog;
+
+    run_with(
+        2,
+        false,
+        ProjectCatalog.local_budget() + budget(),
+        |_, _| None,
+        async |server, root, _, auth, _| {
+            let broken =
+                std::thread::scope(|thread| {
+                    thread.spawn(|| install_contract(
+                server, root, "catalog-fixture", 1,
+                json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+                json!({(ProjectCatalog.method()):{"status":"invalid"}}),
+                |_| Ok(Value::Null),
+            )).join().unwrap()
+                });
+            let (mut command, listener) = super::fixture_with_sideband("data").await;
+            let calls = root.join("catalog-calls");
+            let model = "aero/recovered";
+            command
+                .env(CATALOG_CALLS, &calls)
+                .env(CATALOG_RACE_MODEL, model);
+            let process = publish(server, root, 1, command).await;
+            let state = server.state.clone();
+            let initial = tokio::task::spawn_blocking(move || {
+                crate::services::catalog::refresh_backend_routes(&state).unwrap()
+            });
+            let mut gate = accept_sideband(&listener).await;
+            let initial = initial.await.unwrap();
+            assert!(!initial.routes.unpublished_backend(model));
+            assert!(server.state.catalog.backend_routes().is_none());
+            gate.write_u8(b'r').await.unwrap();
+            let body = json!({"model":model,"input":"fixture","stream":true});
+            let address = server.local_addr();
+            let wire = json_request(
+                address.port(),
+                RESPONSES,
+                &[auth],
+                body.to_string().as_bytes(),
+            );
+            let reply = assert_wire(address, &wire, false, 503).await;
+            assert_eq!(
+                json_body(&reply)["error"]["code"],
+                "aero_runtime_unavailable"
+            );
+            assert_eq!(std::fs::read(calls).unwrap(), b"pp");
+            process.stop().await.unwrap();
+            drop(broken);
+        },
+    );
+}
+
+#[test]
 fn cold_incomplete_catalog_returns_unavailable_for_a_declared_backend() {
     run(2, async |server, root, _, auth, _| {
         use crate::tests::native_api_contract::images::team_hooks::install_contract;
@@ -972,6 +1137,7 @@ fn stale_api3_catalog_does_not_block_an_available_api2_aero_callback() {
     run_with(
         2,
         false,
+        budget(),
         |root, _| {
             install_api2_aero_fixture(root.path());
             None
@@ -1138,6 +1304,7 @@ fn team_drain_keeps_aero_callable(drain_after_hooks: bool) {
     run_with(
         2,
         false,
+        budget(),
         |root, config| {
             let base = config["codex_base_url"].as_str().unwrap();
             seed_api2_team_report(root.path(), &format!("{base}/report"));
@@ -1439,6 +1606,7 @@ fn cancelled_native_callback_finishes_refresh_without_retrying() {
     run_with(
         1,
         false,
+        budget(),
         |directory, config| {
             let root = crate::tests::credential_root(directory);
             config["accounts"] = json!([{
@@ -1667,6 +1835,7 @@ fn check_forwardable_authorization(isolated_gateway: bool) {
     run_with(
         2,
         isolated_gateway,
+        budget(),
         |_, config| {
             let base = config["codex_base_url"].clone();
             config["providers"].as_array_mut().unwrap().push(json!({

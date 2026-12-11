@@ -1,6 +1,6 @@
 use super::{
-    SIDEBAND, accept_sideband, budget, fixture_with_sideband, read_control_request,
-    registry::with_registry_server, sideband, write_response,
+    SIDEBAND, accept_sideband, budget, fixture_with_sideband, read_control_message,
+    read_control_request, registry::with_registry_server, sideband, write_response,
 };
 use crate::{
     http::request::request_body_timeout,
@@ -153,7 +153,17 @@ pub(super) fn child(mut output: File) {
                         "owner":owner,"model":{"display_name":"Fixture backend"},"family_id":"fixture",
                         "source_ids":["demo/model"],"backend_route_id":"fixture"}]}}).to_string();
                     loop {
-                        let request = read_control_request(&mut input, HookPhase::ProjectCatalog.method());
+                        let request = read_control_message(&mut input);
+                        if request["method"] == "$/cancelRequest"
+                            && let Some((cancelled, mut gate)) = held.take()
+                        {
+                            assert_eq!(request["params"]["id"], cancelled["id"]);
+                            let mut release = [0];
+                            gate.read_exact(&mut release).unwrap();
+                            assert_eq!(release, [b'r']);
+                            continue;
+                        }
+                        assert_eq!(request["method"], HookPhase::ProjectCatalog.method());
                         calls.write_all(b"p").unwrap();
                         write_response(&mut output, &request["id"], &projection);
                         if let Some((request, mut gate)) = held.take() {
