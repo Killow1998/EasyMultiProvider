@@ -148,10 +148,10 @@ pub(super) fn child(mut output: File) {
                         calls.write_all(b"p").unwrap();
                         (request, sideband())
                     });
-                    let projection = json!({"status":"claimed","value":{
+                    let mut projection = json!({"status":"claimed","value":{
                         "hide":[],"add":[{"id":model.as_deref().unwrap_or("fixture/inference"),
                         "owner":owner,"model":{"display_name":"Fixture backend"},"family_id":"fixture",
-                        "source_ids":["demo/model"],"backend_route_id":"fixture"}]}}).to_string();
+                        "source_ids":["demo/model"],"backend_route_id":"fixture"}]}});
                     loop {
                         let request = read_control_message(&mut input);
                         if request["method"] == "$/cancelRequest"
@@ -165,7 +165,12 @@ pub(super) fn child(mut output: File) {
                         }
                         assert_eq!(request["method"], HookPhase::ProjectCatalog.method());
                         calls.write_all(b"p").unwrap();
-                        write_response(&mut output, &request["id"], &projection);
+                        if owner == "aero" && race_model.is_none() {
+                            let profile = &request["params"]["input"]["own_settings"][0];
+                            projection["value"]["add"][0]["source_ids"] =
+                                json!([profile["planner"]["model"], profile["executor"]["model"]]);
+                        }
+                        write_response(&mut output, &request["id"], &projection.to_string());
                         if let Some((request, mut gate)) = held.take() {
                             let mut release = [0];
                             gate.read_exact(&mut release).unwrap();

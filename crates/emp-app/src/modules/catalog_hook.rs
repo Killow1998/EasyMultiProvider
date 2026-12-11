@@ -67,7 +67,10 @@ impl CatalogDelta {
                     (std::ptr::eq(old, current) && route.model.is_some()).then_some(route)
                 });
                 let confirmed = entry.model.is_some()
-                    && prior.is_some_and(|route| entry.backend_route_id == route.backend_route_id);
+                    && prior.is_some_and(|route| {
+                        entry.backend_route_id == route.backend_route_id
+                            && entry.source_ids == route.source_ids
+                    });
                 (!confirmed).then(|| name.clone())
             })
             .collect();

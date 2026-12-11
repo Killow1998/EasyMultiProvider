@@ -963,6 +963,80 @@ fn catalog_http_keeps_an_independent_published_backend_after_grant_expiry() {
 }
 
 #[test]
+fn catalog_http_waits_to_publish_an_aero_pair_with_changed_sources() {
+    use crate::tests::native_api_contract::images::team_hooks::install_contract;
+    use emp_modules::manifest::HookPhase::ProjectCatalog;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    run_with(
+        2,
+        false,
+        budget(),
+        |_, config| {
+            config["models"].as_array_mut().unwrap().push(json!({
+                "id":"demo/new-executor","provider":"demo","upstream_id":"new-executor","enabled":true,
+            }));
+            None
+        },
+        async |server, root, _, auth, _| {
+            let (mut command, listener) = super::fixture_with_sideband("data").await;
+            command
+                .env(CATALOG_CALLS, root.join("catalog-calls"))
+                .env(super::AERO_CATALOG_MODEL, "aero/fixture");
+            let process = publish(server, root, 1, command).await;
+            let refresh = || {
+                let state = server.state.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::services::catalog::refresh_backend_routes(&state).unwrap()
+                })
+            };
+            let published = refresh().await.unwrap();
+            assert_eq!(
+                published.routes.resolve("aero/fixture"),
+                Some("aero/fixture")
+            );
+
+            let failing = std::sync::Arc::new(AtomicBool::new(true));
+            let broken = std::thread::scope(|thread| {
+                let failing = failing.clone();
+                thread.spawn(move || install_contract(
+                    server, root, "catalog-fixture", 1,
+                    json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+                    json!({(ProjectCatalog.method()):"host_reply"}),
+                    move |_| Ok(json!({
+                        "status": if failing.load(Ordering::Acquire) { "invalid" } else { "declined" },
+                    })),
+                )).join().unwrap()
+            });
+            server.state.backend.configuration.lock().unwrap()["aero_profiles"][0]["executor"]["model"] =
+                json!("demo/new-executor");
+            let address = server.local_addr();
+            let wire = json_request(
+                address.port(),
+                RESPONSES,
+                &[auth],
+                br#"{"model":"aero/fixture","input":"fixture","stream":true}"#,
+            );
+            let reply = tokio::select! {
+                _ = accept_sideband(&listener) => panic!("Aero dispatched before the source change was published"),
+                reply = assert_wire(address, &wire, false, 503) => reply,
+            };
+            assert_eq!(
+                json_body(&reply)["error"]["code"],
+                "aero_runtime_unavailable"
+            );
+            let current = server.state.catalog.backend_routes().unwrap();
+            assert!(std::sync::Arc::ptr_eq(&published, &current));
+
+            failing.store(false, Ordering::Release);
+            assert!(!refresh().await.unwrap().incomplete());
+            process.stop().await.unwrap();
+            drop(broken);
+        },
+    );
+}
+
+#[test]
 fn catalog_http_rechecks_a_backend_missing_from_the_cold_incomplete_view() {
     use crate::tests::native_api_contract::images::team_hooks::install_contract;
     use emp_modules::manifest::HookPhase::ProjectCatalog;

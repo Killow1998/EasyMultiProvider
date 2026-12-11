@@ -1,4 +1,4 @@
-use crate::support::modules::{BuiltModule, Fault};
+use crate::support::modules::{BuiltModule, Fault, ModuleEmp};
 use crate::support::team::{Protocol, SHARED_MODEL, Team, denied, next_event, poll, report, team};
 use serde_json::{Value, json};
 
@@ -1133,6 +1133,42 @@ fn sync_files_survive_restart_and_failed_commit(protocol: Protocol) {
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_api2_follow_images_checks_fast_for_a_retained_subscription() {
+    let mut fixture = Team::start(Protocol::Api2);
+    fixture.share();
+    fixture.token.push_str("-local");
+    import_personal_login(&fixture, &fixture.token);
+    let emp = &fixture.devices[1];
+    assert_eq!(team(emp, "sync", json!({}), 200)["synced"], 1);
+    fixture.seed_subscription_catalog("kept");
+
+    fixture
+        .subscription
+        .reply_json(&json!({"id":"resp_retained","object":"response",
+        "status":"completed","model":SHARED_MODEL,"output":[]}));
+    let reply = emp.responses(&json!({"model":format!("kept/{SHARED_MODEL}"),"input":"fixture",
+        "service_tier":"default","client_metadata":{"x-codex-turn-metadata":"{\"turn_id\":\"retained\"}"}}));
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let forwarded = fixture.subscription.next_forwarded();
+    assert_eq!(
+        forwarded.headers["authorization"],
+        format!("Bearer {}", fixture.token)
+    );
+
+    fixture
+        .subscription
+        .reply_json(&json!({"created":1,"data":[{"b64_json":"ZmFrZQ=="}]}));
+    denied(
+        request_images(emp, "retained", "fast"),
+        403,
+        "workspace_fast_forbidden",
+    );
+    fixture.subscription.assert_idle();
+    fixture.stop();
+}
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
 fn m03_api2_projects_the_credential_used_by_responses_and_images() {
     projects_the_credential_used_by_responses_and_images(Protocol::Api2);
 }
@@ -1143,8 +1179,26 @@ fn m03_api3_projects_the_credential_used_by_responses_and_images() {
     projects_the_credential_used_by_responses_and_images(Protocol::Api3);
 }
 
+fn request_images(emp: &ModuleEmp, turn: &str, tier: &str) -> crate::support::Response {
+    use crate::support::{NATIVE_TOKEN, http};
+
+    http(
+        emp.port,
+        "POST",
+        "/v1/images/generations",
+        &[
+            ("Authorization", &format!("Bearer {NATIVE_TOKEN}")),
+            ("Content-Type", "application/json"),
+            ("x-codex-image-turn-id", turn),
+        ],
+        json!({"model":"gpt-image-2","prompt":"fixture","service_tier":tier})
+            .to_string()
+            .as_bytes(),
+    )
+}
+
 fn projects_the_credential_used_by_responses_and_images(protocol: Protocol) {
-    use crate::support::{NATIVE_TOKEN, WebSocket, WebSocketUpstream, http, write_file};
+    use crate::support::{WebSocket, WebSocketUpstream, write_file};
     use emp_test_support::{Deadline, test_timeout};
     use serde_json::Value;
     use std::fs;
@@ -1272,21 +1326,7 @@ fn projects_the_credential_used_by_responses_and_images(protocol: Protocol) {
             .subscription
             .reply_json(&json!({"created":1,"data":[{"b64_json":"ZmFrZQ=="}]}));
     };
-    let images = |turn: &str, tier: &str| {
-        http(
-            emp.port,
-            "POST",
-            "/v1/images/generations",
-            &[
-                ("Authorization", &format!("Bearer {NATIVE_TOKEN}")),
-                ("Content-Type", "application/json"),
-                ("x-codex-image-turn-id", turn),
-            ],
-            json!({"model":"gpt-image-2","prompt":"fixture","service_tier":tier})
-                .to_string()
-                .as_bytes(),
-        )
-    };
+    let images = |turn: &str, tier: &str| request_images(emp, turn, tier);
     let assert_image = |turn: &str, tier: &str| {
         let reply = images(turn, tier);
         assert_eq!(reply.status, 200, "{}", reply.text());

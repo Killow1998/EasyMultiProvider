@@ -110,6 +110,13 @@ impl TeamState {
 }
 
 impl LegacyPolicy<'_> {
+    pub(in crate::modules::legacy_v2) fn matching_source(&self, identity: &str) -> Option<String> {
+        let store = self.0.backend.team.profile().store.lock().ok()?;
+        let store = store.as_ref()?;
+        let (id, _) = store.matching_share(store.session.as_ref()?.workspace(), identity)?;
+        Some(id.clone())
+    }
+
     pub(crate) fn replacement_subscription<'a>(
         &self,
         accounts: &'a [Value],

@@ -138,15 +138,19 @@ impl<'state> LegacyPolicy<'state> {
         context: AccessContext<'_, '_>,
     ) -> Result<Option<Option<UsageAttachment>>, NativeHttpError> {
         let facts = team_hooks::route_facts(self.0, route, operation, identity, tier);
-        if operation == AccessOperation::Images
-            && facts.credential_source.shared
-            && !context.team_owns_budget(self.0)
-        {
+        if operation == AccessOperation::Images && !context.team_owns_budget(self.0) {
             let active = context.budget_owner(self.0).legacy.is_some();
             let profile = self.0.backend.team.profile();
-            profile
-                .check_service(&facts.credential_source.id, true, active, tier)
-                .map_err(|denial| denial.public_error(self.0))?;
+            let source = &facts.credential_source;
+            let shared = source
+                .shared
+                .then(|| source.id.clone())
+                .or_else(|| self.matching_source(source.identity.as_deref().filter(|_| active)?));
+            if let Some(id) = shared {
+                profile
+                    .check_service(&id, true, active, tier)
+                    .map_err(|denial| denial.public_error(self.0))?;
+            }
         }
         self.check_access(facts, context).await
     }
