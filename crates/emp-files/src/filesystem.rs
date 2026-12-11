@@ -336,6 +336,8 @@ pub fn atomic_write(
     file.write_all(data)
         .and_then(|()| file.sync_all())
         .map_err(|_| FilesystemError::ManagedFileUnavailable)?;
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
+    test_commits::before_commit(path)?;
     file.commit()
         .map_err(|_| FilesystemError::ManagedFileUnavailable)?;
     #[cfg(feature = "test-support")]
@@ -394,6 +396,22 @@ mod test_commits {
         if let Some(commits) = COUNTERS.lock().unwrap().get_mut(path) {
             *commits += 1;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn before_commit(path: &Path) -> Result<(), super::FilesystemError> {
+        use super::{FilesystemError, Write, fs};
+        if std::env::var_os("EMP_TEST_FAIL_FILE_COMMIT").as_deref() != Some(path.as_os_str()) {
+            return Ok(());
+        }
+        if std::env::var_os("EMP_TEST_FAIL_FILE_COMMIT_MUTATE").is_some() {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .and_then(|mut file| file.write_all(b"\n"))
+                .expect("mutate fixture before failed replacement");
+        }
+        Err(FilesystemError::ManagedFileUnavailable)
     }
 }
 

@@ -1,6 +1,7 @@
 pub(crate) mod identities;
 mod queries;
 use crate::app::ServerState;
+use crate::lifecycle::after_ready;
 use crate::util::system_now;
 use emp_codex::usage_history::UsageHistoryScanner;
 use emp_state::usage::{
@@ -176,11 +177,11 @@ impl UsageState {
 pub(crate) fn workers(
     state: &Arc<ServerState>,
     started: &mut Vec<JoinHandle<()>>,
+    start: &tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    let history_state = Arc::clone(state);
     let history = std::thread::Builder::new()
         .name("emp-usage-history".into())
-        .spawn(move || {
+        .spawn(after_ready(start, Arc::clone(state), |history_state| {
             let usage = &history_state.backend.usage;
             while !history_state.lifecycle.shutdown.load(Ordering::Acquire)
                 && !usage.history.stop.load(Ordering::Acquire)
@@ -222,7 +223,7 @@ pub(crate) fn workers(
                 );
                 usage.wait_for_scan(&history_state, revision);
             }
-        })
+        }))
         .inspect_err(|_| {
             state.backend.diagnostics.journal.event(
                 "warning",
@@ -231,8 +232,7 @@ pub(crate) fn workers(
             )
         })?;
     started.push(history);
-    let price_state = Arc::clone(state);
-    let refresh = move || {
+    let refresh = after_ready(start, Arc::clone(state), |price_state| {
         let usage = &price_state.backend.usage;
         if usage.ledger.prices.snapshot(system_now())["model_count"]
             .as_u64()
@@ -262,7 +262,7 @@ pub(crate) fn workers(
                 usage.wait_for_prices(&price_state, 3600.0);
             }
         }
-    };
+    });
     let prices = state
         .lifecycle
         .test_hooks

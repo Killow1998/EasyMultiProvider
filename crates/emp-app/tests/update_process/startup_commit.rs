@@ -299,6 +299,57 @@ fn unsnapshotable_install_table_rolls_back_before_ready() {
     rollback_at_ready(true, |_| {}, |_, _| {});
 }
 
+#[test]
+fn replacement_failure_recovers_only_an_unchanged_install_table() {
+    for changed in [true, false] {
+        let upstream = Upstream::start();
+        upstream.reply_json(&json!({"id":"resp_original","object":"response","status":"completed","model":"upstream-model","output":[]}));
+        let (mut fixture, saved) = migration::seed(Workspace::with_routes(&upstream), false);
+        fixture.stage_with("gateway", false, ":");
+        let settings = fixture.modules.join("modules.json");
+        let output = fixture.workspace.root.join("candidate.stdout");
+        let original = format!(" {saved}\n");
+        fs::write(&settings, &original).unwrap();
+        let _core = fixture.start_candidate_with(|command| {
+            command
+                .env("EMP_TEST_FAIL_FILE_COMMIT", &settings)
+                .stdout(fs::File::create(&output).unwrap());
+            if changed {
+                command.env("EMP_TEST_FAIL_FILE_COMMIT_MUTATE", "1");
+            }
+        });
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+        fixture.validated_ready(&deadline);
+        fs::write(fixture.job.join("success"), []).unwrap();
+        eventually(&deadline, "Core finishes update recovery", || {
+            fs::read_to_string(&output)
+                .ok()
+                .filter(|text| text.contains("EMP listening on "))
+        });
+        let starts = fixture.starts("gateway");
+        let gateway = migration::status_row(fixture.port(), &fixture.session(), "gateway");
+        if changed {
+            assert_eq!(starts.len(), 1);
+            assert_eq!(
+                fs::read_to_string(&settings).unwrap(),
+                format!("{original}\n\n")
+            );
+            assert!(gateway["active_revision"].is_null(), "{gateway}");
+            assert_eq!(gateway["error"], "module_start_failed");
+        } else {
+            assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+            let response = fixture.inference(DEVICE_KEY, "responses/model");
+            assert_eq!(response.status, 200, "{}", response.text());
+            assert_eq!(starts.len(), 2);
+            assert_eq!(
+                gateway["active_revision"],
+                saved["gateway"]["artifact"]["digest"]
+            );
+            assert_eq!(upstream.next_forwarded().path, "/v1/responses");
+        }
+    }
+}
+
 fn rollback_at_ready(
     oversized: bool,
     prepare: impl FnOnce(&mut UpdateFixture),

@@ -241,7 +241,8 @@ fn history_scan_has_a_worker_receipt_and_publishes_completion_over_sse() {
     assert_eq!(status["acknowledged"], 0);
     assert_eq!(status["completed"], 0);
     let mut workers = Vec::new();
-    crate::services::usage::workers(&server.state, &mut workers).unwrap();
+    let (_release, ready) = tokio::sync::watch::channel(true);
+    crate::services::usage::workers(&server.state, &mut workers, &ready).unwrap();
     let completed = loop {
         let frame = read_sse_frame(&mut reader);
         if frame.event() == Some("usage-updated") {

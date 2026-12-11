@@ -1,4 +1,4 @@
-use super::{ServerHandle, UpdateStartupMarkers};
+use super::{ServerHandle, UpdateStartupMarkers, after_ready, signals::ExitSignals};
 use crate::app::{BackendSources, BackendState, ServerState};
 use crate::cli::is_loopback;
 use crate::error::AppError;
@@ -126,21 +126,29 @@ impl ServerHandle {
         native_auth_path: PathBuf,
         open_browser: bool,
         markers: UpdateStartupMarkers,
-    ) -> Result<Self, AppError> {
-        Self::start_with_config_options_inner(StartupContext {
-            host,
-            port,
-            config_path,
-            codex_binary,
-            native_auth_path,
-            open_browser,
-            markers,
-            http_client_override: None,
-            admission: ConnectionAdmissionConfig::default(),
-            enable_catalog_refresh_worker: true,
-            external_key: crate::startup_recovery::external_key(),
-            official_models: emp_state::official_registry::snapshot,
-        })
+    ) -> Result<(Self, ExitSignals), AppError> {
+        let (handle, signals) = Self::start_with_workers(
+            StartupContext {
+                host,
+                port,
+                config_path,
+                codex_binary,
+                native_auth_path,
+                open_browser,
+                markers,
+                http_client_override: None,
+                admission: ConnectionAdmissionConfig::default(),
+                enable_catalog_refresh_worker: true,
+                external_key: crate::startup_recovery::external_key(),
+                official_models: emp_state::official_registry::snapshot,
+            },
+            Self::spawn_workers,
+            true,
+        )?;
+        Ok((
+            handle,
+            signals.expect("exit notifications registered during startup"),
+        ))
     }
 
     #[cfg(all(test, unix))]
@@ -219,14 +227,11 @@ impl ServerHandle {
         })
     }
 
-    fn start_with_config_options_inner(context: StartupContext<'_>) -> Result<Self, AppError> {
-        Self::start_with_workers(context, Self::spawn_workers)
-    }
-
     fn start_with_workers(
         context: StartupContext<'_>,
         spawn_workers: impl FnOnce(&mut Self, bool, &WorkerStart) -> Result<(), AppError>,
-    ) -> Result<Self, AppError> {
+        service_workers: bool,
+    ) -> Result<(Self, Option<ExitSignals>), AppError> {
         let budget = super::resources::prepare();
         let config_path = emp_state::config::resolve_user_path(context.config_path);
         let state_root = config_path
@@ -300,6 +305,8 @@ impl ServerHandle {
         let state = Arc::clone(&handle.state);
         let modules = &state.backend.modules;
         let manager = &state.lifecycle.updates().manager;
+        let mut signals = None;
+        let mut usage_spawn_failed = false;
         let started = (|| {
             let (ready, start) = watch::channel(false);
             let pending = receipt
@@ -314,6 +321,12 @@ impl ServerHandle {
                     &serde_json::json!({"port": handle.local_addr.port()}),
                 );
                 spawn_workers(&mut handle, enable_catalog_refresh_worker, &start)?;
+                if service_workers {
+                    crate::services::usage::workers(&state, &mut handle.workers, &start)
+                        .inspect_err(|_| usage_spawn_failed = true)?;
+                    let _entered = state.backend.transport.runtime.enter();
+                    signals = Some(ExitSignals::new(Arc::clone(&state))?);
+                }
                 handle.spawn_waiting(&start, "emp-module-migration", move |state| {
                     state.backend.modules.migrate(&state, &pending)
                 })
@@ -333,11 +346,16 @@ impl ServerHandle {
             Ok(())
         })();
         if let Err(error) = started {
-            handle.confirm_worker_startup_failure(&startup_error_fields(&error));
+            let fields = if usage_spawn_failed {
+                serde_json::json!({"stage":"background_workers", "error_class":"startup_error"})
+            } else {
+                startup_error_fields(&error)
+            };
+            handle.confirm_worker_startup_failure(&fields);
             let _ = handle.shutdown();
             return Err(error);
         }
-        Ok(handle)
+        Ok((handle, signals))
     }
 
     fn start_recorded(
@@ -465,13 +483,11 @@ impl ServerHandle {
         name: &str,
         run: impl FnOnce(Arc<ServerState>) + Send + 'static,
     ) -> Result<(), AppError> {
-        let mut start = start.clone();
-        self.spawn_worker(name, move |state| {
-            let ready = start.wait_for(|ready| *ready);
-            if state.backend.transport.runtime.block_on(ready).is_ok() {
-                run(state);
-            }
-        })
+        let worker = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(after_ready(start, Arc::clone(&self.state), run))?;
+        self.workers.push(worker);
+        Ok(())
     }
 }
 

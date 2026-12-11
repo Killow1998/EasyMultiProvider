@@ -15,7 +15,10 @@ use emp_modules::{
     handshake::required_capabilities,
     manifest::{ApiRequirement, HostApi},
 };
-use emp_state::FileTransaction;
+use emp_state::{
+    FileTransaction, MAX_TRANSACTION_FILE_BYTES,
+    filesystem::{open_regular, read_to_limit},
+};
 use emp_updater::manager::{PreparedModules, UpdateManager};
 use emp_updater::release::{Compatibility, CoreRelease, ModuleDownload, ModuleQuery};
 use emp_updater::worker::{ModulePreparation, PreparedModule, StartupPlan};
@@ -25,7 +28,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -712,6 +715,12 @@ struct Deployment<'a> {
     running: Option<Box<dyn FnOnce() -> bool>>,
 }
 
+fn install_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    open_regular(path)?
+        .map(|(mut file, _)| read_to_limit(&mut file, MAX_TRANSACTION_FILE_BYTES))
+        .transpose()
+}
+
 impl<'a> Probe<'a> {
     fn merge(&self, saved: &Installs, updated: Option<Install>) -> Installs {
         let mut saved = saved.clone();
@@ -746,10 +755,15 @@ impl<'a> Probe<'a> {
             let mut pending = modules.pending_installs.lock().unwrap();
             let merged = self.merge(&saved, updated);
             let mut files = FileTransaction::new();
+            let path = modules.packages.settings_path();
+            let original_bytes = install_bytes(&path);
             if let Err(write_error) = self.write(&merged, &mut files) {
-                files
-                    .rollback()
-                    .map_err(|_| error("module_install_rollback_failed"))?;
+                if files.rollback().is_err()
+                    && !matches!((original_bytes, install_bytes(&path)),
+                        (Ok(original), Ok(current)) if original == current)
+                {
+                    return Err(error("module_install_rollback_failed"));
+                }
                 return Err(StartError::InstallUnchanged(io::Error::other(write_error)));
             }
             let original = std::mem::replace(&mut *saved, merged);

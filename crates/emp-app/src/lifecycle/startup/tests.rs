@@ -8,6 +8,12 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 impl ServerHandle {
+    pub(super) fn start_with_config_options_inner(
+        context: StartupContext<'_>,
+    ) -> Result<Self, AppError> {
+        Self::start_with_workers(context, Self::spawn_workers, false).map(|(handle, _)| handle)
+    }
+
     #[cfg(unix)]
     pub(crate) fn has_worker(&self, name: &str) -> bool {
         self.workers
@@ -171,6 +177,7 @@ fn worker_start_failure_closes_admission_and_signals_usage_before_the_journal_re
                     );
                     Err(AppError::Io(io::ErrorKind::WouldBlock.into()))
                 },
+                false,
             )
             .err()
         });
@@ -224,50 +231,48 @@ fn price_worker_start_failure_closes_admission_and_signals_usage_before_the_jour
     let directory = emp_test_support::fixture_dir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let config_path = root.join("config.json");
-    let server =
-        ServerHandle::start_with_config("127.0.0.1".parse().unwrap(), 0, &config_path).unwrap();
-    let address = server.local_addr;
-    let state = Arc::clone(&server.state);
-    let journal = &state.backend.diagnostics.journal;
-    let (scan_started, scanning) = mpsc::channel();
-    journal.gate_next_event("usage_scan_started", move || {
-        let _ = scan_started.send(());
-    });
     let (entered, writing) = mpsc::channel();
     let (resume, release) = mpsc::channel();
     let startup = Observation::spawn(move |probe| {
-        probe.observe(|&deadline| {
-            let hooks = &server.state.lifecycle.test_hooks;
-            *hooks.price_spawn_failure.lock().unwrap() = Some(Box::new(move |journal| {
-                if let Err(error) = scanning.recv_timeout(deadline.remaining()) {
-                    return io::Error::other(error);
-                }
-                journal.gate_next_event("startup_failure", move || {
-                    let _ = entered.send(());
-                    let _ = release.recv();
-                });
-                io::ErrorKind::WouldBlock.into()
-            }));
-            super::super::run_started_server(server, false, UpdateStartupMarkers::default())
+        probe.observe(|_| {
+            ServerHandle::start_with_workers(
+                local_startup(&config_path),
+                |server, _, _| {
+                    let state = Arc::clone(&server.state);
+                    let address = server.local_addr;
+                    let hooks = &server.state.lifecycle.test_hooks;
+                    *hooks.price_spawn_failure.lock().unwrap() = Some(Box::new(move |journal| {
+                        journal.gate_next_event("startup_failure", move || {
+                            let _ = entered.send((state, address));
+                            let _ = release.recv();
+                        });
+                        io::ErrorKind::WouldBlock.into()
+                    }));
+                    Ok(())
+                },
+                true,
+            )
         });
     });
-    let release_receipt = resume;
     let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
     let result = startup.begin(
         deadline,
         "price worker startup failure returns after shutdown",
     );
-    let receipt = writing.recv_timeout(deadline.remaining());
-    if receipt.is_err() {
-        state.request_shutdown();
-    }
-    receipt.expect("startup_failure reached the journal writer");
+    let (state, address) = writing
+        .recv_timeout(deadline.remaining())
+        .expect("startup_failure reached the journal writer");
     assert_admission_closed_and_usage_signaled(&state, address, deadline);
-    release_receipt.send(()).unwrap();
+    resume.send(()).unwrap();
     assert!(
         matches!(result.wait().unwrap(), Err(AppError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock)
     );
     let records = crate::tests::live_journal(&root);
+    assert!(
+        !records
+            .iter()
+            .any(|record| record["event"] == "usage_scan_started")
+    );
     assert!(
         records
             .iter()
@@ -277,6 +282,23 @@ fn price_worker_start_failure_closes_admission_and_signals_usage_before_the_jour
     assert_eq!(records.last().unwrap()["event"], "shutdown_complete");
     assert!(ServiceOwner::acquire(&root.join("state")).is_ok());
     println!("\n{CHILD_PASSED}");
+}
+
+fn local_startup(config_path: &Path) -> StartupContext<'_> {
+    StartupContext {
+        host: "127.0.0.1".parse().unwrap(),
+        port: 0,
+        config_path,
+        codex_binary: "missing-test-codex",
+        native_auth_path: config_path.with_file_name("codex").join("auth.json"),
+        open_browser: false,
+        markers: UpdateStartupMarkers::default(),
+        http_client_override: None,
+        admission: ConnectionAdmissionConfig::default(),
+        enable_catalog_refresh_worker: false,
+        external_key: false,
+        official_models: emp_state::official_registry::bundled_snapshot,
+    }
 }
 
 fn assert_admission_closed_and_usage_signaled(
@@ -315,12 +337,28 @@ fn assert_admission_closed_and_usage_signaled(
 #[cfg(target_os = "linux")]
 #[test]
 fn required_thread_failure_rolls_back_before_ready() {
+    thread_failure_rolls_back_before_ready(
+        "lifecycle::startup::tests::required_thread_failure_rolls_back_before_ready",
+        false,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn price_thread_failure_rolls_back_before_ready() {
+    thread_failure_rolls_back_before_ready(
+        "lifecycle::startup::tests::price_thread_failure_rolls_back_before_ready",
+        true,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn thread_failure_rolls_back_before_ready(test: &str, prices: bool) {
     use rustix::event::{PollFd, PollFlags, poll};
     use std::{fs, net::UdpSocket};
 
     const ROOT: &str = "EMP_TEST_THREAD_READY_ROOT";
     const REPORT: &str = "EMP_TEST_THREAD_READY_REPORT";
-    const TEST: &str = "lifecycle::startup::tests::required_thread_failure_rolls_back_before_ready";
     let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
     let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
         let directory = emp_test_support::fixture_dir().unwrap();
@@ -328,7 +366,7 @@ fn required_thread_failure_rolls_back_before_ready() {
         let report = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", TEST, "--nocapture"])
+            .args(["--exact", test, "--nocapture"])
             .env(ROOT, &root)
             .env(REPORT, report.local_addr().unwrap().to_string())
             .env("HOME", &root)
@@ -337,7 +375,11 @@ fn required_thread_failure_rolls_back_before_ready() {
             .env("CODEX_HOME", root.join("codex"))
             .env_remove("EMP_UPDATE_READY")
             .env_remove("EMP_UPDATE_RESULT");
+        if prices {
+            command.env("EMP_TEST_UPDATE_PRICE_FAILURE", "1");
+        }
         let output = OwnedChild::output(command, deadline).unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
         for expected in [b"spawn failed", b"HTTP/1.1 200"] {
             let mut fds = [PollFd::new(&report, PollFlags::IN)];
             let timeout = deadline.remaining().try_into().unwrap();
@@ -345,7 +387,6 @@ fn required_thread_failure_rolls_back_before_ready() {
             let mut reply = [0; 12];
             assert_eq!(report.recv(&mut reply).unwrap(), reply.len());
             assert_eq!(&reply, expected);
-            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success(), "{stderr}");
         }
         return;
@@ -357,23 +398,26 @@ fn required_thread_failure_rolls_back_before_ready() {
         let fail = marker.is_some();
         let report = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
         report.connect(std::env::var(REPORT).unwrap()).unwrap();
+        if fail && prices {
+            let result = super::super::run_server(
+                Some(&root.join("config.json")),
+                "127.0.0.1".parse().unwrap(),
+                0,
+                false,
+            );
+            assert!(
+                matches!(result, Err(AppError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+            report.send(b"spawn failed").unwrap();
+            return;
+        }
         let server = ServerHandle::start_with_workers(
             StartupContext {
-                host: "127.0.0.1".parse().unwrap(),
-                port: 0,
-                config_path: &root.join("config.json"),
-                codex_binary: "missing-test-codex",
-                native_auth_path: root.join("codex/auth.json"),
-                open_browser: false,
                 markers: UpdateStartupMarkers {
                     ready_path: marker,
                     rolled_back: !fail,
                 },
-                http_client_override: None,
-                admission: ConnectionAdmissionConfig::default(),
-                enable_catalog_refresh_worker: false,
-                external_key: false,
-                official_models: emp_state::official_registry::bundled_snapshot,
+                ..local_startup(&root.join("config.json"))
             },
             |_, _, _| {
                 if fail {
@@ -382,6 +426,7 @@ fn required_thread_failure_rolls_back_before_ready() {
                 }
                 Ok(())
             },
+            false,
         );
         if fail {
             assert!(
@@ -389,7 +434,7 @@ fn required_thread_failure_rolls_back_before_ready() {
             );
             return;
         }
-        let server = server.unwrap();
+        let (server, _) = server.unwrap();
         let address = server.local_addr();
         assert!(address.port() >= 4300);
         let mut stream = deadline.io(deadline.connect(address).unwrap());
@@ -418,7 +463,7 @@ fn required_thread_failure_rolls_back_before_ready() {
     let plan = job.join("plan.json");
     let contents = serde_json::json!({
         "target":target,"candidate":candidate,"relative_binary":"","parents":[],
-        "args":["--exact",TEST],"version":crate::VERSION,"nonce":"thread-failure",
+        "args":["--exact",test],"version":crate::VERSION,"nonce":"thread-failure",
         "modules_prepared":true,"module_preparation":{"required":[],"pending_restore":[]}
     });
     fs::write(&plan, contents.to_string()).unwrap();

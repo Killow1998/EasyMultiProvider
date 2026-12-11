@@ -124,7 +124,7 @@ fn cold(fixture: &UpdateFixture, release: &ModuleRelease) -> Emp {
     core
 }
 
-fn status_row(port: u16, session: &str, id: &str) -> Value {
+pub(super) fn status_row(port: u16, session: &str, id: &str) -> Value {
     let response = request(port, "GET", MODULES, Some(session), None);
     assert_eq!(status(&response), 200);
     body_json(&response)["modules"]

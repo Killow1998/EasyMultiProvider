@@ -14,7 +14,8 @@ use emp_storage::diagnostics::ServiceOwner;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
+use tokio::sync::watch;
 
 pub(crate) struct ServerHandle {
     local_addr: SocketAddr,
@@ -39,20 +40,6 @@ impl ServerHandle {
             .diagnostics
             .journal
             .event_and_flush_blocking("warning", "startup_failure", fields);
-    }
-
-    fn spawn_worker(
-        &mut self,
-        name: &str,
-        run: impl FnOnce(Arc<ServerState>) + Send + 'static,
-    ) -> Result<(), AppError> {
-        let state = Arc::clone(&self.state);
-        let worker = thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || run(state))
-            .map_err(AppError::Io)?;
-        self.workers.push(worker);
-        Ok(())
     }
 
     #[cfg(all(test, unix))]
@@ -98,6 +85,20 @@ impl ServerHandle {
     }
 }
 
+pub(crate) fn after_ready(
+    start: &watch::Receiver<bool>,
+    state: Arc<ServerState>,
+    run: impl FnOnce(Arc<ServerState>) + Send + 'static,
+) -> impl FnOnce() + Send + 'static {
+    let mut start = start.clone();
+    move || {
+        let ready = start.wait_for(|ready| *ready);
+        if state.backend.transport.runtime.block_on(ready).is_ok() {
+            run(state);
+        }
+    }
+}
+
 pub(crate) fn run_server(
     config: Option<&Path>,
     host: IpAddr,
@@ -108,7 +109,7 @@ pub(crate) fn run_server(
     let config_path = config
         .map(Path::to_path_buf)
         .unwrap_or_else(emp_state::config_path);
-    let server = ServerHandle::start_with_config_options_and_browser(
+    let (server, signals) = ServerHandle::start_with_config_options_and_browser(
         host,
         port,
         &config_path,
@@ -117,40 +118,20 @@ pub(crate) fn run_server(
         open_browser,
         markers.clone(),
     )?;
-    run_started_server(server, open_browser, markers)
+    run_started_server(server, open_browser, markers, signals)
 }
 
 fn run_started_server(
-    mut server: ServerHandle,
+    server: ServerHandle,
     open_browser: bool,
     markers: UpdateStartupMarkers,
+    signals: signals::ExitSignals,
 ) -> Result<(), AppError> {
     let pending = server.state.lifecycle.updates().manager.startup_pending();
-    let signals = {
-        let _entered = server.state.backend.transport.runtime.enter();
-        signals::ExitSignals::new(Arc::clone(&server.state))
-    };
-    let signals = match signals {
-        Ok(signals) => signals,
-        Err(error) => {
-            let _ = server.shutdown();
-            return Err(error.into());
-        }
-    };
     let mut restore = shutdown::RestoreBeforeExit::new(Arc::clone(&server.state));
     if !pending {
         crate::services::catalog::refresh_backend_routes(&server.state);
         server.reconcile_startup();
-    }
-    if !pending
-        && let Err(error) = crate::services::usage::workers(&server.state, &mut server.workers)
-    {
-        server.confirm_worker_startup_failure(
-            &serde_json::json!({"stage":"background_workers", "error_class":"startup_error"}),
-        );
-        let _ = server.shutdown_with_handoff(false, || drop(signals));
-        restore.disarm();
-        return Err(error.into());
     }
     let external_exit = server.state.backend.transport.runtime.block_on(async {
         let local_addr = server.local_addr;

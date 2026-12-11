@@ -617,6 +617,10 @@ mod implementation {
             spawn: impl FnOnce() -> io::Result<T>,
         ) -> io::Result<T> {
             let failure = self.price_spawn_failure.lock().unwrap().take();
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("EMP_TEST_UPDATE_PRICE_FAILURE").is_some() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             match failure {
                 Some(fail) => Err(fail(journal)),
                 None => spawn(),
