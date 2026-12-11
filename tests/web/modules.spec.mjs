@@ -876,11 +876,13 @@ for (const protocol of [2, 3]) {
     await page.goto('about:blank');
     await page.addInitScript(() => {
       const readText = Response.prototype.text;
+      const startup = new Promise(resolve => { window.releaseTeamIdentityFailure = resolve; });
       window.teamIdentityFailureHandled = new Promise(resolve => {
         Response.prototype.text = async function () {
           const body = await readText.call(this);
           if (this.status === 503 && new URL(this.url).pathname === '/api/team/status') {
             Response.prototype.text = readText;
+            await startup;
             const {port1, port2} = new MessageChannel();
             port1.onmessage = () => {
               port1.close();
@@ -897,9 +899,18 @@ for (const protocol of [2, 3]) {
       status:503, json:{error:{message:'Temporary identity read failure'}}
     }), {times:1});
     const first = teamResponse(page, 'status');
+    const updateCheck = page.waitForRequest(request => new URL(request.url()).pathname === '/api/modules'
+      && request.method() === 'POST' && request.postDataJSON()?.action === 'check_updates');
     await page.goto(emp.baseURL);
     expect((await first).status()).toBe(503);
-    await page.evaluate(() => window.teamIdentityFailureHandled);
+    await updateCheck;
+    await expect.poll(() => page.evaluate(() => managementEvents.connected())).toBe(true);
+    await page.evaluate(async () => {
+      await moduleSettings.refresh();
+      window.releaseTeamIdentityFailure();
+      await window.teamIdentityFailureHandled;
+    });
+    await expect(page.getByRole('heading', {name:'EMP', exact:true})).toBeVisible();
     await expect(approvalButtons(page)).toHaveCount(0);
     const retry = teamResponse(page, 'status');
     await signalModulesChanged(page);
