@@ -117,6 +117,22 @@ impl LegacyPolicy<'_> {
         Some(id.clone())
     }
 
+    pub(in crate::modules::legacy_v2) fn check_native_usage_tier(
+        &self,
+        identity: &str,
+        tier: Option<&str>,
+    ) -> Result<(), RequestDenied> {
+        let store = self.0.backend.team.profile().store.lock();
+        let store = store.map_err(|_| RequestDenied::BudgetUnavailable)?;
+        match store
+            .as_ref()
+            .and_then(|store| store.native_usage_grant(identity))
+        {
+            Some((session, _)) => check_tier(&session.identity["member"], tier),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn replacement_subscription<'a>(
         &self,
         accounts: &'a [Value],

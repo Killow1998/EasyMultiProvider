@@ -1169,6 +1169,40 @@ fn m03_api2_follow_images_checks_fast_for_a_retained_subscription() {
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
+fn m03_api2_follow_images_checks_fast_for_an_unsynced_native_usage_grant() {
+    let fixture = Team::start(Protocol::Api2);
+    let published = team(&fixture.devices[0], "publish", json!({}), 200);
+    let review = json!({"id":published["id"],"version":published["version"],"shared":true});
+    team(&fixture.devices[0], "review_service", review, 200);
+    import_personal_login(&fixture, &fixture.token);
+    let emp = &fixture.devices[1];
+    let status = team(emp, "status", json!({}), 200);
+    assert_eq!(status["identity"]["member"]["sync"], true, "{status}");
+    fixture.seed_subscription_catalog("kept");
+
+    fixture
+        .subscription
+        .reply_json(&json!({"id":"resp_unsynced","object":"response",
+        "status":"completed","model":SHARED_MODEL,"output":[]}));
+    let reply = emp.responses(&json!({"model":format!("kept/{SHARED_MODEL}"),"input":"fixture",
+        "service_tier":"default","client_metadata":{"x-codex-turn-metadata":"{\"turn_id\":\"unsynced\"}"}}));
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    fixture.subscription.next_forwarded();
+
+    fixture
+        .subscription
+        .reply_json(&json!({"created":1,"data":[{"b64_json":"ZmFrZQ=="}]}));
+    denied(
+        request_images(emp, "unsynced", "fast"),
+        403,
+        "workspace_fast_forbidden",
+    );
+    fixture.subscription.assert_idle();
+    fixture.stop();
+}
+
+#[test]
+#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
 fn m03_api2_projects_the_credential_used_by_responses_and_images() {
     projects_the_credential_used_by_responses_and_images(Protocol::Api2);
 }

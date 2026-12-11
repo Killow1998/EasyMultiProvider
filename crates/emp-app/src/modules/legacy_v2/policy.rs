@@ -150,6 +150,9 @@ impl<'state> LegacyPolicy<'state> {
                 profile
                     .check_service(&id, true, active, tier)
                     .map_err(|denial| denial.public_error(self.0))?;
+            } else if active && let Some(identity) = source.identity.as_deref() {
+                self.check_native_usage_tier(identity, tier)
+                    .map_err(|denial| denial.public_error(self.0))?;
             }
         }
         self.check_access(facts, context).await
