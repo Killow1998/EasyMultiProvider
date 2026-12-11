@@ -109,8 +109,10 @@ pub(crate) fn serve_responses_websocket(
     };
     let incoming = request.incoming();
     let codex = crate::services::events::codex_client(&incoming);
+    let catalog_header = response_catalog_etag(state)
+        .map_or_else(String::new, |etag| format!("X-Models-Etag: {etag}\r\n"));
     let head = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{catalog_header}\r\n"
     );
     if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() {
         return;
