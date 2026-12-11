@@ -628,10 +628,9 @@ fn responses_and_realtime_websocket_upgrades() {
         "HTTP/1.1 101 Switching Protocols\r\n",
         "Upgrade: websocket\r\n",
         "Connection: Upgrade\r\n",
-        "Sec-Websocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+        "Sec-Websocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n",
     );
     {
-        let expected = HEAD;
         let listener = TcpListener::bind(LOOPBACK).unwrap();
         listener.set_nonblocking(true).unwrap();
         native_fixture(listener.local_addr().unwrap()).run_wire(async |fixture, address| {
@@ -644,10 +643,24 @@ fn responses_and_realtime_websocket_upgrades() {
                 .unwrap();
             let port = fixture.port();
             let session = fixture.session();
+            let models = request(
+                port,
+                "GET",
+                "/v1/models?client_version=0.177.1",
+                &[&session],
+                b"",
+            );
+            let catalog = RawClient::request(address, &models).await;
+            assert_status(catalog.head.as_bytes(), 200);
+            let (_, etag) = emp_test_support::http::parse_head(&catalog.head)
+                .1
+                .find(|(name, _)| name == "etag")
+                .expect("rich catalog ETag");
             let responses =
                 RawClient::request(address, &upgrade(port, "/v1/responses", &session, &[], b""))
                     .await;
-            assert_head("Responses WS", &responses.head, expected);
+            let expected_responses = format!("{HEAD}X-Models-Etag: {etag}\r\n\r\n");
+            assert_head("Responses WS", &responses.head, &expected_responses);
             drop(responses);
 
             let wire = upgrade(
@@ -664,7 +677,7 @@ fn responses_and_realtime_websocket_upgrades() {
                 RawClient::request(address, &wire),
                 accept_upstream(&listener, ""),
             );
-            assert_head("realtime WS", &realtime.head, expected);
+            assert_head("realtime WS", &realtime.head, &format!("{HEAD}\r\n"));
         });
     }
 }

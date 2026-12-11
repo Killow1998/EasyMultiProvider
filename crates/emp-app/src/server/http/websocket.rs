@@ -12,6 +12,7 @@ use crate::{
     app::ServerState,
     http::request::{Request, RequestMethod, percent_decode},
     server::{connection::ConnectionContext, disconnect::WebSocketDisconnect, run_blocking},
+    services::catalog::response_catalog_etag,
     util::system_now,
 };
 use axum::{
@@ -62,7 +63,7 @@ async fn responses(
     }
     let probe = request.extensions_mut().remove::<WebSocketDisconnect>();
     let prepare_state = Arc::clone(&state);
-    let (source, accept) = run_blocking({
+    let (source, accept, etag) = run_blocking({
         let raw = raw.clone();
         move || {
             let mut head = raw.request();
@@ -71,7 +72,7 @@ async fn responses(
             head.source = Some(&source);
             require_proxy(head, &prepare_state, now).map_err(EntryError::reply)?;
             let accept = prepare_upgrade(head, |error| error.to_string())?;
-            Ok::<_, HttpReply>((source, accept))
+            Ok::<_, HttpReply>((source, accept, response_catalog_etag(&prepare_state)))
         }
     })
     .await
@@ -98,7 +99,12 @@ async fn responses(
             }
         },
     );
-    Ok(switching_protocols(&accept))
+    let mut response = switching_protocols(&accept);
+    if let Some(etag) = etag {
+        let etag = etag.parse().expect("valid catalog ETag");
+        response.headers_mut().insert("x-models-etag", etag);
+    }
+    Ok(response)
 }
 
 async fn create_call(

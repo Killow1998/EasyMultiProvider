@@ -8,11 +8,69 @@ independent of the host application's version. This policy does not introduce a
 global version rejection: individual operations still check their interfaces.
 Older series leave routine maintenance; their dated acceptance records remain.
 
-## Current target and acceptance (2026-12-03)
+## Current target and acceptance (2026-12-10)
 
-The maintenance window is **0.169–0.173** following the stable
+The maintenance window is **0.173–0.177** following the stable
+[Codex 0.177.1 release](https://github.com/openai/codex/releases/tag/rust-v0.177.1).
+The EMP candidate suggests updating selected runtimes older than 0.173. The
+boundary test covers 0.172.0, 0.173.0, 0.176.1, and 0.177.1.
+The December 10 and December 9 acceptance results were recorded on main.
+
+Linux x86_64 Codex 0.177.1 discovered a model added to EMP in 0.50 seconds
+when the next turn opened a new WebSocket, without restarting the app-server.
+Native interruption and same-turn continuation passed. The EMP transport
+fixture also verified HTTP recovery from a failed upstream WebSocket upload.
+Two retained-output cases compacted once each and resumed after restarting
+the isolated Codex process.
+
+The new `steering` acceptance case holds the upstream compaction response
+until Codex accepts an additional user message in the active turn. On 0.177.1,
+the three requests were inference, compaction, and inference. The final
+request contained the added message exactly once. On 0.175.0, the first
+request after compaction omitted the message and the turn made five requests,
+including a second compaction. Request counts are recorded for comparison.
+The regression checks the instruction in the first inference after the observed
+compaction, independent of the number of requests. This checks the
+[Codex steering change](https://github.com/openai/codex/pull/66531) through
+EMP. All runs used disposable homes and loopback providers.
+
+## Previous target and acceptance (2026-12-09)
+
+At this checkpoint the maintenance window was **0.171–0.175** following the stable
+[Codex 0.174.0](https://github.com/openai/codex/releases/tag/rust-v0.174.0) and
+[0.175.0](https://github.com/openai/codex/releases/tag/rust-v0.175.0) releases.
+The EMP candidate suggested updating selected runtimes older than 0.171.
+The [0.177.0-alpha.1 prerelease](https://github.com/openai/codex/releases/tag/rust-v0.177.0-alpha.1)
+is outside routine acceptance.
+
+Codex 0.174.0 can refresh model catalogs from a
+[Responses WebSocket handshake](https://github.com/openai/codex/pull/63533).
+EMP sends its catalog revision in new Responses WebSocket handshakes and in
+turn metadata on established connections. Codex can use the handshake revision
+when the first generation begins.
+Codex 0.175.0 can display provider-specific rate limits and use a configured
+`usage_url` for [gateway spend](https://github.com/openai/codex/pull/65193).
+EMP's Native quota helper reads subscription limits in an isolated home.
+Its Codex integration uses configuration files, so the
+[`-c` and `--config` restriction](https://github.com/openai/codex/pull/65357)
+does not require changing the integration.
+
+On Linux x86_64, Codex 0.174.0 and 0.175.0 each passed Native stream
+interruption and same-turn WebSocket continuation against a loopback upstream.
+Both also ran a selected EMP model over WebSocket and discovered a newly added
+model in under one second when the first turn opened a connection with the
+catalog revision. With no revision in the handshake, the same fixture took
+about 271 seconds on 0.173.0, 0.174.0 and 0.175.0. Four existing WebSocket checks
+passed, including incremental continuation over the same connection. The
+version-warning test covered 0.170.0, 0.171.0, 0.174.0 and 0.175.0.
+The runs used disposable homes and synthetic credentials. Windows and macOS
+engines and live accounts were outside this run.
+
+## Previous target and acceptance (2026-12-03)
+
+At this checkpoint the maintenance window was **0.169–0.173** following the stable
 [Codex 0.173.0 release](https://github.com/openai/codex/releases/tag/rust-v0.173.0).
-The WebUI suggests updating Codex when the selected runtime is older than 0.169.
+The WebUI suggested updating Codex when the selected runtime was older than 0.169.
 Codex 0.173.0 can read an upstream WebSocket rejection while its upload is
 still in progress and flush a pending idle Pong when the socket becomes
 writable. Official Linux x86_64 Codex 0.173.0 passed the Native stream

@@ -8,6 +8,7 @@ use crate::tests::realtime_contract::{
     RealtimeUpstream, UpstreamResponse, app_server_for, multipart_offer,
 };
 use crate::tests::{live_journal_until, wait_for};
+use emp_test_support::http::parse_head;
 use emp_test_support::{Deadline, test_timeout};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener as AsyncListener, TcpStream as AsyncStream};
@@ -41,7 +42,63 @@ pub(super) fn upgrade(
 }
 
 fn assert_upgrade(client: &RawClient) {
-    assert_eq!(client.head, SWITCHING_PROTOCOLS);
+    let head: String = client
+        .head
+        .split_inclusive("\r\n")
+        .filter(|line| {
+            !line
+                .split_once(':')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("X-Models-Etag"))
+        })
+        .collect();
+    assert_eq!(head, SWITCHING_PROTOCOLS);
+}
+
+#[test]
+fn responses_upgrade_advertises_current_catalog_etag() {
+    Fixture::new().run_wire(async |fixture, address| {
+        let session = fixture.session();
+        let catalog_request = request(
+            fixture.port(),
+            "GET",
+            "/v1/models?client_version=0.177.1",
+            &[&session, "Connection: close"],
+            b"",
+        );
+        let upgrade_request = upgrade(fixture.port(), "/v1/responses", &session, &[], &[]);
+        let observe = async || {
+            let reply = assert_wire(address, &catalog_request, false, 200).await;
+            let (head, _) = str::from_utf8(&reply).unwrap().split_once("\r\n\r\n").unwrap();
+            let etag = parse_head(head).1.find(|(name, _)| name == "etag").unwrap().1;
+            let visible = json_body(&reply)["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["slug"] == "fixture/new-model" && model["visibility"] == "list");
+            let websocket = RawClient::request(address, &upgrade_request).await;
+            assert_upgrade(&websocket);
+            let handshake_etag = parse_head(&websocket.head)
+                .1
+                .find(|(name, _)| name == "x-models-etag")
+                .map(|(_, value)| value);
+            (etag, visible, handshake_etag)
+        };
+        let (before, visible_before, handshake_before) = observe().await;
+        let mut config = fixture.read("/api/config").await;
+        config["providers"] = json!([{
+            "id": "fixture", "base_url": "https://example.invalid/v1", "protocol": "responses"
+        }]);
+        config["models"] = json!([{
+            "id": "fixture/new-model", "provider": "fixture", "upstream_id": "new-model", "enabled": true
+        }]);
+        fixture.post("/api/config", config.to_string().as_bytes(), 200).await;
+        let (after, visible_after, handshake_after) = observe().await;
+        assert!(!visible_before);
+        assert!(visible_after);
+        assert_ne!(before, after);
+        assert_eq!(handshake_after.as_deref(), Some(after.as_str()));
+        assert_eq!(handshake_before.as_deref(), Some(before.as_str()));
+    });
 }
 
 #[test]
@@ -825,7 +882,7 @@ fn sideband_upgrade_preserves_raw_relay_and_tcp_half_close() {
                     &websocket_frame(0x81, MASK, first),
                 );
                 let mut client = RawClient::request(address, &wire).await;
-                assert_upgrade(&client);
+                assert_eq!(client.head, SWITCHING_PROTOCOLS);
                 assert_eq!(
                     read_websocket_frame(&mut client.io, false, &Deadline::after(wire_timeout()))
                         .await,

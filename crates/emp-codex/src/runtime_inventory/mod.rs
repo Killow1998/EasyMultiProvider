@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const FIRST_MAINTAINED_SERIES: u64 = 169;
+const FIRST_MAINTAINED_SERIES: u64 = 173;
 
 struct Cached {
     checked: Instant,
