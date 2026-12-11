@@ -255,10 +255,14 @@ test('SYNC16c OpenAI CPA routes model calls without a quota endpoint', async ({ 
   const card = serviceCard(page, 'OpenAI CPA');
   await expect(card.getByRole('button', { name:'Trend', exact:true })).toHaveCount(0);
   await card.getByRole('button', { name:'Manage models', exact:true }).click();
-  await dialog(page).getByRole('button', { name:'Update model list', exact:true }).click();
-  await dialog(page).getByRole('button', { name:'Show model', exact:true }).click();
+  const editor = dialog(page);
+  const refresh = editor.getByRole('button', { name:'Update model list', exact:true });
+  await refresh.click();
+  await expect(refresh).toBeEnabled();
+  await editor.getByRole('button', { name:'Show model', exact:true }).click();
+  await expect(editor.getByRole('button', { name:'Hide model', exact:true })).toBeVisible();
   const pending = page.waitForResponse(response => new URL(response.url()).pathname === '/v1/responses');
-  await dialog(page).getByRole('button', { name:'Test model', exact:true }).click();
+  await editor.getByRole('button', { name:'Test model', exact:true }).click();
   const response = await pending;
   expect(response.status()).toBe(200);
   expect(await response.json()).toMatchObject({status:'completed'});

@@ -870,19 +870,36 @@ for (const protocol of [2, 3]) {
   });
 
   test(`S11bfix 06 API${protocol} retries the first failed background identity read`, async ({page, teamDevice, teamServer}) => {
-    await teamReviewDevice(page, teamDevice, teamServer, protocol);
+    const emp = await teamReviewDevice(page, teamDevice, teamServer, protocol);
     await signInTeam(page, teamServer, 'manager');
     await addPendingMember(teamServer);
-    let failed = false;
-    await page.route('**/api/team/status', route => {
-      if (failed) return route.fallback();
-      failed = true;
-      return route.fulfill({status:503, json:{error:{message:'Temporary identity read failure'}}});
+    await page.goto('about:blank');
+    await page.addInitScript(() => {
+      const readText = Response.prototype.text;
+      window.teamIdentityFailureHandled = new Promise(resolve => {
+        Response.prototype.text = async function () {
+          const body = await readText.call(this);
+          if (this.status === 503 && new URL(this.url).pathname === '/api/team/status') {
+            Response.prototype.text = readText;
+            const {port1, port2} = new MessageChannel();
+            port1.onmessage = () => {
+              port1.close();
+              port2.close();
+              resolve();
+            };
+            port2.postMessage(null);
+          }
+          return body;
+        };
+      });
     });
+    await page.route('**/api/team/status', route => route.fulfill({
+      status:503, json:{error:{message:'Temporary identity read failure'}}
+    }), {times:1});
     const first = teamResponse(page, 'status');
-    await page.reload();
+    await page.goto(emp.baseURL);
     expect((await first).status()).toBe(503);
-    await browserTurn(page);
+    await page.evaluate(() => window.teamIdentityFailureHandled);
     await expect(approvalButtons(page)).toHaveCount(0);
     const retry = teamResponse(page, 'status');
     await signalModulesChanged(page);
