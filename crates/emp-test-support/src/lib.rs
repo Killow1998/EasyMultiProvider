@@ -160,6 +160,17 @@ impl Deadline {
         )?
     }
 
+    #[cfg(unix)]
+    pub fn recv_datagram(
+        &self,
+        socket: &std::os::unix::net::UnixDatagram,
+        buffer: &mut [u8],
+    ) -> io::Result<usize> {
+        let context = "Unix datagram read deadline";
+        socket.set_read_timeout(Some(self.accept(self.remaining(), context)?))?;
+        self.accept(socket.recv(buffer).map_err(socket_timeout)?, context)
+    }
+
     pub fn io<T: Borrow<TcpStream>>(&self, stream: T) -> DeadlineIo<T> {
         DeadlineIo {
             stream,

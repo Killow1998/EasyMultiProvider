@@ -88,7 +88,7 @@ fn jump_upgrade_pauses_offline_then_restores_modules_in_the_same_core() {
     );
     let session = fixture.session();
     for id in &fixture.pending {
-        let row = status_row(fixture.port, &session, id);
+        let row = status_row(fixture.port(), &session, id);
         assert_eq!(row["error"], "module_migration_pending", "{row}");
         assert_eq!(row["enabled"], true, "{row}");
         assert_eq!(row["active"], false, "{row}");
@@ -96,7 +96,7 @@ fn jump_upgrade_pauses_offline_then_restores_modules_in_the_same_core() {
     }
     let has_group = || {
         let response = http(
-            fixture.port,
+            fixture.port(),
             "GET",
             "/v1/models?client_version=0.169.0",
             &[],
@@ -118,7 +118,7 @@ fn jump_upgrade_pauses_offline_then_restores_modules_in_the_same_core() {
     upstream.assert_no_request();
     let notices = || {
         request(
-            fixture.port,
+            fixture.port(),
             "GET",
             "/api/team/notices",
             Some(&session),
@@ -127,7 +127,7 @@ fn jump_upgrade_pauses_offline_then_restores_modules_in_the_same_core() {
     };
     assert_eq!(status(&notices()), 404);
     let usage = request(
-        fixture.port,
+        fixture.port(),
         "POST",
         "/api/team/usage",
         Some(&session),
@@ -135,7 +135,13 @@ fn jump_upgrade_pauses_offline_then_restores_modules_in_the_same_core() {
     );
     assert_eq!(status(&usage), 404);
     assert_eq!(
-        body_json(&request(fixture.port, "GET", MODULES, Some(&session), None))["migration_allowed"],
+        body_json(&request(
+            fixture.port(),
+            "GET",
+            MODULES,
+            Some(&session),
+            None
+        ))["migration_allowed"],
         false
     );
     assert_eq!(ledger.team_events(&scope).unwrap(), queued);
@@ -154,7 +160,7 @@ fn jump_upgrade_pauses_offline_then_restores_modules_in_the_same_core() {
     open.send(()).unwrap();
     for artifact in &artifacts {
         wait_for_artifact(&fixture, artifact, &deadline);
-        let row = status_row(fixture.port, &session, &artifact.id);
+        let row = status_row(fixture.port(), &session, &artifact.id);
         assert_eq!(row["enabled"], true, "{row}");
         assert_eq!(row["active"], true, "{row}");
         assert!(row["error"].is_null(), "{row}");
@@ -216,7 +222,7 @@ fn jump_upgrade_pauses_offline_then_restores_modules_in_the_same_core() {
     );
     assert_eq!(
         status(&request(
-            fixture.port,
+            fixture.port(),
             "POST",
             "/api/quit",
             Some(&session),
@@ -251,7 +257,7 @@ fn paused_gateway_device_key_cannot_fall_back_to_a_local_bearer() {
     let native = fixture.inference(DEVICE_KEY, "native/model");
     let session = fixture.session();
     let browser = http(
-        fixture.port,
+        fixture.port(),
         "POST",
         "/v1/responses",
         &[

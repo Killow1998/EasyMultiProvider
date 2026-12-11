@@ -117,9 +117,11 @@ fn save_installs(fixture: &UpdateFixture, saved: &Value) {
 
 fn cold(fixture: &UpdateFixture, release: &ModuleRelease) -> Emp {
     let mut command = fixture.workspace.command();
-    command.args(fixture.args());
+    command.args(fixture.workspace.serve_arguments());
     release.configure_command(&mut command);
-    Emp::spawn(command)
+    let core = Emp::spawn(command);
+    fixture.port.set(Some(core.port));
+    core
 }
 
 fn status_row(port: u16, session: &str, id: &str) -> Value {
@@ -137,7 +139,7 @@ fn status_row(port: u16, session: &str, id: &str) -> Value {
 fn wait_for_artifact(fixture: &UpdateFixture, artifact: &BuiltModule, deadline: &Deadline) {
     let session = fixture.session();
     eventually(deadline, "official API3 revision in service", || {
-        let row = status_row(fixture.port, &session, &artifact.id);
+        let row = status_row(fixture.port(), &session, &artifact.id);
         (row["active_revision"] == artifact.digest).then_some(())
     });
 }
@@ -240,7 +242,7 @@ fn migration_takes_pending_restore_after_worker_success() {
     let mut core = fixture.start_candidate_with(|command| release.configure_command(command));
     let deadline = deadline();
     fixture.validated_ready(&deadline);
-    let waiting = status_row(fixture.port, &fixture.session(), "gateway");
+    let waiting = status_row(fixture.port(), &fixture.session(), "gateway");
     assert_eq!(waiting["active"], false);
     assert_eq!(release.downloads(), 0);
     fs::write(fixture.job.join("success"), []).unwrap();
@@ -439,12 +441,14 @@ exec {binary} "$@"
 fn start_updatable(fixture: &UpdateFixture, release: &ModuleRelease, fail_ready: bool) -> Emp {
     fs::rename(fixture.job.join("candidate"), &fixture.target).unwrap();
     let mut command = fixture.workspace.command_for(&fixture.target);
-    command.args(fixture.args());
+    command.args(fixture.workspace.serve_arguments());
     release.configure_command(&mut command);
     if fail_ready {
         command.env("EMP_UPDATE_TEST_WORKER_FAIL_READY", "1");
     }
-    Emp::spawn(command)
+    let core = Emp::spawn(command);
+    fixture.port.set(Some(core.port));
+    core
 }
 
 fn start_update(core: &Emp, deadline: &Deadline) {
@@ -465,14 +469,14 @@ fn finish_update(
     deadline: &Deadline,
 ) {
     let old_pid = old.pid();
+    let port = old.port;
     assert_eq!(old.wait_exit_before(deadline), Some(0));
     eventually(
         deadline,
         "update worker launched a healthy replacement Core",
         || {
             let pid = fs::read_to_string(&restarted.0).ok()?.parse::<i32>().ok()?;
-            let health =
-                try_request_before(fixture.port, "GET", "/healthz", None, None, deadline).ok()?;
+            let health = try_request_before(port, "GET", "/healthz", None, None, deadline).ok()?;
             (pid != old_pid && status(&health) == 200).then_some(())
         },
     );

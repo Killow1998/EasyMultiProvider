@@ -269,11 +269,12 @@ impl FakeReleaseServer {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum FakeReleaseMode {
     Valid,
     InvalidJson,
     ReleaseError,
+    TruncatedResponse,
     PackageError,
     TemporaryPackageError,
     MissingModule,
@@ -301,7 +302,10 @@ impl FakeReleaseMode {
 
     fn with_retry_backoff(self, budget: TestBudget) -> TestBudget {
         match self {
-            Self::ReleaseError | Self::PackageError | Self::PreparationError(_) => {
+            Self::ReleaseError
+            | Self::TruncatedResponse
+            | Self::PackageError
+            | Self::PreparationError(_) => {
                 budget.with_product_wait(NETWORK_RETRY_BACKOFF.iter().sum())
             }
             Self::TemporaryPackageError | Self::ShortManifest => {
@@ -410,7 +414,7 @@ fn release_server_with_mode(
         let mut handled = 0;
         let expected_requests = match mode {
             FakeReleaseMode::InvalidJson => 2,
-            FakeReleaseMode::ReleaseError => 8,
+            FakeReleaseMode::ReleaseError | FakeReleaseMode::TruncatedResponse => 8,
             FakeReleaseMode::Valid => 6,
             FakeReleaseMode::PackageError => 12,
             FakeReleaseMode::TemporaryPackageError => 8,
@@ -460,6 +464,14 @@ fn release_server_with_mode(
                 .next()
                 .unwrap();
             let path = line.split_whitespace().nth(1).unwrap();
+            if matches!(
+                mode,
+                FakeReleaseMode::InvalidJson
+                    | FakeReleaseMode::ReleaseError
+                    | FakeReleaseMode::TruncatedResponse
+            ) {
+                eprintln!("{mode:?}: release request {} {path}", handled + 1);
+            }
             let unavailable = |stream: &mut dyn Write| {
                 stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
             };
@@ -474,6 +486,9 @@ fn release_server_with_mode(
                         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{bad json").unwrap();
                     }
                     FakeReleaseMode::ReleaseError => unavailable(&mut stream),
+                    FakeReleaseMode::TruncatedResponse => {
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{").unwrap();
+                    }
                     _ if (1..=mode.preparation_failures(PreparationRequest::Tag))
                         .contains(&tags) =>
                     {
@@ -585,9 +600,6 @@ fn start_emp(
             .unwrap_or_else(|| panic!("system {utility} executable is required"));
         std::os::unix::fs::symlink(executable, fixture_bin.join(utility)).unwrap();
     }
-    let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = reservation.local_addr().unwrap().port().to_string();
-    drop(reservation);
     let mut command = Command::new(executable);
     command
         .args([
@@ -597,7 +609,7 @@ fn start_emp(
             "--host",
             "127.0.0.1",
             "--port",
-            &port,
+            "0",
         ])
         .env("EMP_UPDATE_TEST_REPOSITORY_URL", repository)
         .env("EMP_UPDATE_TEST_API_URL", api)
@@ -638,9 +650,9 @@ fn start_emp(
     let port = line
         .trim_end()
         .strip_prefix("EMP listening on http://127.0.0.1:")
-        .unwrap_or_else(|| panic!("unexpected EMP readiness line: {line:?}"))
-        .parse::<u16>()
-        .unwrap_or_else(|_| panic!("EMP readiness line has invalid port: {line:?}"));
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("unexpected EMP readiness line: {line:?}"));
+    assert!(port >= 4300, "fixture management port {port}");
     let mut line = String::new();
     stdout.read_line(&mut line).unwrap();
     let expected_config = std::fs::canonicalize(config).unwrap();
@@ -1213,85 +1225,93 @@ fn release_transport_json_and_http_failures_have_python_error_codes() {
     for (name, mode, expected) in [
         (
             "invalid-json",
-            FakeReleaseMode::InvalidJson,
+            Some(FakeReleaseMode::InvalidJson),
             "update_failed",
         ),
         (
             "release-http",
-            FakeReleaseMode::ReleaseError,
+            Some(FakeReleaseMode::ReleaseError),
             "check_failed",
+        ),
+        ("connection-refused", None, "update_failed"),
+        (
+            "truncated-response",
+            Some(FakeReleaseMode::TruncatedResponse),
+            "update_failed",
         ),
     ] {
         let root = emp_test_support::fixture_dir().unwrap();
-        let case = root.path().join(name);
-        std::fs::create_dir(&case).unwrap();
-        let (repository, server) =
-            release_server_with_mode(b"unused".to_vec(), "0".repeat(64), mode);
-        let mut emp = start_authenticated_emp(&case, &repository, false);
-        server.start();
+        let (repository, server, _refused_socket) = if let Some(mode) = mode {
+            let (base, server) = release_server_with_mode(b"unused".to_vec(), "0".repeat(64), mode);
+            (base, Some(server), None)
+        } else {
+            use socket2::{Domain, Protocol, Socket, Type};
+            let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            socket
+                .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+                .unwrap();
+            let address = socket.local_addr().unwrap().as_socket().unwrap();
+            eprintln!("{name}: bound without listening at {address}");
+            (format!("http://{address}"), None, Some(socket))
+        };
+        eprintln!("{name}: starting proxy");
+        let mut emp = start_authenticated_emp(root.path(), &repository, false);
+        let pid = emp.process.0.id();
+        eprintln!("{name}: proxy {pid} listening on {}", emp.port);
+        if let Some(server) = &server {
+            server.start();
+        }
         let deadline = update_accepted(
             emp.port,
             &emp.session,
             "/api/updates/check",
-            mode.completion_budget(),
+            mode.unwrap_or(FakeReleaseMode::TruncatedResponse)
+                .completion_budget(),
         );
-        wait_for_error(emp.port, &emp.session, expected, &deadline);
-        server.join().expect("fake release error server completed");
+        let receipt = root.path().join("state/update-last-error.json");
+        let failure = support::modules::eventually(
+            &deadline,
+            &format!("{name}: release failure diagnostic"),
+            || {
+                assert!(
+                    emp.process.0.try_wait().unwrap().is_none(),
+                    "{name}: proxy {pid} exited during release check"
+                );
+                std::fs::read(&receipt).ok()
+            },
+        );
+        let tasks = format!("/proc/{pid}/task");
+        support::modules::eventually(&deadline, &format!("{name}: publish failure state"), || {
+            let updating = std::fs::read_dir(&tasks).unwrap().flatten().any(|task| {
+                std::fs::read_to_string(task.path().join("comm"))
+                    .is_ok_and(|name| name.trim_end() == "emp-update")
+            });
+            (!updating).then_some(())
+        });
+        let response = try_request_before(
+            emp.port,
+            "GET",
+            "/api/updates",
+            Some(&emp.session),
+            None,
+            &deadline,
+        )
+        .unwrap_or_else(|error| panic!("{name}: final HTTP snapshot: {error}"));
+        assert_eq!(status(&response), 200, "{name}: final HTTP snapshot");
+        let snapshot = body_json(&response);
+        assert_eq!(snapshot["state"], "error", "{name}: {snapshot}");
+        assert_eq!(snapshot["error"], expected, "{name}: {snapshot}");
+        eprintln!(
+            "{name}: failure diagnostic {}",
+            String::from_utf8_lossy(&failure)
+        );
+        if let Some(server) = server {
+            server
+                .join()
+                .unwrap_or_else(|_| panic!("{name}: release fixture requests"));
+        }
         stop_emp(&mut emp);
     }
-
-    let root = emp_test_support::fixture_dir().unwrap();
-    let case = root.path().join("connection");
-    std::fs::create_dir(&case).unwrap();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let unused = listener.local_addr().unwrap();
-    drop(listener);
-    let base = format!("http://{unused}");
-    let mut emp = start_authenticated_emp_with_api(&case, &base, &format!("{base}/latest"), false);
-    let deadline = update_accepted(
-        emp.port,
-        &emp.session,
-        "/api/updates/check",
-        test_timeout(Duration::from_secs(3)).with_product_wait(NETWORK_RETRY_BACKOFF.iter().sum()),
-    );
-    wait_for_error(emp.port, &emp.session, "update_failed", &deadline);
-    stop_emp(&mut emp);
-
-    let root = emp_test_support::fixture_dir().unwrap();
-    let case = root.path().join("truncated-response");
-    std::fs::create_dir(&case).unwrap();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let partial_address = listener.local_addr().unwrap();
-    let partial_server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 512];
-        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-            let count = stream.read(&mut buffer).unwrap();
-            assert_ne!(count, 0);
-            request.extend_from_slice(&buffer[..count]);
-        }
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{")
-            .unwrap();
-        stream.flush().unwrap();
-    });
-    let partial_base = format!("http://{partial_address}");
-    let mut emp = start_authenticated_emp_with_api(
-        &case,
-        &partial_base,
-        &format!("{partial_base}/latest"),
-        false,
-    );
-    let deadline = update_accepted(
-        emp.port,
-        &emp.session,
-        "/api/updates/check",
-        test_timeout(Duration::from_secs(3)).with_product_wait(NETWORK_RETRY_BACKOFF.iter().sum()),
-    );
-    wait_for_error(emp.port, &emp.session, "update_failed", &deadline);
-    partial_server.join().unwrap();
-    stop_emp(&mut emp);
 }
 
 #[test]

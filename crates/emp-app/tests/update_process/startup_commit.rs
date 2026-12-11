@@ -2,7 +2,7 @@ use super::*;
 use crate::support::{Upstream, Workspace, http, modules::eventually, write_file};
 use emp_updater::worker::UPDATE_READY_WAIT;
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf};
+use std::{cell::Cell, fs, path::PathBuf};
 
 mod migration;
 
@@ -71,7 +71,7 @@ struct UpdateFixture {
     target: PathBuf,
     job: PathBuf,
     modules: PathBuf,
-    port: u16,
+    port: Cell<Option<u16>>,
     required: Vec<Value>,
     pending: Vec<&'static str>,
 }
@@ -87,9 +87,6 @@ impl UpdateFixture {
         if fs::hard_link(binary, job.join("candidate")).is_err() {
             fs::copy(binary, job.join("candidate")).unwrap();
         }
-        let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = reservation.local_addr().unwrap().port();
-        assert_ne!(port, 4200);
         let old = format!(
             "#!/bin/sh\nexec {} \"$@\"\n",
             shlex::try_quote(binary.to_str().unwrap()).unwrap()
@@ -100,7 +97,7 @@ impl UpdateFixture {
             target,
             job,
             modules,
-            port,
+            port: Cell::new(None),
             required: Vec::new(),
             pending: Vec::new(),
         }
@@ -137,17 +134,33 @@ impl UpdateFixture {
             .collect()
     }
 
-    fn args(&self) -> Vec<String> {
-        let mut args = self.workspace.serve_arguments();
-        *args.last_mut().unwrap() = self.port.to_string();
-        args
+    fn port(&self) -> u16 {
+        self.port.get().expect("Core listener ready")
+    }
+
+    fn observe_listener(&self, config: &Path, deadline: &Deadline) {
+        let logs = config.parent().unwrap().join("state/logs");
+        let port = eventually(deadline, "Core reports its listener", || {
+            fs::read_dir(&logs).ok()?.flatten().find_map(|entry| {
+                fs::read_to_string(entry.path())
+                    .ok()?
+                    .lines()
+                    .find_map(|line| {
+                        let event = serde_json::from_str::<Value>(line).ok()?;
+                        (event["event"] == "service_listening")
+                            .then(|| event["fields"]["port"].as_u64())?
+                    })
+            })
+        });
+        assert!(port >= 4300, "fixture management port {port}");
+        self.port.set(Some(port.try_into().unwrap()));
     }
 
     fn write_plan(&self) -> PathBuf {
         let path = self.job.join("plan.json");
         let mut plan = json!({
             "target":self.target,"candidate":self.job.join("candidate"),"relative_binary":"",
-            "parents":[],"args":self.args(),"version":env!("CARGO_PKG_VERSION"),"nonce":NONCE
+            "parents":[],"args":self.workspace.serve_arguments(),"version":env!("CARGO_PKG_VERSION"),"nonce":NONCE
         });
         if !self.required.is_empty() || !self.pending.is_empty() {
             plan["modules_prepared"] = json!(true);
@@ -168,7 +181,7 @@ impl UpdateFixture {
         fs::rename(self.job.join("candidate"), &self.target).unwrap();
         let mut command = self.workspace.command_for(&self.target);
         command
-            .args(self.args())
+            .args(self.workspace.serve_arguments())
             .env("EMP_UPDATE_READY", self.job.join("ready.json"))
             .stdout(Stdio::null());
         configure(&mut command);
@@ -185,6 +198,7 @@ impl UpdateFixture {
             &self.job.join("worker-status.json"),
             r#"{"phase":"complete"}"#,
         );
+        self.observe_listener(&self.workspace.config_path, deadline);
     }
 
     fn session(&self) -> String {
@@ -193,7 +207,7 @@ impl UpdateFixture {
 
     fn inference(&self, token: &str, model: &str) -> support::Response {
         http(
-            self.port,
+            self.port(),
             "POST",
             "/v1/responses",
             &[
@@ -254,17 +268,18 @@ fn second_required_candidate_failure_rolls_back_without_ready_or_install_changes
                     .find(|marker| fixture.job.join(marker).is_file())
             },
         );
-        let health = eventually(&deadline, "restored service responds to health", || {
-            try_request_before(fixture.port, "GET", "/healthz", None, None, &deadline).ok()
-        });
-        let response = fixture.inference(support::NATIVE_TOKEN, "responses/model");
-        let session = if outcome == "rolled-back" {
-            read_session(&old_config)
+        let config = if outcome == "rolled-back" {
+            &old_config
         } else {
-            fixture.session()
+            &fixture.workspace.config_path
         };
+        fixture.observe_listener(config, &deadline);
+        let health = try_request_before(fixture.port(), "GET", "/healthz", None, None, &deadline)
+            .expect("restored service responds to health");
+        let response = fixture.inference(support::NATIVE_TOKEN, "responses/model");
+        let session = read_session(config);
         let quit = request(
-            fixture.port,
+            fixture.port(),
             "POST",
             "/api/quit",
             Some(&session),
@@ -362,11 +377,14 @@ fn required_candidates_commit_only_after_success() {
     let _core = fixture.start_candidate();
     let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
     fixture.validated_ready(&deadline);
-    assert_eq!(http(fixture.port, "GET", "/healthz", &[], b"").status, 200);
+    assert_eq!(
+        http(fixture.port(), "GET", "/healthz", &[], b"").status,
+        200
+    );
     let session = fixture.session();
     let modules = || {
         body_json(&request(
-            fixture.port,
+            fixture.port(),
             "GET",
             "/api/modules",
             Some(&session),
@@ -394,7 +412,7 @@ fn required_candidates_commit_only_after_success() {
     ));
     assert_eq!(
         status(&request(
-            fixture.port,
+            fixture.port(),
             "POST",
             "/api/quit",
             Some(&session),
@@ -404,7 +422,7 @@ fn required_candidates_commit_only_after_success() {
     );
     assert_eq!(
         status(&request(
-            fixture.port,
+            fixture.port(),
             "POST",
             "/api/updates/install",
             Some(&session),
@@ -466,7 +484,7 @@ fn required_candidates_commit_only_after_success() {
     assert_eq!(upstream.next_forwarded().path, "/v1/responses");
     assert_eq!(
         status(&request(
-            fixture.port,
+            fixture.port(),
             "POST",
             "/api/quit",
             Some(&session),
@@ -514,7 +532,7 @@ fn confirmation_timeout_retires_candidate_and_keeps_previous() {
     fs::write(fixture.job.join("success"), []).unwrap();
     assert_eq!(
         status(&request(
-            fixture.port,
+            fixture.port(),
             "POST",
             "/api/quit",
             Some(&fixture.session()),
@@ -523,7 +541,10 @@ fn confirmation_timeout_retires_candidate_and_keeps_previous() {
         503
     );
     assert_eq!(fixture.starts("gateway"), [pid]);
-    assert_eq!(http(fixture.port, "GET", "/healthz", &[], b"").status, 200);
+    assert_eq!(
+        http(fixture.port(), "GET", "/healthz", &[], b"").status,
+        200
+    );
 }
 
 #[test]
@@ -547,7 +568,7 @@ fn original_v0143_plan_waits_for_success_before_saving_bundled_gateway() {
     let session = fixture.session();
     let clients = || {
         request(
-            fixture.port,
+            fixture.port(),
             "GET",
             "/api/gateway/clients",
             Some(&session),
@@ -571,7 +592,7 @@ fn original_v0143_plan_waits_for_success_before_saving_bundled_gateway() {
     );
     assert_eq!(
         status(&request(
-            fixture.port,
+            fixture.port(),
             "POST",
             "/api/quit",
             Some(&session),
@@ -686,7 +707,7 @@ fn planned_update_recovers_unlisted_gateway_from_api2_after_success() {
     let session = fixture.session();
     let clients = || {
         request(
-            fixture.port,
+            fixture.port(),
             "GET",
             "/api/gateway/clients",
             Some(&session),
