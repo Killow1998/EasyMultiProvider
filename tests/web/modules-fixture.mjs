@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { constants, readdirSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -12,11 +12,24 @@ const buildModules = 'cargo build --locked -p emp-mod-decision -p emp-mod-gatewa
 
 export function moduleProcesses(emp, id = '') {
   const prefix = join(emp.root, 'state', 'modules', id ? id + '-' : '');
-  return execFileSync('ps', ['-A', '-ww', '-o', 'pid=', '-o', 'args='], { encoding: 'utf8' })
-    .trim().split('\n').map(line => {
-      const [, pid, command] = line.match(/^\s*(\d+)\s+(.+)$/);
-      return { pid: Number(pid), command };
-    }).filter(row => row.command.startsWith(prefix));
+  return allProcesses().filter(row => row.command.startsWith(prefix));
+}
+
+// Linux reads each argv from /proc: a whole-system `ps` listing can outgrow the sync
+// child buffer on shared hosts (ENOBUFS). macOS has no /proc and keeps `ps`.
+function allProcesses() {
+  if (process.platform !== 'linux') {
+    return execFileSync('ps', ['-A', '-ww', '-o', 'pid=', '-o', 'args='], { encoding: 'utf8' })
+      .trim().split('\n').map(line => {
+        const [, pid, command] = line.match(/^\s*(\d+)\s+(.+)$/);
+        return { pid: Number(pid), command };
+      });
+  }
+  return readdirSync('/proc').filter(name => /^\d+$/.test(name)).flatMap(pid => {
+    let argv;
+    try { argv = readFileSync(join('/proc', pid, 'cmdline'), 'utf8'); } catch { return []; }
+    return [{ pid: Number(pid), command: argv.split('\0').filter(Boolean).join(' ') }];
+  });
 }
 
 async function moduleStatus(emp, id) {
