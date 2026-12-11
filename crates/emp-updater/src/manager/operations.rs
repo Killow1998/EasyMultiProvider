@@ -623,7 +623,7 @@ impl UpdateManager {
             .ok_or(UpdateError("update_unavailable"))?;
         let (target, relative) = installation_target(&self.0.executable)?;
         #[cfg(target_os = "linux")]
-        if crate::linux::system_install_manual(&target, &self.0.dpkg_query)? {
+        if self.system_install_manual(&target)? {
             return Err(UpdateError("system_install_manual"));
         }
         let parent = target

@@ -380,6 +380,31 @@ fn failed_candidate_launch_preserves_the_original_system_error_code() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn package_query_failure_records_exit_code() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let target = root.path().join("EMP");
+    let query = candidate_script(root.path(), "dpkg-query", "exit 2");
+    let mut manager = UpdateManager::with_endpoints(
+        target.clone(),
+        Vec::new(),
+        "0.0.0",
+        UpdateEndpoints::default(),
+        || Ok(()),
+    )
+    .unwrap();
+    Arc::get_mut(&mut manager.0).unwrap().dpkg_query = query;
+    manager.stage("read_release");
+    let error = manager.system_install_manual(&target).unwrap_err();
+    manager.failed(error);
+    let receipt = manager.snapshot().failure.unwrap();
+    assert_eq!(receipt.stage, "read_release");
+    assert_eq!(receipt.error, "package_query_failed");
+    assert_eq!(receipt.reason.as_deref(), Some("exit_status"));
+    assert_eq!(receipt.exit_code, Some(2));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn dpkg_owned_install_requires_manual_migration_before_any_download() {
     use std::path::PathBuf;
 

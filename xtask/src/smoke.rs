@@ -441,6 +441,15 @@ fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version:
                 .ok_or(UpdateError("unexpected_module_candidate"))?;
             Err(updater.module_preparation_error(&format!("decision: {failure}")))
         });
+    #[cfg(target_os = "linux")]
+    let query_directory = temporary_directory("emp-smoke-query-")?;
+    #[cfg(target_os = "linux")]
+    let hooks = {
+        let query = query_directory.path().join("dpkg-query");
+        fs::write(&query, "#!/bin/sh\nexit 1\n").map_err(error)?;
+        crate::make_executable(&query)?;
+        hooks.with_dpkg_query(query)
+    };
     let updater = UpdateManager::with_startup_hooks(
         installed.to_owned(),
         vec![],

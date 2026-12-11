@@ -302,10 +302,7 @@ impl UpdateManager {
         let desired = current_asset_name()?;
         #[cfg(target_os = "linux")]
         let migration = snapshot.supported
-            && crate::linux::system_install_manual(
-                &installation_target(&self.0.executable)?.0,
-                &self.0.dpkg_query,
-            )?;
+            && self.system_install_manual(&installation_target(&self.0.executable)?.0)?;
         #[cfg(not(target_os = "linux"))]
         let migration = false;
         self.stage("parse_release");

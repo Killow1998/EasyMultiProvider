@@ -94,6 +94,8 @@ pub struct UpdateHooks {
     observe: Arc<UpdateObserver>,
     prepare_modules: Option<Arc<PrepareModules>>,
     select_proxy: Option<Arc<SelectProxy>>,
+    #[cfg(target_os = "linux")]
+    dpkg_query: PathBuf,
 }
 
 impl UpdateHooks {
@@ -110,6 +112,8 @@ impl UpdateHooks {
             observe: Arc::new(|_, _| {}),
             prepare_modules: None,
             select_proxy: None,
+            #[cfg(target_os = "linux")]
+            dpkg_query: super::linux::default_query().to_owned(),
         }
     }
 
@@ -138,6 +142,12 @@ impl UpdateHooks {
         self
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn with_dpkg_query(mut self, query: PathBuf) -> Self {
+        self.dpkg_query = query;
+        self
+    }
+
     fn immediate<H>(handoff: H) -> Self
     where
         H: Fn() -> Result<()> + Send + Sync + 'static,
@@ -160,6 +170,19 @@ impl Drop for HandoffGuard {
 }
 
 impl UpdateManager {
+    #[cfg(target_os = "linux")]
+    fn system_install_manual(&self, target: &Path) -> Result<bool> {
+        let failure = |reason: &str, os_error, exit_code| {
+            if let Ok(mut diagnostic) = self.0.diagnostic.lock() {
+                diagnostic.reason = Some(reason.into());
+                diagnostic.os_error = os_error;
+                diagnostic.exit_code = exit_code;
+            }
+            UpdateError("package_query_failed")
+        };
+        super::linux::system_install_manual(target, &self.0.dpkg_query, &failure)
+    }
+
     pub fn with_endpoints<F>(
         executable: PathBuf,
         restart_args: Vec<String>,
@@ -250,7 +273,7 @@ impl UpdateManager {
             release_cache: Mutex::new(cached_release),
             executable,
             #[cfg(target_os = "linux")]
-            dpkg_query: super::linux::default_query().to_owned(),
+            dpkg_query: hooks.dpkg_query,
             restart_args,
             endpoints,
             select_proxy: hooks.select_proxy,
