@@ -135,6 +135,7 @@ pub(super) fn resolve_headers(
                 .or_else(|| {
                     auth["OPENAI_API_KEY"]
                         .as_str()
+                        .map(|key| key.trim_matches([' ', '\t']))
                         .filter(|key| {
                             !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic())
                         })

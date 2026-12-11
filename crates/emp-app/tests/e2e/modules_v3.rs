@@ -283,13 +283,16 @@ fn gateway_blocks_implicit_native_device_credentials() {
     assert_ne!(padded.status, 200, "{}", padded.text());
     upstream.assert_idle();
     let native = crate::support::NATIVE_TOKEN;
-    set_key(native);
-    let reply = emp.post("/v1/responses", &body);
-    assert_eq!(reply.status, 200, "{}", reply.text());
-    assert_eq!(
-        upstream.next_forwarded().headers["authorization"],
-        format!("Bearer {native}")
-    );
+    let spaced_native_key = format!(" {native}\t");
+    for key in [native, spaced_native_key.as_str()] {
+        set_key(key);
+        let reply = emp.post("/v1/responses", &body);
+        assert_eq!(reply.status, 200, "{key:?}: {}", reply.text());
+        assert_eq!(
+            upstream.next_forwarded().headers["authorization"],
+            format!("Bearer {native}")
+        );
+    }
     emp.stop();
 }
 
