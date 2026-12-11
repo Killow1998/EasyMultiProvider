@@ -137,7 +137,9 @@ pub(super) fn resolve_headers(
                         .as_str()
                         .map(|key| key.trim_matches([' ', '\t']))
                         .filter(|key| {
-                            !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic())
+                            !key.is_empty()
+                                && key.bytes().all(|byte| byte.is_ascii_graphic())
+                                && !gateway::is_local_key(state, key)
                         })
                         .map(|key| {
                             BTreeMap::from([("Authorization".to_owned(), format!("Bearer {key}"))])

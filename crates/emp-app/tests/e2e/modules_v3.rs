@@ -269,7 +269,7 @@ fn gateway_blocks_implicit_native_device_credentials() {
         .write_config(json!({"codex_base_url":upstream.base_url(),"providers":[],"models":[]}));
     write_file(&workspace.root.join("native.json"), &json!({"models":[{"slug":"native-model","display_name":"Native fixture","supported_in_api":true,"visibility":"list","context_window":256000}]}).to_string());
     let auth = workspace.codex_home.join("auth.json");
-    let set_key = |key| write_file(&auth, &json!({"OPENAI_API_KEY":key}).to_string());
+    let set_key = |key: &str| write_file(&auth, &json!({"OPENAI_API_KEY":key}).to_string());
     set_key(DEVICE_TOKEN);
     let emp = credential_gateway(&workspace, true);
     let body = json!({"model":"native-model","input":"credential fixture"});
@@ -277,11 +277,12 @@ fn gateway_blocks_implicit_native_device_credentials() {
     let (ws, event) = credential_ws(&emp, ("X-EMP-Session", &emp.session), "native-model");
     assert_eq!([response.status, ws], [401; 2], "{event}");
     upstream.assert_idle();
-    let padded_device_key = format!("{DEVICE_TOKEN}\u{a0}");
-    set_key(&padded_device_key);
-    let padded = emp.post("/v1/responses", &body);
-    assert_ne!(padded.status, 200, "{}", padded.text());
-    upstream.assert_idle();
+    for padded_key in [format!("{DEVICE_TOKEN}\u{a0}"), format!(" {LOCAL_KEY}")] {
+        set_key(&padded_key);
+        let padded = emp.post("/v1/responses", &body);
+        assert_ne!(padded.status, 200, "{padded_key:?}: {}", padded.text());
+        upstream.assert_idle();
+    }
     let native = crate::support::NATIVE_TOKEN;
     let spaced_native_key = format!(" {native}\t");
     for key in [native, spaced_native_key.as_str()] {
