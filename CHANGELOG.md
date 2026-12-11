@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.15.17 (2026-12-10)
+
+### 中文
+
+- **新增模型更快出现在 Codex 模型列表。** 在 EMP 添加可见模型后，支持此功能的 Codex 会在下一轮对话建立新 WebSocket 连接时检查目录版本。无需重启 Codex。
+- **Codex CLI 维护范围更新至 0.173–0.177。** EMP 会提示使用更早版本的用户更新 Codex。已验证 0.177.1 在自动压缩期间收到追加指令后，会在压缩结束后的首次推理中使用它。
+
+### English
+
+- **Codex picks up new models sooner.** After you add a visible model in EMP, compatible Codex versions check the catalog revision when the next turn opens a new WebSocket connection. You can keep Codex running.
+- **EMP now maintains Codex CLI 0.173 through 0.177.** EMP prompts users on older versions to update Codex. We verified that 0.177.1 includes instructions added during automatic compaction in its first inference request after compaction.
+
 ## 0.15.16 (2026-12-07)
 
 ### 中文
