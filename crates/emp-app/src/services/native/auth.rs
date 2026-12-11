@@ -135,7 +135,9 @@ pub(super) fn resolve_headers(
                 .or_else(|| {
                     auth["OPENAI_API_KEY"]
                         .as_str()
-                        .filter(|key| !key.is_empty())
+                        .filter(|key| {
+                            !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic())
+                        })
                         .map(|key| {
                             BTreeMap::from([("Authorization".to_owned(), format!("Bearer {key}"))])
                         })

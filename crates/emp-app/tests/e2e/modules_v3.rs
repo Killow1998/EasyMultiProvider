@@ -277,6 +277,11 @@ fn gateway_blocks_implicit_native_device_credentials() {
     let (ws, event) = credential_ws(&emp, ("X-EMP-Session", &emp.session), "native-model");
     assert_eq!([response.status, ws], [401; 2], "{event}");
     upstream.assert_idle();
+    let padded_device_key = format!("{DEVICE_TOKEN}\u{a0}");
+    set_key(&padded_device_key);
+    let padded = emp.post("/v1/responses", &body);
+    assert_ne!(padded.status, 200, "{}", padded.text());
+    upstream.assert_idle();
     let native = crate::support::NATIVE_TOKEN;
     set_key(native);
     let reply = emp.post("/v1/responses", &body);
