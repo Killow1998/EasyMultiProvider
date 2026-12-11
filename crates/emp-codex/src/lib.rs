@@ -38,22 +38,24 @@ pub fn load_native_catalog(config: &Value) -> Value {
 
 /// Preserve the native source before Codex caches EMP's merged models response.
 pub fn preserve_native_catalog(config: &Value) -> Result<(), emp_state::FilesystemError> {
-    let native = load_native_catalog(config);
-    if native
-        .get("models")
-        .and_then(Value::as_array)
-        .is_none_or(Vec::is_empty)
-    {
-        return Ok(());
-    }
-    let Some(config) = config.as_object() else {
+    let Some((destination, native)) = native_catalog_to_preserve(config) else {
         return Ok(());
     };
-    let destination = preserved_native_catalog_path(config);
-    if read_catalog(&destination).as_ref() == Some(&native) {
-        return Ok(());
-    }
     emp_state::filesystem::write_catalog_json(&destination, &native)
+}
+
+pub fn native_catalog_needs_preservation(config: &Value) -> bool {
+    native_catalog_to_preserve(config).is_some()
+}
+
+fn native_catalog_to_preserve(config: &Value) -> Option<(PathBuf, Value)> {
+    let config = config.as_object()?;
+    let native = load_native_catalog_from_map(config);
+    if native["models"].as_array().is_none_or(Vec::is_empty) {
+        return None;
+    }
+    let destination = preserved_native_catalog_path(config);
+    (read_catalog(&destination).as_ref() != Some(&native)).then_some((destination, native))
 }
 
 /// EMP-owned destination for native subscription refreshes and bootstrap copies.

@@ -245,6 +245,19 @@ impl UpdateFixture {
         read_session(&self.workspace.config_path)
     }
 
+    fn rich_catalog(&self) -> support::Response {
+        http(
+            self.port(),
+            "GET",
+            "/v1/models?client_version=0.166.0",
+            &[(
+                "Authorization",
+                &format!("Bearer {}", support::NATIVE_TOKEN),
+            )],
+            b"",
+        )
+    }
+
     fn inference(&self, token: &str, model: &str) -> support::Response {
         http(
             self.port(),
@@ -276,48 +289,105 @@ fn rich_catalog_preserves_native_bytes_only_after_confirmation() {
     let workspace = Workspace::new();
     workspace.write_config(json!({}));
     let source = workspace.root.join("native.json");
-    let native = json!({"models":[{"slug":"native-fixture","context_window":128000}]});
-    write_file(&source, &native.to_string());
+    let original = " {\"models\":[{\"slug\":\"native-fixture\",\"context_window\":128000}]}\n";
+    write_file(&source, original.trim());
     let preserved = workspace
         .root
         .join("easy-multi-provider/native-catalog.json");
-    let original = " {\"models\":[],\"etag\":\"emp-old\"}\n";
     write_file(&preserved, original);
+    fs::File::open(&preserved)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
     let mut fixture = UpdateFixture::new(workspace);
     fixture.legacy_prepared = true;
     let _core = fixture.start_candidate();
     let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
     fixture.validated_ready(&deadline);
     assert_eq!(fs::read(&preserved).unwrap(), original.as_bytes());
-    let get_catalog = || {
-        let response = http(
-            fixture.port(),
-            "GET",
-            "/v1/models?client_version=0.166.0",
-            &[(
-                "Authorization",
-                &format!("Bearer {}", support::NATIVE_TOKEN),
-            )],
-            b"",
-        );
-        assert_eq!(response.status, 200, "{}", response.text());
-        assert!(response.header("etag").is_some());
-        response.json()
-    };
-    let pending = get_catalog();
-    assert!(pending["models"].is_array());
+    let pending = fixture.rich_catalog();
+    assert_eq!(pending.status, 200, "{}", pending.text());
+    assert!(pending.header("etag").is_some());
+    assert!(pending.json()["models"].is_array());
     assert_eq!(fs::read(&preserved).unwrap(), original.as_bytes());
+    let native = json!({"models":[{"slug":"native-fixture","context_window":256000}]});
+    write_file(&source, &native.to_string());
     fs::write(fixture.job.join("success"), []).unwrap();
     eventually(
         &deadline,
         "rich catalog preserves the native source",
         || {
-            get_catalog();
+            let response = fixture.rich_catalog();
+            if response.status == 503 {
+                return None;
+            }
+            assert_eq!(response.status, 200, "{}", response.text());
+            assert!(response.header("etag").is_some());
             let saved: Value = serde_json::from_slice(&fs::read(&preserved).unwrap()).unwrap();
             (saved == native).then_some(())
         },
     );
     assert_eq!(fs::read(&source).unwrap(), native.to_string().as_bytes());
+}
+
+#[test]
+fn rich_catalog_keeps_new_native_model_routable_after_confirmation() {
+    let upstream = Upstream::start();
+    let model = "new-native-model";
+    upstream.reply_json(&json!({
+        "id":"resp_native","object":"response","status":"completed","model":model,"output":[]
+    }));
+    let workspace = Workspace::new();
+    let source = workspace.codex_home.join("models_cache.json");
+    write_file(
+        &workspace.config_path,
+        &json!({"codex_base_url":upstream.base_url(),"native_catalog_path":source}).to_string(),
+    );
+    let preserved = workspace
+        .codex_home
+        .join("easy-multi-provider/native-catalog.json");
+    let original = r#"{"models":[{"slug":"old-native-model","context_window":128000}]}"#;
+    write_file(&preserved, original);
+    fs::File::open(&preserved)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    write_file(
+        &source,
+        &json!({"models":[{"slug":model,"supported_in_api":true,"context_window":128000}]})
+            .to_string(),
+    );
+    let cache_catalog = |response: &support::Response| {
+        let mut cached = response.json();
+        cached["etag"] = json!(response.header("etag").unwrap());
+        write_file(&source, &cached.to_string());
+    };
+    let mut fixture = UpdateFixture::new(workspace);
+    fixture.legacy_prepared = true;
+    let _core = fixture.start_candidate();
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+    fixture.validated_ready(&deadline);
+    let pending = fixture.rich_catalog();
+    if pending.status == 200 && pending.header("etag").is_some() {
+        cache_catalog(&pending);
+    }
+    assert_eq!(fs::read(&preserved).unwrap(), original.as_bytes());
+    fs::write(fixture.job.join("success"), []).unwrap();
+    let generated = emp_state::generated_catalog_path(Some(&fixture.workspace.codex_home));
+    eventually(&deadline, "confirmed Core publishes its catalog", || {
+        generated.is_file().then_some(())
+    });
+    let confirmed = fixture.rich_catalog();
+    assert_eq!(confirmed.status, 200, "{}", confirmed.text());
+    cache_catalog(&confirmed);
+    let response = fixture.inference(support::NATIVE_TOKEN, model);
+    assert_eq!(response.status, 200, "{}", response.text());
+    let forwarded = upstream.next_forwarded();
+    assert_eq!(forwarded.path, "/v1/responses");
+    assert_eq!(forwarded.body.unwrap()["model"], model);
+    assert_eq!(pending.status, 503, "{}", pending.text());
+    assert_eq!(pending.json()["error"]["code"], "updating");
+    assert!(pending.header("etag").is_none());
 }
 
 #[test]

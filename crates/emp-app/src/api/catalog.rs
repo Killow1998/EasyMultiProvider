@@ -5,7 +5,7 @@ use crate::http::request::query_values;
 use crate::http::response::json_error_body;
 use crate::server::http::error::{EntryError, JsonReply};
 use crate::services::catalog::{self, DiscoveryError, effective_catalog};
-use emp_codex::preserve_native_catalog;
+use emp_codex::{native_catalog_needs_preservation, preserve_native_catalog};
 use serde_json::Value;
 use serde_json::json;
 pub(crate) fn discovery_reply(
@@ -56,13 +56,18 @@ pub(crate) fn models_request(
         .find(|version| !version.is_empty())
         .map(String::as_str);
     let rich = request.raw_path() == "/v1/models" && client_version.is_some();
-    if rich && let Some(_permit) = state.lifecycle.updates().enter() {
+    if rich {
+        let permit = state.lifecycle.updates().enter();
         let config = state
             .backend
             .configuration
             .published()
             .map_err(|_| EntryError::internal())?;
-        preserve_native_catalog(&config).map_err(|_| EntryError::internal())?;
+        if permit.is_some() {
+            preserve_native_catalog(&config).map_err(|_| EntryError::internal())?;
+        } else if native_catalog_needs_preservation(&config) {
+            return Err(EntryError::Updating);
+        }
     }
     let snapshot = effective_catalog(state).map_err(|_| EntryError::internal())?;
     let config = &snapshot.config;
