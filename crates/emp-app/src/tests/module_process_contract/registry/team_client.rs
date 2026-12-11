@@ -778,16 +778,30 @@ fn api3_expired_results_reclaim_each_operation_in_the_same_generation() {
         let worker = active(server);
         for _ in 0..4 {
             let (receipt, complete) = worker.team_client.probes.pause();
+            let (expire_forwarding, forwarding_elapsed) = pause_deadline(&worker);
             let gate = workspace.gate("backup");
             let (reply, id) = tokio::join!(post(server, "backup", json!({}), 503), async {
                 complete_backup(gate).await;
                 observed(receipt).await;
+                expire_forwarding.send(()).unwrap();
+                observed(forwarding_elapsed).await;
                 let (expire_first, elapsed_first) = pause_deadline(&worker);
                 complete.send(()).unwrap();
                 let (operation_id, _first) = tokio::time::timeout(budget(), transfers.recv())
                     .await
                     .unwrap()
                     .unwrap();
+                let client = Arc::clone(&worker.team_client);
+                tokio::task::spawn_blocking(move || {
+                    crate::tests::websocket_capacity_contract::wait_for(
+                        &emp_test_support::Deadline::after(emp_test_support::test_timeout(
+                            std::time::Duration::from_secs(5),
+                        )),
+                        || client.probes.deadline.lock().unwrap().is_none(),
+                    );
+                })
+                .await
+                .unwrap();
                 let (expire_second, elapsed_second) = pause_deadline(&worker);
                 expire_first.send(()).unwrap();
                 observed(elapsed_first).await;

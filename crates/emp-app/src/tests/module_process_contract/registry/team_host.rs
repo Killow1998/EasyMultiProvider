@@ -147,15 +147,20 @@ pub(in crate::tests::module_process_contract) fn child(output: File) {
     });
     handlers.register(HOST_CALL, |mut request, _, peer| {
         let params = request["params"].take();
-        Ok(
-            match peer.call(request["method"].as_str().unwrap(), params, budget()) {
-                Ok(value) => json!({"value":value}),
-                Err(CallError::Remote(error)) => {
-                    json!({"error":{"code":error.code,"message":error.message}})
-                }
-                Err(error) => panic!("Team host call: {error:?}"),
-            },
-        )
+        let method = request["method"].as_str().unwrap();
+        let reply = if request["wait_for_reply"] == true {
+            peer.start_request(method, params)
+                .and_then(|pending| pending.wait_until(None))
+        } else {
+            peer.call(method, params, budget())
+        };
+        Ok(match reply {
+            Ok(value) => json!({"value":value}),
+            Err(CallError::Remote(error)) => {
+                json!({"error":{"code":error.code,"message":error.message}})
+            }
+            Err(error) => panic!("Team host call: {error:?}"),
+        })
     });
     Peer::connect_observing_frames(
         Side::Module,
@@ -1081,10 +1086,19 @@ fn profile_writes_respect_the_vault_ciphertext_limit() {
     const MAX_PROFILE_JSON: usize = 12_582_831;
     fixture(async |server, root| {
         let peer = &active(server).connection;
+        let call = |method, params| {
+            peer.start_request(
+                HOST_CALL,
+                json!({"method":method,"params":params,"wait_for_reply":true}),
+            )
+            .unwrap()
+            .wait_until(None)
+            .unwrap()
+        };
         let path = root.join(PROFILE);
         let vault = &server.state.backend.configuration.vault;
         for (method, character) in [(STATE_SAVE, "s"), (CREDENTIALS_APPLY, "a")] {
-            let before = read(peer).await;
+            let before = call(STATE_READ, Value::Null)["value"].take();
             let mut empty = before["profile"].clone();
             empty["session"]["token"] = json!("");
             let room = MAX_PROFILE_JSON - serde_json::to_vec(&empty).unwrap().len();
@@ -1100,11 +1114,11 @@ fn profile_writes_respect_the_vault_ciphertext_limit() {
             };
             let original = fs::read(&path).unwrap();
             error(
-                &call(peer, method, request(room + 1)).await,
+                &call(method, request(room + 1)),
                 "workspace_local_storage_unavailable",
             );
             assert!(fs::read(&path).unwrap() == original);
-            assert!(!call(peer, method, request(room)).await["value"].is_null());
+            assert!(!call(method, request(room))["value"].is_null());
             let saved = vault.read_encrypted_json(&path).unwrap();
             assert_eq!(serde_json::to_vec(&saved).unwrap().len(), MAX_PROFILE_JSON);
             assert!(
