@@ -92,7 +92,7 @@ fn package_with(root: &Path, id: &str, version: &str, bad: bool, env: &str) -> B
     BuiltModule::from_api3_binary(&path, id, version)
 }
 
-fn seed(workspace: Workspace, aggregate: bool) -> (UpdateFixture, Value) {
+pub(super) fn seed(workspace: Workspace, aggregate: bool) -> (UpdateFixture, Value) {
     write_file(
         &workspace.root.join("state/gateway-clients.json"),
         &json!([{"id":"device","name":"Migration fixture","created_at":1.0,

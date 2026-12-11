@@ -16,6 +16,9 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use tokio::sync::watch;
+
+type WorkerStart = watch::Receiver<bool>;
 
 #[cfg(test)]
 mod tests;
@@ -222,7 +225,7 @@ impl ServerHandle {
 
     fn start_with_workers(
         context: StartupContext<'_>,
-        spawn_workers: impl FnOnce(&mut Self, bool) -> Result<(), AppError>,
+        spawn_workers: impl FnOnce(&mut Self, bool, &WorkerStart) -> Result<(), AppError>,
     ) -> Result<Self, AppError> {
         let budget = super::resources::prepare();
         let config_path = emp_state::config::resolve_user_path(context.config_path);
@@ -294,8 +297,15 @@ impl ServerHandle {
         let (mut handle, listener, callbacks) =
             Self::start_recorded(context, Arc::clone(&diagnostics), owner, startup)
                 .inspect_err(record_failure)?;
-        let modules = Arc::clone(&handle.state.backend.modules);
+        let state = Arc::clone(&handle.state);
+        let modules = &state.backend.modules;
+        let manager = &state.lifecycle.updates().manager;
         let started = (|| {
+            let (ready, start) = watch::channel(false);
+            let pending = receipt
+                .as_ref()
+                .and_then(|receipt| receipt.plan.module_preparation.as_ref())
+                .map_or_else(Vec::new, |plan| plan.pending_restore.clone());
             let listen = || {
                 handle.listener = Some(listener.start(callbacks, Arc::clone(&handle.state))?);
                 diagnostics.journal.event(
@@ -303,24 +313,24 @@ impl ServerHandle {
                     "service_listening",
                     &serde_json::json!({"port": handle.local_addr.port()}),
                 );
-                Ok(())
+                spawn_workers(&mut handle, enable_catalog_refresh_worker, &start)?;
+                handle.spawn_waiting(&start, "emp-module-migration", move |state| {
+                    state.backend.modules.migrate(&state, &pending)
+                })
             };
-            let manager = &handle.state.lifecycle.updates().manager;
             if !modules.recover_startup(startup, receipt.as_ref(), listen)? {
                 manager.startup_confirmation_timed_out();
                 return Ok(());
             }
-            let mut pending = Vec::new();
-            if let Some(mut receipt) = receipt {
-                let plan = receipt.plan.module_preparation.take().unwrap_or_default();
-                pending = plan.pending_restore;
+            if let Some(receipt) = receipt {
                 receipt.cleanup();
                 manager.set_startup_pending(false);
             }
-            spawn_workers(&mut handle, enable_catalog_refresh_worker)?;
-            handle.spawn_worker("emp-module-migration", move |state| {
-                modules.migrate(&state, &pending)
-            })
+            if enable_catalog_refresh_worker {
+                crate::services::catalog::request_refresh(&state, false);
+            }
+            ready.send_replace(true);
+            Ok(())
         })();
         if let Err(error) = started {
             handle.confirm_worker_startup_failure(&startup_error_fields(&error));
@@ -429,25 +439,39 @@ impl ServerHandle {
         Ok((handle, listener, callbacks))
     }
 
-    fn spawn_workers(&mut self, enable_catalog_refresh_worker: bool) -> Result<(), AppError> {
-        if enable_catalog_refresh_worker {
-            self.spawn_worker("emp-catalog-refresh", |state| {
+    fn spawn_workers(&mut self, refresh: bool, start: &WorkerStart) -> Result<(), AppError> {
+        if refresh {
+            self.spawn_waiting(start, "emp-catalog-refresh", |state| {
                 crate::services::catalog::run_refresh_worker(&state);
             })?;
-            crate::services::catalog::request_refresh(&self.state, false);
         }
-        self.spawn_worker("emp-team-usage", |state| {
+        self.spawn_waiting(start, "emp-team-usage", |state| {
             crate::modules::legacy_policy(&state).run_team();
         })?;
-        self.spawn_worker("emp-quota-sampler", |state| {
+        self.spawn_waiting(start, "emp-quota-sampler", |state| {
             crate::services::quota::run_sampler(&state);
         })?;
-        self.spawn_worker("emp-runtime-watch", |state| {
+        self.spawn_waiting(start, "emp-runtime-watch", |state| {
             crate::services::runtime::watch_runtime(&state);
         })?;
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        self.spawn_worker("emp-heap-reclaim", super::memory::run)?;
+        self.spawn_waiting(start, "emp-heap-reclaim", super::memory::run)?;
         Ok(())
+    }
+
+    fn spawn_waiting(
+        &mut self,
+        start: &WorkerStart,
+        name: &str,
+        run: impl FnOnce(Arc<ServerState>) + Send + 'static,
+    ) -> Result<(), AppError> {
+        let mut start = start.clone();
+        self.spawn_worker(name, move |state| {
+            let ready = start.wait_for(|ready| *ready);
+            if state.backend.transport.runtime.block_on(ready).is_ok() {
+                run(state);
+            }
+        })
     }
 }
 

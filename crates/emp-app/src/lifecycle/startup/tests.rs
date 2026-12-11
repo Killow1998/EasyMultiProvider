@@ -159,7 +159,7 @@ fn worker_start_failure_closes_admission_and_signals_usage_before_the_journal_re
                     external_key: false,
                     official_models: emp_state::official_registry::bundled_snapshot,
                 },
-                |server, _| {
+                |server, _, _| {
                     let state = Arc::clone(&server.state);
                     let address = server.local_addr;
                     server.state.backend.diagnostics.journal.gate_next_event(
@@ -310,4 +310,126 @@ fn assert_admission_closed_and_usage_signaled(
             "{error}"
         ),
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn required_thread_failure_rolls_back_before_ready() {
+    use rustix::event::{PollFd, PollFlags, poll};
+    use std::{fs, net::UdpSocket};
+
+    const ROOT: &str = "EMP_TEST_THREAD_READY_ROOT";
+    const REPORT: &str = "EMP_TEST_THREAD_READY_REPORT";
+    const TEST: &str = "lifecycle::startup::tests::required_thread_failure_rolls_back_before_ready";
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+    let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let report = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", TEST, "--nocapture"])
+            .env(ROOT, &root)
+            .env(REPORT, report.local_addr().unwrap().to_string())
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", root.join("xdg"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("CODEX_HOME", root.join("codex"))
+            .env_remove("EMP_UPDATE_READY")
+            .env_remove("EMP_UPDATE_RESULT");
+        let output = OwnedChild::output(command, deadline).unwrap();
+        for expected in [b"spawn failed", b"HTTP/1.1 200"] {
+            let mut fds = [PollFd::new(&report, PollFlags::IN)];
+            let timeout = deadline.remaining().try_into().unwrap();
+            assert_eq!(poll(&mut fds, Some(&timeout)).unwrap(), 1);
+            let mut reply = [0; 12];
+            assert_eq!(report.recv(&mut reply).unwrap(), reply.len());
+            assert_eq!(&reply, expected);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+        }
+        return;
+    };
+    let job = root.join(".emp-update-thread-test");
+    let marker = std::env::var_os("EMP_UPDATE_READY").map(PathBuf::from);
+    let target = root.join("EMP");
+    if marker.is_some() || std::env::var_os("EMP_UPDATE_RESULT").is_some() {
+        let fail = marker.is_some();
+        let report = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        report.connect(std::env::var(REPORT).unwrap()).unwrap();
+        let server = ServerHandle::start_with_workers(
+            StartupContext {
+                host: "127.0.0.1".parse().unwrap(),
+                port: 0,
+                config_path: &root.join("config.json"),
+                codex_binary: "missing-test-codex",
+                native_auth_path: root.join("codex/auth.json"),
+                open_browser: false,
+                markers: UpdateStartupMarkers {
+                    ready_path: marker,
+                    rolled_back: !fail,
+                },
+                http_client_override: None,
+                admission: ConnectionAdmissionConfig::default(),
+                enable_catalog_refresh_worker: false,
+                external_key: false,
+                official_models: emp_state::official_registry::bundled_snapshot,
+            },
+            |_, _, _| {
+                if fail {
+                    report.send(b"spawn failed").unwrap();
+                    return Err(AppError::Io(io::ErrorKind::WouldBlock.into()));
+                }
+                Ok(())
+            },
+        );
+        if fail {
+            assert!(
+                matches!(server, Err(AppError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+            return;
+        }
+        let server = server.unwrap();
+        let address = server.local_addr();
+        assert!(address.port() >= 4300);
+        let mut stream = deadline.io(deadline.connect(address).unwrap());
+        write!(stream, "GET /api/modules HTTP/1.1\r\nHost: {address}\r\nX-EMP-Session: {}\r\nConnection: close\r\n\r\n", server.session_token()).unwrap();
+        let mut status = [0; 12];
+        stream.read_exact(&mut status).unwrap();
+        server.shutdown().unwrap();
+        report.send(&status).unwrap();
+        return;
+    }
+    fs::create_dir(&job).unwrap();
+    let settings = root.join("state/modules/modules.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let original = b" { }\n";
+    fs::write(&settings, original).unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let candidate = job.join("candidate");
+    fs::hard_link(&executable, &candidate)
+        .or_else(|_| fs::copy(&executable, &candidate).map(|_| ()))
+        .unwrap();
+    let old = format!(
+        "#!/bin/sh\nexec {} \"$@\"\n",
+        shlex::try_quote(executable.to_str().unwrap()).unwrap()
+    );
+    emp_test_support::write_executable(&target, &old);
+    let plan = job.join("plan.json");
+    let contents = serde_json::json!({
+        "target":target,"candidate":candidate,"relative_binary":"","parents":[],
+        "args":["--exact",TEST],"version":crate::VERSION,"nonce":"thread-failure",
+        "modules_prepared":true,"module_preparation":{"required":[],"pending_restore":[]}
+    });
+    fs::write(&plan, contents.to_string()).unwrap();
+    let outcome = emp_updater::worker::run(&plan).unwrap();
+    assert_eq!(
+        outcome, 1,
+        "worker confirmed an update whose required thread failed to start"
+    );
+    assert!(job.join("rolled-back").is_file());
+    assert!(!job.join("ready.json").exists());
+    assert!(!job.join("success").exists());
+    assert_eq!(fs::read(target).unwrap(), old.as_bytes());
+    assert_eq!(fs::read(settings).unwrap(), original);
 }

@@ -24,7 +24,7 @@ use packages::{Install, Packages};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    io,
+    io::{self, Write},
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
@@ -703,7 +703,14 @@ impl Modules {
     }
 }
 
-type Deployment<'a> = Box<dyn FnOnce(&Probe<'a>) -> Result<(), StartError> + 'a>;
+type Publish<'a> = Box<dyn FnOnce(&Probe<'a>) -> Result<(), StartError> + 'a>;
+
+#[derive(Default)]
+struct Deployment<'a> {
+    install: Option<Install>,
+    publish: Option<Publish<'a>>,
+    running: Option<Box<dyn FnOnce() -> bool>>,
+}
 
 impl<'a> Probe<'a> {
     fn merge(&self, saved: &Installs, updated: Option<Install>) -> Installs {
@@ -743,7 +750,7 @@ impl<'a> Probe<'a> {
                 files
                     .rollback()
                     .map_err(|_| error("module_install_rollback_failed"))?;
-                return Err(error(write_error));
+                return Err(StartError::InstallUnchanged(io::Error::other(write_error)));
             }
             let original = std::mem::replace(&mut *saved, merged);
             if let Some(baseline) = &mut *pending {
@@ -863,11 +870,14 @@ impl<'a> Probe<'a> {
         startup: Option<Startup>,
         replacing: bool,
         aero_upgrade: bool,
-        pending: Option<&mut Option<Deployment<'a>>>,
+        pending: Option<&mut Deployment<'a>>,
         publish: impl FnOnce(&Self) -> Result<(), StartError> + 'a,
     ) -> Result<(), StartError> {
         if let Some(pending) = pending {
-            *pending = Some(Box::new(move |probe| {
+            if startup != Some(Startup::Normal) && updated != self.original {
+                pending.install.clone_from(&updated);
+            }
+            pending.publish = Some(Box::new(move |probe| {
                 probe.deploy(updated, None, replacing, aero_upgrade, None, publish)
             }));
             return Ok(());
@@ -1000,7 +1010,7 @@ impl<'a> Probe<'a> {
         mut updated: Option<Install>,
         startup: Option<Startup>,
         downloaded: Option<(bool, Artifact)>,
-        mut pending: Option<&mut Option<Deployment<'a>>>,
+        mut pending: Option<&mut Deployment<'a>>,
     ) -> Result<(), StartError> {
         let deferred = pending.is_some();
         let planned = startup == Some(Startup::PlannedUpdate);
@@ -1059,9 +1069,10 @@ impl<'a> Probe<'a> {
                         let rollback = selected
                             .filter(|selected| *selected != digest)
                             .map(str::to_owned);
-                        if deferred {
+                        if let Some(pending) = &mut pending {
                             self.check_private_state(false)?;
-                            candidate.check_ready(self)?;
+                            let disconnected = candidate.check_ready(self)?;
+                            pending.running = Some(Box::new(move || !*disconnected.borrow()));
                         }
                         self.deploy(
                             next,
@@ -1217,6 +1228,10 @@ impl<'a> Probe<'a> {
                 result => result?,
             }
         }
+        if let (Some(pending), Some(worker)) = (&mut pending, &next) {
+            let worker = Arc::clone(worker);
+            pending.running = Some(Box::new(move || worker.is_running()));
+        }
         self.deploy(updated, startup, replacing, false, pending, move |probe| {
             if let Some(worker) = &next {
                 if startup.is_some() && probe.module == Module::Gateway {
@@ -1246,19 +1261,17 @@ impl Modules {
         self.recovered.store(false, Ordering::Release);
         let mut requested = Vec::new();
         let plan = receipt.and_then(|receipt| receipt.plan.module_preparation.as_ref());
-        if let Some(plan) = plan {
-            for item in &plan.required {
-                let id = &item.id;
-                let module = Module::ALL.into_iter().find(|module| module.id() == id);
-                let Some(module) = module.filter(|_| matches!(item.host_api, 2 | 3)) else {
-                    return Err(io::Error::other(format!("{id}: incompatible_module")).into());
-                };
-                let artifact = Artifact {
-                    digest: item.digest.clone(),
-                    version: item.version.clone(),
-                };
-                requested.push((module, Some((item.host_api == 3, artifact))));
-            }
+        for item in plan.into_iter().flat_map(|plan| &plan.required) {
+            let id = &item.id;
+            let module = Module::ALL.into_iter().find(|module| module.id() == id);
+            let Some(module) = module.filter(|_| matches!(item.host_api, 2 | 3)) else {
+                return Err(io::Error::other(format!("{id}: incompatible_module")).into());
+            };
+            let artifact = Artifact {
+                digest: item.digest.clone(),
+                version: item.version.clone(),
+            };
+            requested.push((module, Some((item.host_api == 3, artifact))));
         }
         for module in Module::ALL {
             if plan.is_some_and(|plan| plan.required.iter().any(|item| item.id == module.id())) {
@@ -1279,6 +1292,7 @@ impl Modules {
             }
         }
         let mut pending = Vec::new();
+        let mut required_installs = self.registry.installs().clone();
         let mut changed = self.save_on_recovery && startup != Startup::PlannedUpdate;
         for (module, offer) in requested {
             let id = module.id();
@@ -1296,7 +1310,7 @@ impl Modules {
             if !install.enabled {
                 continue;
             }
-            let mut deployment = None;
+            let mut deployment = Deployment::default();
             let deferred = receipt.map(|_| &mut deployment);
             match probe.run(Some(install), Some(startup), offer, deferred) {
                 Ok(()) => {}
@@ -1311,8 +1325,10 @@ impl Modules {
                 }
                 Err(error) => return Err(error.into_io().into()),
             }
-            if let Some(deployment) = deployment {
-                pending.push((probe, deployment));
+            if let Some(publish) = deployment.publish {
+                required_installs.extend(deployment.install.map(|install| (module, install)));
+                let running = deployment.running.filter(|_| startup != Startup::Normal);
+                pending.push((probe, publish, running));
             } else {
                 changed |= self.registry.installs().get(&module) != probe.original.as_ref();
             }
@@ -1324,14 +1340,32 @@ impl Modules {
         let Some(receipt) = receipt else {
             return Ok(true);
         };
+        if changed || required_installs != *self.registry.installs() {
+            let path = self.packages.settings_path();
+            let mut snapshot = FileTransaction::new();
+            snapshot.remember(&path).map_err(io::Error::other)?;
+            snapshot.commit();
+            let mut file = tempfile::tempfile_in(path.parent().unwrap())?;
+            let bytes = serde_json::to_vec(&required_installs).expect("module settings serialize");
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        for (probe, _, running) in &mut pending {
+            let id = probe.module.id();
+            if running.take().is_some_and(|running| !running()) {
+                return Err(io::Error::other(format!("{id}: module_stopped")).into());
+            }
+        }
         if !receipt.confirm().map_err(io::Error::other)? {
             return Ok(false);
         }
-        for (probe, deploy) in pending {
-            if let Err(error) = deploy(&probe) {
+        for (probe, publish, _) in pending {
+            if let Err(error) = publish(&probe) {
                 let original = probe.original.clone().filter(|install| install.enabled);
-                if matches!(error, StartError::Candidate(_))
-                    && original.is_some()
+                if matches!(
+                    error,
+                    StartError::Candidate(_) | StartError::InstallUnchanged(_)
+                ) && original.is_some()
                     && probe.run(original, None, None, None).is_ok()
                 {
                     continue;

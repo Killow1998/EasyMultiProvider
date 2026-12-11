@@ -21,7 +21,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::watch::Receiver};
 
 pub(crate) struct V3Host {
     pub(super) runtime: Handle,
@@ -39,6 +39,7 @@ pub(super) enum StartError {
     /// start leaves only this module unavailable.
     Storage(&'static str),
     PrivateState(&'static str),
+    InstallUnchanged(io::Error),
     Host(io::Error),
 }
 
@@ -93,13 +94,13 @@ impl StartError {
         match self {
             Self::Candidate(code) | Self::Storage(code) | Self::PrivateState(code) => code,
             Self::LocalExecutable(_) => "incompatible_module",
-            Self::Host(_) => "module_start_failed",
+            Self::Host(_) | Self::InstallUnchanged(_) => "module_start_failed",
         }
     }
 
     pub(super) fn into_io(self) -> io::Error {
         match self {
-            Self::Host(error) => error,
+            Self::Host(error) | Self::InstallUnchanged(error) => error,
             Self::LocalExecutable(ref source) => io::Error::new(source.kind(), self.code()),
             error => io::Error::other(error.code()),
         }
@@ -242,12 +243,13 @@ impl V3Host {
 }
 
 impl PreparedV3<'_> {
-    pub(super) fn check_ready(&self, probe: &Probe<'_>) -> Result<(), StartError> {
+    pub(super) fn check_ready(&self, probe: &Probe<'_>) -> Result<Receiver<bool>, StartError> {
         match self.id {
             AERO_ID => check_aero_state(&self.state_dir),
             host::TEAM => self.activate_team(probe, self.active.as_ref().unwrap()),
             _ => Ok(()),
-        }
+        }?;
+        Ok(self.active.as_ref().unwrap().disconnected.clone())
     }
 
     fn activate_team(&self, probe: &Probe<'_>, active: &ActiveModule) -> Result<(), StartError> {

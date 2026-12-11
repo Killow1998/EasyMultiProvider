@@ -18,6 +18,11 @@ fn candidate_process() {
     let Ok(mode) = std::env::var("EMP_TEST_CONFIRM_MODULE") else {
         return;
     };
+    if let Ok(address) = std::env::var("EMP_TEST_CONFIRM_BARRIER") {
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+        let mut stream = deadline.io(deadline.connect(address.parse().unwrap()).unwrap());
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    }
     let mut output = fs::OpenOptions::new()
         .write(true)
         .open("/dev/fd/3")
@@ -104,6 +109,10 @@ impl UpdateFixture {
     }
 
     fn stage(&mut self, id: &str, break_handshake: bool) -> Value {
+        self.stage_with(id, break_handshake, "")
+    }
+
+    fn stage_with(&mut self, id: &str, break_handshake: bool, setup: &str) -> Value {
         let executable = std::env::current_exe().unwrap();
         let executable = shlex::try_quote(executable.to_str().unwrap()).unwrap();
         let starts = self.modules.join(format!("{id}.starts"));
@@ -115,7 +124,7 @@ impl UpdateFixture {
                 "EMP_TEST_CONFIRM_MODULE={id} exec {executable} --exact startup_commit::candidate_process --nocapture 3>&1 1>&2"
             )
         };
-        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$$\" >> {starts}\n{work}\n");
+        let script = format!("#!/bin/sh\nprintf '%s\\n' \"$$\" >> {starts}\n{setup}\n{work}\n");
         let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
         emp_test_support::write_executable(&self.modules.join(format!("{id}-{digest}")), &script);
         let api3 = id == "team";
@@ -138,22 +147,39 @@ impl UpdateFixture {
         self.port.get().expect("Core listener ready")
     }
 
-    fn observe_listener(&self, config: &Path, deadline: &Deadline) {
+    fn listeners(config: &Path) -> Vec<u16> {
         let logs = config.parent().unwrap().join("state/logs");
-        let port = eventually(deadline, "Core reports its listener", || {
-            fs::read_dir(&logs).ok()?.flatten().find_map(|entry| {
-                fs::read_to_string(entry.path())
-                    .ok()?
-                    .lines()
-                    .find_map(|line| {
+        let mut files: Vec<_> = fs::read_dir(&logs)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        files.sort();
+        files
+            .iter()
+            .filter_map(|path| fs::read_to_string(path).ok())
+            .flat_map(|text| {
+                text.lines()
+                    .filter_map(|line| {
                         let event = serde_json::from_str::<Value>(line).ok()?;
                         (event["event"] == "service_listening")
                             .then(|| event["fields"]["port"].as_u64())?
                     })
+                    .collect::<Vec<_>>()
             })
+            .map(|port| {
+                assert!(port >= 4300, "fixture management port {port}");
+                port.try_into().unwrap()
+            })
+            .collect()
+    }
+
+    fn observe_listener(&self, config: &Path, deadline: &Deadline) {
+        let port = eventually(deadline, "Core reports its listener", || {
+            Self::listeners(config).first().copied()
         });
-        assert!(port >= 4300, "fixture management port {port}");
-        self.port.set(Some(port.try_into().unwrap()));
+        self.port.set(Some(port));
     }
 
     fn write_plan(&self) -> PathBuf {
@@ -229,6 +255,122 @@ fn read_session(config: &Path) -> String {
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+#[test]
+fn dead_required_candidate_rolls_back_before_ready() {
+    let barrier = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    barrier.set_nonblocking(true).unwrap();
+    rollback_at_ready(
+        false,
+        |fixture| {
+            fixture.stage_with(
+                "aggregate",
+                false,
+                &format!(
+                    "export EMP_TEST_CONFIRM_BARRIER={}",
+                    barrier.local_addr().unwrap()
+                ),
+            );
+        },
+        |fixture, deadline| {
+            let (connection, _) = eventually(deadline, "second candidate is preparing", || {
+                barrier.accept().ok()
+            });
+            let pid = fixture.starts("gateway")[0];
+            let killed = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status()
+                .unwrap();
+            assert!(killed.success());
+            eventually(deadline, "first candidate has exited", || {
+                fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .ok()
+                    .is_none_or(|stat| stat.rsplit_once(") ").unwrap().1.starts_with('Z'))
+                    .then_some(())
+            });
+            drop(connection);
+        },
+    );
+}
+
+#[test]
+fn unsnapshotable_install_table_rolls_back_before_ready() {
+    rollback_at_ready(true, |_| {}, |_, _| {});
+}
+
+fn rollback_at_ready(
+    oversized: bool,
+    prepare: impl FnOnce(&mut UpdateFixture),
+    release: impl FnOnce(&UpdateFixture, &Deadline),
+) {
+    let upstream = Upstream::start();
+    upstream.reply_json(&json!({"id":"resp_rollback","object":"response","status":"completed","model":"upstream-model","output":[]}));
+    let (mut fixture, saved) = migration::seed(Workspace::with_routes(&upstream), false);
+    fixture.stage_with("gateway", false, ":");
+    let settings = fixture.modules.join("modules.json");
+    let mut original = format!(" {saved}\n").into_bytes();
+    if oversized {
+        original.resize(emp_state::MAX_TRANSACTION_FILE_BYTES + 1, b' ');
+    }
+    fs::write(&settings, &original).unwrap();
+    prepare(&mut fixture);
+    let old = fs::read(&fixture.target).unwrap();
+    let mut command = fixture.workspace.command();
+    command.arg("--emp-apply-update").arg(fixture.write_plan());
+    let mut worker = emp_test_support::OwnedChild::spawn(command).unwrap();
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+    release(&fixture, &deadline);
+    let outcome = worker.wait_until(deadline).unwrap().status.code();
+    let quit = || {
+        try_request_before(
+            fixture.port(),
+            "POST",
+            "/api/quit",
+            Some(&fixture.session()),
+            Some(b"{}"),
+            &deadline,
+        )
+        .ok()
+    };
+    if outcome == Some(0) {
+        fixture.observe_listener(&fixture.workspace.config_path, &deadline);
+        eventually(&deadline, "confirmed service can shut down", || {
+            quit().filter(|r| status(r) == 200)
+        });
+    }
+    assert_eq!(
+        outcome,
+        Some(1),
+        "worker confirmed a candidate that could not be deployed"
+    );
+    eventually(
+        &deadline,
+        "restored Gateway serves its registered clients",
+        || {
+            let restored = UpdateFixture::listeners(&fixture.workspace.config_path);
+            fixture.port.set(Some(*restored.last()?));
+            let response = try_request_before(
+                fixture.port(),
+                "GET",
+                "/api/gateway/clients",
+                Some(&fixture.session()),
+                None,
+                &deadline,
+            )
+            .ok()?;
+            (status(&response) == 200).then_some(())
+        },
+    );
+    let response = fixture.inference(DEVICE_KEY, "responses/model");
+    assert_eq!(status(&quit().unwrap()), 200);
+    assert!(fixture.job.join("rolled-back").is_file());
+    assert!(!fixture.job.join("ready.json").exists());
+    assert!(!fixture.job.join("success").exists());
+    assert_eq!(fs::read(&fixture.target).unwrap(), old);
+    assert_eq!(fs::read(&settings).unwrap(), original);
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(upstream.next_forwarded().path, "/v1/responses");
 }
 
 #[test]
