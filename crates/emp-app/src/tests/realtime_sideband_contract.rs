@@ -345,6 +345,14 @@ fn sideband_relays_raw_frames_ping_close_and_coalesced_first_frame() {
     let (opcode, payload) = read_ws_frame(&mut downstream);
     assert_eq!(opcode, 10);
     assert_eq!(payload, b"down-ping");
+    let upstream_pong = fake.observation.begin(
+        Deadline::after(test_timeout(Duration::from_secs(2))),
+        "fake sideband received the pong for its ping",
+    );
+    assert!(matches!(
+        upstream_pong.wait().unwrap(),
+        SidebandObservation::UpstreamPong
+    ));
 
     let second_client = masked_frame(1, br#"{"type":"client.second"}"#);
     let deadline = Deadline::after(test_timeout(Duration::from_secs(2)));
@@ -468,6 +476,7 @@ struct FakeSideband {
 enum SidebandObservation {
     Handshake,
     FirstClient(Vec<u8>),
+    UpstreamPong,
     Closed(FakeSidebandObserved),
 }
 
@@ -528,6 +537,10 @@ impl FakeSideband {
             write_ws_frame(&mut stream, 9, b"up-ping");
             let (opcode, pong) = read_ws_frame(&mut stream);
             assert_eq!(opcode, 10);
+            let Some(pong_request) = probe.next_request() else {
+                return;
+            };
+            pong_request.complete(SidebandObservation::UpstreamPong);
 
             let Some(second_request) = probe.next_request() else {
                 return;
