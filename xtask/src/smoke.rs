@@ -381,13 +381,19 @@ fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version:
     use sha2::{Digest, Sha256};
     use std::{
         io::{BufRead, BufReader, Write},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
         sync::mpsc,
     };
 
+    enum Event {
+        Updated(Value),
+        FixtureFinished(Result<Option<String>>),
+    }
+
     let error = |error: std::io::Error| error.to_string();
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(error)?;
-    let base = format!("http://{}", listener.local_addr().map_err(error)?);
+    let address = listener.local_addr().map_err(error)?;
+    let base = format!("http://{address}");
     let tag = format!("v{version}");
     let core_path = format!("/releases/download/{tag}/{name}");
     let manifest_path = format!("/releases/download/{tag}/{MODULE_COMPAT}");
@@ -409,12 +415,13 @@ fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version:
     })
     .to_string();
     let (events, observed) = mpsc::channel();
+    let fixture_events = events.clone();
     let hooks = UpdateHooks::new(|| Ok(()), || {}, || Err(UpdateError("unexpected_handoff")))
         .with_observer(move |event, fields| {
-            if event == "update_finished" && fields["operation"] == "check"
+            if event == "update_finished" && fields["outcome"] != "failed"
                 || event == "update_failed"
             {
-                let _ = events.send(fields.clone());
+                let _ = events.send(Event::Updated(fields.clone()));
             }
         })
         .with_module_preparation(|updater, version| {
@@ -443,9 +450,14 @@ fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version:
         hooks,
     )
     .map_err(|error| error.to_string())?;
-    let worker = std::thread::spawn(move || -> Result {
+    let (stop, stopped) = mpsc::channel::<()>();
+    let serve_release = move || -> Result<Option<String>> {
+        let error = |error: std::io::Error| format!("release fixture: {error}");
         for expected in ["/latest", &format!("/latest/tags/{tag}"), &manifest_path] {
             let (mut stream, _) = listener.accept().map_err(error)?;
+            if stopped.try_recv().is_ok() {
+                return Ok(Some(expected.to_owned()));
+            }
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .map_err(error)?;
@@ -476,29 +488,60 @@ fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version:
             )
             .map_err(error)?;
         }
-        Ok(())
-    });
-    let observe = || {
-        observed
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|error| error.to_string())
+        Ok(None)
     };
-    updater.start("check").map_err(|error| error.to_string())?;
-    if observe()?["outcome"] != "completed" || updater.snapshot().state != "available" {
-        return Err("fixture Core update was not available".into());
+    let worker = std::thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(serve_release)
+            .unwrap_or_else(|_| Err("release fixture panicked".into()));
+        let _ = fixture_events.send(Event::FixtureFinished(outcome));
+    });
+    let mut fixture_finished = false;
+    let result = (|| -> Result {
+        let mut observe = |operation| loop {
+            match observed
+                .recv()
+                .map_err(|error| format!("wait for updater {operation}: {error}"))?
+            {
+                Event::Updated(fields) => return Ok::<_, String>(fields),
+                Event::FixtureFinished(outcome) => {
+                    fixture_finished = true;
+                    outcome?;
+                }
+            }
+        };
+        updater.start("check").map_err(|error| error.to_string())?;
+        let check = observe("check")?;
+        if check["outcome"] != "completed" || updater.snapshot().state != "available" {
+            return Err(format!("fixture Core update was not available: {check}"));
+        }
+        updater
+            .start("install")
+            .map_err(|error| error.to_string())?;
+        let failure = observe("install")?;
+        if failure["error"] != "module_update_failed"
+            || failure["reason"] != "decision: package_missing"
+        {
+            return Err(format!(
+                "missing module did not stop Core download: {failure}"
+            ));
+        }
+        Ok(())
+    })();
+    if !fixture_finished && stop.send(()).is_ok() {
+        let _ = TcpStream::connect(address);
     }
-    updater
-        .start("install")
-        .map_err(|error| error.to_string())?;
-    let failure = observe()?;
-    if failure["error"] != "module_update_failed"
-        || failure["reason"] != "decision: package_missing"
-    {
-        return Err(format!(
-            "missing module did not stop Core download: {failure}"
-        ));
+    worker.join().map_err(|_| "release fixture panicked")?;
+    if !fixture_finished {
+        for event in observed.try_iter() {
+            if let Event::FixtureFinished(outcome) = event
+                && let Some(expected) = outcome?
+            {
+                result?;
+                return Err(format!("release fixture did not receive {expected}"));
+            }
+        }
     }
-    worker.join().map_err(|_| "release fixture panicked")?
+    result
 }
 
 #[test]
