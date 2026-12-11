@@ -221,7 +221,8 @@ impl Emp {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("start EMP");
+            .unwrap_or_else(|error| panic!("spawn EMP ({:?}): {error}", command.get_program()));
+        let pid = child.id();
         let observation = on_spawn();
         let stdout = child.stdout.take().expect("EMP stdout");
         let stderr = child.stderr.take().expect("EMP stderr");
@@ -232,12 +233,17 @@ impl Emp {
                 let _ = lines.send(line);
             }
         });
-        let errors = Arc::new(Mutex::new(String::new()));
+        let errors = Arc::new(Mutex::new(Vec::new()));
         let collected = Arc::clone(&errors);
         thread::spawn(move || {
-            let mut text = String::new();
-            let _ = BufReader::new(stderr).read_to_string(&mut text);
-            collected.lock().expect("stderr").push_str(&text);
+            let mut stderr = stderr;
+            let mut buffer = [0; 4096];
+            while let Ok(count @ 1..) = stderr.read(&mut buffer) {
+                collected
+                    .lock()
+                    .expect("stderr")
+                    .extend_from_slice(&buffer[..count]);
+            }
         });
         let mut startup_output = Vec::new();
         let deadline = Deadline::after(startup_budget);
@@ -255,16 +261,12 @@ impl Emp {
                     }
                 }
                 Err(error) => {
+                    let status = child.try_wait();
                     let _ = child.kill();
                     let _ = child.wait();
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "启动失败后保留既有间隔，让 stderr 收集线程完成诊断输出"
-                    )]
-                    thread::sleep(Duration::from_millis(50));
                     panic!(
-                        "EMP not ready ({error}); stdout: {startup_output:?}; stderr: {}",
-                        errors.lock().expect("stderr")
+                        "EMP (PID {pid}) did not publish its startup URL ({error}); status before cleanup: {status:?}; stdout: {startup_output:?}; stderr: {}",
+                        String::from_utf8_lossy(&errors.lock().expect("stderr"))
                     );
                 }
             }

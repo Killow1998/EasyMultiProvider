@@ -1,12 +1,13 @@
 use super::*;
 use std::os::windows::process::CommandExt;
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
-use windows_sys::Win32::System::Console::{AttachConsole, FreeConsole, GetConsoleWindow};
+use windows_sys::Win32::System::Console::{
+    AllocConsole, FreeConsole, GetConsoleProcessList, GetConsoleWindow, GetStdHandle,
+    STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+};
 use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NO_WINDOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-// The tests attach only their own isolated console child, never the desktop
-// session. Serialize AttachConsole, which is process-wide in the test runner.
 static CONSOLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn fixture_journal(workspace: &Workspace) -> String {
@@ -32,60 +33,46 @@ fn start(workspace: &Workspace, flags: u32) -> Emp {
     Emp::spawn(command)
 }
 
-fn start_in_terminal(workspace: &Workspace) -> Emp {
-    use base64::Engine;
-
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-$info = [Diagnostics.ProcessStartInfo]::new()
-$info.FileName = $env:EMP_EXIT_BINARY
-$info.Arguments = 'serve --config "' + $env:EMP_EXIT_CONFIG + '" --host 127.0.0.1 --port 0'
-$info.UseShellExecute = $false
-$info.RedirectStandardOutput = $true
-$info.RedirectStandardError = $true
-$child = [Diagnostics.Process]::Start($info)
-$stdout = $child.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput())
-$stderr = $child.StandardError.BaseStream.CopyToAsync([Console]::OpenStandardError())
-$child.WaitForExit()
-$stdout.GetAwaiter().GetResult()
-$stderr.GetAwaiter().GetResult()
-exit $child.ExitCode
-"#;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(
-        script
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>(),
-    );
-    let environment = workspace.command();
-    let shell = std::path::PathBuf::from(
-        std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
-    )
-    .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let mut command = std::process::Command::new(shell);
-    for (key, value) in environment.get_envs() {
-        if let Some(value) = value {
-            command.env(key, value);
-        } else {
-            command.env_remove(key);
-        }
-    }
+fn start_in_terminal(workspace: &Workspace) -> (Emp, HWND) {
+    let mut command = workspace.command();
     command
-        .current_dir(environment.get_current_dir().unwrap())
-        .env("EMP_EXIT_BINARY", environment.get_program())
-        .env("EMP_EXIT_CONFIG", &workspace.config_path)
-        // The GUI executable deliberately creates no console. Give its CLI a
-        // private terminal parent, as a real user would, and wait for its exit.
-        // Explicitly relay pipes: shell GUI launches do not inherit them.
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-        ])
-        .arg(encoded)
-        .creation_flags(CREATE_NEW_CONSOLE);
-    Emp::spawn(command)
+        .args(workspace.serve_arguments())
+        .stdin(std::process::Stdio::null());
+    // SAFETY: the caller holds CONSOLE, these are standard handle selectors,
+    // and the test runner detaches from its old console before allocating its own.
+    unsafe {
+        let handles = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .map(|kind| (kind, GetStdHandle(kind)));
+        FreeConsole();
+        let allocated = AllocConsole();
+        let allocation_error = std::io::Error::last_os_error();
+        for (kind, handle) in handles {
+            assert_ne!(SetStdHandle(kind, handle), 0, "restore test runner stdio");
+        }
+        assert_ne!(allocated, 0, "allocate fixture console: {allocation_error}");
+    }
+
+    let started = std::panic::catch_unwind(|| Emp::spawn(command));
+    let mut members = [0; 2];
+    // SAFETY: members can hold two PIDs and the runner detaches before WM_CLOSE.
+    let (window, count) = unsafe {
+        let count = GetConsoleProcessList(members.as_mut_ptr(), members.len() as u32);
+        let window = GetConsoleWindow();
+        assert_ne!(
+            FreeConsole(),
+            0,
+            "detach test runner from fixture console: {}",
+            std::io::Error::last_os_error()
+        );
+        (window, count)
+    };
+    let emp = started.unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+    let pid = emp.pid() as u32;
+    assert!(
+        count == members.len() as u32 && members.contains(&pid),
+        "EMP (PID {pid}) must attach to the fixture console; member count={count}, PIDs={members:?}"
+    );
+    (emp, window)
 }
 
 fn session_window(pid: i32) -> HWND {
@@ -130,17 +117,8 @@ fn closing_the_console_restores_before_windows_terminates_emp() {
     let _serial = CONSOLE.lock().unwrap_or_else(|error| error.into_inner());
     let upstream = Upstream::start();
     let workspace = Workspace::with_routes(&upstream);
-    let mut emp = start_in_terminal(&workspace);
+    let (mut emp, window) = start_in_terminal(&workspace);
     enable(&emp, &workspace);
-    // SAFETY: attach only to this test's child and detach before closing its
-    // console, so the test runner does not receive CTRL_CLOSE_EVENT itself.
-    let window = unsafe {
-        FreeConsole();
-        assert_ne!(AttachConsole(emp.pid() as u32), 0);
-        let window = GetConsoleWindow();
-        assert_ne!(FreeConsole(), 0);
-        window
-    };
     assert!(!window.is_null());
     let mut class = [0u16; 128];
     // SAFETY: window is the fixture console handle and class has the stated writable UTF-16 capacity.
