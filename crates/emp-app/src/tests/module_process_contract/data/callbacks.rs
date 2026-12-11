@@ -41,6 +41,16 @@ struct Credentials {
     operation: String,
 }
 
+#[derive(serde::Deserialize)]
+struct BackendRequest {
+    body: BackendBody,
+}
+
+#[derive(serde::Deserialize)]
+struct BackendBody {
+    stream: Option<Value>,
+}
+
 impl Credentials {
     fn headers(&self) -> [&str; 2] {
         [&self.bearer, &self.operation]
@@ -104,7 +114,15 @@ pub(super) async fn child(
             .unwrap();
         return;
     }
-    let sse = target.starts_with(b"/callback?sse") || target == b"/inference";
+    let sse = if target.starts_with(b"/inference") {
+        let [length]: [_; 1] = fields(head, "content-length").try_into().unwrap();
+        let mut body = vec![0; str::from_utf8(length).unwrap().parse().unwrap()];
+        parent.read_exact(&mut body).await.unwrap();
+        let request: BackendRequest = serde_json::from_slice(&body).unwrap();
+        target == b"/inference" && request.body.stream != Some(Value::Bool(false))
+    } else {
+        target.starts_with(b"/callback?sse")
+    };
     if sse {
         parent.write_all(PARENT_STREAM).await.unwrap();
         parent.write_all(FIRST_EVENT).await.unwrap();
@@ -803,11 +821,12 @@ fn assert_inference_backend_disconnect_cancels(gate: u8, marker: &'static [u8]) 
 
 #[test]
 fn materialization_for_other_backends_does_not_apply_the_aero_replay_limit() {
+    let input = "a".repeat(emp_transport::MAX_PROXY_REQUEST_BYTES / 2);
+    let body = format!(r#"{{"model":"fixture/inference","input":"{input}","stream":true}}"#);
     run(2, async |server, root, _, auth, _| {
         let (process, listener, _) = start_inference(server, root, true).await;
-        let body = json!({"input":"a".repeat(34 * 1024 * 1024), "stream":true});
         let (mut client, mut side, credentials) =
-            inference_parent(server, &listener, auth, body.to_string().as_bytes()).await;
+            open_inference_parent(server, &listener, auth, body.as_bytes()).await;
         let mut callback = credentials
             .send(emp_modules::manifest::backend::MATERIALIZE, b"")
             .await;
@@ -816,7 +835,12 @@ fn materialization_for_other_backends_does_not_apply_the_aero_replay_limit() {
         callback.read_to_end(&mut history).await.unwrap();
         let projected: emp_modules::manifest::backend::MaterializedHistory =
             serde_json::from_slice(&history).unwrap();
-        assert_eq!(projected.input, body["input"]);
+        assert!(
+            projected.input.as_str() == Some(input.as_str()),
+            "materialization must preserve the complete input"
+        );
+        assert_status(&read_head(&mut client).await.unwrap(), 200);
+        assert_stream_bytes(&mut client, b"data:a\n\n").await;
         side.write_u8(b'f').await.unwrap();
         let mut tail = Vec::new();
         client.read_to_end(&mut tail).await.unwrap();
@@ -832,13 +856,23 @@ async fn inference_parent(
 ) -> (BufReader<TcpStream>, BufReader<TcpStream>, Credentials) {
     let mut body: Value = serde_json::from_slice(body).unwrap();
     body["model"] = json!("fixture/inference");
-    let wire = json_request(
-        server.local_addr().port(),
-        RESPONSES,
-        &[auth],
-        body.to_string().as_bytes(),
-    );
-    let mut client = send(server, &wire).await;
+    let (mut client, side, credentials) =
+        open_inference_parent(server, listener, auth, body.to_string().as_bytes()).await;
+    if body["stream"] == true {
+        assert_status(&read_head(&mut client).await.unwrap(), 200);
+        assert_stream_bytes(&mut client, b"data:a\n\n").await;
+    }
+    (client, side, credentials)
+}
+
+async fn open_inference_parent(
+    server: &ServerHandle,
+    listener: &TcpListener,
+    auth: &str,
+    body: &[u8],
+) -> (BufReader<TcpStream>, BufReader<TcpStream>, Credentials) {
+    let wire = json_request(server.local_addr().port(), RESPONSES, &[auth], body);
+    let client = send(server, &wire).await;
     let mut side = BufReader::new(accept_sideband(listener).await);
     let head = read_head(&mut side).await.unwrap();
     let [operation]: [_; 1] = fields(&head, OPERATION_HEADER).try_into().unwrap();
@@ -853,10 +887,6 @@ async fn inference_parent(
             std::str::from_utf8(operation).unwrap()
         ),
     };
-    if body["stream"] == true {
-        assert_status(&read_head(&mut client).await.unwrap(), 200);
-        assert_stream_bytes(&mut client, b"data:a\n\n").await;
-    }
     (client, side, credentials)
 }
 
@@ -944,16 +974,13 @@ fn catalog_http_keeps_an_independent_published_backend_after_grant_expiry() {
                 br#"{"model":"fixture/inference","input":"fixture","stream":true}"#,
             );
             let mut client = send(server, &wire).await;
-            let mut side = tokio::select! {
-                side = accept_sideband(&listener) => side,
-                reply = read_head(&mut client) => panic!("published backend did not dispatch: {reply:?}"),
-            };
+            assert_status(&read_head(&mut client).await.unwrap(), 200);
+            let mut side = accept_sideband(&listener).await;
             assert_eq!(
                 fields(&read_head(&mut side).await.unwrap(), OPERATION_HEADER).len(),
                 1
             );
             side.write_u8(b'f').await.unwrap();
-            assert_status(&read_head(&mut client).await.unwrap(), 200);
             let cached = server.state.catalog.cached_view().unwrap();
             assert!(
                 cached.catalog["models"]
