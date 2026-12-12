@@ -2,6 +2,60 @@
 
 ## Unreleased
 
+## 0.16.0 (2026-12-11)
+
+### 中文
+
+#### 新功能
+
+- **内置模型表新增 GPT-6.3 Astra。** EMP 可按 `gpt-6.3-astra` 识别该模型并补充能力信息。
+
+#### 模组
+
+- **五个官方模组均可独立安装、启停和热更新。** 决策 API、多设备网关、聚合路由、团队空间桌面端和 Aero 上令下效的 API3 版本各自在独立进程中运行。通过「模组」管理，更新单个模组无需重启 Core。
+- **已安装的兼容 API2 模组可以继续使用，并逐个升级到 API3。** EMP 会为已启用且只有 API2 制品的模组从 `emp-mod-<id>-api3-v<版本>` 频道后台更新，也可在「模组 → 检查更新」手动安装兼容的新版本。切换会保留原有设置、状态和 API2 制品记录，供继续使用或回退。
+
+#### 问题修复
+
+- **管理页面会提示设置已在别处更改。** 如果另一处修改先保存，旧页面提交时会刷新配置并提示重新操作，避免覆盖较新的设置。
+- **API3 模组目录暂时读取失败时，其他可用路由仍能使用。** EMP 按当前权限和来源核对已知路由，保留仍可用的模型。
+- **跟随 API2 团队订阅生成图片时会检查 Fast 权限。** 使用 API2 团队空间的隐式 Native 请求会把用量归到通过预算检查的团队会话，即使请求期间切换了团队登录。
+- **多设备网关的设备 Key 只用于向 EMP 鉴权。** 即使误将已登记的设备 Key 填进本机 Codex 的原生 API Key 配置，EMP 也会在转发前拒绝该凭据。
+- **Aero 会话库缺少必要字段时，Core 仍可完成升级。** EMP 会将 Aero 标为不可用并保留会话库。
+
+#### 兼容与升级
+
+- **v0.14.3 及以后可直升 0.16.0，更早的版本请先升到 v0.14.3。** 从 v0.14.3 升级时，EMP 只为留有相应设置的决策 API、多设备网关和聚合路由安装并启用随包模组。如果新版本在替换后无法确认启动，应用内更新会恢复并重新启动原版本。
+- **EMP 停止在后台闲置时自动转换 Codex 历史，保留现有会话数据。** 恢复原生或从 WebUI 退出 EMP 时，仍会尝试修复符合条件的空闲会话。也可以用 `EMP migrate-history --thread-id ID` 备份并转换指定的已关闭会话。
+- **离线教程随 Core 更新。** 打开 EMP 中的教程即可查看本版内容，独立的指南更新通道已停用。
+- **Codex CLI 维护范围为 0.173–0.177。** EMP 仍会提示使用更早版本的用户更新 Codex。已在 Linux x86_64 验证 0.177.3 可通过 WebSocket 使用选定模型，并在同一 Codex 进程下一次新建连接时发现新增模型。
+
+### English
+
+#### New features
+
+- **GPT-6.3 Astra is now in the built-in model registry.** EMP recognizes `gpt-6.3-astra` and can fill in its capability information.
+
+#### Modules
+
+- **Install, enable, disable, and update the five official modules independently.** The API3 versions of Decision API, Device Gateway, Aggregate Routing, the Team Workspace desktop client, and Aero Lead & Execute each run in a separate process. Manage them under **Modules** and update individual modules while Core stays running.
+- **Keep using installed, compatible API2 modules and move to API3 one module at a time.** EMP updates enabled API2-only installations in the background from the `emp-mod-<id>-api3-v<version>` channel, and you can install compatible updates yourself under **Modules → Check for updates**. The switch keeps existing settings, state, and API2 package records available for continued use or fallback.
+
+#### Fixes
+
+- **The management page tells you when settings changed elsewhere.** When another edit is saved first, submitting from an older view refreshes the configuration and asks you to try again, protecting the newer settings.
+- **Healthy routes stay available when an API3 module catalog is temporarily unavailable.** EMP checks known routes against current permissions and sources and keeps the models that are still usable.
+- **Follow-up image generation checks Fast permissions on API2 Team subscriptions.** With API2 Team Workspace, usage from requests that fall back to the Native account is attributed to the Team session that passed the budget check, even if the Team sign-in changes during the request.
+- **Device Gateway keys authenticate requests to EMP.** If a registered device key is entered as the Native API key in the local Codex configuration, EMP rejects that credential before forwarding the request.
+- **Core can complete an upgrade when the Aero session database is missing fields.** EMP marks Aero as unavailable and keeps its session database.
+
+#### Compatibility and upgrade
+
+- **Upgrade directly to 0.16.0 from v0.14.3 or later, or upgrade to v0.14.3 first if you are on an earlier version.** When upgrading from v0.14.3, EMP installs and enables the bundled Decision API, Device Gateway, and Aggregate Routing modules only where corresponding settings exist. If the new version cannot confirm startup after replacement, the in-app updater restores and relaunches the previous version.
+- **EMP keeps existing Codex conversation data and stops automatic history conversion during idle periods.** Restoring native Codex or quitting EMP from the WebUI still attempts to repair eligible idle conversations. Use `EMP migrate-history --thread-id ID` to back up and convert a specific closed conversation.
+- **Offline tutorials update with Core.** Open the tutorials in EMP to see the content bundled with this version. The separate guide update channel has been retired.
+- **The Codex CLI maintenance window remains 0.173–0.177.** EMP still prompts users on older versions to update Codex. We verified on Linux x86_64 that 0.177.3 can use the selected model over WebSocket and discover an added model when it next opens a connection in the same Codex process.
+
 ## 0.15.17 (2026-12-10)
 
 ### 中文
