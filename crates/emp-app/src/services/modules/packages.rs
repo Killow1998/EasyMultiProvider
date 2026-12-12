@@ -205,9 +205,14 @@ impl Packages {
         }
     }
 
-    pub(super) fn v3_artifact_missing(&self, module: Module, install: &Install) -> bool {
-        install.has_v3()
-            && install.v3_candidates().all(|artifact| {
+    pub(super) fn needs_v3_repair(
+        &self,
+        module: Module,
+        install: &Install,
+        serving_v3: bool,
+    ) -> bool {
+        !serving_v3
+            && install.v3_candidates().next().is_some_and(|artifact| {
                 is_artifact_digest(&artifact.digest)
                     && self
                         .root

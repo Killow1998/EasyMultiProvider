@@ -22,7 +22,7 @@
 - **通过团队订阅继续生成图片时会检查 Fast 权限。** 使用团队订阅的请求会把用量归到通过预算检查的团队会话，即使请求期间切换了团队登录。
 - **EMP 会拦截误填到本机 Codex 配置中的网关设备 Key。** 多设备网关的设备 Key 用于让设备连接 EMP。若把它填进本机 Codex 的 API Key 设置，EMP 会拒绝转发该请求。
 - **Aero 会话库缺少必要字段时，EMP 仍可完成升级。** EMP 会将 Aero 标为不可用并保留会话库。
-- **已启用模组的新版文件缺失时，EMP 会尝试在后台重新安装。** 如需手动处理，「模组」页会显示当前是否可用，并引导你通过「检查更新」重新安装最新版。
+- **EMP 会尝试在后台补装已启用模组缺失的文件。** 如需手动处理，「模组」页会显示当前是否可用，并引导你通过「检查更新」重新安装最新版。如果暂时无法重装，仍在运行的旧版有更新时也可以安装。
 
 #### 兼容与升级
 
@@ -49,7 +49,7 @@
 - **Follow-up image generation through a Team subscription checks Fast permissions.** Usage is attributed to the Team session that passed the budget check, even if the Team sign-in changes during the request.
 - **EMP blocks requests when a Gateway device key is entered in the local Codex configuration.** Device Gateway keys connect devices to EMP. If you enter one in the local Codex API key setting, EMP declines to forward the request.
 - **EMP can complete an upgrade when the Aero session database is missing fields.** EMP marks Aero as unavailable and keeps its session database.
-- **EMP tries to reinstall enabled modules in the background when files for the new version are missing.** If you need to fix a module yourself, the **Modules** page shows whether it’s available and directs you to **Check for updates** to reinstall the latest version.
+- **EMP tries to restore missing files for enabled modules in the background.** If you need to fix a module yourself, the **Modules** page shows whether it’s available and directs you to **Check for updates** to reinstall the latest version. If reinstalling is temporarily unavailable, you can still apply an available update to the older version that’s running.
 
 #### Compatibility and upgrade
 

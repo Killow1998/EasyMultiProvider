@@ -27,7 +27,6 @@ use packages::{Install, Packages};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
@@ -217,7 +216,7 @@ impl Modules {
                 let enabled = current.is_some_and(|install| install.enabled);
                 let artifact = runtime.artifact.as_ref();
                 let serving = runtime.protocol.zip(artifact);
-                let (query, repair) = current
+                let query = current
                     .map(|install| self.release_query(module, install, serving))
                     .unwrap_or_default();
                 let selected = current.and_then(|install| {
@@ -254,7 +253,7 @@ impl Modules {
                             .then(|| self.gateway_clients.load_error())
                             .flatten()
                     })
-                    .or(repair.then_some("module_artifact_missing"))
+                    .or(query.repair_api3.then_some("module_artifact_missing"))
                     .or(runtime.error)
                     .or(rolled_back.then_some(MODULE_UPDATE_ROLLED_BACK));
                 json!({
@@ -281,39 +280,31 @@ impl Modules {
             return Err(error.into());
         }
         let saved = self.registry.installs().clone();
-        let mut updates = Vec::new();
-        let mut repairs = Vec::new();
-        for (&module, install) in &saved {
-            let running = self.registry.running(module);
-            let artifact = running.runtime.as_ref().and_then(Runtime::artifact);
-            let (query, repair) =
-                self.release_query(module, install, running.protocol.zip(artifact));
-            let group = if repair { &mut repairs } else { &mut updates };
-            group.push((module, query));
-        }
-        let mut offers_by_module = BTreeMap::new();
-        for (updates_only, group) in [(true, updates), (false, repairs)] {
-            let (modules, queries): (Vec<_>, Vec<_>) = group.into_iter().unzip();
-            let offers = updater
-                .official_module_releases(&queries, None, updates_only, self.packages.compatible())
-                .map_err(|error| error.to_string())?;
-            offers_by_module.extend(modules.into_iter().zip(offers).filter_map(
-                |(module, offer)| {
-                    let offer = offer?;
-                    Some((
-                        module,
-                        json!({
-                            "id":module,
-                            "current_version":offer.current_version,
-                            "latest_version":offer.release.version,
-                            "release_notes":offer.release.notes,
-                            "revision":offer.release.revision(),
-                        }),
-                    ))
-                },
-            ));
-        }
-        Ok(offers_by_module.into_values().collect())
+        let queries: Vec<_> = saved
+            .iter()
+            .map(|(&module, install)| {
+                let running = self.registry.running(module);
+                let artifact = running.runtime.as_ref().and_then(Runtime::artifact);
+                self.release_query(module, install, running.protocol.zip(artifact))
+            })
+            .collect();
+        let offers = updater
+            .official_module_releases(&queries, None, true, self.packages.compatible())
+            .map_err(|error| error.to_string())?;
+        Ok(saved
+            .into_keys()
+            .zip(offers)
+            .filter_map(|(module, offer)| {
+                let offer = offer?;
+                Some(json!({
+                    "id":module,
+                    "current_version":offer.current_version,
+                    "latest_version":offer.release.version,
+                    "release_notes":offer.release.notes,
+                    "revision":offer.release.revision(),
+                }))
+            })
+            .collect())
     }
 
     pub(crate) fn migrate(&self, state: &Arc<crate::app::ServerState>, pending: &[String]) {
@@ -328,7 +319,14 @@ impl Modules {
                 install.enabled
                     && (!install.has_v3()
                         && (install.version(None).is_some() || install.previous.is_some())
-                        || self.packages.v3_artifact_missing(**module, install)
+                        || self.packages.needs_v3_repair(
+                            **module,
+                            install,
+                            matches!(
+                                self.registry.running(**module).runtime,
+                                Some(Runtime::V3(_))
+                            ),
+                        )
                         || pending.iter().any(|id| id == module.id()))
             })
             .map(|(&module, install)| (module, install.clone()))
@@ -349,8 +347,9 @@ impl Modules {
                 if self.registry.installs().get(module) != Some(install) {
                     return Ok(None);
                 }
+                let minimum = install.v3_candidates().next().map(|artifact| artifact.version.clone());
                 updater
-                    .migration_release(module.id(), self.packages.compatible())?
+                    .migration_release(module.id(), minimum, self.packages.compatible())?
                     .map(|release| self.packages.stage(*module, updater, release, true, true))
                     .transpose()
             },
@@ -388,30 +387,32 @@ impl Modules {
         module: Module,
         install: &Install,
         serving: Option<(Protocol, &Artifact)>,
-    ) -> (ModuleQuery, bool) {
-        let repair = self.v3.is_some() && self.packages.v3_artifact_missing(module, install);
+    ) -> ModuleQuery {
+        let serving_v3 = matches!(serving, Some((Protocol::V3, _)));
+        let repair_api3 =
+            self.v3.is_some() && self.packages.needs_v3_repair(module, install, serving_v3);
         let (api2, api3) = match serving {
             Some((Protocol::V3, artifact)) => (None, Some(artifact)),
             Some((Protocol::V2, artifact)) => (
                 Some(artifact),
-                repair.then(|| install.v3_candidates().next()).flatten(),
+                repair_api3
+                    .then(|| install.v3_candidates().next())
+                    .flatten(),
             ),
             None => (None, install.v3_candidates().next()),
         };
-        (
-            ModuleQuery {
-                api3: self.v3.as_ref().map(|_| module.id()),
-                api2: (!repair && !matches!(serving, Some((Protocol::V3, _)))).then(|| {
-                    (
-                        legacy_runtime(module.id()).release_channel(),
-                        module.asset(),
-                    )
-                }),
-                api3_version: api3.map(|artifact| artifact.version.clone()),
-                api2_version: install.version(api2).map(str::to_owned),
-            },
-            repair,
-        )
+        ModuleQuery {
+            api3: self.v3.as_ref().map(|_| module.id()),
+            api2: (!serving_v3 && (!repair_api3 || api2.is_some())).then(|| {
+                (
+                    legacy_runtime(module.id()).release_channel(),
+                    module.asset(),
+                )
+            }),
+            api3_version: api3.map(|artifact| artifact.version.clone()),
+            api2_version: install.version(api2).map(str::to_owned),
+            repair_api3,
+        }
     }
 
     fn probe(&self, module: Module) -> Result<Probe<'_>, &'static str> {
@@ -471,38 +472,16 @@ impl Modules {
                 }
                 let install = updated.get_or_insert_with(Install::enabled);
                 let artifact = probe.current.runtime.as_ref().and_then(Runtime::artifact);
-                let (query, repair) =
+                let query =
                     self.release_query(module, install, probe.current.protocol.zip(artifact));
                 let download = if action == Action::Update || expected_revision.is_some() {
                     ModuleDownload::Update(expected_revision)
                 } else {
                     ModuleDownload::Install(crate::VERSION)
                 };
-                let (api3, release) = if repair && let ModuleDownload::Update(revision) = download {
-                    let offer = updater
-                        .official_module_releases(
-                            &[query],
-                            revision,
-                            false,
-                            self.packages.compatible(),
-                        )
-                        .map_err(|error| error.to_string())?
-                        .pop()
-                        .flatten();
-                    if revision.is_some_and(|expected| {
-                        offer
-                            .as_ref()
-                            .is_none_or(|offer| offer.release.revision() != expected)
-                    }) {
-                        return Err("module_update_changed".into());
-                    }
-                    let offer = offer.ok_or("package_missing")?;
-                    (offer.api3, offer.release)
-                } else {
-                    updater
-                        .select_module(&query, download, self.packages.compatible())
-                        .map_err(|error| error.to_string())?
-                };
+                let (api3, release) = updater
+                    .select_module(&query, download, self.packages.compatible())
+                    .map_err(|error| error.to_string())?;
                 Some((
                     api3,
                     self.packages.stage(module, updater, release, api3, false)?,

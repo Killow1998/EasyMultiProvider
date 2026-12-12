@@ -184,6 +184,7 @@ pub struct ModuleQuery {
     pub api3: Option<&'static str>,
     pub api2_version: Option<String>,
     pub api3_version: Option<String>,
+    pub repair_api3: bool,
 }
 
 pub enum ModuleDownload<'a> {
