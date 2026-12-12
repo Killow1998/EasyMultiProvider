@@ -1,4 +1,4 @@
-const {assert,fs,path,vm,web,translate} = require('./web_fixture.cjs');
+const {assert,fs,path,vm,web,translate,esc,feature} = require('./web_fixture.cjs');
 const {test} = require('node:test');
 
 test('all shipped copy has both locales and matching substitution names', () => {
@@ -35,4 +35,41 @@ test('copy substitutions retain literal user values and locale-specific wording'
   const literal='$& {count} <img>';
   assert.equal(translate('en')('models.catalog_context_help',{tokens:literal,percent:95,usable:1}).includes(literal),true);
   assert.equal(translate('en')('unknown.key'),'unknown.key');
+});
+
+test('module file loss shows availability and offers to reinstall the quoted version', async () => {
+  for (const [language, unavailable, available] of [
+    ['zh-CN', /文件缺失，暂不可用.*模组 → 检查更新.*重新安装最新版/, /仍可用.*模组 → 检查更新/],
+    ['en', /files are missing.*unavailable.*Modules → Check for updates.*reinstall the latest version/, /still available.*Modules → Check for updates/],
+  ]) {
+    for (const active of [false, true]) {
+      const tr = translate(language), actions = [{dataset:{moduleAction:'check_updates',moduleId:'gateway'}}];
+      const form = {querySelectorAll: selector => selector === '[data-module-action]' ? actions : []};
+      const nodes = {emp_modules:form, modules_open:{classList:{toggle(){}}},module_release_notes:{}};
+      const row = {id:'gateway',enabled:true,active,installed_version:'3.1.0',api3_version:'3.1.0',
+        error:'module_artifact_missing',ui:{copy_key:'modules.gateway',icon:'gateway'}};
+      const offer = {current_version:'3.1.0',latest_version:'3.1.0',revision:'emp-mod-gateway-api3-v3.1.0:digest',release_notes:''};
+      const create = feature('module-settings.js','createModuleSettings',{
+        document:{querySelectorAll:() => []},releaseHistoryText:() => '',renderReleaseNotes(){},
+      });
+      let modal, submitted;
+      const settings = create({$:id => nodes[id],tr,esc,icon:() => '',getLanguage:() => language,onChange(){},onCommitted(){},
+        api:async (_path, options) => {
+          const request = options && JSON.parse(options.body);
+          if (request?.action === 'check_updates') return {updates:[{...offer,id:row.id}]};
+          if (request) submitted = request;
+          return {modules:[row]};
+        },
+        openModal(_title, body, label, confirm) { modal = {body,label,confirm}; },
+      });
+      await settings.open();
+      assert.match(modal.body, active ? available : unavailable);
+      await settings.checkHint();
+      await actions[0].onclick();
+      assert.equal(modal.label,tr('modules.reinstall'));
+      assert.match(modal.body, /3\.1\.0/);
+      await modal.confirm();
+      assert.deepEqual(submitted,{action:'update',id:row.id,revision:offer.revision});
+    }
+  }
 });

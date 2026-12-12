@@ -4,6 +4,14 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
   let statusRequest = 0, appliedStatus = 0;
   const rowFor = id => rows?.find(row => row.id === id);
   const waitingForMigration = row => row?.error === 'module_migration_pending';
+  const missingFiles = row => row?.error === 'module_artifact_missing';
+  const moduleError = error => {
+    switch (error.payload?.error?.code) {
+    case 'incompatible_module': return tr('modules.incompatible_version');
+    case 'module_artifact_missing': return tr('modules.artifact_missing');
+    default: return error.message;
+    }
+  };
   const moduleText = (id, suffix = '') => tr(rowFor(id).ui.copy_key + suffix);
   const active = id => rowFor(id)?.active === true;
   const configurable = id => rowFor(id)?.ui.panel?.settings === true;
@@ -84,14 +92,17 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
     const data = await api('/api/modules');
     if (request < appliedStatus) return;
     appliedStatus = request;
-    const migrationChanged = $('emp_modules') && data.modules.some(row => waitingForMigration(row) !== waitingForMigration(rowFor(row.id)));
+    const repaired = data.modules.filter(row => missingFiles(rowFor(row.id)) && !missingFiles(row));
+    for (const row of repaired) offers.delete(row.id);
+    const statusChanged = $('emp_modules') && data.modules.some(row =>
+      waitingForMigration(row) !== waitingForMigration(rowFor(row.id)) || missingFiles(row) !== missingFiles(rowFor(row.id)));
     if (rows && data.modules.some(row => row.installed_version && !rowFor(row.id)?.installed_version)) checkedAt = 0;
     rows = data.modules;
     migrationAllowed = data.migration_allowed !== false;
     updateControls();
     onChange(rows);
     renderUpdateHints();
-    if (migrationChanged) void open();
+    if (statusChanged) void open();
   }
 
   function committed(row, action) {
@@ -113,15 +124,17 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
       if (!owner.isConnected) return;
       offer = offerFor(id);
     }
-    const current = esc(offer?.current_version ?? rowFor(id).installed_version);
+    const row = rowFor(id);
+    const repair = missingFiles(row);
+    const current = esc(offer?.current_version ?? row.installed_version);
     if (!offer) {
-      openModal(title, `<p class="muted">${current}</p><p>${tr('modules.up_to_date')}</p>`, '', null, null, navigation);
+      openModal(title, `<p class="muted">${current}</p><p>${tr(repair ? 'modules.no_installable_version' : 'modules.up_to_date')}</p>`, '', null, null, navigation);
       return;
     }
     const notes = releaseHistoryText(offer, getLanguage(), tr) || offer.release_notes.trim() || tr('modules.no_release_notes');
-    openModal(title, `<p class="muted">${current} → <strong>${esc(offer.latest_version)}</strong></p>
+    openModal(title, `<p class="muted">${repair ? '' : current + ' → '}<strong>${esc(offer.latest_version)}</strong></p>
       <div class="update-notes"><h3>${tr('transfers.what_changed')}</h3><div class="update-notes-content" id="module_release_notes"></div></div>`,
-      tr('modules.install_update'), async () => {
+      tr(repair ? 'modules.reinstall' : 'modules.install_update'), async () => {
         const owner = $('module_release_notes');
         try {
           await api('/api/modules', {method:'POST', body:JSON.stringify({id,action:'update',revision:offer.revision})});
@@ -129,7 +142,7 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
           renderUpdateHints();
           await committed(rowFor(id), 'update');
         } catch (error) {
-          if (error.payload?.error?.code !== 'module_update_changed') throw error;
+          if (error.payload?.error?.code !== 'module_update_changed') throw new Error(moduleError(error));
           offers.delete(id);
           renderUpdateHints();
           throw new Error(tr('modules.update_changed'));
@@ -160,6 +173,7 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
       const removeBlocked = installAction === 'uninstall' && (row.enabled || row.active || row.draining);
       const status = row.draining ? tr('modules.draining') : row.restart_required ? tr('modules.restart_emp_to_apply')
         : waiting ? tr('modules.migration_pending')
+        : missingFiles(row) ? tr(row.active ? 'modules.artifact_missing_active' : 'modules.artifact_missing')
         : row.error === 'module_update_rolled_back' ? tr('modules.update_rolled_back')
         : row.error ? tr('modules.module_unavailable') : '';
       const name = moduleText(row.id);
@@ -219,7 +233,7 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
         await committed(rowFor(button.dataset.moduleId), button.dataset.moduleAction);
         if (form.isConnected) open();
       } catch (error) {
-        if (form.isConnected) $('modal_status').textContent = error.payload?.error?.code || error.message;
+        if (form.isConnected) $('modal_status').textContent = moduleError(error);
       } finally {
         actions.forEach(control => control.disabled = false);
         if (form.isConnected) updateControls();

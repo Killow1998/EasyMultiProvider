@@ -205,6 +205,18 @@ impl Packages {
         }
     }
 
+    pub(super) fn v3_artifact_missing(&self, module: Module, install: &Install) -> bool {
+        install.has_v3()
+            && install.v3_candidates().all(|artifact| {
+                is_artifact_digest(&artifact.digest)
+                    && self
+                        .root
+                        .join(Self::filename(module.id(), &artifact.digest))
+                        .symlink_metadata()
+                        .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+            })
+    }
+
     pub(super) fn v3_state_dir(&self, id: &str) -> Result<PathBuf, &'static str> {
         let directory = if id == Module::Aero.id() {
             self.root
