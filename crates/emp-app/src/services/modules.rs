@@ -253,6 +253,7 @@ impl Modules {
                             .then(|| self.gateway_clients.load_error())
                             .flatten()
                     })
+                    .or(query.repair_api3.then_some("module_artifact_missing"))
                     .or(runtime.error)
                     .or(rolled_back.then_some(MODULE_UPDATE_ROLLED_BACK));
                 json!({
@@ -291,7 +292,7 @@ impl Modules {
             .official_module_releases(&queries, None, true, self.packages.compatible())
             .map_err(|error| error.to_string())?;
         Ok(saved
-            .keys()
+            .into_keys()
             .zip(offers)
             .filter_map(|(module, offer)| {
                 let offer = offer?;
@@ -318,6 +319,15 @@ impl Modules {
                 install.enabled
                     && (!install.has_v3()
                         && (install.version(None).is_some() || install.previous.is_some())
+                        || {
+                            let running = self.registry.running(**module);
+                            let artifact = running.runtime.as_ref().and_then(Runtime::artifact);
+                            self.packages.needs_v3_repair(
+                                **module,
+                                install,
+                                running.protocol.zip(artifact),
+                            )
+                        }
                         || pending.iter().any(|id| id == module.id()))
             })
             .map(|(&module, install)| (module, install.clone()))
@@ -338,8 +348,9 @@ impl Modules {
                 if self.registry.installs().get(module) != Some(install) {
                     return Ok(None);
                 }
+                let minimum = install.v3_candidates().next().map(|artifact| artifact.version.clone());
                 updater
-                    .migration_release(module.id(), self.packages.compatible())?
+                    .migration_release(module.id(), minimum, self.packages.compatible())?
                     .map(|release| self.packages.stage(*module, updater, release, true, true))
                     .transpose()
             },
@@ -378,14 +389,22 @@ impl Modules {
         install: &Install,
         serving: Option<(Protocol, &Artifact)>,
     ) -> ModuleQuery {
+        let serving_v3 = matches!(serving, Some((Protocol::V3, _)));
+        let repair_api3 =
+            self.v3.is_some() && self.packages.needs_v3_repair(module, install, serving);
         let (api2, api3) = match serving {
             Some((Protocol::V3, artifact)) => (None, Some(artifact)),
-            Some((Protocol::V2, artifact)) => (Some(artifact), None),
+            Some((Protocol::V2, artifact)) => (
+                Some(artifact),
+                repair_api3
+                    .then(|| install.v3_candidates().next())
+                    .flatten(),
+            ),
             None => (None, install.v3_candidates().next()),
         };
         ModuleQuery {
             api3: self.v3.as_ref().map(|_| module.id()),
-            api2: (!matches!(serving, Some((Protocol::V3, _)))).then(|| {
+            api2: (!serving_v3 && (!repair_api3 || api2.is_some())).then(|| {
                 (
                     legacy_runtime(module.id()).release_channel(),
                     module.asset(),
@@ -393,6 +412,7 @@ impl Modules {
             }),
             api3_version: api3.map(|artifact| artifact.version.clone()),
             api2_version: install.version(api2).map(str::to_owned),
+            repair_api3,
         }
     }
 

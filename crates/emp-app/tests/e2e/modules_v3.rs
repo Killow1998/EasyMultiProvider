@@ -747,11 +747,13 @@ fn public_key(workspace: &Workspace) -> String {
     )
 }
 
+#[track_caller]
 fn stream(emp: &Emp, key: &str, side: &TcpListener, wait: &Deadline) -> (SseClient, Observation) {
     let socket = request(emp, key, "/stream", wait);
     read_stream(socket, side, wait)
 }
 
+#[track_caller]
 fn read_stream(socket: TcpStream, side: &TcpListener, wait: &Deadline) -> (SseClient, Observation) {
     let observed = Observation::next(side, wait);
     assert_eq!(observed.value["target"], "/stream");
@@ -956,8 +958,7 @@ fn m01_api3_disconnect_releases_slots_and_enable_replaces_credentials() {
     save(&workspace, &json!({"gateway":install(None,Some(&api3))}));
     let side = sideband();
     let emp = start(&workspace, &side, Some(3), None);
-    let mut first = Observation::next(&side, &deadline());
-    let old = first.value["initialize"].clone();
+    let active = Observation::next(&side, &deadline());
     let key = public_key(&workspace);
     let wait = deadline();
     let held = stream(&emp, &key, &side, &wait);
@@ -1026,7 +1027,14 @@ fn m01_api3_disconnect_releases_slots_and_enable_replaces_credentials() {
         finish(active, &wait);
     }
     finish(held, &wait);
+    emp.stop();
+    drop(active);
 
+    let side = sideband();
+    let emp = start(&workspace, &side, Some(3), None);
+    let mut first = Observation::next(&side, &wait);
+    let old = first.value["initialize"].clone();
+    let key = public_key(&workspace);
     let held_parent = request(&emp, &key, "/callback", &wait);
     let held_operation = Observation::next(&side, &wait);
     let old_operation = held_operation.value["operation"].clone();

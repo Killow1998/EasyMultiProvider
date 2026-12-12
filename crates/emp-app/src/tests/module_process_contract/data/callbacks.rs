@@ -747,29 +747,38 @@ fn inference_backend_publishes_buffered_errors_and_eof_under_the_business_handof
 #[test]
 fn inference_backend_final_write_failure_cancels_an_admitted_callback() {
     run(2, async |server, root, upstream, auth, _| {
+        eprintln!("starting inference fixture");
         let (process, listener, _) = start_inference(server, root, true).await;
-        let control = &server.state.lifecycle;
+        let hooks = &server.state.lifecycle.test_hooks;
         let (at_eof, eof) = oneshot::channel();
-        *control.test_hooks.on_stream_handoff.lock().unwrap() = Some(Box::new(move || {
+        *hooks.on_stream_handoff.lock().unwrap() = Some(Box::new(move || {
             let _ = at_eof.send(());
         }));
-        let (writing, resume) = control
-            .test_hooks
-            .pause_response_write(RESPONSES, b"data:z");
-        let (mut client, mut side, credentials) =
+        let (capture, parent_socket) = oneshot::channel();
+        *hooks.paused_response_socket.lock().unwrap() = Some(capture);
+        let (writing, resume) = hooks.pause_response_write(RESPONSES, b"data:z");
+        eprintln!("opening inference parent");
+        let (client, mut side, credentials) =
             inference_parent(server, &listener, auth, STREAM).await;
+        eprintln!("admitting callback and reading response headers");
         let mut callback = credentials.send(RESPONSES, STREAM).await;
         let mut socket = upstream_stream(upstream).await;
         assert_status(&read_head(&mut callback).await.unwrap(), 200);
         side.write_u8(b'f').await.unwrap();
+        eprintln!("waiting for final write to pause");
         writing.await.unwrap();
+        eprintln!("waiting for stream handoff");
         eof.await.unwrap();
+        eprintln!("checking revoked credentials");
         credentials.reject(&credentials.headers(), 403).await;
-        client.get_mut().set_zero_linger().unwrap();
-        drop(client);
+        eprintln!("waiting for the parent socket reset at the server");
+        reset_paused_parent(client.into_inner(), parent_socket).await;
         let _ = resume.send(());
+        eprintln!("waiting for upstream close");
         assert_closed(&mut socket).await;
+        eprintln!("waiting for idle admissions");
         settled(server).await;
+        eprintln!("stopping inference fixture");
         process.stop().await.unwrap();
     });
 }
@@ -795,7 +804,7 @@ fn assert_inference_backend_disconnect_cancels(gate: u8, marker: &'static [u8]) 
         *hooks.paused_response_socket.lock().unwrap() = Some(capture);
         let (writing, resume) = hooks.pause_response_write(RESPONSES, marker);
         let body = json!({"input":"fixture","stream":gate == b'f'});
-        let (mut client, mut side, credentials) =
+        let (client, mut side, credentials) =
             inference_parent(server, &listener, auth, body.to_string().as_bytes()).await;
         let mut callback = credentials.send(RESPONSES, STREAM).await;
         let mut socket = upstream_stream(upstream).await;
@@ -803,20 +812,27 @@ fn assert_inference_backend_disconnect_cancels(gate: u8, marker: &'static [u8]) 
         side.write_u8(gate).await.unwrap();
         writing.await.unwrap();
         credentials.reject(&credentials.headers(), 403).await;
-        let parent_socket = tokio::io::unix::AsyncFd::with_interest(
-            parent_socket.await.unwrap(),
-            tokio::io::Interest::READABLE,
-        )
-        .unwrap();
-        client.get_mut().set_zero_linger().unwrap();
-        drop(client);
-        let _ = parent_socket.readable().await.unwrap();
-        drop(parent_socket);
+        reset_paused_parent(client.into_inner(), parent_socket).await;
         let _ = resume.send(());
         assert_closed(&mut socket).await;
         settled(server).await;
         process.stop().await.unwrap();
     });
+}
+
+#[cfg(unix)]
+async fn reset_paused_parent(
+    client: TcpStream,
+    parent_socket: oneshot::Receiver<std::net::TcpStream>,
+) {
+    let parent_socket = tokio::io::unix::AsyncFd::with_interest(
+        parent_socket.await.unwrap(),
+        tokio::io::Interest::READABLE,
+    )
+    .unwrap();
+    client.set_zero_linger().unwrap();
+    drop(client);
+    let _ = parent_socket.readable().await.unwrap();
 }
 
 #[test]

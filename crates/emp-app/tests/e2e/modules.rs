@@ -1806,10 +1806,14 @@ fn bundled_upgrade_preserves_every_legacy_field_in_a_dual_gateway_record() {
         .to_string(),
     );
     let ready = job.join("ready.json");
+    // The recorded API3 file was never staged: Gateway keeps serving API2 and
+    // asks for a reinstall, which the empty local catalog cannot satisfy.
+    let release = ModuleRelease::start(&[]);
     let mut command = workspace.command_for(&executable);
     command.args(&args).env("EMP_UPDATE_READY", &ready);
+    release.configure_command(&mut command);
     let emp = spawn_bundled_upgrade(&workspace, command, &job, version, nonce);
-    emp.active(&selected);
+    emp.active_reporting(&selected, Some("module_artifact_missing"));
     let after = fs::read_to_string(&path).unwrap();
     for field in ["artifact", "previous", "versions", "module_versions"] {
         let raw = format!("{}:{}", json!(field), before["gateway"][field]);

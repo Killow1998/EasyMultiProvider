@@ -1,11 +1,11 @@
 use super::{
     MODS, configure_side,
-    fixture::{sideband, v2, v2_release, v3_release},
+    fixture::{deadline, sideband, v2, v2_release, v3_release},
     install, save, status,
 };
 use crate::support::{
     Emp, Upstream, Workspace,
-    modules::{BuiltModule, Fault, HeldResponse, ModuleRelease},
+    modules::{BuiltModule, Fault, HeldResponse, ModuleRelease, eventually},
 };
 use emp_updater::release::{MODULE_COMPAT, api3_asset, api3_channel};
 use serde_json::{Value, json};
@@ -328,7 +328,9 @@ fn s13cfix_api2_fallback_can_redownload_an_api3_missing_from_cache() {
         &json!({"gateway":install(Some(&api2), Some(&artifact))}),
     );
     let release = ModuleRelease::start(&[candidate]);
+    let background = release.hold_release_list();
     let (emp, _side) = launch(&workspace, &release);
+    let _background = HeldResponse::await_migration(background);
     assert_eq!(status(&emp, "gateway")["active_revision"], api2["digest"]);
     let response = emp.post(MODS, &json!({"id":"gateway","action":"install"}));
     assert_eq!(response.status, 200, "{}", response.text());
@@ -337,6 +339,187 @@ fn s13cfix_api2_fallback_can_redownload_an_api3_missing_from_cache() {
         artifact["digest"]
     );
     assert_eq!(release.downloads(), 1);
+    emp.stop();
+}
+
+#[test]
+fn migration_reinstalls_a_missing_api3_package() {
+    for fallback in [false, true] {
+        let workspace = Workspace::new();
+        let api2 = fallback.then(|| v2(&workspace, "gateway", false));
+        let (candidate, artifact) = api3(&Workspace::new(), "valid", "3.1.0");
+        save(
+            &workspace,
+            &json!({"gateway":install(api2.as_ref(), Some(&artifact))}),
+        );
+        let release = ModuleRelease::start(&[candidate]);
+        let (emp, _side) = launch(&workspace, &release);
+        eventually(&deadline(), "missing package restored by migration", || {
+            let row = status(&emp, "gateway");
+            (row["active"] == true
+                && row["active_revision"] == artifact["digest"]
+                && row["error"].is_null())
+            .then_some(())
+        });
+        emp.stop();
+    }
+}
+
+#[test]
+fn migration_preserves_the_registered_version_floor() {
+    let workspace = Workspace::new();
+    let source = Workspace::new();
+    let older = v3_release(&source, "decision", "valid", "3.1.0");
+    let modules = source.root.join("state/modules");
+    let path = modules.join(format!("decision-{}", older["digest"].as_str().unwrap()));
+    let older = BuiltModule::from_api3_binary(&path, "decision", "3.1.0");
+    let missing = v3_release(&source, "decision", "valid", "3.2.0");
+    let (gateway, artifact) = api3(&source, "valid", "3.1.0");
+    save(
+        &workspace,
+        &json!({"decision":install(None, Some(&missing)), "gateway":install(None, Some(&artifact))}),
+    );
+    let release = ModuleRelease::start(&[older, gateway]);
+    let (emp, _side) = launch(&workspace, &release);
+    eventually(&deadline(), "gateway reinstalled", || {
+        (status(&emp, "gateway")["active_revision"] == artifact["digest"]).then_some(())
+    });
+    let decision = status(&emp, "decision");
+    assert_eq!(decision["active"], false, "{decision}");
+    assert_eq!(decision["installed_version"], "3.2.0", "{decision}");
+    emp.stop();
+}
+
+#[test]
+fn missing_api3_still_allows_an_update_to_the_serving_api2() {
+    let workspace = Workspace::new();
+    let api2 = v2(&workspace, "gateway", false);
+    let (candidate, missing) = api3(&Workspace::new(), "valid", "3.2.0");
+    save(
+        &workspace,
+        &json!({"gateway":install(Some(&api2), Some(&missing))}),
+    );
+    let release = ModuleRelease::start(std::slice::from_ref(&candidate));
+    let update = api2_update(&workspace);
+    release.publish(&update, Fault::None);
+    let background = release.hold_release_list();
+    let (emp, _side) = launch(&workspace, &release);
+    let _background = HeldResponse::await_migration(background);
+    assert_eq!(offer(&emp)["latest_version"], "3.2.0");
+    release.publish(&candidate, Fault::RequiresNewerHost);
+    let quote = offer(&emp);
+    assert_eq!(quote["current_version"], "2.0.0");
+    assert_eq!(quote["latest_version"], "2.1.0");
+    let action = json!({"id":"gateway","action":"update","revision":quote["revision"]});
+    let response = emp.post(MODS, &action);
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(status(&emp, "gateway")["active_revision"], update.digest);
+    let saved = installed(&workspace);
+    assert_eq!(saved["by_host_api"]["3"]["artifact"], missing);
+    emp.stop();
+}
+
+#[test]
+fn failed_api3_rollback_allows_reinstalling_the_missing_version() {
+    let workspace = Workspace::new();
+    let (_, previous) = api3(&workspace, "missing-capability", "3.1.0");
+    let (candidate, missing) = api3(&Workspace::new(), "valid", "3.2.0");
+    let mut record = install(None, Some(&missing));
+    record["by_host_api"]["3"]["previous"] = previous;
+    save(&workspace, &json!({"gateway":record}));
+    let release = ModuleRelease::start(&[candidate]);
+    let background = release.hold_release_list();
+    let (emp, _side) = launch(&workspace, &release);
+    let row = status(&emp, "gateway");
+    assert_eq!(row["active"], false, "{row}");
+    assert_eq!(row["error"], "module_artifact_missing", "{row}");
+    let _background = HeldResponse::await_migration(background);
+    let quote = offer(&emp);
+    assert_eq!(quote["latest_version"], missing["version"]);
+    let action = json!({"id":"gateway","action":"update","revision":quote["revision"]});
+    let response = emp.post(MODS, &action);
+    assert_eq!(response.status, 200, "{}", response.text());
+    let row = status(&emp, "gateway");
+    assert_eq!(row["active_revision"], missing["digest"], "{row}");
+    emp.stop();
+}
+
+#[test]
+fn failed_migration_offers_same_version_reinstall_for_a_missing_api3_package() {
+    for fallback in [false, true] {
+        let workspace = Workspace::new();
+        let api2 = fallback.then(|| v2(&workspace, "gateway", false));
+        let (candidate, artifact) = api3(&Workspace::new(), "valid", "3.1.0");
+        save(
+            &workspace,
+            &json!({"gateway":install(api2.as_ref(), Some(&artifact))}),
+        );
+        let asset = api3_asset("gateway", std::env::consts::OS, std::env::consts::ARCH);
+        let failed = Arc::new(AtomicBool::new(false));
+        let failure = Arc::clone(&failed);
+        let release = ModuleRelease::start_intercept(&[candidate], move |path| {
+            (path.ends_with(&asset) && !failure.swap(true, Ordering::AcqRel)).then_some(404)
+        });
+        let (emp, _side) = launch(&workspace, &release);
+        eventually(&deadline(), "background download failed", || {
+            failed.load(Ordering::Acquire).then_some(())
+        });
+        let row = status(&emp, "gateway");
+        assert_eq!(row["active"], fallback, "{row}");
+        assert_eq!(row["error"], "module_artifact_missing", "{row}");
+        let quote = offer(&emp);
+        assert_eq!(quote["current_version"], "3.1.0", "{quote}");
+        assert_eq!(quote["latest_version"], "3.1.0", "{quote}");
+        let response = emp.post(
+            MODS,
+            &json!({
+                "id":"gateway","action":"update","revision":quote["revision"]
+            }),
+        );
+        assert_eq!(response.status, 200, "{}", response.text());
+        let row = status(&emp, "gateway");
+        assert_eq!(row["active_revision"], artifact["digest"], "{row}");
+        assert!(row["error"].is_null(), "{row}");
+        emp.stop();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn running_api3_that_lost_its_file_offers_same_version_reinstall() {
+    let workspace = Workspace::new();
+    let (_, artifact) = api3(&workspace, "valid", "3.1.0");
+    let (candidate, published) = api3(&Workspace::new(), "valid", "3.1.0");
+    assert_eq!(published["digest"], artifact["digest"]);
+    save(
+        &workspace,
+        &json!({"gateway":install(None, Some(&artifact))}),
+    );
+    let release = ModuleRelease::start(&[candidate]);
+    let (emp, _side) = launch(&workspace, &release);
+    eventually(&deadline(), "registered package serving", || {
+        let row = status(&emp, "gateway");
+        (row["active_revision"] == artifact["digest"]).then_some(())
+    });
+    let digest = artifact["digest"].as_str().unwrap();
+    fs::remove_file(
+        workspace
+            .root
+            .join(format!("state/modules/gateway-{digest}")),
+    )
+    .unwrap();
+    let row = status(&emp, "gateway");
+    assert_eq!(row["active"], true, "{row}");
+    assert_eq!(row["error"], "module_artifact_missing", "{row}");
+    let quote = offer(&emp);
+    assert_eq!(quote["current_version"], "3.1.0", "{quote}");
+    assert_eq!(quote["latest_version"], "3.1.0", "{quote}");
+    let action = json!({"id":"gateway","action":"update","revision":quote["revision"]});
+    let response = emp.post(MODS, &action);
+    assert_eq!(response.status, 200, "{}", response.text());
+    let row = status(&emp, "gateway");
+    assert_eq!(row["active_revision"], artifact["digest"], "{row}");
+    assert!(row["error"].is_null(), "{row}");
     emp.stop();
 }
 

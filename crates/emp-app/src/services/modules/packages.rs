@@ -1,3 +1,4 @@
+use crate::modules::registry::Protocol;
 use emp_modules::{
     Module,
     handshake::check_required_capabilities,
@@ -203,6 +204,27 @@ impl Packages {
                     .rejected_v3
                     .contains(&asset.id, &asset.module_version, &asset.sha256)
         }
+    }
+
+    /// The registered API3 file is gone and nothing else took its place: a
+    /// process still running the registered file (unlinked) needs the same
+    /// repair as one that fell back to API2; only a fallback to another API3
+    /// package that started successfully does not.
+    pub(super) fn needs_v3_repair(
+        &self,
+        module: Module,
+        install: &Install,
+        serving: Option<(Protocol, &Artifact)>,
+    ) -> bool {
+        install.v3_candidates().next().is_some_and(|registered| {
+            !matches!(serving, Some((Protocol::V3, active)) if active.digest != registered.digest)
+                && is_artifact_digest(&registered.digest)
+                && self
+                    .root
+                    .join(Self::filename(module.id(), &registered.digest))
+                    .symlink_metadata()
+                    .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        })
     }
 
     pub(super) fn v3_state_dir(&self, id: &str) -> Result<PathBuf, &'static str> {

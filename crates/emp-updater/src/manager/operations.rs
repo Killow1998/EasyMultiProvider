@@ -82,10 +82,12 @@ impl UpdateManager {
     pub fn migration_release<T: DeserializeOwned>(
         &self,
         id: &'static str,
+        minimum_version: Option<String>,
         compatible: impl Fn(&ModuleCompatibility<T>) -> bool,
     ) -> std::result::Result<Option<ModuleRelease>, String> {
         let query = ModuleQuery {
             api3: Some(id),
+            api3_version: minimum_version,
             ..ModuleQuery::default()
         };
         Ok(self
@@ -131,6 +133,7 @@ impl UpdateManager {
         let (_, asset_name) = query
             .api2
             .as_ref()
+            .filter(|_| !query.repair_api3)
             .ok_or(UpdateError("incompatible_module"))?;
         let release = self.release_tag(core_version, ReleaseRead::ModuleTag)?;
         let asset = select_asset(&release, asset_name, &self.0.endpoints)?;
@@ -152,7 +155,7 @@ impl UpdateManager {
         compatible: impl Fn(&ModuleCompatibility<T>) -> bool,
     ) -> Result<Vec<Option<ModuleOffer>>> {
         use std::env::consts::{ARCH, OS};
-        let targets: Vec<_> = queries
+        let (primary, fallback): (Vec<_>, Vec<_>) = queries
             .iter()
             .enumerate()
             .flat_map(|(index, query)| {
@@ -175,7 +178,13 @@ impl UpdateManager {
                 let api2 = query
                     .api2
                     .iter()
-                    .filter(|_| !updates_only || query.api2_version.is_some())
+                    .filter(|_| {
+                        if updates_only {
+                            query.api2_version.is_some()
+                        } else {
+                            !query.repair_api3
+                        }
+                    })
                     .map(move |(channel, asset)| {
                         (
                             index,
@@ -190,46 +199,52 @@ impl UpdateManager {
             .filter(|(_, _, channel, _, _)| {
                 revision.is_none_or(|revision| revision.starts_with(channel))
             })
-            .collect();
-        let channels: Vec<_> = targets
-            .iter()
-            .map(|(_, _, channel, name, _)| (channel.as_str(), name.as_str()))
-            .collect();
-        let fetch = || {
-            self.module_releases(
-                &channels,
-                revision,
-                |index, version| {
-                    let (_, api3, _, _, installed) = targets[index];
-                    let rank = module_version(version).cmp(&installed.and_then(module_version));
-                    if updates_only {
-                        rank.is_gt()
-                    } else {
-                        !api3 || !rank.is_lt()
-                    }
-                },
-                |index, asset| {
-                    queries[targets[index].0].api3 == Some(asset.id.as_str())
-                        && asset.os == OS
-                        && asset.arch == ARCH
-                        && compatible(asset)
-                },
-            )
-        };
-        let releases = if self.0.stop_background.is_some() {
-            self.retry_network(fetch)?
-        } else {
-            fetch()?
-        };
+            .partition(|(index, api3, _, _, _)| *api3 || !queries[*index].repair_api3);
         let mut offers: Vec<_> = queries.iter().map(|_| None).collect();
-        for ((index, api3, _, _, installed), release) in targets.into_iter().zip(releases) {
-            if let Some(release) = release {
-                let current = installed.or(queries[index].api2_version.as_deref());
-                offers[index].get_or_insert(ModuleOffer {
-                    api3,
-                    current_version: current.unwrap_or_default().to_owned(),
-                    release,
-                });
+        for mut targets in [primary, fallback] {
+            targets.retain(|(index, _, _, _, _)| offers[*index].is_none());
+            if targets.is_empty() {
+                continue;
+            }
+            let channels: Vec<_> = targets
+                .iter()
+                .map(|(_, _, channel, name, _)| (channel.as_str(), name.as_str()))
+                .collect();
+            let fetch = || {
+                self.module_releases(
+                    &channels,
+                    revision,
+                    |index, version| {
+                        let (query, api3, _, _, installed) = targets[index];
+                        let rank = module_version(version).cmp(&installed.and_then(module_version));
+                        if api3 && (!updates_only || queries[query].repair_api3) {
+                            !rank.is_lt()
+                        } else {
+                            !updates_only || rank.is_gt()
+                        }
+                    },
+                    |index, asset| {
+                        queries[targets[index].0].api3 == Some(asset.id.as_str())
+                            && asset.os == OS
+                            && asset.arch == ARCH
+                            && compatible(asset)
+                    },
+                )
+            };
+            let releases = if self.0.stop_background.is_some() {
+                self.retry_network(fetch)?
+            } else {
+                fetch()?
+            };
+            for ((index, api3, _, _, installed), release) in targets.into_iter().zip(releases) {
+                if let Some(release) = release {
+                    let current = installed.or(queries[index].api2_version.as_deref());
+                    offers[index].get_or_insert(ModuleOffer {
+                        api3,
+                        current_version: current.unwrap_or_default().to_owned(),
+                        release,
+                    });
+                }
             }
         }
         Ok(offers)
