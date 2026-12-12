@@ -43,7 +43,7 @@ fn prepared_executable_reprobes_when_a_cached_runtime_is_replaced_or_removed() {
         ("0.172.0", true),
         ("0.173.0", false),
         ("0.176.1", false),
-        ("0.177.1", false),
+        ("0.177.3", false),
     ] {
         script(
             root.path(),

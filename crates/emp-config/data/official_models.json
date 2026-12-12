@@ -2088,6 +2088,47 @@
     },
     {
       "provider_key": "openai",
+      "model_id": "gpt-6.3-astra",
+      "aliases": [
+        "openai/gpt-6.3-astra"
+      ],
+      "display_name": "GPT-6.3 Astra",
+      "input_modalities": [
+        "text",
+        "image",
+        "audio"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "context_window": 1050000,
+      "max_output_tokens": 128000,
+      "max_input_tokens": 922000,
+      "protocols": [
+        "responses",
+        "chat_completions"
+      ],
+      "supports_reasoning": true,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "reasoning_control": "reasoning.effort enum: low, medium, high, xhigh, max",
+      "reviewed_at": "2026-12-11",
+      "sources_by_field": {
+        "all": [
+          "https://developers.openai.com/api/docs/models/gpt-6.3-astra.md"
+        ],
+        "aliases": [
+          "https://openrouter.ai/api/v1/models"
+        ]
+      }
+    },
+    {
+      "provider_key": "openai",
       "model_id": "gpt-6.2-sol",
       "aliases": [],
       "display_name": "GPT-6.2 Sol",

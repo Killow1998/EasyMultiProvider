@@ -8,11 +8,40 @@ independent of the host application's version. This policy does not introduce a
 global version rejection: individual operations still check their interfaces.
 Older series leave routine maintenance; their dated acceptance records remain.
 
-## Current target and acceptance (2026-12-10)
+## Current target and acceptance (2026-12-11)
+
+The maintenance window is **0.173–0.177**. The EMP candidate suggests updating
+selected runtimes older than 0.173. The boundary test covers 0.172.0, 0.173.0,
+0.176.1, and 0.177.3.
+
+[Codex 0.177.3](https://github.com/openai/codex/releases/tag/rust-v0.177.3)
+makes GPT-6.3 Astra the bundled default and adds it to Bedrock and Vertex AI.
+The release hides Persistent reasoning on both cloud providers and Fast mode on
+Vertex AI. EMP's official registry records the [GPT-6.3 Astra API capabilities](https://developers.openai.com/api/docs/models/gpt-6.3-astra.md).
+
+With disposable homes and loopback providers, official Linux x86_64 Codex
+0.177.3 completed the selected EMP model over WebSocket and discovered a newly
+added model when the turn opened a WebSocket in the same app-server process.
+With a catalog containing a single fixture model and no GPT-6.3 Astra entry,
+Codex completed turns with the configured model and with automatic selection.
+Native stream interruption and same-turn continuation passed in the existing
+Native WebSocket contract.
+
+Selecting `persistent` for GPT-6.3 Astra sent a Responses request with
+`"reasoning":{"effort":"disabled","context":"all_turns"}` to the loopback
+provider. With Responses Lite disabled, Codex sent `"reasoning":{"effort":"disabled"}`.
+The Native WebSocket fixture preserved the Lite reasoning object in its warmup.
+In the external Responses fixture, EMP forwarded `"effort":"disabled"` when
+the route declared `persistent`. A route with only fixed efforts stripped it
+and omitted the empty `reasoning` object. The
+[public Responses API guide](https://developers.openai.com/api/docs/guides/persistent-reasoning.md)
+documents `reasoning.experimental.persistent.deadline: "24h"` with effort omitted.
+
+## Previous target and acceptance (2026-12-10)
 
 The maintenance window is **0.173–0.177** following the stable
 [Codex 0.177.1 release](https://github.com/openai/codex/releases/tag/rust-v0.177.1).
-The EMP candidate suggests updating selected runtimes older than 0.173. The
+The EMP candidate suggested updating selected runtimes older than 0.173. The
 boundary test covers 0.172.0, 0.173.0, 0.176.1, and 0.177.1.
 The December 10 and December 9 acceptance results were recorded on main.
 
