@@ -50,18 +50,24 @@ pub(in crate::e2e) struct Observation {
 }
 
 impl Observation {
+    #[track_caller]
     pub fn next(listener: &TcpListener, deadline: &Deadline) -> Self {
-        let socket = eventually(deadline, "module fixture sideband", || {
-            match listener.accept() {
+        let caller = std::panic::Location::caller();
+        let socket = eventually(
+            deadline,
+            &format!("module fixture sideband at {caller}"),
+            || match listener.accept() {
                 Ok((socket, _)) => Some(socket),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
                 Err(error) => panic!("module fixture sideband: {error}"),
-            }
-        });
+            },
+        );
         socket.set_nonblocking(false).unwrap();
         let mut channel = BufReader::new(deadline.io(socket));
         let mut line = String::new();
-        channel.read_line(&mut line).unwrap();
+        channel
+            .read_line(&mut line)
+            .unwrap_or_else(|error| panic!("read module fixture sideband at {caller}: {error}"));
         let value = serde_json::from_str(&line).unwrap();
         Self { channel, value }
     }
