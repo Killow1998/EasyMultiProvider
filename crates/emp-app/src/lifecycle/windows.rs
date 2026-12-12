@@ -1,8 +1,5 @@
-//! In-process Windows session notifications. No helper process or later repair.
-//!
-//! Loading user32 means a console handler alone cannot receive logoff/shutdown.
-//! A hidden top-level window receives WM_ENDSESSION; a message-only window
-//! would miss the broadcast. Cleanup finishes before returning that message.
+//! Receive logoff/shutdown through a hidden top-level window when user32 is loaded.
+//! Message-only windows miss WM_ENDSESSION; cleanup finishes before its callback returns.
 use crate::app::ServerState;
 use std::io;
 use std::ptr::null_mut;
@@ -109,16 +106,11 @@ impl Drop for SessionEvents {
 }
 
 fn restore_before_exit(exit: &ExitState) {
-    // No Rust unwind may cross a Win32 callback boundary.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         exit.external.store(true, Ordering::Release);
         let state = &exit.state;
         let result = super::shutdown::prepare_exit(state, false);
-        state.backend.diagnostics.journal.event(
-            if result.is_ok() { "info" } else { "error" },
-            "session_exit_restore",
-            &serde_json::json!({"success": result.is_ok()}),
-        );
+        super::shutdown::confirm_session_exit_restore(state, result);
     }));
 }
 
@@ -136,7 +128,6 @@ unsafe extern "system" fn window_proc(
             SetWindowLongPtrW(window, GWLP_USERDATA, creation.lpCreateParams as isize);
         }
         match message {
-            // Query is not a commitment: another app or the user can cancel.
             WM_QUERYENDSESSION => 1,
             WM_ENDSESSION if wparam == 0 => 0,
             WM_ENDSESSION | WM_CLOSE => {

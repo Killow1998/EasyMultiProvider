@@ -6,7 +6,7 @@ use std::sync::mpsc;
 mod continuation;
 mod history;
 mod http;
-mod images;
+pub(in crate::tests) mod images;
 mod incremental;
 mod installed_catalog;
 mod installed_codex;
@@ -19,4 +19,6 @@ mod oversized;
 mod sse;
 mod support;
 mod vertex;
+#[cfg(unix)]
+pub(crate) use vertex::{VertexFixture, fixture_tls};
 mod websocket;

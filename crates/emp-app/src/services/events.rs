@@ -1,5 +1,3 @@
-//! Services events.
-
 use serde_json::Value;
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -72,15 +70,10 @@ pub(crate) fn stream_event_activity(event: &Value) -> (bool, bool) {
 }
 
 pub(crate) fn terminal_stream_event(event: &Value) -> bool {
-    event
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|event_type| {
-            matches!(
-                event_type,
-                "response.completed" | "response.incomplete" | "response.failed" | "error"
-            )
-        })
+    matches!(
+        event["type"].as_str(),
+        Some("response.completed" | "response.incomplete" | "response.failed" | "error")
+    )
 }
 
 /// Codex extensions are not part of the public Responses event protocol.

@@ -1,5 +1,3 @@
-//! Temporary Claude TUI per user turn; Codex owns history and tool execution.
-
 mod auth;
 mod cancellation;
 mod context;
@@ -18,18 +16,18 @@ mod projection;
 pub(crate) mod tui;
 
 use crate::app::ServerState;
-use crate::services::disconnect::{DisconnectMonitor, DisconnectRace};
-use emp_core::ResolvedRoute;
+use crate::services::request_outcome::RequestGuard;
+use crate::{modules::callbacks::CallbackCancel, services::disconnect::UpstreamCancel};
+use emp_domain::ResolvedRoute;
 use emp_router::CompleteResponse;
+use process::CancellationReason;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 mod error;
 pub(crate) use error::{ClaudeCliError, failure_details, failure_stage};
-
-const CHILD_POLL: Duration = Duration::from_millis(25);
 
 pub(crate) struct ClaudeCliCompletion {
     pub(crate) response: CompleteResponse,
@@ -51,19 +49,22 @@ pub(crate) fn preflight_input(body: &Value) -> Result<(), ClaudeCliError> {
 
 pub(crate) use context::{assess_context, context_estimation_payload};
 
-pub(crate) fn execute_complete(
+pub(crate) fn execute_complete<'request, Output: AsMut<RequestGuard<'request>>>(
     state: &ServerState,
     route: &ResolvedRoute,
     body: &Value,
     incoming: &BTreeMap<String, String>,
-    monitor: Option<&mut DisconnectMonitor>,
-    usage: &mut crate::services::request_outcome::RequestOutcome<'_>,
-    text: &mut dyn FnMut(&str, &str) -> std::io::Result<()>,
+    monitor: Option<&mut UpstreamCancel<'_>>,
+    output: &mut Output,
+    text: impl FnMut(&mut Output, &str, &str) -> std::io::Result<()>,
 ) -> Result<ClaudeCliCompletion, ClaudeCliError> {
     let started = Instant::now();
     let result = (|| {
-        if state.shutdown.load(Ordering::Acquire) {
-            return Err(ClaudeCliError::ShuttingDown);
+        if let Some(reason) = stop_reason(
+            &state.lifecycle.shutdown,
+            monitor.as_deref().and_then(UpstreamCancel::callback),
+        ) {
+            return Err(reason.into());
         }
         preflight_input(body)?;
         let executable = emp_codex::installed_cli::resolve_claude_cli()
@@ -75,23 +76,18 @@ pub(crate) fn execute_complete(
             incoming,
             &executable,
             monitor,
-            usage,
+            output,
             text,
         )
     })();
     if let Err(error) = &result {
-        if matches!(error, ClaudeCliError::Failure("claude_cli_interrupted")) {
-            crate::services::observation::request_interrupted(state, route, incoming);
-        } else if matches!(error, ClaudeCliError::Disconnected) {
-            crate::services::observation::request_cancelled(state, route, incoming);
-        }
         let (status, code) = match error {
             ClaudeCliError::Failure(code) => (failure_details(code).0, *code),
             ClaudeCliError::Router(error) => (error.status(), error.error_class().as_str()),
             ClaudeCliError::Disconnected => (499, "client_disconnected"),
             ClaudeCliError::ShuttingDown => (503, "server_shutting_down"),
         };
-        usage.claude_error(error);
+        output.as_mut().claude_error(error);
         state.backend.diagnostics.journal.event(
             "warning",
             "claude_cli_request_failed",
@@ -107,63 +103,43 @@ pub(crate) fn execute_complete(
     result
 }
 
-fn cancellation_reason(
-    state: &ServerState,
-    monitor: &mut Option<&mut DisconnectMonitor>,
-) -> Option<process::CancellationReason> {
-    if state.shutdown.load(Ordering::Acquire) {
-        return Some(process::CancellationReason::ServerShutdown);
+fn stop_reason(
+    shutdown: &AtomicBool,
+    callback: Option<&CallbackCancel>,
+) -> Option<CancellationReason> {
+    match callback {
+        Some(callback) => callback
+            .is_cancelled()
+            .then_some(CancellationReason::DownstreamDisconnected),
+        None => shutdown
+            .load(Ordering::Acquire)
+            .then_some(CancellationReason::ServerShutdown),
     }
-    monitor.as_deref_mut().and_then(|monitor| {
-        matches!(
-            state
-                .backend
-                .transport
-                .runtime
-                .block_on(async { monitor.race(tokio::time::sleep(CHILD_POLL)).await }),
-            DisconnectRace::Disconnected
-        )
-        .then(|| {
-            if monitor.is_interrupted() {
-                process::CancellationReason::Steering
-            } else {
-                process::CancellationReason::DownstreamDisconnected
-            }
-        })
-    })
 }
 
-#[allow(clippy::too_many_arguments)]
+impl From<CancellationReason> for ClaudeCliError {
+    fn from(reason: CancellationReason) -> Self {
+        match reason {
+            CancellationReason::ServerShutdown => Self::ShuttingDown,
+            CancellationReason::Steering => Self::Failure("claude_cli_interrupted"),
+            CancellationReason::DownstreamDisconnected => Self::Disconnected,
+        }
+    }
+}
+
 fn verify_local_subscription(
-    state: &ServerState,
-    executable: &emp_codex::installed_cli::InstalledClaudeCli,
-    home: &std::path::Path,
-    config_home: &std::path::Path,
-    cache_home: &std::path::Path,
-    temp: &std::path::Path,
-    working_directory: &std::path::Path,
+    config: process::LocalCommandConfig<'_>,
     cancelled: &Cancellation,
-    monitor: &mut Option<&mut DisconnectMonitor>,
+    stop: impl FnMut() -> Option<CancellationReason>,
 ) -> Result<Option<String>, ClaudeCliError> {
-    let command = process::auth_status_command(process::LocalCommandConfig {
-        executable: &executable.executable,
-        child_path: &executable.child_path,
-        home,
-        config_home,
-        cache_home,
-        temp,
-        working_directory,
-    });
-    let stdout =
-        process::run_auth_status(command, cancelled, || cancellation_reason(state, monitor))
-            .map_err(|code| match code {
-                "claude_cli_disconnected" => ClaudeCliError::Disconnected,
-                "claude_cli_shutdown" => ClaudeCliError::ShuttingDown,
-                "claude_cli_interrupted" => ClaudeCliError::Failure("claude_cli_interrupted"),
-                "claude_cli_capacity_unavailable" => ClaudeCliError::Failure(code),
-                "claude_cli_timeout" => ClaudeCliError::Failure("claude_cli_auth_status_timeout"),
-                _ => ClaudeCliError::Failure("claude_cli_auth_status_unavailable"),
-            })?;
+    let command = process::auth_status_command(config);
+    let stdout = process::run_auth_status(command, cancelled, stop).map_err(|code| match code {
+        "claude_cli_shutdown" => ClaudeCliError::ShuttingDown,
+        "claude_cli_disconnected" => ClaudeCliError::Disconnected,
+        "claude_cli_capacity_unavailable" => ClaudeCliError::Failure(code),
+        "claude_cli_timeout" => ClaudeCliError::Failure("claude_cli_auth_status_timeout"),
+        _ => ClaudeCliError::Failure("claude_cli_auth_status_unavailable"),
+    })?;
     let status = auth::parse_status(&stdout);
     match status {
         auth::LoginStatus::SubscriptionOAuth => Ok(quota::identity(&stdout)),

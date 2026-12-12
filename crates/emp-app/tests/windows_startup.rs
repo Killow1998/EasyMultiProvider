@@ -1,9 +1,13 @@
 #![cfg(windows)]
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "This Windows target uses only startup-related shared fixtures"
+)]
 mod support;
 
-use std::os::windows::process::CommandExt;
+use emp_test_support::{Deadline, OwnedChild, test_timeout};
+use std::{process::Stdio, time::Duration};
 use support::Workspace;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
@@ -21,11 +25,16 @@ fn cli_output_and_errors_survive_with_or_without_a_console() {
                 "unknown command: unknown-command",
             ),
         ] {
-            let output = workspace
-                .command()
+            let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+            let mut command = workspace.command();
+            command
                 .arg(argument)
-                .creation_flags(flags)
-                .output()
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let output = OwnedChild::spawn_with_creation_flags(command, flags)
+                .expect("start CLI command")
+                .wait_until(deadline)
                 .expect("run CLI command");
             assert_eq!(output.status.code(), Some(code));
             let text = if stream { output.stdout } else { output.stderr };

@@ -1,0 +1,125 @@
+{
+  "commit": "c8f2989c2a03f4e2301e9b6a10ab994d3049ea18",
+  "assets": {
+    "EMP-mod-decision-windows-x86_64.exe": {
+      "ready": {
+        "sha256": "6f80ecc6c0ae8d9607effcbe19e79181702c3a836284ed2b8900c1893dd76350",
+        "size": 882176
+      }
+    },
+    "EMP-mod-gateway-windows-x86_64.exe": {
+      "ready": {
+        "sha256": "bc0b0afac876b263293ae617f1d966f7e74188ecdb56ad905d8023e0ef0d8a85",
+        "size": 661504
+      }
+    },
+    "EMP-mod-aggregate-windows-x86_64.exe": {
+      "ready": {
+        "sha256": "ce29e825bdd05cd6d398934ff2cfc5bee102d120c6bcb9db3a191216deebcd36",
+        "size": 673792
+      }
+    },
+    "EMP-mod-team-windows-x86_64.exe": {
+      "ready": {
+        "sha256": "1e68ff5dafc3528eb15d6822fa5fca0c54325f0ae54197afcab3023812169753",
+        "size": 4482560
+      }
+    },
+    "EMP-mod-decision-linux-x86_64": {
+      "ready": {
+        "sha256": "0a89b3138d87518dcf97946b80ba33c1b737d1d36b031689cd6da250b23a61a5",
+        "size": 974336
+      }
+    },
+    "EMP-mod-gateway-linux-x86_64": {
+      "ready": {
+        "sha256": "ec0953c84e5433f8d3089e95d05ccd83204cbdaa61f6a1a4e59197cb3de60eea",
+        "size": 746048
+      }
+    },
+    "EMP-mod-aggregate-linux-x86_64": {
+      "ready": {
+        "sha256": "a67e29b82c465b6507d053aef2cbbc9a5b068bb1ef388f1840c81538c3e2a77a",
+        "size": 763048
+      }
+    },
+    "EMP-mod-team-linux-x86_64": {
+      "ready": {
+        "sha256": "98e6d5fbbe8e058389f3a76bcc0a0a82876acc1b9b32950781728ae1abd295cb",
+        "size": 4606776
+      }
+    },
+    "EMP-mod-decision-linux-aarch64": {
+      "ready": {
+        "sha256": "bbe8e8417e7f9f2c2c30156ddfa0babeb53267ea4ea6e5682282bfbd6abdd0f7",
+        "size": 877208
+      }
+    },
+    "EMP-mod-gateway-linux-aarch64": {
+      "ready": {
+        "sha256": "b97e57036791c9289536ff6148b5b05bb7caeed0e8fde50639890ffa8827f864",
+        "size": 664216
+      }
+    },
+    "EMP-mod-aggregate-linux-aarch64": {
+      "ready": {
+        "sha256": "05fce9638d587a0d38c57ac683c20511cdfe248e236804d971948799dff25fe0",
+        "size": 676504
+      }
+    },
+    "EMP-mod-team-linux-aarch64": {
+      "ready": {
+        "sha256": "c267931e672e819b4649f59db0b4e1870b1da57128e9d1c0a4c28e88fcbb3af2",
+        "size": 4214472
+      }
+    },
+    "EMP-mod-decision-macos-x86_64": {
+      "ready": {
+        "sha256": "0d27a3aade4981bedcbc4f76603f209efbba830cb9bfabe3ad5a4605bf567cff",
+        "size": 936160
+      }
+    },
+    "EMP-mod-gateway-macos-x86_64": {
+      "ready": {
+        "sha256": "f2c4bf579796bc182c46ed681ab3642c0c8735605273786edf357a434777ba0a",
+        "size": 718848
+      }
+    },
+    "EMP-mod-aggregate-macos-x86_64": {
+      "ready": {
+        "sha256": "fc4daf744fe23bd66166aade723c8a2ebd1de3369a5d54e7990a1b4e36d51efd",
+        "size": 735256
+      }
+    },
+    "EMP-mod-team-macos-x86_64": {
+      "ready": {
+        "sha256": "a5b3218be9f522dd5b0e19441bb306e6f58ae8292f40cf0ac4627d920b5b1a86",
+        "size": 4316752
+      }
+    },
+    "EMP-mod-decision-macos-aarch64": {
+      "ready": {
+        "sha256": "e510b34136cfe511967b267592f836a21bd094d71267734df9b70b3a6cc5e606",
+        "size": 881616
+      }
+    },
+    "EMP-mod-gateway-macos-aarch64": {
+      "ready": {
+        "sha256": "16973c6b3151274a3476c95b54232de8f51efd695863f1a4d5b5ba5f26e65074",
+        "size": 666736
+      }
+    },
+    "EMP-mod-aggregate-macos-aarch64": {
+      "ready": {
+        "sha256": "c87801cd5e9cc09d0657252567af582f7acaeca53283f2353c56e834d16d8292",
+        "size": 683296
+      }
+    },
+    "EMP-mod-team-macos-aarch64": {
+      "ready": {
+        "sha256": "821f6cf96b8923228252c081169192efb3bda7fd4072958e8d2425cbdbf3f138",
+        "size": 4119104
+      }
+    }
+  }
+}

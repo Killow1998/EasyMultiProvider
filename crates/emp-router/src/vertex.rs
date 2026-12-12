@@ -1,5 +1,3 @@
-//! Vertex AI routing and Google Cloud credentials.
-
 use super::*;
 use google_cloud_auth::credentials::{self, AccessTokenCredentials};
 use sha2::{Digest, Sha256};
@@ -7,7 +5,6 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use url::Url;
 
-pub(super) mod gemini;
 #[cfg(test)]
 mod tests;
 #[cfg(target_os = "linux")]
@@ -26,7 +23,7 @@ const CLOUD_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 
 pub(super) struct GeminiContext {
     scope: String,
-    store: std::sync::Arc<emp_state::gemini_signatures::GeminiSignatures>,
+    store: std::sync::Arc<dyn emp_domain::SignatureStore>,
 }
 
 impl std::fmt::Debug for GeminiContext {
@@ -38,7 +35,7 @@ impl std::fmt::Debug for GeminiContext {
 impl GeminiContext {
     pub(super) fn for_route(
         route: &ResolvedRoute,
-        store: Option<&std::sync::Arc<emp_state::gemini_signatures::GeminiSignatures>>,
+        store: Option<&std::sync::Arc<dyn emp_domain::SignatureStore>>,
     ) -> Result<Option<Self>, RouterError> {
         let provider = route.provider.value();
         let Some(vertex) = provider.get("vertex") else {
@@ -100,7 +97,6 @@ impl GeminiContext {
                         .pointer("/extra_content/google/thought_signature")
                         .is_none()
                 {
-                    // Google accepts this marker for tool history created by another model.
                     call["extra_content"]["google"]["thought_signature"] =
                         Value::String("skip_thought_signature_validator".to_owned());
                 }
@@ -188,7 +184,14 @@ pub(super) fn endpoint(route: &ResolvedRoute, stream: bool) -> Result<String, Ro
 }
 
 pub(super) async fn headers(
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] client: &HttpClient,
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            unused_variables,
+            reason = "only Linux uses the transport for user ADC"
+        )
+    )]
+    client: &HttpClient,
     provider: &Map<String, Value>,
     incoming: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, RouterError> {
@@ -234,7 +237,7 @@ pub(super) async fn headers(
         #[cfg(target_os = "linux")]
         VertexCredential::User(user) => user.access_token(client).await?,
     };
-    headers.insert("Authorization".into(), format!("Bearer {token}"));
+    headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
     Ok(headers)
 }
 
@@ -270,4 +273,24 @@ fn auth_error(message: &'static str) -> RouterError {
         None,
         message,
     )
+}
+
+pub(super) fn gemini_request(
+    chat: &Value,
+    capabilities: Option<&Map<String, Value>>,
+    load_official_models: fn() -> emp_domain::official_models::OfficialModels,
+) -> Result<Value, RouterError> {
+    let declared = capabilities
+        .and_then(|model| model.get("reasoning_levels"))
+        .and_then(Value::as_array)
+        .filter(|levels| !levels.is_empty());
+    let official_levels = if chat["reasoning_effort"].as_str().is_some() && declared.is_none() {
+        let model = chat["model"].as_str().unwrap_or_default();
+        let model = model.strip_prefix("google/").unwrap_or(model);
+        load_official_models().published_reasoning_levels("google_gemini", model)
+    } else {
+        None
+    };
+    emp_protocol::gemini::request_for_model(chat, capabilities, official_levels.as_ref())
+        .map_err(gemini_error)
 }

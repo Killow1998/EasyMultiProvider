@@ -1,5 +1,3 @@
-//! Reserve the projected JSON size before writing large conversation histories.
-
 use serde_json::Value;
 
 fn unescaped_json_size(value: &Value) -> usize {
@@ -25,9 +23,6 @@ fn unescaped_json_size(value: &Value) -> usize {
 }
 
 pub(super) fn encode_projected_request(value: &Value) -> Vec<u8> {
-    // serde_json::to_vec grows from a small initial buffer. A 128 MiB history
-    // can leave a nearly 256 MiB buffer live beside both parsed JSON trees.
-    // This lower bound is exact for ordinary text and safely grows for escapes.
     let mut encoded = Vec::with_capacity(unescaped_json_size(value));
     serde_json::to_writer(&mut encoded, value).expect("JSON value into memory");
     encoded

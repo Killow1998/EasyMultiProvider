@@ -1,20 +1,27 @@
-//! Construct isolated state and register the service's background workers.
-
-use super::{ServerHandle, UpdateStartupMarkers, connections};
-use crate::app::{BackendState, ServerState};
+use super::{ServerHandle, UpdateStartupMarkers, after_ready, signals::ExitSignals};
+use crate::app::{BackendSources, BackendState, ServerState};
 use crate::cli::is_loopback;
 use crate::error::AppError;
 use crate::http::auth::{BOOTSTRAP_LIFETIME_SECONDS, BootstrapToken, SessionStore};
+use crate::server::transport::HttpListener;
 use crate::services::connection_admission::{ConnectionAdmission, ConnectionAdmissionConfig};
+use crate::services::modules::Startup;
+use crate::services::observation::diagnostics::Diagnostics;
 use crate::util::system_now;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use emp_state::{WEB_SESSION_TOKEN_BYTES, load_or_create_web_session, web_session_path};
-use std::net::{IpAddr, TcpListener};
+use emp_storage::diagnostics::ServiceOwner;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use tokio::sync::watch;
+
+type WorkerStart = watch::Receiver<bool>;
+
+#[cfg(test)]
+mod tests;
 
 struct StartupContext<'a> {
     host: IpAddr,
@@ -27,6 +34,8 @@ struct StartupContext<'a> {
     http_client_override: Option<emp_transport::HttpClient>,
     admission: ConnectionAdmissionConfig,
     enable_catalog_refresh_worker: bool,
+    external_key: bool,
+    official_models: emp_state::official_registry::RegistrySource,
 }
 
 impl ServerHandle {
@@ -36,35 +45,53 @@ impl ServerHandle {
         port: u16,
         config_path: &Path,
     ) -> Result<Self, AppError> {
-        // Test fixtures must not borrow the developer's native credentials,
-        // integration lease or generated model catalog. Explicit integration
-        // fixtures can still provide their own home through the options API.
-        let codex_home = config_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("codex");
-        let server = Self::start_with_config_options(
+        let codex_home = config_path.with_file_name("codex");
+        Self::start_with_config_options(
             host,
             port,
             config_path,
             "missing-test-codex",
             codex_home.join("auth.json"),
-        )?;
-        let defaults = emp_state::normalize_configuration(None)?;
-        {
-            let mut config = server
-                .state
-                .backend
-                .configuration
-                .test_config()
-                .lock()
-                .unwrap();
-            if config["native_catalog_path"] == defaults["native_catalog_path"] {
-                config["native_catalog_path"] =
-                    serde_json::json!(codex_home.join("models_cache.json"));
-            }
-        }
-        Ok(server)
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_for_test(
+        host: IpAddr,
+        config_path: &Path,
+        native_auth_path: PathBuf,
+    ) -> Result<Self, AppError> {
+        Self::start_with_test_options(
+            host,
+            config_path,
+            native_auth_path,
+            "missing-test-codex",
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_test_options(
+        host: IpAddr,
+        config_path: &Path,
+        native_auth_path: PathBuf,
+        codex_binary: &str,
+        http_client_override: Option<emp_transport::HttpClient>,
+    ) -> Result<Self, AppError> {
+        Self::start_with_config_options_inner(StartupContext {
+            host,
+            port: 0,
+            config_path,
+            codex_binary,
+            native_auth_path,
+            open_browser: false,
+            markers: UpdateStartupMarkers::default(),
+            http_client_override,
+            admission: ConnectionAdmissionConfig::default(),
+            enable_catalog_refresh_worker: false,
+            external_key: false,
+            official_models: emp_state::official_registry::bundled_snapshot,
+        })
     }
 
     #[cfg(test)]
@@ -75,15 +102,20 @@ impl ServerHandle {
         codex_binary: &str,
         native_auth_path: PathBuf,
     ) -> Result<Self, AppError> {
-        Self::start_with_config_options_and_browser(
+        Self::start_with_config_options_inner(StartupContext {
             host,
             port,
             config_path,
             codex_binary,
             native_auth_path,
-            false,
-            UpdateStartupMarkers::default(),
-        )
+            open_browser: false,
+            markers: UpdateStartupMarkers::default(),
+            http_client_override: None,
+            admission: ConnectionAdmissionConfig::default(),
+            enable_catalog_refresh_worker: false,
+            external_key: false,
+            official_models: emp_state::official_registry::bundled_snapshot,
+        })
     }
 
     pub(super) fn start_with_config_options_and_browser(
@@ -94,21 +126,29 @@ impl ServerHandle {
         native_auth_path: PathBuf,
         open_browser: bool,
         markers: UpdateStartupMarkers,
-    ) -> Result<Self, AppError> {
-        // Unit-test servers do not start a network worker by default; the
-        // catalog loopback integration fixture opts in explicitly below.
-        Self::start_with_config_options_inner(StartupContext {
-            host,
-            port,
-            config_path,
-            codex_binary,
-            native_auth_path,
-            open_browser,
-            markers,
-            http_client_override: None,
-            admission: ConnectionAdmissionConfig::default(),
-            enable_catalog_refresh_worker: !cfg!(test),
-        })
+    ) -> Result<(Self, ExitSignals), AppError> {
+        let (handle, signals) = Self::start_with_workers(
+            StartupContext {
+                host,
+                port,
+                config_path,
+                codex_binary,
+                native_auth_path,
+                open_browser,
+                markers,
+                http_client_override: None,
+                admission: ConnectionAdmissionConfig::default(),
+                enable_catalog_refresh_worker: true,
+                external_key: crate::startup_recovery::external_key(),
+                official_models: emp_state::official_registry::snapshot,
+            },
+            Self::spawn_workers,
+            true,
+        )?;
+        Ok((
+            handle,
+            signals.expect("exit notifications registered during startup"),
+        ))
     }
 
     #[cfg(all(test, unix))]
@@ -130,6 +170,8 @@ impl ServerHandle {
             http_client_override: None,
             admission: ConnectionAdmissionConfig::default(),
             enable_catalog_refresh_worker: true,
+            external_key: false,
+            official_models: emp_state::official_registry::bundled_snapshot,
         })
     }
 
@@ -153,6 +195,8 @@ impl ServerHandle {
             http_client_override: Some(client),
             admission: ConnectionAdmissionConfig::default(),
             enable_catalog_refresh_worker: false,
+            external_key: false,
+            official_models: emp_state::official_registry::bundled_snapshot,
         })
     }
 
@@ -178,18 +222,23 @@ impl ServerHandle {
             http_client_override: None,
             admission,
             enable_catalog_refresh_worker: false,
+            external_key: false,
+            official_models: emp_state::official_registry::bundled_snapshot,
         })
     }
 
-    fn start_with_config_options_inner(context: StartupContext<'_>) -> Result<Self, AppError> {
+    fn start_with_workers(
+        context: StartupContext<'_>,
+        spawn_workers: impl FnOnce(&mut Self, bool, &WorkerStart) -> Result<(), AppError>,
+        service_workers: bool,
+    ) -> Result<(Self, Option<ExitSignals>), AppError> {
         let budget = super::resources::prepare();
         let config_path = emp_state::config::resolve_user_path(context.config_path);
-        let diagnostics = Arc::new(emp_state::diagnostics::Diagnostics::new(
-            &config_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("state"),
-        ));
+        let state_root = config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("state");
+        let mut diagnostics = Diagnostics::new(&state_root);
         diagnostics.journal.event(
             "info",
             "process_start",
@@ -205,34 +254,116 @@ impl ServerHandle {
                 "raised":budget.raised,"os_error":budget.os_error,
             }),
         );
-        let result = Self::start_recorded(context, Arc::clone(&diagnostics));
-        if let Err(error) = &result {
-            diagnostics.journal.event(
+        let owner = if is_loopback(context.host) {
+            ServiceOwner::acquire(&state_root).map_err(|_| AppError::ServiceOwned)
+        } else {
+            Err(AppError::HostNotLoopback)
+        };
+        let owner = match owner {
+            Ok(owner) => Arc::new(owner),
+            Err(error) => {
+                diagnostics.journal.abandon_unowned(
+                    "warning",
+                    "startup_failure",
+                    &startup_error_fields(&error),
+                );
+                return Err(error);
+            }
+        };
+        diagnostics.journal.attach(Arc::clone(&owner));
+        let diagnostics = Arc::new(diagnostics);
+        let context = StartupContext {
+            config_path: &config_path,
+            admission: budget.admission(context.admission),
+            ..context
+        };
+        let enable_catalog_refresh_worker = context.enable_catalog_refresh_worker;
+        let record_failure = |error: &AppError| {
+            diagnostics.journal.close_with_event_blocking(
                 "warning",
                 "startup_failure",
-                &serde_json::json!({
-                    "error_class":match error {
-                        AppError::HostNotLoopback => "host_not_loopback",
-                        AppError::ServiceOwned => "service_owned",
-                        AppError::WebSession(_) => "web_session_error",
-                        AppError::Config(_) => "config_error",
-                        AppError::Filesystem(_) => "filesystem_error",
-                        AppError::Io(_) => "io_error",
-                        AppError::Transport(_) => "transport_error",
-                        AppError::RequestLimits(_) => "request_limits_error",
-                        AppError::RandomUnavailable => "random_unavailable",
-                        _ => "startup_error",
-                    },
-                }),
+                &startup_error_fields(error),
             );
+        };
+        let receipt = context
+            .markers
+            .ready_path
+            .as_ref()
+            .map(|path| emp_updater::worker::StartupPlan::open(crate::VERSION, path))
+            .transpose()
+            .map_err(|error| AppError::Io(std::io::Error::other(error)))
+            .inspect_err(record_failure)?;
+        let startup = match receipt.as_ref().map(|receipt| &receipt.plan) {
+            None => Startup::Normal,
+            Some(plan) if plan.module_preparation.is_some() => Startup::PlannedUpdate,
+            Some(plan) if plan.modules_prepared => Startup::PreparedUpdate,
+            Some(_) => Startup::BundledUpdate,
+        };
+        let (mut handle, listener, callbacks) =
+            Self::start_recorded(context, Arc::clone(&diagnostics), owner, startup)
+                .inspect_err(record_failure)?;
+        let state = Arc::clone(&handle.state);
+        let modules = &state.backend.modules;
+        let manager = &state.lifecycle.updates().manager;
+        let mut signals = None;
+        let mut usage_spawn_failed = false;
+        let started = (|| {
+            let (ready, start) = watch::channel(false);
+            let pending = receipt
+                .as_ref()
+                .and_then(|receipt| receipt.plan.module_preparation.as_ref())
+                .map_or_else(Vec::new, |plan| plan.pending_restore.clone());
+            let listen = || {
+                handle.listener = Some(listener.start(callbacks, Arc::clone(&handle.state))?);
+                diagnostics.journal.event(
+                    "info",
+                    "service_listening",
+                    &serde_json::json!({"port": handle.local_addr.port()}),
+                );
+                spawn_workers(&mut handle, enable_catalog_refresh_worker, &start)?;
+                if service_workers {
+                    crate::services::usage::workers(&state, &mut handle.workers, &start)
+                        .inspect_err(|_| usage_spawn_failed = true)?;
+                    let _entered = state.backend.transport.runtime.enter();
+                    signals = Some(ExitSignals::new(Arc::clone(&state))?);
+                }
+                handle.spawn_waiting(&start, "emp-module-migration", move |state| {
+                    state.backend.modules.migrate(&state, &pending)
+                })
+            };
+            if !modules.recover_startup(startup, receipt.as_ref(), listen)? {
+                manager.startup_confirmation_timed_out();
+                return Ok(());
+            }
+            if let Some(receipt) = receipt {
+                receipt.cleanup();
+                manager.set_startup_pending(false);
+            }
+            if enable_catalog_refresh_worker {
+                crate::services::catalog::request_refresh(&state, false);
+            }
+            ready.send_replace(true);
+            Ok(())
+        })();
+        if let Err(error) = started {
+            let fields = if usage_spawn_failed {
+                serde_json::json!({"stage":"background_workers", "error_class":"startup_error"})
+            } else {
+                startup_error_fields(&error)
+            };
+            handle.confirm_worker_startup_failure(&fields);
+            let _ = handle.shutdown();
+            return Err(error);
         }
-        result
+        Ok((handle, signals))
     }
 
     fn start_recorded(
         context: StartupContext<'_>,
-        diagnostics: Arc<emp_state::diagnostics::Diagnostics>,
-    ) -> Result<Self, AppError> {
+        diagnostics: Arc<Diagnostics>,
+        service_owner: Arc<ServiceOwner>,
+        update: Startup,
+    ) -> Result<(Self, HttpListener, HttpListener), AppError> {
         let StartupContext {
             host,
             port,
@@ -243,72 +374,59 @@ impl ServerHandle {
             markers,
             http_client_override,
             admission,
-            enable_catalog_refresh_worker,
+            enable_catalog_refresh_worker: _,
+            external_key,
+            official_models,
         } = context;
-        let admission = super::resources::prepare().admission(admission);
-        if !is_loopback(host) {
-            return Err(AppError::HostNotLoopback);
-        }
-        let resolved_config = emp_state::config::resolve_user_path(config_path);
-        let config_path = resolved_config.as_path();
-        let service_owner = emp_state::IntegrationFileLock::acquire(
-            &config_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("state/service.lock"),
-            Duration::ZERO,
-            Duration::from_millis(20),
-        )
-        .map_err(|_| AppError::ServiceOwned)?;
         let now = system_now();
         let session_path = web_session_path(config_path)?;
         let session =
             load_or_create_web_session(&session_path, now).map_err(AppError::WebSession)?;
-        use crate::services::modules::Startup;
-        let update = match &markers.ready_path {
-            None => Startup::Normal,
-            Some(marker) => {
-                if emp_state::update::worker::validate_startup_marker(crate::VERSION, marker)
-                    .map_err(std::io::Error::other)?
-                {
-                    Startup::PreparedUpdate
-                } else {
-                    Startup::BundledUpdate
-                }
-            }
-        };
-        let backend = BackendState::new(
+        let (backend, listener, callbacks, local_addr) = BackendState::open(
             config_path,
             codex_binary,
             native_auth_path,
             http_client_override,
             diagnostics,
             update,
+            BackendSources {
+                listen: (host, port),
+                external_key,
+                official_models,
+            },
         )?;
-        let listener = TcpListener::bind((host, port))?;
-        let local_addr = listener.local_addr()?;
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_wake = Arc::new(tokio::sync::Notify::new());
         let sessions = Arc::new(SessionStore::new(session, session_path));
         let mut random = [0_u8; WEB_SESSION_TOKEN_BYTES];
         getrandom::getrandom(&mut random).map_err(|_| AppError::RandomUnavailable)?;
-        let updates = crate::services::updates::UpdateState::new(
-            config_path,
-            crate::VERSION,
-            local_addr,
-            open_browser,
-            markers.rolled_back,
-            Arc::clone(&shutdown),
-            Arc::clone(&shutdown_wake),
-            Arc::clone(&backend.diagnostics),
-            Arc::clone(&backend.modules),
-        );
+        let lifecycle =
+            Arc::new_cyclic(|control: &std::sync::Weak<crate::server::ServerControl>| {
+                let control = control.clone();
+                crate::server::ServerControl::new(Arc::new(ConnectionAdmission::new(admission)))
+                    .with_backend(
+                        crate::services::updates::UpdateState::new(
+                            config_path,
+                            crate::VERSION,
+                            local_addr,
+                            open_browser,
+                            markers.rolled_back,
+                            update != Startup::Normal,
+                            move || {
+                                if let Some(control) = control.upgrade() {
+                                    control.stop(crate::server::ShutdownReason::Requested);
+                                }
+                                Ok(())
+                            },
+                            Arc::clone(&backend.diagnostics),
+                            Arc::clone(&backend.modules),
+                        ),
+                        Arc::clone(&backend.management_events),
+                    )
+            });
         let state = Arc::new(ServerState {
-            shutdown,
-            shutdown_wake,
-            catalog_refresh: crate::services::account_catalog::CatalogRefreshState::default(),
+            test_sideband_address: Default::default(),
+            lifecycle,
+            catalog: crate::services::catalog::CatalogState::default(),
             sessions,
-            connection_admission: ConnectionAdmission::new(admission),
             bootstrap: BootstrapToken {
                 token: URL_SAFE_NO_PAD.encode(random),
                 used: AtomicBool::new(false),
@@ -318,8 +436,9 @@ impl ServerHandle {
             backend,
             port: local_addr.port(),
             base_url: crate::services::integration::endpoint::codex_base_url(local_addr),
-            updates,
         });
+        let registry = &state.backend.modules.registry;
+        assert!(registry.host_state.set(Arc::downgrade(&state)).is_ok());
         let journal = &state.backend.diagnostics.journal;
         journal.event(
             "info",
@@ -328,49 +447,61 @@ impl ServerHandle {
                 "source": state.backend.transport.support_network.source_at_startup,
             }),
         );
-        let mut handle = Self {
+        let handle = Self {
             local_addr,
             state,
+            listener: None,
             workers: Vec::new(),
-            _service_owner: service_owner,
+            service_owner,
         };
-        let started = (|| {
-            handle.spawn_worker("emp-http", move |state| {
-                connections::accept(listener, state);
-            })?;
-            if enable_catalog_refresh_worker {
-                handle.spawn_worker("emp-catalog-refresh", |state| {
-                    crate::services::account_catalog::run_refresh_worker(&state);
-                })?;
-                crate::services::account_catalog::request_refresh(&handle.state, false);
-            }
-            handle.spawn_worker("emp-team-usage", |state| {
-                crate::services::team::TeamState::run(&state);
-            })?;
-            handle.spawn_worker("emp-quota-sampler", |state| {
-                crate::services::quota::run_sampler(&state);
-            })?;
-            handle.spawn_worker("emp-runtime-watch", |state| {
-                crate::services::runtime::watch_runtime(&state);
-            })?;
-            if !cfg!(test) {
-                handle.spawn_worker("emp-history-migration", |state| {
-                    crate::services::integration::history_migration::run(state);
-                })?;
-            }
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            handle.spawn_worker("emp-heap-reclaim", super::memory::run)?;
-            Ok::<(), AppError>(())
-        })();
-        if let Err(error) = started {
-            let _ = handle.shutdown();
-            return Err(error);
-        }
-        handle.state.backend.diagnostics.journal.event(
-            "info",
-            "service_listening",
-            &serde_json::json!({"port": local_addr.port()}),
-        );
-        Ok(handle)
+        Ok((handle, listener, callbacks))
     }
+
+    fn spawn_workers(&mut self, refresh: bool, start: &WorkerStart) -> Result<(), AppError> {
+        if refresh {
+            self.spawn_waiting(start, "emp-catalog-refresh", |state| {
+                crate::services::catalog::run_refresh_worker(&state);
+            })?;
+        }
+        self.spawn_waiting(start, "emp-team-usage", |state| {
+            crate::modules::legacy_policy(&state).run_team();
+        })?;
+        self.spawn_waiting(start, "emp-quota-sampler", |state| {
+            crate::services::quota::run_sampler(&state);
+        })?;
+        self.spawn_waiting(start, "emp-runtime-watch", |state| {
+            crate::services::runtime::watch_runtime(&state);
+        })?;
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        self.spawn_waiting(start, "emp-heap-reclaim", super::memory::run)?;
+        Ok(())
+    }
+
+    fn spawn_waiting(
+        &mut self,
+        start: &WorkerStart,
+        name: &str,
+        run: impl FnOnce(Arc<ServerState>) + Send + 'static,
+    ) -> Result<(), AppError> {
+        let worker = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(after_ready(start, Arc::clone(&self.state), run))?;
+        self.workers.push(worker);
+        Ok(())
+    }
+}
+
+fn startup_error_fields(error: &AppError) -> serde_json::Value {
+    serde_json::json!({"error_class": match error {
+        AppError::HostNotLoopback => "host_not_loopback",
+        AppError::ServiceOwned => "service_owned",
+        AppError::WebSession(_) => "web_session_error",
+        AppError::Config(_) => "config_error",
+        AppError::Filesystem(_) => "filesystem_error",
+        AppError::Io(_) => "io_error",
+        AppError::Transport(_) => "transport_error",
+        AppError::RequestLimits(_) => "request_limits_error",
+        AppError::RandomUnavailable => "random_unavailable",
+        _ => "startup_error",
+    }})
 }

@@ -1,4 +1,3 @@
-// Service presentation composed with the existing account, model and migration owners.
 function shadowHelp(message, label = '?', tone = 'info') {
   return `<button type="button" class="shadow-help" data-shadow-tone="${tone}" data-shadow-help="${esc(message)}" aria-label="${esc(message)}">${label}</button>`;
 }
@@ -62,7 +61,7 @@ function installServicePresentation() {
   function show(node){
     if(!node)return;
     hide();owner=node;bubble.dataset.tone=node.dataset.shadowTone || 'info';
-    const template=document.getElementById(node.dataset.shadowHelpTemplate);
+    const template=node.getRootNode().getElementById(node.dataset.shadowHelpTemplate);
     const rich=template instanceof HTMLTemplateElement;
     bubble.classList.toggle('shadow-feedback-table',rich);
     bubble.setAttribute('role',rich?'dialog':'tooltip');
@@ -72,16 +71,17 @@ function installServicePresentation() {
     position();
   }
   bubble.addEventListener('toggle',position,true);
-  document.addEventListener('pointerover',event=>show(event.target.closest('[data-shadow-help]')));
-  document.addEventListener('pointerout',event=>{if(owner?.contains(event.target)||bubble.contains(event.target)){clearTimeout(leaveTimer);leaveTimer=setTimeout(()=>{if(!owner?.matches(':hover')&&!bubble.matches(':hover')&&document.activeElement!==owner&&!bubble.contains(document.activeElement))hide();},120);}});
-  document.addEventListener('focusin',event=>show(event.target.closest('[data-shadow-help]')));
+  const helpTarget = event => event.composedPath().find(node => node instanceof Element && node.matches('[data-shadow-help]'));
+  const focused = () => owner?.getRootNode().activeElement;
+  document.addEventListener('pointerover',event=>show(helpTarget(event)));
+  document.addEventListener('pointerout',event=>{if(event.composedPath().includes(owner)||bubble.contains(event.target)){clearTimeout(leaveTimer);leaveTimer=setTimeout(()=>{if(!owner?.matches(':hover')&&!bubble.matches(':hover')&&focused()!==owner&&!bubble.contains(document.activeElement))hide();},120);}});
+  document.addEventListener('focusin',event=>show(helpTarget(event)));
   document.addEventListener('focusout',event=>{if(!owner?.contains(event.relatedTarget)&&!bubble.contains(event.relatedTarget))hide();});
-  document.addEventListener('click',event=>{if(!event.target.closest('[data-shadow-help]')&&!bubble.contains(event.target))hide();},true);
+  document.addEventListener('click',event=>{if(!helpTarget(event)&&!bubble.contains(event.target))hide();},true);
   document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!bubble.hidden){if(bubble.contains(document.activeElement))owner?.focus();hide();event.stopImmediatePropagation();}},true);
   window.addEventListener('scroll',event=>{
     if(bubble.contains(event.target))return;
-    // Focusing an off-screen help button scrolls its dialog after focusin.
-    if(owner?.contains(document.activeElement)||bubble.contains(document.activeElement))position();
+    if(owner?.contains(focused())||bubble.contains(document.activeElement))position();
     else hide();
   },true);
   return {hide};

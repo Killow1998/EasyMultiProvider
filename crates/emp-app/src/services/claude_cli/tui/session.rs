@@ -1,12 +1,13 @@
-use super::super::{Cancellation, ClaudeCliError, media, projection};
-use super::{protocol, terminal::Terminal, transcript::Metrics};
+use super::super::{Cancellation, ClaudeCliError, media, projection, stop_reason};
+use super::{terminal::Terminal, transcript::Metrics};
 use crate::app::ServerState;
-use emp_core::ResolvedRoute;
+use crate::modules::callbacks::CallbackCancel;
+use crate::server::claude_relay::{self, RelayListener, RelayStream};
+use emp_domain::ResolvedRoute;
 use portable_pty::CommandBuilder;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    net::{TcpListener, TcpStream},
     path::PathBuf,
     sync::{
         Arc,
@@ -17,9 +18,10 @@ use std::{
 };
 
 pub(super) struct Context {
+    callback: Option<CallbackCancel>,
     _root: tempfile::TempDir,
     command: CommandBuilder,
-    listener: TcpListener,
+    listener: RelayListener,
     token: String,
     context: Option<Vec<Value>>,
     attachments: PathBuf,
@@ -30,6 +32,7 @@ pub(super) struct Context {
     route: ResolvedRoute,
     incoming: BTreeMap<String, String>,
     client: Arc<emp_transport::HttpClient>,
+    official_models: emp_state::official_registry::RegistrySource,
     runtime: tokio::runtime::Handle,
     shutdown: Arc<AtomicBool>,
     cancelled: Arc<Cancellation>,
@@ -52,14 +55,11 @@ pub(super) fn run(
     metrics: &mut Metrics,
 ) -> Result<(), ClaudeCliError> {
     let _permit = super::super::process::admission::acquire(&context.cancelled, &mut || {
-        context
-            .shutdown
-            .load(Ordering::Acquire)
-            .then_some(super::super::process::CancellationReason::ServerShutdown)
+        stop_reason(&context.shutdown, context.callback.as_ref())
     })
     .map_err(ClaudeCliError::Failure)?;
     let mut terminal = Terminal::spawn(context.command.clone())?;
-    let mut pending: Option<(TcpStream, Value)> = None;
+    let mut pending: Option<(RelayStream, Value)> = None;
     let mut deadline = Instant::now() + Duration::from_secs(300);
     let mut prompt_listed = false;
     let mut submitted = false;
@@ -67,15 +67,19 @@ pub(super) fn run(
         if context.cancelled.is_cancelled() {
             return Err(ClaudeCliError::Disconnected);
         }
-        if context.shutdown.load(Ordering::Acquire) {
-            return Err(ClaudeCliError::ShuttingDown);
+        match &context.callback {
+            Some(callback) if callback.retired() => return Err(ClaudeCliError::Disconnected),
+            None if context.shutdown.load(Ordering::Acquire) => {
+                return Err(ClaudeCliError::ShuttingDown);
+            }
+            _ => {}
         }
         if Instant::now() >= deadline {
             return Err(ClaudeCliError::Failure("claude_cli_timeout"));
         }
-        // Discovery returns before the CLI registers commands; autocomplete acknowledges readiness.
-        let prompt_ready = terminal.pump(CONTEXT_PROMPT_DESCRIPTION.as_bytes())?;
-        if prompt_listed && !submitted && prompt_ready {
+        let autocomplete_acknowledged_prompt =
+            terminal.pump(CONTEXT_PROMPT_DESCRIPTION.as_bytes())?;
+        if prompt_listed && !submitted && autocomplete_acknowledged_prompt {
             terminal.write(b"\r")?;
             submitted = true;
         }
@@ -101,15 +105,22 @@ pub(super) fn run(
                     .ok_or(ClaudeCliError::Failure("claude_cli_invalid_tool_history"))?;
                 let prepared = media::prepare(&json!({"input":result.input,"tools":result.tools}))
                     .map_err(ClaudeCliError::Failure)?;
-                let result = super::attachments::prepare(
+                let content = super::attachments::prepare(
                     prepared.expected_user_content,
                     context.local,
                     &context.attachments,
                 )?;
-                protocol::reply(
+                if result
+                    .callback
+                    .as_ref()
+                    .is_some_and(CallbackCancel::is_cancelled)
+                {
+                    return Err(ClaudeCliError::Disconnected);
+                }
+                claude_relay::reply(
                     &mut stream,
                     200,
-                    &json!({"jsonrpc":"2.0","id":id,"result":{"content":result,"isError":false}}),
+                    &json!({"jsonrpc":"2.0","id":id,"result":{"content":content,"isError":false}}),
                 )?;
                 if context.local {
                     output
@@ -121,21 +132,21 @@ pub(super) fn run(
             Err(mpsc::TryRecvError::Disconnected) => return Err(ClaudeCliError::Disconnected),
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        let (mut stream, _) = match context.listener.accept() {
-            Ok(accepted) => accepted,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
-            Err(_) => return Err(ClaudeCliError::Failure("claude_cli_relay_unavailable")),
+        let Some(mut stream) = context.listener.accept_peer()? else {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "非阻塞中继监听器按固定间隔轮询，并检查消息和会话截止时间"
+            )]
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
         };
-        let (path, mut request, headers) = protocol::read(&mut stream, &context.token)?;
+        let (path, mut request, headers) = claude_relay::read(&mut stream, &context.token)?;
         if path == "/v1/messages" && !context.local {
             super::attachments::restore(&mut request, &context.attachments)?;
             output
                 .send(super::Reply::Dispatched)
                 .map_err(|_| ClaudeCliError::Disconnected)?;
-            let router = emp_router::ExternalRouter::new(&context.client);
+            let router = emp_router::ExternalRouter::new(&context.client, context.official_models);
             let mut message_id = String::new();
             let mut has_text = false;
             let mut observe = |event: &Value| {
@@ -172,26 +183,14 @@ pub(super) fn run(
             metrics
                 .response(&routed.body)
                 .map_err(ClaudeCliError::Router)?;
-            use std::io::Write;
-            stream
-                .write_all(&crate::http::response::response(
-                    &format!(
-                        "HTTP/1.1 {} {}",
-                        routed.status,
-                        crate::http::response::status_text(routed.status)
-                    ),
-                    &routed.content_type,
-                    &routed.body,
-                    &[],
-                ))
-                .map_err(|_| ClaudeCliError::Failure("claude_cli_relay_write_failed"))?;
+            stream.reply(routed.status, &routed.content_type, &routed.body)?;
             if super::super::output_budget::exhausted(&routed.body) {
                 return Err(ClaudeCliError::Failure(super::super::output_budget::ERROR));
             }
             continue;
         }
         if path != "/mcp" {
-            protocol::reply(
+            claude_relay::reply(
                 &mut stream,
                 if path == "/api/hello" { 200 } else { 404 },
                 &json!({}),
@@ -246,7 +245,7 @@ pub(super) fn run(
             }
             _ => json!({}),
         };
-        protocol::reply(
+        claude_relay::reply(
             &mut stream,
             if id.is_null() { 202 } else { 200 },
             &json!({"jsonrpc":"2.0","id":id,"result":result}),

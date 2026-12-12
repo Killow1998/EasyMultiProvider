@@ -1,13 +1,18 @@
-function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLanguage, onChange, openMountedPanel, panelContext, onTeamRemoved}) {
+function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLanguage, onChange, onCommitted, openPanel}) {
   let rows = null, migrationAllowed = false;
   let offers = new Map(), updateCheck, checkedAt = 0;
-  const panels = new Map();
+  let statusRequest = 0, appliedStatus = 0;
   const rowFor = id => rows?.find(row => row.id === id);
+  const waitingForMigration = row => row?.error === 'module_migration_pending';
   const moduleText = (id, suffix = '') => tr(rowFor(id).ui.copy_key + suffix);
   const active = id => rowFor(id)?.active === true;
+  const configurable = id => rowFor(id)?.ui.panel?.settings === true;
   const offerFor = id => {
     const offer = offers.get(id);
-    return offer && offer.current_version === rowFor(id)?.installed_version ? offer : null;
+    const row = rowFor(id);
+    const current = offer?.revision.startsWith(`emp-mod-${id}-api3-v`)
+      ? row?.api3_version ?? row?.api2_version : row?.api2_version;
+    return offer && offer.current_version === current ? offer : null;
   };
 
   function renderUpdateHints() {
@@ -37,31 +42,22 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
 
   async function checkHint() { await checkUpdates()?.catch(() => {}); }
 
-  async function panelInstance(row) {
-    await loadPanel(row.id);
-    if (row.active_revision !== rowFor(row.id)?.active_revision || !active(row.id)) {
-      throw new Error(tr('modules.module_unavailable'));
-    }
-    return window[row.ui.factory](panelContext());
-  }
-
   async function openOptions(id, back) {
     const row = rowFor(id);
-    if (!row?.active) throw new Error(tr('modules.module_unavailable'));
-    if (!row.ui.factory) return openMountedPanel(back);
-    return (await panelInstance(row)).open(back);
+    if (!row?.ui?.panel?.settings) throw new Error(tr('modules.module_unavailable'));
+    await openPanel(row, 'settings', back);
   }
 
-  function editModel(id, model) {
+  function editModel(id, modelId) {
     const row = rowFor(id);
-    if (!row?.active || !row.ui.model_editor) return false;
-    panelInstance(row).then(panel => panel.editProfile(model)).catch(error => notice(error.message, true));
+    if (!row?.ui?.model_editor) return false;
+    openPanel(row, 'catalog', undefined, {modelId}).catch(error => notice(error.message, true));
     return true;
   }
 
   function renderEntries() {
     document.querySelectorAll('[data-module-slot]').forEach(slot => {
-      const entries = (rows || []).filter(row => row.active && row.ui?.toolbar?.slot === slot.dataset.moduleSlot);
+      const entries = (rows || []).filter(row => row.ui?.panel && row.ui.toolbar?.slot === slot.dataset.moduleSlot);
       const labels = entries.map(row => tr(row.ui.toolbar.label));
       const signature = JSON.stringify(entries.map((row,index) => [row.id, labels[index]]));
       if (signature === slot.dataset.moduleEntries) return;
@@ -77,40 +73,29 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
         button.dataset.moduleEntry = entry.slot;
         button.dataset.icon = entry.icon;
         button.textContent = labels[index];
-        button.onclick = () => openOptions(row.id).catch(error => notice(error.message, true));
+        button.onclick = () => openPanel(rowFor(row.id), 'toolbar').catch(error => notice(error.message, true));
         return button;
       }));
     });
   }
 
-  async function loadPanel(id) {
-    const row = rowFor(id);
-    if (!row?.active) throw new Error(tr('modules.module_unavailable'));
-    const revision = row.active_revision;
-    const cached = panels.get(id);
-    if (cached && cached.revision === revision) return cached.loading;
-    const loading = new Promise((resolve, reject) => {
-      const script = document.createElement('script');
-      script.src = `/assets/module-${encodeURIComponent(id)}.js?revision=${encodeURIComponent(revision)}`;
-      script.onload = () => {script.remove(); resolve(revision);};
-      script.onerror = () => {script.remove(); reject(new Error(tr('modules.module_unavailable')));};
-      document.head.append(script);
-    });
-    panels.set(id, {revision, loading});
-    try { return await loading; }
-    catch (error) { if (panels.get(id)?.loading === loading) panels.delete(id); throw error; }
-  }
-
-  function applyStatus(data, id) {
+  async function refresh() {
+    const request = ++statusRequest;
+    const data = await api('/api/modules');
+    if (request < appliedStatus) return;
+    appliedStatus = request;
+    const migrationChanged = $('emp_modules') && data.modules.some(row => waitingForMigration(row) !== waitingForMigration(rowFor(row.id)));
     if (rows && data.modules.some(row => row.installed_version && !rowFor(row.id)?.installed_version)) checkedAt = 0;
     rows = data.modules;
     migrationAllowed = data.migration_allowed !== false;
-    onChange(id);
+    updateControls();
+    onChange(rows);
     renderUpdateHints();
+    if (migrationChanged) void open();
   }
 
-  async function refresh() {
-    applyStatus(await api('/api/modules'));
+  function committed(row, action) {
+    return Promise.all([refresh(), onCommitted(row.ui, action)]);
   }
 
   async function openUpdates(id) {
@@ -128,7 +113,7 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
       if (!owner.isConnected) return;
       offer = offerFor(id);
     }
-    const current = esc(rowFor(id).installed_version);
+    const current = esc(offer?.current_version ?? rowFor(id).installed_version);
     if (!offer) {
       openModal(title, `<p class="muted">${current}</p><p>${tr('modules.up_to_date')}</p>`, '', null, null, navigation);
       return;
@@ -139,7 +124,10 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
       tr('modules.install_update'), async () => {
         const owner = $('module_release_notes');
         try {
-          applyStatus(await api('/api/modules', {method:'POST', body:JSON.stringify({id,action:'update',revision:offer.revision})}), id);
+          await api('/api/modules', {method:'POST', body:JSON.stringify({id,action:'update',revision:offer.revision})});
+          offers.delete(id);
+          renderUpdateHints();
+          await committed(rowFor(id), 'update');
         } catch (error) {
           if (error.payload?.error?.code !== 'module_update_changed') throw error;
           offers.delete(id);
@@ -164,12 +152,14 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
     if (!rows) await refresh();
     openModal(tr('modules.modules'), `<div class="settings-list" id="emp_modules">${rows.map(row => {
       const installed = Boolean(row.installed_version);
-      const repair = installed && row.enabled && row.error;
+      const waiting = waitingForMigration(row);
+      const repair = installed && row.enabled && row.error && !waiting;
       const installAction = !installed || repair ? 'install' : 'uninstall';
       const installLabel = !installed ? 'install' : repair ? 'reinstall' : 'uninstall';
       const toggleAction = row.enabled ? 'disable' : 'enable';
       const removeBlocked = installAction === 'uninstall' && (row.enabled || row.active || row.draining);
       const status = row.draining ? tr('modules.draining') : row.restart_required ? tr('modules.restart_emp_to_apply')
+        : waiting ? tr('modules.migration_pending')
         : row.error === 'module_update_rolled_back' ? tr('modules.update_rolled_back')
         : row.error ? tr('modules.module_unavailable') : '';
       const name = moduleText(row.id);
@@ -187,7 +177,7 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
           ${actionButton(action(installAction), installAction === 'uninstall' ? 'trash' : 'download', installText, !removeBlocked, removeBlocked ? tr('modules.disable_to_remove') : installText)}
           ${actionButton(action(toggleAction), row.enabled ? 'pause' : 'play', tr('modules.' + toggleAction), installed && !row.draining)}
           ${actionButton(action('check_updates'), 'refresh', tr('modules.check_updates'), installed && !row.draining)}
-          ${actionButton(`data-module-options="${id}"`, 'settings', tr('modules.configure', {name}), row.active)}
+          ${actionButton(`data-module-options="${id}"`, 'settings', tr('modules.configure', {name}), row.ui.panel?.settings)}
         </div></div>`;
     }).join('')}</div>`, '', null, null, {reopen:open});
     const form = $('emp_modules');
@@ -223,28 +213,37 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
       actions.forEach(control => control.disabled = true);
       $('modal_status').textContent = tr('modules.working');
       try {
-        applyStatus(await api('/api/modules', {method:'POST',body:JSON.stringify({
+        await api('/api/modules', {method:'POST',body:JSON.stringify({
           id:button.dataset.moduleId,action:button.dataset.moduleAction
-        })}), button.dataset.moduleId);
+        })});
+        await committed(rowFor(button.dataset.moduleId), button.dataset.moduleAction);
         if (form.isConnected) open();
       } catch (error) {
         if (form.isConnected) $('modal_status').textContent = error.payload?.error?.code || error.message;
       } finally {
         actions.forEach(control => control.disabled = false);
+        if (form.isConnected) updateControls();
       }
     };
     form.querySelectorAll('[data-module-action]').forEach(button => button.onclick = () => {
       if (button.dataset.moduleAction === 'check_updates') return openUpdates(button.dataset.moduleId);
       if (button.dataset.moduleAction !== 'uninstall') return change(button);
-      openModal(tr('modules.uninstall') + ' · ' + moduleText(button.dataset.moduleId),
-        `<p>${tr(button.dataset.moduleId === 'team' ? 'modules.uninstall_team_removes_credentials' : 'modules.uninstall_keeps_data')}</p>`, tr('modules.uninstall'), async () => {
+      const row = rowFor(button.dataset.moduleId);
+      const copy = row.ui.uninstall_impact === 'signs_out_and_removes_synced_credentials'
+        ? 'modules.uninstall_team_removes_credentials' : 'modules.uninstall_keeps_data';
+      openModal(tr('modules.uninstall') + ' · ' + moduleText(row.id),
+        `<p>${tr(copy)}</p>`, tr('modules.uninstall'), async () => {
           const owner = $('modal_body').firstElementChild;
           await api('/api/modules', {method:'POST',body:JSON.stringify({id:button.dataset.moduleId,action:'uninstall'})});
-          await refresh();
-          if (button.dataset.moduleId === 'team') await onTeamRemoved();
+          await committed(row, 'uninstall');
           if (owner.isConnected) open();
         }, null, {back:open});
     });
   }
-  return {active, openOptions, editModel, renderEntries, migrationAllowed:() => migrationAllowed, refresh, open, loadPanel, checkHint};
+  function updateControls() {
+    $('emp_modules')?.querySelectorAll('[data-module-options]').forEach(button => {
+      button.disabled = !configurable(button.dataset.moduleOptions);
+    });
+  }
+  return {rowFor, active, configurable, openOptions, editModel, renderEntries, migrationAllowed:() => migrationAllowed, refresh, open, updateControls, checkHint};
 }

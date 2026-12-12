@@ -1,11 +1,131 @@
 use super::projection::safe_reset_credits;
 use super::*;
+use emp_test_support::{Deadline, OwnedChild, test_timeout};
 use std::os::unix::fs::PermissionsExt;
+
+#[test]
+fn quota_distinguishes_expired_snapshots_from_a_helper_timeout() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let root = emp_test_support::fixture_dir().unwrap();
+    let script = root.path().join("fake-codex");
+    emp_test_support::write_executable(
+        &script,
+        r#"#!/bin/sh
+IFS= read -r request || exit 1
+printf '%s\n' '{"id":1,"result":{}}'
+IFS= read -r request || exit 2
+IFS= read -r request || exit 3
+printf '%s\n' '{"id":2,"result":{"account":{"planType":"pro"}}}'
+while IFS= read -r request; do :; done
+"#,
+    );
+    let token = |exp| {
+        format!(
+            "e30.{}.fixture",
+            URL_SAFE_NO_PAD.encode(json!({"exp": exp}).to_string())
+        )
+    };
+    let auth = json!({
+        "auth_mode": "chatgpt",
+        "tokens": {"access_token": token(1), "account_id": "fixture", "refresh_token": "fixture"}
+    });
+    let query = |auth: &Value, allow_refresh| {
+        run_quota_query(
+            auth,
+            script.to_str().unwrap(),
+            test_timeout(Duration::from_secs(1)).duration(),
+            allow_refresh,
+        )
+        .unwrap_err()
+    };
+    assert_eq!(
+        query(&access_token_snapshot(&auth), false).code(),
+        "quota_auth_required"
+    );
+    assert_eq!(query(&auth, true).code(), "quota_timeout");
+    let mut snapshot = access_token_snapshot(&auth);
+    snapshot["tokens"]["access_token"] = json!(token(i64::MAX));
+    assert_eq!(query(&snapshot, false).code(), "quota_timeout");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quota_helper_gets_system_or_explicit_proxy_with_loopback_bypass() {
+    if let Some(script) = env::var_os("EMP_TEST_QUOTA_HELPER") {
+        run_quota_query(
+            &json!({"tokens":{"access_token":"fixture", "account_id":"fixture"}}),
+            script.to_str().unwrap(),
+            test_timeout(Duration::from_secs(5)).duration(),
+            false,
+        )
+        .unwrap();
+        return;
+    }
+    let root = emp_test_support::fixture_dir().unwrap();
+    let system = "http://system-proxy.test:8080";
+    let explicit = "http://explicit-proxy.test:8181";
+    emp_test_support::write_executable(
+        &root.path().join("gsettings"),
+        r#"#!/bin/sh
+case "$2:$3" in
+  org.gnome.system.proxy:mode) printf "'manual'\n" ;;
+  org.gnome.system.proxy.https:host) printf "'system-proxy.test'\n" ;;
+  org.gnome.system.proxy.https:port) printf '8080\n' ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let mut failures = Vec::new();
+    for (proxy, expected) in [(None, system), (Some(explicit), explicit)] {
+        let script = root.path().join("fake-codex");
+        emp_test_support::write_executable(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+[ "$HTTPS_PROXY" = '{expected}' ] && [ "$https_proxy" = '{expected}' ] || exit 1
+[ "$NO_PROXY" = 'localhost,127.0.0.1,::1' ] && [ "$NO_PROXY" = "$no_proxy" ] || exit 2
+IFS= read -r request || exit 3
+printf '%s\n' '{{"id":1,"result":{{}}}}'
+IFS= read -r request || exit 4
+IFS= read -r request || exit 5
+printf '%s\n' '{{"id":2,"result":{{"account":{{"planType":"pro"}}}}}}'
+IFS= read -r request || exit 6
+printf '%s\n' '{{"id":3,"result":{{"rateLimits":{{"limitId":"codex","primary":{{"usedPercent":7}}}}}}}}'
+"#,
+            ),
+        );
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "quota::tests::quota_helper_gets_system_or_explicit_proxy_with_loopback_bypass",
+            ])
+            .env_clear()
+            .env("HOME", root.path())
+            .env("PATH", root.path())
+            .env("TMPDIR", root.path())
+            .env("EMP_TEST_QUOTA_HELPER", &script);
+        if let Some(proxy) = proxy {
+            command.env("HTTPS_PROXY", proxy);
+        }
+        let output = OwnedChild::output(
+            command,
+            Deadline::after(test_timeout(Duration::from_secs(10))),
+        )
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() || !stdout.contains("1 passed") {
+            failures.push(format!("{expected}: {stdout}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
 
 #[test]
 fn helper_output_and_ignored_eof_are_bounded() {
     for oversized in [true, false] {
-        let root = tempfile::tempdir().unwrap();
+        let root = emp_test_support::fixture_dir().unwrap();
         let script = root.path().join("fake-codex");
         let program = if oversized {
             "#!/usr/bin/env python3\nimport sys\nsys.stdout.write('x' * (5 * 1024 * 1024)); sys.stdout.flush()\n"
@@ -36,7 +156,7 @@ fn helper_output_and_ignored_eof_are_bounded() {
 
 #[test]
 fn cancelling_a_quota_read_still_persists_a_rotated_credential() {
-    let root = tempfile::tempdir().unwrap();
+    let root = emp_test_support::fixture_dir().unwrap();
     let script = root.path().join("fake-codex");
     let marker = script.with_extension("ready");
     fs::write(
@@ -69,8 +189,10 @@ for line in sys.stdin:
                 script.to_str().unwrap(),
                 QuotaControl {
                     timeout: Duration::from_secs(10),
+                    deadline: None,
                     cancelled: Some(&cancelled),
                     account_cancelled: None,
+                    start_cancelled: None,
                 },
                 false,
                 |auth| {
@@ -79,13 +201,18 @@ for line in sys.stdin:
                 },
             )
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !marker.exists() && Instant::now() < deadline {
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+        while !marker.exists() && !deadline.is_expired() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "配额辅助进程通过文件报告就绪，以固定间隔轮询"
+            )]
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(marker.exists());
+        let ready = deadline.accept(marker.exists(), "quota process ready");
         let started = Instant::now();
         cancelled.store(true, Ordering::Release);
+        assert!(ready.unwrap(), "quota process did not become ready");
         assert_eq!(
             worker.join().unwrap().unwrap_err().code(),
             "quota_cancelled"
@@ -115,7 +242,7 @@ fn reset_credit_projection_preserves_only_usable_ids() {
 fn isolated_process_sequences_requests_and_returns_rotated_auth() {
     let root = tempfile::Builder::new()
         .prefix("emp-fake-codex-")
-        .tempdir()
+        .tempdir_in(emp_test_support::fixture_root().expect("resolve test fixture root"))
         .expect("temporary root");
     let script = root.path().join("fake-codex");
     fs::write(
@@ -254,7 +381,7 @@ for line in sys.stdin:
 
 #[test]
 fn native_snapshot_has_no_refresh_credential_and_does_not_rewrite_login() {
-    let root = tempfile::tempdir().unwrap();
+    let root = emp_test_support::fixture_dir().unwrap();
     let path = root.path().join("auth.json");
     let bytes = serde_json::to_vec(&json!({"auth_mode":"chatgpt","tokens":{
         "access_token":"native-access","refresh_token":"native-refresh","account_id":"native-account"},
@@ -282,7 +409,7 @@ fn quota_helper_accepts_temp_roots_that_cannot_be_toml_literals() {
         assert_eq!(quota["rate_limits"]["primary"]["usedPercent"], 7);
         return;
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = emp_test_support::fixture_dir().unwrap();
     let script = root.path().join("fake-codex");
     fs::write(&script, r#"#!/usr/bin/env python3
 import configparser, json, os, pathlib, sys
@@ -303,15 +430,19 @@ for line in sys.stdin:
     for name in [b"del-\x7f".to_vec(), b"non-utf8-\xff".to_vec()] {
         let temp_root = root.path().join(std::ffi::OsString::from_vec(name));
         fs::create_dir(&temp_root).unwrap();
-        let result = Command::new(env::current_exe().unwrap())
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
             .args([
                 "--exact",
                 "quota::tests::quota_helper_accepts_temp_roots_that_cannot_be_toml_literals",
             ])
             .env("EMP_QUOTA_PATH_FIXTURE", &script)
-            .env("TMPDIR", &temp_root)
-            .output()
-            .unwrap();
+            .env("TMPDIR", &temp_root);
+        let result = OwnedChild::output(
+            command,
+            Deadline::after(test_timeout(Duration::from_secs(10))),
+        )
+        .unwrap();
         assert!(
             result.status.success(),
             "{}",

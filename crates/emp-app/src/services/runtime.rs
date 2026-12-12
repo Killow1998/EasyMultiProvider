@@ -1,8 +1,9 @@
 //! Runtime observations are separate from applied configuration and service health.
 use crate::app::ServerState;
 use crate::services::catalog::client_catalog;
+use emp_codex::configuration::runtime::{RuntimeStore, offline_snapshot};
 use emp_codex::runtime_probe::{RuntimeSyncResult, observe};
-use emp_integration::runtime::{RuntimeStore, offline_snapshot};
+use emp_domain::FixedWait;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -81,11 +82,11 @@ pub(crate) fn sync_runtime(
     verify: bool,
 ) -> Result<RuntimeSyncResult, String> {
     let integration = &state.backend.integration;
-    let operation = integration
+    let snapshot_operation = integration
         .manager
         .operation_lock()
         .map_err(|error| error.to_string())?;
-    if state.shutdown.load(Ordering::Acquire) {
+    if state.lifecycle.shutdown.load(Ordering::Acquire) {
         return Err("EMP is stopping".to_owned());
     }
     let status = integration
@@ -150,9 +151,7 @@ pub(crate) fn sync_runtime(
         }
         (data.intent.clone(), data.expected.clone())
     };
-    // Runtime discovery can wait on another process. Only the local snapshot
-    // needs the integration operation lock.
-    drop(operation);
+    drop(snapshot_operation);
     let result = if !verify && !confirmed {
         RuntimeSyncResult::new(
             "reload_required",
@@ -162,7 +161,7 @@ pub(crate) fn sync_runtime(
         )
     } else {
         observe(
-            &state.backend.accounts.codex_home,
+            &state.backend.codex.home,
             &expected,
             &target,
             (target == "emp").then_some(&catalog),
@@ -176,7 +175,7 @@ pub(crate) fn sync_runtime(
         .manager
         .status()
         .map_err(|error| error.to_string())?;
-    if state.shutdown.load(Ordering::Acquire) || current != status {
+    if state.lifecycle.shutdown.load(Ordering::Acquire) || current != status {
         return Err("Codex configuration changed during runtime observation".to_owned());
     }
     integration.runtime.publish(&result, &status.relation)?;
@@ -186,14 +185,14 @@ pub(crate) fn sync_runtime(
 pub(crate) fn compatibility_snapshot(state: &ServerState, refresh: bool) -> Value {
     let snapshot = state.backend.integration.inventory.snapshot(refresh);
     if refresh {
-        crate::services::account_catalog::request_refresh(state, false);
+        crate::services::catalog::request_refresh(state, false);
     }
     snapshot
 }
 
 pub(crate) fn helper_binary(state: &ServerState) -> Result<String, emp_codex::quota::QuotaError> {
-    if state.backend.accounts.codex_binary != "codex" {
-        return Ok(state.backend.accounts.codex_binary.clone());
+    if state.backend.codex.binary != "codex" {
+        return Ok(state.backend.codex.binary.clone());
     }
     use emp_codex::runtime_inventory::HelperUnavailable;
     let prepared = state
@@ -283,21 +282,22 @@ pub(crate) fn mark_active_pending(state: &ServerState, detail: &str) {
     }
 }
 
-/// Codex asks for the model list before it swaps the new one in.
-const CODEX_SETTLE: Duration = Duration::from_secs(2);
-/// A Codex still on an old catalog keeps sending requests; check it at most this often.
-const CODEX_RECHECK_GAP: Duration = Duration::from_secs(30);
+pub(crate) const CODEX_CATALOG_APPLY_DELAY: FixedWait = FixedWait::new(Duration::from_secs(2));
+const CODEX_CATALOG_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Wakes the runtime watcher when Codex talks to EMP; the page hears the outcome
-/// through its event stream instead of asking on a timer.
 #[derive(Default)]
 pub(crate) struct RuntimeWatch {
     pending: Mutex<bool>,
     wake: Condvar,
 }
 
-/// Codex just reached EMP, so it may have restarted with EMP's settings.
-pub(crate) fn codex_contacted(state: &ServerState) {
+pub(crate) fn codex_contacted(request: crate::http::request::Request<'_>, state: &ServerState) {
+    let path = request.raw_path();
+    if !(path.starts_with("/v1/models") || path.starts_with("/v1/responses"))
+        || request.session_token().is_some()
+    {
+        return;
+    }
     let watch = &state.backend.integration.watch;
     if let Ok(mut pending) = watch.pending.lock() {
         *pending = true;
@@ -332,18 +332,18 @@ pub(crate) fn watch_runtime(state: &ServerState) {
         let Ok(mut pending) = watch.pending.lock() else {
             return;
         };
-        while !*pending && !state.shutdown.load(Ordering::Acquire) {
+        while !*pending && !state.lifecycle.shutdown.load(Ordering::Acquire) {
             pending = match watch.wake.wait(pending) {
                 Ok(pending) => pending,
                 Err(_) => return,
             };
         }
         let gap = last_check.map_or(Duration::ZERO, |at| {
-            CODEX_RECHECK_GAP.saturating_sub(at.elapsed())
+            CODEX_CATALOG_RECHECK_INTERVAL.saturating_sub(at.elapsed())
         });
-        let deadline = Instant::now() + CODEX_SETTLE.max(gap);
+        let deadline = Instant::now() + CODEX_CATALOG_APPLY_DELAY.get().max(gap);
         loop {
-            if state.shutdown.load(Ordering::Acquire) {
+            if state.lifecycle.shutdown.load(Ordering::Acquire) {
                 return;
             }
             let now = Instant::now();
@@ -363,7 +363,7 @@ pub(crate) fn watch_runtime(state: &ServerState) {
         let before = state.backend.integration.runtime.snapshot()["state"].clone();
         let checked = sync_runtime(state, None, false, true).ok();
         if checked.is_some() {
-            crate::services::account_catalog::request_refresh(state, false);
+            crate::services::catalog::request_refresh(state, false);
         }
         last_check = Some(Instant::now());
         if checked.is_some_and(|result| before != result.state) {

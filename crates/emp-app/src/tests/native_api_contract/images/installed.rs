@@ -36,13 +36,7 @@ fn image_turn(edit: bool, sign_in: SignIn) {
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let (_directory, server) = image_server(&format!("http://{address}/backend-api/codex"));
-    let home = server
-        .state
-        .backend
-        .accounts
-        .native_auth_path
-        .parent()
-        .unwrap();
+    let home = server.state.backend.codex.auth_path.parent().unwrap();
     let input_path = home.join("reference.png");
     std::fs::write(&input_path, STANDARD.decode(PNG).unwrap()).unwrap();
     let claims = json!({"email":"image-fixture@example.test","exp":2100000000,
@@ -116,7 +110,7 @@ fn image_turn(edit: bool, sign_in: SignIn) {
                     Some(catalog_path.to_str().unwrap()),
                     true,
                     None,
-                    Some(&emp_integration::ImageMcpConfig {
+                    Some(&emp_codex::configuration::ImageMcpConfig {
                         command: std::env::var("EMP_TEST_EMP_BIN")
                             .expect("select the built EMP binary"),
                         key_file: server

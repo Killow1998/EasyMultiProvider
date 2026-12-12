@@ -1,3 +1,4 @@
+use emp_test_support::{Deadline, test_timeout};
 use emp_transport::{
     HttpClient, HttpClientConfig, HttpClientPolicy, HttpMethod, HttpTransportErrorKind,
     ProxyPolicy, TimeoutPolicy,
@@ -78,6 +79,10 @@ impl TestServer {
                             });
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                            )]
                             thread::sleep(Duration::from_millis(2));
                         }
                         Err(_) => break,
@@ -124,7 +129,7 @@ impl Drop for TestServer {
         self.shutdown.store(true, Ordering::Release);
         let _ = TcpStream::connect(self.address);
         if let Some(thread) = self.accept_thread.take() {
-            thread.join().expect("join test server");
+            emp_test_support::join_check(thread, "join test server");
         }
     }
 }
@@ -212,6 +217,10 @@ impl TlsTestServer {
                             thread::spawn(move || serve_tls_connection(stream, config));
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                            )]
                             thread::sleep(Duration::from_millis(2));
                         }
                         Err(_) => break,
@@ -237,7 +246,7 @@ impl Drop for TlsTestServer {
         self.shutdown.store(true, Ordering::Release);
         let _ = TcpStream::connect(self.address);
         if let Some(thread) = self.accept_thread.take() {
-            thread.join().expect("join TLS server");
+            emp_test_support::join_check(thread, "join TLS server");
         }
     }
 }
@@ -297,11 +306,8 @@ fn serve_connection(
     release_streams: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) {
-    stream
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .expect("request timeout");
     loop {
-        let Some((head, _body)) = read_request(&mut stream, &shutdown) else {
+        let Some((head, _body)) = read_request(&stream, &shutdown, || {}) else {
             return;
         };
         let text = String::from_utf8(head).expect("HTTP request is ASCII");
@@ -399,6 +405,10 @@ fn serve_connection(
             }
             let _ = stream.flush();
             while !release_streams.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "流式响应替身按固定间隔检查释放和停止标志"
+                )]
                 thread::sleep(Duration::from_millis(2));
             }
             let _ = stream.write_all(&vec![b'x'; 100_000 - 13]);
@@ -415,21 +425,35 @@ fn serve_connection(
     }
 }
 
-fn read_request(stream: &mut TcpStream, shutdown: &AtomicBool) -> Option<(Vec<u8>, Vec<u8>)> {
-    let mut received = Vec::new();
+const IDLE_POLL: Duration = Duration::from_millis(50);
+
+fn read_request(
+    stream: &TcpStream,
+    shutdown: &AtomicBool,
+    first_read: impl FnOnce(),
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let interval = test_timeout(IDLE_POLL);
+    let mut buffer = [0_u8; 4096];
+    let count = loop {
+        match Deadline::after(interval).io(stream).read(&mut buffer) {
+            Ok(0) => return None,
+            Ok(count) => break count,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                    && !shutdown.load(Ordering::Acquire) => {}
+            Err(_) => return None,
+        }
+    };
+    let mut stream = Deadline::after(test_timeout(Duration::from_secs(5))).io(stream);
+    let mut received = buffer[..count].to_vec();
+    first_read();
     let header_end = loop {
         if let Some(position) = received.windows(4).position(|part| part == b"\r\n\r\n") {
             break position + 4;
         }
-        let mut buffer = [0_u8; 4096];
         match stream.read(&mut buffer) {
             Ok(0) => return None,
             Ok(count) => received.extend_from_slice(&buffer[..count]),
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if shutdown.load(Ordering::Acquire) {
-                    return None;
-                }
-            }
             Err(_) => return None,
         }
     };
@@ -443,7 +467,6 @@ fn read_request(stream: &mut TcpStream, shutdown: &AtomicBool) -> Option<(Vec<u8
         })
         .unwrap_or(0);
     while received.len() < header_end + content_length {
-        let mut buffer = [0_u8; 4096];
         match stream.read(&mut buffer) {
             Ok(0) => return None,
             Ok(count) => received.extend_from_slice(&buffer[..count]),
@@ -453,6 +476,31 @@ fn read_request(stream: &mut TcpStream, shutdown: &AtomicBool) -> Option<(Vec<u8
     let body = received[header_end..header_end + content_length].to_vec();
     received.truncate(header_end);
     Some((received, body))
+}
+
+#[tokio::test]
+async fn request_header_can_straddle_the_idle_shutdown_poll() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_nodelay(true).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let request = tokio::task::spawn_blocking(move || {
+        read_request(&stream, &AtomicBool::new(false), || {
+            started.send(tokio::time::Instant::now()).unwrap();
+        })
+    });
+
+    client.write_all(b"POST /split HTTP/1.1\r\nCont").unwrap();
+    let consumed = ready.await.unwrap();
+    tokio::time::sleep_until(
+        consumed + test_timeout(IDLE_POLL + Duration::from_millis(10)).duration(),
+    )
+    .await;
+    client.write_all(b"ent-Length: 2\r\n\r\nOK").unwrap();
+    let (head, body) = request.await.unwrap().expect("complete split HTTP request");
+    assert_eq!(head, b"POST /split HTTP/1.1\r\nContent-Length: 2\r\n\r\n");
+    assert_eq!(body, b"OK");
 }
 
 fn headers(authorization: &str) -> BTreeMap<String, String> {
@@ -475,7 +523,7 @@ async fn complete_responses_reuse_connections_without_sharing_authorization() {
         } else {
             server.url("/complete")
         };
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(2)));
         let mut sent = 0usize;
         loop {
             let authorization = if sent.is_multiple_of(2) {
@@ -483,12 +531,16 @@ async fn complete_responses_reuse_connections_without_sharing_authorization() {
             } else {
                 "Bearer second"
             };
-            let response = client
-                .open(HttpMethod::Get, &url, headers(authorization), None, false)
-                .await
-                .expect("complete response");
-            assert_eq!(response.status(), 200);
-            assert_eq!(response.read_all().await.expect("complete body"), b"OK");
+            tokio::time::timeout(deadline.remaining(), async {
+                let response = client
+                    .open(HttpMethod::Get, &url, headers(authorization), None, false)
+                    .await
+                    .expect("complete response");
+                assert_eq!(response.status(), 200);
+                assert_eq!(response.read_all().await.expect("complete body"), b"OK");
+            })
+            .await
+            .expect("complete response before connection reuse deadline");
             sent += 1;
             let requests = server.requests();
             assert_eq!(requests.len(), sent, "a completed GET must not be replayed");
@@ -506,10 +558,11 @@ async fn complete_responses_reuse_connections_without_sharing_authorization() {
                 pair[0].connection == pair[1].connection
                     && pair[0].client_port == pair[1].client_port
             }) {
+                deadline.accept((), "reusable HTTP connection").unwrap();
                 break;
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                !deadline.is_expired(),
                 "completed responses never returned a reusable connection (proxy={through_proxy})"
             );
             // Returning a fully read body to the pool is asynchronous. Observe

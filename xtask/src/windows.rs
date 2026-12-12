@@ -1,5 +1,3 @@
-//! Windows icon/version resources: write the .rc script, compile it with the
-//! SDK's rc.exe, and verify the resources inside the built PE executable.
 use crate::Result;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -288,13 +286,13 @@ pub fn validate_executable(executable: &Path, version: &str) -> Result {
     {
         return Err("Windows package is missing icon or version resources".to_owned());
     }
-    // Type -> name -> language -> data entry.
     let mut node = types
         .iter()
         .find(|(id, _, _)| *id == Some(RT_VERSION))
         .map(|(_, directory, offset)| (*directory, *offset))
         .ok_or("Windows package has no version resource")?;
-    for _ in 0..2 {
+    const VERSION_RESOURCE_NAME_AND_LANGUAGE_LEVELS: usize = 2;
+    for _ in 0..VERSION_RESOURCE_NAME_AND_LANGUAGE_LEVELS {
         let (directory, offset) = node;
         if !directory {
             return Err("Windows version resource has an unexpected layout".to_owned());
@@ -360,7 +358,7 @@ mod tests {
 
     #[test]
     fn missing_icon_fails_before_writing_a_script() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = emp_test_support::fixture_dir().unwrap();
         let destination = directory.path().join("resources");
         assert!(
             write_resource_script(

@@ -1,11 +1,11 @@
-//! Durable usage observations, price refresh and read-only rollout scanning.
 pub(crate) mod identities;
 mod queries;
 use crate::app::ServerState;
+use crate::lifecycle::after_ready;
 use crate::util::system_now;
 use emp_codex::usage_history::UsageHistoryScanner;
 use emp_state::usage::{
-    ledger::UsageLedger,
+    ledger::{UsageError, UsageLedger},
     pricing::{PRICE_INTERVAL, PRICE_URL, PriceCatalog},
 };
 use serde_json::{Value, json};
@@ -15,13 +15,40 @@ use std::sync::{Arc, Condvar, Mutex, atomic::Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use super::management_events::{Change, ManagementEvents};
+use super::observation::diagnostics::Diagnostics;
+
+#[derive(Clone)]
+pub(crate) struct DeliveryRecorder {
+    ledger: Arc<UsageLedger>,
+    events: Arc<ManagementEvents>,
+    diagnostics: Arc<Diagnostics>,
+}
+
+impl DeliveryRecorder {
+    pub(crate) fn record(&self, request_id: &str, operation: &str, delivery: &Value) {
+        match self
+            .ledger
+            .record_call_delivery(request_id, operation, delivery)
+        {
+            Ok(()) if operation != "decisions" => self.events.publish(Change::Usage),
+            Ok(()) => {}
+            Err(_) => self.diagnostics.journal.event(
+                "error",
+                "call_delivery_save_failed",
+                &json!({"request_id":request_id}),
+            ),
+        }
+    }
+}
+
 pub(crate) struct UsageState {
     pub(crate) ledger: Arc<UsageLedger>,
     pub(crate) sessions: emp_codex::session_directory::SessionDirectory,
     pub(crate) tool_timings: emp_codex::history::tool_timing::ToolTimings,
     pub(crate) history: UsageHistoryScanner,
     progress: Mutex<ScanProgress>,
-    events: Arc<super::management_events::ManagementEvents>,
+    events: Arc<ManagementEvents>,
     scan_wake: Condvar,
     price_wake: Condvar,
 }
@@ -32,10 +59,7 @@ struct ScanProgress {
     completed: u64,
 }
 impl UsageState {
-    pub(crate) fn new(
-        root: &Path,
-        events: Arc<super::management_events::ManagementEvents>,
-    ) -> Self {
+    pub(crate) fn new(root: &Path, events: Arc<ManagementEvents>) -> Self {
         let prices = Arc::new(PriceCatalog::new(
             root.join("api_prices.json"),
             system_now(),
@@ -51,9 +75,31 @@ impl UsageState {
             price_wake: Condvar::new(),
         }
     }
+    pub(crate) fn delivery_recorder(&self, diagnostics: &Arc<Diagnostics>) -> DeliveryRecorder {
+        DeliveryRecorder {
+            ledger: Arc::clone(&self.ledger),
+            events: Arc::clone(&self.events),
+            diagnostics: Arc::clone(diagnostics),
+        }
+    }
+
+    pub(super) fn record_completion(
+        &self,
+        event: &Value,
+        now: f64,
+        started: f64,
+        finished: f64,
+    ) -> Result<(), UsageError> {
+        self.ledger
+            .record_completion(event, now, started, finished)?;
+        self.events.publish(Change::Usage);
+        Ok(())
+    }
     pub(crate) fn queue_scan(&self, state: &ServerState) -> Option<u64> {
         let mut progress = self.progress.lock().expect("history refresh");
-        if self.history.stop.load(Ordering::Acquire) || state.shutdown.load(Ordering::Acquire) {
+        if self.history.stop.load(Ordering::Acquire)
+            || state.lifecycle.shutdown.load(Ordering::Acquire)
+        {
             return None;
         }
         progress.requested = progress.requested.checked_add(1)?;
@@ -91,13 +137,13 @@ impl UsageState {
             event,
             &json!({
                 "command_id":id, "files":summary["files"], "updated":summary["updated"],
-                "errors":summary["errors"], "cancelled":self.history.stop.load(Ordering::Acquire) || state.shutdown.load(Ordering::Acquire),
+                "errors":summary["errors"], "cancelled":self.history.stop.load(Ordering::Acquire) || state.lifecycle.shutdown.load(Ordering::Acquire),
             }),
         );
         self.notify_scan();
     }
     fn notify_scan(&self) {
-        self.events.publish(super::management_events::Change::Usage);
+        self.events.publish(Change::Usage);
     }
     pub(crate) fn stop(&self) {
         let _guard = self.progress.lock().expect("usage wakeup");
@@ -110,7 +156,7 @@ impl UsageState {
         let _ = self
             .scan_wake
             .wait_timeout_while(guard, Duration::from_secs(60), |progress| {
-                !state.shutdown.load(Ordering::Acquire)
+                !state.lifecycle.shutdown.load(Ordering::Acquire)
                     && !self.history.stop.load(Ordering::Acquire)
                     && progress.requested == revision
             });
@@ -121,20 +167,23 @@ impl UsageState {
             guard,
             Duration::from_secs_f64(seconds.max(0.0)),
             |_| {
-                !state.shutdown.load(Ordering::Acquire)
+                !state.lifecycle.shutdown.load(Ordering::Acquire)
                     && !self.history.stop.load(Ordering::Acquire)
             },
         );
     }
 }
 
-pub(crate) fn workers(state: &Arc<ServerState>) -> std::io::Result<Vec<JoinHandle<()>>> {
-    let history_state = Arc::clone(state);
+pub(crate) fn workers(
+    state: &Arc<ServerState>,
+    started: &mut Vec<JoinHandle<()>>,
+    start: &tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let history = std::thread::Builder::new()
         .name("emp-usage-history".into())
-        .spawn(move || {
+        .spawn(after_ready(start, Arc::clone(state), |history_state| {
             let usage = &history_state.backend.usage;
-            while !history_state.shutdown.load(Ordering::Acquire)
+            while !history_state.lifecycle.shutdown.load(Ordering::Acquire)
                 && !usage.history.stop.load(Ordering::Acquire)
             {
                 let revision = {
@@ -151,15 +200,17 @@ pub(crate) fn workers(state: &Arc<ServerState>) -> std::io::Result<Vec<JoinHandl
                     .map(|config| config.clone())
                     .unwrap_or(json!({}));
                 if usage.ledger.prices.set_aliases(&config["pricing_aliases"]) {
-                    usage.ledger.price_pending(&history_state.shutdown);
+                    usage
+                        .ledger
+                        .price_pending(&history_state.lifecycle.shutdown);
                 }
                 usage.history.scan(
                     &usage.ledger,
-                    &history_state.backend.accounts.codex_home,
+                    &history_state.backend.codex.home,
                     &config,
                     system_now(),
                 );
-                if !history_state.shutdown.load(Ordering::Acquire)
+                if !history_state.lifecycle.shutdown.load(Ordering::Acquire)
                     && !usage.history.stop.load(Ordering::Acquire)
                 {
                     usage.progress.lock().expect("history completion").completed = revision;
@@ -172,7 +223,7 @@ pub(crate) fn workers(state: &Arc<ServerState>) -> std::io::Result<Vec<JoinHandl
                 );
                 usage.wait_for_scan(&history_state, revision);
             }
-        })
+        }))
         .inspect_err(|_| {
             state.backend.diagnostics.journal.event(
                 "warning",
@@ -180,54 +231,55 @@ pub(crate) fn workers(state: &Arc<ServerState>) -> std::io::Result<Vec<JoinHandl
                 &json!({"worker":"usage_history"}),
             )
         })?;
-    let price_state = Arc::clone(state);
-    let prices = std::thread::Builder::new()
-        .name("emp-api-prices".into())
-        .spawn(move || {
-            let usage = &price_state.backend.usage;
-            if usage.ledger.prices.snapshot(system_now())["model_count"]
-                .as_u64()
-                .unwrap_or(0)
-                > 0
-            {
-                usage.ledger.price_pending(&price_state.shutdown);
+    started.push(history);
+    let refresh = after_ready(start, Arc::clone(state), |price_state| {
+        let usage = &price_state.backend.usage;
+        if usage.ledger.prices.snapshot(system_now())["model_count"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+        {
+            usage.ledger.price_pending(&price_state.lifecycle.shutdown);
+        }
+        while !price_state.lifecycle.shutdown.load(Ordering::Acquire)
+            && !usage.history.stop.load(Ordering::Acquire)
+        {
+            let snapshot = usage.ledger.prices.snapshot(system_now());
+            if snapshot["stale"] == false {
+                let delay = (snapshot["fetched_at"]
+                    .as_f64()
+                    .expect("fresh price timestamp")
+                    + PRICE_INTERVAL
+                    - system_now())
+                .clamp(0.0, 3600.0);
+                usage.wait_for_prices(&price_state, delay);
+                continue;
             }
-            while !price_state.shutdown.load(Ordering::Acquire)
-                && !usage.history.stop.load(Ordering::Acquire)
-            {
-                let snapshot = usage.ledger.prices.snapshot(system_now());
-                if snapshot["stale"] == false {
-                    let delay = (snapshot["fetched_at"]
-                        .as_f64()
-                        .expect("fresh price timestamp")
-                        + PRICE_INTERVAL
-                        - system_now())
-                    .clamp(0.0, 3600.0);
-                    usage.wait_for_prices(&price_state, delay);
-                    continue;
-                }
-                if refresh_prices(&price_state) {
-                    usage.ledger.price_pending(&price_state.shutdown);
-                } else if !price_state.shutdown.load(Ordering::Acquire) {
-                    usage.ledger.prices.refresh_failed();
-                    usage.wait_for_prices(&price_state, 3600.0);
-                }
+            if refresh_prices(&price_state) {
+                usage.ledger.price_pending(&price_state.lifecycle.shutdown);
+            } else if !price_state.lifecycle.shutdown.load(Ordering::Acquire) {
+                usage.ledger.prices.refresh_failed();
+                usage.wait_for_prices(&price_state, 3600.0);
             }
-        });
-    let prices = match prices {
-        Ok(worker) => worker,
-        Err(error) => {
+        }
+    });
+    let prices = state
+        .lifecycle
+        .test_hooks
+        .spawn_price_worker(&state.backend.diagnostics.journal, || {
+            std::thread::Builder::new()
+                .name("emp-api-prices".into())
+                .spawn(refresh)
+        })
+        .inspect_err(|_| {
             state.backend.diagnostics.journal.event(
                 "warning",
                 "worker_spawn_failed",
                 &json!({"worker":"price_refresh"}),
             );
-            state.backend.usage.stop();
-            let _ = history.join();
-            return Err(error);
-        }
-    };
-    Ok(vec![history, prices])
+        })?;
+    started.push(prices);
+    Ok(())
 }
 fn refresh_prices(state: &ServerState) -> bool {
     let started = std::time::Instant::now();

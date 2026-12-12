@@ -1,6 +1,6 @@
 //! Public explanation for a failed request using its immutable selected route.
 
-use emp_core::ResolvedRoute;
+use emp_domain::ResolvedRoute;
 use emp_router::native_http::NativeHttpError;
 use emp_transport::{
     FailureClass, normalize_error_class, public_failure_message, status_error_class,
@@ -79,7 +79,6 @@ pub(crate) fn message(
 
 pub(crate) fn annotate_native(error: &mut NativeHttpError, route: &ResolvedRoute) {
     let Some(reason) = error.body["error"]["failure_reason"].as_str() else {
-        // A local preparation or credential error has no upstream evidence.
         return;
     };
     let class = normalize_error_class(

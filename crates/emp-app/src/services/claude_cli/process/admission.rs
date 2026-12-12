@@ -21,16 +21,20 @@ pub(in crate::services::claude_cli) fn acquire(
     cancelled: &Cancellation,
     cancellation: &mut impl FnMut() -> Option<CancellationReason>,
 ) -> Result<Permit<'static>, &'static str> {
-    ADMISSION.get_or_init(Admission::default).acquire(
+    let mut stop = || {
+        cancellation()
+            .map(super::cancellation_error)
+            .or_else(|| cancelled.is_cancelled().then_some("claude_cli_interrupted"))
+    };
+    let permit = ADMISSION.get_or_init(Admission::default).acquire(
         Instant::now() + MAX_WAIT,
-        || {
-            if let Some(reason) = cancellation() {
-                return Some(super::cancellation_error(reason));
-            }
-            cancelled.is_cancelled().then_some("claude_cli_interrupted")
-        },
+        &mut stop,
         emp_transport::system_memory_status,
-    )
+    )?;
+    match stop() {
+        Some(reason) => Err(reason),
+        None => Ok(permit),
+    }
 }
 
 impl Admission {
@@ -45,9 +49,7 @@ impl Admission {
                 return Err(reason);
             }
             let available = memory();
-            // Reserve estimated memory for admitted children as well: several
-            // spawns can arrive before the OS accounts for their allocations.
-            let maximum = available.map_or(1, |status| {
+            let maximum_admitted_children = available.map_or(1, |status| {
                 status
                     .available
                     .min(status.total.unwrap_or(usize::MAX))
@@ -58,7 +60,7 @@ impl Admission {
                 .active
                 .lock()
                 .map_err(|_| "claude_cli_capacity_unavailable")?;
-            if *active < maximum {
+            if *active < maximum_admitted_children {
                 *active += 1;
                 return Ok(Permit(self));
             }
@@ -129,6 +131,10 @@ mod tests {
                         assert_eq!(status.success(), _index != 0);
                     }
                     #[cfg(not(unix))]
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "非 Unix 平台用固定等待模拟任务持有并发槽位的时间"
+                    )]
                     std::thread::sleep(Duration::from_millis(20));
                     running.fetch_sub(1, Ordering::SeqCst);
                 });

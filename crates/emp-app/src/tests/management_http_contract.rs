@@ -1,6 +1,7 @@
 //! Real server contract tests.
 mod migration_preview;
 use super::*;
+use emp_files::lock::FileLock;
 #[cfg(unix)]
 use std::sync::Mutex;
 
@@ -17,7 +18,17 @@ fn response_json(response: &str) -> Value {
 
 #[test]
 fn migration_export_and_import_cross_the_authenticated_http_boundary() {
-    let source_directory = tempfile::tempdir().unwrap();
+    migration_roundtrip(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_import_returns_success_while_catalog_projection_times_out() {
+    migration_roundtrip(true);
+}
+
+fn migration_roundtrip(projection_times_out: bool) {
+    let source_directory = emp_test_support::fixture_dir().unwrap();
     let source_root = canonical_root(&source_directory);
     let source_config = source_root.join("config.json");
     std::fs::write(&source_config, serde_json::to_vec_pretty(&json!({
@@ -57,7 +68,7 @@ fn migration_export_and_import_cross_the_authenticated_http_boundary() {
     assert!(bundle.starts_with(b"EMP-MIGRATION\x01\n"));
     source.shutdown().unwrap();
 
-    let target_directory = tempfile::tempdir().unwrap();
+    let target_directory = emp_test_support::fixture_dir().unwrap();
     let target_root = canonical_root(&target_directory);
     let target_config = target_root.join("config.json");
     std::fs::write(&target_config, b"{}").unwrap();
@@ -74,16 +85,49 @@ fn migration_export_and_import_cross_the_authenticated_http_boundary() {
         "bundle":STANDARD.encode(bundle)
     }))
     .unwrap();
-    let imported = post(
+    use emp_modules::manifest::HookPhase::ProjectCatalog;
+    let budget = test_timeout(Duration::from_secs(5));
+    #[cfg(unix)]
+    let contributor = projection_times_out.then(|| {
+        use crate::tests::native_api_contract::images::team_hooks::install_contract;
+        let (ready, paused) = std::sync::mpsc::channel();
+        let paused = Mutex::new(Some(paused));
+        let module = install_contract(
+            &target,
+            &target_root,
+            "catalog-fixture",
+            1,
+            json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
+            json!({(ProjectCatalog.method()):"host_reply"}),
+            move |event| {
+                if event["method"] == ProjectCatalog.method() {
+                    let paused = paused.lock().unwrap().take();
+                    if let Some(paused) = paused {
+                        let until =
+                            Instant::now() + ProjectCatalog.local_budget() + budget.duration();
+                        paused
+                            .recv_timeout(until.saturating_duration_since(Instant::now()))
+                            .unwrap();
+                    }
+                }
+                Ok(json!({"status":"declined"}))
+            },
+        );
+        (module, ready)
+    });
+    let imported = post_before(
         &target,
         "/api/migration/import",
         &import_body,
         &[&session_header(&target)],
+        &Deadline::starting_at(Instant::now() + ProjectCatalog.local_budget(), budget),
     );
     assert!(imported.starts_with("HTTP/1.1 200 OK\r\n"), "{imported}");
-    let config = request(&target, "/api/config", &[&session_header(&target)]);
-    assert!(config.contains("demo/model"));
-    assert!(!config.contains("\"api_key\":\"secret\""));
+    if !projection_times_out {
+        let config = request(&target, "/api/config", &[&session_header(&target)]);
+        assert!(config.contains("demo/model"));
+        assert!(!config.contains("\"api_key\":\"secret\""));
+    }
     let stored = target
         .state
         .backend
@@ -97,12 +141,49 @@ fn migration_export_and_import_cross_the_authenticated_http_boundary() {
         provider_api_key(&provider, &target.state.backend.configuration.vault),
         "secret"
     );
+    #[cfg(unix)]
+    if let Some((module, ready)) = contributor {
+        use crate::services::catalog;
+        let state = target.state.clone();
+        let path = catalog::generated_catalog_path(&state);
+        assert!(!path.exists(), "a partial catalog reached disk");
+        let committed: Value =
+            serde_json::from_slice(&std::fs::read(&target_config).unwrap()).unwrap();
+        assert_eq!(committed["models"][0]["id"], "demo/model");
+        ready.send(()).unwrap();
+        let worker_state = state.clone();
+        let worker = Observation::spawn(move |probe| {
+            let request = probe.next_request().unwrap();
+            *worker_state
+                .lifecycle
+                .test_hooks
+                .before_catalog_wait
+                .lock()
+                .unwrap() = Some(Box::new(move || request.complete(())));
+            catalog::run_refresh_worker(&worker_state);
+        });
+        let published = worker.begin(Deadline::after(budget), "catalog worker after migration");
+        let result = published.wait();
+        state.request_shutdown();
+        catalog::stop_refresh_worker(&state);
+        drop(worker);
+        result.unwrap();
+        let catalog: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(
+            catalog["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["slug"] == "Demo/model")
+        );
+        drop(module);
+    }
     target.shutdown().unwrap();
 }
 
 #[test]
 fn account_import_and_delete_keep_credentials_managed_and_private() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = canonical_root(&directory);
     let config = root.join("config.json");
     std::fs::write(&config, b"{}").unwrap();
@@ -170,7 +251,7 @@ fn account_import_and_delete_keep_credentials_managed_and_private() {
 #[test]
 fn native_search_forwards_raw_json_with_the_best_available_login() {
     let upstream = OneShotUpstream::start(json!({"data":[{"title":"result"}]}));
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = canonical_root(&directory);
     let config = root.join("config.json");
     std::fs::write(
@@ -212,7 +293,7 @@ fn native_search_forwards_raw_json_with_the_best_available_login() {
 
 #[test]
 fn integration_api_applies_and_shutdown_restores_only_owned_codex_fields() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = canonical_root(&directory);
     let config = root.join("emp-config.json");
     // An empty model picker must be rejected; this success scenario needs one
@@ -261,19 +342,18 @@ fn integration_api_applies_and_shutdown_restores_only_owned_codex_fields() {
     std::fs::create_dir_all(&locks).unwrap();
     let writer =
         std::fs::File::create(locks.join("11111111-1111-4111-8111-111111111111.lock")).unwrap();
-    writer.lock().unwrap();
+    let writer = FileLock::acquire(writer).unwrap();
     // An idle native connection must drain without requiring the user to
     // close the entire desktop application or restart the computer.
     let mut idle = std::net::TcpStream::connect(server.local_addr()).unwrap();
-    idle.set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
     use std::io::{Read, Write};
     write!(idle,"GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{}\r\nAuthorization: Bearer fixture-only\r\n\r\n",server.local_addr().port(),session_header(&server)).unwrap();
     idle.flush().unwrap();
     let mut head = Vec::new();
+    let mut handshake = Deadline::after(test_timeout(Duration::from_secs(5))).io(&idle);
     while !head.ends_with(b"\r\n\r\n") {
         let mut byte = [0];
-        idle.read_exact(&mut byte).unwrap();
+        handshake.read_exact(&mut byte).unwrap();
         head.push(byte[0]);
     }
     assert!(head.starts_with(b"HTTP/1.1 101"));
@@ -287,6 +367,7 @@ fn integration_api_applies_and_shutdown_restores_only_owned_codex_fields() {
         restored_reply.starts_with("HTTP/1.1 200 OK"),
         "{restored_reply}"
     );
+    let mut idle = Deadline::after(test_timeout(Duration::from_secs(5))).io(idle);
     let mut close_head = [0; 2];
     idle.read_exact(&mut close_head).unwrap();
     assert_eq!(close_head[0], 0x88);
@@ -305,7 +386,7 @@ fn integration_api_applies_and_shutdown_restores_only_owned_codex_fields() {
 
 #[test]
 fn quit_keeps_service_available_when_an_old_listener_lease_is_not_owned() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = canonical_root(&directory);
     let config = root.join("emp-config.json");
     std::fs::write(&config, br#"{"auto_enable_on_start":false}"#).unwrap();
@@ -512,12 +593,18 @@ fn codex_reaching_emp_reports_the_loaded_catalog_without_page_polling() {
             json!({"id":slug,"displayName":model["display_name"].as_str().unwrap_or(slug),"description":model["description"].as_str().unwrap_or("")})
         })
         .collect();
-    let _ = request(&server, "/v1/models", &[]);
+    let deadline = Deadline::after(
+        test_timeout(Duration::from_secs(3))
+            .with_product_wait(crate::services::runtime::CODEX_CATALOG_APPLY_DELAY),
+    );
+    set_sse_deadline(&mut events, &deadline);
+    let _ = request_before(&server, "/v1/models", &[], &deadline);
 
     assert_eq!(
-        read_sse_frame(&mut events),
-        "event: integration-updated\ndata: {}\n"
+        read_sse_frame(&mut events).raw(),
+        "event: integration-updated\ndata: {}\n\n"
     );
+    stop_sse_at_chunk_boundary(&mut events);
     let status = request(&server, "/api/integration", &[&session]);
     let status = response_json(&status);
     assert_eq!(status["configuration"]["persisted"], true);
@@ -660,6 +747,7 @@ fn codex_reaching_emp_reports_the_loaded_catalog_without_page_polling() {
     assert!(
         !server
             .state
+            .lifecycle
             .shutdown
             .load(std::sync::atomic::Ordering::Acquire)
     );
@@ -949,7 +1037,7 @@ fn migration_export_confirmation_is_single_use_and_session_bound() {
 
 #[test]
 fn usage_labels_survive_removed_accounts_and_resolve_across_categories() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = canonical_root(&directory);
     let config = root.join("config.json");
     std::fs::write(&config, b"{}").unwrap();
@@ -1029,7 +1117,7 @@ fn usage_labels_survive_removed_accounts_and_resolve_across_categories() {
 
 #[test]
 fn name_only_import_reuses_authenticated_account_and_language_changes_only_preference() {
-    let root_dir = tempfile::tempdir().unwrap();
+    let root_dir = emp_test_support::fixture_dir().unwrap();
     let root = canonical_root(&root_dir);
     let config = root.join("config.json");
     std::fs::write(&config, b"{}").unwrap();

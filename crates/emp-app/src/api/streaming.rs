@@ -1,247 +1,340 @@
-//! Downstream SSE delivery and cancellation.
-
 use crate::api::failure_response::pre_output_failure_response;
 use crate::api::failure_response::pre_output_router_error_response_for_route;
 use crate::api::failure_response::stream_failure_value_for_route;
 use crate::app::ServerState;
-use crate::http::response::SECURITY_HEADERS;
-use crate::http::response::json_error_response;
-use crate::http::response::status_text;
-use crate::services::disconnect::DisconnectMonitor;
+use crate::http::response::is_security_header;
+use crate::modules::CallHooks;
+use crate::server::http::{error::HttpReply, inference::ModelOutcome};
+use crate::services::context;
 use crate::services::disconnect::DisconnectRace;
+use crate::services::disconnect::UpstreamCancel;
 use crate::services::events::sse_frame;
 use crate::services::events::stream_event_activity;
 use crate::services::events::terminal_stream_event;
 use crate::services::native;
-use crate::services::observation::request::RequestObservation;
-use crate::services::providers::persist_protocol_observation;
+use crate::services::providers::save_learned_protocol;
+use crate::services::request_outcome::RequestGuard;
 use crate::util::random_hex;
-use emp_core::ResolvedRoute;
+use emp_domain::ResolvedRoute;
 use emp_router::ExternalStream;
 use emp_router::ProjectionIds;
 use emp_router::RouterError;
 use emp_router::native_http::NativeStream;
+use emp_state::{config::LearnedProtocol, observed_at_now};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::net::TcpStream;
 
 const MAX_PRE_OUTPUT_BUFFER_BYTES: usize = 1024 * 1024;
 
 const MAX_PRE_OUTPUT_BUFFER_EVENTS: usize = 256;
 
-pub(crate) fn write_stream_head(stream: &mut TcpStream) -> std::io::Result<()> {
-    write_stream_head_with_headers(stream, &BTreeMap::new())
+fn stream_headers(headers: &BTreeMap<String, String>) -> impl Iterator<Item = (&str, &str)> {
+    headers.iter().filter_map(|(name, value)| {
+        (!is_security_header(name)
+            && ![
+                "content-type",
+                "content-length",
+                "connection",
+                "cache-control",
+            ]
+            .iter()
+            .any(|header| name.eq_ignore_ascii_case(header)))
+        .then_some((name.as_str(), value.as_str()))
+    })
 }
 
-fn write_stream_head_with_headers(
-    stream: &mut TcpStream,
-    headers: &BTreeMap<String, String>,
-) -> std::io::Result<()> {
-    stream.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n",
-    )?;
-    stream.write_all(SECURITY_HEADERS)?;
-    for (name, value) in headers {
-        if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "content-type"
-                | "content-length"
-                | "connection"
-                | "cache-control"
-                | "x-frame-options"
-                | "content-security-policy"
-                | "x-content-type-options"
-        ) {
-            continue;
-        }
-        stream.write_all(name.as_bytes())?;
-        stream.write_all(b": ")?;
-        stream.write_all(value.as_bytes())?;
-        stream.write_all(b"\r\n")?;
-    }
-    stream.write_all(b"Connection: close\r\n\r\n")
-}
+mod output {
+    use super::{HttpReply, ModelOutcome, RequestGuard, UpstreamCancel, Value};
+    use crate::server::http::stream::BodyOutput;
+    use crate::services::observation::request::RequestObservation;
+    use axum::body::Bytes;
+    use std::collections::BTreeMap;
 
-pub(crate) fn write_stream_frames(
-    stream: &mut TcpStream,
-    frames: &[Vec<u8>],
-) -> std::io::Result<()> {
-    for frame in frames {
-        stream.write_all(frame)?;
-    }
-    stream.flush()
-}
-
-/// A downstream writer and its passive receipt travel together. The writer
-/// returns every original I/O result, leaving decisions to the existing relay.
-pub(crate) struct ObservedSse<'a> {
-    stream: &'a mut TcpStream,
-    observation: &'a mut RequestObservation,
-    codex: bool,
-}
-impl<'a> ObservedSse<'a> {
-    pub(crate) fn new(
-        stream: &'a mut TcpStream,
+    pub(in crate::api) struct ObservedSse<'a, 'state, R = ()> {
+        sink: &'a mut BodyOutput<'state>,
         observation: &'a mut RequestObservation,
-        incoming: &BTreeMap<String, String>,
-    ) -> Self {
-        Self {
-            stream,
-            observation,
-            codex: crate::services::events::codex_client(incoming),
+        codex: bool,
+        request: R,
+    }
+
+    pub(in crate::api) type ModelSse<'a, 'state> =
+        ObservedSse<'a, 'state, Option<RequestGuard<'state>>>;
+
+    impl<'a, 'state> ObservedSse<'a, 'state> {
+        pub(in crate::api) fn new(
+            sink: &'a mut BodyOutput<'state>,
+            observation: &'a mut RequestObservation,
+            incoming: &BTreeMap<String, String>,
+        ) -> Self {
+            Self {
+                sink,
+                observation,
+                codex: crate::services::events::codex_client(incoming),
+                request: (),
+            }
+        }
+
+        pub(in crate::api) fn with_request(
+            self,
+            request: RequestGuard<'state>,
+        ) -> ModelSse<'a, 'state> {
+            ModelSse {
+                sink: self.sink,
+                observation: self.observation,
+                codex: self.codex,
+                request: Some(request),
+            }
+        }
+
+        pub(in crate::api) fn frames(
+            &mut self,
+            frames: &[Vec<u8>],
+            last_event: &str,
+        ) -> std::io::Result<()> {
+            self.write_frames(frames, None, last_event, false)
         }
     }
-    pub(crate) fn head(&mut self) -> std::io::Result<()> {
-        self.observation
-            .written(write_stream_head(self.stream), false)
-    }
-    fn head_with_headers(&mut self, headers: &BTreeMap<String, String>) -> std::io::Result<()> {
-        self.observation
-            .written(write_stream_head_with_headers(self.stream, headers), false)
-    }
-    pub(crate) fn frames(&mut self, frames: &[Vec<u8>], last_event: &str) -> std::io::Result<()> {
-        if !matches!(last_event, "response.failed" | "error") {
-            return self
-                .observation
-                .event_type_written(last_event, write_stream_frames(self.stream, frames));
+
+    impl<'state> ModelSse<'_, 'state> {
+        pub(in crate::api) fn after_handoff(&mut self, effect: impl FnOnce() + Send + 'state) {
+            self.sink.after_handoff(effect);
         }
-        let formatted = frames
-            .iter()
-            .map(|frame| {
-                self.observation
-                    .errors()
-                    .frame(frame, false)
-                    .unwrap_or_else(|| frame.clone())
-            })
-            .collect::<Vec<_>>();
-        self.observation
-            .event_type_written(last_event, write_stream_frames(self.stream, &formatted))
-    }
-    pub(crate) fn event(&mut self, event: &Value, frames: &[Vec<u8>]) -> std::io::Result<()> {
-        if !matches!(event["type"].as_str(), Some("response.failed" | "error")) {
-            return self
-                .observation
-                .event_written(event, write_stream_frames(self.stream, frames));
+
+        pub(in crate::api) fn finish_producing(&mut self) -> std::io::Result<()> {
+            self.sink.finish_producing()
         }
-        let formatted = frames
-            .iter()
-            .map(|frame| {
-                self.observation
-                    .errors()
-                    .frame(frame, false)
-                    .unwrap_or_else(|| frame.clone())
-            })
-            .collect::<Vec<_>>();
-        self.observation
-            .event_written(event, write_stream_frames(self.stream, &formatted))
-    }
-    fn upstream_event(&mut self, event: &Value, frames: &[Vec<u8>]) -> std::io::Result<()> {
-        if !matches!(event["type"].as_str(), Some("response.failed" | "error")) {
-            return self
-                .observation
-                .upstream_event_written(event, write_stream_frames(self.stream, frames));
+
+        pub(in crate::api) fn open<'headers>(
+            &mut self,
+            headers: impl IntoIterator<Item = (&'headers str, &'headers str)>,
+        ) -> std::io::Result<()> {
+            self.sink
+                .retain_request(self.request.take().expect("model stream opens once"));
+            self.observation
+                .written(self.sink.head(200, "text/event-stream", headers), false)
         }
-        let formatted = frames
-            .iter()
-            .map(|frame| {
-                self.observation
-                    .errors()
-                    .frame(frame, true)
-                    .unwrap_or_else(|| frame.clone())
-            })
-            .collect::<Vec<_>>();
-        self.observation
-            .upstream_event_written(event, write_stream_frames(self.stream, &formatted))
+
+        pub(in crate::api) fn finish(&mut self, result: Result<(), HttpReply>) -> ModelOutcome {
+            if let Some(mut request) = self.request.take() {
+                request.finish();
+                self.sink.retain_request(request);
+                result.map_or_else(ModelOutcome::Buffered, |()| ModelOutcome::Finished)
+            } else {
+                self.sink.stream_request().finish();
+                ModelOutcome::Finished
+            }
+        }
+        pub(in crate::api) fn event(
+            &mut self,
+            event: &Value,
+            frames: &[Vec<u8>],
+        ) -> std::io::Result<()> {
+            self.write_frames(
+                frames,
+                Some(event),
+                event["type"].as_str().unwrap_or_default(),
+                false,
+            )
+        }
+
+        pub(in crate::api) fn upstream_frame(&self, event: &Value, frame: Vec<u8>) -> Vec<u8> {
+            if !self.codex
+                && crate::services::events::codex_event(event["type"].as_str().unwrap_or_default())
+            {
+                b": keepalive\n\n".to_vec()
+            } else {
+                frame
+            }
+        }
+
+        pub(in crate::api) fn upstream_event(
+            &mut self,
+            event: &Value,
+            frames: &[Vec<u8>],
+        ) -> std::io::Result<()> {
+            self.write_frames(
+                frames,
+                Some(event),
+                event["type"].as_str().unwrap_or_default(),
+                true,
+            )
+        }
+    }
+
+    impl<'state> AsMut<RequestGuard<'state>> for ModelSse<'_, 'state> {
+        fn as_mut(&mut self) -> &mut RequestGuard<'state> {
+            match &mut self.request {
+                Some(request) => request,
+                None => self.sink.stream_request(),
+            }
+        }
+    }
+
+    impl<R> ObservedSse<'_, '_, R> {
+        pub(in crate::api) fn upstream_cancel(&self) -> Option<UpstreamCancel<'static>> {
+            self.sink.upstream_cancel()
+        }
+
+        fn write_frames(
+            &mut self,
+            frames: &[Vec<u8>],
+            event: Option<&Value>,
+            event_type: &str,
+            upstream: bool,
+        ) -> std::io::Result<()> {
+            self.sink.flush_frame()?;
+            let diagnostics = self.observation.frame_event(event, event_type, upstream);
+            let format_error = matches!(event_type, "response.failed" | "error");
+            let bytes = |frame: &[u8]| {
+                format_error
+                    .then(|| self.observation.errors().frame(frame, upstream))
+                    .flatten()
+                    .map_or_else(|| Bytes::copy_from_slice(frame), Bytes::from)
+            };
+            if let Some((last, preceding)) = frames.split_last() {
+                for frame in preceding {
+                    self.sink.write_frame(bytes(frame), None)?;
+                }
+                self.sink.write_frame(bytes(last), Some(diagnostics))
+            } else {
+                diagnostics.flushed();
+                Ok(())
+            }
+        }
     }
 }
 
-pub(crate) fn serve_external_stream(
-    downstream: ObservedSse<'_>,
-    state: &ServerState,
+pub(super) use output::{ModelSse, ObservedSse};
+
+pub(super) fn serve_external_stream<'a>(
+    downstream: ObservedSse<'_, 'a>,
+    state: &'a ServerState,
     route: &ResolvedRoute,
     body: &Value,
-    incoming: &BTreeMap<String, String>,
+    (incoming, hooks): (&BTreeMap<String, String>, &CallHooks),
     ids: &ProjectionIds,
-) -> Result<(), Vec<u8>> {
-    let mut monitor = DisconnectMonitor::start(downstream.stream).ok();
-    let (upstream, candidate, usage) = match crate::services::external::open_stream(
-        state,
-        route,
-        body,
-        incoming,
-        ids,
-        monitor.as_mut(),
-    ) {
-        Ok(opened) => opened,
-        Err(crate::services::external::ExternalRequestError::Disconnected) => return Ok(()),
-        Err(error) => return Err(crate::api::failure_response::external_open_error(error)),
-    };
-    let completed = relay_external_stream(
-        downstream, state, &candidate, body, usage, upstream, monitor,
-    )?;
-    if completed {
-        persist_protocol_observation(state, &candidate);
+) -> ModelOutcome {
+    let mut monitor = downstream.upstream_cancel();
+    let started = std::time::Instant::now();
+    let mut usage = RequestGuard::prepared(state, route, body, incoming, "responses", hooks)
+        .started_at(started);
+    let (upstream, candidate) =
+        match state
+            .backend
+            .transport
+            .runtime
+            .block_on(crate::services::external::open_stream(
+                state,
+                route,
+                body,
+                incoming,
+                ids,
+                monitor.as_mut(),
+                &mut usage,
+            )) {
+            Ok(opened) => opened,
+            Err(error) => {
+                return crate::api::failure_response::external_open_error(error)
+                    .map_or(ModelOutcome::Finished, Into::into);
+            }
+        };
+    let mut downstream = downstream.with_request(usage);
+    let mut learned = None;
+    let result = relay_stream(
+        &mut downstream,
+        RelayContext {
+            state,
+            route: &candidate,
+            response_headers: BTreeMap::new(),
+        },
+        ExternalRelay { upstream },
+        monitor,
+        |usage, event| {
+            if event["type"] == "response.completed" {
+                learned = LearnedProtocol::from_route(route, candidate.protocol, observed_at_now());
+            }
+            usage.observe(event);
+            context::record_event(state, &candidate, body, event);
+        },
+    );
+    if learned.is_some() {
+        downstream.after_handoff(move || save_learned_protocol(state, learned));
     }
-    Ok(())
+    result
 }
 
-pub(crate) fn serve_native_stream(
-    downstream: ObservedSse<'_>,
-    state: &ServerState,
+pub(super) fn serve_native_stream<'a>(
+    downstream: ObservedSse<'_, 'a>,
+    state: &'a ServerState,
     route: &ResolvedRoute,
     config: &Value,
     body: &Value,
-    incoming: &BTreeMap<String, String>,
+    (incoming, hooks): (&BTreeMap<String, String>, &CallHooks),
     ids: &ProjectionIds,
-) -> Result<(), Vec<u8>> {
-    let monitor = DisconnectMonitor::start(downstream.stream).ok();
-    let (upstream, monitor) = match monitor {
-        Some(mut monitor) => match native::open_stream_cancellable(
+) -> ModelOutcome {
+    let mut monitor = downstream.upstream_cancel();
+    let mut usage = RequestGuard::prepared(state, route, body, incoming, "responses", hooks);
+    let upstream = match state
+        .backend
+        .transport
+        .runtime
+        .block_on(native::open_stream(
             state,
             route,
             config,
             body,
             incoming,
             ids,
-            &mut monitor,
-        )
-        .map_err(crate::api::native_response::error_response)?
-        {
-            native::CancellableNativeStreamOpen::Opened(upstream) => (*upstream, Some(monitor)),
-            native::CancellableNativeStreamOpen::Disconnected => return Ok(()),
-        },
-        None => (
-            native::open_stream_result(state, route, config, body, incoming, ids, None)
-                .map_err(crate::api::native_response::error_response)?,
-            None,
-        ),
+            monitor.as_mut(),
+            &mut usage,
+        )) {
+        Ok(Some(upstream)) => upstream,
+        Ok(None) => {
+            usage.disconnected_before_delivery();
+            return ModelOutcome::Finished;
+        }
+        Err(error) => return crate::api::native_response::error_reply(error).into(),
     };
-    let (upstream, usage) = upstream;
-    relay_native_stream(downstream, state, route, body, usage, upstream, monitor).map(|_| ())
+    let response_headers = upstream.headers.clone();
+    relay_stream(
+        &mut downstream.with_request(usage),
+        RelayContext {
+            state,
+            route,
+            response_headers,
+        },
+        NativeRelay { upstream },
+        monitor,
+        |usage, event| {
+            usage.observe(event);
+            if let Some(success) = context::outcome(event)
+                && let Some(payload) = context::native_payload(
+                    state,
+                    route,
+                    body,
+                    native::plaintext_collaboration(config),
+                )
+            {
+                context::record_payload(state, route, &payload, success);
+            }
+        },
+    )
 }
 
-/// Native and external streams share delivery, cancellation and failure handling.
 enum RelayEvent {
-    /// End of stream without a terminal event.
     Incomplete,
-    /// Downstream peer vanished mid-relay.
     Disconnected,
-    /// Upstream failure before or after output flowed.
     Failure(RouterError),
-    /// An SSE frame could not be produced for an event.
     SerializationFailure,
-    /// A decodable upstream event with its wire frame.
     Event { frame: Vec<u8>, body: Value },
 }
 
-/// Decode the next upstream event for one relay turn.
 trait RelaySource {
     fn observation(&self) -> &emp_router::model_observation::ModelObservation;
     fn next(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        monitor: Option<&mut DisconnectMonitor>,
+        monitor: Option<&mut UpstreamCancel<'_>>,
     ) -> RelayEvent;
 }
 
@@ -256,9 +349,9 @@ impl RelaySource for NativeRelay {
     fn next(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        monitor: Option<&mut DisconnectMonitor>,
+        monitor: Option<&mut UpstreamCancel<'_>>,
     ) -> RelayEvent {
-        match crate::services::disconnect::raced(runtime, monitor, self.upstream.next_event()) {
+        match UpstreamCancel::raced(runtime, monitor, self.upstream.next_event()) {
             DisconnectRace::Disconnected => RelayEvent::Disconnected,
             DisconnectRace::Ready(Ok(Some(event))) => RelayEvent::Event {
                 frame: event.frame,
@@ -281,9 +374,9 @@ impl RelaySource for ExternalRelay {
     fn next(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        monitor: Option<&mut DisconnectMonitor>,
+        monitor: Option<&mut UpstreamCancel<'_>>,
     ) -> RelayEvent {
-        match crate::services::disconnect::raced(runtime, monitor, self.upstream.next_event()) {
+        match UpstreamCancel::raced(runtime, monitor, self.upstream.next_event()) {
             DisconnectRace::Disconnected => RelayEvent::Disconnected,
             DisconnectRace::Ready(Ok(Some(event))) => match sse_frame(&event.event, &event.body) {
                 Ok(frame) => RelayEvent::Event {
@@ -298,109 +391,90 @@ impl RelaySource for ExternalRelay {
     }
 }
 
-/// Shared relay inputs that do not change per upstream flavor.
 struct RelayContext<'a> {
-    downstream: ObservedSse<'a>,
     state: &'a ServerState,
     route: &'a ResolvedRoute,
-    body: &'a Value,
-    response_headers: &'a BTreeMap<String, String>,
-    usage: crate::services::request_outcome::RequestOutcome<'a>,
+    response_headers: BTreeMap<String, String>,
 }
 
 fn relay_stream(
+    downstream: &mut ModelSse<'_, '_>,
     context: RelayContext<'_>,
     mut source: impl RelaySource,
-    monitor: Option<DisconnectMonitor>,
-) -> Result<bool, Vec<u8>> {
+    monitor: Option<UpstreamCancel<'static>>,
+    mut observe: impl FnMut(&mut RequestGuard<'_>, &Value),
+) -> ModelOutcome {
     let RelayContext {
-        mut downstream,
         state,
         route,
-        body,
         response_headers,
-        mut usage,
     } = context;
-    let mut monitor = monitor.or_else(|| DisconnectMonitor::start(downstream.stream).ok());
+    let mut monitor = monitor.or_else(|| downstream.upstream_cancel());
     let runtime = &state.backend.transport.runtime;
     let mut pending = Vec::<Vec<u8>>::new();
     let mut pending_bytes = 0_usize;
     let mut started = false;
-    loop {
+    let result = loop {
         let event = source.next(runtime, monitor.as_mut());
-        usage.upstream_observation(source.observation());
-        let terminal =
-            matches!(&event, RelayEvent::Event { body, .. } if terminal_stream_event(body));
-        let completed = terminal
-            && match &event {
-                RelayEvent::Event { body, .. } => {
-                    body.get("type").and_then(Value::as_str) == Some("response.completed")
-                }
-                _ => false,
-            };
+        downstream
+            .as_mut()
+            .upstream_observation(source.observation());
         match event {
             RelayEvent::Disconnected => {
-                usage.disconnected();
-                return Ok(false);
+                downstream.as_mut().disconnected();
+                if started {
+                    let _ = downstream.finish_producing();
+                }
+                break Ok(());
             }
             RelayEvent::Incomplete => {
-                usage.status(502, "stream_incomplete");
-                return Ok(false);
+                downstream.as_mut().status(502, "stream_incomplete");
+                if started {
+                    let _ = downstream.finish_producing();
+                }
+                break Ok(());
             }
             RelayEvent::Failure(error) => {
-                usage.router_error(&error);
+                downstream.as_mut().router_error(&error);
                 if !started {
-                    return Err(pre_output_router_error_response_for_route(&error, route));
+                    break Err(pre_output_router_error_response_for_route(&error, route));
                 }
                 let response_id = match random_hex(16) {
                     Ok(value) => format!("resp_{value}"),
-                    Err(_) => return Ok(false),
+                    Err(_) => break Ok(()),
                 };
                 let failure = stream_failure_value_for_route(&error, &response_id, route, true);
                 if let Ok(frame) = sse_frame("response.failed", &failure) {
                     let _ = downstream.event(&failure, &[frame]);
                 }
-                return Ok(false);
+                break Ok(());
             }
             RelayEvent::SerializationFailure => {
-                usage.status(500, "stream_error");
-                return Err(json_error_response(
-                    500,
-                    status_text(500),
-                    "internal server error",
-                    None,
-                    &[],
-                ));
+                downstream.as_mut().status(500, "stream_error");
+                break Err(HttpReply::error(500, "internal server error", None));
             }
             RelayEvent::Event {
                 frame,
                 body: event_body,
             } => {
-                usage.observe(&event_body);
-                crate::services::context::record_event(state, route, body, &event_body);
-                let frame = if !downstream.codex
-                    && crate::services::events::codex_event(
-                        event_body["type"].as_str().unwrap_or_default(),
-                    ) {
-                    b": keepalive\n\n".to_vec()
-                } else {
-                    frame
-                };
+                observe(downstream.as_mut(), &event_body);
+                let terminal = terminal_stream_event(&event_body);
+                let frame = downstream.upstream_frame(&event_body, frame);
                 let failed = matches!(
                     event_body.get("type").and_then(Value::as_str),
                     Some("response.failed" | "error")
                 );
                 if started {
                     if downstream.upstream_event(&event_body, &[frame]).is_err() {
-                        return Ok(false);
+                        break Ok(());
                     }
                     if terminal {
-                        return Ok(completed);
+                        break Ok(());
                     }
                     continue;
                 }
                 if failed && let Some(response) = pre_output_failure_response(&event_body, route) {
-                    return Err(response);
+                    break Err(response);
                 }
                 let (output_emitted, tool_activity) = stream_event_activity(&event_body);
                 pending_bytes = pending_bytes.saturating_add(frame.len());
@@ -408,99 +482,51 @@ fn relay_stream(
                 if pending.len() > MAX_PRE_OUTPUT_BUFFER_EVENTS
                     || pending_bytes > MAX_PRE_OUTPUT_BUFFER_BYTES
                 {
-                    return Err(json_error_response(
+                    break Err(HttpReply::error(
                         502,
-                        status_text(502),
                         "EMP could not parse the upstream response stream.",
                         Some("pre_output_buffer_limit"),
-                        &[],
                     ));
                 }
                 if output_emitted || tool_activity || terminal {
-                    let head_ok = if response_headers.is_empty() {
-                        downstream.head().is_ok()
-                    } else {
-                        downstream.head_with_headers(response_headers).is_ok()
-                    };
-                    if !head_ok || downstream.upstream_event(&event_body, &pending).is_err() {
-                        return Ok(false);
+                    if downstream.open(stream_headers(&response_headers)).is_err()
+                        || downstream.upstream_event(&event_body, &pending).is_err()
+                    {
+                        break Ok(());
                     }
                     started = true;
                     pending.clear();
                     if terminal {
-                        return Ok(completed);
+                        break Ok(());
                     }
                 }
             }
         }
-    }
+    };
+    downstream.finish(result)
 }
 
-fn relay_native_stream(
-    downstream: ObservedSse<'_>,
-    state: &ServerState,
-    route: &ResolvedRoute,
-    body: &Value,
-    usage: crate::services::request_outcome::RequestOutcome<'_>,
-    upstream: NativeStream,
-    monitor: Option<DisconnectMonitor>,
-) -> Result<bool, Vec<u8>> {
-    let response_headers = upstream.headers.clone();
-    relay_stream(
-        RelayContext {
-            downstream,
-            state,
-            route,
-            body,
-            response_headers: &response_headers,
-            usage,
-        },
-        NativeRelay { upstream },
-        monitor,
-    )
-}
-
-fn relay_external_stream(
-    downstream: ObservedSse<'_>,
-    state: &ServerState,
-    route: &ResolvedRoute,
-    body: &Value,
-    usage: crate::services::request_outcome::RequestOutcome<'_>,
-    upstream: ExternalStream,
-    monitor: Option<DisconnectMonitor>,
-) -> Result<bool, Vec<u8>> {
-    relay_stream(
-        RelayContext {
-            downstream,
-            state,
-            route,
-            body,
-            response_headers: &BTreeMap::new(),
-            usage,
-        },
-        ExternalRelay { upstream },
-        monitor,
-    )
-}
-
-pub(crate) fn serve_generated_response(
-    mut downstream: ObservedSse<'_>,
+pub(super) fn serve_generated_response(
+    mut downstream: ModelSse<'_, '_>,
     response_value: Value,
     ids: &ProjectionIds,
-) -> Result<(), Vec<u8>> {
-    let events = emp_router::response_json_stream_events(response_value, ids, false)
-        .map_err(crate::api::failure_response::router_error_response)?;
-    if downstream.head().is_err() {
-        return Ok(());
-    }
-    for event in events {
-        let kind = event["type"].as_str().unwrap_or("message");
-        let Ok(frame) = sse_frame(kind, &event) else {
-            return Ok(());
-        };
-        if downstream.event(&event, &[frame]).is_err() {
-            return Ok(());
+) -> ModelOutcome {
+    let events = match emp_router::response_json_stream_events(response_value, ids, false) {
+        Ok(events) => events,
+        Err(error) => {
+            return downstream.finish(Err(crate::api::failure_response::router_error_reply(error)));
+        }
+    };
+    if downstream.open(std::iter::empty()).is_ok() {
+        for event in events {
+            let kind = event["type"].as_str().unwrap_or("message");
+            let Ok(frame) = sse_frame(kind, &event) else {
+                break;
+            };
+            if downstream.event(&event, &[frame]).is_err() {
+                break;
+            }
         }
     }
-    Ok(())
+    downstream.finish(Ok(()))
 }

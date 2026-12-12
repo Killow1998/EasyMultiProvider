@@ -2,21 +2,75 @@
 use super::*;
 
 pub(super) fn accept_fixture_connection(listener: &TcpListener) -> Option<TcpStream> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
                 stream
+                    .set_nonblocking(true)
+                    .expect("nonblocking accepted native stream");
+                stream
                     .set_nonblocking(false)
-                    .expect("blocking fixture stream");
-                return Some(stream);
+                    .expect("blocking accepted native stream");
+                return deadline
+                    .accept(stream, "accept native fixture connection")
+                    .ok();
             }
             Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                if error.kind() == std::io::ErrorKind::WouldBlock && !deadline.is_expired() =>
             {
-                thread::sleep(Duration::from_millis(5));
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                )]
+                thread::sleep(Duration::from_millis(10));
             }
             Err(_) => return None,
+        }
+    }
+}
+
+fn upstream_websocket_poll(
+    ws: &mut WebSocketConnection<'_, emp_test_support::DeadlineIo<&TcpStream>>,
+    deadline: &Deadline,
+) -> Result<emp_test_support::websocket::WebSocketPoll<String>, emp_transport::WebSocketError> {
+    ws.get_mut().set_deadline(deadline);
+    loop {
+        deadline.accept((), "upstream WebSocket frame").unwrap();
+        let event = ws.poll_text()?;
+        if !matches!(event, emp_test_support::websocket::WebSocketPoll::Pending) {
+            return Ok(deadline.accept(event, "upstream WebSocket frame").unwrap());
+        }
+    }
+}
+
+pub(super) fn upstream_websocket_request(
+    ws: &mut WebSocketConnection<'_, emp_test_support::DeadlineIo<&TcpStream>>,
+    deadline: &Deadline,
+) -> Value {
+    match upstream_websocket_poll(ws, deadline).unwrap() {
+        emp_test_support::websocket::WebSocketPoll::Text(text) => {
+            let value = serde_json::from_str(&text).unwrap();
+            deadline
+                .accept(value, "upstream WebSocket request")
+                .unwrap()
+        }
+        other => panic!("unexpected upstream frame: {other:?}"),
+    }
+}
+
+pub(super) fn receive_upstream_websocket_text(
+    ws: &mut WebSocketConnection<'_, emp_test_support::DeadlineIo<&TcpStream>>,
+    deadline: &Deadline,
+) -> Result<Option<String>, emp_transport::WebSocketError> {
+    loop {
+        match upstream_websocket_poll(ws, deadline)? {
+            emp_test_support::websocket::WebSocketPoll::Text(text) => return Ok(Some(text)),
+            emp_test_support::websocket::WebSocketPoll::Ping(payload) => ws.send_pong(&payload)?,
+            emp_test_support::websocket::WebSocketPoll::Closed { .. } => return Ok(None),
+            emp_test_support::websocket::WebSocketPoll::Pending => {
+                unreachable!("poll waits for a frame")
+            }
         }
     }
 }
@@ -33,10 +87,7 @@ pub(super) fn receive_native_request(stream: &mut TcpStream) -> ObservedNativeRe
     finish_native_request(stream, raw)
 }
 
-pub(super) fn finish_native_request(
-    stream: &mut TcpStream,
-    raw: RequestHead,
-) -> ObservedNativeRequest {
+pub(super) fn finish_native_request(stream: &TcpStream, raw: RequestHead) -> ObservedNativeRequest {
     let request = parse_request(&raw.head).expect("native HTTP request");
     let headers = request
         .headers
@@ -48,6 +99,7 @@ pub(super) fn finish_native_request(
     let length = headers["content-length"]
         .parse::<usize>()
         .expect("native Content-Length");
+    let mut stream = Deadline::after(crate::server::raw_tcp::wire_timeout()).io(stream);
     let mut encoded = raw.body_prefix;
     while encoded.len() < length {
         let mut chunk = [0u8; 4096];
@@ -161,13 +213,13 @@ impl NativeUpstream {
 impl Drop for NativeUpstream {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
-            worker.join().expect("join native upstream");
+            emp_test_support::join_check(worker, "join native upstream");
         }
     }
 }
 
 pub(super) fn forward_server(base_url: &str) -> (TempDir, ServerHandle) {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = canonical_root(&directory);
     let config = root.join("config.json");
     let native = root.join("codex/auth.json");
@@ -185,7 +237,7 @@ pub(super) fn forward_server(base_url: &str) -> (TempDir, ServerHandle) {
 }
 
 pub(super) fn native_alias_server(base_url: &str) -> (TempDir, ServerHandle) {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = canonical_root(&directory);
     let config = root.join("config.json");
     let native = root.join("codex/auth.json");
@@ -210,6 +262,14 @@ pub(super) fn response_parts(wire: &str) -> (&str, &[u8]) {
     (head, body.as_bytes())
 }
 
+pub(super) fn response_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .find(|(field, _)| field.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+}
+
 pub(super) fn masked_websocket_text(value: &Value) -> Vec<u8> {
     let payload = serde_json::to_vec(value).unwrap();
     let mask = [1u8, 2, 3, 4];
@@ -230,34 +290,44 @@ pub(super) fn masked_websocket_text(value: &Value) -> Vec<u8> {
     frame
 }
 
-pub(super) fn send_masked_websocket_text(stream: &mut TcpStream, value: &Value) {
+pub(super) fn send_masked_websocket_text(stream: &mut impl Write, value: &Value) {
     stream.write_all(&masked_websocket_text(value)).unwrap();
     stream.flush().unwrap();
 }
 
-pub(super) fn receive_websocket_json(stream: &mut TcpStream) -> Value {
+#[track_caller]
+pub(super) fn receive_websocket_json(stream: &mut impl Read) -> Value {
     let mut header = [0u8; 2];
-    stream.read_exact(&mut header).unwrap();
+    stream
+        .read_exact(&mut header)
+        .expect("read downstream WebSocket frame header");
     assert_eq!(header[0] & 0x0f, 1);
     assert_eq!(header[1] & 0x80, 0);
     let mut length = usize::from(header[1] & 0x7f);
     if length == 126 {
         let mut raw = [0u8; 2];
-        stream.read_exact(&mut raw).unwrap();
+        stream
+            .read_exact(&mut raw)
+            .expect("read downstream WebSocket frame length");
         length = usize::from(u16::from_be_bytes(raw));
     } else if length == 127 {
         let mut raw = [0u8; 8];
-        stream.read_exact(&mut raw).unwrap();
+        stream
+            .read_exact(&mut raw)
+            .expect("read downstream WebSocket frame length");
         length = usize::try_from(u64::from_be_bytes(raw)).unwrap();
     }
     let mut payload = vec![0u8; length];
-    stream.read_exact(&mut payload).unwrap();
+    stream
+        .read_exact(&mut payload)
+        .expect("read downstream WebSocket frame payload");
     serde_json::from_slice(&payload).unwrap()
 }
 
 pub(super) struct NativeSseUpstream {
     address: SocketAddr,
     observed: mpsc::Receiver<ObservedNativeRequest>,
+    stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -266,8 +336,14 @@ impl NativeSseUpstream {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind native SSE");
         let address = listener.local_addr().unwrap();
         let (sender, observed) = mpsc::sync_channel(1);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stopped = stopping.clone();
         let worker = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept native SSE");
+            let accept = || {
+                let (stream, _) = listener.accept().expect("accept native SSE");
+                (!stopped.load(Ordering::Acquire)).then_some(stream)
+            };
+            let Some(mut stream) = accept() else { return };
             let raw = read_request_head(&mut stream).unwrap();
             let request = parse_request(&raw.head).unwrap();
             let observed = if request
@@ -277,12 +353,12 @@ impl NativeSseUpstream {
                 stream.write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                 stream.flush().unwrap();
                 drop(stream);
-                let (mut stream2, _) = listener.accept().expect("accept HTTP fallback");
+                let Some(mut stream2) = accept() else { return };
                 let observed = receive_native_request(&mut stream2);
                 stream = stream2;
                 observed
             } else {
-                finish_native_request(&mut stream, raw)
+                finish_native_request(&stream, raw)
             };
             sender.send(observed).unwrap();
             if ordinary_json {
@@ -309,6 +385,7 @@ impl NativeSseUpstream {
         Self {
             address,
             observed,
+            stopping,
             worker: Some(worker),
         }
     }
@@ -322,7 +399,9 @@ impl NativeSseUpstream {
 impl Drop for NativeSseUpstream {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
-            worker.join().unwrap();
+            self.stopping.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.address);
+            emp_test_support::join_check(worker, "join upstream");
         }
     }
 }

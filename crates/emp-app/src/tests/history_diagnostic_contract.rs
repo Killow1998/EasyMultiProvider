@@ -2,9 +2,10 @@
 use super::request_observation_contract::finished;
 use super::*;
 
-fn next_response(socket: &mut emp_transport::ClientWebSocket) -> Value {
+fn next_response(socket: &mut emp_test_support::websocket::ClientWebSocket) -> Value {
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(300)));
     loop {
-        let event = socket.receive_json().unwrap().unwrap();
+        let event = websocket_event_before(socket, &deadline);
         if event["type"] != "codex.response.metadata" {
             return event;
         }
@@ -51,7 +52,7 @@ fn history_failures_match_across_http_compact_sse_and_websocket() {
         "x-emp-session".into(),
         session.trim_start_matches("X-EMP-Session: ").into(),
     )]);
-    let mut socket = emp_transport::ClientWebSocket::connect(
+    let mut socket = emp_test_support::websocket::ClientWebSocket::connect(
         &format!("ws://{}/v1/responses", server.local_addr()),
         &headers,
         Duration::from_secs(3),
@@ -77,17 +78,28 @@ fn history_failures_match_across_http_compact_sse_and_websocket() {
         ),
     ] {
         body["model"] = json!("demo/model");
-        for path in ["/v1/responses", "/v1/responses/compact"] {
-            let reply = post(
+        let mut streamed = body.clone();
+        streamed["stream"] = json!(true);
+        for (path, stream) in [
+            ("/v1/responses", false),
+            ("/v1/responses/compact", false),
+            ("/v1/responses/compact", true),
+        ] {
+            let send = if stream { post_stream } else { post };
+            let request = if stream { &streamed } else { &body };
+            let reply = send(
                 &server,
                 path,
-                &serde_json::to_vec(&body).unwrap(),
+                &serde_json::to_vec(request).unwrap(),
                 &[&session],
             );
             assert!(reply.starts_with("HTTP/1.1 409"), "{reply}");
             let response: Value =
                 serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
             assert_eq!(response["error"]["code"], "history_reconstruction_failed");
+            assert_eq!(response["error"]["origin"], "emp");
+            assert_eq!(response.as_object().unwrap().len(), 1);
+            assert!(response["error"].get("type").is_none(), "{response}");
             count += 1;
             assert_failure(
                 &finished(root.path(), count),
@@ -96,22 +108,23 @@ fn history_failures_match_across_http_compact_sse_and_websocket() {
                 reason,
             );
         }
-        body["stream"] = json!(true);
         let reply = post_stream(
             &server,
             "/v1/responses",
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&streamed).unwrap(),
             &[&session],
         );
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-        assert!(reply.contains("event: response.failed"), "{reply}");
-        let failed: Value = serde_json::from_str(
-            reply
-                .lines()
-                .find_map(|line| line.strip_prefix("data: "))
-                .unwrap(),
-        )
-        .unwrap();
+        let deadline = Deadline::after(response_timeout());
+        let (_, mut reader) = read_sse_head(Cursor::new(&reply), &deadline);
+        let frame = sse::first_business_frame(&mut reader)
+            .expect("read history failure SSE stream")
+            .expect("history failure SSE frame");
+        stop_sse_at_chunk_boundary(&mut reader);
+        let frame = deadline.accept(frame, "history failure SSE frame").unwrap();
+        assert_eq!(frame.event(), Some("response.failed"), "{frame:?}");
+        let data = frame.data().expect("response.failed SSE data");
+        let failed: Value = serde_json::from_str(&data).expect("response.failed SSE JSON");
         assert_eq!(failed["response"]["error"]["code"], "invalid_prompt");
         count += 1;
         assert_failure(
@@ -121,8 +134,8 @@ fn history_failures_match_across_http_compact_sse_and_websocket() {
             reason,
         );
 
-        body["type"] = json!("response.create");
-        socket.send_json(&body).unwrap();
+        streamed["type"] = json!("response.create");
+        socket.send_json(&streamed).unwrap();
         let failed = next_response(&mut socket);
         assert_eq!(failed["type"], "response.failed");
         assert_eq!(failed["response"]["error"]["code"], "invalid_prompt");
@@ -164,9 +177,15 @@ fn history_failures_match_across_http_compact_sse_and_websocket() {
 
 #[test]
 fn missing_summary_output_is_distinct_from_history_lookup_and_does_not_retry() {
+    for stream in [false, true] {
+        assert_missing_summary_output(stream);
+    }
+}
+
+fn assert_missing_summary_output(stream: bool) {
     let upstream = OneShotUpstream::start(json!({"id":"fixture", "choices":[{"index":0,
         "message":{"role":"assistant","content":""}, "finish_reason":"stop"}]}));
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = canonical_root(&directory);
     let config = root.join("config.json");
     std::fs::write(&config, json!({
@@ -186,17 +205,34 @@ fn missing_summary_output_is_distinct_from_history_lookup_and_does_not_retry() {
     .unwrap();
     let mut input = vec![json!({"role":"user", "content":"x".repeat(500)}); 4];
     input.push(json!({"role":"user", "content":"private-active-request"}));
-    let body = json!({"model":"short/model", "max_output_tokens":64, "input":input});
-    let response = post(
-        &server,
-        "/v1/responses",
-        &serde_json::to_vec(&body).unwrap(),
-        &[&session_header(&server)],
-    );
-    assert!(response.starts_with("HTTP/1.1 409"), "{response}");
-    let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert_eq!(body["error"]["reason"], "summary_output_missing");
-    assert_eq!(body["error"]["category"], "destination_compaction");
+    let mut body = json!({"model":"short/model", "max_output_tokens":64, "input":input});
+    if stream {
+        body["stream"] = json!(true);
+    }
+    let body = serde_json::to_vec(&body).unwrap();
+    let session = session_header(&server);
+    if stream {
+        let deadline = Deadline::after(response_timeout());
+        let stream = open_post_stream(&server, "/v1/responses", &body, &[&session]);
+        let (head, mut reader) = read_sse_head(BufReader::new(deadline.io(stream)), &deadline);
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        let frame = read_sse_frame(&mut reader);
+        assert!(
+            frame.raw().starts_with("event: response.failed\ndata: "),
+            "{frame:?}"
+        );
+        assert_eq!(frame.event(), Some("response.failed"), "{frame:?}");
+        let data = frame.data().expect("response.failed SSE data");
+        let failed: Value = serde_json::from_str(&data).expect("response.failed SSE JSON");
+        assert_eq!(failed["type"], "response.failed");
+        stop_sse_at_chunk_boundary(&mut reader);
+    } else {
+        let response = post(&server, "/v1/responses", &body, &[&session]);
+        assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+        let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["error"]["reason"], "summary_output_missing");
+        assert_eq!(body["error"]["category"], "destination_compaction");
+    }
     let (_, _, sent) = upstream.observed();
     assert!(!sent.to_string().contains("private-active-request"));
     let records = finished(directory.path(), 1);

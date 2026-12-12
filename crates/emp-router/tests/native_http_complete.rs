@@ -2,7 +2,7 @@
 //! Responses endpoint, credential refresh on 401, reasoning-effort fallback,
 //! context-length and rate-limit surfacing, and the single network retry.
 
-use emp_core::{Dialect, Protocol, ResolvedRoute, RouteSource};
+use emp_domain::{Dialect, Protocol, ResolvedRoute, RouteSource};
 use emp_router::native_http::{NativeHttpError, NativeRouter};
 use emp_router::native_request::{NativeAuth, request_headers};
 use emp_transport::{HttpClient, HttpClientPolicy, decode_content};
@@ -56,6 +56,10 @@ impl NativeUpstream {
                             thread::spawn(move || serve(stream, requests, attempts));
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                            )]
                             thread::sleep(Duration::from_millis(2));
                         }
                         Err(_) => break,
@@ -85,15 +89,15 @@ impl Drop for NativeUpstream {
         self.stop.store(true, Ordering::Release);
         let _ = TcpStream::connect(self.address);
         if let Some(worker) = self.worker.take() {
-            worker.join().expect("join upstream");
+            emp_test_support::join_check(worker, "join upstream");
         }
     }
 }
 
-fn receive(mut stream: &TcpStream) -> RecordedRequest {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("request timeout");
+fn receive(stream: &TcpStream) -> RecordedRequest {
+    let mut stream =
+        emp_test_support::Deadline::after(emp_test_support::test_timeout(Duration::from_secs(5)))
+            .io(stream);
     let mut wire = Vec::new();
     let header_end = loop {
         if let Some(position) = wire.windows(4).position(|window| window == b"\r\n\r\n") {
@@ -289,7 +293,16 @@ async fn run(
     extra: Option<serde_json::Map<String, Value>>,
 ) -> (Value, u64) {
     let client = HttpClient::new(HttpClientPolicy::default()).unwrap();
-    let router = NativeRouter::new(&client);
+    let refreshes = std::sync::atomic::AtomicU64::new(0);
+    let refresh = |_| {
+        refreshes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(std::future::ready(resolved_headers(
+            &incoming(),
+            account,
+            true,
+        ))) as std::pin::Pin<Box<dyn Future<Output = _> + Send>>
+    };
+    let router = NativeRouter::new(&client).with_refresh_headers(&refresh);
     let mut body = json!({"model":"requested","input":"hello","stream":false,"_case":case})
         .as_object()
         .unwrap()
@@ -299,21 +312,16 @@ async fn run(
             body.insert(key, value);
         }
     }
-    let mut refreshes = 0_u64;
     let result = router
         .execute_complete(
             &route(&upstream.base_url(), account),
             &body,
             false,
             true,
-            |refresh| {
-                if refresh {
-                    refreshes += 1;
-                }
-                resolved_headers(&incoming(), account, refreshes > 0)
-            },
+            |_| resolved_headers(&incoming(), account, false),
         )
         .await;
+    let refreshes = refreshes.into_inner();
     let value = match result {
         Ok(result) => json!({
             "status":result.status,"content_type":result.content_type,

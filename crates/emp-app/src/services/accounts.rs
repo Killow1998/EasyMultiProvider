@@ -1,25 +1,30 @@
-//! Account credentials, persistence and public snapshots.
-use emp_codex::quota_history::QuotaHistoryStore;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 
 use crate::app::ServerState;
+use crate::services::configuration::{CommittedChange, after_commit};
 use emp_codex::account_auth_headers;
 use emp_codex::quota::QuotaError;
+mod credentials;
 mod delete;
 mod import;
+pub(super) use credentials::AccountCredentials;
+use credentials::CredentialOperationGate;
+pub(crate) use credentials::flush_pending_rotations;
 pub(crate) use delete::delete_account_state;
 use emp_state::VaultStore;
 use emp_state::duplicate_account_status;
 use emp_state::validate_auth_json;
-pub(crate) use import::{import_account_state, import_emp_login_account_state, matching_account};
-use serde_json::Value;
+pub(crate) use import::{
+    AccountImport, import_account_state, import_emp_login_account_state, import_parsed_account,
+    matching_account,
+};
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::path::PathBuf;
 
 pub(crate) fn account_allows_refresh(state: &ServerState, account_id: &str) -> bool {
-    !state.backend.team.shared_subscription(account_id)
+    !crate::modules::legacy_policy(state).shared_subscription(account_id)
         && state.backend.configuration.read().is_ok_and(|config| {
             config["accounts"].as_array().is_some_and(|accounts| {
                 accounts.iter().any(|account| {
@@ -31,7 +36,7 @@ pub(crate) fn account_allows_refresh(state: &ServerState, account_id: &str) -> b
         })
 }
 
-pub(crate) fn account_catalog_headers(
+pub(crate) fn subscription_auth_headers(
     account: &serde_json::Map<String, Value>,
     vault: &VaultStore,
 ) -> Option<BTreeMap<String, String>> {
@@ -51,19 +56,16 @@ pub(crate) fn regular_file(path: &Path) -> bool {
 pub(crate) fn native_account_snapshot(state: &ServerState, config: &Value) -> Value {
     let quota = state
         .backend
-        .accounts
-        .native_quota
-        .lock()
-        .ok()
-        .and_then(|quota| quota.clone())
+        .quota
+        .with_native_quota(Value::clone)
         .unwrap_or(Value::Null);
     serde_json::json!({
         "id": "@native",
         "name": "Current Codex login",
         "prefix": "",
         "native": true,
-        "auth_mode": emp_integration::local_auth::mode(&state.backend.accounts.native_auth_path),
-        "credential_set": regular_file(&state.backend.accounts.native_auth_path),
+        "auth_mode": emp_codex::configuration::local_auth::mode(&state.backend.codex.auth_path),
+        "credential_set": regular_file(&state.backend.codex.auth_path),
         "hidden_models": config
             .get("native_hidden_models")
             .cloned()
@@ -76,59 +78,33 @@ pub(crate) fn native_account_snapshot(state: &ServerState, config: &Value) -> Va
     })
 }
 
-pub(crate) fn accounts_snapshot(state: &ServerState) -> Option<Value> {
-    let mut config = state.backend.configuration.read().ok()?.clone();
-    state
-        .backend
-        .team
-        .project_subscription_credentials(state, &mut config);
+pub(crate) fn project_public_accounts(state: &ServerState, config: &mut Value) -> Vec<Value> {
+    let team = crate::modules::legacy_policy(state);
+    team.project_credentials(config, &crate::modules::AccessContext::default());
     let duplicates = duplicate_accounts(
-        &config,
+        config,
         &state.backend.configuration.vault,
-        &state.backend.accounts.native_auth_path,
+        &state.backend.codex.auth_path,
     );
-    let mut accounts = emp_state::config::public_accounts(&config, &duplicates);
-    state
-        .backend
-        .team
-        .label_subscription_permissions(&mut accounts);
-    let last_errors = state.backend.accounts.quota_refresh_errors.lock().ok()?;
-    let mut errors = serde_json::Map::new();
-    if let Some(error) = last_errors.get("@native") {
-        errors.insert("@native".to_owned(), Value::String(error.clone()));
-    }
-    for account in config["accounts"].as_array().expect("normalized accounts") {
-        if account["auth_file"] == "" {
-            continue;
-        }
-        let id = account["id"].as_str().expect("normalized account ID");
-        let source = account["_emp_shared_source"].as_str().unwrap_or(id);
-        if let Some(error) = last_errors.get(source) {
-            errors.insert(id.to_owned(), Value::String(error.clone()));
-        }
-    }
-    drop(last_errors);
-    Some(serde_json::json!({
-        "native_account": native_account_snapshot(state, &config),
-        "accounts": accounts,
-        "refresh_errors": errors,
-        "claude_quota": state.backend.claude_quota.snapshot(crate::util::system_now()),
-        "provider_quotas": super::cpa_quota::snapshot(state, &config),
-        "memory_routing_status": state.backend.memory_status.snapshot(),
-    }))
+    let mut accounts = emp_state::config::public_accounts(config, &duplicates);
+    team.account_permissions(config, &mut accounts);
+    let Value::Array(accounts) = accounts else {
+        unreachable!("public account list");
+    };
+    accounts
 }
 
 pub(crate) fn account_public_snapshot(state: &ServerState, account_id: &str) -> Option<Value> {
-    accounts_snapshot(state)?
-        .get("accounts")?
-        .as_array()?
-        .iter()
+    let mut config = state.backend.configuration.snapshot().ok()?;
+    project_public_accounts(state, &mut config)
+        .into_iter()
         .find(|account| account.get("id").and_then(Value::as_str) == Some(account_id))
-        .cloned()
 }
 
 pub(crate) fn native_auth_document(path: &Path) -> Option<Value> {
-    emp_integration::local_auth::read(path).ok().flatten()
+    emp_codex::configuration::local_auth::read(path)
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn native_subscription_headers(path: &Path) -> Option<BTreeMap<String, String>> {
@@ -157,7 +133,7 @@ pub(super) fn replacing_account_credentials<T>(
     edit_account_credentials(state, replace, |_| true)
 }
 
-pub(super) fn edit_account_credentials<T>(
+pub(crate) fn edit_account_credentials<T>(
     state: &ServerState,
     replace: impl FnOnce(&mut super::configuration::ConfigurationEdit<'_>) -> T,
     changed: impl FnOnce(&T) -> bool,
@@ -180,16 +156,12 @@ pub(super) fn edit_account_credentials<T>(
     let configuration = &state.backend.configuration;
     let mut account_ids = configured_ids(&configuration.snapshot().ok()?);
     loop {
-        // Refresh locks before the configuration lock, the order quota
-        // refreshes use.
         let locks = quota_refresh_locks(state, account_ids.iter().map(String::as_str))?;
         let guards = locks
             .iter()
             .map(|lock| lock.lock().ok())
             .collect::<Option<Vec<_>>>()?;
         let mut config = configuration.edit().ok()?;
-        // An account added between listing and locking would run
-        // unprotected: lock again until every configured account is held.
         let current_ids = configured_ids(&config);
         if !current_ids.iter().all(|id| account_ids.contains(id)) {
             drop(config);
@@ -197,15 +169,7 @@ pub(super) fn edit_account_credentials<T>(
             account_ids = current_ids;
             continue;
         }
-        let pending_files = state
-            .backend
-            .accounts
-            .pending_rotations
-            .lock()
-            .ok()?
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
+        let pending_files = state.backend.accounts.pending_rotation_paths().ok()?;
         let before = pending_files
             .iter()
             .map(|path| std::fs::read(path).ok())
@@ -222,11 +186,14 @@ pub(super) fn edit_account_credentials<T>(
             }
         }
         for id in previous_ids.iter().chain(current_ids.iter()) {
-            state.catalog_refresh.account_changed(id);
+            let _ = after_commit(state, CommittedChange::AccountSource(id));
         }
         for (path, before) in pending_files.iter().zip(before) {
             if std::fs::read(path).ok() != before {
-                forget_pending_rotation(state, Path::new(path));
+                state
+                    .backend
+                    .accounts
+                    .forget_pending_rotation(Path::new(path));
             }
         }
         drop(config);
@@ -235,87 +202,34 @@ pub(super) fn edit_account_credentials<T>(
     }
 }
 
-/// Drop a rotated credential awaiting a durable save: the account's stored
-/// credentials were replaced or removed, so the pending copy is stale.
-pub(crate) fn forget_pending_rotation(state: &ServerState, auth_path: &Path) {
-    if let Ok(mut pending) = state.backend.accounts.pending_rotations.lock() {
-        pending.remove(auth_path.to_string_lossy().as_ref());
-    }
-}
-
-pub(crate) struct AccountState {
-    pub(crate) native_auth_path: PathBuf,
-    pub(crate) codex_home: PathBuf,
-    pub(crate) codex_binary: String,
-    pub(crate) native_quota: Mutex<Option<Value>>,
-    pub(crate) quota_refresh_errors: Mutex<BTreeMap<String, String>>,
-    pub(crate) quota_refresh_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
-    pub(crate) quota_refresh_cancellations: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
-    pub(crate) quota_history: QuotaHistoryStore,
-    pub(crate) quota_sampler_wait: Mutex<()>,
-    pub(crate) quota_sampler_condition: Condvar,
-    /// Rotated credentials whose durable save failed, keyed by encrypted
-    /// auth file. Codex may already have invalidated the stored refresh token,
-    /// so the next quota check uses (and re-saves) this copy instead.
-    pub(crate) pending_rotations: Mutex<BTreeMap<String, Value>>,
-    /// Quota checks and resets that may rotate a credential upstream.
-    /// Shutdown closes it and waits for them before the final save.
-    pub(crate) credential_operations: CredentialOperationGate,
-}
-
-/// Counts in-flight credential operations and refuses new ones once closed.
 #[derive(Default)]
-pub(crate) struct CredentialOperationGate {
-    state: Mutex<(usize, bool)>,
-    idle: Condvar,
+pub(crate) struct AccountState {
+    quota_refresh_errors: Mutex<BTreeMap<String, String>>,
+    quota_refresh_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    quota_refresh_cancellations: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    /// Kept by encrypted auth file because rotation may invalidate the stored refresh token.
+    pending_rotations: Mutex<BTreeMap<String, Value>>,
+    credential_operations: CredentialOperationGate,
 }
 
-/// Held while an operation may rotate a credential; see
-/// [`CredentialOperationGate`].
-pub(crate) struct CredentialOperation<'a>(&'a CredentialOperationGate);
-
-impl CredentialOperationGate {
-    /// `None` once the gate is closed for shutdown.
-    pub(crate) fn enter(&self) -> Option<CredentialOperation<'_>> {
-        let mut state = self.state.lock().ok()?;
-        if state.1 {
-            return None;
+impl AccountState {
+    pub(crate) fn refresh_errors(&self, config: &Value) -> Option<Map<String, Value>> {
+        let last_errors = self.quota_refresh_errors.lock().ok()?;
+        let mut errors = Map::new();
+        if let Some(error) = last_errors.get("@native") {
+            errors.insert("@native".into(), Value::String(error.clone()));
         }
-        state.0 += 1;
-        Some(CredentialOperation(self))
-    }
-
-    /// Refuse new operations and wait up to `timeout` for running ones.
-    /// Returns how many are still running: a credential one of them rotated
-    /// may never be saved.
-    pub(crate) fn close_and_drain(&self, timeout: std::time::Duration) -> usize {
-        let Ok(mut state) = self.state.lock() else {
-            return 0;
-        };
-        state.1 = true;
-        let deadline = std::time::Instant::now() + timeout;
-        while state.0 > 0 {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                break;
+        for account in config["accounts"].as_array().expect("normalized accounts") {
+            if account["auth_file"] == "" {
+                continue;
             }
-            state = match self.idle.wait_timeout(state, remaining) {
-                Ok((state, _)) => state,
-                Err(_) => return 0,
-            };
-        }
-        state.0
-    }
-}
-
-impl Drop for CredentialOperation<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut state) = self.0.state.lock() {
-            state.0 -= 1;
-            if state.0 == 0 {
-                self.0.idle.notify_all();
+            let id = account["id"].as_str().expect("normalized account ID");
+            let source = account["_emp_shared_source"].as_str().unwrap_or(id);
+            if let Some(error) = last_errors.get(source) {
+                errors.insert(id.to_owned(), Value::String(error.clone()));
             }
         }
+        Some(errors)
     }
 }
 
@@ -329,6 +243,14 @@ pub(crate) fn duplicate_accounts(
 }
 
 pub(super) fn account_credentials(config: &Value, vault: &VaultStore) -> Vec<(String, Value)> {
+    credentials_from(config, vault, |account| &account["auth_file"])
+}
+
+pub(super) fn credentials_from(
+    config: &Value,
+    vault: &VaultStore,
+    auth_file: impl Fn(&Value) -> &Value,
+) -> Vec<(String, Value)> {
     let accounts = config["accounts"].as_array().expect("normalized accounts");
     let (shared, private): (Vec<_>, Vec<_>) = accounts
         .iter()
@@ -338,7 +260,7 @@ pub(super) fn account_credentials(config: &Value, vault: &VaultStore) -> Vec<(St
         .chain(shared)
         .filter_map(|account| {
             let id = account.get("id")?.as_str()?;
-            let path = account.get("auth_file")?.as_str()?;
+            let path = auth_file(account).as_str()?;
             if path.is_empty() {
                 return None;
             }
@@ -363,15 +285,14 @@ pub(crate) fn quota_owner_key(state: &ServerState, account_id: &str) -> Result<S
     quota_owner_key_in(state, &config, account_id)
 }
 
-/// [`quota_owner_key`] against `config`, for callers already holding the
-/// configuration lock.
+/// [`quota_owner_key`] for callers already holding the configuration lock.
 pub(crate) fn quota_owner_key_in(
     state: &ServerState,
     config: &Value,
     account_id: &str,
 ) -> Result<String, QuotaError> {
     let auth = if account_id == "@native" {
-        native_auth_document(&state.backend.accounts.native_auth_path)
+        native_auth_document(&state.backend.codex.auth_path)
     } else {
         let account = config
             .get("accounts")
@@ -474,5 +395,4 @@ pub(crate) fn quota_refresh_cancellation(
 }
 
 #[cfg(test)]
-#[path = "accounts_delete_quota_race.rs"]
-mod delete_quota_race;
+mod tests;

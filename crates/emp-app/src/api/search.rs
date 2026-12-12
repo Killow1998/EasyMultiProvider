@@ -1,61 +1,35 @@
 use crate::VERSION;
 use crate::api::failure_response::request_router_error_response;
 use crate::app::ServerState;
-use crate::http::auth::proxy_allowed;
-use crate::http::auth::same_origin;
 use crate::http::request::Request;
-use crate::http::request::read_json_body;
-use crate::http::response::body_error_response;
-use crate::http::response::json_error_response;
-use crate::http::response::response;
-use crate::http::response::status_text;
-use crate::services::accounts::native_subscription_headers;
+use crate::modules::{AccessContext, legacy_policy};
+use crate::server::disconnect::UpstreamCancel;
+use crate::server::http::error::HttpReply;
+use crate::services::accounts::native_auth_document;
 use crate::util::random_hex;
 use emp_codex::account_auth_headers;
 use emp_transport::HttpMethod;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::net::TcpStream;
 use std::path::Path;
 
-pub(crate) fn native_search_request(
-    stream: &mut TcpStream,
+pub(crate) fn execute(
     request: Request<'_>,
-    body_prefix: Vec<u8>,
+    body: Value,
     state: &ServerState,
-    now: f64,
-) -> Vec<u8> {
-    if !proxy_allowed(request, state, now) {
-        let status = if same_origin(request, state.port) {
-            401
-        } else {
-            403
-        };
-        return json_error_response(
-            status,
-            status_text(status),
-            "proxy caller authentication is required",
-            None,
-            &[],
-        );
-    }
-    let body = match read_json_body(stream, request, body_prefix, state) {
-        Ok(body) => body,
-        Err(error) => return body_error_response(error),
-    };
-    let config = match state.backend.configuration.read() {
+    mut cancel: Option<UpstreamCancel<'_>>,
+) -> HttpReply {
+    let mut config = match state.backend.configuration.read() {
         Ok(config) => config.clone(),
         Err(_) => {
-            return json_error_response(500, status_text(500), "internal server error", None, &[]);
+            return HttpReply::error(500, "internal server error", None);
         }
     };
     if config["subscription_search"]["enabled"] != true {
-        return json_error_response(
+        return HttpReply::error(
             403,
-            status_text(403),
             "Subscription web search is disabled",
             Some("router_error"),
-            &[],
         );
     }
     let mut headers = BTreeMap::from([
@@ -63,11 +37,18 @@ pub(crate) fn native_search_request(
         ("Accept".to_owned(), "application/json".to_owned()),
         ("User-Agent".to_owned(), format!("EMP/{VERSION}")),
     ]);
-    let mut denied = false;
-    let team = &state.backend.team;
-    let team_active = state.backend.modules.active(emp_modules::Module::Team);
-    let credentials = native_subscription_headers(&state.backend.accounts.native_auth_path)
-        .map(|headers| (headers, None))
+    let policy = legacy_policy(state);
+    let incoming = request.incoming();
+    let hooks = policy.call_hooks_for(&incoming);
+    let mut context = AccessContext::new(&incoming, cancel.as_mut()).with_hooks(&hooks);
+    let scan = policy.subscription_scan(&context);
+    let mut denied = scan.project_accounts(&mut config, &context);
+    let credentials = native_auth_document(&state.backend.codex.auth_path)
+        .and_then(|auth| emp_state::validate_auth_json(&auth).ok())
+        .and_then(|auth| {
+            account_auth_headers(&auth)
+                .map(|headers| (headers, "codex-native".into(), &Value::Null, auth))
+        })
         .or_else(|| {
             config["accounts"]
                 .as_array()
@@ -76,11 +57,10 @@ pub(crate) fn native_search_request(
                 .filter(|account| account["enabled"] != false)
                 .find_map(|account| {
                     let id = account["id"].as_str().expect("normalized account ID");
-                    let source = team.subscription_source(state, id, account);
-                    if team.check_route(&source, team_active, None).is_err() {
-                        denied = true;
-                        return None;
-                    }
+                    let source = scan
+                        .search_candidate(id, account, context.reborrow())
+                        .inspect_err(|_| denied = true)
+                        .ok()?;
                     let path = account.get("auth_file")?.as_str()?;
                     let auth = state
                         .backend
@@ -88,30 +68,22 @@ pub(crate) fn native_search_request(
                         .vault
                         .read_encrypted_json(Path::new(path))
                         .ok()?;
-                    account_auth_headers(&auth).map(|headers| (headers, Some((source, auth))))
+                    account_auth_headers(&auth).map(|headers| (headers, source, account, auth))
                 })
         });
-    if let Some((credentials, source)) = credentials {
-        let budget = match source {
-            Some((source, auth)) => team.check_subscription_budget(state, &source, || {
-                Some(emp_state::accounts::account_auth_identity(&auth))
-            }),
-            None => team.check_native_budget(state),
-        };
+    if let Some((credentials, source, account, auth)) = credentials {
+        let budget = scan.search_budget(&source, account, &auth, context.reborrow());
         if let Err(denial) = budget {
-            return super::native_response::error_response(denial.public_error(state));
+            return super::native_response::error_reply(denial);
         }
         headers.extend(credentials);
     } else if denied
-        || emp_integration::local_auth::mode(&state.backend.accounts.native_auth_path)
-            == "local_key"
+        || emp_codex::configuration::local_auth::mode(&state.backend.codex.auth_path) == "local_key"
     {
-        return json_error_response(
+        return HttpReply::error(
             503,
-            status_text(503),
             "Subscription web search requires a signed-in or imported Codex subscription",
             Some("subscription_required"),
-            &[],
         );
     } else {
         for name in ["authorization", "chatgpt-account-id"] {
@@ -151,12 +123,10 @@ pub(crate) fn native_search_request(
             )) {
             Ok(response) => response,
             Err(_) => {
-                return json_error_response(
+                return HttpReply::error(
                     503,
-                    status_text(503),
                     "Cannot connect to subscription web search",
                     Some("network_error"),
-                    &[],
                 );
             }
         };
@@ -173,19 +143,12 @@ pub(crate) fn native_search_request(
     {
         Ok(raw) => raw,
         Err(_) => {
-            return json_error_response(
+            return HttpReply::error(
                 502,
-                status_text(502),
                 "native search response is too large or incomplete",
                 Some("protocol_error"),
-                &[],
             );
         }
     };
-    response(
-        &format!("HTTP/1.1 {status} {}", status_text(status)),
-        &content_type,
-        &raw,
-        &[],
-    )
+    HttpReply::new(status, raw).with_content_type(content_type)
 }

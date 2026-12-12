@@ -2,7 +2,7 @@
 use super::*;
 use crate::services::accounts::{native_auth_document, native_subscription_headers, regular_file};
 use crate::services::subscription_quota::image_headroom;
-use emp_core::RouteSource;
+use emp_domain::RouteSource;
 
 fn available(account: &Value) -> bool {
     account["enabled"] != false
@@ -22,36 +22,26 @@ pub(super) fn automatic(
     state: &ServerState,
     config: &Value,
     limited: &BTreeMap<String, Instant>,
+    context: &crate::modules::AccessContext<'_, '_>,
 ) -> Result<String, NativeHttpError> {
-    let native_quota = state
-        .backend
-        .accounts
-        .native_quota
-        .lock()
-        .ok()
-        .and_then(|quota| quota.clone());
+    let native_quota = state.backend.quota.with_native_quota(Value::clone);
     let imported = config["accounts"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|account| available(account))
         .filter_map(|account| Some((account["id"].as_str()?, account.get("quota"), account)));
-    let native = native_auth_document(&state.backend.accounts.native_auth_path)
+    let native = native_auth_document(&state.backend.codex.auth_path)
         .filter(|auth| !crate::services::integration::enable::image_mcp_required(auth))
         .and_then(|auth| emp_state::validate_auth_json(&auth).ok())
         .and_then(|auth| emp_codex::account_auth_headers(&auth))
         .map(|_| ("@native", native_quota.as_ref(), &Value::Null));
-    let team_active = state.backend.modules.active(emp_modules::Module::Team);
-    let mut best: Option<(&str, Option<f64>)> = None;
+    let mut first_highest_headroom: Option<(&str, Option<f64>)> = None;
+    let scan = crate::modules::legacy_policy(state).subscription_scan(context);
     for (id, quota, account) in native.into_iter().chain(imported) {
-        let source = state.backend.team.subscription_source(state, id, account);
         if limited.contains_key(id)
             || !image_supported(quota)
-            || state
-                .backend
-                .team
-                .check_route(&source, team_active, None)
-                .is_err()
+            || scan.image_candidate(id, Some(account)).is_err()
         {
             continue;
         }
@@ -59,18 +49,18 @@ pub(super) fn automatic(
         if remaining.is_some_and(|value| value <= 0.0) {
             continue;
         }
-        // Read each balance once; a positive known balance beats unknown.
-        // Strict comparison preserves Native/account order on ties.
-        if best.is_none_or(|(_, current)| remaining > current) {
-            best = Some((id, remaining));
+        if first_highest_headroom.is_none_or(|(_, current)| remaining > current) {
+            first_highest_headroom = Some((id, remaining));
         }
     }
-    best.map(|(id, _)| (*id).to_owned()).ok_or_else(|| {
-        NativeHttpError::router(
-            429,
-            "No enabled subscription account has image quota available",
-        )
-    })
+    first_highest_headroom
+        .map(|(id, _)| (*id).to_owned())
+        .ok_or_else(|| {
+            NativeHttpError::router(
+                429,
+                "No enabled subscription account has image quota available",
+            )
+        })
 }
 
 pub(super) fn account_route(
@@ -78,10 +68,11 @@ pub(super) fn account_route(
     config: &Value,
     id: &str,
     model: &str,
+    context: &crate::modules::AccessContext<'_, '_>,
 ) -> Result<ResolvedRoute, NativeHttpError> {
     let base = config["codex_base_url"].as_str().unwrap_or_default();
     let (provider, source) = if id == "@native" {
-        if native_subscription_headers(&state.backend.accounts.native_auth_path).is_none() {
+        if native_subscription_headers(&state.backend.codex.auth_path).is_none() {
             return Err(NativeHttpError::router(
                 409,
                 "The configured Native image account is unavailable",
@@ -93,6 +84,10 @@ pub(super) fn account_route(
             RouteSource::ImplicitNative,
         )
     } else {
+        let policy = crate::modules::legacy_policy(state);
+        if policy.unavailable_projection(config, id) {
+            return Err(crate::modules::TeamRequestDenied::ModuleUnavailable.public_error(state));
+        }
         let account = config["accounts"]
             .as_array()
             .into_iter()
@@ -105,16 +100,9 @@ pub(super) fn account_route(
                     "The configured image account is disabled, removed or unavailable",
                 )
             })?;
-        let source = state.backend.team.subscription_source(state, id, account);
-        state
-            .backend
-            .team
-            .check_route(
-                &source,
-                state.backend.modules.active(emp_modules::Module::Team),
-                None,
-            )
-            .map_err(|error| error.public_error(state))?;
+        policy
+            .subscription_scan(context)
+            .image_candidate(id, Some(account))?;
         if !image_supported(account.get("quota")) {
             return Err(NativeHttpError::router(
                 422,

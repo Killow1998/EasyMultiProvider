@@ -1,6 +1,8 @@
 //! Large-context continuation through both real credential-selection paths.
 use super::super::*;
-use emp_transport::{ClientWebSocket, WebSocketPoll};
+use emp_test_support::websocket::ClientWebSocket;
+use emp_test_support::websocket::WebSocketPoll;
+use emp_test_support::{Deadline, TestBudget, test_timeout};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
@@ -21,7 +23,6 @@ pub(super) struct Traffic {
     pub(super) generated_hashes: Vec<String>,
     pub(super) cancelled_prefills: usize,
     pub(super) inline_rejections: usize,
-    pub(super) idle_pong: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -45,6 +46,7 @@ pub(super) enum Fault {
 pub(super) struct Upstream {
     pub(super) address: SocketAddr,
     pub(super) traffic: Arc<Mutex<Traffic>>,
+    pub(super) idle_pong: mpsc::Receiver<bool>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -98,12 +100,17 @@ impl Upstream {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let fault_used = Arc::new(AtomicBool::new(false));
+        let (pong_observed, idle_pong) = mpsc::channel();
         let worker = thread::spawn(move || {
             let mut workers = Vec::new();
             while !stopping.load(Ordering::Acquire) {
                 let (mut stream, _) = match listener.accept() {
                     Ok(pair) => pair,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                        )]
                         thread::sleep(Duration::from_millis(5));
                         continue;
                     }
@@ -112,11 +119,11 @@ impl Upstream {
                 let traffic = Arc::clone(&observed);
                 let stop = Arc::clone(&stopping);
                 let fault_used = Arc::clone(&fault_used);
+                let pong_observed = pong_observed.clone();
                 workers.push(thread::spawn(move || {
                     // Exercise macOS's inherited mode on Linux before blocking fixture reads.
                     stream.set_nonblocking(true).unwrap();
                     stream.set_nonblocking(false).unwrap();
-                    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
                     let raw = read_request_head(&mut stream).unwrap();
                     let request = parse_request(&raw.head).unwrap();
                     assert_eq!(request.header("Authorization"), Some("Bearer fixture-access"));
@@ -124,10 +131,11 @@ impl Upstream {
                     if request.header("Upgrade").is_none() {
                         let size: usize = request.header("Content-Length").unwrap().parse().unwrap();
                         let encoding = request.header("Content-Encoding").unwrap_or("").to_owned();
+                        let mut input = Deadline::after(large_context_turn()).io(&stream);
                         let mut bytes = raw.body_prefix;
                         while bytes.len() < size {
                             let mut buffer = [0; 65536];
-                            let count = stream.read(&mut buffer).unwrap();
+                            let count = input.read(&mut buffer).unwrap();
                             assert_ne!(count, 0);
                             bytes.extend_from_slice(&buffer[..count]);
                         }
@@ -180,6 +188,10 @@ impl Upstream {
                         let text = match ws.poll_text() {
                             Ok(WebSocketPoll::Text(text)) => text,
                             Ok(WebSocketPoll::Pending) => {
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "非阻塞 WebSocket 暂无帧时按既有间隔轮询，避免空转"
+                                )]
                                 thread::sleep(Duration::from_millis(1));
                                 continue;
                             }
@@ -254,7 +266,13 @@ impl Upstream {
                                     traffic.lock().unwrap().warmups += 1;
                                     while !stop.load(Ordering::Acquire) {
                                         match ws.poll_text() {
-                                            Ok(WebSocketPoll::Pending) => thread::sleep(Duration::from_millis(1)),
+                                            Ok(WebSocketPoll::Pending) => {
+                                                #[expect(
+                                                    clippy::disallowed_methods,
+                                                    reason = "非阻塞 WebSocket 暂无帧时按既有间隔轮询，避免空转"
+                                                )]
+                                                thread::sleep(Duration::from_millis(1));
+                                            }
                                             Ok(WebSocketPoll::Closed{..}) | Err(_) => {
                                                 traffic.lock().unwrap().cancelled_prefills += 1;
                                                 break;
@@ -301,7 +319,8 @@ impl Upstream {
                                     }})).unwrap();
                                 }
                             }
-                            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                            let deadline = Deadline::after(test_timeout(Duration::from_secs(2)));
+                            let mut peer = deadline.io(&mut peer);
                             peer.write_all(b"\x89\x04idle").unwrap();
                             let mut frame = [0u8; 10];
                             let pong = peer.read_exact(&mut frame).is_ok()
@@ -314,7 +333,7 @@ impl Upstream {
                             if !pong {
                                 ws.close(1011, "fixture idle ping timed out");
                             }
-                            traffic.lock().unwrap().idle_pong = Some(pong);
+                            let _ = pong_observed.send(pong);
                             if !pong {
                                 break;
                             }
@@ -329,6 +348,7 @@ impl Upstream {
         Self {
             address,
             traffic,
+            idle_pong,
             stop,
             worker: Some(worker),
         }
@@ -338,12 +358,17 @@ impl Upstream {
 impl Drop for Upstream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.worker.take().unwrap().join().unwrap();
+        if let Some(worker) = emp_test_support::drop_check(
+            self.worker.take().ok_or("missing worker"),
+            "join upstream",
+        ) {
+            emp_test_support::join_check(worker, "join upstream");
+        }
     }
 }
 
 pub(super) fn server(upstream: &Upstream, imported: bool) -> (TempDir, ServerHandle, String) {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = crate::tests::credential_root(&directory);
     let config_path = root.join("config.json");
     let native = root.join("codex/auth.json");
@@ -363,14 +388,9 @@ pub(super) fn server(upstream: &Upstream, imported: bool) -> (TempDir, ServerHan
         None
     };
     std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let server = ServerHandle::start_with_config_options(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        0,
-        &config_path,
-        "missing-test-codex",
-        native,
-    )
-    .unwrap();
+    let server =
+        ServerHandle::start_for_test(IpAddr::V4(Ipv4Addr::LOCALHOST), &config_path, native)
+            .unwrap();
     if let Some(path) = auth_path {
         server
             .state
@@ -393,7 +413,7 @@ pub(super) fn server(upstream: &Upstream, imported: bool) -> (TempDir, ServerHan
 }
 
 pub(super) fn connect(server: &ServerHandle, thread_id: &str) -> ClientWebSocket {
-    let ws = ClientWebSocket::connect(
+    ClientWebSocket::connect(
         &format!("ws://{}/v1/responses", server.local_addr()),
         &BTreeMap::from([
             ("originator".into(), "codex_cli_rs".into()),
@@ -410,12 +430,11 @@ pub(super) fn connect(server: &ServerHandle, thread_id: &str) -> ClientWebSocket
         ]),
         Duration::from_secs(5),
     )
-    .unwrap();
-    ws.readiness_stream()
-        .unwrap()
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
-    ws
+    .unwrap()
+}
+
+pub(super) fn large_context_turn() -> TestBudget {
+    test_timeout(Duration::from_secs(30))
 }
 
 pub(super) fn turn(client: &mut ClientWebSocket, body: &Value) -> Value {
@@ -427,12 +446,15 @@ pub(super) fn turn_observing(
     body: &Value,
     mut observe: impl FnMut(&Value),
 ) -> Value {
-    client.send_json(body).unwrap();
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(30);
+    let deadline = Deadline::starting_at(started, large_context_turn());
+    client.send_json_before(body, &deadline).unwrap();
     loop {
-        assert!(Instant::now() < deadline, "fixture turn did not terminate");
-        let event: Value = match client.poll_receive_text().unwrap() {
+        assert!(!deadline.is_expired(), "fixture turn did not terminate");
+        let event: Value = match client
+            .poll_receive_text_with_timeout(deadline.remaining())
+            .unwrap()
+        {
             WebSocketPoll::Text(text) => serde_json::from_str(&text).unwrap(),
             WebSocketPoll::Pending => continue,
             other => panic!("unexpected fixture frame: {other:?}"),
@@ -448,7 +470,7 @@ pub(super) fn turn_observing(
                     started.elapsed()
                 );
             }
-            return event;
+            return deadline.accept(event, "fixture turn completion").unwrap();
         }
     }
 }

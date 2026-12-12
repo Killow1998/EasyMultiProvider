@@ -1,13 +1,12 @@
 //! Freeze request, configuration and route before history replay or upstream I/O.
 
 use crate::app::ServerState;
-use crate::services::auto_review::{
-    is_auto_review_model, is_guardian_request, personal_review_route, resolve_auto_review_route,
-};
+use crate::services::auto_review::{self, resolve_auto_review_route};
 use crate::services::providers::hydrate_provider_keys;
-use emp_core::{Dialect, OpaqueJson, Protocol, ResolvedRoute, RouteResolutionError, resolve_route};
+use emp_domain::{
+    Dialect, OpaqueJson, Protocol, ResolvedRoute, RouteResolutionError, resolve_route,
+};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SummaryPolicy {
@@ -23,7 +22,7 @@ pub(crate) enum RequestPreparationError {
     Route(RouteResolutionError),
     ModelSnapshotTooLarge,
     MemoryUnavailable(&'static str),
-    TeamAccess(super::team::RequestDenied),
+    TeamAccess(crate::modules::TeamRequestDenied),
 }
 
 #[derive(Clone, Copy)]
@@ -37,29 +36,30 @@ pub(crate) struct PreparedRequest {
     pub(crate) config: Value,
     pub(crate) route: ResolvedRoute,
     pub(crate) body: Value,
+    pub(crate) hooks: crate::modules::CallHooks,
 }
 
 pub(crate) fn prepare_request(
     state: &ServerState,
     body: Value,
     operation: RequestOperation,
-    incoming: &BTreeMap<String, String>,
+    context: crate::modules::AccessContext<'_, '_>,
 ) -> Result<PreparedRequest, RequestPreparationError> {
     let config = state
         .backend
         .configuration
         .snapshot()
         .map_err(|_| RequestPreparationError::ConfigurationUnavailable)?;
-    prepare_with_config(state, config, body, operation, incoming)
+    prepare_with_config(state, config, body, operation, context)
 }
 
 /// A policy that already selected an account must retain that configuration snapshot.
-pub(super) fn prepare_with_config(
+pub(crate) fn prepare_with_config(
     state: &ServerState,
     mut config: Value,
     mut body: Value,
     operation: RequestOperation,
-    incoming: &BTreeMap<String, String>,
+    mut context: crate::modules::AccessContext<'_, '_>,
 ) -> Result<PreparedRequest, RequestPreparationError> {
     let request = body
         .as_object_mut()
@@ -69,49 +69,39 @@ pub(super) fn prepare_with_config(
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or(RequestPreparationError::ModelRequired)?;
-    let guardian =
-        matches!(operation, RequestOperation::Responses) && is_guardian_request(incoming);
-    let prior = if guardian && is_auto_review_model(model) {
-        let unavailable = || {
-            RequestPreparationError::Route(RouteResolutionError::ProviderUnavailable(
-            "Auto Review could not confirm the conversation's source. Refresh the Codex model list and retry the approval. 自动审查无法确认当前对话的来源，请刷新 Codex 模型列表后重试审批。".into(),
-        ))
-        };
-        let parent = incoming
-            .get("x-codex-parent-thread-id")
-            .ok_or_else(unavailable)?;
-        let caller = incoming
-            .get("x-emp-caller-id")
-            .map_or("local", String::as_str);
-        let prior = state
-            .backend
-            .usage
-            .ledger
-            .latest_conversation_call_for(parent, Some(caller))
-            .map_err(|_| unavailable())?
-            .ok_or_else(unavailable)?;
-        let conversation_model = prior["aggregate_source"]
-            .as_str()
-            .or_else(|| prior["route_model"].as_str())
-            .ok_or_else(unavailable)?;
-        request.insert("model".into(), conversation_model.into());
+    let guardian = matches!(operation, RequestOperation::Responses)
+        && context
+            .incoming
+            .is_some_and(auto_review::is_guardian_request);
+    let prior = if guardian && auto_review::is_auto_review_model(model) {
+        let prior =
+            auto_review::conversation_route(state, context.incoming.expect("guardian headers"))
+                .map_err(RequestPreparationError::Route)?;
+        request.insert("model".into(), prior["route_model"].clone());
         Some(prior)
     } else {
+        if let Some(canonical) = emp_state::config::resolve_client_model(&config, model) {
+            request.insert("model".to_owned(), canonical.into());
+        }
         None
     };
     let model = request["model"].as_str().expect("validated model");
-    if let Some(canonical) = emp_state::config::resolve_client_model(&config, model) {
-        request.insert("model".to_owned(), canonical.into());
-    }
-    let model = request["model"].as_str().expect("validated model");
-    state
-        .backend
-        .team
-        .project_subscription_credentials(state, &mut config);
+    let modules = crate::modules::legacy_policy(state);
+    let mut hooks = context.captured_hooks(state);
+    let catalog = model
+        .starts_with("auto/")
+        .then(|| state.catalog.backend_routes())
+        .flatten()
+        .filter(|index| {
+            index.generation == hooks.catalog_generation
+                && *index.config == config
+                && index.is_current(state)
+        });
+    let mut context = context.reborrow().with_hooks(&hooks);
+    modules.project_credentials(&mut config, &context);
     hydrate_provider_keys(&mut config, &state.backend.configuration.vault);
     if let Some(config) = config.as_object_mut() {
-        if emp_integration::local_auth::mode(&state.backend.accounts.native_auth_path) == "api_key"
-        {
+        if emp_codex::configuration::local_auth::mode(&state.backend.codex.auth_path) == "api_key" {
             let endpoint = config
                 .get("codex_base_url")
                 .and_then(Value::as_str)
@@ -122,57 +112,97 @@ pub(super) fn prepare_with_config(
         }
         config.insert(
             "_native_auth_path".to_owned(),
-            Value::String(
-                state
-                    .backend
-                    .accounts
-                    .native_auth_path
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
+            Value::String(state.backend.codex.auth_path.to_string_lossy().into_owned()),
         );
     }
-    let aggregate = super::aggregate_routing::resolve(state, &config, request, incoming);
-    let review =
-        (!guardian && aggregate.is_none() && matches!(operation, RequestOperation::Responses))
-            .then(|| resolve_auto_review_route(state, &mut config, model))
-            .flatten();
-    let automatic_review = review.is_some();
-    let automatic = aggregate.or(review);
-    let mut route = automatic
-        .unwrap_or_else(|| {
-            resolve_route(&config, model, |config, slug, account| {
-                crate::services::catalog::subscription_model(state, config, slug, account)
-            })
+    let budget_owner = context.budget_owner(state);
+    let legacy_review_model = !guardian
+        && matches!(operation, RequestOperation::Responses)
+        && auto_review::is_auto_review_model(model);
+    let resolve = |config: &Value| {
+        if legacy_review_model && let Some(result) = resolve_auto_review_route(state, config, model)
+        {
+            return result;
+        }
+        resolve_route(config, model, |config, slug, account| {
+            crate::services::catalog::subscription_model(state, config, slug, account)
         })
-        .map_err(RequestPreparationError::Route)?;
+    };
+    let selected = modules.select_source(
+        &config,
+        request,
+        context.reborrow(),
+        catalog.as_ref().map(|index| &index.catalog),
+        prior.as_ref(),
+    );
+    if budget_owner.deadline_elapsed() {
+        return Err(RequestPreparationError::TeamAccess(
+            crate::modules::TeamRequestDenied::Deadline,
+        ));
+    }
+    let legacy_review = legacy_review_model && selected.is_none();
+    let mut route = match selected {
+        Some(result) => result?,
+        None => resolve(&config).map_err(|error| {
+            if matches!(operation, RequestOperation::Responses)
+                && let Some(denial) = modules.projected_route_denial(&config, &error, resolve)
+            {
+                return RequestPreparationError::TeamAccess(denial);
+            }
+            RequestPreparationError::Route(error)
+        })?,
+    };
     if let Some(prior) = prior
         && (prior["provider_id"] != route.provider_id
-            || prior["upstream_model"] != route.upstream_model)
+            || prior["upstream_model"] != route.upstream_model
+            || prior.get("aggregate_source") != route.model.value().get("_emp_aggregate_source"))
     {
         return Err(RequestPreparationError::Route(RouteResolutionError::ProviderUnavailable(
             "The conversation's original Auto Review source is unavailable. 自动审查无法使用当前对话原来的服务。".into(),
         )));
     }
     let tier = request.get("service_tier").and_then(Value::as_str);
-    let team = &state.backend.team;
-    let access = team.check_model_route(state, &route, tier).and_then(|()| {
-        if !matches!(operation, RequestOperation::Images) {
-            team.check_route_budget(state, &route)?;
+    let access = modules.check_route(
+        &route,
+        tier,
+        !matches!(operation, RequestOperation::Images),
+        &budget_owner,
+    );
+    let personal = || {
+        auto_review::review_route(state, &config, model, |candidate| {
+            matches!(
+                modules.route_needs_budget(candidate, &budget_owner),
+                Ok(false)
+            ) && modules
+                .check_route(candidate, tier, false, &budget_owner)
+                .is_ok()
+        })
+        .and_then(Result::ok)
+    };
+    hooks.native_usage = match access {
+        Err(denial) if legacy_review => {
+            route = personal().ok_or(RequestPreparationError::TeamAccess(denial))?;
+            None
         }
-        Ok(())
-    });
-    if let Err(denied) = access {
-        route = automatic_review
-            .then(|| personal_review_route(state, &config, model, tier))
-            .flatten()
-            .ok_or(RequestPreparationError::TeamAccess(denied))?;
-    }
+        Err(denial) => return Err(RequestPreparationError::TeamAccess(denial)),
+        Ok(attachment) => {
+            if legacy_review
+                && context.team_owns_budget(state)
+                && matches!(modules.route_needs_budget(&route, &budget_owner), Ok(true))
+                && let Some(personal) = personal()
+                && !modules.review_budget_available(&route, tier, context)
+            {
+                route = personal;
+            }
+            attachment
+        }
+    };
     prepare_external_request(&config, &mut route, request)?;
     Ok(PreparedRequest {
         config,
         route,
         body,
+        hooks,
     })
 }
 

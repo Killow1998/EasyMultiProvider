@@ -1,6 +1,4 @@
-//! Responses request projection onto the OpenAI Chat Completions dialect.
-
-use super::{ProtocolError, request_error};
+use super::{ProtocolError, json_truthy, request_error};
 use crate::tool_definitions::custom_tool_arguments;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE;
@@ -401,7 +399,6 @@ fn messages(body: &Map<String, Value>) -> Result<Vec<Value>, ProtocolError> {
                 let content = match chat_content(item.get("output").or(Some(&empty_output)))? {
                     text @ Value::String(_) if pending_tool_media.is_empty() => text,
                     content => {
-                        // Chat tool messages accept text only. Attach media after all paired results.
                         pending_tool_media.push(serde_json::json!({
                             "type": "text", "text": format!("Tool result for {call_id}:\n"),
                         }));
@@ -490,7 +487,7 @@ pub fn responses_to_chat(body: &Value, upstream_model: &str) -> Result<Value, Pr
     let mut payload = serde_json::json!({
         "model": upstream_model,
         "messages": messages(body)?,
-        "stream": body.get("stream").is_some_and(crate::json_truthy),
+        "stream": body.get("stream").is_some_and(json_truthy),
     });
     let projected_tools = tools(body)?;
     if !projected_tools.is_empty() {

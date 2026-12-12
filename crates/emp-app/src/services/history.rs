@@ -1,12 +1,10 @@
-//! History reconstruction and destination context preparation.
-
 use crate::app::ServerState;
 use crate::services::compaction::compaction_summary_body;
 use crate::services::compaction::has_trailing_compaction_trigger;
 use crate::services::compaction::summary_output;
 use crate::util::projection_ids;
-use emp_core::ResolvedRoute;
-use emp_history::HistoryError;
+use emp_context::HistoryError;
+use emp_domain::ResolvedRoute;
 use emp_router::RouterError;
 use emp_router::project_external_payload;
 use emp_router::protocol_candidates;
@@ -20,12 +18,11 @@ pub(crate) fn prepare_history(
     body: Value,
     incoming: &BTreeMap<String, String>,
 ) -> Result<Value, HistoryError> {
-    let reader =
-        emp_codex::history::CodexHomeHistoryReader::new(&state.backend.accounts.codex_home);
-    emp_history::prepare_owned(
+    let reader = emp_codex::history::CodexHomeHistoryReader::new(&state.backend.codex.home);
+    emp_context::prepare_owned(
         body,
         incoming,
-        route.dialect == emp_core::Dialect::CodexNative,
+        route.dialect == emp_domain::Dialect::CodexNative,
         &reader,
     )
 }
@@ -40,7 +37,7 @@ pub(crate) enum DestinationPrepareError {
     ClaudeCli(crate::services::claude_cli::ClaudeCliError),
     Disconnected,
     History(&'static str),
-    Context(Box<emp_history::context::ContextAssessment>),
+    Context(Box<emp_context::context::ContextAssessment>),
 }
 
 #[cfg(test)]
@@ -57,14 +54,14 @@ fn context_guard_body(body: &Value) -> Cow<'_, Value> {
 fn assess_destination_context(
     candidate: &ResolvedRoute,
     body: &Value,
-) -> Result<emp_history::context::ContextAssessment, DestinationPrepareError> {
+) -> Result<emp_context::context::ContextAssessment, DestinationPrepareError> {
     if crate::services::claude_cli::selected(candidate) {
         return crate::services::claude_cli::assess_context(candidate, body)
             .map_err(DestinationPrepareError::ClaudeCli);
     }
     let payload =
         project_external_payload(candidate, body).map_err(DestinationPrepareError::Router)?;
-    Ok(emp_history::context::assess(
+    Ok(emp_context::context::assess(
         candidate.provider.value(),
         candidate.model.value(),
         candidate.protocol.as_config_str(),
@@ -77,15 +74,13 @@ pub(crate) fn prepare_destination_context(
     route: &ResolvedRoute,
     body: Value,
     incoming: &BTreeMap<String, String>,
-    mut monitor: Option<&mut crate::services::disconnect::DisconnectMonitor>,
+    mut monitor: Option<&mut crate::services::disconnect::UpstreamCancel<'_>>,
 ) -> Result<Value, DestinationPrepareError> {
-    if route.dialect == emp_core::Dialect::CodexNative {
-        // Incremental native input has unknown history completeness. Codex owns
-        // its existing chain; never judge the delta as a full conversation.
+    if route.dialect == emp_domain::Dialect::CodexNative {
         if body.get("previous_response_id").is_none_or(Value::is_null)
             && let Some(payload) = crate::services::context::payload(state, route, &body)
         {
-            let assessment = emp_history::context::assess(
+            let assessment = emp_context::context::assess(
                 route.provider.value(),
                 route.model.value(),
                 route.protocol.as_config_str(),
@@ -116,14 +111,14 @@ pub(crate) fn prepare_destination_context(
     {
         crate::util::release_large_temporary_pages(bytes);
     }
-    let fit_output = |mut request: Value, assessment: &emp_history::context::ContextAssessment| {
+    let fit_output = |mut request: Value, assessment: &emp_context::context::ContextAssessment| {
         if candidate.model.value().get("_emp_flexible_output_limit") == Some(&Value::Bool(true))
             && let Some(cap) = assessment.output_reserve
             && (request["max_output_tokens"]
                 .as_u64()
                 .is_some_and(|n| n > cap)
                 || (request["max_output_tokens"].is_null()
-                    && candidate.protocol == emp_core::Protocol::AnthropicMessages))
+                    && candidate.protocol == emp_domain::Protocol::AnthropicMessages))
         {
             request["max_output_tokens"] = cap.into();
         }
@@ -136,10 +131,10 @@ pub(crate) fn prepare_destination_context(
         return Err(DestinationPrepareError::Context(assessment.into()));
     };
     let mut summary_failure = None;
-    let mut activity_guard = None;
+    let mut summary_activity = None;
     let lineage = body
         .as_object()
-        .and_then(|root| emp_history::request_history_anchor(root, incoming).ok())
+        .and_then(|root| emp_context::request_history_anchor(root, incoming).ok())
         .and_then(|anchor| anchor.forked_from_thread_id.or(anchor.thread_id));
     let scope = lineage.as_deref().map(|thread| {
         [
@@ -151,7 +146,7 @@ pub(crate) fn prepare_destination_context(
             candidate.protocol.as_config_str(),
         ]
     });
-    let compacted = emp_history::context::compact_with_cache(
+    let compacted = emp_context::context::compact_with_cache(
         &body,
         candidate.model.value(),
         safe_budget,
@@ -171,12 +166,7 @@ pub(crate) fn prepare_destination_context(
             let mut summary_headers = incoming.clone();
             summary_headers.retain(|name, _| !name.eq_ignore_ascii_case("x-emp-request-id"));
             summary_headers.insert("x-emp-request-id".into(), request_id);
-            if activity_guard.is_none() {
-                activity_guard = Some(state.backend.activity.begin(
-                    crate::services::activity::ActivityIdentity::from_route(&candidate),
-                ));
-            }
-            let mut usage = crate::services::request_outcome::RequestOutcome::new(
+            let mut usage = crate::services::request_outcome::RequestGuard::deferred(
                 state,
                 &candidate,
                 summary_body,
@@ -184,6 +174,7 @@ pub(crate) fn prepare_destination_context(
                 None,
                 "history_summary",
             );
+            usage.track_history_route(&mut summary_activity);
             match crate::services::compaction::execute_summary_request(
                 state,
                 &candidate,

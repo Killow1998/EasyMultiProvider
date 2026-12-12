@@ -1,24 +1,32 @@
 //! Persist content-free context evidence after an observed request outcome.
 use crate::app::ServerState;
-use emp_core::ResolvedRoute;
+use emp_domain::ResolvedRoute;
 use serde_json::Value;
 
 pub(crate) fn payload(state: &ServerState, route: &ResolvedRoute, body: &Value) -> Option<Value> {
     if crate::services::claude_cli::selected(route) {
         crate::services::claude_cli::context_estimation_payload(body).ok()
-    } else if route.dialect == emp_core::Dialect::CodexNative {
-        let body = body.as_object()?;
+    } else if route.dialect == emp_domain::Dialect::CodexNative {
         let plaintext = {
             let config = state.backend.configuration.read().ok()?;
             crate::services::native::plaintext_collaboration(&config)
         };
-        emp_router::native_http::NativeRouter::new(&state.backend.transport.client)
-            .prepare_websocket(route, body, plaintext, std::collections::BTreeMap::new())
-            .ok()
-            .map(|plan| plan.payload)
+        native_payload(state, route, body, plaintext)
     } else {
         emp_router::project_external_payload(route, body).ok()
     }
+}
+
+pub(crate) fn native_payload(
+    state: &ServerState,
+    route: &ResolvedRoute,
+    body: &Value,
+    plaintext: bool,
+) -> Option<Value> {
+    emp_router::native_http::NativeRouter::new(&state.backend.transport.client)
+        .prepare_websocket(route, body.as_object()?, plaintext, Default::default())
+        .ok()
+        .map(|plan| plan.payload)
 }
 
 pub(crate) fn record(state: &ServerState, route: &ResolvedRoute, body: &Value, success: bool) {
@@ -33,7 +41,7 @@ pub(crate) fn record_payload(
     payload: &Value,
     success: bool,
 ) {
-    let assessment = emp_history::context::assess(
+    let assessment = emp_context::context::assess(
         route.provider.value(),
         route.model.value(),
         route.protocol.as_config_str(),
@@ -59,12 +67,11 @@ pub(crate) fn record_payload(
     else {
         return;
     };
-    // Keep the request's identity even when configuration changed in flight.
     let mut observed = route.model.value().clone();
     if let Some(calibrations) = model.get("context_calibrations") {
         observed.insert("context_calibrations".into(), calibrations.clone());
     }
-    if !emp_history::context::update_calibration(
+    if !emp_context::context::update_calibration(
         route.provider.value(),
         &mut observed,
         route.protocol.as_config_str(),

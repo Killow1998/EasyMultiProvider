@@ -20,22 +20,38 @@ fn old_cli_app_and_editor_engines_reach_normal_route_validation() {
     server.shutdown().expect("shutdown");
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "The credential refresh fixture is shared with tests gated to Unix"
+    )
+)]
 struct RefreshUpstream {
     address: SocketAddr,
     observed: mpsc::Receiver<ObservedNativeRequest>,
     worker: Option<JoinHandle<()>>,
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "The credential refresh fixture is shared with tests gated to Unix"
+    )
+)]
 impl RefreshUpstream {
     fn start(expected_requests: usize) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind refresh upstream");
+        listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().expect("refresh upstream address");
         let (sender, observed) = mpsc::sync_channel(expected_requests);
         let worker = thread::spawn(move || {
             for attempt in 0..expected_requests {
-                let (mut stream, _) = listener.accept().expect("accept refresh upstream");
+                let Some(mut stream) = super::oversized::accept_fixture_connection(&listener)
+                else {
+                    return;
+                };
                 let raw = read_request_head(&mut stream).expect("refresh request head");
                 let request = parse_request(&raw.head).expect("refresh HTTP request");
                 let headers = request
@@ -97,14 +113,16 @@ impl RefreshUpstream {
 impl Drop for RefreshUpstream {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
-            worker.join().expect("join refresh upstream");
+            emp_test_support::join_check(worker, "join refresh upstream");
         }
     }
 }
 
-#[cfg_attr(windows, allow(dead_code))]
-fn account_server(base_url: &str, codex_binary: &str) -> (TempDir, ServerHandle, PathBuf) {
-    let directory = tempfile::tempdir().expect("account temp dir");
+pub(super) fn account_server(
+    base_url: &str,
+    codex_binary: &str,
+) -> (TempDir, ServerHandle, PathBuf) {
+    let directory = emp_test_support::fixture_dir().expect("account temp dir");
     let root = crate::tests::credential_root(&directory);
     let config_path = root.join("config.json");
     let native_auth_path = root.join("codex/auth.json");
@@ -195,7 +213,7 @@ impl ScenarioUpstream {
 impl Drop for ScenarioUpstream {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
-            worker.join().expect("join scenario upstream");
+            emp_test_support::join_check(worker, "join scenario upstream");
         }
     }
 }
@@ -203,7 +221,7 @@ impl Drop for ScenarioUpstream {
 #[test]
 fn native_responses_endpoint_forwards_zstd_owner_credentials_and_codex_metadata() {
     let upstream = NativeUpstream::start(2);
-    let directory = tempfile::tempdir().expect("native temp dir");
+    let directory = emp_test_support::fixture_dir().expect("native temp dir");
     let root = crate::tests::credential_root(&directory);
     let config_path = root.join("config.json");
     let native_auth_path = root.join("codex/auth.json");
@@ -268,14 +286,12 @@ fn native_responses_endpoint_forwards_zstd_owner_credentials_and_codex_metadata(
         &cookie,
     ];
     let forward = post(&server, "/v1/responses", &body("upstream"), &context);
-    let gateway = format!("Authorization: Bearer {}", server.state.backend.gateway_key);
     let account = post(
         &server,
         "/v1/responses",
         &body("%E5%B7%A5%E4%BD%9C/upstream"),
         &[
-            &gateway,
-            "Host: localhost:14200",
+            &cookie,
             "thread-id: thread-fixture",
             "x-openai-subagent: subagent-fixture",
             "x-codex-routing-hint: model=%E5%B7%A5%E4%BD%9C/upstream;tier=priority",
@@ -286,26 +302,21 @@ fn native_responses_endpoint_forwards_zstd_owner_credentials_and_codex_metadata(
         let (head, returned) = response_parts(wire);
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
         assert_eq!(returned, upstream.raw_response);
-        assert!(head.contains("x-codex-turn-state: fixture-turn\r\n"));
-        let etag = head
-            .lines()
-            .find_map(|line| {
-                line.to_ascii_lowercase()
-                    .strip_prefix("x-models-etag: ")
-                    .map(str::to_owned)
-            })
-            .expect("catalog ETag");
+        assert_eq!(
+            response_header(head, "x-codex-turn-state"),
+            Some("fixture-turn"),
+            "{head}"
+        );
+        let etag = response_header(head, "x-models-etag").expect("catalog ETag");
         assert_ne!(etag, "stale-upstream-etag");
     }
-    assert!(
-        response_parts(&forward)
-            .0
-            .contains("openai-model: upstream\r\n")
+    assert_eq!(
+        response_header(response_parts(&forward).0, "openai-model"),
+        Some("upstream")
     );
-    assert!(
-        response_parts(&account)
-            .0
-            .contains("openai-model: demo/upstream\r\n")
+    assert_eq!(
+        response_header(response_parts(&account).0, "openai-model"),
+        Some("demo/upstream")
     );
 
     let forward = upstream.next();
@@ -352,10 +363,12 @@ fn native_responses_endpoint_forwards_zstd_owner_credentials_and_codex_metadata(
     server.shutdown().expect("shutdown Rust EMP");
 }
 
+#[cfg(unix)]
 #[test]
 fn gateway_requests_use_native_api_keys_and_subscription_credentials_separately() {
     let upstream = NativeUpstream::start(2);
-    let root = tempfile::tempdir().unwrap();
+    let root = emp_test_support::fixture_dir().unwrap();
+    crate::tests::install_legacy_planners(root.path(), &["gateway"]);
     let catalog = root.path().join("models_cache.json");
     std::fs::write(
         &catalog,
@@ -401,7 +414,7 @@ fn gateway_requests_use_native_api_keys_and_subscription_credentials_separately(
             &server.state,
             body.clone(),
             crate::services::request_preparation::RequestOperation::Responses,
-            &Default::default(),
+            crate::modules::AccessContext::default(),
         )
         .unwrap()
         .route;
@@ -486,17 +499,15 @@ fn shared_account_401_never_enters_credential_refresh() {
         );
         assert_eq!(std::fs::read(&auth_path).unwrap(), original);
         server.shutdown().unwrap();
-        let events = crate::tests::internal_events_contract::journal(directory.path());
+        let events = crate::tests::internal_events_contract::final_journal(directory.path());
         assert!(!events.iter().any(|event| event["event"] == "quota_refresh"));
     }
 }
 
 #[cfg(unix)]
-#[test]
-fn native_account_401_refreshes_once_and_failed_refresh_keeps_original_rejection() {
+pub(super) fn rotating_codex_fixture() -> (TempDir, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
 
-    let successful = RefreshUpstream::start(2);
     let target = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("target");
@@ -521,6 +532,60 @@ for line in sys.stdin:
         print(json.dumps({'id':request['id'],'result':{'rateLimits':{'limitId':'codex','primary':{'usedPercent':7}}}}),flush=True)
 "#).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    (script_root, script)
+}
+
+#[cfg(unix)]
+#[test]
+fn api3_buffered_401_rechecks_access_and_retries_with_refreshed_credentials() {
+    use super::images::team_hooks::install_hooks;
+
+    let (_script_root, script) = rotating_codex_fixture();
+    let upstream = RefreshUpstream::start(2);
+    let (root, server, _) = account_server(&upstream.base_url(), script.to_str().unwrap());
+    let (sent, operations) = mpsc::channel();
+    let team = install_hooks(
+        &server,
+        root.path(),
+        "team",
+        json!({"status":"claimed","value":{"permissions":{},"credentials":{}}}),
+        json!({"status":"claimed","value":{"decision":"allow","usage_attachment":null}}),
+        move |params| {
+            if params["params"]["input"]["operation"].is_string() {
+                sent.send(params["params"]["input"]["operation"].clone())
+                    .unwrap();
+            }
+            Ok(Value::Null)
+        },
+    );
+    let response = post(
+        &server,
+        "/v1/responses",
+        br#"{"model":"demo/upstream","input":"hello","stream":false}"#,
+        &[&session_header(&server)],
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(
+        upstream.next().headers["authorization"],
+        "Bearer original-secret"
+    );
+    assert_eq!(
+        upstream.next().headers["authorization"],
+        "Bearer rotated-secret"
+    );
+    assert_eq!(
+        operations.try_iter().collect::<Vec<_>>(),
+        [json!("responses"), json!("refresh"), json!("responses")]
+    );
+    server.shutdown().unwrap();
+    drop(team);
+}
+
+#[cfg(unix)]
+#[test]
+fn native_account_401_refreshes_once_and_failed_refresh_keeps_original_rejection() {
+    let successful = RefreshUpstream::start(2);
+    let (_script_root, script) = rotating_codex_fixture();
     let (directory, server, auth_path) =
         account_server(&successful.base_url(), script.to_str().unwrap());
     let cookie = session_header(&server);
@@ -554,7 +619,7 @@ for line in sys.stdin:
     server.shutdown().unwrap();
 
     let failed = RefreshUpstream::start(1);
-    let decisions: Vec<_> = crate::tests::internal_events_contract::journal(directory.path())
+    let decisions: Vec<_> = crate::tests::internal_events_contract::final_journal(directory.path())
         .into_iter()
         .filter(|record| record["event"] == "native_retry_decision")
         .collect();
@@ -578,7 +643,7 @@ for line in sys.stdin:
         "Bearer original-secret"
     );
     server.shutdown().unwrap();
-    let decisions: Vec<_> = crate::tests::internal_events_contract::journal(directory.path())
+    let decisions: Vec<_> = crate::tests::internal_events_contract::final_journal(directory.path())
         .into_iter()
         .filter(|record| record["event"] == "native_retry_decision")
         .collect();
@@ -611,7 +676,7 @@ fn native_endpoint_matches_retry_and_terminal_error_decisions() {
         );
         let status: u16 = wire.split_whitespace().nth(1).unwrap().parse().unwrap();
         assert_eq!(status, expected_status, "scenario {case}: {wire}");
-        let decisions: Vec<_> = crate::tests::internal_events_contract::journal(directory.path())
+        let decisions: Vec<_> = crate::tests::flushed_journal(directory.path(), &server.state)
             .into_iter()
             .filter(|record| record["event"] == "native_retry_decision")
             .collect();
@@ -628,7 +693,11 @@ fn native_endpoint_matches_retry_and_terminal_error_decisions() {
             );
         }
         if case == "rate" {
-            assert!(response_parts(&wire).0.contains("Retry-After: 2\r\n"));
+            assert_eq!(
+                response_header(response_parts(&wire).0, "retry-after"),
+                Some("2"),
+                "{wire}"
+            );
             let error =
                 serde_json::from_slice::<Value>(response_parts(&wire).1).unwrap()["error"].clone();
             assert_eq!(error["code"], "rate_limit_exceeded");
@@ -686,7 +755,11 @@ fn native_compact_endpoint_preserves_opaque_response_and_owned_headers() {
     let (head, body) = response_parts(&response);
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert_eq!(body, raw);
-    assert!(head.contains("openai-model: native/alias\r\n"));
+    assert_eq!(
+        response_header(head, "openai-model"),
+        Some("native/alias"),
+        "{head}"
+    );
     assert!(!head.contains("stale-compact"));
     let request = observed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(request.path, "/v1/responses/compact");
@@ -740,7 +813,7 @@ fn native_rejections_preserve_specific_cause_and_matching_diagnostics() {
         );
         assert!(!wire.contains("must-not-be-forwarded"), "{wire}");
         server.shutdown().unwrap();
-        let records = crate::tests::internal_events_contract::journal(directory.path());
+        let records = crate::tests::internal_events_contract::final_journal(directory.path());
         let detail = records
             .iter()
             .find(|row| row["event"] == "upstream_request_rejected")
@@ -797,7 +870,7 @@ fn imported_account_model_refusal_keeps_the_upstream_status_and_diagnostics() {
             .contains("This account cannot use gpt-6.1-sol.")
     );
     server.shutdown().unwrap();
-    let records = crate::tests::internal_events_contract::journal(directory.path());
+    let records = crate::tests::internal_events_contract::final_journal(directory.path());
     let rejection = records
         .iter()
         .find(|row| row["event"] == "upstream_request_rejected")

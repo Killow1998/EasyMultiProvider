@@ -1,12 +1,9 @@
-//! Serve the browser application.
-
 use crate::http::auth::CLEAR_LEGACY_SESSION_COOKIE;
-use crate::http::response::response;
+use crate::server::http::error::HttpReply;
 
-/// The browser page and its feature assets ship with the same executable.
 pub const WEB_INDEX_BYTES: &[u8] = include_bytes!("../web/index.html");
 
-pub(crate) fn asset_response(path: &str) -> Option<Vec<u8>> {
+pub(crate) fn asset_reply(path: &str) -> Option<HttpReply> {
     let bytes: &[u8] = match path {
         "/assets/i18n.js" => include_bytes!("../web/i18n.js"),
         "/assets/copy-core.js" => include_bytes!("../web/copy-core.js"),
@@ -60,6 +57,8 @@ pub(crate) fn asset_response(path: &str) -> Option<Vec<u8>> {
         "/assets/quota-history.js" => include_bytes!("../web/quota-history.js"),
         "/assets/quota-display.js" => include_bytes!("../web/quota-display.js"),
         "/assets/copy-modules.js" => include_bytes!("../web/copy-modules.js"),
+        "/assets/module-panel.js" => include_bytes!("../web/module-panel.js"),
+        "/assets/legacy-v2/panel.js" => include_bytes!("../web/legacy-v2/panel.js"),
         "/assets/module-settings.js" => include_bytes!("../web/module-settings.js"),
         "/assets/settings.js" => include_bytes!("../web/settings.js"),
         "/assets/collaboration-comparison.js" => {
@@ -87,65 +86,32 @@ pub(crate) fn asset_response(path: &str) -> Option<Vec<u8>> {
         "/assets/presentation.js" => include_bytes!("../web/presentation.js"),
         _ => return None,
     };
-    Some(response(
-        "HTTP/1.1 200 OK",
-        if path.ends_with(".css") {
-            "text/css; charset=utf-8"
-        } else if path.ends_with(".png") {
-            "image/png"
-        } else if path.ends_with(".svg") {
-            "image/svg+xml"
-        } else if path.ends_with(".gif") {
-            "image/gif"
-        } else {
-            "text/javascript; charset=utf-8"
-        },
-        bytes,
-        &[("Cache-Control", "no-store")],
-    ))
-}
-
-pub(crate) fn module_asset_response(
-    request: crate::http::request::Request<'_>,
-    state: &crate::app::ServerState,
-) -> Option<Vec<u8>> {
-    use emp_modules::Module;
-    let id = request
-        .raw_path()
-        .strip_prefix("/assets/module-")?
-        .strip_suffix(".js")?;
-    let module = Module::ALL.into_iter().find(|module| module.id() == id)?;
-    let revision = request.target.split_once('?').and_then(|(_, query)| {
-        query
-            .split('&')
-            .find_map(|part| part.strip_prefix("revision="))
-    });
-    let panel = state.backend.modules.panel(module, revision);
-    Some(match panel {
-        Some(source) => response(
-            "HTTP/1.1 200 OK",
-            "text/javascript; charset=utf-8",
-            source.as_bytes(),
-            &[("Cache-Control", "no-store")],
-        ),
-        None => response("HTTP/1.1 404 Not Found", "text/plain", b"", &[]),
-    })
-}
-
-/// Serve the UI without authentication. It contains no secrets: the script
-/// exchanges the single-use bootstrap token for a session kept in origin-scoped
-/// storage. Any cookie left by older releases is expired.
-pub(crate) fn ui_response() -> Vec<u8> {
-    response(
-        "HTTP/1.1 200 OK",
-        "text/html; charset=utf-8",
-        WEB_INDEX_BYTES,
-        &[
-            ("Cache-Control", "no-store"),
-            ("Referrer-Policy", "no-referrer"),
-            ("Set-Cookie", CLEAR_LEGACY_SESSION_COOKIE),
-        ],
+    let content_type = if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if path.ends_with(".png") {
+        "image/png"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if path.ends_with(".gif") {
+        "image/gif"
+    } else {
+        "text/javascript; charset=utf-8"
+    };
+    Some(
+        HttpReply::new(200, bytes)
+            .with_content_type(content_type)
+            .with_header("Cache-Control", "no-store"),
     )
+}
+
+/// Serve secret-free UI without authentication; its script exchanges a one-use bootstrap
+/// token for a session in origin-scoped storage, and responses expire legacy cookies.
+pub(crate) fn ui_reply() -> HttpReply {
+    HttpReply::new(200, WEB_INDEX_BYTES)
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Set-Cookie", CLEAR_LEGACY_SESSION_COOKIE)
 }
 
 pub(crate) const VISION_TEST_IMAGE_BYTES: &[u8] = include_bytes!("../web/vision-test-icon.png");

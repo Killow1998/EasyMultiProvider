@@ -1,12 +1,14 @@
-//! Codex catalog composition from already resolved native and account snapshots.
-use emp_state::normalize_reasoning_levels;
+use emp_state::{
+    normalize_reasoning_levels,
+    official_registry::{self, RegistrySource},
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 mod aggregates;
 mod client;
 mod external;
 pub(crate) use aggregates::append as append_aggregates;
-pub use client::for_client_version;
+pub use client::{client_catalog, for_client_version};
 
 /// Compose resolved source snapshots without reading credentials or touching Codex files.
 /// Account snapshot ownership and duplicate identity are resolved by the caller.
@@ -15,6 +17,70 @@ pub fn build_catalog(
     native: &Value,
     account_catalogs: &BTreeMap<String, Value>,
     duplicates: &BTreeMap<String, String>,
+) -> Value {
+    build_catalog_with_registry(
+        config,
+        native,
+        account_catalogs,
+        duplicates,
+        official_registry::snapshot,
+    )
+}
+
+pub fn build_catalog_with_registry(
+    config: &Value,
+    native: &Value,
+    account_catalogs: &BTreeMap<String, Value>,
+    duplicates: &BTreeMap<String, String>,
+    registry: RegistrySource,
+) -> Value {
+    build_catalog_with_origins(config, native, account_catalogs, duplicates, registry, None)
+}
+
+pub enum CatalogOrigin {
+    Native,
+    Account(String),
+    Provider(String),
+    Aggregate,
+}
+
+pub fn hide_projected_models(
+    config: &mut Value,
+    catalogs: &mut BTreeMap<String, Value>,
+    origins: &BTreeMap<String, CatalogOrigin>,
+    hidden: &BTreeSet<String>,
+) {
+    config["models"]
+        .as_array_mut()
+        .expect("normalized models")
+        .retain(|model| {
+            let id = text(model, "id");
+            !hidden.contains(id)
+                || !matches!(origins.get(id), Some(CatalogOrigin::Provider(owner)) if owner == text(model, "provider"))
+        });
+    for account in array(config.get("accounts")) {
+        let owner = text(account, "id");
+        if let Some(models) = catalogs
+            .get_mut(owner)
+            .and_then(|catalog| catalog["models"].as_array_mut())
+        {
+            let prefix = text(account, "prefix");
+            models.retain(|model| {
+                let id = format!("{prefix}/{}", text(model, "slug"));
+                !hidden.contains(&id)
+                    || !matches!(origins.get(&id), Some(CatalogOrigin::Account(id)) if id == owner)
+            });
+        }
+    }
+}
+
+pub fn build_catalog_with_origins(
+    config: &Value,
+    native: &Value,
+    account_catalogs: &BTreeMap<String, Value>,
+    duplicates: &BTreeMap<String, String>,
+    registry: RegistrySource,
+    mut origins: Option<&mut BTreeMap<String, CatalogOrigin>>,
 ) -> Value {
     let mut hidden = strings(config.get("native_hidden_models"));
     for account in array(config.get("accounts")) {
@@ -133,7 +199,7 @@ pub fn build_catalog(
             .position(|provider| text(provider, "id") == provider_id)
             .unwrap_or(providers.len());
         let provider = providers.get(provider_index).unwrap_or(&empty);
-        let mut entry = external::entry(model, &template, provider);
+        let mut entry = external::entry(model, &template, provider, registry);
         let family = family_identity(model, text(model, "id"));
         let verified = ["family_id", "upstream_id"]
             .iter()
@@ -207,6 +273,18 @@ pub fn build_catalog(
     let mut family_names = BTreeMap::new();
     for entry in &mut result {
         apply_presentation(config, entry);
+        if let Some(origins) = &mut origins {
+            let index = integer(entry.get("_emp_source_order")) as usize;
+            let origin = match integer(entry.get("_emp_source_rank")) {
+                0 => CatalogOrigin::Native,
+                1 => CatalogOrigin::Account(text(&config["accounts"][index], "id").into()),
+                _ => {
+                    let index = integer(entry.get("_emp_order")) as usize;
+                    CatalogOrigin::Provider(text(&config["models"][index], "provider").into())
+                }
+            };
+            origins.insert(text(entry, "slug").to_owned(), origin);
+        }
         let name = strip_context(text(entry, "display_name"));
         let source_prefix = format!("{} · ", text(entry, "_emp_source_label"));
         family_names
@@ -230,6 +308,16 @@ pub fn build_catalog(
         }
     }
     aggregates::append(config, &mut result, &family_names);
+    if let Some(origins) = origins {
+        for entry in result
+            .iter()
+            .filter(|entry| entry["_emp_aggregate"] == true)
+        {
+            origins
+                .entry(text(entry, "slug").to_owned())
+                .or_insert(CatalogOrigin::Aggregate);
+        }
+    }
     json!({"models":result})
 }
 
@@ -325,8 +413,6 @@ fn apply_presentation(config: &Value, entry: &mut Value) {
         .and_then(|values| values.get(text(entry, "_emp_family")))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    // External entries do not carry the official collaboration harness.
-    // A stale preference cannot advertise an unsupported effort after refresh.
     if integer(entry.get("_emp_source_rank")) < 2
         && ultra_reasoning_levels(entry)
             .iter()

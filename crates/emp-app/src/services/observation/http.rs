@@ -1,15 +1,15 @@
 //! One content-free receipt around every HTTP handler, including early failures.
 use crate::app::ServerState;
-use crate::http::request::{Request, RequestMethod};
+use crate::http::request::Request;
+use crate::services::observation::diagnostics::Diagnostics;
+use crate::services::usage::DeliveryRecorder;
 use serde_json::{Value, json};
-use std::io::Write;
 use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) struct HttpObservation {
-    diagnostics: Arc<emp_state::diagnostics::Diagnostics>,
-    ledger: Arc<emp_state::usage::ledger::UsageLedger>,
-    events: Arc<crate::services::management_events::ManagementEvents>,
+    diagnostics: Arc<Diagnostics>,
+    delivery_recorder: DeliveryRecorder,
     errors: crate::services::error_presentation::ErrorPresentation,
     started: Instant,
     fields: Value,
@@ -26,8 +26,10 @@ impl HttpObservation {
             .event("info", "http_request_started", &fields);
         Self {
             diagnostics: Arc::clone(&state.backend.diagnostics),
-            ledger: Arc::clone(&state.backend.usage.ledger),
-            events: Arc::clone(&state.backend.management_events),
+            delivery_recorder: state
+                .backend
+                .usage
+                .delivery_recorder(&state.backend.diagnostics),
             errors: crate::services::error_presentation::ErrorPresentation::new(state),
             started: Instant::now(),
             fields,
@@ -37,12 +39,7 @@ impl HttpObservation {
 
     pub(crate) fn received(&mut self, request: Request<'_>) {
         self.errors.thread(request.header("thread-id"));
-        if request.method == RequestMethod::Post
-            && matches!(
-                request.raw_path(),
-                "/v1/responses" | "/v1/responses/compact"
-            )
-        {
+        if request.is_model_http() {
             self.model = Some(
                 super::request::RequestObservation::new(
                     Arc::clone(&self.diagnostics),
@@ -55,17 +52,12 @@ impl HttpObservation {
                         "responses"
                     },
                 )
-                .with_ledger(Arc::clone(&self.ledger), Arc::clone(&self.events))
+                .with_delivery_recorder(self.delivery_recorder.clone())
                 .with_errors(self.errors.clone()),
             );
         }
-        self.fields["method"] = json!(match request.method {
-            RequestMethod::Get => "GET",
-            RequestMethod::Head => "HEAD",
-            RequestMethod::Post => "POST",
-            RequestMethod::Delete => "DELETE",
-        });
-        self.fields["path"] = json!(safe_path(request.raw_path()));
+        self.fields["method"] = json!(request.method.as_str());
+        self.fields["path"] = json!(redacted_journal_path(request.raw_path()));
         self.fields["declared_bytes"] = json!(
             request
                 .header("content-length")
@@ -81,54 +73,74 @@ impl HttpObservation {
         }
     }
 
-    pub(crate) fn write_response(&mut self, stream: &mut impl Write, bytes: &[u8]) {
-        let formatted = self
-            .model
-            .as_ref()
-            .and_then(|model| model.errors().http(bytes));
-        let bytes = formatted.as_deref().unwrap_or(bytes);
-        // Cancellation can return an empty buffer before response headers.
-        // Writing zero bytes is not evidence of a delivered HTTP response.
+    pub(crate) fn response_finished(&mut self, bytes: &[u8], result: std::io::Result<()>) {
         if bytes.is_empty() {
             self.fields["response_bytes"] = json!(0);
             self.fields["result"] = json!("no_response");
             return;
         }
-        self.fields["status"] = json!(
-            bytes
-                .get(..12)
-                .and_then(|head| std::str::from_utf8(head).ok())
-                .and_then(|head| head.split_whitespace().nth(1)?.parse::<u16>().ok())
-        );
-        self.fields["response_bytes"] = json!(bytes.len());
+        let status = bytes
+            .get(..12)
+            .and_then(|head| std::str::from_utf8(head).ok())
+            .and_then(|head| head.split_whitespace().nth(1)?.parse::<u16>().ok());
+        let body = bytes
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|index| &bytes[index + 4..]);
+        self.buffered_finished(status, body, bytes.len(), result);
+    }
+
+    pub(crate) fn buffered_finished(
+        &mut self,
+        status: Option<u16>,
+        body: Option<&[u8]>,
+        bytes: usize,
+        result: std::io::Result<()>,
+    ) {
+        self.response_delivery(status, Some(bytes), result.is_ok());
+        if let Some(model) = &mut self.model {
+            if self.fields["status"]
+                .as_u64()
+                .is_some_and(|status| status >= 400)
+                && let Some(body) = body
+            {
+                model.buffered_error(body, result.is_ok());
+            }
+            model.http_response(&self.fields["status"], result);
+        }
+    }
+
+    pub(crate) fn response_delivery(
+        &mut self,
+        status: Option<u16>,
+        bytes: Option<usize>,
+        written: bool,
+    ) {
+        self.fields["status"] = json!(status);
+        if let Some(bytes) = bytes {
+            self.fields["response_bytes"] = json!(bytes);
+        }
         self.fields["result"] = json!(match self.fields["status"].as_u64() {
             Some(400..=499) => "rejected",
             Some(500..=599) => "failed",
             _ => "responded",
         });
-        let result = stream.write_all(bytes).and_then(|()| stream.flush());
         if matches!(
             self.fields["path"].as_str(),
             Some("/v1/decisions" | "/v1/systemone")
         ) && let Some(id) = self.request_id()
         {
-            let _ = self.ledger.record_call_delivery(id,"decisions", &json!({
-                "delivery":if result.is_ok() {"delivered"} else {"failed"},
+            self.delivery_recorder.record(
+                id,
+                "decisions",
+                &json!({
+                "delivery":if written {"delivered"} else {"failed"},
                 "duration_ms":self.started.elapsed().as_millis() as u64,
-                "writes_completed":u64::from(result.is_ok()),"response_status":self.fields["status"]}));
+                "writes_completed":u64::from(written),"response_status":self.fields["status"]}),
+            );
         }
-        if result.is_err() {
+        if !written {
             self.failure("write_failed");
-        }
-        if let Some(model) = &mut self.model {
-            if self.fields["status"]
-                .as_u64()
-                .is_some_and(|status| status >= 400)
-                && let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n")
-            {
-                model.buffered_error(&bytes[index + 4..], result.is_ok());
-            }
-            model.http_response(&self.fields["status"], result);
         }
     }
 
@@ -161,8 +173,7 @@ impl Drop for HttpObservation {
     }
 }
 
-fn safe_path(path: &str) -> String {
-    // Unknown paths and user-controlled identifiers never enter the journal.
+fn redacted_journal_path(path: &str) -> String {
     if let Some(rest) = path.strip_prefix("/api/accounts/") {
         if matches!(rest, "events" | "import") {
             return path.to_owned();

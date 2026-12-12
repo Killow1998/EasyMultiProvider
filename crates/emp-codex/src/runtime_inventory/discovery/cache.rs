@@ -4,6 +4,8 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+const MAX_ENGINE_HASH_BYTES: u64 = 1024 * 1024 * 1024;
+
 fn no_redirect(path: &Path) -> bool {
     path.ancestors().all(|part| {
         let Ok(meta) = std::fs::symlink_metadata(part) else {
@@ -22,12 +24,9 @@ fn no_redirect(path: &Path) -> bool {
 }
 fn digest(path: &Path) -> Option<[u8; 32]> {
     let before = ExecutableIdentity::read(path)?;
-    // Bound hashing of the known engine asset, not user conversation data.
-    if before.length > 1024 * 1024 * 1024 {
+    if before.length > MAX_ENGINE_HASH_BYTES {
         return None;
     }
-    // Metadata can stay unchanged after a same-length overwrite (coarse
-    // timestamps or a copy preserving mtime). It cannot cache byte identity.
     let mut file = std::fs::File::open(path).ok()?;
     let mut hash = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
@@ -96,7 +95,7 @@ pub(super) fn verified_candidates(resource: &Path, cache_root: &Path) -> Vec<Pat
             verified.push(path);
         }
     }
-    verified.sort(); // Stable selection only among independently verified identical bytes.
+    verified.sort();
     verified
 }
 
@@ -105,7 +104,7 @@ mod tests {
     use super::*;
     #[test]
     fn cache_requires_official_bytes_and_invalidates_replaced_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = emp_test_support::fixture_dir().unwrap();
         let resource = dir.path().join("official.exe");
         let cache = dir.path().join("cache");
         let engine = cache.join("opaque/codex.exe");
@@ -168,7 +167,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cache_rejects_redirected_children() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = emp_test_support::fixture_dir().unwrap();
         let resource = dir.path().join("codex.exe");
         let cache = dir.path().join("cache");
         std::fs::create_dir(&cache).unwrap();

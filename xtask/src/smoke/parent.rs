@@ -1,6 +1,7 @@
 //! Keep the old application's process handle open throughout an update.
 use crate::Result;
 use crate::package::{KillOnDrop, http};
+use serde_json::Value;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub(super) struct Parent {
     process: KillOnDrop,
-    session: String,
+    pub(super) session: String,
     port: u16,
     pub(super) identity: serde_json::Value,
 }
@@ -16,6 +17,14 @@ pub(super) struct Parent {
 pub(super) fn environment(command: &mut Command, root: &Path, config: &Path) {
     command
         .current_dir(root)
+        .env("HOME", root)
+        .env("USERPROFILE", root)
+        .env("APPDATA", root.join("appdata"))
+        .env("LOCALAPPDATA", root.join("local-appdata"))
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+        .env("XDG_DATA_HOME", root.join("xdg-data"))
+        .env("XDG_CACHE_HOME", root.join("xdg-cache"))
+        .env("XDG_STATE_HOME", root.join("xdg-state"))
         .env("CODEX_HOME", root.join("codex-home"))
         .env("EASY_MULTI_PROVIDER_CONFIG", config)
         .env("EASY_MULTI_PROVIDER_MASTER_KEY", "")
@@ -26,6 +35,15 @@ pub(super) fn environment(command: &mut Command, root: &Path, config: &Path) {
         .env_remove("EMP_UPDATE_READY")
         .env_remove("EMP_UPDATE_RESULT")
         .stdin(Stdio::null());
+    command
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env("http_proxy", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
+        .env("all_proxy", "http://127.0.0.1:1")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost");
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(command, 0x0800_0000);
 }
@@ -44,7 +62,7 @@ impl Parent {
             .stderr(log);
         let mut process = KillOnDrop(command.spawn().map_err(|error| error.to_string())?);
         let pid = process.0.id();
-        let created = emp_state::update::created(pid).ok_or("old EMP birth time unavailable")?;
+        let created = emp_updater::created(pid).ok_or("old EMP birth time unavailable")?;
         let deadline = Instant::now() + Duration::from_secs(20);
         let bootstrap = loop {
             if process
@@ -66,6 +84,10 @@ impl Parent {
             if Instant::now() >= deadline {
                 return Err("old EMP did not start".into());
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "旧 EMP 通过启动日志报告地址，以固定间隔轮询"
+            )]
             std::thread::sleep(Duration::from_millis(100));
         };
         let (status, body) = http(
@@ -113,10 +135,64 @@ impl Parent {
             if Instant::now() >= deadline {
                 return Err("old EMP did not exit".into());
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "子进程退出需保留取消或超时检查，按既有固定间隔轮询"
+            )]
             std::thread::sleep(Duration::from_millis(100));
         }
-        // Retain the Child handle; Windows can still open this process object.
-        // The updater must recognize it as exited without waiting for us to drop it.
         Ok(())
     }
+}
+
+pub(super) fn poll<T>(seconds: u64, mut probe: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if let Some(value) = probe()? {
+            return Ok(value);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out after {seconds}s"));
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "验收轮询文件回执和原生子进程状态"
+        )]
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub(super) fn stop_restarted(profile: &Path, port: u16) -> Result {
+    let running = fs::read_dir(profile.join("state/logs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find_map(|file| {
+            let journal = fs::read_to_string(file.path()).ok()?;
+            let first: Value = serde_json::from_str(journal.lines().next()?).ok()?;
+            let pid = u32::try_from(first["fields"]["pid"].as_u64()?).ok()?;
+            (first["event"] == "process_start").then_some((pid, emp_updater::created(pid)?))
+        });
+    let Some((pid, created)) = running else {
+        return Ok(());
+    };
+    if let Ok(session) = super::legacy::read_json(&profile.join("state/web-session.json"))
+        && let Some(token) = session["token"].as_str()
+    {
+        let _ = http(port, "POST", "/api/quit", &[("X-EMP-Session", token)]);
+    }
+    let exited = || Ok((emp_updater::created(pid) != Some(created)).then_some(()));
+    if poll(10, exited).is_err() && exited()?.is_none() {
+        #[cfg(windows)]
+        let mut stop = Command::new("taskkill");
+        #[cfg(windows)]
+        stop.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        #[cfg(unix)]
+        let mut stop = Command::new("kill");
+        #[cfg(unix)]
+        stop.args(["-KILL", &pid.to_string()]);
+        let _ = stop.status();
+        poll(5, exited).map_err(|error| format!("stop restarted PID {pid}: {error}"))?;
+    }
+    Ok(())
 }

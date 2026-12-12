@@ -1,11 +1,81 @@
 //! Observable continuation, isolation, cancellation and upload contracts.
 use super::*;
+use emp_test_support::{Deadline, test_timeout};
 use sha2::{Digest, Sha256};
 mod collaboration;
 mod fixture;
 mod inline_ids;
 mod transport;
 use fixture::*;
+
+#[test]
+fn large_websocket_upload_expires_while_the_peer_keeps_reading() {
+    use emp_test_support::websocket::ClientWebSocket;
+    use std::io::ErrorKind;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = AtomicBool::new(false);
+    let payload = json!({"input": "x".repeat(14 * 1024 * 1024)}).to_string();
+    let io_budget = test_timeout(Duration::from_secs(5));
+    let accept_deadline = Deadline::after(io_budget);
+    thread::scope(|scope| {
+        let stop = &stop;
+        let peer = Observation::with_worker(|probe| {
+            scope.spawn(move || {
+                let stream =
+                    super::interrupt::complete_upgrade(accept_before(&listener, &accept_deadline));
+                let Some(request) = probe.next_request() else {
+                    return;
+                };
+                let mut input = request.deadline().io(stream);
+                let mut second_read = Some(request);
+                let mut reads = 0;
+                while !stop.load(Ordering::Acquire) {
+                    match input.read(&mut [0; 8192]) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            reads += 1;
+                            if reads == 2 {
+                                second_read.take().unwrap().complete(());
+                            }
+                        }
+                        Err(error) if error.kind() == ErrorKind::TimedOut => break,
+                        Err(error) => panic!("read upload: {error}"),
+                    }
+                    #[expect(clippy::disallowed_methods, reason = "模拟对端持续慢读")]
+                    thread::sleep(test_timeout(Duration::from_millis(10)).duration());
+                }
+            })
+        });
+        let mut client = ClientWebSocket::connect(
+            &format!("ws://{address}/v1/responses"),
+            &Default::default(),
+            io_budget.duration(),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let deadline = Deadline::starting_at(start, test_timeout(Duration::from_secs(1)));
+        let finish_by = Deadline::starting_at(start, test_timeout(Duration::from_secs(3)));
+        let second_read = peer.begin(
+            Deadline::starting_at(start, io_budget),
+            "slow peer reading WebSocket upload twice",
+        );
+        let result = client.send_text_before(&payload, &deadline);
+        stop.store(true, Ordering::Release);
+        finish_by
+            .accept((), "WebSocket send returned near its deadline")
+            .unwrap();
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(deadline.is_expired());
+        assert_eq!(
+            client.poll_receive_text().unwrap(),
+            emp_test_support::websocket::WebSocketPoll::Closed { code: None }
+        );
+        second_read.wait().unwrap();
+    });
+}
 
 #[test]
 #[ignore = "memory smoke: requires at least 1536 MiB available"]
@@ -25,21 +95,25 @@ fn native_websocket_accepts_a_full_128_mib_message_without_http_replay() {
         .send_text(std::str::from_utf8(&wire).unwrap())
         .unwrap();
     drop(wire);
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(90)));
     let previous = loop {
         assert!(
-            Instant::now() < deadline,
+            !deadline.is_expired(),
             "large WebSocket turn did not complete"
         );
-        let text = match client.poll_receive_text().unwrap() {
-            emp_transport::WebSocketPoll::Text(text) => text,
-            emp_transport::WebSocketPoll::Pending => continue,
+        let remaining = deadline
+            .remaining()
+            .min(test_timeout(Duration::from_secs(30)).duration());
+        let text = match client.poll_receive_text_with_timeout(remaining).unwrap() {
+            emp_test_support::websocket::WebSocketPoll::Text(text) => text,
+            emp_test_support::websocket::WebSocketPoll::Pending => continue,
             other => panic!("unexpected large WebSocket frame: {other:?}"),
         };
         let event: Value = serde_json::from_str(&text).unwrap();
         assert_ne!(event["type"], "error", "{event}");
         if event["type"] == "response.completed" {
-            break event["response"]["id"].as_str().unwrap().to_owned();
+            let id = event["response"]["id"].as_str().unwrap().to_owned();
+            break deadline.accept(id, "large WebSocket turn").unwrap();
         }
     };
     completed(turn(
@@ -164,7 +238,7 @@ fn native_large_context_keeps_twenty_incremental_turns_for_imported_and_default_
             stats.application_bytes < initial_bytes + 128 * 1024,
             "upload must scale with new input"
         );
-        let journal = crate::tests::internal_events_contract::journal(directory.path());
+        let journal = crate::tests::internal_events_contract::final_journal(directory.path());
         let receipts = receipts(&journal);
         let encoded: Vec<_> = receipts
             .iter()
@@ -322,7 +396,7 @@ fn rejected_scope_route_identity_and_foreign_prior_preserve_isolated_valid_sessi
         6,
         "rejected requests must never reach an upstream"
     );
-    let journal = crate::tests::internal_events_contract::journal(directory.path());
+    let journal = crate::tests::internal_events_contract::final_journal(directory.path());
     let failures: Vec<_> = receipts(&journal)
         .into_iter()
         .filter(|r| r["reason"].is_string())
@@ -399,7 +473,7 @@ fn one_real_state_loss_recovers_once_then_continues_incrementally() {
         let report = server.state.backend.diagnostics.snapshot();
         server.shutdown().unwrap();
         let stats = upstream.traffic.lock().unwrap();
-        let journal = crate::tests::internal_events_contract::journal(directory.path());
+        let journal = crate::tests::internal_events_contract::final_journal(directory.path());
         let receipts = receipts(&journal);
         let mut http_bytes = stats.http_encoded_bytes.iter();
         let encoded: Vec<_> = receipts
@@ -456,13 +530,18 @@ fn prefill_rejection_unexpected_output_and_cancellation_never_replay_generation(
         let mut client = connect(&server, "11111111-1111-4111-8111-111111111111");
         let request = json!({"type":"response.create","model":model,"input":initial_input()});
         if fault == Fault::SilentPrefill {
-            client.send_json(&request).unwrap();
             let started = Instant::now();
-            let deadline = started + Duration::from_secs(30);
+            let deadline = Deadline::starting_at(started, large_context_turn());
+            client.send_json_before(&request, &deadline).unwrap();
             while upstream.traffic.lock().unwrap().warmups == 0 {
-                assert!(Instant::now() < deadline);
+                assert!(!deadline.is_expired());
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "续接替身通过共享状态报告进展，以固定间隔轮询"
+                )]
                 thread::sleep(Duration::from_millis(10));
             }
+            deadline.accept((), "prefill upstream request").unwrap();
             if started.elapsed() > Duration::from_secs(10) {
                 eprintln!(
                     "large-context fixture prefill arrived after {:?}",
@@ -470,14 +549,18 @@ fn prefill_rejection_unexpected_output_and_cancellation_never_replay_generation(
                 );
             }
             client.close();
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Deadline::after(test_timeout(Duration::from_secs(3)));
             while upstream.traffic.lock().unwrap().cancelled_prefills == 0 {
-                assert!(
-                    Instant::now() < deadline,
-                    "prefill upstream was not cancelled"
-                );
+                assert!(!deadline.is_expired(), "prefill upstream was not cancelled");
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "续接替身通过共享状态报告进展，以固定间隔轮询"
+                )]
                 thread::sleep(Duration::from_millis(10));
             }
+            deadline
+                .accept((), "prefill upstream cancellation")
+                .unwrap();
         } else {
             let result = turn(&mut client, &request);
             if fault == Fault::RejectPrefill {
@@ -496,7 +579,7 @@ fn prefill_rejection_unexpected_output_and_cancellation_never_replay_generation(
         assert_eq!(stats.ws_connections, 1);
         assert_eq!(stats.http_requests, 0);
         assert!(stats.generated_hashes.is_empty());
-        let journal = crate::tests::internal_events_contract::journal(directory.path());
+        let journal = crate::tests::internal_events_contract::final_journal(directory.path());
         if fault != Fault::SilentPrefill {
             assert_eq!(
                 receipts(&journal)[0]["reason"],
@@ -508,5 +591,99 @@ fn prefill_rejection_unexpected_output_and_cancellation_never_replay_generation(
             );
         }
         assert_private(&journal);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn prefill_disconnect_waits_for_the_client_to_retry() {
+    use crate::server::raw_tcp::{RawClient, read_websocket_frame, websocket_frame, wire_timeout};
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::timeout;
+
+    {
+        let upstream = Upstream::with_fault(10 * 1024 * 1024, Fault::SilentPrefill);
+        let (_directory, server, model) = fixture::server(&upstream, true);
+        let address = server.local_addr();
+        let runtime = &server.state.backend.transport.runtime;
+        let thread_id = "11111111-1111-4111-8111-111111111111";
+        let request = json!({"type":"response.create","model":model,"input":initial_input()});
+        let wire = format!(
+            "GET /v1/responses HTTP/1.1\r\nHost: {}\r\nX-EMP-Session: {}\r\nthread-id: {thread_id}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            server.local_addr(),
+            server.session_token(),
+        );
+        let frame = websocket_frame(
+            0x81,
+            Some([11, 12, 13, 14]),
+            &serde_json::to_vec(&request).unwrap(),
+        );
+        let send_request = async |deadline: Deadline| {
+            let mut client = RawClient::request(address, wire.as_bytes()).await;
+            assert!(
+                client
+                    .head
+                    .starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+            );
+            timeout(deadline.remaining(), client.io.write_all(&frame))
+                .await
+                .expect("large-context request before deadline")
+                .unwrap();
+            client
+        };
+        let prefill = Deadline::after(large_context_turn());
+        let mut client = runtime.block_on(send_request(prefill));
+        crate::tests::wait_for(&prefill, || upstream.traffic.lock().unwrap().warmups == 1);
+        runtime.block_on(client.io.shutdown()).unwrap();
+        runtime.block_on(async {
+            assert_eq!(
+                client
+                    .rest(&Deadline::after(wire_timeout()))
+                    .await
+                    .last_chunk::<2>(),
+                Some(&[0x88, 0])
+            );
+        });
+        crate::tests::wait_for(&Deadline::after(wire_timeout()), || {
+            upstream.traffic.lock().unwrap().cancelled_prefills == 1
+        });
+        {
+            let stats = upstream.traffic.lock().unwrap();
+            assert_eq!(stats.ws_connections, 1);
+            assert_eq!(stats.http_requests, 0);
+            assert!(stats.generated_hashes.is_empty());
+        }
+        runtime.block_on(async {
+            let deadline = Deadline::after(large_context_turn());
+            let mut retry = send_request(deadline).await;
+            loop {
+                let (flags, payload) = read_websocket_frame(&mut retry.io, false, &deadline).await;
+                assert_eq!(flags, 0x81);
+                let event: Value = serde_json::from_slice(&payload).unwrap();
+                match event["type"].as_str() {
+                    Some("response.completed") => {
+                        deadline.accept((), "retried prefill turn").unwrap();
+                        break;
+                    }
+                    Some("response.failed" | "response.incomplete" | "error") => panic!("{event}"),
+                    _ => {}
+                }
+            }
+            retry.io.shutdown().await.unwrap();
+            assert_eq!(
+                retry.rest(&Deadline::after(wire_timeout())).await,
+                b"\x88\x00"
+            );
+        });
+        server.shutdown().unwrap();
+        let stats = upstream.traffic.lock().unwrap();
+        let mut expected = Sha256::new();
+        append_input(&mut expected, &request);
+        assert_eq!(stats.ws_connections, 2);
+        assert_eq!(stats.http_requests, 0);
+        assert_eq!(
+            stats.generated_hashes,
+            [format!("{:x}", expected.finalize())]
+        );
     }
 }

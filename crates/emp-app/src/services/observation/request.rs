@@ -1,13 +1,11 @@
-//! Passive request receipts. This owner knows diagnostics, not routing, retries,
-//! account state or usage accounting. A receipt ends at the downstream boundary;
-//! model outcomes keep their existing, separate upstream/accounting boundary.
+use crate::services::observation::diagnostics::{Diagnostics, schema};
 use crate::services::request_facts::reasoning_effort;
-use emp_core::ResolvedRoute;
-use emp_history::HistoryError;
-use emp_state::diagnostics::Diagnostics;
+use crate::services::usage::DeliveryRecorder;
+use emp_context::HistoryError;
+use emp_domain::ResolvedRoute;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
@@ -35,11 +33,137 @@ impl Phase {
     }
 }
 
-pub(crate) struct RequestObservation {
+struct EventError {
+    origin: &'static str,
+    code: String,
+}
+
+struct EventDelivery {
+    error: Option<EventError>,
+    terminal: Option<&'static str>,
+}
+
+impl EventDelivery {
+    fn new(event: Option<&Value>, event_type: &str, upstream: bool) -> Self {
+        Self {
+            error: event.and_then(|event| EventError::from_event(event, upstream)),
+            terminal: terminal_outcome(event_type),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DeliveryFacts {
+    writes_completed: u64,
+    write_failed: bool,
+    terminal_written: bool,
+    downstream_terminal: Option<&'static str>,
+    error_origin: Option<&'static str>,
+    error_code: Option<String>,
+}
+
+impl DeliveryFacts {
+    fn written(&mut self, delivered: bool, terminal: bool) {
+        if delivered {
+            self.writes_completed = self.writes_completed.saturating_add(1);
+            self.terminal_written |= terminal;
+        } else {
+            self.write_failed = true;
+        }
+    }
+}
+
+struct RequestDelivery {
     diagnostics: Arc<Diagnostics>,
+    request_id: Value,
+    connection_id: Value,
+    facts: Mutex<DeliveryFacts>,
+}
+
+impl RequestDelivery {
+    fn event_error(
+        &self,
+        facts: &mut DeliveryFacts,
+        error: EventError,
+        phase: Phase,
+        delivered: bool,
+    ) {
+        self.diagnostics.journal.event(
+            "warning",
+            "response_error",
+            &json!({
+                "request_id":self.request_id, "connection_id":self.connection_id,
+                "phase":phase.name(), "error_origin":error.origin, "error_code":error.code,
+                "delivered":delivered,
+            }),
+        );
+        facts.error_origin = Some(error.origin);
+        facts.error_code = Some(error.code);
+    }
+
+    fn event(
+        &self,
+        facts: &mut DeliveryFacts,
+        event: EventDelivery,
+        phase: Phase,
+        delivered: bool,
+    ) {
+        if let Some(error) = event.error {
+            self.event_error(facts, error, phase, delivered);
+        }
+        if delivered && event.terminal.is_some() {
+            facts.downstream_terminal = event.terminal;
+        }
+        facts.written(delivered, event.terminal.is_some());
+    }
+}
+
+enum FrameEvents {
+    Event(EventDelivery),
+    Chunk(Vec<EventDelivery>),
+}
+
+pub(crate) struct FrameDiagnostics {
+    delivery: Arc<RequestDelivery>,
+    phase: Phase,
+    events: Option<FrameEvents>,
+}
+
+impl FrameDiagnostics {
+    pub(crate) fn flushed(mut self) {
+        self.settle(true);
+    }
+
+    fn settle(&mut self, delivered: bool) {
+        let Some(events) = self.events.take() else {
+            return;
+        };
+        let mut facts = self.delivery.facts.lock().expect("request delivery");
+        match events {
+            FrameEvents::Event(event) => self
+                .delivery
+                .event(&mut facts, event, self.phase, delivered),
+            FrameEvents::Chunk(events) => {
+                facts.written(delivered, false);
+                for event in events {
+                    self.delivery
+                        .event(&mut facts, event, self.phase, delivered);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FrameDiagnostics {
+    fn drop(&mut self) {
+        self.settle(false);
+    }
+}
+
+pub(crate) struct RequestObservation {
+    delivery: Arc<RequestDelivery>,
     errors: crate::services::error_presentation::ErrorPresentation,
-    ledger: Option<Arc<emp_state::usage::ledger::UsageLedger>>,
-    reports_changed: Option<Arc<crate::services::management_events::ManagementEvents>>,
+    delivery_recorder: Option<DeliveryRecorder>,
     started: Instant,
     phase_started: Instant,
     execution_started: Option<Instant>,
@@ -68,10 +192,14 @@ impl RequestObservation {
             .journal
             .event("info", "request_started", &fields);
         Self {
-            diagnostics,
+            delivery: Arc::new(RequestDelivery {
+                diagnostics,
+                request_id: fields["request_id"].clone(),
+                connection_id: fields["connection_id"].clone(),
+                facts: Mutex::default(),
+            }),
             errors: Default::default(),
-            ledger: None,
-            reports_changed: None,
+            delivery_recorder: None,
             started: now,
             phase_started: now,
             execution_started: None,
@@ -91,19 +219,13 @@ impl RequestObservation {
     pub(crate) fn errors(&self) -> &crate::services::error_presentation::ErrorPresentation {
         &self.errors
     }
-    pub(crate) fn diagnostic_only(&mut self, route: &str) {
-        self.ledger = None;
-        self.reports_changed = None;
+    pub(crate) fn delegated_route(&mut self, route: &str) {
+        self.delivery_recorder = None;
         self.fields["route"] = json!(route);
     }
 
-    pub(crate) fn with_ledger(
-        mut self,
-        ledger: Arc<emp_state::usage::ledger::UsageLedger>,
-        events: Arc<crate::services::management_events::ManagementEvents>,
-    ) -> Self {
-        self.ledger = Some(ledger);
-        self.reports_changed = Some(events);
+    pub(crate) fn with_delivery_recorder(mut self, recorder: DeliveryRecorder) -> Self {
+        self.delivery_recorder = Some(recorder);
         self
     }
 
@@ -111,7 +233,6 @@ impl RequestObservation {
         &self,
         mut incoming: BTreeMap<String, String>,
     ) -> BTreeMap<String, String> {
-        // A caller's case variant must not shadow EMP's correlation identifier.
         incoming.retain(|name, _| {
             !name.eq_ignore_ascii_case("x-emp-request-id")
                 && !name.eq_ignore_ascii_case("x-emp-probe")
@@ -120,7 +241,7 @@ impl RequestObservation {
             incoming.insert("X-EMP-Request-ID".into(), id.into());
         }
         if let Some(kind) = self.fields["operation"].as_str()
-            && emp_state::diagnostics::MODEL_TEST_OPERATIONS.contains(&kind)
+            && emp_domain::MODEL_TEST_OPERATIONS.contains(&kind)
         {
             incoming.insert("X-EMP-Probe".into(), kind.into());
         }
@@ -137,7 +258,7 @@ impl RequestObservation {
             self.execution_started.get_or_insert(self.phase_started);
         }
         self.phase = phase;
-        self.diagnostics.journal.event(
+        self.delivery.diagnostics.journal.event(
             "info",
             "request_phase_started",
             &json!({
@@ -166,7 +287,7 @@ impl RequestObservation {
         stream: Option<&Value>,
     ) {
         self.fields["requested_effort"] = json!(reasoning_effort(reasoning, input, metadata));
-        if self.fields["transport"] == "http" && stream.is_some_and(emp_core::json_truthy) {
+        if self.fields["transport"] == "http" && stream.is_some_and(emp_domain::json_truthy) {
             self.fields["transport"] = json!("sse");
             self.fields["requested_transport"] = json!("sse");
         }
@@ -185,30 +306,35 @@ impl RequestObservation {
 
     pub(crate) fn selected(&mut self, route: &ResolvedRoute) {
         self.errors.select(route);
-        let mut fields = route_fields(route, &self.diagnostics);
+        let mut fields = route_fields(route, &self.delivery.diagnostics);
         self.fields.as_object_mut().unwrap().extend(fields.clone());
         fields.insert("request_id".into(), self.fields["request_id"].clone());
         fields.insert(
             "requested_effort".into(),
             self.fields["requested_effort"].clone(),
         );
-        self.diagnostics
-            .journal
-            .event("info", "request_route_selected", &Value::Object(fields));
+        self.delivery.diagnostics.journal.event(
+            "info",
+            "request_route_selected",
+            &Value::Object(fields),
+        );
     }
 
-    /// Record the local failure before delivery, independently of whether the
-    /// client socket accepts the error. Never infer history failures from
-    /// arbitrary upstream JSON or normal previous-response fallback events.
+    /// Record local failure independently of socket delivery; upstream JSON and normal
+    /// previous-response fallback never establish a history failure.
     pub(crate) fn history_failed(&mut self, error: &HistoryError) {
-        self.fields["error_origin"] = json!("emp");
+        self.delivery
+            .facts
+            .lock()
+            .expect("request delivery")
+            .error_origin = Some("emp");
         let diagnostic = error.diagnostic();
         let failure = json!({
             "category":diagnostic.category, "reason":diagnostic.reason,
             "phase":self.phase.name(),
         });
         self.fields["history_failure"] = failure;
-        self.diagnostics.journal.event(
+        self.delivery.diagnostics.journal.event(
             "warning",
             "history_reconstruction_failed",
             &json!({
@@ -221,18 +347,13 @@ impl RequestObservation {
         );
     }
 
-    /// Return the original result unchanged; observation cannot change control flow.
-    /// A successful local write is not an acknowledgement from the client.
+    /// Preserve control flow and results; a successful local write is no client acknowledgement.
     pub(crate) fn written<T, E>(&mut self, result: Result<T, E>, terminal: bool) -> Result<T, E> {
-        if result.is_ok() {
-            let count = self.fields["writes_completed"].as_u64().unwrap_or(0);
-            self.fields["writes_completed"] = json!(count.saturating_add(1));
-            if terminal {
-                self.fields["terminal_written"] = json!(true);
-            }
-        } else {
-            self.fields["write_failed"] = json!(true);
-        }
+        self.delivery
+            .facts
+            .lock()
+            .expect("request delivery")
+            .written(result.is_ok(), terminal);
         result
     }
 
@@ -241,8 +362,12 @@ impl RequestObservation {
         event: &Value,
         result: Result<T, E>,
     ) -> Result<T, E> {
-        self.record_event_error(event, result.is_ok(), None);
-        self.event_type_written(event["type"].as_str().unwrap_or_default(), result)
+        self.record_event_delivery(
+            Some(event),
+            event["type"].as_str().unwrap_or_default(),
+            false,
+            result,
+        )
     }
 
     pub(crate) fn upstream_event_written<T, E>(
@@ -250,65 +375,95 @@ impl RequestObservation {
         event: &Value,
         result: Result<T, E>,
     ) -> Result<T, E> {
-        self.record_event_error(event, result.is_ok(), Some("upstream"));
-        self.event_type_written(event["type"].as_str().unwrap_or_default(), result)
+        self.record_event_delivery(
+            Some(event),
+            event["type"].as_str().unwrap_or_default(),
+            true,
+            result,
+        )
     }
 
-    fn record_event_error(&mut self, event: &Value, delivered: bool, boundary: Option<&str>) {
-        let error = event.get("error").or_else(|| {
-            event
-                .get("response")
-                .and_then(|response| response.get("error"))
-        });
-        if let Some(error) = error.filter(|error| error.is_object()) {
-            let origin = boundary.unwrap_or_else(|| {
-                error["origin"]
-                    .as_str()
-                    .filter(|origin| {
-                        matches!(
-                            *origin,
-                            "emp" | "upstream" | "transport" | "claude_cli" | "client"
-                        )
-                    })
-                    .unwrap_or("unknown")
-            });
-            self.fields["error_origin"] = json!(origin);
-            self.fields["error_code"] = json!(emp_state::diagnostics::schema::id(&error["code"]));
-            self.diagnostics.journal.event("warning", "response_error", &json!({
-                "request_id":self.fields["request_id"], "connection_id":self.fields["connection_id"],
-                "phase":self.phase.name(), "error_origin":origin, "error_code":self.fields["error_code"],
-                "delivered":delivered,
-            }));
+    pub(crate) fn frame_event(
+        &self,
+        event: Option<&Value>,
+        event_type: &str,
+        upstream: bool,
+    ) -> FrameDiagnostics {
+        FrameDiagnostics {
+            delivery: self.delivery.clone(),
+            phase: self.phase,
+            events: Some(FrameEvents::Event(EventDelivery::new(
+                event, event_type, upstream,
+            ))),
+        }
+    }
+
+    pub(crate) fn observe_terminal_event(&mut self, event_type: &str) {
+        if self.fields["terminal_event_observed"] == true || terminal_outcome(event_type).is_none()
+        {
+            return;
+        }
+        self.fields["terminal_event_observed"] = json!(true);
+        self.delivery.diagnostics.journal.event(
+            "info",
+            "request_terminal_observed",
+            &json!({
+                "request_id": self.fields["request_id"],
+                "route": self.fields["route"],
+                "phase": "terminal_validation",
+                "terminal_event_observed": true,
+            }),
+        );
+    }
+
+    pub(crate) fn frame_chunk(
+        &self,
+        events: Vec<serde_json::Map<String, Value>>,
+    ) -> FrameDiagnostics {
+        let events = events
+            .into_iter()
+            .map(|event| {
+                let event = Value::Object(event);
+                EventDelivery::new(
+                    Some(&event),
+                    event["type"].as_str().unwrap_or_default(),
+                    false,
+                )
+            })
+            .collect();
+        FrameDiagnostics {
+            delivery: self.delivery.clone(),
+            phase: self.phase,
+            events: Some(FrameEvents::Chunk(events)),
         }
     }
 
     pub(crate) fn buffered_error(&mut self, body: &[u8], delivered: bool) {
-        // Only own bounded error JSON is inspected, never a successful reply.
         if body.len() <= 64 * 1024
             && let Ok(event) = serde_json::from_slice(body)
+            && let Some(error) = EventError::from_event(&event, false)
         {
-            self.record_event_error(&event, delivered, None);
+            let mut facts = self.delivery.facts.lock().expect("request delivery");
+            self.delivery
+                .event_error(&mut facts, error, self.phase, delivered);
         }
     }
 
-    pub(crate) fn event_type_written<T, E>(
+    fn record_event_delivery<T, E>(
         &mut self,
+        event: Option<&Value>,
         event_type: &str,
+        upstream: bool,
         result: Result<T, E>,
     ) -> Result<T, E> {
-        let terminal = match event_type {
-            "response.completed" => Some("completed"),
-            "response.incomplete" => Some("incomplete"),
-            "response.failed" => Some("failed"),
-            "error" => Some("error"),
-            _ => None,
-        };
-        if result.is_ok()
-            && let Some(kind) = terminal
-        {
-            self.fields["downstream_terminal"] = json!(kind);
-        }
-        self.written(result, terminal.is_some())
+        let mut facts = self.delivery.facts.lock().expect("request delivery");
+        self.delivery.event(
+            &mut facts,
+            EventDelivery::new(event, event_type, upstream),
+            self.phase,
+            result.is_ok(),
+        );
+        result
     }
 
     pub(crate) fn http_response(&mut self, status: &Value, result: std::io::Result<()>) {
@@ -318,49 +473,104 @@ impl RequestObservation {
     }
 }
 
-impl Drop for RequestObservation {
-    fn drop(&mut self) {
+impl EventError {
+    fn from_event(event: &Value, upstream: bool) -> Option<Self> {
+        let error = event
+            .get("error")
+            .or_else(|| event.get("response")?.get("error"))?;
+        if !error.is_object() {
+            return None;
+        }
+        let origin = if upstream {
+            "upstream"
+        } else {
+            ["emp", "upstream", "transport", "claude_cli", "client"]
+                .into_iter()
+                .find(|origin| error["origin"].as_str() == Some(*origin))
+                .unwrap_or("unknown")
+        };
+        Some(Self {
+            origin,
+            code: schema::id(&error["code"]),
+        })
+    }
+}
+
+fn terminal_outcome(event_type: &str) -> Option<&'static str> {
+    match event_type {
+        "response.completed" => Some("completed"),
+        "response.incomplete" => Some("incomplete"),
+        "response.failed" => Some("failed"),
+        "error" => Some("error"),
+        _ => None,
+    }
+}
+
+impl RequestObservation {
+    fn finish(&mut self) {
         if let Some(continuation) = &self.continuation {
             self.fields["native_continuation"] =
                 serde_json::to_value(continuation).expect("content-free continuation facts");
             self.fields["native_continuation"]["byte_scope"] = json!("websocket_text_payload");
         }
         self.close_phase();
-        self.fields["last_phase"] = json!(self.phase.name());
-        self.fields["duration_ms"] = json!(self.started.elapsed().as_millis() as u64);
+        let duration_ms = self.started.elapsed().as_millis() as u64;
         self.fields["handler_panicked"] = json!(std::thread::panicking());
-        self.fields["delivery"] = json!(if self.fields["write_failed"] == true {
-            "write_failed"
-        } else if self.fields["terminal_written"] == true {
-            "terminal_written"
-        } else if self.fields["writes_completed"].as_u64().unwrap_or(0) > 0 {
-            "partial"
-        } else {
-            "not_observed"
-        });
-        if let Some(ledger) = &self.ledger
+        let mut delivery = {
+            let facts = self.delivery.facts.lock().expect("request delivery");
+            self.fields["write_failed"] = json!(facts.write_failed);
+            self.fields["terminal_written"] = json!(facts.terminal_written);
+            let mut delivery = json!({
+                "last_phase":self.phase.name(),
+                "duration_ms":duration_ms,
+                "response_status":self.fields["response_status"],
+                "writes_completed":facts.writes_completed,
+                "downstream_terminal":facts.downstream_terminal.unwrap_or("unknown"),
+                "delivery":if facts.write_failed {
+                    "write_failed"
+                } else if facts.terminal_written {
+                    "terminal_written"
+                } else if facts.writes_completed > 0 {
+                    "partial"
+                } else {
+                    "not_observed"
+                },
+            });
+            if let Some(origin) = facts.error_origin {
+                delivery["error_origin"] = json!(origin);
+            }
+            if let Some(code) = &facts.error_code {
+                delivery["error_code"] = json!(code);
+            }
+            delivery
+        };
+        if let Some(recorder) = &self.delivery_recorder
             && let Some(id) = self.fields["request_id"].as_str()
         {
-            match ledger.record_call_delivery(
+            recorder.record(
                 id,
                 self.fields["operation"].as_str().unwrap_or("responses"),
-                &self.fields,
-            ) {
-                Ok(()) => {
-                    if let Some(events) = &self.reports_changed {
-                        events.publish(crate::services::management_events::Change::Usage);
-                    }
-                }
-                Err(_) => self.diagnostics.journal.event(
-                    "error",
-                    "call_delivery_save_failed",
-                    &json!({"request_id":id}),
-                ),
-            }
+                &delivery,
+            );
         }
-        self.diagnostics
+        self.fields
+            .as_object_mut()
+            .unwrap()
+            .append(delivery.as_object_mut().unwrap());
+        self.delivery
+            .diagnostics
             .journal
             .event("info", "request_finished", &self.fields);
+    }
+}
+
+impl Drop for RequestObservation {
+    fn drop(&mut self) {
+        if self.fields["transport"] == "websocket" {
+            tokio::task::block_in_place(|| self.finish());
+        } else {
+            self.finish();
+        }
     }
 }
 
@@ -381,7 +591,7 @@ pub(crate) fn route_fields(
     let event = json!({"provider_id":route.provider_id,"upstream_model":route.upstream_model,
         "model_id":route.requested_model,"resolved_protocol":route.protocol,"dialect":route.dialect,
         "route_source":route.source,"endpoint_fingerprint":route.endpoint_fingerprint});
-    let safe = emp_state::diagnostics::schema::route_record(&event, &diagnostics.journal);
+    let safe = schema::route_record(&event, &diagnostics.journal);
     [
         "provider_id",
         "upstream_model",
@@ -397,192 +607,4 @@ pub(crate) fn route_fields(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn records(root: &std::path::Path) -> Vec<Value> {
-        std::fs::read_dir(root.join("logs"))
-            .unwrap()
-            .flat_map(|entry| {
-                std::fs::read_to_string(entry.unwrap().path())
-                    .unwrap()
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect::<Vec<Value>>()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn error_receipts_record_the_boundary_without_trusting_upstream_claims_or_logging_content() {
-        let root = tempfile::tempdir().unwrap();
-        let diagnostics = Arc::new(Diagnostics::new(&root.path().canonicalize().unwrap()));
-        let event = json!({"type":"error","error":{"code":"quota_exhausted","origin":"emp","message":"private-provider-detail"}});
-        let mut receipt = RequestObservation::new(
-            Arc::clone(&diagnostics),
-            Some("0123456789abcdef".into()),
-            None,
-            "websocket",
-            "responses",
-        );
-        receipt.phase(Phase::Execute);
-        receipt
-            .upstream_event_written(&event, Ok::<_, ()>(()))
-            .unwrap();
-        drop(receipt);
-        let mut receipt = RequestObservation::new(
-            diagnostics,
-            Some("fedcba9876543210".into()),
-            None,
-            "websocket",
-            "responses",
-        );
-        receipt.phase(Phase::ValidateInput);
-        let event = json!({"type":"error","error":{"code":"invalid_request","origin":"emp","message":"private-input-detail"}});
-        receipt
-            .event_written(
-                &event,
-                Err::<(), _>(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
-            )
-            .unwrap_err();
-        drop(receipt);
-        let journal = records(root.path());
-        let failures: Vec<_> = journal
-            .iter()
-            .filter(|event| event["event"] == "response_error")
-            .collect();
-        assert_eq!(failures.len(), 2);
-        assert_eq!(failures[0]["fields"]["error_origin"], "upstream");
-        assert_eq!(failures[0]["fields"]["error_code"], "quota_exhausted");
-        assert_eq!(failures[0]["fields"]["delivered"], true);
-        assert_eq!(failures[1]["fields"]["error_origin"], "emp");
-        assert_eq!(failures[1]["fields"]["phase"], "validate_input");
-        assert_eq!(failures[1]["fields"]["delivered"], false);
-        assert!(
-            !serde_json::to_string(&journal)
-                .unwrap()
-                .contains("private-")
-        );
-    }
-
-    #[test]
-    fn a_failed_terminal_write_is_not_completion_and_does_not_change_the_error() {
-        let root = tempfile::tempdir().unwrap();
-        let diagnostics = Arc::new(Diagnostics::new(&root.path().canonicalize().unwrap()));
-        let mut receipt = RequestObservation::new(
-            diagnostics,
-            Some("0123456789abcdef".into()),
-            None,
-            "sse",
-            "responses",
-        );
-        receipt.phase(Phase::Execute);
-        let terminal = json!({"type":"response.completed","response":{"output":"private-answer"}});
-        let error = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "private-error");
-        let result: std::io::Result<()> = receipt.event_written(&terminal, Err(error));
-        assert_eq!(result.unwrap_err().to_string(), "private-error");
-        drop(receipt);
-        let records = records(root.path());
-        let done = records
-            .iter()
-            .find(|r| r["event"] == "request_finished")
-            .unwrap();
-        assert_eq!(done["fields"]["delivery"], "write_failed");
-        assert_eq!(done["fields"]["terminal_written"], false);
-        assert_eq!(done["fields"]["downstream_terminal"], "unknown");
-        assert!(done["fields"]["phase_ms"]["caller_access"].is_number());
-        assert!(
-            !serde_json::to_string(&records)
-                .unwrap()
-                .contains("private-")
-        );
-    }
-
-    #[test]
-    fn partial_and_successful_delivery_remain_distinct_even_when_dropped() {
-        for terminal in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let diagnostics = Arc::new(Diagnostics::new(&root.path().canonicalize().unwrap()));
-            let mut receipt =
-                RequestObservation::new(diagnostics, None, None, "websocket", "responses");
-            let event = json!({"type":if terminal { "response.incomplete" } else { "response.output_text.delta" },"delta":"private-output"});
-            assert_eq!(receipt.event_written(&event, Ok::<_, ()>(7)), Ok(7));
-            drop(receipt);
-            let records = records(root.path());
-            let done: Vec<_> = records
-                .iter()
-                .filter(|r| r["event"] == "request_finished")
-                .collect();
-            assert_eq!(done.len(), 1);
-            assert_eq!(
-                done[0]["fields"]["delivery"],
-                if terminal {
-                    "terminal_written"
-                } else {
-                    "partial"
-                }
-            );
-            assert_eq!(
-                done[0]["fields"]["downstream_terminal"],
-                if terminal { "incomplete" } else { "unknown" }
-            );
-        }
-    }
-
-    #[test]
-    fn history_reason_survives_a_failed_write_and_unknown_text_is_not_logged() {
-        for (reason, category, expected) in [
-            (
-                "compaction_summary_missing",
-                "checkpoint",
-                "compaction_summary_missing",
-            ),
-            (
-                "private_history_content",
-                "unknown",
-                "history_reason_unknown",
-            ),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let diagnostics = Arc::new(Diagnostics::new(&root.path().canonicalize().unwrap()));
-            let mut receipt = RequestObservation::new(
-                diagnostics,
-                Some("0123456789abcdef".into()),
-                None,
-                "sse",
-                "responses",
-            );
-            receipt.phase(Phase::PrepareHistory);
-            receipt.history_failed(&HistoryError::new(reason));
-            let write: std::io::Result<()> = Err(std::io::ErrorKind::BrokenPipe.into());
-            assert_eq!(
-                receipt
-                    .event_type_written("response.failed", write)
-                    .unwrap_err()
-                    .kind(),
-                std::io::ErrorKind::BrokenPipe
-            );
-            drop(receipt);
-            let records = records(root.path());
-            let failure = records
-                .iter()
-                .find(|r| r["event"] == "history_reconstruction_failed")
-                .unwrap();
-            let done = records
-                .iter()
-                .find(|r| r["event"] == "request_finished")
-                .unwrap();
-            assert_eq!(
-                failure["fields"]["request_id"],
-                done["fields"]["request_id"]
-            );
-            assert_eq!(failure["fields"]["reason"], expected);
-            assert_eq!(
-                done["fields"]["history_failure"],
-                json!({"phase":"prepare_history", "category":category, "reason":expected})
-            );
-            assert_eq!(done["fields"]["delivery"], "write_failed");
-            assert!(!serde_json::to_string(&records).unwrap().contains("private"));
-        }
-    }
-}
+mod tests;

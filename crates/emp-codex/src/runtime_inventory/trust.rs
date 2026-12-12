@@ -1,7 +1,3 @@
-//! Executable trust checks applied before any inventory candidate is run.
-//!
-//! The rule is shared with quota app-server processes; see
-//! [`crate::executable_trust`].
 use std::path::{Path, PathBuf};
 
 /// Return the canonical path of `path` if it may be executed for probing.

@@ -1,8 +1,3 @@
-//! Bounded transport primitives for EMP.
-//!
-//! Owns HTTP/WebSocket I/O, content decoding and wire-size admission.
-//! Protocol projection remains in `emp-protocol`.
-
 use serde_json::{Map, Value};
 use std::fmt;
 
@@ -11,10 +6,10 @@ mod content_encoding;
 mod failure;
 mod http_client;
 mod http_policy;
+pub mod lan_datagram;
 mod system_memory;
 mod system_proxy;
 mod websocket;
-mod websocket_pump;
 pub use admission::{
     MAX_EXPANDED_REQUEST_BYTES, MAX_PROXY_REQUEST_BYTES, MEMORY_RESERVATION_FACTOR,
     MIN_MEMORY_HEADROOM_BYTES, MemoryStatus, REQUEST_GROWTH_QUANTUM, RequestBudget,
@@ -24,8 +19,7 @@ pub use admission::{
 pub use content_encoding::{ContentDecodeError, decode_content, zstd_encode};
 pub use failure::{
     FailureClass, FailurePhase, HttpFailureInput, NetworkFailureKind, UpstreamFailure,
-    external_backoff_delay, external_http_retry_allowed, http_failure, network_failure,
-    normalize_error_class, protocol_fallback_allowed, public_failure_message, retry_allowed,
+    http_failure, network_failure, normalize_error_class, public_failure_message,
     status_error_class,
 };
 pub use http_client::{
@@ -33,18 +27,26 @@ pub use http_client::{
 };
 pub use http_policy::{
     ConnectionPoolPolicy, HttpClientPolicy, HttpClientPolicyError, HttpMethod, ProxyEnvironment,
-    ProxyOrigin, ProxyPolicy, ProxySnapshot, ProxySource, RequestPlan, TimeoutPolicy,
+    ProxyOrigin, ProxyPolicy, ProxySnapshot, ProxySource, RequestPlan, TimeoutPolicy, bearer_token,
 };
 pub use system_memory::system_memory_status;
+#[doc(hidden)]
+pub use websocket::websocket_codec;
 pub use websocket::{
-    ClientWebSocket, ClientWebSocketError, MAX_RESPONSES_WEBSOCKET_BYTES, WebSocketConnection,
-    WebSocketError, WebSocketTraffic, websocket_accept,
+    AsyncClientWebSocket, ClientWebSocketError, DEFAULT_WEBSOCKET_MESSAGE_BYTES, LocalWebSocket,
+    MAX_RESPONSES_WEBSOCKET_BYTES, WebSocketError, WebSocketEvent, WebSocketReader,
+    WebSocketTraffic, WebSocketWriter, split_websocket, websocket_accept,
 };
-pub use websocket_pump::{
-    ClientWebSocketPump, ConfirmationError, DEFAULT_PUMP_CHANNEL_CAPACITY,
-    DEFAULT_WEBSOCKET_MESSAGE_BYTES, PumpCommand, PumpEvent, WebSocketPoll, WebSocketPumpConfig,
-    WriteReceipt,
-};
+
+pub async fn bind_loopback() -> std::io::Result<(tokio::net::TcpListener, std::num::NonZeroU16)> {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = listener
+        .local_addr()?
+        .port()
+        .try_into()
+        .expect("bound loopback port");
+    Ok((listener, port))
+}
 
 pub const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
 
@@ -99,17 +101,14 @@ impl fmt::Display for TransportError {
 
 impl std::error::Error for TransportError {}
 
-/// Incrementally parses JSON objects from SSE `data:` fields.
-///
-/// Network chunk boundaries are deliberately invisible. `[DONE]` ends only
-/// its own event because some compatible gateways append a real terminal
-/// event after it. Unknown SSE fields and comments are ignored as in Python.
+/// Parse SSE data JSON across network chunks, ignoring unknown fields and comments;
+/// `[DONE]` ends only its event because compatible gateways may send a terminal event afterward.
 #[derive(Debug, Clone)]
 pub struct SseJsonParser {
     limit: usize,
     pending: Vec<u8>,
-    /// Prefix of `pending` already known to contain no newline.
-    pending_scanned: usize,
+    skip_line: bool,
+    discard_event: bool,
     data_lines: Vec<Vec<u8>>,
     data_bytes: usize,
 }
@@ -132,7 +131,8 @@ impl SseJsonParser {
         Ok(Self {
             limit,
             pending: Vec::new(),
-            pending_scanned: 0,
+            skip_line: false,
+            discard_event: false,
             data_lines: Vec::new(),
             data_bytes: 0,
         })
@@ -150,28 +150,44 @@ impl SseJsonParser {
     }
 
     pub fn push_frames(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>, TransportError> {
-        self.pending.extend_from_slice(chunk);
+        self.push_frame_results(chunk).into_iter().collect()
+    }
+
+    pub fn push_frame_results(&mut self, chunk: &[u8]) -> Vec<Result<SseFrame, TransportError>> {
         let mut output = Vec::new();
-        let mut consumed = 0;
-        let mut scan = self.pending_scanned.min(self.pending.len());
-        while let Some(relative) = self.pending[scan..].iter().position(|byte| *byte == b'\n') {
-            let end = scan + relative;
-            if end - consumed > self.limit {
-                return Err(Self::too_large());
+        for fragment in chunk.split_inclusive(|byte| *byte == b'\n') {
+            let complete = fragment.ends_with(b"\n");
+            let line = fragment.strip_suffix(b"\n").unwrap_or(fragment);
+            if self.skip_line {
+                self.skip_line = !complete;
+                continue;
             }
-            let line = self.pending[consumed..end].to_vec();
-            consumed = end + 1;
-            scan = consumed;
-            self.consume_line(&line, &mut output)?;
+            if self.pending.len().saturating_add(line.len()) > self.limit {
+                self.pending.clear();
+                self.skip_line = !complete;
+                if !self.discard_event {
+                    self.discard_event = true;
+                    self.data_lines.clear();
+                    self.data_bytes = 0;
+                    output.push(Err(Self::too_large()));
+                }
+                continue;
+            }
+            if !complete {
+                self.pending.extend_from_slice(line);
+                break;
+            }
+            if self.pending.is_empty() {
+                self.consume_line(line, &mut output);
+            } else {
+                let mut pending = std::mem::take(&mut self.pending);
+                pending.extend_from_slice(line);
+                self.consume_line(&pending, &mut output);
+                pending.clear();
+                self.pending = pending;
+            }
         }
-        if consumed != 0 {
-            self.pending.drain(..consumed);
-        }
-        self.pending_scanned = self.pending.len();
-        if self.pending.len() > self.limit {
-            return Err(Self::too_large());
-        }
-        Ok(output)
+        output
     }
 
     pub fn finish(self) -> Result<Vec<Map<String, Value>>, TransportError> {
@@ -188,32 +204,29 @@ impl SseJsonParser {
     pub fn finish_frames(mut self) -> Result<Vec<SseFrame>, TransportError> {
         let mut output = Vec::new();
         if !self.pending.is_empty() {
-            if self.pending.len() > self.limit {
-                return Err(Self::too_large());
-            }
             let line = std::mem::take(&mut self.pending);
-            self.consume_line(&line, &mut output)?;
+            self.consume_line(&line, &mut output);
         }
-        if let Some(event) = self.finish_event()? {
-            output.push(event);
+        if !self.discard_event {
+            output.extend(self.finish_event().transpose());
         }
-        Ok(output)
+        output.into_iter().collect()
     }
 
-    fn consume_line(
-        &mut self,
-        raw: &[u8],
-        output: &mut Vec<SseFrame>,
-    ) -> Result<(), TransportError> {
+    fn consume_line(&mut self, raw: &[u8], output: &mut Vec<Result<SseFrame, TransportError>>) {
         let line = raw.strip_suffix(b"\r").unwrap_or(raw);
         if line.is_empty() {
-            if let Some(event) = self.finish_event()? {
-                output.push(event);
-            }
-        } else if let Some(value) = line.strip_prefix(b"data:") {
-            self.append_data(trim_ascii_start(value))?;
+            self.discard_event = false;
+            output.extend(self.finish_event().transpose());
+        } else if !self.discard_event
+            && let Some(value) = line.strip_prefix(b"data:")
+            && let Err(error) = self.append_data(trim_ascii_start(value))
+        {
+            self.discard_event = true;
+            self.data_lines.clear();
+            self.data_bytes = 0;
+            output.push(Err(error));
         }
-        Ok(())
     }
 
     fn append_data(&mut self, value: &[u8]) -> Result<(), TransportError> {
@@ -296,4 +309,62 @@ where
     }
     output.extend(parser.finish()?);
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive_and_any_blank_run_separates_the_token() {
+        for value in [
+            "Bearer key",
+            "bearer key",
+            "BEARER \t  key ",
+            " bEaReR\tkey",
+        ] {
+            assert_eq!(bearer_token(value), Some("key"), "{value:?}");
+        }
+        for value in ["Bearerkey", "Basic key", "Bearer", "Bearer   ", ""] {
+            assert_eq!(bearer_token(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn oversized_frame_cannot_grow_buffers_while_waiting_for_its_blank_line() {
+        let mut parser = SseJsonParser::with_limit(32).unwrap();
+        assert!(
+            parser
+                .push_frame_results(b"data: {\"abandoned\":\n")
+                .is_empty()
+        );
+        assert!(parser.push_frame_results(b"data: ").is_empty());
+        let capacity = parser.pending.capacity();
+        assert_eq!(
+            parser
+                .push(b"abcdefghijklmnopqrstuvwxyz0123456789")
+                .unwrap_err()
+                .reason(),
+            TransportErrorReason::SseEventTooLarge
+        );
+        for _ in 0..16 {
+            assert!(parser.push_frame_results(&[b'x'; 4096]).is_empty());
+            assert!(parser.pending.is_empty());
+            assert_eq!(parser.pending.capacity(), capacity);
+            assert!(parser.data_lines.is_empty());
+            assert_eq!(parser.data_bytes, 0);
+        }
+        let events = parser
+            .push(b"\r\ndata: {\"ignored\":true}\r\n\r\ndata: {\"next\":true}\r\n\r\n")
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                serde_json::json!({"next": true})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            ]
+        );
+    }
 }

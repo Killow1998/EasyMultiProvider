@@ -1,4 +1,3 @@
-//! HTTP/SSE fallback and external streams delivered through the downstream WebSocket.
 use super::{Turn, TurnResult};
 use crate::api::failure_response::{
     stream_failure_value, stream_failure_value_for_route, websocket_router_error,
@@ -8,53 +7,70 @@ use crate::app::ServerState;
 use crate::services::compaction::{
     CompactionError, SummaryExecutionError, external_compaction_response,
 };
-use crate::services::disconnect::DisconnectRace;
+use crate::services::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::services::events::{stream_event_activity, terminal_stream_event};
-use crate::services::{activity::ActivityGuard, native};
+use crate::services::providers::save_learned_protocol;
+use crate::services::{native, request_outcome::RequestGuard};
 use crate::util::random_hex;
+use emp_state::{config::LearnedProtocol, observed_at_now};
 use serde_json::Value;
+use tokio::task::block_in_place;
 
-pub(super) fn serve_compaction(
+pub(super) async fn serve_compaction(
     state: &ServerState,
     turn: &Turn,
-    websocket: &mut super::ObservedWebSocket<'_, '_>,
+    websocket: &mut super::ObservedWebSocket<'_>,
     monitor: &mut crate::services::disconnect::DisconnectMonitor,
 ) -> TurnResult {
-    let mut usage = crate::services::request_outcome::RequestOutcome::new(
-        state,
-        &turn.route,
-        &turn.body,
-        &turn.headers,
-        None,
-        "compact",
-    )
-    .started_at(websocket.observation.execution_started())
-    .transport("websocket");
-    let (response, candidate) = match external_compaction_response(
-        state,
-        &turn.route,
-        &turn.body,
-        &turn.headers,
-        &turn.ids,
-        Some(monitor),
-        &mut usage,
-    ) {
-        Ok(result) => result,
+    let started = websocket.observation.execution_started();
+    let result = block_in_place(|| {
+        let mut usage = RequestGuard::deferred_with_hooks(
+            state,
+            &turn.route,
+            &turn.body,
+            &turn.headers,
+            None,
+            "compact",
+            Some(&turn.hooks),
+        )
+        .started_at(started)
+        .transport("websocket");
+        let (response, candidate) = external_compaction_response(
+            state,
+            &turn.route,
+            &turn.body,
+            &turn.headers,
+            &turn.ids,
+            Some(&mut UpstreamCancel::WebSocketPeer(monitor)),
+            &mut usage,
+        )?;
+        usage.observe(&response);
+        usage.finish();
+        save_learned_protocol(
+            state,
+            LearnedProtocol::from_route(&turn.route, candidate.protocol, observed_at_now()),
+        );
+        Ok(response)
+    });
+    let response = match result {
+        Ok(response) => response,
         Err(error) => {
             let event = match error {
                 CompactionError::Execution(SummaryExecutionError::Disconnected) => {
-                    return if websocket.interrupted() {
+                    return if monitor.is_interrupted() {
                         TurnResult::Finished
                     } else {
                         TurnResult::Closed
                     };
                 }
                 CompactionError::InvalidSummary(reason) => {
-                    crate::api::failure_response::emp_websocket_error(
+                    let mut event = crate::api::failure_response::emp_websocket_error(
                         502,
                         "external_compaction_failed",
                         &format!("external_compaction_failed: reason={reason}"),
-                    )
+                    );
+                    event["error"]["failure_reason"] = reason.into();
+                    event
                 }
                 CompactionError::Route(error) => crate::api::failure_response::emp_websocket_error(
                     error.status(),
@@ -68,35 +84,37 @@ pub(super) fn serve_compaction(
                     crate::api::claude_response::websocket_value_for_route(&error, &turn.route)
                 }
             };
-            let _ = websocket.send_json(&event);
-            return TurnResult::Finished;
+            return if websocket.send_json(&event).await.is_ok() {
+                TurnResult::Finished
+            } else {
+                TurnResult::Closed
+            };
         }
     };
-    usage.observe(&response);
-    usage.finish();
-    crate::services::providers::persist_protocol_observation(state, &candidate);
-    let events = match emp_router::response_json_stream_events(response, &turn.ids, false) {
-        Ok(events) => events,
+    match emp_router::response_json_stream_events(response, &turn.ids, false) {
+        Ok(events) => {
+            for event in events {
+                if websocket.send_json(&event).await.is_err() {
+                    return TurnResult::Closed;
+                }
+            }
+        }
         Err(error) => {
-            let _ = websocket.send_json(&websocket_router_error_for_route(&error, &turn.route));
-            return TurnResult::Finished;
-        }
-    };
-    for event in events {
-        if websocket.send_json(&event).is_err() {
-            return TurnResult::Closed;
+            let event = websocket_router_error_for_route(&error, &turn.route);
+            if websocket.send_json(&event).await.is_err() {
+                return TurnResult::Closed;
+            }
         }
     }
     TurnResult::Finished
 }
 
-pub(super) fn serve_native(
+pub(super) async fn serve_native(
     state: &ServerState,
     turn: &Turn,
-    websocket: &mut super::ObservedWebSocket<'_, '_>,
+    websocket: &mut super::ObservedWebSocket<'_>,
     monitor: &mut crate::services::disconnect::DisconnectMonitor,
-    mut native_turn_activity: Option<ActivityGuard<'_>>,
-    previous_usage: Option<crate::services::request_outcome::RequestOutcome<'_>>,
+    usage: &mut RequestGuard<'_>,
 ) -> TurnResult {
     let Turn {
         route,
@@ -107,29 +125,36 @@ pub(super) fn serve_native(
         ..
     } = turn;
     let mut sent_output = false;
-    let _activity_guard = native_turn_activity.take().unwrap_or_else(|| {
-        state
-            .backend
-            .activity
-            .begin(crate::services::activity::ActivityIdentity::from_route(
-                route,
-            ))
-    });
-    let (mut upstream, usage) = match native::open_stream_result(
+    let execution_started = websocket.observation.execution_started();
+    let mut upstream = match native::open_stream(
         state,
         route,
         config,
         request_body,
         request_headers,
         ids,
-        previous_usage,
-    ) {
-        Ok(stream) => stream,
+        Some(&mut UpstreamCancel::WebSocketPeer(monitor)),
+        usage,
+    )
+    .await
+    {
+        Ok(Some(stream)) => stream,
+        Ok(None) => {
+            usage.websocket(execution_started);
+            native::record_open_disconnect(usage, monitor);
+            return if monitor.is_interrupted() {
+                TurnResult::Finished
+            } else {
+                TurnResult::Closed
+            };
+        }
         Err(error) => {
-            let _=websocket.send_json(&serde_json::json!({"type":"error","status":error.status,"error":error.body["error"]}));
+            usage.finish();
+            let _=websocket.send_json(&serde_json::json!({"type":"error","status":error.status,"error":error.body["error"]})).await;
             return TurnResult::Finished;
         }
     };
+    usage.websocket(execution_started);
     let state_headers = upstream
         .headers
         .iter()
@@ -139,35 +164,36 @@ pub(super) fn serve_native(
     if !state_headers.is_empty()
         && websocket
             .send_json(&serde_json::json!({"type":"response.metadata","headers":state_headers}))
+            .await
             .is_err()
     {
         return TurnResult::Closed;
     }
-    let mut usage = usage
-        .started_at(websocket.observation.execution_started())
-        .transport("websocket");
     loop {
-        let polled = crate::services::disconnect::raced(
-            &state.backend.transport.runtime,
-            Some(monitor),
-            upstream.next_event(),
-        );
+        let polled = monitor.race(upstream.next_event()).await;
         match polled {
             DisconnectRace::Disconnected => {
                 if websocket.interrupted() {
                     usage.interrupted();
                     return TurnResult::Finished;
                 }
-                usage.disconnected();
+                if monitor.is_draining() {
+                    usage.drained();
+                } else {
+                    usage.disconnected();
+                }
                 return TurnResult::Closed;
             }
             DisconnectRace::Ready(Ok(Some(mut event))) => {
                 usage.upstream_observation(&upstream.observation);
                 usage.observe(&event.body);
-                crate::services::context::record_event(state, route, request_body, &event.body);
+                block_in_place(|| {
+                    crate::services::context::record_event(state, route, request_body, &event.body)
+                });
                 sent_output |= stream_event_activity(&event.body).0;
                 if websocket
                     .send_stateless_json(&mut event.body, true)
+                    .await
                     .is_err()
                 {
                     return TurnResult::Closed;
@@ -182,9 +208,9 @@ pub(super) fn serve_native(
                 if sent_output {
                     let id = format!("resp_{}", random_hex(16).unwrap_or_else(|_| "0".repeat(32)));
                     let failure = stream_failure_value(&error, &id);
-                    let _ = websocket.send_json(&failure);
+                    let _ = websocket.send_json(&failure).await;
                 } else {
-                    let _ = websocket.send_json(&websocket_router_error(&error));
+                    let _ = websocket.send_json(&websocket_router_error(&error)).await;
                 }
                 break;
             }
@@ -193,11 +219,12 @@ pub(super) fn serve_native(
     TurnResult::Finished
 }
 
-pub(super) fn serve_external(
+pub(super) async fn serve_external(
     state: &ServerState,
     turn: &Turn,
-    websocket: &mut super::ObservedWebSocket<'_, '_>,
+    websocket: &mut super::ObservedWebSocket<'_>,
     monitor: &mut crate::services::disconnect::DisconnectMonitor,
+    usage: &mut RequestGuard<'_>,
 ) -> TurnResult {
     let Turn {
         route,
@@ -207,21 +234,17 @@ pub(super) fn serve_external(
         ..
     } = turn;
     let mut sent_output = false;
-    let _activity_guard =
-        state
-            .backend
-            .activity
-            .begin(crate::services::activity::ActivityIdentity::from_route(
-                route,
-            ));
-    let (mut upstream, candidate, usage) = match crate::services::external::open_stream(
+    let (mut upstream, candidate) = match crate::services::external::open_stream(
         state,
         route,
         request_body,
         request_headers,
         ids,
-        Some(monitor),
-    ) {
+        Some(&mut UpstreamCancel::WebSocketPeer(monitor)),
+        usage,
+    )
+    .await
+    {
         Ok(result) => result,
         Err(error) => {
             if matches!(
@@ -235,19 +258,14 @@ pub(super) fn serve_external(
                 };
             }
             let event = crate::api::failure_response::external_websocket_error(error);
-            let _ = websocket.send_json(&event);
+            usage.finish();
+            let _ = websocket.send_json(&event).await;
             return TurnResult::Finished;
         }
     };
-    let mut usage = usage
-        .started_at(websocket.observation.execution_started())
-        .transport("websocket");
+    usage.websocket(websocket.observation.execution_started());
     loop {
-        let polled = crate::services::disconnect::raced(
-            &state.backend.transport.runtime,
-            Some(monitor),
-            upstream.next_event(),
-        );
+        let polled = monitor.race(upstream.next_event()).await;
         usage.upstream_observation(&upstream.observation);
         match polled {
             DisconnectRace::Disconnected => {
@@ -259,23 +277,31 @@ pub(super) fn serve_external(
                 return TurnResult::Closed;
             }
             DisconnectRace::Ready(Ok(Some(mut event))) => {
+                let learned = if event.body["type"] == "response.completed" {
+                    LearnedProtocol::from_route(route, candidate.protocol, observed_at_now())
+                } else {
+                    None
+                };
                 usage.observe(&event.body);
-                crate::services::context::record_event(
-                    state,
-                    &candidate,
-                    request_body,
-                    &event.body,
-                );
+                block_in_place(|| {
+                    crate::services::context::record_event(
+                        state,
+                        &candidate,
+                        request_body,
+                        &event.body,
+                    )
+                });
                 sent_output |= stream_event_activity(&event.body).0;
                 if websocket
                     .send_stateless_json(&mut event.body, true)
+                    .await
                     .is_err()
                 {
                     return TurnResult::Closed;
                 }
                 if terminal_stream_event(&event.body) {
-                    if event.body["type"] == "response.completed" {
-                        crate::services::providers::persist_protocol_observation(state, &candidate);
+                    if learned.is_some() {
+                        block_in_place(|| save_learned_protocol(state, learned));
                     }
                     break;
                 }
@@ -286,10 +312,11 @@ pub(super) fn serve_external(
                 if sent_output {
                     let id = format!("resp_{}", random_hex(16).unwrap_or_else(|_| "0".repeat(32)));
                     let failure = stream_failure_value_for_route(&error, &id, &candidate, true);
-                    let _ = websocket.send_json(&failure);
+                    let _ = websocket.send_json(&failure).await;
                 } else {
-                    let _ =
-                        websocket.send_json(&websocket_router_error_for_route(&error, &candidate));
+                    let _ = websocket
+                        .send_json(&websocket_router_error_for_route(&error, &candidate))
+                        .await;
                 }
                 break;
             }

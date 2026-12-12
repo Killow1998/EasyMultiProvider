@@ -1,10 +1,71 @@
 //! Authenticated API forwarding uses instance keys, never upstream credentials.
 use super::*;
 
+#[cfg(unix)]
+fn gateway_server() -> (TempDir, ServerHandle) {
+    let directory = emp_test_support::fixture_dir().unwrap();
+    install_legacy_planners(directory.path(), &["gateway", "decision"]);
+    let server = ServerHandle::start_with_config(
+        Ipv4Addr::LOCALHOST.into(),
+        0,
+        &directory.path().join("config.json"),
+    )
+    .unwrap();
+    (directory, server)
+}
+
+#[test]
+fn empty_slots_do_not_admit_gateway_or_decision_requests() {
+    let (_directory, server) = test_server();
+    let session = session_header(&server);
+    for response in [
+        request(&server, "/api/gateway/clients", &[&session]),
+        post(&server, "/v1/decisions", b"{}", &[&session]),
+    ] {
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        assert_eq!(
+            super::catalog_api_contract::parsed_body(&response)["error"]["code"],
+            "module_disabled"
+        );
+    }
+    server.shutdown().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn disabling_gateway_revokes_device_routing() {
+    let (_directory, server) = gateway_server();
+    let session = session_header(&server);
+    let issued = post(
+        &server,
+        "/api/gateway/clients",
+        br#"{"name":"Test PC"}"#,
+        &[&session],
+    );
+    assert!(issued.starts_with("HTTP/1.1 200"), "{issued}");
+    let device = super::catalog_api_contract::parsed_body(&issued);
+    let device = format!(
+        "Authorization: Bearer {}",
+        device["api_key"].as_str().unwrap()
+    );
+    assert!(post(&server, "/v1/responses", b"{}", &[&device]).starts_with("HTTP/1.1 400"));
+    let disabled = post(
+        &server,
+        "/api/modules",
+        br#"{"id":"gateway","action":"disable"}"#,
+        &[&session],
+    );
+    assert!(disabled.starts_with("HTTP/1.1 200"), "{disabled}");
+    let response = post(&server, "/v1/responses", b"{}", &[&device]);
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    server.shutdown().unwrap();
+}
+
+#[cfg(unix)]
 #[test]
 fn device_keys_remain_readable_across_restart_and_legacy_replacement_keeps_identity() {
     use sha2::{Digest, Sha256};
-    let (directory, server) = test_server();
+    let (directory, server) = gateway_server();
     let config = directory.path().join("config.json");
     let path = directory.path().join("state/gateway-clients.json");
     let value = |response: &str| -> Value {
@@ -17,7 +78,6 @@ fn device_keys_remain_readable_across_restart_and_legacy_replacement_keeps_ident
         br#"{"name":" Test PC "}"#,
         &[&session_header(&server)],
     ));
-    assert_eq!(issued["name"], "Test PC");
     let key = issued["api_key"].as_str().unwrap();
     let id = issued["id"].as_str().unwrap();
     let persisted = std::fs::read(&path).unwrap();
@@ -38,22 +98,15 @@ fn device_keys_remain_readable_across_restart_and_legacy_replacement_keeps_ident
     server.shutdown().unwrap();
     let server =
         ServerHandle::start_with_config(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &config).unwrap();
+    let identify =
+        |server: &ServerHandle, key: &str| crate::modules::gateway::identity(&server.state, key);
     let listed = value(&request(
         &server,
         "/api/gateway/clients",
         &[&session_header(&server)],
     ));
     assert_eq!(listed["clients"][0]["api_key"], key);
-    assert_eq!(
-        server
-            .state
-            .backend
-            .gateway_clients
-            .identify(key, &server.state.backend.modules)
-            .unwrap()
-            .id,
-        id
-    );
+    assert_eq!(identify(&server, key).unwrap().id, id);
     server.shutdown().unwrap();
     std::fs::write(&path,serde_json::to_vec(&json!([{"id":id,"name":"Test PC","digest":format!("{:x}",Sha256::digest(key.as_bytes())),"created_at":1.0}])).unwrap()).unwrap();
     let server =
@@ -66,16 +119,7 @@ fn device_keys_remain_readable_across_restart_and_legacy_replacement_keeps_ident
         ))["clients"][0]["api_key"]
             .is_null()
     );
-    assert_eq!(
-        server
-            .state
-            .backend
-            .gateway_clients
-            .identify(key, &server.state.backend.modules)
-            .unwrap()
-            .id,
-        id
-    );
+    assert_eq!(identify(&server, key).unwrap().id, id);
     let replaced = value(&post(
         &server,
         "/api/gateway/clients",
@@ -86,24 +130,8 @@ fn device_keys_remain_readable_across_restart_and_legacy_replacement_keeps_ident
     assert_eq!(replaced["name"], "Test PC");
     let replacement = replaced["api_key"].as_str().unwrap();
     assert_ne!(key, replacement);
-    assert!(
-        server
-            .state
-            .backend
-            .gateway_clients
-            .identify(key, &server.state.backend.modules)
-            .is_none()
-    );
-    assert_eq!(
-        server
-            .state
-            .backend
-            .gateway_clients
-            .identify(replacement, &server.state.backend.modules)
-            .unwrap()
-            .id,
-        id
-    );
+    assert!(identify(&server, key).is_none());
+    assert_eq!(identify(&server, replacement).unwrap().id, id);
     server.shutdown().unwrap();
     let server =
         ServerHandle::start_with_config(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &config).unwrap();
@@ -113,17 +141,12 @@ fn device_keys_remain_readable_across_restart_and_legacy_replacement_keeps_ident
     assert_eq!(listed["clients"][0]["created_at"], 1.0);
 
     let timeout = Duration::from_secs(5);
-    let mut websocket = emp_transport::ClientWebSocket::connect(
+    let mut websocket = emp_test_support::websocket::ClientWebSocket::connect(
         &format!("ws://{}/v1/responses", server.local_addr()),
         &BTreeMap::from([("Authorization".into(), format!("Bearer {replacement}"))]),
         timeout,
     )
     .unwrap();
-    websocket
-        .readiness_stream()
-        .unwrap()
-        .set_read_timeout(Some(timeout))
-        .unwrap();
     let body = json!({"id":id}).to_string();
     let mut removal = TcpStream::connect(server.local_addr()).unwrap();
     write!(
@@ -138,17 +161,10 @@ fn device_keys_remain_readable_across_restart_and_legacy_replacement_keeps_ident
         .send_json(&json!({"type":"response.create","model":"missing"}))
         .unwrap();
     assert_eq!(
-        websocket.poll_receive_text().unwrap(),
-        emp_transport::WebSocketPoll::Closed { code: Some(1008) }
+        websocket.poll_receive_text_with_timeout(timeout).unwrap(),
+        emp_test_support::websocket::WebSocketPoll::Closed { code: Some(1008) }
     );
-    assert!(
-        server
-            .state
-            .backend
-            .gateway_clients
-            .identify(replacement, &server.state.backend.modules)
-            .is_none()
-    );
+    assert!(identify(&server, replacement).is_none());
     assert_eq!(
         value(&request(&server, "/api/gateway/clients", &[&management]))["clients"],
         json!([])
@@ -156,9 +172,10 @@ fn device_keys_remain_readable_across_restart_and_legacy_replacement_keeps_ident
     server.shutdown().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn gateway_usage_rejects_invalid_periods_as_client_errors() {
-    let (_directory, server) = test_server();
+    let (_directory, server) = gateway_server();
     let session = session_header(&server);
     assert!(
         request(&server, "/api/gateway/usage?start=0&end=10", &[&session])
@@ -182,11 +199,12 @@ fn gateway_usage_rejects_invalid_periods_as_client_errors() {
     server.shutdown().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn gateway_key_survives_login_changes_and_cannot_open_management_endpoints() {
-    let (directory, server) = test_server();
+    let (directory, server) = gateway_server();
     let key = server.state.backend.gateway_key.clone();
-    let auth_path = &server.state.backend.accounts.native_auth_path;
+    let auth_path = &server.state.backend.codex.auth_path;
     let original = br#"{"auth_mode":"apikey","OPENAI_API_KEY":"native-fixture"}"#;
     emp_state::atomic_write_private_state(auth_path, original).unwrap();
     let authorization = format!("Authorization: Bearer {key}");
@@ -240,6 +258,7 @@ fn gateway_key_survives_login_changes_and_cannot_open_management_endpoints() {
     server.shutdown().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn jev_decisions_forward_the_body_and_provider_key_without_entering_the_model_catalog() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -248,7 +267,8 @@ fn jev_decisions_forward_the_body_and_provider_key_without_entering_the_model_ca
     let worker = thread::spawn(move || {
         for status in [200, 429] {
             let (mut stream, _) = listener.accept().unwrap();
-            let incoming = receive_upstream_request(&mut stream);
+            let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+            let incoming = receive_upstream_request(&stream, &deadline);
             send.send(incoming).unwrap();
             let body = if status == 200 {
                 br#"{"model":"typesafe/jev-1.14","answers":{"effort":"low"},"usage":{"input_tokens":5}}"#.as_slice()
@@ -269,7 +289,8 @@ fn jev_decisions_forward_the_body_and_provider_key_without_entering_the_model_ca
                 .unwrap();
         }
     });
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
+    install_legacy_planners(directory.path(), &["gateway", "decision"]);
     let config = directory.path().join("config.json");
     std::fs::write(&config, serde_json::to_vec(&json!({
         "providers":[{"id":"openrouter","base_url":endpoint,"auth_mode":"api_key","api_key":"provider-fixture"}],
@@ -324,6 +345,7 @@ fn jev_decisions_forward_the_body_and_provider_key_without_entering_the_model_ca
     worker.join().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn decision_settings_persist_and_route_native_payloads_with_per_service_defaults() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -332,7 +354,8 @@ fn decision_settings_persist_and_route_native_payloads_with_per_service_defaults
     let worker = thread::spawn(move || {
         for _ in 0..5 {
             let (mut stream, _) = listener.accept().unwrap();
-            let incoming = receive_upstream_request(&mut stream);
+            let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+            let incoming = receive_upstream_request(&stream, &deadline);
             let body = if incoming.0 == "/openai/v1/decisions" {
                 br#"{"model":"gpt-6-luna","answers":[{"name":"urgent","type":"predicate","probability":0.2}],"usage":{"input_tokens":7}}"#.as_slice()
             } else {
@@ -350,7 +373,8 @@ fn decision_settings_persist_and_route_native_payloads_with_per_service_defaults
                 .unwrap();
         }
     });
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
+    install_legacy_planners(directory.path(), &["gateway", "decision"]);
     let config = directory.path().join("config.json");
     let providers = [
         ("openai", "/openai/v1/decisions", "openai", "gpt-6-luna"),
@@ -414,7 +438,7 @@ fn decision_settings_persist_and_route_native_payloads_with_per_service_defaults
     );
     assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
     assert!(!saved.contains("key-openai"));
-    let mut invalid = candidate.clone();
+    let mut invalid = crate::tests::catalog_api_contract::parsed_body(&saved);
     invalid["providers"][0]["decision_api"]["protocol"] = json!("chat");
     assert!(
         post(

@@ -1,7 +1,15 @@
 //! Release gates: the complete asset set must match the source version and
 //! its checksums, and the GitHub release notes come from CHANGELOG.md.
 use crate::{Result, VERSION, project_root, sha256_file};
-use std::collections::BTreeSet;
+use emp_modules::{
+    Module,
+    handshake::{Capabilities, check_required_capabilities, required_capabilities},
+    legacy_v2::HOST_API,
+    manifest::{ApiRequirement, HOST_API_V3, HostApi, ModuleManifest},
+};
+use emp_updater::release::{MODULE_COMPAT, api3_asset, api3_channel};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -22,8 +30,7 @@ const PRIMARY_ARTIFACTS: [&str; 14] = [
     "EMP-macos-arm64.dmg",
 ];
 
-/// The downloads shown on the release page. The Linux installer reads the
-/// archive's checksum sidecar.
+/// Public downloads include archive checksum sidecars required by the Linux installer.
 const PUBLIC_ARTIFACTS: [&str; 9] = [
     "EMP-linux-x86_64-install.sh",
     "EMP-linux-x86_64.tar.gz",
@@ -36,75 +43,371 @@ const PUBLIC_ARTIFACTS: [&str; 9] = [
     "EMP.exe",
 ];
 
+const CORE_HOST_APIS: [HostApi; 2] = [
+    HostApi {
+        major: HOST_API as u16,
+        minor: 0,
+    },
+    HOST_API_V3,
+];
+const PLATFORMS: [(&str, &str); 5] = [
+    ("windows", "x86_64"),
+    ("linux", "x86_64"),
+    ("linux", "aarch64"),
+    ("macos", "x86_64"),
+    ("macos", "aarch64"),
+];
+
 fn module_artifacts() -> impl Iterator<Item = String> {
-    [
-        ("windows", "x86_64"),
-        ("linux", "x86_64"),
-        ("linux", "aarch64"),
-        ("macos", "x86_64"),
-        ("macos", "aarch64"),
-    ]
-    .into_iter()
-    .flat_map(|(os, arch)| emp_modules::Module::STANDARD.map(|module| module.asset_for(os, arch)))
+    PLATFORMS
+        .into_iter()
+        .flat_map(|(os, arch)| Module::STANDARD.map(|module| module.asset_for(os, arch)))
+}
+
+const API2_FREEZE: &str = "packaging/api2-freeze.json";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FrozenApi2 {
+    pub(crate) commit: String,
+    assets: BTreeMap<String, Api2Reference>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Api2Reference {
+    Pending,
+    Ready { sha256: String, size: u64 },
+}
+
+impl FrozenApi2 {
+    pub(crate) fn read(root: &Path) -> Result<Self> {
+        let input: Self = read_json(&root.join(API2_FREEZE))?;
+        if input.commit.len() != 40 || !input.commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!(
+                "{API2_FREEZE}: expected a full 40-character Git commit SHA"
+            ));
+        }
+        if input.assets.len() > module_artifacts().count() {
+            return Err(format!("{API2_FREEZE}: unexpected API2 references"));
+        }
+        for name in module_artifacts() {
+            if !input.assets.contains_key(&name) {
+                return Err(format!("{API2_FREEZE}: missing API2 reference for {name}"));
+            }
+        }
+        Ok(input)
+    }
+}
+
+pub(crate) fn api3_version(root: &Path, module: Module) -> Result<String> {
+    let (path, key) = if module == Module::Aero {
+        (root.join("modules/aero/worker_api3.py"), "VERSION")
+    } else {
+        (
+            root.join(format!("crates/emp-mod-{}-api3/Cargo.toml", module.id())),
+            "version",
+        )
+    };
+    let source =
+        fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    crate::check::modules::version(&source, key)
+        .filter(|version| emp_updater::release::module_version(version).is_some())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{}: invalid API3 module version", path.display()))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ModuleAsset {
+    id: String,
+    module_version: String,
+    host_api: ApiRequirement,
+    capabilities: Capabilities,
+    os: String,
+    arch: String,
+    name: String,
+    size: u64,
+    pub(crate) sha256: String,
+}
+
+impl ModuleAsset {
+    pub(crate) fn from_probe(
+        asset: &Path,
+        name: &str,
+        os: &str,
+        arch: &str,
+        manifest: ModuleManifest,
+        capabilities: Capabilities,
+    ) -> Result<Self> {
+        Ok(Self {
+            id: manifest.id,
+            module_version: manifest.module_version,
+            host_api: manifest.host_api,
+            capabilities,
+            os: os.into(),
+            arch: arch.into(),
+            name: name.into(),
+            size: asset_size(asset)?,
+            sha256: sha256_file(asset)?,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Compatibility {
+    schema: u8,
+    release_tag: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    core_host_apis: Option<[HostApi; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    core_required_capabilities: Option<BTreeMap<String, Capabilities>>,
+    assets: Vec<ModuleAsset>,
+}
+
+fn core_required_capabilities(core: bool) -> Option<BTreeMap<String, Capabilities>> {
+    core.then(|| {
+        Module::ALL
+            .into_iter()
+            .map(|module| {
+                let id = module.id();
+                let requirements = required_capabilities(id)
+                    .iter()
+                    .map(|&(name, version)| (name.to_owned(), version))
+                    .collect();
+                (id.to_owned(), requirements)
+            })
+            .collect()
+    })
+}
+
+struct ReleaseAssets {
+    core: bool,
+    frozen_api2: Option<FrozenApi2>,
+    modules: BTreeMap<String, (Module, String, &'static str, &'static str)>,
+}
+
+impl ReleaseAssets {
+    fn for_tag(root: &Path, tag: &str, version: &str) -> Result<Self> {
+        let core = tag == format!("v{version}");
+        let mut modules = BTreeMap::new();
+        for module in Module::ALL {
+            let prefix = api3_channel(module.id());
+            if core || tag.starts_with(&prefix) {
+                let version = api3_version(root, module)?;
+                if !core && tag != format!("{prefix}{version}") {
+                    return Err(format!(
+                        "release tag {tag:?} does not match source version {version}"
+                    ));
+                }
+                for (os, arch) in PLATFORMS {
+                    modules.insert(
+                        api3_asset(module.id(), os, arch),
+                        (module, version.clone(), os, arch),
+                    );
+                }
+            }
+        }
+        if modules.is_empty() {
+            return Err(format!(
+                "release tag {tag:?} does not match source version \"v{version}\" or an API3 module tag"
+            ));
+        }
+        Ok(Self {
+            core,
+            frozen_api2: core.then(|| FrozenApi2::read(root)).transpose()?,
+            modules,
+        })
+    }
+
+    fn binaries(&self) -> impl Iterator<Item = String> + '_ {
+        PRIMARY_ARTIFACTS
+            .into_iter()
+            .map(str::to_owned)
+            .chain(module_artifacts())
+            .filter(|_| self.core)
+            .chain(self.modules.keys().cloned())
+    }
+
+    fn public_files(&self) -> impl Iterator<Item = String> + '_ {
+        PUBLIC_ARTIFACTS
+            .into_iter()
+            .map(str::to_owned)
+            .chain(module_artifacts())
+            .filter(|_| self.core)
+            .chain(
+                self.modules
+                    .keys()
+                    .flat_map(|name| [name.clone(), format!("{name}.sha256")]),
+            )
+            .chain([MODULE_COMPAT.to_owned()])
+    }
+}
+
+fn asset_size(path: &Path) -> Result<u64> {
+    fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
+    fs::write(path, bytes).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn matrix_files(matrix: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    let mut files = BTreeMap::new();
+    for platform in
+        fs::read_dir(matrix).map_err(|error| format!("{}: {error}", matrix.display()))?
+    {
+        for entry in fs::read_dir(platform.map_err(|error| error.to_string())?.path())
+            .map_err(|error| error.to_string())?
+        {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(previous) = files.insert(name.clone(), path.clone()) {
+                return Err(format!(
+                    "duplicate release asset {name}: {} and {}",
+                    previous.display(),
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn merge_matrix(
+    tag: &str,
+    matrix: &Path,
+    output: &Path,
+    release: &ReleaseAssets,
+    manifest: Option<&Path>,
+) -> Result {
+    let mut files = matrix_files(matrix)?;
+    let mut assets = Vec::new();
+    for name in release.modules.keys() {
+        let report = format!("{name}.probe.json");
+        let path = files
+            .remove(&report)
+            .ok_or_else(|| format!("missing package probe: {report}"))?;
+        let asset: ModuleAsset = read_json(&path)?;
+        if asset.name != *name {
+            return Err(format!("package probe filename mismatch: {report}"));
+        }
+        assets.push(asset);
+    }
+    if files.contains_key(MODULE_COMPAT) {
+        return Err(format!("unexpected matrix asset: {MODULE_COMPAT}"));
+    }
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staging = tempfile::Builder::new()
+        .prefix(".emp-release-")
+        .tempdir_in(parent)
+        .map_err(|error| format!("{}: {error}", parent.display()))?;
+    let staged = staging.path().join("assets");
+    fs::create_dir(&staged).map_err(|error| format!("{}: {error}", staged.display()))?;
+    for (name, path) in files {
+        crate::copy(&path, &staged.join(name))?;
+    }
+    write_json(
+        &staged.join(MODULE_COMPAT),
+        &Compatibility {
+            schema: 1,
+            release_tag: tag.into(),
+            core_host_apis: release.core.then_some(CORE_HOST_APIS),
+            core_required_capabilities: core_required_capabilities(release.core),
+            assets,
+        },
+    )?;
+    validate_assets(tag, &staged, release)
+        .map_err(|error| format!("release validation failed: {error}"))?;
+    if output.exists() {
+        return Err(format!(
+            "{}: output directory already exists",
+            output.display()
+        ));
+    }
+    fs::rename(&staged, output).map_err(|error| format!("{}: {error}", output.display()))?;
+    if let Err(error) = write_public_manifest(output, release, manifest) {
+        fs::rename(output, &staged)
+            .map_err(|rollback| format!("{error}; restore {}: {rollback}", output.display()))?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn write_public_manifest(
+    artifacts: &Path,
+    release: &ReleaseAssets,
+    manifest: Option<&Path>,
+) -> Result {
+    let Some(manifest) = manifest else {
+        return Ok(());
+    };
+    let lines: String = release
+        .public_files()
+        .map(|name| format!("{}\n", artifacts.join(name).display()))
+        .collect();
+    fs::write(manifest, lines).map_err(|error| format!("write {}: {error}", manifest.display()))
 }
 
 pub fn validate_command(args: &[String]) -> Result {
     let usage = || {
-        "usage: cargo xtask validate-release --tag TAG --artifacts DIR [--public-manifest FILE]"
+        "usage: cargo xtask validate-release --tag TAG --artifacts DIR [--matrix DIR] [--public-manifest FILE]"
             .to_owned()
     };
-    let (mut tag, mut artifacts, mut manifest) = (None, None, None);
+    let (mut tag, mut artifacts, mut matrix, mut manifest) = (None, None, None, None);
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let value = args.next().ok_or_else(usage)?;
         match flag.as_str() {
             "--tag" => tag = Some(value.clone()),
             "--artifacts" => artifacts = Some(PathBuf::from(value)),
+            "--matrix" => matrix = Some(PathBuf::from(value)),
             "--public-manifest" => manifest = Some(PathBuf::from(value)),
             _ => return Err(usage()),
         }
     }
     let (tag, artifacts) = tag.zip(artifacts).ok_or_else(usage)?;
-    validate(&tag, &artifacts, VERSION)
-        .map_err(|error| format!("release validation failed: {error}"))?;
-    if let Some(manifest) = manifest {
-        let lines: String = PUBLIC_ARTIFACTS
-            .into_iter()
-            .map(str::to_owned)
-            .chain(module_artifacts())
-            .map(|name| format!("{}\n", artifacts.join(name).display()))
-            .collect();
-        fs::write(&manifest, lines)
-            .map_err(|error| format!("write {}: {error}", manifest.display()))?;
+    let release = ReleaseAssets::for_tag(&project_root(), &tag, VERSION)?;
+    if let Some(matrix) = matrix {
+        merge_matrix(&tag, &matrix, &artifacts, &release, manifest.as_deref())?;
+    } else {
+        validate_assets(&tag, &artifacts, &release)
+            .map_err(|error| format!("release validation failed: {error}"))?;
+        write_public_manifest(&artifacts, &release, manifest.as_deref())?;
     }
     println!(
-        "release assets verified: {} files; {} public downloads for v{VERSION}",
-        (PRIMARY_ARTIFACTS.len() + module_artifacts().count()) * 2,
-        PUBLIC_ARTIFACTS.len() + module_artifacts().count()
+        "release assets verified: {} files; {} public downloads for {tag}",
+        release.binaries().count() * 2 + 1,
+        release.public_files().count()
     );
     Ok(())
 }
 
-fn validate(tag: &str, artifacts: &Path, version: &str) -> Result {
-    if tag != format!("v{version}") {
-        return Err(format!(
-            "release tag {tag:?} does not match source version \"v{version}\""
-        ));
-    }
+fn validate_assets(tag: &str, artifacts: &Path, release: &ReleaseAssets) -> Result {
     let entries = fs::read_dir(artifacts)
         .map_err(|_| format!("artifact directory does not exist: {}", artifacts.display()))?;
     let mut actual = BTreeSet::new();
     for entry in entries {
         let entry = entry.map_err(|error| error.to_string())?;
-        if entry.path().is_file() {
-            actual.insert(entry.file_name().to_string_lossy().into_owned());
-        }
+        actual.insert(entry.file_name().to_string_lossy().into_owned());
     }
-    let expected: BTreeSet<String> = PRIMARY_ARTIFACTS
-        .into_iter()
-        .map(str::to_owned)
-        .chain(module_artifacts())
+    let expected: BTreeSet<String> = release
+        .binaries()
         .flat_map(|name| [format!("{name}.sha256"), name])
+        .chain([MODULE_COMPAT.to_owned()])
         .collect();
     if actual != expected {
         let list = |names: Vec<&String>| {
@@ -120,11 +423,25 @@ fn validate(tag: &str, artifacts: &Path, version: &str) -> Result {
             list(actual.difference(&expected).collect())
         ));
     }
-    for name in PRIMARY_ARTIFACTS
-        .into_iter()
-        .map(str::to_owned)
-        .chain(module_artifacts())
+    let compatibility: Compatibility = read_json(&artifacts.join(MODULE_COMPAT))?;
+    if compatibility.schema != 1
+        || compatibility.release_tag != tag
+        || compatibility.core_host_apis != release.core.then_some(CORE_HOST_APIS)
+        || compatibility.core_required_capabilities != core_required_capabilities(release.core)
     {
+        return Err(format!("invalid compatibility manifest for {tag}"));
+    }
+    let mut records = BTreeMap::new();
+    for asset in compatibility.assets {
+        let name = asset.name.clone();
+        if records.insert(name.clone(), asset).is_some() {
+            return Err(format!("duplicate compatibility record: {name}"));
+        }
+    }
+    if !records.keys().eq(release.modules.keys()) {
+        return Err("compatibility records do not match the API3 asset set".into());
+    }
+    for name in release.binaries() {
         let sidecar = format!("{name}.sha256");
         let text = fs::read_to_string(artifacts.join(&sidecar))
             .map_err(|error| format!("{sidecar}: {error}"))?;
@@ -141,8 +458,45 @@ fn validate(tag: &str, artifacts: &Path, version: &str) -> Result {
         if recorded.trim() != name {
             return Err(format!("checksum filename mismatch in {sidecar}"));
         }
-        if sha256_file(&artifacts.join(&name))? != digest {
+        let path = artifacts.join(&name);
+        if sha256_file(&path)? != digest {
             return Err(format!("checksum mismatch: {name}"));
+        }
+        if let Some(reference) = release
+            .frozen_api2
+            .as_ref()
+            .and_then(|input| input.assets.get(&name))
+        {
+            match reference {
+                Api2Reference::Pending => {
+                    return Err(format!(
+                        "{API2_FREEZE}: {name} is pending; generate the frozen API2 reference digests first"
+                    ));
+                }
+                Api2Reference::Ready { sha256, size }
+                    if sha256 != digest || *size != asset_size(&path)? =>
+                {
+                    return Err(format!(
+                        "frozen API2 reference mismatch: {name} ({API2_FREEZE})"
+                    ));
+                }
+                Api2Reference::Ready { .. } => {}
+            }
+        }
+        if let Some((module, version, os, arch)) = release.modules.get(&name) {
+            let asset = &records[&name];
+            if asset.id != module.id()
+                || asset.module_version != *version
+                || !asset.host_api.accepts(HOST_API_V3)
+                || asset.os != *os
+                || asset.arch != *arch
+                || asset.size != asset_size(&path)?
+                || asset.sha256 != digest
+            {
+                return Err(format!("API3 package probe mismatch: {name}"));
+            }
+            check_required_capabilities(module.id(), &asset.capabilities)
+                .map_err(|error| format!("API3 package probe mismatch: {name}: {error}"))?;
         }
     }
     Ok(())
@@ -178,6 +532,7 @@ fn release_notes<'a>(changelog: &'a str, tag: &str) -> Result<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
 
     const CHANGELOG: &str = "# Changelog\n\n## Unreleased\n\n- next\n\n## 0.12.2 (2026-09-28)\n\n- first\n- second\n\n## 0.12.1 (2026-09-25)\n\n- older\n";
 
@@ -192,12 +547,9 @@ mod tests {
         assert!(release_notes("## 0.1.0 (x)\n\n## 0.0.9 (y)\n- z\n", "v0.1.0").is_err());
     }
 
-    fn complete_set(directory: &Path) {
-        for name in PRIMARY_ARTIFACTS
-            .into_iter()
-            .map(str::to_owned)
-            .chain(module_artifacts())
-        {
+    fn complete_set(directory: &Path, release: &ReleaseAssets) -> Vec<ModuleAsset> {
+        let mut assets = Vec::new();
+        for name in release.binaries() {
             let path = directory.join(&name);
             fs::write(&path, &name).unwrap();
             fs::write(
@@ -205,20 +557,130 @@ mod tests {
                 format!("{}  {name}\n", sha256_file(&path).unwrap()),
             )
             .unwrap();
+            if let Some((module, version, os, arch)) = release.modules.get(&name) {
+                let manifest = ModuleManifest {
+                    id: module.id().into(),
+                    module_version: version.clone(),
+                    host_api: ApiRequirement {
+                        major: 3,
+                        min_minor: 0,
+                    },
+                    contributions: vec![],
+                };
+                let capabilities = required_capabilities(module.id())
+                    .iter()
+                    .map(|&(name, version)| (name.to_owned(), version))
+                    .chain([("diagnostics".into(), 1)])
+                    .collect();
+                assets.push(
+                    ModuleAsset::from_probe(&path, &name, os, arch, manifest, capabilities)
+                        .unwrap(),
+                );
+            }
         }
+        assets
+    }
+
+    fn write_compatibility(
+        directory: &Path,
+        tag: &str,
+        release: &ReleaseAssets,
+        assets: Vec<ModuleAsset>,
+    ) {
+        write_json(
+            &directory.join(MODULE_COMPAT),
+            &Compatibility {
+                schema: 1,
+                release_tag: tag.into(),
+                core_host_apis: release.core.then_some(CORE_HOST_APIS),
+                core_required_capabilities: core_required_capabilities(release.core),
+                assets,
+            },
+        )
+        .unwrap();
+    }
+
+    fn with_fixture_references(mut release: ReleaseAssets) -> ReleaseAssets {
+        let input = release.frozen_api2.as_mut().unwrap();
+        for (name, reference) in &mut input.assets {
+            *reference = Api2Reference::Ready {
+                sha256: format!("{:x}", sha2::Sha256::digest(name.as_bytes())),
+                size: name.len() as u64,
+            };
+        }
+        release
+    }
+
+    fn complete_core_set(directory: &Path) -> ReleaseAssets {
+        let release = with_fixture_references(
+            ReleaseAssets::for_tag(&project_root(), "v0.12.2", "0.12.2").unwrap(),
+        );
+        write_compatibility(
+            directory,
+            "v0.12.2",
+            &release,
+            complete_set(directory, &release),
+        );
+        release
+    }
+
+    fn validate(tag: &str, directory: &Path, version: &str) -> Result {
+        let release = ReleaseAssets::for_tag(&project_root(), tag, version)?;
+        validate_assets(tag, directory, &release)
     }
 
     #[test]
     fn validation_accepts_a_complete_matching_set() {
-        let directory = tempfile::tempdir().unwrap();
-        complete_set(directory.path());
-        validate("v0.12.2", directory.path(), "0.12.2").unwrap();
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let release = complete_core_set(directory.path());
+        validate_assets("v0.12.2", directory.path(), &release).unwrap();
+    }
+
+    #[test]
+    fn core_tag_rejects_pending_api2_reference() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let root = directory.path();
+        let tag = "v0.12.2";
+        let mut release = complete_core_set(root);
+        let name = Module::Gateway.asset_for("linux", "x86_64");
+        release
+            .frozen_api2
+            .as_mut()
+            .unwrap()
+            .assets
+            .insert(name, Api2Reference::Pending);
+        assert!(
+            validate_assets(tag, root, &release)
+                .unwrap_err()
+                .contains("generate the frozen API2 reference digests")
+        );
+    }
+
+    #[test]
+    fn core_tag_rejects_api2_with_new_sidecar_for_changed_bytes() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let root = directory.path();
+        let tag = "v0.12.2";
+        let release = complete_core_set(root);
+        let name = Module::Gateway.asset_for("linux", "x86_64");
+        let asset = root.join(&name);
+        fs::write(&asset, vec![b'x'; name.len()]).unwrap();
+        fs::write(
+            asset.with_added_extension("sha256"),
+            format!("{}  {name}\n", sha256_file(&asset).unwrap()),
+        )
+        .unwrap();
+        assert!(
+            validate_assets(tag, root, &release)
+                .unwrap_err()
+                .contains(&format!("frozen API2 reference mismatch: {name}"))
+        );
     }
 
     #[test]
     fn validation_fails_closed() {
-        let directory = tempfile::tempdir().unwrap();
-        complete_set(directory.path());
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let release = complete_core_set(directory.path());
         assert!(
             validate("v0.12.1", directory.path(), "0.12.2")
                 .unwrap_err()
@@ -227,15 +689,15 @@ mod tests {
 
         fs::write(directory.path().join("EMP.exe"), "tampered").unwrap();
         assert!(
-            validate("v0.12.2", directory.path(), "0.12.2")
+            validate_assets("v0.12.2", directory.path(), &release)
                 .unwrap_err()
                 .contains("checksum mismatch")
         );
 
-        complete_set(directory.path());
+        complete_core_set(directory.path());
         fs::write(directory.path().join("extra.txt"), "").unwrap();
         assert!(
-            validate("v0.12.2", directory.path(), "0.12.2")
+            validate_assets("v0.12.2", directory.path(), &release)
                 .unwrap_err()
                 .contains("unexpected: extra.txt")
         );
@@ -243,9 +705,268 @@ mod tests {
         fs::remove_file(directory.path().join("extra.txt")).unwrap();
         fs::remove_file(directory.path().join("EMP.zip.sha256")).unwrap();
         assert!(
-            validate("v0.12.2", directory.path(), "0.12.2")
+            validate_assets("v0.12.2", directory.path(), &release)
                 .unwrap_err()
                 .contains("missing: EMP.zip.sha256")
+        );
+    }
+
+    #[test]
+    fn core_matrix_generates_compatibility_from_package_probes() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let matrix = directory.path().join("matrix");
+        let platform = matrix.join("native");
+        fs::create_dir_all(&platform).unwrap();
+        let tag = "v0.12.2";
+        let release = with_fixture_references(
+            ReleaseAssets::for_tag(&project_root(), tag, "0.12.2").unwrap(),
+        );
+        for probe in complete_set(&platform, &release) {
+            write_json(&platform.join(format!("{}.probe.json", probe.name)), &probe).unwrap();
+        }
+        let output = directory.path().join("release");
+        merge_matrix(tag, &matrix, &output, &release, None).unwrap();
+        validate_assets(tag, &output, &release).unwrap();
+
+        let manifest: serde_json::Value = read_json(&output.join(MODULE_COMPAT)).unwrap();
+        assert_eq!(manifest["schema"], 1);
+        assert_eq!(manifest["release_tag"], tag);
+        assert_eq!(
+            manifest["core_host_apis"],
+            serde_json::json!([
+                {"major": 2, "minor": 0}, {"major": 3, "minor": 0}
+            ])
+        );
+        let assets = manifest["assets"].as_array().unwrap();
+        assert_eq!(
+            manifest["core_required_capabilities"],
+            serde_json::json!({
+                "team":{"lifecycle":1,"team_operations":2,"team_notice":1},
+                "aero":{"lifecycle":1,"aero_catalog":1,"aero_history":1},
+                "decision":{"lifecycle":1},
+                "gateway":{"lifecycle":1},
+                "aggregate":{"lifecycle":1},
+            })
+        );
+        assert_eq!(assets.len(), 25);
+        let name = "EMP-mod-team-api3-windows-x86_64.exe";
+        let asset = output.join(name);
+        let team = assets.iter().find(|record| record["name"] == name).unwrap();
+        assert_eq!(
+            *team,
+            serde_json::json!({
+                "id": "team",
+                "module_version": api3_version(&project_root(), Module::Team).unwrap(),
+                "host_api": {"major": 3, "min_minor": 0},
+                "capabilities": {"lifecycle":1, "team_operations":2, "team_notice":1, "diagnostics":1},
+                "os": "windows",
+                "arch": "x86_64",
+                "name": name,
+                "size": fs::metadata(&asset).unwrap().len(),
+                "sha256": sha256_file(&asset).unwrap(),
+            })
+        );
+        assert!(
+            release
+                .public_files()
+                .any(|name| name == "EMP-mod-team-api3-windows-x86_64.exe.sha256")
+        );
+        assert!(release.public_files().any(|name| name == MODULE_COMPAT));
+    }
+
+    #[test]
+    fn matrix_rejects_duplicate_assets_before_copying() {
+        let matrix = emp_test_support::fixture_dir().unwrap();
+        let other = emp_test_support::fixture_dir().unwrap();
+        let output = other.path().join("output");
+        let name = "EMP-mod-team-api3-windows-x86_64.exe";
+        for platform in ["windows", "extra"] {
+            let platform = matrix.path().join(platform);
+            fs::create_dir(&platform).unwrap();
+            fs::write(platform.join(name), "").unwrap();
+        }
+        let release = ReleaseAssets::for_tag(&project_root(), "v0.12.2", "0.12.2").unwrap();
+        assert!(
+            merge_matrix("v0.12.2", matrix.path(), &output, &release, None)
+                .unwrap_err()
+                .contains("duplicate release asset")
+        );
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn matrix_can_retry_to_the_same_output_after_a_checksum_failure() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let matrix = directory.path().join("matrix");
+        let platform = matrix.join("native");
+        fs::create_dir_all(&platform).unwrap();
+        let tag = format!(
+            "emp-mod-team-api3-v{}",
+            api3_version(&project_root(), Module::Team).unwrap()
+        );
+        let release = ReleaseAssets::for_tag(&project_root(), &tag, VERSION).unwrap();
+        for probe in complete_set(&platform, &release) {
+            write_json(&platform.join(format!("{}.probe.json", probe.name)), &probe).unwrap();
+        }
+        let output = directory.path().join("output");
+        let args = [
+            "--tag".into(),
+            tag,
+            "--matrix".into(),
+            matrix.to_str().unwrap().into(),
+            "--artifacts".into(),
+            output.to_str().unwrap().into(),
+        ];
+        let name = "EMP-mod-team-api3-windows-x86_64.exe";
+        let asset = platform.join(name);
+        let original = fs::read(&asset).unwrap();
+        fs::write(&asset, "tampered").unwrap();
+        assert!(
+            validate_command(&args)
+                .unwrap_err()
+                .contains(&format!("checksum mismatch: {name}"))
+        );
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        fs::write(&asset, &original).unwrap();
+        validate_command(&args).unwrap();
+        assert_eq!(fs::read(output.join(name)).unwrap(), original);
+    }
+
+    #[test]
+    fn matrix_can_retry_after_public_manifest_delivery_fails() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let matrix = directory.path().join("matrix");
+        let platform = matrix.join("native");
+        fs::create_dir_all(&platform).unwrap();
+        let tag = format!(
+            "emp-mod-aero-api3-v{}",
+            api3_version(&project_root(), Module::Aero).unwrap()
+        );
+        let release = ReleaseAssets::for_tag(&project_root(), &tag, VERSION).unwrap();
+        for probe in complete_set(&platform, &release) {
+            write_json(&platform.join(format!("{}.probe.json", probe.name)), &probe).unwrap();
+        }
+        let output = directory.path().join("output");
+        let parent = directory.path().join("missing");
+        let manifest = parent.join("public.txt");
+        let args = [
+            "--tag".into(),
+            tag,
+            "--matrix".into(),
+            matrix.to_str().unwrap().into(),
+            "--artifacts".into(),
+            output.to_str().unwrap().into(),
+            "--public-manifest".into(),
+            manifest.to_str().unwrap().into(),
+        ];
+        assert!(validate_command(&args).unwrap_err().contains("public.txt"));
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        fs::create_dir(&parent).unwrap();
+        validate_command(&args).unwrap();
+        let paths = fs::read_to_string(&manifest).unwrap();
+        assert_eq!(
+            paths.lines().map(PathBuf::from).collect::<Vec<_>>(),
+            release
+                .public_files()
+                .map(|name| output.join(name))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 11);
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::remove_dir_all(&output).unwrap();
+            fs::set_permissions(&manifest, fs::Permissions::from_mode(0o640)).unwrap();
+            validate_command(&args).unwrap();
+            let mode = fs::metadata(&manifest).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o640,
+                "existing upload list keeps its group access"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_release_rejects_an_incompatible_asset_capability() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let root = directory.path();
+        let release = complete_core_set(root);
+        let path = root.join(MODULE_COMPAT);
+        let mut manifest: serde_json::Value = read_json(&path).unwrap();
+        let asset = manifest["assets"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|asset| asset["id"] == "aero")
+            .unwrap();
+        asset["capabilities"]["aero_history"] = serde_json::json!(2);
+        write_json(&path, &manifest).unwrap();
+        let error = validate_assets("v0.12.2", root, &release).unwrap_err();
+        assert!(
+            error.contains("module aero requires aero_history=1"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn independent_release_rejects_asset_set_and_probe_mismatches() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let directory = directory.path();
+        let version = api3_version(&project_root(), Module::Team).unwrap();
+        let tag = format!("emp-mod-team-api3-v{version}");
+        let release = ReleaseAssets::for_tag(&project_root(), &tag, "0.12.2").unwrap();
+        let complete =
+            || write_compatibility(directory, &tag, &release, complete_set(directory, &release));
+        let verify = || validate_assets(&tag, directory, &release);
+        let name = "EMP-mod-team-api3-windows-x86_64.exe";
+        complete();
+        verify().unwrap();
+        assert_eq!(release.public_files().count(), 11);
+        assert!(
+            validate("emp-mod-team-api3-v0.0.0", directory, "0.12.2")
+                .unwrap_err()
+                .contains("does not match source version")
+        );
+
+        fs::remove_file(directory.join(name)).unwrap();
+        assert!(verify().unwrap_err().contains(&format!("missing: {name}")));
+        complete();
+        let extra = "extra.txt";
+        let foreign = "EMP-mod-aero-api3-windows-x86_64.exe";
+        for filename in [extra, foreign] {
+            fs::write(directory.join(filename), "").unwrap();
+            assert!(
+                verify()
+                    .unwrap_err()
+                    .contains(&format!("unexpected: {filename}"))
+            );
+            fs::remove_file(directory.join(filename)).unwrap();
+        }
+        fs::write(directory.join(name), "tampered").unwrap();
+        assert!(
+            verify()
+                .unwrap_err()
+                .contains(&format!("checksum mismatch: {name}"))
+        );
+
+        let mut assets = complete_set(directory, &release);
+        assets
+            .iter_mut()
+            .find(|asset| asset.name == name)
+            .unwrap()
+            .module_version = "0.0.0".into();
+        write_compatibility(directory, &tag, &release, assets);
+        assert!(
+            verify()
+                .unwrap_err()
+                .contains(&format!("API3 package probe mismatch: {name}"))
         );
     }
 }

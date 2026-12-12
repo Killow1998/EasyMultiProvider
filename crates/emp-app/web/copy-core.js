@@ -1,4 +1,3 @@
-// Simplified Chinese and English UI copy. Keep placeholders identical in both locales.
 registerUiCopy({
   'core.service_name_contains_slash':['账号和服务名称不能包含 /，请修改名称。','Account and service names cannot contain /. Choose another name.'],
   'core.service_name_already_in_use':['名称已被其他服务或旧会话使用，请更换名称。','This name is used by another service or an existing conversation. Choose another name.'],
@@ -239,6 +238,9 @@ registerUiCopy({
   "core.unknown_integration_action": ["未知集成操作","Unknown integration action"],
   "core.failed_to_refresh_integration_status": ["集成状态刷新失败","Failed to refresh integration status"],
   "core.keep_at_least_one_model_visible_including_a_native": ["请至少保留一个可见模型（原生模型也可以）；点击账号徽章，在“模型设置”中恢复显示，或添加模型。","Keep at least one model visible, including a native model. Click the account badge to restore visibility in Model settings, or add a model."],
+  "core.config_revision_conflict": ["配置已在别处更改，已刷新，请重新操作","Configuration changed elsewhere. It has been refreshed. Please try again."],
+  "core.config_object_removed": ["配置已在别处更改，正在编辑的对象已被移除","Configuration changed elsewhere. The item being edited was removed."],
+  "core.config_revision_conflict_refresh_failed": ["配置已在别处更改，本次写入被拒绝，刷新失败：{error}","Configuration changed elsewhere. The write was rejected. Refresh failed: {error}"],
   "core.settings_saved_but_model_catalog_sync_failed": ["设置已保存，但模型目录同步失败：","Settings saved, but model catalog sync failed: "],
   "core.available_credits": ["可用余额","Available credits"],
   "core.available_resets": ["可用重置次数","Available resets"],

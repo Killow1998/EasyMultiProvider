@@ -1,9 +1,8 @@
-//! Complete integration commands. Wire adapters only authenticate, decode and render.
 use crate::app::ServerState;
 use crate::services::integration::integration_summary_with_result;
 use crate::services::observation::operation::{OperationObservation, observe};
 use crate::services::runtime::sync_runtime;
-use emp_integration::IntegrationResult;
+use emp_codex::configuration::IntegrationResult;
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -64,8 +63,6 @@ pub(crate) fn execute(
         }
     })
     .unwrap_or_else(|reply| reply);
-    // A failed follow-up can still leave a committed configuration change.
-    // Every entry point invalidates the same WebUI snapshot after completion.
     if matches!(operation, "enable" | "restore" | "reload" | "verify") {
         state
             .backend
@@ -96,7 +93,8 @@ fn execute_inner(
     let _restore_admission = if operation == "restore" {
         match receipt.step("quiesce", || {
             state
-                .connection_admission
+                .lifecycle
+                .admission
                 .quiesce(management_connections, Duration::from_secs(15))
                 .ok_or(())
         }) {
@@ -122,7 +120,7 @@ fn execute_inner(
         Ok(lock) => lock,
         Err(_) => return unavailable(409),
     };
-    if state.shutdown.load(Ordering::Acquire) {
+    if state.lifecycle.shutdown.load(Ordering::Acquire) {
         return unavailable(503);
     }
     if matches!(operation, "reload" | "verify") {
@@ -250,8 +248,6 @@ fn execute_inner(
     };
     receipt.check("configuration_command_succeeded", Some(result.ok()));
     if result.ok() {
-        // Record ownership before optional follow-up work can fail. If its
-        // rollback fails too, exit must still know which route to restore.
         let active = result.state == "active";
         state
             .backend
@@ -270,7 +266,7 @@ fn execute_inner(
                 .is_ok_and(|result| result.ok())
             {
                 let _ =
-                    emp_integration::local_auth::restore(&state.backend.accounts.native_auth_path);
+                    emp_codex::configuration::local_auth::restore(&state.backend.codex.auth_path);
             }
             return unavailable(409);
         }
@@ -290,8 +286,6 @@ fn execute_inner(
             record_runtime_result(receipt, result);
         }
         let runtime_sync_failed = runtime_sync.is_err();
-        // A native restore is already committed here. Runtime observation is
-        // secondary; keep EMP available and return the committed result.
         if runtime_sync_failed && operation != "restore" {
             return unavailable(409);
         }
@@ -338,8 +332,7 @@ fn summary(
     }
 }
 
-/// Called only with this command's existing, confirmed runtime observation.
-/// A previous live snapshot is not evidence that this command performed a check.
+/// Use only this command's confirmed observation; a prior live snapshot proves no new check.
 fn record_runtime_result(
     receipt: &mut OperationObservation,
     result: &emp_codex::runtime_probe::RuntimeSyncResult,
@@ -349,7 +342,7 @@ fn record_runtime_result(
         "runtime_catalog_matches_target",
         match result.state {
             "emp_loaded" if result.verified => Some(true),
-            "native_loaded" => Some(true), // only absence of previous EMP model IDs
+            "native_loaded" => Some(true),
             "reload_required" => Some(false),
             _ => None,
         },

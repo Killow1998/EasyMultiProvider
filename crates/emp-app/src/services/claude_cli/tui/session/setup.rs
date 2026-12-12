@@ -8,6 +8,7 @@ impl Context {
         incoming: &BTreeMap<String, String>,
         executable: &emp_codex::installed_cli::InstalledClaudeCli,
         cancelled: Arc<Cancellation>,
+        callback: Option<CallbackCancel>,
     ) -> Result<Self, ClaudeCliError> {
         let root = tempfile::Builder::new()
             .prefix("emp-claude-turn-")
@@ -37,15 +38,7 @@ impl Context {
             local,
             &attachments,
         )?;
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .map_err(|_| ClaudeCliError::Failure("claude_cli_relay_unavailable"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|_| ClaudeCliError::Failure("claude_cli_relay_unavailable"))?;
-        let port = listener
-            .local_addr()
-            .map_err(|_| ClaudeCliError::Failure("claude_cli_relay_unavailable"))?
-            .port();
+        let (listener, port) = RelayListener::bind()?;
         let token = crate::util::random_hex(32)
             .map_err(|_| ClaudeCliError::Failure("claude_cli_relay_unavailable"))?;
         let mcp = root.path().join("mcp.json");
@@ -112,17 +105,18 @@ impl Context {
         if local {
             let home = super::super::super::process::host_cli_home()
                 .ok_or(ClaudeCliError::Failure("claude_cli_local_home_unavailable"))?;
-            let mut monitor = None;
             let owner = super::super::super::verify_local_subscription(
-                state,
-                executable,
-                &home,
-                &config,
-                &root.path().join("cache"),
-                root.path(),
-                &project,
+                super::super::super::process::LocalCommandConfig {
+                    executable: &executable.executable,
+                    child_path: &executable.child_path,
+                    home: &home,
+                    config_home: &config,
+                    cache_home: &root.path().join("cache"),
+                    temp: root.path(),
+                    working_directory: &project,
+                },
                 &cancelled,
-                &mut monitor,
+                || stop_reason(&state.lifecycle.shutdown, callback.as_ref()),
             )?;
             if let Some(owner) = owner {
                 state.backend.claude_quota.identify(owner);
@@ -204,9 +198,11 @@ impl Context {
             route: route.clone(),
             incoming: incoming.clone(),
             client: Arc::clone(&state.backend.transport.client),
+            official_models: state.backend.configuration.official_models,
             runtime: state.backend.transport.runtime.handle().clone(),
-            shutdown: Arc::clone(&state.shutdown),
+            shutdown: Arc::clone(&state.lifecycle.shutdown),
             cancelled,
+            callback,
         })
     }
 }

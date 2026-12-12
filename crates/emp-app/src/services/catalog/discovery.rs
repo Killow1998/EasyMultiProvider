@@ -1,13 +1,14 @@
-//! Provider discovery and selection own credentials, serialization and commits.
 use crate::app::ServerState;
 use crate::services::configuration::ChangeError;
 use crate::services::observation::operation::{OperationObservation, observe};
 use emp_router::discovery::discover_models;
+use emp_state::discovery_merge::SelectedModels;
 use serde_json::{Value, json};
 
 pub(crate) enum DiscoveryError {
     Invalid(String),
     Unavailable,
+    CatalogConflict,
     Upstream(emp_router::RouterError),
     LocalCli(&'static str),
 }
@@ -16,6 +17,7 @@ impl From<ChangeError> for DiscoveryError {
     fn from(error: ChangeError) -> Self {
         match error {
             ChangeError::Invalid(message) => Self::Invalid(message),
+            ChangeError::Conflict(_) => Self::CatalogConflict,
             ChangeError::Unavailable => Self::Unavailable,
         }
     }
@@ -32,11 +34,8 @@ pub(crate) fn metadata(
         "model_metadata",
         |receipt| {
             let mut metadata = metadata_inner(state, body, receipt)?;
-            if let Some(sources) = metadata
-                .get_mut("capability_sources")
-                .and_then(Value::as_object_mut)
-            {
-                let checked_at = emp_state::config::observed_at_now();
+            if let Some(Value::Object(sources)) = metadata.get_mut("capability_sources") {
+                let checked_at = emp_state::observed_at_now();
                 for evidence in sources.values_mut() {
                     evidence["observed_at"] = json!(checked_at);
                 }
@@ -51,20 +50,16 @@ fn metadata_inner(
     body: &Value,
     receipt: &mut OperationObservation,
 ) -> Result<Value, DiscoveryError> {
-    let Some(provider_id) = body.get("provider").and_then(Value::as_str) else {
-        return Err(DiscoveryError::Invalid(
-            "provider and model are required".into(),
-        ));
-    };
-    let Some(mut model) = body.get("model").and_then(Value::as_str).map(str::to_owned) else {
+    let (Some(provider_id), Some(model)) = (body["provider"].as_str(), body["model"].as_str())
+    else {
         return Err(DiscoveryError::Invalid(
             "provider and model are required".into(),
         ));
     };
     let provider = configured_provider(state, provider_id)?;
-    if let Some(upstream) = model.strip_prefix(&format!("{provider_id}/")) {
-        model = upstream.to_owned();
-    }
+    let model = model
+        .strip_prefix(&format!("{provider_id}/"))
+        .unwrap_or(model);
     if model.trim().is_empty() {
         return Err(DiscoveryError::Invalid(
             "provider and model are required".into(),
@@ -85,7 +80,7 @@ fn metadata_inner(
                 .block_on(emp_router::discovery::model_metadata(
                     &transport.client,
                     fields,
-                    &model,
+                    model,
                 ))
                 .map_err(DiscoveryError::Upstream)?;
             if include_evidence {
@@ -117,10 +112,35 @@ fn metadata_inner(
     })
 }
 
+pub(crate) struct ProviderDiscovery {
+    provider_id: String,
+    cached: bool,
+    refresh_configured: bool,
+    selected: Option<Result<SelectedModels, emp_state::ConfigError>>,
+}
+
+impl ProviderDiscovery {
+    pub(crate) fn parse(body: &Value) -> Result<Self, DiscoveryError> {
+        let provider_id = body["provider"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| DiscoveryError::Invalid("provider is required".into()))?;
+        Ok(Self {
+            provider_id: provider_id.to_owned(),
+            cached: body["cached"] == true,
+            refresh_configured: body["refresh_configured"] == true,
+            selected: body
+                .get("selected")
+                .filter(|value| !value.is_null())
+                .map(SelectedModels::parse),
+        })
+    }
+}
+
 pub(crate) fn discover(
     request_id: Option<&str>,
     state: &ServerState,
-    body: &Value,
+    operation: Result<ProviderDiscovery, DiscoveryError>,
 ) -> Result<Value, DiscoveryError> {
     observe(
         &state.backend.diagnostics,
@@ -128,23 +148,23 @@ pub(crate) fn discover(
         "model_discovery",
         |receipt| {
             receipt.check("runtime_catalog_matches_target", None);
-            discover_inner(state, body, receipt)
+            discover_inner(state, operation?, receipt)
         },
     )
 }
 
 fn discover_inner(
     state: &ServerState,
-    body: &Value,
+    operation: ProviderDiscovery,
     receipt: &mut OperationObservation,
 ) -> Result<Value, DiscoveryError> {
-    let Some(provider_id) = body
-        .get("provider")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-    else {
-        return Err(DiscoveryError::Invalid("provider is required".into()));
-    };
+    let ProviderDiscovery {
+        provider_id,
+        cached,
+        refresh_configured,
+        selected,
+    } = operation;
+    let provider_id = provider_id.as_str();
     let provider = configured_provider(state, provider_id)?;
     let _guard = state
         .backend
@@ -152,7 +172,7 @@ fn discover_inner(
         .discovery_lock
         .lock()
         .map_err(|_| DiscoveryError::Unavailable)?;
-    let saved = if body["cached"] == true {
+    let saved = if cached {
         receipt.step("read_saved_models", || {
             super::provider_models::load(state, &provider).ok_or_else(|| {
                 DiscoveryError::Invalid("Update the model list before saving a selection".into())
@@ -185,20 +205,13 @@ fn discover_inner(
             })
             .map_err(|_| DiscoveryError::Unavailable)?
     };
-    let selected = body.get("selected").filter(|value| !value.is_null());
-    if selected.is_none() && body["refresh_configured"] != true {
+    if selected.is_none() && !refresh_configured {
         return Ok(
             json!({"provider":provider_id,"protocol":provider["protocol"],"available":saved.models.len(),"models":saved.models,"updated_at":saved.updated_at,"added":0}),
         );
     }
     match receipt.step("commit_selection", || {
-        crate::services::catalog::select_models(
-            state,
-            provider_id,
-            &saved.models,
-            selected,
-            &provider,
-        )
+        super::selection::select_models(state, provider_id, &saved.models, selected, &provider)
     }) {
         Ok(selected) => {
             receipt.check("configuration_and_catalog_committed", Some(true));
@@ -208,7 +221,7 @@ fn discover_inner(
                 "model_count":selected.model_count,
             }))
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(error),
     }
 }
 
@@ -218,6 +231,7 @@ fn discover_provider_models(
 ) -> Result<Vec<Value>, DiscoveryError> {
     let fields = provider.as_object().expect("normalized provider");
     let prices = &state.backend.usage.ledger.prices;
+    let registry = (state.backend.configuration.official_models)();
     let models = if provider["execution_backend"] == "claude_cli"
         && provider["auth_mode"] == "claude_login"
     {
@@ -232,11 +246,20 @@ fn discover_provider_models(
         let transport = &state.backend.transport;
         transport
             .runtime
-            .block_on(discover_models(&transport.client, fields, &vertex_models))
+            .block_on(discover_models(
+                &transport.client,
+                fields,
+                &vertex_models,
+                &registry,
+            ))
             .map_err(DiscoveryError::Upstream)?
     };
-    let mut models = emp_state::official_registry::enrich_catalog_models(fields, models);
-    prices.enrich_models(fields, &mut models);
+    let mut models = registry.enrich_catalog_models(fields, models);
+    prices.enrich_models(
+        fields,
+        registry.identify_provider(fields).as_deref(),
+        &mut models,
+    );
     Ok(models)
 }
 

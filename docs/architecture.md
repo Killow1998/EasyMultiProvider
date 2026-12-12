@@ -17,23 +17,38 @@ The continuation below deepens external request execution and error presentation
 This review traced application workflows and inspected all nine crate manifests;
 it is not a line-by-line security audit or new cross-platform acceptance run.
 
-## Core、Hot Adapter 与官方模组
+## Core 与官方模组
 
 | 部分 | 职责 |
 | --- | --- |
-| Core | Codex 接入、认证、模型目录、协议转发和用量、本机管理页面与模组生命周期 |
-| Hot Adapter | 独立检查、校验并切换使用教程、GIF、安装与升级说明和 README |
+| Core | Codex 接入、认证、模型目录、协议转发和用量、本机管理页面、离线指南与模组生命周期 |
 | 官方模组 | 各自的版本、子进程和面板资产。Core 按可用状态挂接工具栏和设置入口 |
 
-Core 的模组包管理负责注册表、发行版本与文件校验，运行管理负责启动、切换和回收进程。Core 在旧进程可用时准备新包，再切换运行实例。已进入上游的请求使用其现有执行路径。
+Core 的模组包管理负责注册表、发行版本与文件校验，运行管理负责启动、切换和回收进程。API 2 更新在旧进程可用时准备新包，再切换运行实例。已进入上游的请求使用其现有执行路径。
 
 官方模组通过版本化宿主协议运行，可以独立构建并按兼容版本加载。Core 管理官方入口、权限和 WebUI 插槽。模组面板使用相同的弹窗、语言和样式。Aero 通过独立的环回连接处理推理，stdio 负责启动和配置。Core 为每次 Aero 接力分配临时凭据以保留调用人归属。[官方模组](official-modules.md)
 
-WebUI 启动、打开「使用教程」或打开指南文档时，Hot Adapter 在后台检查官方仓库 `guide` 分支的 `manifest.json`。正常情况下每六小时至多查询一次。正文与 GIF 从对应的 `guide-vN` 标签读取，SHA-256 相同的文件直接复用。所有文件校验后，客户端原子切换本机清单。下次打开教程即可读到新版本。网络不可用时，继续提供最近一次校验成功的内容，首次离线则使用内置版本。
+Core 读取配置和安装记录，绑定公共和私有监听器，再从本地制品激活模组，随后开放公共请求并写就绪回执。每个已启用的 ID 依次尝试 `modules.json` 中 `by_host_api["3"]` 的当前制品、上一制品及 API 2 候选。Core 校验摘要、握手身份和声明，回收失败候选后才尝试下一项。Core 更新要求指定制品就绪时，指定制品失败会中止启动。两套制品引用随安装记录保留。
 
-用 `node scripts/prepare_guide_release.cjs 1 /path/to/new/guide-v1` 从当前代码生成 `content/` 和 `manifest.json`。发布时先确认不可变的 `guide-v1` 标签可以读取对应的 `content/`，再更新 `guide` 分支根目录的清单。后续发布递增版本号。撤回发布时，将上一份内容以新的版本号重新发布。
+每个 ID 在进程内固定使用首次成功激活的协议，停用和再启用沿用同一协议。API 3 私有状态位于配置目录的 `state/modules/api3/<id>/`，API 2 业务数据继续使用各自原有路径。声明校验使用公共端口和本地密钥长度，子进程初始化取得私有回调端口。停用先撤销派发，再终止并回收子进程。再启用分配新代次和凭据，退出通知按 ID 与代次撤销派发。
 
-[指南浏览器验收](../scripts/shadow_frontend/e2e_guide_updates.py)使用隔离的发布源，覆盖相同内容跳过下载、同进程切换、校验失败和离线重启。官方渠道通过首个标签和清单启用。
+API 3 区分控制管道和私有环回 HTTP。控制管道断开、主动停止和组长自行退出都走同一失效入口。Core 先向该代整个进程组发出终止信号，再通知端点失效并取消在途转发，随后回收组长。Unix 在观察到退出后保留组长的 PID 直到回收，以免整组终止信号发往已复用的进程组。转发驱动先发布取消原因，再释放私有连接。因此等待私有响应头期间，若该代失效（替换时停止旧一代、主动停止、控制断开或组长退出后终止整组）触发取消，Core 稳定返回 503。若模组一方先关闭私有连接，例如单进程模组崩溃，私有 EOF 可能早于失效被观察到，此时 502 和 503 都符合约定：两者都是 Core 映射的网关错误，且不会提交部分响应。Core 不为区分这两种情况增加存活确认往返。Core 校验并注册声明式路由，重建私有请求的凭据和标识，并在提交公网响应头之前校验私有响应的定界。
+
+Linux 和 macOS 从进入私有转发起监听对端关闭写方向，覆盖上传背压、等待响应头和响应流。Windows 从读完请求正文起监听，覆盖等待响应头和响应流。无正文的请求在进入转发时就开始监听。Windows 上传时，连接重置或提前结束正文由读取操作发现。如果上传因背压暂停读取，断开由上传总期限兜底。这个期限从进入转发算起，为 120 秒加声明长度每 MiB 1 秒。锁定版 Tokio/Mio 在 Windows 会对未读数据重新唤醒，所以监听延至正文读完。正文读完后，若可读事件对应流水线请求等额外数据，转发驱动停止监听，保留其他取消条件。上传后等待响应头的期限为 300 秒，响应正文连续 300 秒未交付新数据时取消转发。未进入私有转发的请求在客户端半关闭后仍可收到完整响应。
+
+Core 的私有回调监听器与公共监听器共用 HTTP 连接派发和排空流程。排空开始时公共监听器停止接入，业务归零时私有监听器停止接入。已接入的连接可以写完响应，排空截止时才强制关闭传输。Core 在模组请求和响应两个方向剥离保留的 `x-emp-*` 和 `x-aero-*` 头，再为发往模组的请求写入所需的 Core 标识。
+
+私有回调借用父请求的连接槽和更新许可。Core 解析出最终后端后，在后端校验前拒绝 Aero 递归和 Claude CLI 回调。Claude CLI 返回 `403 callback_backend_unsupported`。
+
+父请求取消、模组代次失效或排空达到截止点时，`CallbackCancel` 在上游交换的每个异步等待点及每次副作用前生效，覆盖首发、重试和换号重试。等候账号刷新锁没有独立的截止时间，替换账号变化时会重新取锁。已经进入的刷新流程完成或失败返回后再处理取消，流程内的凭据写入保持原子性。子调用随后丢弃结果，在下一次上游副作用前停止，按客户端断开记账并释放借来的租约。
+
+模组发送完整请求后可以关闭写方向，继续读取缓冲响应或响应流。父请求仍有效时，模组提前断开回调连接，推理按普通 HTTP 语义继续到上游结束或下游写入失败。
+
+使用教程的中英文文案、GIF、安装与升级说明和 README 在编译期嵌入 Core，随 Core 一起发布。`services/guide_assets.rs` 通过 `/guide/` 和 `/assets/tutorial-` 提供离线资源，保留同源检查、资源白名单、Markdown 原始 HTML 过滤和链接处理。
+
+指南没有独立更新通道。旧版本留在用户状态目录中的 `hot-adapter/guide` 缓存不再读取，也不会自动删除。
+
+[教程浏览器验收](../scripts/shadow_frontend/e2e_tutorials.py)覆盖内置 GIF、教程选择、失败重试、团队教程可见性和减少动态效果。
 
 ## 0.13.0 accepted UI and response ownership (2026-10-12)
 
@@ -103,26 +118,59 @@ to implement. File length is a navigation signal, not a measure of module depth.
 
 | Module | Existing responsibility | Decision |
 | --- | --- | --- |
-| `emp-core` | Route identities, bounded opaque model/provider data, capability views | Retain; preserve unknown fields |
+| `emp-domain` | Route identities, model value rules, capability views, usage bounds, session metadata and fixed product waits | Pure shared values; preserve unknown fields |
 | `emp-protocol` | Responses, Chat and Anthropic projections and stream state | Retain protocol-specific state machines |
-| `emp-history` | History preparation, tool pairing, context and compaction algorithms | Retain the `HistoryReader` interface and pure algorithms |
+| `emp-context` | History preparation, tool pairing, context and compaction algorithms | Retain the `HistoryReader` interface and pure algorithms |
 | `emp-transport` | HTTP pools, proxy/TLS policy, admission, framing and WebSocket pump | Retain; profile resource ownership before changing execution model |
 | `emp-router` | Protocol selection, projection and upstream execution | Retain; consolidate application attempt orchestration above it |
-| `emp-codex` | Codex catalogs, concrete history access, quota helpers and runtime discovery | Retain concrete Codex integration; reduce application callers' knowledge of its storage details |
-| `emp-integration` | Configuration leases, conflict detection and recovery | Retain transactional ownership |
-| `emp-state` | Configuration, vault, transactions, plus update/usage/diagnostic subsystems | Narrow application access first; do not create new crates merely to redistribute files |
+| `emp-codex` | Codex catalogs, concrete history access, quota helpers and runtime discovery | `sessions::{read,repair,directory}` owns session access; repair uses read interfaces, while read has no repair dependency |
+| `emp-codex::configuration` | Configuration leases, conflict detection and recovery | Retain transactional ownership |
+| `emp-files` | Private files, atomic writes, file transactions, cross-process locks and Windows ACLs | Independent of other EMP crates; preserve file formats, permissions and lock semantics |
+| `emp-config` | Configuration, accounts, catalog merge, official model registry and portable import/export | Depends on `emp-domain`, `emp-files` and `emp-storage`; retains existing module names |
+| `emp-storage` | Vault, usage, quota history, diagnostic journal, signatures and local management credentials | Owns persisted credentials; uses `emp-files` for file operations |
+| `emp-state` | Compatibility re-exports | Retains existing root, module, `filesystem` and `lock` API paths |
+| `emp-updater` | Official release discovery, download, verification, extraction and recoverable installation | Depends on `emp-domain` and `emp-files`; preserve release formats, installation layouts and worker protocol |
 | `emp-app` | Composition, HTTP/UI, request orchestration and mutable services | Primary refactoring target |
 
-The daily LiteLLM snapshot has two readers within `emp-state`.
-[`pricing/catalog.rs`](../crates/emp-state/src/usage/pricing/catalog.rs) extracts model
-capabilities. [`pricing/rates.rs`](../crates/emp-state/src/usage/pricing/rates.rs)
-matches model prices and calculates costs. [`pricing.rs`](../crates/emp-state/src/usage/pricing.rs)
+`emp-state::filesystem::VaultStore` retains master-key sources and vault encoding.
+`emp-files` owns filesystem primitives and platform ACL implementation; its hidden
+ACL exports support the two vault legacy-key tests in
+`emp-storage/src/vault/windows_tests.rs`. The Windows private-state CI step
+runs these alongside `emp-files::private_windows::tests`, skipping only the
+directory-reparse test that requires symlink privileges.
+
+`emp-app` and `xtask` call `emp-updater` directly. Its source and existing tests
+live in [`emp-updater/src/`](../crates/emp-updater/src/); the Windows update-process
+CI step selects `emp-updater`'s `process::tests`. Update behavior is described in
+[`self-update.md`](self-update.md).
+
+`emp-updater` and `emp-test-support` share `emp-domain::FixedWait` for product
+waits that stay constant under test time scaling.
+
+`emp-domain` has no EMP crate dependencies and performs no filesystem, environment,
+network or database access. It owns the model value rules, the 512-byte usage model
+name limit, and `SessionScope`/`SessionMetadata` with their pure ownership rules.
+`emp-state` re-exports the model and session contracts at their existing paths;
+ledger queries and temporary-table installation stay in `usage/ledger/`.
+`emp_modules::workspace::MAX_USAGE_MODEL_BYTES` re-exports the domain constant,
+so the SDK and state share the bound through their direct domain dependencies.
+The daily LiteLLM snapshot has two readers within `emp-storage`.
+[`pricing/catalog.rs`](../crates/emp-storage/src/usage/pricing/catalog.rs) extracts model
+capabilities. [`pricing/rates.rs`](../crates/emp-storage/src/usage/pricing/rates.rs)
+matches model prices and calculates costs. [`pricing.rs`](../crates/emp-storage/src/usage/pricing.rs)
 persists the snapshot and tracks its revision for repricing.
-Live discovery and catalog imports share the [modality parser](../crates/emp-state/src/model_values.rs).
+Live discovery and catalog imports share the [modality parser](../crates/emp-domain/src/model_values.rs).
 It distinguishes a missing or invalid list from an explicit text-only declaration.
 
 No library crate depends on `emp-app`. The principal layering leaks are inside
 the application, where most modules can access the complete `ServerState`.
+
+Production SQL projections live in [`contracts/`](../contracts/README.md) and
+are compiled into `emp-state`. State compatibility and normalization fixtures
+live beside their consumers in
+[`emp-config/tests/data/`](../crates/emp-config/tests/data/) and
+[`emp-domain/tests/data/`](../crates/emp-domain/tests/data/); Rust integration
+tests load them directly with `include_str!`, without a Python process.
 
 Transport memory admission accepts the macOS VM statistics prefix through
 `inactive_count`, the last field used by the probe. The required word count is
@@ -150,6 +198,10 @@ for one request-local configuration, credential hydration, route selection and
 summary policy. History/context preparation and transport presentation remain
 at their existing boundaries.
 
+Slash-qualified model IDs require an explicit model/account match so an unknown
+account prefix cannot reach the single-provider fallback with the caller's
+credentials.
+
 Aggregation resolves inside this preparation boundary, using the same snapshot
 and caller headers. It has no separate request dispatcher or preliminary group
 lookup. Memory jobs may select an account first, then pass their snapshot into
@@ -163,12 +215,11 @@ History budgeting and all wire projections therefore observe one output cap.
 [`external.rs`](../crates/emp-app/src/services/external.rs) now owns complete
 Responses execution and stream opening. The two operations share a private
 attempt implementation: candidate selection, retry bounds/delay, context-error
-feedback and retry receipts no longer live in the HTTP adapter. Complete
-execution owns one outcome and its activity guard; an opened stream transfers
-completion accounting to its existing relay. HTTP and WebSocket relays own one
-activity guard across opening, delivery and cancellation, so the shared attempt
-loop must not start a second guard while waiting for upstream headers. Optional disconnect monitoring
-replaces the two previous opening wrappers and duplicated SSE caller branches.
+feedback and retry receipts no longer live in the HTTP adapter. Streaming adapters
+own the request guard from upstream opening through downstream delivery. The route
+count is acquired before the first `active` publication and held until the request
+has settled and downstream delivery has completed or failed. Retries and protocol
+fallback share that count.
 
 Its interface returns the existing response/stream and typed failures. It does
 not impose a new message schema on native or external data. Native forwarding,
@@ -207,6 +258,12 @@ transaction rollback and credential-rotation draining. A failed validation or
 commit must not publish success. Keep flexible stored JSON and opaque upstream
 fields; typed commands/results need not impose a closed schema on provider data.
 
+Provider origin, Claude local-login mode or Vertex authentication-mode changes
+invalidate the managed secret; credentials for a new origin must be explicitly
+supplied in that request.
+Switching to Claude CLI local login clears the carried provider URL, masked key
+and managed key-file reference.
+
 ### 3. Management events borrow the quota module's synchronization
 
 Originally [`ActivityService`](../crates/emp-app/src/services/activity.rs)
@@ -238,7 +295,7 @@ credentials once, reusing those credentials for identity matching and duplicate
 detection. Missing account caches reuse that operation's native fallback.
 HTTP adapters no longer assemble catalog sources or publish configuration.
 
-[`account_catalog`](../crates/emp-app/src/services/account_catalog.rs) retains
+[`catalog/accounts.rs`](../crates/emp-app/src/services/catalog/accounts.rs) owns
 background refresh scheduling and identity-checked persistence. This is not a
 long-lived response cache: external Codex catalog changes remain visible.
 Further caching requires a complete invalidation rule for configuration,
@@ -248,7 +305,7 @@ credentials and external files. Measure before introducing that mechanism.
 
 [`RequestOutcome`](../crates/emp-app/src/services/request_outcome.rs) owns a
 request's terminal result. It updates auto-review eligibility through
-`ReviewState`, then submits content-free usage/diagnostic evidence. The
+`ReviewState`, then submits content-free usage/[diagnostic evidence](../crates/emp-app/src/services/observation/diagnostics.rs). The
 observation reporter no longer decides routing cooldowns or owns their locks.
 Network evidence lives below the HTTP support-report adapter.
 
@@ -277,9 +334,9 @@ not reinterpret success, update eligibility, replay output or switch sources.
 The [journal contract](diagnostic-journal-spec.md#request-receipt-contract)
 defines what each observation proves and the remaining unknowns.
 
-Probe classification belongs to `emp-state::diagnostics::MODEL_TEST_OPERATIONS`;
+Probe classification belongs to `emp-domain::MODEL_TEST_OPERATIONS`;
 request admission, receipt creation, accounting and reports share it. Journal
-writing/redaction and bounded replay have separate owners within the same module.
+writing/redaction and bounded replay have separate owners within `emp-storage::diagnostics`.
 Replay separates probes before applying the ordinary-request retention limit.
 
 Native complete/compact forwarding now returns the existing structured result
@@ -325,21 +382,23 @@ waiting for EOF or draining the socket. Unknown fields, `partial_answer`,
 
 ### 6. Cancellation follows transport ownership
 
-Native Responses WebSocket turns use a socket-readiness loop in
-[`websocket/duplex.rs`](../crates/emp-app/src/api/websocket/duplex.rs).
-It reads both directions on the connection's existing thread, including data
-already buffered in TLS or frame decoding. It does not add a producer task,
-periodic polling worker or upstream event queue. Reads drain available bytes in
-nonblocking mode, then restore blocking mode before frame writes. Receive
-timeouts are left unchanged; readiness registrations are removed at turn end.
+Native Responses WebSocket turns in
+[`websocket/native_socket.rs`](../crates/emp-app/src/api/websocket/native_socket.rs)
+await upstream frames, downstream input and server drain in the same async turn.
+The transport retains partial frames across reads, and the turn enforces an
+upstream idle deadline.
 
 Codex's `response.interrupt` is forwarded through the active upstream connection;
 that upstream owns response-ID validation and acknowledgement. An incomplete
 response with reason `interrupted` remains a valid incremental continuation base,
 as in Codex's current Responses client, without being counted as successful
 context calibration. A pipelined next request is held in one slot and re-enters
-normal route/scope validation after the current terminal. Downstream closure
-cancels a silent upstream. Once an incremental request receives an upstream
+normal route/scope validation after the current terminal. The reader continues
+to handle control frames and downstream closure while that slot is occupied.
+If another data frame arrives (a create, or any other non-interrupt text, which
+is answered as an invalid request only in turn order), the reader holds that
+frame and pauses until the slot opens. Frames behind it, including Close, wait
+in wire order. Once an incremental request receives an upstream
 event, a broken connection is reported as an incomplete stream, not as a missing
 previous response that instructs Codex to replay the request.
 
@@ -443,7 +502,7 @@ not depend on model discovery or the router root's imported protocol types.
 Call records retain origin and the separate downstream delivery facts in the
 existing usage database. A local write result is not a client acknowledgement.
 
-[`DisconnectMonitor`](../crates/emp-app/src/services/disconnect.rs) starts its
+[`DisconnectMonitor`](../crates/emp-app/src/server/disconnect.rs) starts its
 worker lazily and waits on interruptible socket readiness. Drop wakes and joins
 the worker without detaching it or shutting down the shared downstream socket.
 Queued bytes and the previous read timeout are preserved. A bounded peek remains
@@ -602,7 +661,7 @@ Gemini's native stream adapter and Chat projector form one `StreamProjection`
 variant. Other protocols cannot carry a detached Gemini adapter; completion,
 termination and tool-signature handling retain their existing owners.
 
-`emp-state/config/service_names.rs` owns name-conflict checks and retained
+`emp-config/src/config/service_names.rs` owns name-conflict checks and retained
 account/provider names for both configuration saves and migration imports.
 `route_aliases.rs` owns published route names and resolution.
 Catalog publication uses that resolver once for every proposed readable name;
@@ -924,7 +983,7 @@ These are display fallbacks; selecting the default restores the original setting
 and does not pin either model in `config.toml`. Recheck these two constants when
 updating Codex compatibility. Extraction and consolidation overrides are independent.
 
-External-only onboarding uses `emp-integration::local_auth` under the existing
+External-only onboarding uses `emp_codex::configuration::local_auth` under the existing
 integration operation lock. When `auth.json` is absent, a private ownership
 journal stages an `emp-local-` API credential and publishes it without overwriting
 an existing file. Restore removes only an unchanged, owned credential. Caller
@@ -999,7 +1058,7 @@ upstream, authentication cancellation/replacement and two isolated EMP instances
 Shadow keeps real source data read-only; its onboarding/LAN entries use the same
 product UI and backend with explicitly synthetic device login and loopback peers.
 
-`emp-integration::preferences::CodexPreferences` owns only async-compaction and
+`emp_codex::configuration::preferences::CodexPreferences` owns only async-compaction and
 the two memory model keys through separate compare-and-restore journals. Writes
 share the integration operation lock; restore and exit retain unrelated TOML,
 comments, thresholds and memory permissions. A prepared write records its prior
@@ -1428,7 +1487,7 @@ flowchart TD
     Claude --> Relay[Private relay and bounded process lifecycle]
     Transport --> Upstream[Selected upstream service]
     Relay --> Upstream
-    Prepare --> History[emp-history and emp-codex: history / context]
+    Prepare --> History[emp-context and emp-codex: history / context]
 ```
 
 The nine crates retain their existing boundaries; this pass adds no crate,
@@ -1437,16 +1496,16 @@ plugin bus, universal internal message schema or new product capability.
 | Crate | Responsibility |
 | --- | --- |
 | `emp-app` | Listener/UI, application composition, request workflows and mutable service owners |
-| `emp-core` | Route identity and model/provider capability views |
+| `emp-domain` | Route identity, model/provider capability values, usage bounds and session metadata |
 | `emp-router` | Upstream request/stream execution and protocol selection |
 | `emp-protocol` | Responses, Chat and Anthropic projections and tool/stream state machines |
 | `emp-transport` | Connections, proxy/TLS, HTTP framing, SSE and WebSocket transport |
-| `emp-history` | History pairing, context budgeting and compaction algorithms |
-| `emp-codex` | Concrete Codex runtime/catalog/history/quota integration |
-| `emp-state` | Persisted configuration, credentials, accounting and diagnostics storage |
-| `emp-integration` | Codex configuration leases, conflict detection and restoration |
+| `emp-context` | History pairing, context budgeting and compaction algorithms |
+| `emp-codex` | Concrete Codex runtime/catalog/history/quota integration; configuration leases, conflict detection and restoration in `configuration` |
+| `emp-state` | Persisted configuration, credentials and accounting |
+| `emp-storage::diagnostics` | Diagnostics storage |
 
-Crate dependencies are acyclic, and none of the eight libraries depends on
+Crate dependencies are acyclic, and none of the libraries depends on
 `emp-app`. `xtask` is build/release tooling, not a runtime crate. The complete
 source dependency graph is defined by the Cargo manifests.
 
@@ -1565,8 +1624,8 @@ state normalization/settings/migration tests and `quota_catalog_download`.
 Execution facts now belong to the request's `RequestOutcome`: each dispatch
 increments its own attempt count and records its protocol/model; scheduled
 retries append bounded, content-free facts. HTTP and Claude execution create the
-outcome before entering the executor. Successful stream opening transfers that
-same outcome to the SSE or WebSocket relay. A native WebSocket 1009 fallback
+outcome before entering the executor. Stream opening and relay use the same
+request guard. A native WebSocket 1009 fallback
 also transfers its outcome into HTTP opening, preserving both attempts in one
 completed receipt. The 128-row activity buffer is only a UI projection;
 persistence never snapshots it to reconstruct execution history.
@@ -1599,28 +1658,15 @@ inside the same process after a response ETag changed. This verifies catalog
 refresh, not replacement of an already-open picker or a provider's physical
 context capacity.
 
-While this instance owns an active integration, legacy EMP checkpoints migrate
-quietly in the background. The worker waits 15 seconds after startup, starts
-each step only between model requests, and handles one rollout at a time with
-500 ms between steps and 60 seconds between sweeps. An in-memory size/mtime
-cache avoids rescanning unchanged, successfully inspected files. Discovery is
-refreshed between sweeps, so missing files and active conversations can return.
-The migration queue is an owning iterator; there is no separate index or clone
-of each queued thread. Closed-lineage replay owns the unfinished-turn check for
-both explicit restore and background migration.
-Scanning and replay use a disposable spool without holding Codex's writer
-coordination lock or publishing a recoverable transaction. Commit acquires that
-lock nonblockingly, rechecks active writers and fork lineages, and reuses the
-existing snapshot hashes, transactional backups and atomic publication. Changed
-or busy histories wait for a later sweep. Closed failed turns preserve their
-error records and are eligible; unfinished turns and rollback/interruption
-remain excluded. Scan/replay/copy loops observe shutdown. The worker emits only
-diagnostic events, with no WebUI notification or required history-check action.
+EMP does not migrate saved checkpoints in the background.
 
-Explicit Native restoration and normal Quit also convert eligible idle EMP
-checkpoints before restoring configuration. They share the existing bounded,
-append-only migration and transaction backups; native opaque reasoning and tool
-call/result pairs remain intact. A nonblocking Codex coordination lock protects
+Explicit Native restoration, normal WebUI Quit and `EMP restore` still attempt
+to convert eligible idle EMP checkpoints before restoring configuration. They
+share the existing bounded, append-only migration and transaction backups;
+native opaque reasoning and tool call/result pairs remain intact. Closed failed
+turns preserve their error
+records and remain eligible; closed-lineage replay excludes unfinished turns
+and rollback/interruption. A nonblocking Codex coordination lock protects
 the conversion and configuration restore. Active writers, their ancestors and
 dependent descendants remain unchanged. The report distinguishes confirmed EMP
 checkpoints awaiting conversion (`threads_deferred`) from histories not yet
@@ -1632,7 +1678,7 @@ checkpoints and **Check history** for unverified/skipped history, retaining the
 normal **Enable EMP** button. Older combined deferred counts are read as
 unclassified, rather than presented as confirmed pending conversions.
 The outcome survives restart in a home-scoped private report. HTTP,
-tray and offline Restore use the same operation. Background migration adds no
+tray and offline Restore use the same operation. History conversion makes no
 model request. Explicit restoration scans closed history; the first
 conversion of a large home may take time. WebUI and tray copy identify the
 operation while it runs; repeated menu actions remain disabled.
@@ -1643,11 +1689,10 @@ Inside `emp-codex`, `history_repair.rs` coordinates the operation and retains
 its public entry points. `inventory.rs` owns read-only database discovery and
 path validation. `paths.rs` shares one lazily discovered directory inventory
 across writer guards, selection and replay, including failed/missing lookups.
-It lasts for one restore or background sweep; a later sweep discovers returned files anew.
+It lasts for one repair invocation; later invocations discover returned files anew.
 Resolved paths are still checked for unsafe paths, symlinks and ambiguity.
 `coordination.rs` owns writer exclusion and active-fork protection;
-`selection.rs` finds affected checkpoints; `background.rs` owns progressive
-inspection and split scan/commit scheduling; and `planning.rs` stages selected
+`selection.rs` finds affected checkpoints; `planning.rs` stages selected
 rewrites. Replay, checkpoint conversion, spool storage and transaction recovery
 retain separate owners. These modules import their concrete dependencies
 directly rather than relying on imports forwarded through the controller.

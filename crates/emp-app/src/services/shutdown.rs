@@ -1,7 +1,9 @@
-//! Shutdown preparation owns update, active-work and integration constraints.
 use crate::app::ServerState;
 use crate::services::observation::operation::observe;
+use emp_domain::FixedWait;
 use std::time::Duration;
+
+pub(crate) const QUIT_PRECHECK_WAIT: FixedWait = FixedWait::new(Duration::from_secs(15));
 
 pub(crate) struct ShutdownError {
     pub(crate) code: Option<&'static str>,
@@ -14,24 +16,31 @@ pub(crate) fn prepare_quit(
     management_connections: usize,
 ) -> Result<(), ShutdownError> {
     observe(&state.backend.diagnostics, request_id, "quit", |receipt| {
-        if matches!(
-            state.updates.snapshot().state.as_str(),
-            "downloading" | "verifying" | "waiting" | "installing"
-        ) {
-            return Err(ShutdownError {
-                code: None,
-                message: "Wait for the update to finish before exiting EMP",
-            });
-        }
+        let ensure_update_inactive = || {
+            if matches!(
+                state.lifecycle.updates().snapshot().state.as_str(),
+                "downloading" | "verifying" | "waiting" | "installing"
+            ) {
+                Err(ShutdownError {
+                    code: None,
+                    message: "Wait for the update to finish before exiting EMP",
+                })
+            } else {
+                Ok(())
+            }
+        };
+        ensure_update_inactive()?;
         let Some(restore_gate) = state
-            .connection_admission
-            .quiesce(management_connections, Duration::from_secs(15))
+            .lifecycle
+            .admission
+            .quiesce_work(management_connections, QUIT_PRECHECK_WAIT.get())
         else {
             return Err(ShutdownError {
                 code: Some("active_conversations"),
                 message: "Finish active Codex requests and WebSockets, then retry shutdown",
             });
         };
+        ensure_update_inactive()?;
         if let Err(error) = receipt.step("restore_owned_configuration", || {
             state.backend.integration.restore_owned()
         }) {
@@ -47,8 +56,6 @@ pub(crate) fn prepare_quit(
             };
             return Err(ShutdownError { code, message });
         }
-        // A previous listener can own an applied lease. Restoring only our
-        // lease is not sufficient evidence that Codex can run without EMP.
         let native = receipt
             .step("verify_native_configuration", || {
                 state.backend.integration.manager.status()

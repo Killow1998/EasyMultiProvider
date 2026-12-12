@@ -1,16 +1,15 @@
-//! External Responses execution. Callers choose complete or streaming delivery;
-//! this module owns protocol selection, bounded retries and attempt accounting.
 use crate::app::ServerState;
-use crate::services::disconnect::{DisconnectMonitor, DisconnectRace, raced};
-use crate::services::observation;
-use crate::services::providers::persist_protocol_observation;
-use crate::services::request_outcome::RequestOutcome;
-use emp_core::{ResolvedRoute, RouteResolutionError};
+use crate::modules::{CallHooks, callbacks::CallbackCancel};
+use crate::services::disconnect::{DisconnectRace, UpstreamCancel};
+use crate::services::providers::save_learned_protocol;
+use crate::services::request_outcome::RequestGuard;
+use emp_domain::{ResolvedRoute, RouteResolutionError};
+use emp_router::failure_policy;
 use emp_router::{CompleteResponse, ExternalRouter, ExternalStream, ProjectionIds, RouterError};
+use emp_state::{config::LearnedProtocol, observed_at_now};
 use emp_transport::{FailureClass, FailurePhase, UpstreamFailure};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::ops::AsyncFnMut;
 use std::time::{Duration, Instant};
 
 pub(crate) enum ExternalRequestError {
@@ -24,93 +23,87 @@ pub(crate) fn complete(
     state: &ServerState,
     route: &ResolvedRoute,
     body: &Value,
-    incoming: &BTreeMap<String, String>,
+    (incoming, hooks): (&BTreeMap<String, String>, &CallHooks),
     ids: &ProjectionIds,
+    cancel: Option<&CallbackCancel>,
 ) -> Result<CompleteResponse, ExternalRequestError> {
     let started = Instant::now();
-    let router = ExternalRouter::new(&state.backend.transport.client)
-        .with_gemini_signatures(state.backend.transport.gemini_signatures.clone());
-    let mut outcome =
-        RequestOutcome::new(state, route, body, incoming, None, "responses").started_at(started);
-    let _activity_guard =
-        state
-            .backend
-            .activity
-            .begin(crate::services::activity::ActivityIdentity::from_route(
-                route,
-            ));
-    let execution = Execution {
-        state,
-        route,
-        body,
-        incoming,
-    };
-    let (result, candidate) =
-        execution.run(None, &mut outcome, async |candidate: &ResolvedRoute| {
+    let cancelled = || cancel.is_some_and(CallbackCancel::is_cancelled);
+    let router = router(state, &cancelled);
+    let router = &router;
+    let mut outcome = RequestGuard::prepared(state, route, body, incoming, "responses", hooks)
+        .started_at(started);
+    let execution = Execution { state, route, body };
+    let mut cancel = cancel.cloned().map(UpstreamCancel::Callback);
+    let (result, candidate) = state.backend.transport.runtime.block_on(execution.run(
+        cancel.as_mut(),
+        &mut outcome,
+        |candidate| async move {
             router
-                .execute_complete(candidate, body, incoming, ids)
+                .execute_complete(&candidate, body, incoming, ids)
                 .await
-        })?;
+        },
+    ))?;
+    let learned = LearnedProtocol::from_route(route, candidate.protocol, observed_at_now());
     outcome.http_status(result.status);
     outcome.upstream_observation(&result.observation);
     outcome.observe(&result.body);
     if result.body["status"] == "completed" {
         crate::services::context::record(state, &candidate, body, true);
     }
-    persist_protocol_observation(state, &candidate);
+    save_learned_protocol(state, learned);
     Ok(result)
 }
 
-/// An opened stream transfers completion accounting to its relay. Opening
-/// retries stop at this interface: no stream output is ever replayed here.
-/// The HTTP/WS relay owns activity through opening, delivery and cancellation.
-pub(crate) fn open_stream<'a>(
-    state: &'a ServerState,
+pub(crate) async fn open_stream(
+    state: &ServerState,
     route: &ResolvedRoute,
     body: &Value,
     incoming: &BTreeMap<String, String>,
     ids: &ProjectionIds,
-    monitor: Option<&mut DisconnectMonitor>,
-) -> Result<(ExternalStream, ResolvedRoute, RequestOutcome<'a>), ExternalRequestError> {
-    let started = Instant::now();
-    let router = ExternalRouter::new(&state.backend.transport.client)
-        .with_gemini_signatures(state.backend.transport.gemini_signatures.clone());
-    let mut outcome =
-        RequestOutcome::new(state, route, body, incoming, None, "responses").started_at(started);
-    let (stream, candidate) = Execution {
-        state,
-        route,
-        body,
-        incoming,
-    }
-    .run(monitor, &mut outcome, async |candidate: &ResolvedRoute| {
-        router.open_stream(candidate, body, incoming, ids).await
-    })?;
-    Ok((stream, candidate, outcome))
+    monitor: Option<&mut UpstreamCancel<'_>>,
+    outcome: &mut RequestGuard<'_>,
+) -> Result<(ExternalStream, ResolvedRoute), ExternalRequestError> {
+    let cancel = monitor
+        .as_deref()
+        .and_then(UpstreamCancel::callback)
+        .cloned();
+    let cancelled = || cancel.as_ref().is_some_and(CallbackCancel::is_cancelled);
+    let router = router(state, &cancelled);
+    let router = &router;
+    Execution { state, route, body }
+        .run(monitor, outcome, |candidate| async move {
+            router.open_stream(&candidate, body, incoming, ids).await
+        })
+        .await
+}
+
+pub(super) fn router<'state>(
+    state: &'state ServerState,
+    cancelled: &'state (dyn Fn() -> bool + Sync),
+) -> ExternalRouter<'state> {
+    ExternalRouter::new(
+        &state.backend.transport.client,
+        state.backend.configuration.official_models,
+    )
+    .with_gemini_signatures(state.backend.transport.gemini_signatures.clone())
+    .with_cancellation(cancelled)
 }
 
 struct Execution<'a> {
     state: &'a ServerState,
     route: &'a ResolvedRoute,
     body: &'a Value,
-    incoming: &'a BTreeMap<String, String>,
 }
 
 impl Execution<'_> {
-    // The same outcome survives opening retries and transfers to a stream relay.
-    fn run<T>(
+    async fn run<T, F: Future<Output = Result<T, RouterError>>>(
         &self,
-        mut monitor: Option<&mut DisconnectMonitor>,
-        outcome: &mut RequestOutcome<'_>,
-        mut request: impl AsyncFnMut(&ResolvedRoute) -> Result<T, RouterError>,
+        mut monitor: Option<&mut UpstreamCancel<'_>>,
+        outcome: &mut RequestGuard<'_>,
+        mut request: impl FnMut(ResolvedRoute) -> F,
     ) -> Result<(T, ResolvedRoute), ExternalRequestError> {
-        let Self {
-            state,
-            route,
-            body,
-            incoming,
-            ..
-        } = *self;
+        let Self { state, route, body } = *self;
         let candidates = emp_router::protocol_candidates(route);
         'candidate: for (index, protocol) in candidates.iter().copied().enumerate() {
             let candidate = route
@@ -119,45 +112,37 @@ impl Execution<'_> {
             outcome.candidate(&candidate);
             for attempt in 0..3 {
                 outcome.dispatch();
-                let result = match raced(
-                    &state.backend.transport.runtime,
-                    monitor.as_deref_mut(),
-                    request(&candidate),
-                ) {
-                    DisconnectRace::Ready(result) => result,
-                    DisconnectRace::Disconnected => {
-                        observation::request_cancelled(state, &candidate, incoming);
-                        outcome.disconnected();
-                        return Err(ExternalRequestError::Disconnected);
-                    }
+                let DisconnectRace::Ready(result) =
+                    UpstreamCancel::race(monitor.as_deref_mut(), request(candidate.clone())).await
+                else {
+                    outcome.disconnected_before_delivery();
+                    return Err(ExternalRequestError::Disconnected);
                 };
                 let error = match result {
                     Ok(result) => return Ok((result, candidate)),
                     Err(error) => error,
                 };
                 if error.error_class() == FailureClass::ContextLengthExceeded {
-                    crate::services::context::record(state, &candidate, body, false);
+                    tokio::task::block_in_place(|| {
+                        crate::services::context::record(state, &candidate, body, false)
+                    });
                 }
                 let retry = retry_delay(&error, attempt, &candidate);
                 let fallback = retry.is_none()
                     && index + 1 < candidates.len()
                     && error.failure_reason() != Some("model_not_found")
-                    && emp_transport::protocol_fallback_allowed(error.status(), false, false);
+                    && failure_policy::protocol_fallback_allowed(error.status(), false, false);
                 if let Some(delay) = retry.or(fallback.then_some(Duration::ZERO)) {
                     outcome.retry(attempt, delay, &error, fallback);
                     if fallback {
                         continue 'candidate;
                     }
                     if matches!(
-                        raced(
-                            &state.backend.transport.runtime,
-                            monitor.as_deref_mut(),
-                            async { tokio::time::sleep(delay).await },
-                        ),
+                        UpstreamCancel::race(monitor.as_deref_mut(), tokio::time::sleep(delay))
+                            .await,
                         DisconnectRace::Disconnected
                     ) {
-                        observation::request_cancelled(state, &candidate, incoming);
-                        outcome.disconnected();
+                        outcome.disconnected_before_delivery();
                         return Err(ExternalRequestError::Disconnected);
                     }
                     continue;
@@ -185,12 +170,12 @@ fn retry_delay(error: &RouterError, attempt: usize, route: &ResolvedRoute) -> Op
         .trim()
         .to_ascii_lowercase()
         .ends_with(":free");
-    emp_transport::external_http_retry_allowed(&failure, attempt, false, false, free_route).then(
+    failure_policy::external_http_retry_allowed(&failure, attempt, false, false, free_route).then(
         || {
             failure
                 .retry_after_seconds
                 .map(Duration::from_secs)
-                .unwrap_or_else(|| emp_transport::external_backoff_delay(attempt))
+                .unwrap_or_else(|| failure_policy::external_backoff_delay(attempt))
         },
     )
 }

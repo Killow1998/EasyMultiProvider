@@ -14,6 +14,7 @@ The maintenance window is **0.173–0.177** following the stable
 [Codex 0.177.1 release](https://github.com/openai/codex/releases/tag/rust-v0.177.1).
 The EMP candidate suggests updating selected runtimes older than 0.173. The
 boundary test covers 0.172.0, 0.173.0, 0.176.1, and 0.177.1.
+The December 10 and December 9 acceptance results were recorded on main.
 
 Linux x86_64 Codex 0.177.1 discovered a model added to EMP in 0.50 seconds
 when the next turn opened a new WebSocket, without restarting the app-server.
@@ -58,17 +59,18 @@ On Linux x86_64, Codex 0.174.0 and 0.175.0 each passed Native stream
 interruption and same-turn WebSocket continuation against a loopback upstream.
 Both also ran a selected EMP model over WebSocket and discovered a newly added
 model in under one second when the first turn opened a connection with the
-catalog revision. The same test previously took about 271 seconds with
-0.173.0, 0.174.0 and 0.175.0. Four existing WebSocket checks passed, including
-incremental continuation over the same connection. The version-warning test covers 0.170.0,
-0.171.0, 0.174.0 and 0.175.0. The runs used disposable homes and synthetic
-credentials. Windows and macOS engines and live accounts were outside this run.
+catalog revision. With no revision in the handshake, the same fixture took
+about 271 seconds on 0.173.0, 0.174.0 and 0.175.0. Four existing WebSocket checks
+passed, including incremental continuation over the same connection. The
+version-warning test covered 0.170.0, 0.171.0, 0.174.0 and 0.175.0.
+The runs used disposable homes and synthetic credentials. Windows and macOS
+engines and live accounts were outside this run.
 
 ## Previous target and acceptance (2026-12-03)
 
-The maintenance window is **0.169–0.173** following the stable
+At this checkpoint the maintenance window was **0.169–0.173** following the stable
 [Codex 0.173.0 release](https://github.com/openai/codex/releases/tag/rust-v0.173.0).
-The WebUI suggests updating Codex when the selected runtime is older than 0.169.
+The WebUI suggested updating Codex when the selected runtime was older than 0.169.
 Codex 0.173.0 can read an upstream WebSocket rejection while its upload is
 still in progress and flush a pending idle Pong when the socket becomes
 writable. Official Linux x86_64 Codex 0.173.0 passed the Native stream
@@ -231,9 +233,10 @@ examples and ordinary `<think>` / `<tool_call>` documentation remain text.
 Only structured tool calls are executed; malformed text is not reinterpreted as
 an executable command. Existing reasoning-field suppression remains unchanged.
 
-- All `emp-protocol` tests pass. The focused `user_journeys chat_` checks pass
-  five actual-EMP process journeys, covering HTTP/SSE phases, tool-result
-  continuation, reasoning/usage separation, refusal and damaged tool output.
+- All `emp-protocol` tests pass. The focused
+  `cargo test -p emp-app --test e2e chat_` checks pass five actual-EMP process
+  journeys, covering HTTP/SSE phases, tool-result continuation, reasoning/usage
+  separation, refusal and damaged tool output.
 - Real-provider candidate checks complete **50 model requests across 30 user
   turns**, including GLM Flash and DeepSeek code/tool interactions. A dedicated
   progress-message case persists **four commentary and four final messages** for
@@ -1044,6 +1047,28 @@ compaction, real-provider large-context warmup, Windows/macOS and App/IDE
 acceptance remain pending. No real credentials, paid models or running user
 clients were used by these fixtures.
 
+## Request projection contracts
+
+Responses transport does not imply support for the complete Codex-native item
+dialect. Native destinations preserve compatible opaque state; portable
+destinations receive only representable controls, ordered visible text/images
+and valid tool call/result pairs. External plaintext reasoning must not become
+native encrypted reasoning state or a fabricated user message. Projection stays
+request-local and does not create an EMP transcript database.
+
+Tool identity includes namespace and name. Portable mappings must restore that
+identity across definitions, history, choices, calls and results while retaining
+call IDs for pairing. Unsupported visible content or tool semantics produce
+bounded, content-free projection errors rather than silent loss. Codex owns
+tool discovery, execution, permissions and child-task lifecycle; catalog
+visibility alone does not establish a model's coding-worker quality. See
+[capability ownership](official-model-registry-spec.md#catalog-capability-and-identity-contracts)
+and [collaboration modes](external-collaboration.md).
+
+Chat tool-result messages carry text only; projected media follows all paired
+results as a user message. Portable compaction decoding accepts mixed Base64
+alphabets and nonzero unused padding bits while preserving existing checkpoints.
+
 ## Protocol decisions
 
 - **Windows loopback discovery:** the development candidate advertises
@@ -1118,6 +1143,10 @@ EMP_TEST_CODEX_CLI=/path/to/codex cargo test -p emp-app --lib \
 ```
 
 ## Runtime discovery and update acceptance
+
+Windows App cache candidates are hashed against the registered official engine
+on every comparison; file size and modification time cannot establish byte
+identity because overwrites can preserve both.
 
 The existing inert installation matrix covers CLI, App and IDE paths on Windows,
 Linux, Intel macOS and Apple Silicon macOS. Host metadata is checked separately

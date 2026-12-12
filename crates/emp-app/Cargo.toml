@@ -10,33 +10,46 @@ description = "EMP native executable and local HTTP surface."
 name = "EMP"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
 hotpath = { version = "=0.28.3", optional = true, default-features = false }
 base64 = "0.22"
 emp-codex = { path = "../emp-codex" }
-emp-core = { path = "../emp-core" }
-emp-history = { path = "../emp-history" }
-emp-integration = { path = "../emp-integration" }
+emp-domain = { path = "../emp-domain" }
+emp-context = { path = "../emp-context" }
 emp-modules = { path = "../emp-modules" }
+emp-process = { path = "../emp-process" }
 emp-protocol = { path = "../emp-protocol" }
 emp-router = { path = "../emp-router" }
 emp-state = { path = "../emp-state" }
+emp-storage = { path = "../emp-storage" }
 emp-transport = { path = "../emp-transport" }
+emp-updater = { path = "../emp-updater" }
 getrandom = "0.2.17"
+futures-util = { version = "0.3", default-features = false }
 hmac = "0.12.1"
+hyper = { version = "=1.11.1", default-features = false, features = ["client", "http1", "server"] }
+hyper-util = { version = "=0.1.20", default-features = false, features = ["tokio", "service"] }
 if-addrs = "=0.15.0"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 libc = "0.2.189"
 polling = { version = "=3.11.0", default-features = false }
 portable-pty = { version = "=0.9.0", default-features = false }
 png = "0.18"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+regex = "1.12"
 serde.workspace = true
 serde_json = { workspace = true }
 sha2 = "0.10.9"
 shlex = "2.0.1"
+socket2 = "0.6.5"
 tempfile = "3.27"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
-tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 url = "2.5.7"
 
 [features]
@@ -47,16 +60,26 @@ hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 path = "src/lib.rs"
 
 [dev-dependencies]
-emp-mod-decision = { path = "../emp-mod-decision" }
+emp-files = { path = "../emp-files" }
+emp-modules = { path = "../emp-modules", features = ["test-support"] }
+emp-storage = { path = "../emp-storage", features = ["test-support"] }
+emp-test-support = { path = "../emp-test-support", features = ["websocket"] }
+emp-state = { path = "../emp-state", features = ["test-support"] }
 emp-mod-gateway = { path = "../emp-mod-gateway" }
 emp-mod-aggregate = { path = "../emp-mod-aggregate" }
+emp-mod-team-api3 = { path = "../emp-mod-team-api3" }
 flate2 = "1.1"
 rcgen = "0.14.10"
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+ring = "=0.17.14"
 rustls = "0.23"
+tokio = { version = "1.53.1", features = ["test-util"] }
+zstd = "=0.13.3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.5", features = ["event", "fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "=0.3.6", default-features = false, features = ["async-io", "blocking"] }

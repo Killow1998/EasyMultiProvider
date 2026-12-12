@@ -1,9 +1,9 @@
 //! Remove one merged imported service under its credential and configuration locks.
 use super::{
-    duplicate_accounts, forget_pending_rotation, notify_quota_update, quota_refresh_cancellation,
-    quota_refresh_locks,
+    duplicate_accounts, notify_quota_update, quota_refresh_cancellation, quota_refresh_locks,
 };
 use crate::app::ServerState;
+use crate::services::configuration::{CommittedChange, after_commit};
 use emp_state::FileTransaction;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ pub(crate) fn delete_account_state(
             duplicate_accounts(
                 config,
                 &state.backend.configuration.vault,
-                &state.backend.accounts.native_auth_path,
+                &state.backend.codex.auth_path,
             )
             .into_iter()
             .filter_map(|(id, owner)| (owner == account_id).then_some(id)),
@@ -56,7 +56,6 @@ pub(crate) fn delete_account_state(
                 .iter()
                 .map(|lock| lock.lock().map_err(|_| "internal server error".to_owned()))
                 .collect::<Result<Vec<_>, _>>()?;
-            // Held until the result is stored; see `import_account_state`.
             let mut config = state
                 .backend
                 .configuration
@@ -100,8 +99,6 @@ pub(crate) fn delete_account_state(
                     Ok(expected)
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            // Legacy rows keyed by this id must reach the identity they belong to,
-            // or be dropped, before the id becomes free for a different account.
             receipt
                 .step("settle_history", || {
                     for id in &ids {
@@ -167,8 +164,8 @@ pub(crate) fn delete_account_state(
             })?;
             receipt.check("account_and_configuration_committed", Some(true));
             for (id, path) in ids.iter().zip(&expected) {
-                forget_pending_rotation(state, path);
-                state.catalog_refresh.account_changed(id);
+                state.backend.accounts.forget_pending_rotation(path);
+                let _ = after_commit(state, CommittedChange::AccountSource(id));
             }
             drop(config);
             for id in &ids {

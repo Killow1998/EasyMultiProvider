@@ -1,0 +1,12 @@
+{
+  "name": "emp-web-baseline",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.56.1",
+    "fzstd": "0.1.1"
+  }
+}

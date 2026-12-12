@@ -1,7 +1,5 @@
-//! `--emp-migrate-config SOURCE TARGET`: the Linux installer moves an older
-//! configuration, its `state/` directory and the files it references into the
-//! desktop configuration directory. Anything replaced is moved into a sibling
-//! backup directory whose path is printed; any failure restores the target.
+//! Move configuration, state and referenced files to the desktop directory;
+//! replaced files go to a sibling backup whose path is printed; failures restore the target.
 use serde_json::Value;
 use std::fs;
 use std::io;
@@ -45,8 +43,7 @@ struct Migration {
 }
 
 impl Migration {
-    /// Stages a referenced file that lives under the source directory and
-    /// returns the value pointing at its new location.
+    /// Copies source-local references into staging and rewrites their paths.
     fn copy_reference(&self, value: &Value) -> io::Result<Value> {
         let Some(text) = value.as_str().filter(|text| !text.trim().is_empty()) else {
             return Ok(value.clone());
@@ -234,7 +231,7 @@ mod tests {
     use serde_json::json;
 
     fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let root = tempfile::tempdir().unwrap();
+        let root = emp_test_support::fixture_dir().unwrap();
         let source = root.path().join("old/EasyMultiProvider");
         let target = root.path().join("config/easy-multi-provider");
         fs::create_dir_all(source.join("state/secrets")).unwrap();

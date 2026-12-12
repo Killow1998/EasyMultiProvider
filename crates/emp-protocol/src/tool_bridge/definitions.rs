@@ -1,4 +1,3 @@
-//! Projects supported tool definitions and explicit tool choices.
 use super::ExternalTools;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -69,8 +68,6 @@ impl ExternalTools {
                     continue;
                 }
                 Some("web_search") => {
-                    // Codex executes this server-side tool. An external
-                    // provider cannot execute it, so omit its schema.
                     continue;
                 }
                 Some("function" | "custom") => {

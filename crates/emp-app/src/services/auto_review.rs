@@ -5,9 +5,7 @@ use crate::app::ServerState;
 use crate::services::accounts::{native_auth_document, native_subscription_headers};
 use crate::services::subscription_quota::headroom as quota_headroom;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use emp_core::{
-    ResolvedRoute, RouteResolutionError, RouteSource, json_truthy, resolved_route_from_parts,
-};
+use emp_domain::{ResolvedRoute, RouteResolutionError, RouteSource, resolved_route_from_parts};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,10 +25,10 @@ pub(crate) fn is_auto_review_model(model: &str) -> bool {
     model == AUTO_REVIEW_MODEL_ID || model.ends_with("/codex-auto-review")
 }
 
-pub(super) fn is_guardian_request(incoming: &BTreeMap<String, String>) -> bool {
+pub(crate) fn is_guardian_request(incoming: &BTreeMap<String, String>) -> bool {
     incoming
-        .iter()
-        .any(|(name, value)| name.eq_ignore_ascii_case("x-openai-subagent") && value == "guardian")
+        .get("x-openai-subagent")
+        .is_some_and(|kind| kind == "guardian")
 }
 
 pub(crate) fn with_guardian_metadata(
@@ -48,24 +46,58 @@ pub(crate) fn with_guardian_metadata(
     incoming
 }
 
+pub(crate) fn conversation_route(
+    state: &ServerState,
+    incoming: &BTreeMap<String, String>,
+) -> Result<Value, RouteResolutionError> {
+    let unavailable = || {
+        RouteResolutionError::ProviderUnavailable(
+        "Auto Review could not confirm the conversation's source. Refresh the Codex model list and retry the approval. 自动审查无法确认当前对话的来源，请刷新 Codex 模型列表后重试审批。".into(),
+    )
+    };
+    let parent = incoming
+        .get("x-codex-parent-thread-id")
+        .ok_or_else(unavailable)?;
+    let caller = incoming
+        .get("x-emp-caller-id")
+        .map_or("local", String::as_str);
+    state
+        .backend
+        .usage
+        .ledger
+        .latest_conversation_call_for(parent, Some(caller))
+        .map_err(|_| unavailable())?
+        .filter(|prior| prior["route_model"].is_string())
+        .ok_or_else(unavailable)
+}
+
 pub(crate) fn resolve_auto_review_route(
     state: &ServerState,
-    config: &mut Value,
+    config: &Value,
     requested_model: &str,
+) -> Option<Result<ResolvedRoute, RouteResolutionError>> {
+    review_route(state, config, requested_model, |_| true).or_else(|| {
+        is_auto_review_model(requested_model).then(|| {
+            Err(RouteResolutionError::ProviderUnavailable(
+                "Auto Review requires an eligible subscription; Free and Go are excluded"
+                    .to_owned(),
+            ))
+        })
+    })
+}
+
+pub(super) fn review_route(
+    state: &ServerState,
+    config: &Value,
+    requested_model: &str,
+    accept: impl FnMut(&ResolvedRoute) -> bool,
 ) -> Option<Result<ResolvedRoute, RouteResolutionError>> {
     if !is_auto_review_model(requested_model) {
         return None;
     }
     let config_object = config.as_object()?;
-    let native_available =
-        native_subscription_headers(&state.backend.accounts.native_auth_path).is_some();
-    let native_quota = state
-        .backend
-        .accounts
-        .native_quota
-        .lock()
-        .ok()
-        .and_then(|quota| quota.clone());
+    let native_available = native_subscription_headers(&state.backend.codex.auth_path).is_some();
+    let native_quota = state.backend.quota.with_native_quota(Value::clone);
     let cooling = state.backend.auto_review.cooling();
     let candidates = automatic_review_candidates(
         config_object,
@@ -74,7 +106,7 @@ pub(crate) fn resolve_auto_review_route(
         &cooling,
         |id| {
             let auth = if id == "@native" {
-                native_auth_document(&state.backend.accounts.native_auth_path)
+                native_auth_document(&state.backend.codex.auth_path)
             } else {
                 let account = config_object
                     .get("accounts")?
@@ -103,28 +135,7 @@ pub(crate) fn resolve_auto_review_route(
             })
         },
     );
-    config
-        .as_object_mut()?
-        .insert("_auto_review_candidates".to_owned(), json!(candidates));
-    route_from_candidates(state, config, requested_model, |_| true).or_else(|| {
-        Some(Err(RouteResolutionError::ProviderUnavailable(
-            "Auto Review requires an eligible subscription; Free and Go are excluded".to_owned(),
-        )))
-    })
-}
-
-pub(super) fn personal_review_route(
-    state: &ServerState,
-    config: &Value,
-    requested_model: &str,
-    tier: Option<&str>,
-) -> Option<ResolvedRoute> {
-    let team = &state.backend.team;
-    route_from_candidates(state, config, requested_model, |route| {
-        team.check_model_route(state, route, tier).is_ok()
-            && matches!(team.route_needs_budget(state, route), Ok(false))
-    })
-    .and_then(Result::ok)
+    route_from_candidates(state, config_object, requested_model, &candidates, accept)
 }
 
 pub(crate) fn automatic_review_candidates(
@@ -158,7 +169,10 @@ pub(crate) fn automatic_review_candidates(
             };
             if id.is_empty()
                 || account.get("enabled") == Some(&Value::Bool(false))
-                || !account.get("auth_file").is_some_and(json_truthy)
+                || account
+                    .get("auth_file")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
                 || account.get("credential_status").and_then(Value::as_str) == Some("invalid")
                 || excluded_review_plan(account.get("quota"), || auth_plan(id))
             {
@@ -227,16 +241,13 @@ fn excluded_review_plan(quota: Option<&Value>, auth_plan: impl FnOnce() -> Optio
 
 fn route_from_candidates(
     state: &ServerState,
-    config: &Value,
+    config: &Map<String, Value>,
     requested_model: &str,
+    order: &[String],
     mut accept: impl FnMut(&ResolvedRoute) -> bool,
 ) -> Option<Result<ResolvedRoute, RouteResolutionError>> {
-    let config = config.as_object()?;
-    let order = config
-        .get("_auto_review_candidates")
-        .and_then(Value::as_array)?;
     let accounts = config.get("accounts").and_then(Value::as_array);
-    for account_id in order.iter().filter_map(Value::as_str) {
+    for account_id in order.iter().map(String::as_str) {
         let account = if account_id == "@native" {
             None
         } else {
@@ -249,7 +260,10 @@ fn route_from_candidates(
                 continue;
             };
             if account.get("enabled") == Some(&Value::Bool(false))
-                || !account.get("auth_file").is_some_and(json_truthy)
+                || account
+                    .get("auth_file")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
                 || account.get("credential_status").and_then(Value::as_str) == Some("invalid")
             {
                 continue;

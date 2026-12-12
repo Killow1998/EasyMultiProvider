@@ -1,13 +1,12 @@
 //! Real Codex app-server steers against isolated EMP and synthetic upstreams.
 use super::support::*;
 use super::*;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use emp_test_support::{Deadline, OwnedChild, test_timeout};
+use std::process::{ChildStdin, Command, Stdio};
 
 pub(super) struct Codex {
-    child: Child,
+    child: OwnedChild,
     input: ChildStdin,
-    output: mpsc::Receiver<Value>,
-    reader: Option<JoinHandle<()>>,
 }
 
 impl Codex {
@@ -18,12 +17,7 @@ impl Codex {
     pub(super) fn start_with_no_proxy(home: &Path, no_proxy: &str) -> Self {
         let mut command =
             Command::new(std::env::var_os("EMP_TEST_CODEX_CLI").unwrap_or_else(|| "codex".into()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let mut child = command
+        command
             .args(["app-server", "--listen", "stdio://"])
             .env("CODEX_HOME", home)
             .env("HOME", home)
@@ -42,29 +36,10 @@ impl Codex {
             .current_dir(home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(home.join("stderr.log")).unwrap())
-            .spawn()
-            .expect("installed Codex app-server");
-        let input = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let (sender, output) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                let Ok(value) = serde_json::from_str(&line) else {
-                    continue;
-                };
-                if sender.send(value).is_err() {
-                    break;
-                }
-            }
-        });
-        Self {
-            child,
-            input,
-            output,
-            reader: Some(reader),
-        }
+            .stderr(std::fs::File::create(home.join("stderr.log")).unwrap());
+        let mut child = OwnedChild::spawn(command).expect("installed Codex app-server");
+        let input = child.take_stdin().unwrap();
+        Self { child, input }
     }
 
     pub(super) fn send(&mut self, value: Value) {
@@ -73,12 +48,23 @@ impl Codex {
     }
 
     pub(super) fn wait(&self, predicate: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        self.wait_before(
+            &Deadline::after(test_timeout(Duration::from_secs(15))),
+            predicate,
+        )
+    }
+
+    fn wait_before(&self, deadline: &Deadline, predicate: impl Fn(&Value) -> bool) -> Value {
         loop {
-            let value = self
-                .output
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("Codex event deadline");
+            let line = self
+                .child
+                .stdout_line(*deadline)
+                .expect("Codex event deadline")
+                .expect("Codex closed app-server output");
+            let Ok(value) = serde_json::from_str(&line) else {
+                continue;
+            };
+            let value = deadline.accept(value, "Codex event").unwrap();
             if predicate(&value) {
                 return value;
             }
@@ -86,24 +72,25 @@ impl Codex {
     }
 
     pub(super) fn rpc(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.rpc_before(
+            id,
+            method,
+            params,
+            &Deadline::after(test_timeout(Duration::from_secs(15))),
+        )
+    }
+
+    pub(super) fn rpc_before(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        deadline: &Deadline,
+    ) -> Value {
         self.send(json!({"id":id,"method":method,"params":params}));
-        let value = self.wait(|value| value["id"] == id);
+        let value = self.wait_before(deadline, |value| value["id"] == id);
         assert!(value.get("error").is_none(), "Codex RPC error: {value}");
         value["result"].clone()
-    }
-}
-
-impl Drop for Codex {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(-(self.child.id() as libc::pid_t), libc::SIGTERM);
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
     }
 }
 
@@ -126,7 +113,7 @@ fn installed_codex_cancels_responses_lite_upstream_without_replaying_generation(
 }
 
 fn stream_control(native: bool, cancel: bool) {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let home = root.join("codex");
     std::fs::create_dir(&home).unwrap();
@@ -211,12 +198,25 @@ fn stream_control(native: bool, cancel: bool) {
         .recv_timeout(Duration::from_secs(15))
         .expect("Codex first inference");
     codex.wait(|value| value["method"] == "item/agentMessage/delta");
-    let before = crate::tests::internal_events_contract::journal(&root);
+    let before = crate::tests::flushed_journal(&root, &server.state);
+    let starts = before
+        .iter()
+        .filter(|event| event["event"] == "request_started");
+    let mut active = starts.clone().filter(|start| {
+        let id = start["fields"]["request_id"].as_str().unwrap();
+        !before.iter().any(|event| {
+            event["event"] == "request_finished" && event["fields"]["request_id"] == id
+        })
+    });
+    let inference = active
+        .next()
+        .expect("first inference must have a start receipt");
     assert!(
-        before
-            .iter()
-            .filter(|event| event["event"] == "request_started")
-            .all(|event| event["fields"]["transport"] == "websocket"),
+        active.next().is_none(),
+        "only first inference should be active"
+    );
+    assert_eq!(
+        inference["fields"]["transport"], "websocket",
         "warmup must not force Codex into HTTP fallback"
     );
     if cancel {
@@ -229,7 +229,7 @@ fn stream_control(native: bool, cancel: bool) {
             1,
             "cancel must not replay inference"
         );
-        let journal = crate::tests::internal_events_contract::journal(&root);
+        let journal = crate::tests::flushed_journal(&root, &server.state);
         assert!(
             journal
                 .iter()
@@ -248,11 +248,8 @@ fn stream_control(native: bool, cancel: bool) {
         "Codex must reject the wrong turn: {rejected}"
     );
     assert_eq!(
-        before
-            .iter()
-            .filter(|event| event["event"] == "request_started")
-            .count(),
-        crate::tests::internal_events_contract::journal(&root)
+        starts.count(),
+        crate::tests::flushed_journal(&root, &server.state)
             .iter()
             .filter(|event| event["event"] == "request_started")
             .count()
@@ -272,7 +269,7 @@ fn stream_control(native: bool, cancel: bool) {
         );
         eprintln!(
             "Fixture controls: {:?}",
-            crate::tests::internal_events_contract::journal(&root)
+            crate::tests::flushed_journal(&root, &server.state)
                 .iter()
                 .filter(|event| event["event"] == "websocket_control")
                 .collect::<Vec<_>>()
@@ -300,7 +297,7 @@ fn stream_control(native: bool, cancel: bool) {
         );
     }
     server.shutdown().unwrap();
-    let journal = crate::tests::internal_events_contract::journal(&root);
+    let journal = crate::tests::internal_events_contract::final_journal(&root);
     assert_eq!(
         journal
             .iter()
@@ -317,18 +314,17 @@ fn stream_control(native: bool, cancel: bool) {
 }
 
 fn accept(listener: &TcpListener) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
     loop {
-        assert!(Instant::now() < deadline, "upstream accept deadline");
-        match listener.accept() {
-            Ok((socket, _)) => {
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(15)))
-                    .unwrap();
-                return socket;
-            }
+        assert!(!deadline.is_expired(), "upstream accept deadline");
+        match accept_blocking(listener) {
+            Ok((socket, _)) => return deadline.accept(socket, "upstream accept").unwrap(),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5))
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                )]
+                thread::sleep(Duration::from_millis(5));
             }
             Err(error) => panic!("{error}"),
         }
@@ -398,18 +394,28 @@ fn native_upstream(listener: TcpListener, first: mpsc::Sender<()>, cancel: bool)
     let accept = websocket_accept(request.header("Sec-WebSocket-Key").unwrap()).unwrap();
     write!(socket, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
     socket.flush().unwrap();
-    let mut ws = WebSocketConnection::new(&mut socket);
-    let warmup = frame(&mut ws);
+    let mut io = Deadline::after(test_timeout(Duration::from_secs(15))).io(&socket);
+    let mut ws = WebSocketConnection::new(&mut io);
+    let warmup = upstream_websocket_request(
+        &mut ws,
+        &Deadline::after(test_timeout(Duration::from_secs(15))),
+    );
     assert_eq!(warmup["generate"], false);
     ws.send_json(&json!({"type":"response.completed","response":{"id":"resp_codex_warmup","status":"completed","output":[]}})).unwrap();
-    let initial = frame(&mut ws);
+    let initial = upstream_websocket_request(
+        &mut ws,
+        &Deadline::after(test_timeout(Duration::from_secs(15))),
+    );
     assert_eq!(initial["previous_response_id"], "resp_codex_warmup");
     ws.send_json(&json!({"type":"response.created","response":{"id":"resp_codex_first","status":"in_progress","output":[]}})).unwrap();
     for event in partial() {
         ws.send_json(&event).unwrap();
     }
     first.send(()).unwrap();
-    let control = frame(&mut ws);
+    let control = upstream_websocket_request(
+        &mut ws,
+        &Deadline::after(test_timeout(Duration::from_secs(15))),
+    );
     assert_eq!(
         control,
         json!({"type":"response.interrupt","response_id":"resp_codex_first","mode":"discard_partial_items"})
@@ -424,23 +430,12 @@ fn native_upstream(listener: TcpListener, first: mpsc::Sender<()>, cancel: bool)
     if cancel {
         return vec![initial];
     }
-    let next = frame(&mut ws);
+    let next = upstream_websocket_request(
+        &mut ws,
+        &Deadline::after(test_timeout(Duration::from_secs(15))),
+    );
     for event in complete() {
         ws.send_json(&event).unwrap();
     }
     vec![initial, next]
-}
-
-fn frame(ws: &mut WebSocketConnection<'_, TcpStream>) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        assert!(Instant::now() < deadline, "Codex upstream frame deadline");
-        match ws.poll_text().unwrap() {
-            emp_transport::WebSocketPoll::Text(text) => {
-                return serde_json::from_str(&text).unwrap();
-            }
-            emp_transport::WebSocketPoll::Pending => {}
-            other => panic!("unexpected upstream frame: {other:?}"),
-        }
-    }
 }

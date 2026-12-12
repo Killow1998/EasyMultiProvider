@@ -23,7 +23,7 @@ pub(super) fn resolve(
     choices: &Value,
     require_resolved: bool,
 ) -> Result<Resolution, MigrationError> {
-    let native = native_auth_document(&state.backend.accounts.native_auth_path)
+    let native = native_auth_document(&state.backend.codex.auth_path)
         .filter(|auth| emp_state::validate_auth_json(auth).is_ok());
     let mut credentials = account_credentials(current, &state.backend.configuration.vault);
     if let Some(native) = native {
@@ -84,7 +84,6 @@ pub(super) fn resolve(
             ("hidden_models", "visibility"),
             ("model_context_windows", "context"),
         ] {
-            // Omitted settings (e.g. disabled context transfer) keep the destination.
             if record["metadata"].get(field).is_none() {
                 selected[field] = existing[field].clone();
                 continue;
@@ -127,7 +126,6 @@ pub(super) fn resolve(
         }
         record["metadata"]["hidden_models"] = selected["hidden_models"].clone();
         record["metadata"]["model_context_windows"] = selected["model_context_windows"].clone();
-        // Update every verified reference, while retaining credentials and route IDs.
         for (peer, auth) in &credentials {
             if emp_state::same_account_auth(auth, &record["auth"]) {
                 result.updates.insert(peer.clone(), selected.clone());
@@ -135,7 +133,6 @@ pub(super) fn resolve(
         }
         owners.insert(owner,json!({"name":label,"hidden_models":selected["hidden_models"],"model_context_windows":selected["model_context_windows"]}));
     }
-    // Multiple entries for one incoming identity commit the same chosen settings.
     for record in result.payload["accounts"]
         .as_array_mut()
         .into_iter()

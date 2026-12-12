@@ -1,5 +1,3 @@
-//! Incremental external stream processing and Responses event synthesis.
-
 use super::*;
 
 impl ExternalStream {
@@ -102,8 +100,6 @@ impl ExternalStream {
         if !self.saw_sse {
             self.raw_body.extend_from_slice(chunk);
         }
-        // Do not parse beyond a terminal even when the same network chunk has
-        // trailing data. A malformed tail cannot invalidate a completed turn.
         for line in chunk.split_inclusive(|byte| *byte == b'\n') {
             let frames = self
                 .parser
@@ -193,7 +189,7 @@ impl ExternalStream {
         }
         match &mut self.projection {
             StreamProjection::Gemini { source, chat } => {
-                for chunk in source.push(&value)? {
+                for chunk in source.push(&value).map_err(gemini_error)? {
                     self.observation.observe(&chunk, true);
                     self.pending.extend(
                         chat.push(&chunk, ChatFrame::Sse)

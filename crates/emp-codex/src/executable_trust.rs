@@ -1,19 +1,5 @@
-//! The one executable trust rule for every Codex binary EMP runs: runtime
-//! inventory probes and quota app-server processes.
-//!
-//! The canonical target must be a regular file. On Unix it must also be
-//! executable and not set-id, and neither it nor any ancestor directory may
-//! be modifiable by another user:
-//!
-//! - every entry must be owned by root or the current user, since an owner
-//!   can always change its entry's permissions;
-//! - world write is foreign unless the directory is sticky and the entry
-//!   below it belongs to root or the current user (`/tmp`), since then other
-//!   users cannot rename or remove that entry;
-//! - group write is foreign unless the group is private: every member, both
-//!   users whose primary group it is and its supplementary members, is root
-//!   or the current user (user-private groups from umask 002 npm/nvm
-//!   installs).
+//! Canonical regular executables require trusted owners and ancestors; Unix targets cannot be set-id.
+//! Sticky entries and writable groups are trusted only when they exclude foreign users, including primary group members.
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -31,23 +17,32 @@ pub(crate) enum TrustFailure {
     /// The target itself is not an acceptable executable.
     NotTrusted,
     /// The target or an ancestor can be modified by another user.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(
+        not(unix),
+        allow(
+            dead_code,
+            reason = "Writable mode-bit checks are Unix-only; the error type is shared across platforms"
+        )
+    )]
     Writable,
     #[cfg(target_os = "macos")]
     BundleVerificationFailed,
 }
 
-/// Validate a canonical absolute executable path.
 pub(crate) fn validate_executable(path: &Path) -> Result<(), TrustFailure> {
     validate_executable_with(path, |_, _| false)
 }
 
 fn validate_executable_with(
     path: &Path,
-    #[cfg_attr(not(unix), allow(unused_variables))] permit_writable_parent: impl Fn(
-        &Path,
-        &fs::Metadata,
-    ) -> bool,
+    #[cfg_attr(
+        not(unix),
+        allow(
+            unused_variables,
+            reason = "Only the Unix ancestor permission check consumes this policy callback"
+        )
+    )]
+    permit_writable_parent: impl Fn(&Path, &fs::Metadata) -> bool,
 ) -> Result<(), TrustFailure> {
     let metadata = fs::metadata(path).map_err(|_| TrustFailure::Unavailable)?;
     if !metadata.is_file() {
@@ -67,7 +62,6 @@ fn validate_executable_with(
         if foreign_writable(&metadata, None, current_uid, &private_groups) {
             return Err(TrustFailure::Writable);
         }
-        // Owner of the entry directly below the ancestor being checked.
         let mut entry_uid = metadata.uid();
         for parent in path.ancestors().skip(1) {
             let info = fs::metadata(parent).map_err(|_| TrustFailure::Unavailable)?;
@@ -82,9 +76,7 @@ fn validate_executable_with(
     Ok(())
 }
 
-/// Validate a directory that will be placed on a child process PATH.
-/// Unlike an executable's ancestors, the directory itself cannot use sticky
-/// world-write protection: other users could add a higher-priority command.
+/// Validate a child PATH directory; sticky world-write protection cannot stop foreign commands.
 pub(crate) fn validate_search_directory(path: &Path) -> Result<(), TrustFailure> {
     if !path.is_absolute() {
         return Err(TrustFailure::NotTrusted);
@@ -135,8 +127,6 @@ fn foreign_writable(
         return true;
     }
     let mode = info.mode();
-    // The directory owner is trusted (checked above), so only root, the
-    // current user and the entry's owner can rename or remove the entry.
     let sticky_protects_entry = mode & 0o1000 != 0
         && info.is_dir()
         && entry_uid.is_some_and(|uid| trusted_owner(uid, current_uid));
@@ -146,7 +136,6 @@ fn foreign_writable(
     mode & 0o002 != 0 || (mode & 0o020 != 0 && !private_groups.contains(info.gid()))
 }
 
-/// Groups whose write permission grants no other user access.
 #[cfg(unix)]
 struct PrivateGroups {
     current_uid: u32,
@@ -173,8 +162,6 @@ impl PrivateGroups {
             return false;
         };
         let trusted = |uid: u32| trusted_owner(uid, self.current_uid);
-        // Users whose primary group this is are members without appearing
-        // in the group's member list.
         if accounts
             .iter()
             .any(|(_, uid, primary)| *primary == gid && !trusted(*uid))
@@ -192,9 +179,7 @@ impl PrivateGroups {
     }
 }
 
-/// Every account the passwd database enumerates; `None` when the
-/// enumeration fails part-way, since a missed account could share the group.
-/// `getpwent` keeps global cursor state, so enumerations are serialized.
+/// Reject partial passwd enumerations that could miss group members; serialize getpwent's global cursor.
 #[cfg(unix)]
 fn enumerate_accounts() -> Option<Vec<(Vec<u8>, u32, u32)>> {
     static ENUMERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -204,8 +189,6 @@ fn enumerate_accounts() -> Option<Vec<(Vec<u8>, u32, u32)>> {
     unsafe {
         libc::setpwent();
         let accounts = collect_entries(|| {
-            // getpwent signals both the end and an error with NULL; only
-            // errno tells them apart.
             *errno_location() = 0;
             let entry = libc::getpwent();
             if entry.is_null() {
@@ -228,9 +211,7 @@ fn enumerate_accounts() -> Option<Vec<(Vec<u8>, u32, u32)>> {
     }
 }
 
-/// Drain `next` (`Ok(None)` at the end, `Ok(Some(None))` for a skipped
-/// entry). Any error discards everything: a partial list is not a complete
-/// one. An empty enumeration is treated as a failure too.
+/// Drain `next` (`Ok(None)` ends, `Ok(Some(None))` skips); discard partial or empty enumerations.
 #[cfg(unix)]
 fn collect_entries<T>(mut next: impl FnMut() -> Result<Option<Option<T>>, ()>) -> Option<Vec<T>> {
     let mut entries = Vec::new();
@@ -248,20 +229,18 @@ use libc::__error as errno_location;
 /// Supplementary members of `gid`; `None` when the group cannot be resolved.
 #[cfg(unix)]
 fn group_members(gid: u32) -> Option<Vec<Vec<u8>>> {
-    // getgrgid_r places the gr_mem pointer array inside `buffer`; macOS does
-    // not realign it, so allocate words and still read members unaligned.
-    let mut buffer = vec![0u64; 64 * 1024 / std::mem::size_of::<u64>()];
+    let mut aligned_group_buffer = vec![0u64; 64 * 1024 / std::mem::size_of::<u64>()];
     // SAFETY: an all-zero group is a valid out-parameter for getgrgid_r.
     let mut entry: libc::group = unsafe { std::mem::zeroed() };
     let mut result = std::ptr::null_mut();
-    // SAFETY: every pointer is valid for the call and `buffer` outlives the
+    // SAFETY: every pointer is valid for the call and `aligned_group_buffer` outlives the
     // member strings copied out below.
     let status = unsafe {
         libc::getgrgid_r(
             gid,
             &mut entry,
-            buffer.as_mut_ptr().cast::<libc::c_char>(),
-            buffer.len() * std::mem::size_of::<u64>(),
+            aligned_group_buffer.as_mut_ptr().cast::<libc::c_char>(),
+            aligned_group_buffer.len() * std::mem::size_of::<u64>(),
             &mut result,
         )
     };
@@ -273,8 +252,8 @@ fn group_members(gid: u32) -> Option<Vec<Vec<u8>>> {
     if cursor.is_null() {
         return Some(members);
     }
-    // SAFETY: gr_mem is a NULL-terminated array of NUL-terminated strings
-    // inside `buffer`.
+    // SAFETY: gr_mem is a NULL-terminated array of NUL-terminated strings in the live buffer;
+    // read_unaligned handles member pointers that getgrgid_r may leave unaligned on macOS.
     unsafe {
         loop {
             let member = cursor.read_unaligned();
@@ -369,7 +348,7 @@ mod tests {
     #[test]
     fn entries_owned_by_another_user_are_foreign_whatever_their_mode() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = emp_test_support::fixture_dir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let info = std::fs::metadata(dir.path()).unwrap();
         let owner = info.uid();

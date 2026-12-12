@@ -1,0 +1,18 @@
+[package]
+publish = false
+name = "emp-context"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "可见历史补全、上下文预算、校准与压缩"
+
+[lints]
+workspace = true
+
+[dependencies]
+emp-domain = { path = "../emp-domain" }
+time = { version = "0.3.55", features = ["parsing"] }
+base64 = "0.22"
+serde_json = { workspace = true }
+serde.workspace = true
+sha2 = "0.10.9"

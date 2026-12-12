@@ -6,11 +6,17 @@ edition.workspace = true
 license.workspace = true
 description = "Codex account and model-catalog compatibility for EMP."
 
+[lints]
+workspace = true
+
 [dependencies]
 base64 = "0.22"
+emp-files = { path = "../emp-files" }
 emp-state = { path = "../emp-state" }
-emp-history = { path = "../emp-history" }
+emp-storage = { path = "../emp-storage" }
+emp-context = { path = "../emp-context" }
 emp-transport = { path = "../emp-transport" }
+getrandom = "0.2.17"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde_json = { workspace = true }
 serde = { workspace = true }
@@ -19,10 +25,12 @@ sha2 = "0.10.9"
 sysinfo = { version = "0.37.2", default-features = false, features = ["system"] }
 plist = { version = "1.9", default-features = false }
 tempfile = "3.27"
-time = { version = "0.3.55", features = ["parsing"] }
+time = { version = "0.3.55", features = ["formatting", "parsing"] }
+toml_edit = "0.23"
 zstd = "0.13"
 
 [dev-dependencies]
+emp-test-support = { path = "../emp-test-support" }
 rcgen = "0.14.10"
 rustls = "0.23"
 

@@ -3,7 +3,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-/// Default connection timeout for HTTP and WebSocket transports.
+/// Token of an `Authorization` value using the Bearer scheme. The scheme is
+/// case-insensitive and any run of spaces or tabs may separate it from the token.
+pub fn bearer_token(value: &str) -> Option<&str> {
+    let (scheme, token) = value.trim_start().split_once([' ', '\t'])?;
+    let token = token.trim_matches([' ', '\t']);
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(300);
 pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -107,9 +114,7 @@ impl ProxyOrigin {
             host
         };
         let origin = format!("{}://{}:{}", target.scheme, host, port);
-        // Pool identity includes proxy credentials exactly as Python's manager
-        // key does, but only the digest survives planning or diagnostics.
-        let token = safe_token(raw.to_owned());
+        let token = proxy_credentials_digest(raw.to_owned());
         Ok(Self::Proxy { origin, token })
     }
 
@@ -460,7 +465,7 @@ fn validate_header_value(value: &str) -> HttpResult<()> {
     Ok(())
 }
 
-fn safe_token(value: String) -> String {
+fn proxy_credentials_digest(value: String) -> String {
     let digest = Sha256::digest(value.as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }

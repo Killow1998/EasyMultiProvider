@@ -7,14 +7,14 @@ const queries = () => {
   const calls=[];
   return {calls, api:(path, options={}) => { const pending=deferred(); calls.push({path,options,...pending}); return pending.promise; }};
 };
+const configDraft = (snapshot, save = () => {}) => () => ({snapshot, copy:() => structuredClone(snapshot), save});
 const formats = {periodPickerHtml:() => '', periodLocalInput:() => '',timeAxisSvg:() => ''};
 
 test('connection Save retains the stored key and cannot close a replacement window',async()=>{
   const saving=deferred(),owner={isConnected:true};let submit,closed=0,saved;
   const state={accounts:[],providers:[{id:'api',name:'API',base_url:'https://fixture.invalid/v1',protocol:'responses',auth_mode:'api_key',api_key_set:true}],models:[]};
   const nodes={modal_body:{firstElementChild:owner},modal_provider_name:{value:'New name'},modal_provider_base:{value:'https://fixture.invalid/v1'},modal_provider_key:{value:''},modal_provider_protocol:{value:'responses'},modal_provider_auth:{value:'api_key'}};
-  const forms=feature('service-connections.js','createServiceConnections')({getState:()=>state,cloneState:()=>structuredClone(state),$:id=>nodes[id],tr,esc,notice(){},openModal(_title,_body,_label,save){submit=save;},closeModal(){closed++;},
-    persistState(_message,candidate){saved=candidate;return saving.promise;}});
+  const forms=feature('service-connections.js','createServiceConnections')({getState:()=>state,draftFor:configDraft(state, (_message,candidate) => {saved=candidate;return saving.promise;}),$:id=>nodes[id],tr,esc,notice(){},openModal(_title,_body,_label,save){submit=save;},closeModal(){closed++;}});
   forms.editProvider('api');const work=submit();
   assert.equal(saved.providers[0].api_key,'••••••••','empty input must preserve the stored key');
   assert.equal(saved.providers[0].name,'New name');owner.isConnected=false;saving.resolve();await work;
@@ -96,7 +96,7 @@ test('usage owns scan cancellation, fallback timers and pricing-save navigation'
   periods.registerPeriodPicker=(id,preset,callback) => { period={start:1,end:10,preset}; periods.periodPickers[id]=period; callback(period,{user:true}); };
   const context={setTimeout:callback => {timers.set(++timerId,callback);return timerId;},clearTimeout:id => timers.delete(id)};
   report=feature('usage-report.js','createUsageReport', {...context,createReportQuery:feature('report-query.js','createReportQuery'),setReportState:feature('report-query.js','setReportState',{document:{createElement:()=>({setAttribute(){}})}})})({
-    ...q,$:get,tr,esc,getState:() => ({providers:[],pricing_aliases:{}}),getLanguage:() => 'en',persistState:() => saving.promise,openModal,
+    ...q,$:get,tr,esc,getState:() => ({providers:[],pricing_aliases:{}}),getLanguage:() => 'en',draftFor:configDraft({pricing_aliases:{}}, () => saving.promise),openModal,
     serviceUsage:{renderGroups:() => ''},callReports:{open(){}},eventsConnected:() => false,periods,
   });
   const data={start:1,end:10,totals:{requests:0,priced_requests:0},periods:[],pricing:{},history:{running:true}};
@@ -125,7 +125,7 @@ test('account details retain shared reads without updating another service after
   const state={accounts:[{id:'first',name:'First'},{id:'second',name:'Second'}]};
   const services={open() { details.stop();nodes={account_usage:{innerHTML:''},account_alias:{value:'New alias'},modal_status:{textContent:''}}; },mount() {mounted++;}};
   details=feature('account-details.js','createAccountDetails')({...q,getState:() => state,$:id => nodes[id],tr,esc,services,
-    serviceUsage:{loading:node=>{node.innerHTML='Loading';},render:data => data.groups[0].model},persistState:() => save.promise,uiIcon:x => x,renderInfo:()=>''});
+    serviceUsage:{loading:node=>{node.innerHTML='Loading';},render:data => data.groups[0].model},draftFor:configDraft(state, () => save.promise),uiIcon:x => x,renderInfo:()=>''});
   const first=details.open('first'), second=details.open('second');
   const loading=nodes.account_usage.innerHTML;
   assert.equal(q.calls[0].options.signal.aborted,false);
@@ -138,11 +138,12 @@ test('account details retain shared reads without updating another service after
 
 test('account removal finishes before catalog sync and never closes a replacement dialog', async () => {
   let state={accounts:[{id:'first',name:'First'},{id:'second',name:'Second'}]}, nodes={}, details, closed=0, synced=0;
-  const q=queries(), catalog=deferred(), notices=[];
+  const q=queries(), refreshStarted=deferred(), configuration=deferred(), catalog=deferred(), notices=[];
   const services={open(){details.stop();nodes={account_usage:{innerHTML:''}};}};
   details=feature('account-details.js','createAccountDetails')({...q,getState:()=>state,$:id=>nodes[id],tr,esc,services,
     serviceUsage:{loading:node=>{node.innerHTML='Loading';},render:()=>''},uiIcon:()=>'',renderInfo:()=>'',
-    confirmRemoval:()=>true,notice:text=>notices.push(text),onRemoved:value=>{state=value;},
+    draftFor:() => configDraft(state)(),confirmRemoval:()=>true,notice:text=>notices.push(text),
+    async onRemoved() { refreshStarted.resolve(); state=await configuration.promise; },
     closeModal(){closed++;details.stop();},syncSavedCatalog(){synced++;return catalog.promise;}});
   const opening=details.open('first');q.calls[0].resolve({});await opening;
   const button={disabled:false,textContent:'Remove',isConnected:true};
@@ -151,8 +152,10 @@ test('account removal finishes before catalog sync and never closes a replacemen
   await details.remove('first',button);
   assert.equal(q.calls.filter(call=>call.options.method==='DELETE').length,1);
   const replacement=details.open('second');q.calls[2].resolve({});await replacement;
-  q.calls[1].resolve({});await tick();
-  q.calls[3].resolve({accounts:[{id:'second',name:'Second'}]});await removing;
+  assert.equal(synced,0);
+  q.calls[1].resolve({});await refreshStarted.promise;
+  assert.equal(synced,0);
+  configuration.resolve({accounts:[{id:'second',name:'Second'}]});await removing;
   assert.equal(synced,1);assert.equal(closed,0);assert.deepEqual(state.accounts,[{id:'second',name:'Second'}]);
   assert.equal(button.disabled,false);assert.equal(notices[0],'Account removed');
   catalog.resolve();
@@ -163,7 +166,7 @@ test('service-local model manager cancels replaced reads and ignores stale or cl
   const q=queries();
   manager=feature('model-manager.js','createProviderModelManager')({...q,getState:()=>({providers:[{id:'api'}],models:[]}),$:id=>nodes[id],tr,esc,
     openModal(){manager.stop();nodes=Object.fromEntries(['shadow_model_manager','shadow_model_search','shadow_model_count','shadow_managed_models','modal_status'].map(id=>[id,{value:'',textContent:'',innerHTML:''}]));nodes.shadow_model_manager.querySelector=()=>({disabled:false});},
-    modelSort:()=>0,compactContext:String,capabilitySummary:()=>'',uiIcon:()=>'<svg/>',isPreview:()=>false});
+    draftFor:configDraft({models:[]}),modelSort:()=>0,compactContext:String,capabilitySummary:()=>'',uiIcon:()=>'<svg/>',isPreview:()=>false});
   const first=manager.open('api'),second=manager.open('api');
   assert.equal(q.calls[0].options.signal.aborted,true);
   q.calls[1].resolve({models:[{upstream_id:'fresh',display_name:'Fresh catalog'}]});await second;
@@ -181,7 +184,7 @@ test('model editor cancels metadata when routes change and discards replies to a
   editor=feature('model-editor.js','createModelEditor',{document})({...q,getState:() => ({providers:[{id:'api'}],models:[]}),$:id => nodes[id],tr,esc,
     help:()=>'',contextHelp:feature('context-help.js','createContextHelp')({getState:()=>({}),tr}),
     openModal() {editor.stop();nodes=Object.fromEntries(['model_editor','modal_model_provider','modal_model_upstream','modal_model_route','modal_model_upstream_label','modal_model_context','modal_model_context_inspect','modal_model_context_usable','modal_model_reasoning'].map(id => [id,{value:'',textContent:''}]));nodes.modal_model_upstream.value='first';},
-    closeModal(){editor.stop();nodes={};},persistState(){},notice:text => notices.push(text),upstreamErrorText:error => error.message,testModelAudio(){},testModelVision(){},
+    closeModal(){editor.stop();nodes={};},draftFor:configDraft({providers:[{id:'api'}],models:[]}),notice:text => notices.push(text),upstreamErrorText:error => error.message,testModelAudio(){},testModelVision(){},
     format:{visionStatus:() => 'unknown',modalityLabel:x => x,compactContext:String,usableContext:() => 1}});
   editor.open();nodes.model_editor.onclick({target:{closest:() => ({dataset:{editorAction:'inspect'}})}});
   nodes.modal_model_upstream.value='second';nodes.model_editor.oninput({target:{dataset:{editorInput:'route'}}});

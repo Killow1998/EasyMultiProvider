@@ -1,16 +1,17 @@
 //! Recovery must work before the normal vault/backend exists.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "This target uses only recovery-related shared fixtures"
+)]
 mod support;
+use emp_test_support::{Deadline, OwnedChild, test_timeout};
 use serde_json::json;
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Stdio};
-use std::sync::mpsc::{Receiver, channel};
-use std::time::{Duration, Instant};
+use std::process::Stdio;
+use std::time::Duration;
 use support::{Workspace, http};
 
 struct Recovery {
-    child: Child,
-    lines: Receiver<String>,
+    child: OwnedChild,
     port: u16,
     token: String,
 }
@@ -18,24 +19,11 @@ struct Recovery {
 impl Recovery {
     fn start(workspace: &Workspace) -> Self {
         let mut command = workspace.command();
-        command
-            .args(workspace.serve_arguments())
-            .env_remove("EASY_MULTI_PROVIDER_MASTER_KEY");
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let (tx, lines) = channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let _ = tx.send(line);
-            }
-        });
+        command.args(workspace.serve_arguments());
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        let child = OwnedChild::spawn(command).unwrap();
         let mut recovery = Self {
             child,
-            lines,
             port: 0,
             token: String::new(),
         };
@@ -59,11 +47,13 @@ impl Recovery {
     }
 
     fn wait_line(&self, prefix: &str) -> String {
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
         loop {
             let line = self
-                .lines
-                .recv_timeout(Duration::from_secs(15))
-                .expect("process did not reach expected state");
+                .child
+                .stdout_line(deadline)
+                .expect("process did not reach expected state")
+                .expect("process closed output before the expected state");
             if let Some(value) = line.strip_prefix(prefix) {
                 return value.into();
             }
@@ -85,19 +75,16 @@ impl Recovery {
     }
 
     fn wait_exit(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(status.success());
-                return;
-            }
-            assert!(Instant::now() < deadline, "EMP did not exit");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let output = self
+            .child
+            .wait_until(Deadline::after(test_timeout(Duration::from_secs(10))))
+            .unwrap_or_else(|error| panic!("EMP recovery process: {error}"));
+        assert!(output.status.success(), "{}", output.status);
     }
 
     fn normal_quit(&mut self) {
         let url = self.wait_line("Open in browser: ");
+        assert!(std::net::TcpStream::connect(("127.0.0.1", self.port)).is_err());
         let (base, bootstrap) = url.split_once("/?bootstrap=").unwrap();
         let port = base.rsplit(':').next().unwrap().parse().unwrap();
         let session = http(
@@ -125,15 +112,6 @@ impl Recovery {
             200
         );
         self.wait_exit();
-    }
-}
-
-impl Drop for Recovery {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
     }
 }
 
@@ -187,6 +165,7 @@ fn invalid_key_shows_recovery_and_exit_keeps_every_old_file() {
     );
     assert_eq!(recovery.action("exit", None).status, 200);
     recovery.wait_exit();
+    assert!(std::net::TcpStream::connect(("127.0.0.1", recovery.port)).is_err());
     assert_eq!(std::fs::read(&workspace.config_path).unwrap(), config);
     assert_eq!(
         std::fs::read(workspace.root.join("state/master.key")).unwrap(),
@@ -294,12 +273,15 @@ fn invalid_configuration_can_be_reset_and_external_key_override_stays_a_develope
     );
     recovery.normal_quit();
     let before = std::fs::read(&workspace.config_path).unwrap();
-    let output = workspace
-        .command()
+    let mut command = workspace.command();
+    command
         .args(workspace.serve_arguments())
-        .env("EASY_MULTI_PROVIDER_MASTER_KEY", "invalid-external-fixture")
-        .output()
-        .unwrap();
+        .env("EASY_MULTI_PROVIDER_MASTER_KEY", "invalid-external-fixture");
+    let output = OwnedChild::output(
+        command,
+        Deadline::after(test_timeout(Duration::from_secs(10))),
+    )
+    .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("external master key override"));
     assert!(!String::from_utf8_lossy(&output.stdout).contains("Recovery page:"));

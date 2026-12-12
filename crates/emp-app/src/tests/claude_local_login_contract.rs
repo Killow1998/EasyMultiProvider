@@ -155,6 +155,10 @@ impl LocalMessagesApi {
                 let (mut stream, _) = match listener.accept() {
                     Ok(connection) => connection,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                        )]
                         thread::sleep(Duration::from_millis(10));
                         continue;
                     }
@@ -163,7 +167,9 @@ impl LocalMessagesApi {
                 if stream.set_nonblocking(false).is_err() {
                     break;
                 }
-                let Some(raw) = read_request_head(&mut stream) else {
+                let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+                let mut input = deadline.io(&stream);
+                let Some(raw) = read_request_head_with(|buffer| input.read(buffer)) else {
                     break;
                 };
                 let method = raw
@@ -172,7 +178,7 @@ impl LocalMessagesApi {
                     .next()
                     .unwrap_or_default()
                     .to_owned();
-                let (path, headers, body) = receive_upstream_request_from_head(&mut stream, raw);
+                let (path, headers, body) = receive_upstream_request_from_head(&mut input, raw);
                 if request_sender
                     .send(LocalRequest {
                         method: method.clone(),
@@ -280,7 +286,7 @@ impl LocalLoginFixture {
             .expect("set EMP_CLAUDE_TEST_EGRESS_GUARD to the local loopback-only guard");
         assert!(guard.is_file(), "loopback-only egress guard must exist");
 
-        let directory = tempfile::tempdir().expect("temporary local-login fixture");
+        let directory = emp_test_support::fixture_dir().expect("temporary local-login fixture");
         let root = canonical_root(&directory);
         let home = root.join("home");
         let config_dir = home.join(".claude");
@@ -574,7 +580,7 @@ fn local_login_rejects_api_key_auth_status_before_inference() {
 
 #[test]
 fn local_cli_control_quota_reaches_management_views_without_inference() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = canonical_root(&directory);
     let home = root.join("home");
     let config_dir = home.join(".claude");

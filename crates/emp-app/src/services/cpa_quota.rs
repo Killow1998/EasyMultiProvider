@@ -1,4 +1,3 @@
-//! Read the CPA observer's cached, caller-scoped subscription windows.
 use crate::app::ServerState;
 use emp_state::provider_api_key;
 use emp_transport::{HttpClient, HttpMethod};
@@ -246,13 +245,7 @@ pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Valu
     };
     let observed_at = crate::util::system_now();
     let history_saved = result.as_ref().is_ok_and(|quota| {
-        history::record(
-            &state.backend.accounts.quota_history,
-            &identity,
-            quota,
-            observed_at as i64,
-        )
-        .is_ok()
+        history::record(&state.backend.quota, &identity, quota, observed_at as i64).is_ok()
     });
     let observation = Observation {
         observed_at,
@@ -290,7 +283,11 @@ pub(crate) fn sample_due(state: &ServerState) {
         Err(_) => return,
     };
     for id in ids {
-        if state.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+        if state
+            .lifecycle
+            .shutdown
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             break;
         }
         let _ = refresh(state, &id, false);
@@ -312,7 +309,7 @@ pub(crate) fn history(
     let family = pool_provider(&provider)?;
     let key = provider_api_key(&provider, &state.backend.configuration.vault);
     let identity = identity(&provider, &key, family);
-    let mut result = history::query(&state.backend.accounts.quota_history, &identity, start, end);
+    let mut result = history::query(&state.backend.quota, &identity, start, end);
     if let Ok(payload) = &mut result {
         let cache = state
             .backend

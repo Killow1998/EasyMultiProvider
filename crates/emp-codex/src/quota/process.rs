@@ -1,5 +1,3 @@
-//! Isolated Codex app-server process and executable verification.
-
 use super::*;
 
 mod child;
@@ -190,6 +188,7 @@ pub(super) fn run_isolated_quota_process<'a>(
             .and_then(|claims| claims["exp"].as_i64())
             .is_some_and(|expires_at| expires_at <= seconds);
         if expired {
+            control.check_start()?;
             return Err(QuotaError::auth_required());
         }
     }
@@ -213,14 +212,13 @@ pub(super) fn run_isolated_quota_process<'a>(
         &directory.path().join("quota-models.json"),
         include_bytes!("process/quota-models.json"),
     )?;
-    // A quota helper never runs a model. An authoritative local catalog stops
-    // app-server's startup model refresh without sharing credential homes.
     write_private(
         &directory.path().join("config.toml"),
         b"cli_auth_credentials_store = \"file\"\nmodel_catalog_json = \"quota-models.json\"\n\n[features]\nplugins = false\n",
     )?;
 
     let mut command = app_server_command(binary, directory.path())?;
+    control.check_start()?;
     let mut child = QuotaChild::spawn(&mut command).map_err(|_| quota_check_failed())?;
     let result = query_child(
         &mut child,
@@ -291,15 +289,12 @@ fn app_server_command(binary: &TrustedBinary, directory: &Path) -> Result<Comman
     Ok(command)
 }
 
-/// Temporary `CODEX_HOME` directories hold a decrypted `auth.json` while one
-/// quota check runs.
+/// Temporary quota homes contain decrypted auth.json tokens.
 const CREDENTIAL_DIRECTORY_PREFIX: &str = "easy-mp-codex-account-";
-/// A quota check is bounded well below this age; older directories are
-/// leftovers of a crashed or killed EMP process and still hold live tokens.
+/// Longer than any quota check; older directories are crash leftovers containing live tokens.
 const STALE_CREDENTIAL_DIRECTORY_AGE: Duration = Duration::from_secs(60 * 60);
 
-/// Remove this user's stale credential directories left behind by an abnormal
-/// exit. Links, other users' entries and recent directories are left alone.
+/// Remove only this user's stale credential directories, excluding links and recent entries.
 fn sweep_stale_credential_directories(temp_root: &Path, now: SystemTime) {
     let Ok(entries) = fs::read_dir(temp_root) else {
         return;
@@ -312,7 +307,6 @@ fn sweep_stale_credential_directories(temp_root: &Path, now: SystemTime) {
         {
             continue;
         }
-        // DirEntry metadata does not follow links.
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
@@ -320,6 +314,7 @@ fn sweep_stale_credential_directories(temp_root: &Path, now: SystemTime) {
             continue;
         }
         #[cfg(unix)]
+        // SAFETY: getuid has no preconditions and cannot fail.
         if metadata.uid() != unsafe { libc::getuid() } {
             continue;
         }
@@ -338,8 +333,7 @@ fn set_private_directory(path: &Path) -> Result<(), QuotaError> {
     emp_state::create_private_directory(path).map_err(|_| quota_check_failed())
 }
 
-/// Create a new private file without following links: mode 0600 on Unix and
-/// a current-user-only DACL on Windows.
+/// Create without following links, using Unix mode 0600 or a Windows current-user-only DACL.
 fn write_private(path: &Path, value: &[u8]) -> Result<(), QuotaError> {
     emp_state::write_new_private_file(path, value).map_err(|_| quota_check_failed())
 }
@@ -419,7 +413,9 @@ fn query_child(
     let stderr_worker = thread::spawn(move || {
         let _ = std::io::copy(&mut BufReader::new(stderr), &mut std::io::sink());
     });
-    let deadline = Instant::now() + control.timeout;
+    let deadline = control
+        .deadline
+        .unwrap_or_else(|| Instant::now() + control.timeout);
     let requests = [
         json!({
             "id": 1,
@@ -475,10 +471,7 @@ fn query_child(
     if result.is_err() {
         child.stop();
     }
-    // Enforce process exit before joining readers: a helper that ignores EOF
-    // must not strand the refresh lock and shutdown drain indefinitely.
     let cleanup = child.finish().map_err(|_| quota_check_failed());
-    // Even a detached descendant retaining a pipe cannot strand these joins.
     stop_readers.store(true, Ordering::Release);
     let _ = stdout_worker.join();
     let _ = stderr_worker.join();
@@ -496,10 +489,7 @@ fn wait_for_response(
     loop {
         control.check()?;
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(QuotaError::new(
-                "Codex account quota check timed out",
-                "quota_timeout",
-            ));
+            return Err(quota_timeout());
         };
         let wait = if control.cancelled.is_some() {
             remaining.min(Duration::from_millis(100))

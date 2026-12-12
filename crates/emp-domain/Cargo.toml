@@ -1,0 +1,17 @@
+[package]
+publish = false
+name = "emp-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "路由、模型、计量和会话的公共值契约与纯规则"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10.9"
+url = "2.5.7"
+regex = "1.13.1"

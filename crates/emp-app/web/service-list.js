@@ -1,10 +1,9 @@
-// A view of existing accounts/providers; storage and route identities stay with their owners.
 function createServiceList({getState, $, esc, tr, presets, icon, activity, accountSummary, quotaMeters,
-  refreshingAccounts, refreshErrors, quotaAnimationAccounts, updateActivityDots, openModal, api,
+  refreshingAccounts, refreshErrors, quotaAnimationAccounts, updateActivityDots, openModal, api, draftFor,
   usageSummary, notice, balances, poolQuotas, settingsConflict = () => false, serviceIcon = (kind,id,label,brand,cpa) => activity(kind,id,label)+icon(brand,cpa), updateServiceErrors = () => {}, onMount = () => {}}) {
   const refreshing = new Set(), errors = new Map();
-  let detailsController = null;
-  function stop() { detailsController?.abort(); detailsController = null; }
+  let detailsController = null, detailsDraft;
+  function stop() { detailsController?.abort(); detailsController = null; detailsDraft = undefined; }
   function providerBrand(provider) {
     if (provider.cpa === 'codex') return 'openai';
     if (provider.execution_backend === 'claude_cli') return 'claudecode';
@@ -29,9 +28,7 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
     const label = account.native ? 'Native' : account.name || account.id;
     const refreshError = account.credential_set && refreshErrors[account.id];
     let issue = null;
-    if (account.team_sync_status) {
-      issue = {title:tr("services.sign_in_needs_attention"), message:tr("services.team_sync_" + account.team_sync_status)};
-    } else if (!account.credential_set) {
+    if (!account.credential_set) {
       issue = {title:tr("services.sign_in_needs_attention"), message:tr(account.team_credentials_removed ? "services.team_credentials_removed" : "services.not_signed_in")};
     } else if (refreshError) {
       issue = {title:tr("services.quota_refresh_failed"), message:refreshError};
@@ -115,9 +112,11 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
       (account.duplicate_of==='当前 Codex 登录'?owner.native:owner.id===account.duplicate_of)));
   }
   async function details(id, navigation = {}) {
-    const provider = (getState().providers || []).find(item => item.id === id);
-    if (!provider) return;
+    const config = draftFor(() => details(id, navigation));
+    const provider = config.snapshot.providers.find(item => item.id === id);
+    if (!provider) return false;
     open(id, 'provider', 'details', `<div class="service-detail-actions"></div>${balances.details(id)}<div id="service_usage">${tr("services.loading_usage")}</div>`, '', null, navigation);
+    detailsDraft = config;
     const box = $('service_usage');
     const controller = new AbortController(); detailsController = controller;
     usageSummary.loading(box);
@@ -151,5 +150,5 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
       return false;
     } finally { refreshing.delete(id); render(); }
   }
-  return {render, details, refresh, open, mount, stop, accounts:visibleAccounts};
+  return {render, details, detailsDraft:() => detailsDraft, refresh, open, mount, stop, accounts:visibleAccounts};
 }

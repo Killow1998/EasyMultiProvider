@@ -42,6 +42,10 @@ fn idle_accept_worker_wakes_for_shutdown_after_serving_a_request() {
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
     assert!(response.ends_with("{\"status\":\"ok\"}"));
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "保留监听器进入空闲接收状态的时间窗口"
+    )]
     thread::sleep(Duration::from_millis(25));
     let started = Instant::now();
     server.shutdown().expect("idle listener shutdown");
@@ -272,10 +276,24 @@ fn bootstrap_token_expires_unused() {
         server.state.bootstrap.token,
     );
     let request = parse_request(&raw).expect("request");
-    let response = route_request_at(request, &server.state, expires_at);
+    use crate::server::http::management::BootstrapExchange;
+    let exchange = || {
+        BootstrapExchange::parse(request, server.local_addr().port())
+            .ok()
+            .expect("bootstrap request")
+    };
+    let response = exchange()
+        .execute(&server.state, expires_at)
+        .unwrap_err()
+        .reply()
+        .encode();
     assert!(response.starts_with(b"HTTP/1.1 401 Unauthorized\r\n"));
     assert!(!server.state.bootstrap.used.load(Ordering::Acquire));
-    let response = route_request_at(request, &server.state, expires_at - 1.0);
+    let response = exchange()
+        .execute(&server.state, expires_at - 1.0)
+        .ok()
+        .expect("unexpired bootstrap")
+        .encode();
     assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
     server.shutdown().expect("shutdown");
 }
@@ -426,74 +444,8 @@ fn management_body_rejects_ambiguous_framing_headers() {
 }
 
 #[test]
-fn request_head_has_an_overall_deadline() {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
-    let address = listener.local_addr().expect("address");
-    let writer = thread::spawn(move || {
-        let mut client = TcpStream::connect(address).expect("connect");
-        client
-            .write_all(b"GET / HTTP/1.1\r\n")
-            .expect("request line");
-        // Trickle one byte at a time, never finishing the head and never
-        // idling long enough for the per-read timeout.
-        for _ in 0..40 {
-            thread::sleep(Duration::from_millis(50));
-            if client.write_all(b"X").is_err() {
-                break;
-            }
-        }
-    });
-    let (mut stream, _) = listener.accept().expect("accept");
-    let started = Instant::now();
-    let head = crate::http::request::read_request_head_before(
-        &mut stream,
-        started + Duration::from_millis(400),
-    );
-    assert!(head.is_none());
-    let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
-    assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
-    drop(stream);
-    writer.join().expect("writer");
-}
-
-#[test]
-fn request_body_has_an_overall_deadline() {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
-    let address = listener.local_addr().expect("address");
-    let writer = thread::spawn(move || {
-        let mut client = TcpStream::connect(address).expect("connect");
-        for _ in 0..40 {
-            thread::sleep(Duration::from_millis(50));
-            if client.write_all(b"X").is_err() {
-                break;
-            }
-        }
-    });
-    let (mut stream, _) = listener.accept().expect("accept");
-    let started = Instant::now();
-    let mut body = Vec::new();
-    let result = crate::http::request::read_exact_before(
-        &mut stream,
-        &mut body,
-        40,
-        started + Duration::from_millis(400),
-    );
-    assert_eq!(
-        result.expect_err("body deadline").kind(),
-        std::io::ErrorKind::TimedOut
-    );
-    let elapsed = started.elapsed();
-    assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
-    assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
-    assert!(body.len() < 40);
-    drop(stream);
-    writer.join().expect("writer");
-}
-
-#[test]
 fn web_session_persists_across_restart() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = emp_test_support::fixture_dir().expect("temporary directory");
     let config = canonical_root(&directory).join("config.json");
     let first = ServerHandle::start_with_config(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &config)
         .expect("start first server");
@@ -516,7 +468,7 @@ fn web_session_persists_across_restart() {
 
 #[test]
 fn expired_web_session_is_rotated_at_startup() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = emp_test_support::fixture_dir().expect("temporary directory");
     let session_path = canonical_root(&directory).join("state/web-session.json");
     std::fs::create_dir_all(session_path.parent().expect("state directory")).expect("create state");
     std::fs::write(
@@ -539,39 +491,21 @@ fn expired_web_session_is_rotated_at_startup() {
 
 #[test]
 fn caller_authorization_tracks_the_live_native_token() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = emp_test_support::fixture_dir().expect("temporary directory");
     let auth = directory.path().join("auth.json");
     std::fs::write(&auth, br#"{"tokens":{"access_token":"native-secret"}}"#).expect("write auth");
-    assert!(valid_caller_authorization(
-        Some("Bearer native-secret"),
-        &auth
-    ));
-    assert!(!valid_caller_authorization(
-        Some("bearer native-secret"),
-        &auth
-    ));
-    assert!(!valid_caller_authorization(Some("Bearer wrong"), &auth));
+    assert!(valid_caller_token("native-secret", &auth));
+    assert!(!valid_caller_token("wrong", &auth));
     std::fs::write(&auth, br#"{"access_token":"rotated"}"#).expect("rotate auth");
-    assert!(valid_caller_authorization(Some("Bearer rotated"), &auth));
-    assert!(!valid_caller_authorization(
-        Some("Bearer native-secret"),
-        &auth
-    ));
-    // Scheme is case-sensitive (native Codex behavior); junk never matches.
-    assert!(!valid_caller_authorization(Some("bearer rotated"), &auth));
-    assert!(!valid_caller_authorization(Some("Bearer "), &auth));
-    assert!(!valid_caller_authorization(Some(""), &auth));
-    assert!(!valid_caller_authorization(None, &auth));
+    assert!(valid_caller_token("rotated", &auth));
+    assert!(!valid_caller_token("native-secret", &auth));
     std::fs::write(
         &auth,
         br#"{"tokens":{"access_token":null},"OPENAI_API_KEY":"emp-local-example"}"#,
     )
     .expect("write API authentication");
-    assert!(valid_caller_authorization(
-        Some("Bearer emp-local-example"),
-        &auth
-    ));
-    assert!(!valid_caller_authorization(Some("Bearer rotated"), &auth));
+    assert!(valid_caller_token("emp-local-example", &auth));
+    assert!(!valid_caller_token("rotated", &auth));
 }
 
 #[test]

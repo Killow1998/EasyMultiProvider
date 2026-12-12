@@ -1,23 +1,30 @@
-//! Isolated subscription jobs share the official helper. Imported subscriptions
-//! use the existing account transaction; native replacement checks ownership.
 use crate::app::ServerState;
+use emp_codex::configuration::local_auth;
 use emp_codex::quota::{LoginMethod, SubscriptionLogin};
-use emp_integration::local_auth;
 use serde_json::{Value, json};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use std::{collections::VecDeque, sync::Mutex};
 
 mod credentials;
 pub(super) mod retained;
+pub(crate) use retained::Selection as RetainedSelection;
+
+const ATTEMPT_LIFETIME: Duration = Duration::from_secs(16 * 60);
 
 #[derive(Default)]
-pub(crate) struct LoginSession(Mutex<LoginState>);
+pub(crate) struct LoginSession(Mutex<LoginJob>);
+#[derive(Default)]
+struct LoginJob {
+    attempt_id: Option<String>,
+    login: LoginState,
+    completed: VecDeque<(Instant, Value)>,
+}
 #[derive(Default)]
 enum LoginState {
     #[default]
     Idle,
     Pending(Pending),
-    Completed(Value),
+    Completed,
     Failed(&'static str),
     Cancelled,
 }
@@ -28,138 +35,156 @@ struct Pending {
     started: Instant,
 }
 
+pub(crate) struct LoginOperation {
+    importing: bool,
+    command: LoginCommand,
+}
+
+enum LoginCommand {
+    Start(Result<LoginStart, &'static str>),
+    Status(Option<String>, bool),
+    Cancel,
+    UseCredentials(Result<credentials::Source, &'static str>),
+    Unknown,
+}
+
+struct LoginStart {
+    method: LoginMethod,
+    account_name: Option<String>,
+}
+
+impl LoginOperation {
+    pub(crate) fn parse(operation: &str, body: &Value, importing: bool) -> Self {
+        let command = match operation {
+            "start" => LoginCommand::Start(LoginStart::parse(body, importing)),
+            "status" => LoginCommand::Status(
+                body["attempt_id"].as_str().map(str::to_owned),
+                body["confirm"] == true,
+            ),
+            "cancel" => LoginCommand::Cancel,
+            "use-api-key" if !importing => LoginCommand::UseCredentials(
+                body["api_key"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|key| {
+                        !key.is_empty()
+                            && key.len() <= 16384
+                            && key.bytes().all(|byte| byte.is_ascii_graphic())
+                    })
+                    .map(|key| credentials::Source::ApiKey(key.to_owned()))
+                    .ok_or("login_invalid_api_key"),
+            ),
+            "use-account" if !importing => LoginCommand::UseCredentials(
+                body["account_id"]
+                    .as_str()
+                    .map(|id| credentials::Source::Account(id.to_owned()))
+                    .ok_or("login_account_required"),
+            ),
+            "use-local-key" if !importing => {
+                LoginCommand::UseCredentials(match body["account_action"].as_str() {
+                    Some("keep") => Ok(credentials::Source::LocalKey { keep_account: true }),
+                    Some("remove") => Ok(credentials::Source::LocalKey {
+                        keep_account: false,
+                    }),
+                    _ => Err("login_invalid_action"),
+                })
+            }
+            _ => LoginCommand::Unknown,
+        };
+        Self { importing, command }
+    }
+}
+
 pub(crate) fn execute(
     state: &ServerState,
-    operation: &str,
-    body: &Value,
-    importing: bool,
+    operation: LoginOperation,
 ) -> Result<Value, &'static str> {
-    let session = if importing {
+    let session = if operation.importing {
         &state.backend.account_login
     } else {
         &state.backend.native_login
     };
-    let mut login = session.0.lock().map_err(|_| "login_busy")?;
-    if !importing && matches!(operation, "use-api-key" | "use-account") {
-        if matches!(*login, LoginState::Pending(_)) {
-            return Err("login_busy");
+    let LoginJob {
+        attempt_id,
+        login,
+        completed,
+    } = &mut *session.0.lock().map_err(|_| "login_busy")?;
+    completed.retain(|(at, _)| at.elapsed() < ATTEMPT_LIFETIME);
+    let can_start = !matches!(*login, LoginState::Pending(_));
+    let started = can_start && matches!(operation.command, LoginCommand::Start(_));
+    let claim = match operation.command {
+        LoginCommand::UseCredentials(_) if !can_start => return Err("login_busy"),
+        LoginCommand::UseCredentials(source) => {
+            let result = credentials::switch(state, source?)?;
+            *attempt_id = None;
+            *login = LoginState::Idle;
+            return Ok(result);
         }
-        let result = credentials::switch(state, operation, body)?;
-        *login = LoginState::Idle;
-        return Ok(result);
-    }
-    if !importing && operation == "use-local-key" {
-        if matches!(*login, LoginState::Pending(_)) {
-            return Err("login_busy");
-        }
-        let keep = match body["account_action"].as_str() {
-            Some("keep") => true,
-            Some("remove") => false,
-            _ => return Err("login_invalid_action"),
-        };
-        let manager = &state.backend.integration.manager;
-        let _operation = manager.operation_lock().map_err(|_| "login_busy")?;
-        let path = &state.backend.accounts.native_auth_path;
-        let auth = local_auth::read(path)
-            .map_err(|_| "login_auth_unreadable")?
-            .ok_or("login_auth_unreadable")?;
-        let active = manager.status().map_err(|_| "login_busy")?.relation == "applied";
-        let retained = if keep {
-            retained::import_native(state, &auth)?
-        } else {
-            retained::Selection::Removed
-        };
-        let mut files = emp_state::FileTransaction::new();
-        files
-            .remember(&retained::path(state))
-            .map_err(|_| "login_storage_failed")?;
-        retained.save(state).map_err(|_| "login_storage_failed")?;
-        if !local_auth::replace_with_local(path, &auth, &state.backend.gateway_key)
-            .map_err(|_| "login_storage_failed")?
-        {
-            return Err("login_auth_changed");
-        }
-        files.commit();
-        if let Ok(mut quota) = state.backend.accounts.native_quota.lock() {
-            *quota = None;
-        }
-        let integration_updated = !active
-            || (manager.restore().is_ok_and(|result| result.ok())
-                && crate::services::integration::enable::apply(state)
-                    .is_ok_and(|result| result.ok()));
-        native_login_changed(state);
-        *login = LoginState::Idle;
-        return Ok(
-            json!({"status":"completed", "restart_required":true, "integration_updated":integration_updated}),
-        );
-    }
-    match operation {
-        "start" if !matches!(*login, LoginState::Pending(_)) => {
-            let method = match body["method"].as_str() {
-                None | Some("device") => LoginMethod::DeviceCode,
-                Some("browser") => LoginMethod::Browser,
-                _ => return Err("login_invalid_method"),
-            };
-            let (expected, account_name) = if importing {
-                let name = body["name"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty() && name.chars().count() <= 256)
-                    .ok_or("login_name_required")?;
-                if name.contains('/') {
-                    return Err("login_name_contains_slash");
-                }
-                (None, Some(name.to_owned()))
+        LoginCommand::Start(start) if started => {
+            let id = crate::util::random_hex(16).map_err(|_| "login_engine_start_failed")?;
+            let LoginStart {
+                method,
+                account_name,
+            } = start?;
+            let expected = if account_name.is_some() {
+                None
             } else {
-                (
-                    local_auth::read(&state.backend.accounts.native_auth_path)
-                        .map_err(|_| "login_auth_unreadable")?,
-                    None,
-                )
+                local_auth::read(&state.backend.codex.auth_path)
+                    .map_err(|_| "login_auth_unreadable")?
             };
-            let helper = (|| {
-                let engine = crate::services::runtime::helper_binary(state)?;
-                SubscriptionLogin::start(&engine, method)
-            })()
-            .map_err(|error| {
-                let code = match error.code() {
-                    "quota_runtime_missing" => "login_engine_missing",
-                    "quota_runtime_untrusted" => "login_engine_untrusted",
-                    _ => "login_engine_probe_failed",
-                };
-                state.backend.diagnostics.journal.event(
-                    "warning",
-                    "codex_login_start_failed",
-                    &json!({"phase":"engine_selection","code":code}),
-                );
-                code
-            })?;
+            let helper = crate::services::runtime::helper_binary(state)
+                .and_then(|engine| SubscriptionLogin::start(&engine, method))
+                .map_err(|error| {
+                    let code = match error.code() {
+                        "quota_runtime_missing" => "login_engine_missing",
+                        "quota_runtime_untrusted" => "login_engine_untrusted",
+                        _ => "login_engine_probe_failed",
+                    };
+                    state.backend.diagnostics.journal.event(
+                        "warning",
+                        "codex_login_start_failed",
+                        &json!({"phase":"engine_selection","code":code}),
+                    );
+                    code
+                })?;
+            *attempt_id = Some(id.clone());
             *login = LoginState::Pending(Pending {
                 helper,
                 expected,
                 account_name,
                 started: Instant::now(),
             });
+            Some(id)
         }
-        "cancel" => {
+        LoginCommand::Cancel => {
             *login = LoginState::Cancelled;
+            None
         }
-        "start" | "status" => {}
-        _ => return Err("login_unknown_operation"),
-    }
+        LoginCommand::Start(_) => None,
+        LoginCommand::Status(Some(id), true) => {
+            completed.retain(|(_, value)| value["attempt_id"] != id);
+            None
+        }
+        LoginCommand::Status(id, _) => id,
+        LoginCommand::Unknown => return Err("login_unknown_operation"),
+    };
     if let LoginState::Pending(pending) = &*login {
-        let result = if pending.started.elapsed() > Duration::from_secs(16 * 60) {
+        let result = if pending.started.elapsed() > ATTEMPT_LIFETIME {
             Some(Err("login_expired"))
         } else {
             pending.helper.take_result()
         };
         if let Some(result) = result {
             let result = result.and_then(|auth| {
-                if state.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                if state
+                    .lifecycle
+                    .shutdown
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
                     return Err("login_cancelled");
                 }
                 if let Some(name) = &pending.account_name {
-                    crate::services::accounts::import_emp_login_account_state(
+                    let account = crate::services::accounts::import_emp_login_account_state(
                         state,
                         &json!({"name":name,"auth_json":auth}),
                     )
@@ -170,12 +195,17 @@ pub(crate) fn execute(
                             "login_import_failed"
                         }
                     })?;
-                    return Ok(json!({"status":"completed","restart_required":false}));
+                    return Ok(json!({"status":"completed","restart_required":false,"account_id":account["id"]}));
                 }
                 credentials::install(state, &pending.expected, &auth)
             });
             *login = match result {
-                Ok(value) => LoginState::Completed(value),
+                Ok(mut value) => {
+                    value["attempt_id"] = json!(attempt_id);
+                    completed.push_front((Instant::now(), value));
+                    completed.truncate(16);
+                    LoginState::Completed
+                }
                 Err(code) => {
                     state.backend.diagnostics.journal.event(
                         "warning",
@@ -187,30 +217,63 @@ pub(crate) fn execute(
             };
         }
     }
-    Ok(match &*login {
+    let receipt = completed
+        .iter()
+        .find(|(_, value)| value["attempt_id"].as_str() == claim.as_deref())
+        .map(|(_, value)| value.clone());
+    let mut receipt = receipt.unwrap_or_else(|| match &*login {
         LoginState::Idle => json!({"status":"idle"}),
         LoginState::Pending(pending) => pending.helper.snapshot(),
-        LoginState::Completed(value) => value.clone(),
+        LoginState::Completed => {
+            json!({"status":"completed","restart_required":!operation.importing})
+        }
         LoginState::Failed(code) => json!({"status":"failed","code":code}),
         LoginState::Cancelled => json!({"status":"cancelled"}),
-    })
+    });
+    if let Some(id) = attempt_id
+        .as_ref()
+        .filter(|_| receipt["attempt_id"].is_null())
+    {
+        receipt["attempt_id"] = json!(id);
+    }
+    if started {
+        receipt["started"] = json!(true);
+    }
+    Ok(receipt)
 }
 
-fn native_login_changed(state: &ServerState) {
-    crate::services::runtime::mark_active_pending(
-        state,
-        "Codex login changed; restart Codex Runtime",
-    );
-    state
-        .backend
-        .management_events
-        .publish(crate::services::management_events::Change::Integration);
+impl LoginStart {
+    fn parse(body: &Value, importing: bool) -> Result<Self, &'static str> {
+        let method = match body["method"].as_str() {
+            None | Some("device") => LoginMethod::DeviceCode,
+            Some("browser") => LoginMethod::Browser,
+            _ => return Err("login_invalid_method"),
+        };
+        let account_name = if importing {
+            let name = body["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && name.chars().count() <= 256)
+                .ok_or("login_name_required")?;
+            if name.contains('/') {
+                return Err("login_name_contains_slash");
+            }
+            Some(name.to_owned())
+        } else {
+            None
+        };
+        Ok(Self {
+            method,
+            account_name,
+        })
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::lifecycle::ServerHandle;
+    use emp_test_support::{Deadline, test_timeout};
     use std::net::{IpAddr, Ipv4Addr};
     use std::os::unix::fs::PermissionsExt;
 
@@ -226,7 +289,7 @@ mod tests {
     }
 
     fn check_local_key_round_trip(importing: bool) {
-        let root = tempfile::tempdir().unwrap();
+        let root = emp_test_support::fixture_dir().unwrap();
         let config = root.path().join("config.json");
         std::fs::write(&config, b"{}").unwrap();
         let home = root.path().join("codex");
@@ -260,9 +323,7 @@ mod tests {
         }
         let result = execute(
             &server.state,
-            "use-local-key",
-            &json!({"account_action":"keep"}),
-            false,
+            LoginOperation::parse("use-local-key", &json!({"account_action":"keep"}), false),
         )
         .unwrap();
         assert_eq!(result["integration_updated"], true);
@@ -283,27 +344,41 @@ mod tests {
             ))
             .unwrap();
         assert!(emp_state::same_account_auth(&retained, &original));
-        execute(
+        let started = execute(
             &server.state,
-            "start",
-            &json!({"name":"EMP login"}),
-            importing,
+            LoginOperation::parse("start", &json!({"name":"EMP login"}), importing),
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let status = execute(&server.state, "status", &json!({}), importing).unwrap();
-            if status["status"] == "completed" {
-                assert_eq!(status["restart_required"], !importing);
-                break;
+        assert_eq!(started["started"], true);
+        assert!(
+            started["attempt_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+        let completed = |attempt_id: &Value| {
+            let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
+            loop {
+                let status = execute(
+                    &server.state,
+                    LoginOperation::parse("status", &json!({}), importing),
+                )
+                .unwrap();
+                assert_eq!(&status["attempt_id"], attempt_id);
+                if status["status"] == "completed" {
+                    deadline.accept((), "device login completion").unwrap();
+                    assert_eq!(status["restart_required"], !importing);
+                    break status;
+                }
+                assert_ne!(status["status"], "failed", "{status}");
+                assert!(!deadline.is_expired(), "device login timed out: {status}");
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "设备登录完成通过状态接口报告，以固定间隔轮询"
+                )]
+                std::thread::sleep(Duration::from_millis(25));
             }
-            assert_ne!(status["status"], "failed", "{status}");
-            assert!(
-                Instant::now() < deadline,
-                "device login timed out: {status}"
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        };
+        completed(&started["attempt_id"]);
         if importing {
             assert_eq!(local_auth::mode(&auth_path), "local_key");
             let accounts =
@@ -315,6 +390,57 @@ mod tests {
                 .find(|account| account["name"] == "EMP login")
                 .unwrap();
             assert_eq!(owned["credential_source"], "emp_login");
+            let progress = completed(&started["attempt_id"]);
+            assert!(progress.get("account_id").is_none(), "{progress}");
+            let worker =
+                include_str!("../../../../scripts/shadow_frontend/fixtures/device-codex.py")
+                    .replace(
+                        "'account_id':'fixture-login'",
+                        "'account_id':'fixture-second'",
+                    );
+            std::fs::write(&helper, worker).unwrap();
+            let second = execute(
+                &server.state,
+                LoginOperation::parse("start", &json!({"name":"Second login"}), true),
+            )
+            .unwrap();
+            assert_eq!(second["started"], true);
+            let claim = |attempt: &Value| {
+                execute(
+                    &server.state,
+                    LoginOperation::parse(
+                        "status",
+                        &json!({"attempt_id":attempt["attempt_id"]}),
+                        true,
+                    ),
+                )
+                .unwrap()
+            };
+            assert_eq!(claim(&started)["account_id"], owned["id"]);
+            assert_eq!(claim(&started)["account_id"], owned["id"]);
+            execute(
+                &server.state,
+                LoginOperation::parse(
+                    "status",
+                    &json!({"attempt_id":started["attempt_id"], "confirm":true}),
+                    true,
+                ),
+            )
+            .unwrap();
+            assert!(claim(&started).get("account_id").is_none());
+            assert!(completed(&second["attempt_id"]).get("account_id").is_none());
+            let second_account = claim(&second)["account_id"].clone();
+            assert_ne!(second_account, owned["id"]);
+            let stored = server.state.backend.configuration.snapshot().unwrap();
+            assert!(
+                stored["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|account| {
+                        account["id"] == second_account && account["name"] == "Second login"
+                    })
+            );
             server.shutdown().unwrap();
             return;
         }

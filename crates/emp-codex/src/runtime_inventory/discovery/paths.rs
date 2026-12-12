@@ -1,4 +1,3 @@
-//! Known on-disk installation layouts and trust-gated path lookup.
 use super::platform::{RuntimeOs, RuntimePlatform};
 use super::windows::cli_runtime_candidate_for_launcher;
 use std::cmp::Ordering;
@@ -40,13 +39,13 @@ pub(super) fn runtime_file(path: &Path) -> Option<PathBuf> {
 /// Search `path_var` for a trusted `codex`. Empty and relative entries are
 /// skipped so a PATH such as `:/usr/bin` or `.:bin` never resolves against the
 /// current working directory.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(in crate::runtime_inventory) fn path_cli_in(path_var: &std::ffi::OsStr) -> Option<PathBuf> {
     let platform = RuntimePlatform::current()?;
     path_cli_in_for(path_var, platform)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn path_cli_in_for(path_var: &OsStr, platform: RuntimePlatform) -> Option<PathBuf> {
     let path_extensions = std::env::var_os("PATHEXT");
     let names = cli_command_names(platform, path_extensions.as_deref());
@@ -252,8 +251,7 @@ pub(super) fn app(
         .into_iter()
         .next()
 }
-/// Known nvm roots only. This reads their direct Node-version children and
-/// never sources shell startup files or walks the user's home recursively.
+/// Read only direct children of known nvm roots, without sourcing shell files or walking the home.
 pub(in crate::runtime_inventory) fn nvm_roots(
     user_home: &Path,
     nvm_dir: Option<&OsStr>,

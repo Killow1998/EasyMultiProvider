@@ -24,7 +24,7 @@ fn installed_codex_quota_preserves_native_credentials_and_persists_imported_rota
         .expect("set EMP_TEST_CODEX_CLI to the installed Codex executable");
     let root = tempfile::Builder::new()
         .prefix("emp-quota-catalog-")
-        .tempdir()
+        .tempdir_in(emp_test_support::fixture_root().expect("resolve test fixture root"))
         .unwrap();
     let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     std::fs::write(root.path().join("ca.pem"), certificate.cert.pem()).unwrap();
@@ -48,18 +48,25 @@ fn installed_codex_quota_preserves_native_credentials_and_persists_imported_rota
         let mut shared_usage_authenticated = false;
         let mut shared_reset_authenticated = false;
         while !stopping.load(Ordering::Acquire) {
-            let (stream, _) = match listener.accept() {
+            let (stream, _) = match emp_test_support::accept_blocking(&listener) {
                 Ok(connection) => connection,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                    )]
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 }
                 Err(error) => panic!("fixture accept: {error}"),
             };
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut stream = StreamOwned::new(ServerConnection::new(tls.clone()).unwrap(), stream);
+            let mut stream = StreamOwned::new(
+                ServerConnection::new(tls.clone()).unwrap(),
+                emp_test_support::Deadline::after(emp_test_support::test_timeout(
+                    Duration::from_secs(3),
+                ))
+                .io(stream),
+            );
             let mut reader = BufReader::new(&mut stream);
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
@@ -117,6 +124,10 @@ fn installed_codex_quota_preserves_native_credentials_and_persists_imported_rota
             };
             paths.push(path);
             // Leave enough time for unwanted background model requests to start.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "固定延迟目录响应，留出观察意外后台模型请求的窗口"
+            )]
             std::thread::sleep(Duration::from_millis(500));
             let _ = write!(
                 stream,

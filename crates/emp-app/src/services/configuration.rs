@@ -1,19 +1,65 @@
-//! Serialized configuration ownership. Readers cannot publish in-memory edits;
-//! writers publish only after their durable transaction and reload succeed.
+//! Readers cannot publish edits; serialize writes and publish only after durable transactions and reloads succeed.
 
 use emp_state::{
-    ConfigError, FileTransaction, VaultStore, load_configuration,
-    save_configuration_in_transaction, with_file_transaction,
+    ConfigError, ConfigurationSnapshot, FileTransaction, VaultStore,
+    config::{load_configuration_with_registry, save_configuration_in_transaction_with_registry},
+    official_registry::RegistrySource,
+    with_file_transaction,
 };
 use serde_json::Value;
 use std::ops::Deref;
-use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+mod publication;
 pub(crate) mod settings;
+
+pub(crate) use publication::{CommittedChange, after_commit};
+
+pub(crate) fn load_server_configuration(
+    path: &Path,
+    registry: RegistrySource,
+) -> Result<Value, ConfigError> {
+    fixture_configuration(
+        load_configuration_with_registry(Some(path), registry),
+        path,
+        registry,
+    )
+}
+
+#[cfg(test)]
+fn fixture_configuration(
+    config: Result<Value, ConfigError>,
+    path: &Path,
+    registry: RegistrySource,
+) -> Result<Value, ConfigError> {
+    let mut config = config?;
+    let defaults = emp_state::config::normalize_configuration_with_registry(None, registry)?;
+    if config["native_catalog_path"] == defaults["native_catalog_path"]
+        || config["native_catalog_path"] == ""
+    {
+        config["native_catalog_path"] = serde_json::json!(fixture_native_catalog_path(path));
+    }
+    Ok(config)
+}
+
+#[cfg(not(test))]
+fn fixture_configuration(
+    config: Result<Value, ConfigError>,
+    _: &Path,
+    _: RegistrySource,
+) -> Result<Value, ConfigError> {
+    config
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_native_catalog_path(config: &Path) -> PathBuf {
+    config.with_file_name("codex").join("models_cache.json")
+}
 
 pub(crate) enum ChangeError {
     Invalid(String),
+    Conflict(String),
     Unavailable,
 }
 
@@ -24,22 +70,29 @@ impl ChangeError {
 }
 
 pub(crate) struct ConfigurationState {
-    config: Mutex<Value>,
+    config: Mutex<ConfigurationSnapshot>,
     pub(crate) discovery_lock: Mutex<()>,
     pub(crate) config_path: PathBuf,
     pub(crate) vault: VaultStore,
+    pub(crate) official_models: RegistrySource,
 }
 
-pub(crate) struct ConfigurationRead<'a>(MutexGuard<'a, Value>);
+pub(crate) struct ConfigurationRead<'a>(MutexGuard<'a, ConfigurationSnapshot>);
 
 impl Deref for ConfigurationRead<'_> {
     type Target = Value;
     fn deref(&self) -> &Value {
-        &self.0
+        self.published()
     }
 }
 
-pub(super) struct ConfigurationEdit<'a> {
+impl ConfigurationRead<'_> {
+    pub(crate) fn published(&self) -> &Arc<Value> {
+        &self.0.config
+    }
+}
+
+pub(crate) struct ConfigurationEdit<'a> {
     current: ConfigurationRead<'a>,
     store: &'a ConfigurationState,
 }
@@ -52,12 +105,18 @@ impl Deref for ConfigurationEdit<'_> {
 }
 
 impl ConfigurationState {
-    pub(crate) fn new(config: Value, config_path: PathBuf, vault: VaultStore) -> Self {
+    pub(crate) fn new(
+        config: ConfigurationSnapshot,
+        config_path: PathBuf,
+        vault: VaultStore,
+        official_models: RegistrySource,
+    ) -> Self {
         Self {
             config: Mutex::new(config),
             discovery_lock: Mutex::new(()),
             config_path,
             vault,
+            official_models,
         }
     }
 
@@ -69,30 +128,60 @@ impl ConfigurationState {
         self.read().map(|config| config.clone())
     }
 
-    /// CLI listener overrides describe this process; startup does not save them.
-    pub(crate) fn set_listener(&self, host: std::net::IpAddr, port: u16) -> Result<(), ()> {
-        let mut config = self.config.lock().map_err(|_| ())?;
-        config["host"] = Value::String(host.to_string());
-        config["port"] = Value::from(port);
-        Ok(())
+    pub(crate) fn versioned(&self) -> Result<ConfigurationSnapshot, ()> {
+        self.read().map(|config| (*config.0).clone())
     }
 
-    // Mutations belong to services, not HTTP handlers. Read access deliberately
-    // has no DerefMut; retaining a guard is necessary for account/catalog races.
-    pub(super) fn edit(&self) -> Result<ConfigurationEdit<'_>, ()> {
+    pub(crate) fn published(&self) -> Result<Arc<Value>, ()> {
+        self.read().map(|config| config.published().clone())
+    }
+
+    pub(crate) fn edit(&self) -> Result<ConfigurationEdit<'_>, ()> {
         Ok(ConfigurationEdit {
             current: self.read()?,
             store: self,
         })
     }
+}
 
-    #[cfg(test)]
-    pub(crate) fn test_config(&self) -> &Mutex<Value> {
-        &self.config
+#[cfg(test)]
+mod test_access {
+    use super::{Arc, ConfigurationRead, ConfigurationState, Value};
+
+    impl ConfigurationState {
+        pub(crate) fn test_config(&self) -> &Self {
+            self
+        }
+
+        pub(crate) fn lock(&self) -> Result<ConfigurationRead<'_>, ()> {
+            self.read()
+        }
+
+        #[cfg(unix)]
+        pub(crate) fn try_lock(&self) -> Result<ConfigurationRead<'_>, ()> {
+            self.config
+                .try_lock()
+                .map(ConfigurationRead)
+                .map_err(|_| ())
+        }
+    }
+
+    impl std::ops::DerefMut for ConfigurationRead<'_> {
+        fn deref_mut(&mut self) -> &mut Value {
+            Arc::make_mut(&mut self.0.config)
+        }
     }
 }
 
-impl ConfigurationEdit<'_> {
+impl<'a> ConfigurationEdit<'a> {
+    pub(crate) fn published(&self) -> &Arc<Value> {
+        self.current.published()
+    }
+
+    pub(crate) fn vault(&self) -> &'a VaultStore {
+        &self.store.vault
+    }
+
     fn persist(
         &self,
         candidate: &Value,
@@ -100,13 +189,14 @@ impl ConfigurationEdit<'_> {
     ) -> Result<Value, ConfigError> {
         let mut candidate = candidate.clone();
         emp_state::config::preserve_service_route_names(&self.current, &mut candidate);
-        save_configuration_in_transaction(
+        save_configuration_in_transaction_with_registry(
             &candidate,
             Some(&self.store.config_path),
             &self.store.vault,
             files,
+            self.store.official_models,
         )?;
-        load_configuration(Some(&self.store.config_path))
+        load_server_configuration(&self.store.config_path, self.store.official_models)
     }
 
     pub(super) fn commit(&mut self, candidate: &Value) -> Result<(), ConfigError> {
@@ -115,17 +205,17 @@ impl ConfigurationEdit<'_> {
 
     /// Include derived files in the same transaction, using normalized saved
     /// configuration. Failed persistence or derived writes leave memory intact.
-    pub(super) fn commit_with<T>(
+    pub(crate) fn commit_with<T, E: From<ConfigError> + From<emp_state::FilesystemError>>(
         &mut self,
         candidate: &Value,
-        derived: impl FnOnce(&Value, &mut FileTransaction) -> Result<T, ConfigError>,
-    ) -> Result<T, ConfigError> {
+        derived: impl FnOnce(&Value, &mut FileTransaction) -> Result<T, E>,
+    ) -> Result<T, E> {
         let (saved, result) = with_file_transaction(|files| {
             let saved = self.persist(candidate, files)?;
             let result = derived(&saved, files)?;
-            Ok::<_, ConfigError>((saved, result))
+            Ok::<_, E>((saved, result))
         })?;
-        *self.current.0 = saved;
+        self.current.0.publish(saved);
         Ok(result)
     }
 
@@ -139,7 +229,7 @@ impl ConfigurationEdit<'_> {
         match self.persist(candidate, &mut files) {
             Ok(saved) => {
                 files.commit();
-                *self.current.0 = saved;
+                self.current.0.publish(saved);
                 Ok(())
             }
             Err(error) => {
@@ -154,13 +244,14 @@ impl ConfigurationEdit<'_> {
         decrypted: emp_state::migration::DecryptedMigration,
     ) -> Result<emp_state::migration::MigrationImportSummary, emp_state::migration::MigrationError>
     {
-        let (saved, summary) = emp_state::migration::apply_migration_import(
+        let (saved, summary) = emp_state::migration::apply_migration_import_with_registry(
             &self.current,
             decrypted,
             &self.store.config_path,
             &self.store.vault,
+            self.store.official_models,
         )?;
-        *self.current.0 = saved;
+        self.current.0.publish(saved);
         Ok(summary)
     }
 
@@ -169,25 +260,39 @@ impl ConfigurationEdit<'_> {
         target: &Value,
         auth: &std::collections::BTreeMap<String, Value>,
     ) -> Result<(), emp_state::migration::MigrationError> {
-        let saved = emp_state::migration::persist_migration_import(
+        let saved = emp_state::migration::persist_migration_import_with_registry(
             target,
             auth,
             &self.store.config_path,
             &self.store.vault,
+            self.store.official_models,
         )?;
-        *self.current.0 = saved;
+        self.current.0.publish(saved);
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Language {
+    English,
+    SimplifiedChinese,
+}
+
+impl Language {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::SimplifiedChinese => "zh-CN",
+        }
     }
 }
 
 /// A language change updates only its preference, without catalog or engine work.
 pub(crate) fn update_language(
     state: &crate::app::ServerState,
-    language: &str,
+    language: Language,
 ) -> Result<(), String> {
-    if !matches!(language, "en" | "zh-CN") {
-        return Err("language must be en or zh-CN".into());
-    }
+    let language = language.as_str();
     let mut edit = state
         .backend
         .configuration

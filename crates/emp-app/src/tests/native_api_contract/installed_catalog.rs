@@ -1,6 +1,7 @@
 //! Online catalog discovery using a real Codex with synthetic subscription credentials.
 use super::installed_codex::Codex;
 use super::*;
+use emp_test_support::{Deadline, OwnedChild, test_timeout};
 
 #[test]
 #[ignore = "requires an explicitly selected Codex and isolated loopback access"]
@@ -31,7 +32,7 @@ fn installed_codex_refreshes_originator_scoped_catalogs() {
 }
 
 fn online_catalog(localhost_only: bool, originator: &str, check_refresh: bool, service_name: &str) {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let home = root.join("codex");
     std::fs::create_dir(&home).unwrap();
@@ -64,12 +65,16 @@ fn online_catalog(localhost_only: bool, originator: &str, check_refresh: bool, s
         "models":[{"id":"demo/model","provider":"demo","upstream_id":"upstream","context_window":100000,"enabled":true}]
     })).unwrap()).unwrap();
     let binary = std::env::var("EMP_TEST_CODEX_CLI").expect("explicit installed engine");
-    let version = std::process::Command::new(&binary)
+    let mut command = std::process::Command::new(&binary);
+    command
         .arg("--version")
         .env("CODEX_HOME", &home)
-        .env("HOME", &home)
-        .output()
-        .expect("selected Codex version");
+        .env("HOME", &home);
+    let version = OwnedChild::output(
+        command,
+        Deadline::after(test_timeout(Duration::from_secs(15))),
+    )
+    .expect("selected Codex version");
     assert!(version.status.success());
     let version = String::from_utf8(version.stdout).unwrap();
     let version = version.strip_prefix("codex-cli ").unwrap().trim();
@@ -132,7 +137,8 @@ fn online_catalog(localhost_only: bool, originator: &str, check_refresh: bool, s
         "{model}"
     );
     {
-        let mut config = server.state.backend.configuration.snapshot().unwrap();
+        let snapshot = server.state.backend.configuration.versioned().unwrap();
+        let mut config = snapshot.stamp((*snapshot.config).clone());
         let mut added = config["models"][0].clone();
         added["id"] = json!("demo/new-model");
         added["upstream_id"] = json!("new-upstream");
@@ -162,7 +168,7 @@ fn online_catalog(localhost_only: bool, originator: &str, check_refresh: bool, s
     assert_eq!(path, "/v1/responses");
     assert_eq!(headers["authorization"], "Bearer external-fixture");
     assert_eq!(body["model"], "upstream");
-    let requests = crate::tests::internal_events_contract::journal(&root)
+    let requests = crate::tests::flushed_journal(&root, &server.state)
         .into_iter()
         .filter(|event| event["event"] == "request_started")
         .collect::<Vec<_>>();
@@ -179,11 +185,17 @@ fn online_catalog(localhost_only: bool, originator: &str, check_refresh: bool, s
         server.shutdown().unwrap();
         return;
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(300)));
     let mut rpc_id = 5;
     loop {
         let models = if originator == "online_catalog_fixture" {
-            codex.rpc(rpc_id, "model/list", json!({"includeHidden":true}))["data"].clone()
+            codex.rpc_before(
+                rpc_id,
+                "model/list",
+                json!({"includeHidden":true}),
+                &deadline.capped(test_timeout(Duration::from_secs(15))),
+            )["data"]
+                .clone()
         } else {
             let cached = std::fs::read(home.join(format!("models_cache.{originator}.json")))
                 .ok()
@@ -208,10 +220,13 @@ fn online_catalog(localhost_only: bool, originator: &str, check_refresh: bool, s
                 })
             })
         }) {
+            deadline
+                .accept((), format_args!("refreshed catalog {originator}"))
+                .unwrap();
             break;
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            !deadline.is_expired(),
             "running engine did not refresh catalog {originator}; model IDs: {:?}; stderr: {}",
             models
                 .as_array()
@@ -219,6 +234,10 @@ fn online_catalog(localhost_only: bool, originator: &str, check_refresh: bool, s
             std::fs::read_to_string(home.join("stderr.log")).unwrap(),
         );
         rpc_id += 1;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "真实 Codex 目录刷新按既有固定间隔观察缓存变化"
+        )]
         thread::sleep(Duration::from_millis(500));
     }
     drop(codex);

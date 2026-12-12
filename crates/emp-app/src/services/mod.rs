@@ -1,6 +1,5 @@
 pub(crate) mod accounts;
 pub(crate) mod activity;
-pub(crate) mod aggregate_routing;
 pub(crate) mod app_icon;
 pub(crate) mod auto_review;
 pub(crate) mod catalog;
@@ -13,9 +12,8 @@ pub(crate) mod cpa_quota;
 pub(crate) mod events;
 pub(crate) mod external;
 pub(crate) mod failure_feedback;
-pub(crate) mod gateway_clients;
+pub(crate) mod guide_assets;
 pub(crate) mod history;
-pub(crate) mod hot_adapter;
 pub(crate) mod integration;
 pub(crate) mod management_events;
 pub(crate) mod memory_routing;
@@ -27,12 +25,12 @@ pub(crate) mod providers;
 pub(crate) mod quota;
 pub(crate) mod runtime;
 mod subscription_quota;
-pub(crate) mod team;
+pub(crate) use subscription_quota::current_headroom;
 
 pub(crate) mod native_connections;
 
 pub(crate) mod context;
-pub(crate) mod disconnect;
+pub(crate) use crate::server::disconnect;
 pub(crate) mod error_origin;
 
 pub(crate) mod startup;
@@ -40,7 +38,6 @@ pub(crate) mod startup;
 pub(crate) mod updates;
 pub(crate) mod usage;
 
-pub(crate) mod account_catalog;
 pub(crate) mod migration;
 pub(crate) mod network_evidence;
 pub(crate) mod observation;

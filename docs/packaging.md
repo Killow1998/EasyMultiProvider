@@ -39,6 +39,9 @@ layout, desktop metadata, platform icons, and SHA-256 sidecars under
 Cargo-derived file/product versions into the executable, and the build reads
 the final PE resources back to verify them.
 
+Source-path remaps order parent roots before nested roots because rustc applies
+the last matching prefix.
+
 Desktop launch owns the system-tray entry. Windows uses the GUI subsystem;
 explicit CLI commands attach to an existing parent console while preserving
 redirected output. Background browser, proxy and version helpers use
@@ -69,6 +72,8 @@ candidate that must roll back. On macOS it installs from the real `.dmg`. On
 Linux it also installs the archive with `install-user.sh` into an isolated
 desktop-user home. The packaged runtime and its install/update scripts do not
 require Python.
+The update smoke retains the exited parent's process handle so Windows update
+detection must distinguish an exited process object from a running process.
 The Linux bootstrap installers (`EMP-linux-x86_64-install.sh` and
 `EMP-linux-arm64-install.sh`) use `curl`, `tar`, `gzip` and `sha256sum`. The
 script selects the archive for the host architecture, resolves the latest
@@ -134,8 +139,8 @@ run does not establish compatibility with every installed desktop App or IDE
 extension, which requires checking the actual runtime and existing user state.
 
 The **Package** workflow builds on five native runners, merges the outputs,
-checks the exact 68-file manifest and each SHA-256 sidecar with
-`cargo xtask validate-release`, and publishes 29 assets. The core downloads are
+checks the exact 119-file manifest and each SHA-256 sidecar with
+`cargo xtask validate-release`, and publishes 80 assets. The core downloads are
 
 - `EMP.exe`
 - `EMP-linux-x86_64.tar.gz`
@@ -147,10 +152,27 @@ checks the exact 68-file manifest and each SHA-256 sidecar with
 - `EMP-macos-x86_64.dmg`
 - `EMP-macos-arm64.dmg`
 
-The other 20 assets are the four official modules for the five supported
-platforms.
+Another 20 assets are the four official API2 modules for the five supported
+platforms. The remaining 51 are the five API3 modules for the same platforms,
+each with a `.sha256` sidecar, plus `EMP-module-compat-v1.json`.
 
-The release tag must be `v` plus the Cargo workspace version. The workflow
+A Core release tag must be `v` plus the Cargo workspace version. A standalone
+API3 module tag is `emp-mod-<id>-api3-v<module_version>`; it validates and
+publishes 11 assets: the five platform binaries for that module, their sidecars
+and the compatibility manifest. The workflow
 rejects missing or unexpected artifacts, bad checksums, and an existing tag
 that targets another commit. macOS downloads remain unsigned until Developer
 ID signing and notarization are configured.
+
+The `module-version` rule in `cargo xtask check` reads the published API2
+versions from local Git tags. It uses the highest `emp-mod-team-api2-v*` tag
+for Team and the versions in the latest Core release tag's `Cargo.toml`
+files for Decision, Gateway, and Aggregate. Each module must meet its
+published version. Reusing that version requires its crate directory to
+match the corresponding tag. Changes to shared dependencies such as
+`emp-modules` can keep the API2 versions. The rule reports a skip when the
+release tags are unavailable.
+
+API3 source changes still require a version increase against the merge
+base of the configured target. Shared Aero packaging inputs such as
+`peer.py` also require an Aero API3 version increase.

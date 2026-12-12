@@ -1,4 +1,3 @@
-//! Device appearance stays separate from provider and Codex configuration.
 mod launcher;
 mod pixels;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -127,6 +126,11 @@ impl AppIcon {
 
     pub(crate) fn snapshot(&self) -> Arc<Image> {
         Arc::clone(&self.image.lock().expect("app icon"))
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn lock_image_for_test(&self) -> std::sync::MutexGuard<'_, Arc<Image>> {
+        self.image.lock().unwrap()
     }
 
     pub(crate) fn save(&self, selection: Selection) -> Result<Value, &'static str> {

@@ -7,6 +7,111 @@ mod installed;
 mod routing;
 use fixture::*;
 
+#[cfg(unix)]
+fn install_aero_fixture(root: &Path) {
+    crate::server::http::tests::install_worker_fixture(
+        root,
+        emp_modules::Module::Aero,
+        "fixture",
+        "while read -r line; do :; done",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_aero_panel_write_cannot_commit_after_disable() {
+    use std::sync::mpsc;
+
+    let (_root, server) =
+        image_server_with("http://127.0.0.1:1", "missing-test-codex", |root, _| {
+            install_aero_fixture(root);
+        });
+    let state = &server.state;
+    let before = state.backend.configuration.read().unwrap()["aero_profiles"].clone();
+    let session = session_header(&server);
+    let status = post(
+        &server,
+        "/api/modules",
+        br#"{"id":"aero","action":"enable"}"#,
+        &[&session],
+    );
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    let status = crate::tests::catalog_api_contract::parsed_body(&status);
+    let aero = status["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "aero")
+        .unwrap();
+    let deadline = Deadline::after(crate::tests::response_timeout());
+    let (validated, reached) = mpsc::channel();
+    let (release, commit) = mpsc::channel();
+    *state
+        .lifecycle
+        .test_hooks
+        .before_configuration_commit
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        validated.send(()).unwrap();
+        commit.recv_timeout(deadline.remaining()).unwrap();
+    }));
+    let body = json!({"module":"aero","panel":"settings","generation":aero["ui"]["panel"]["generation"],
+        "id":"aero/late","value":{"name":"Late","planner":{"model":"gpt-6.1-sol"},"executor":{"model":"gpt-6.1-sol"}}});
+    let mut write = open_post_stream(
+        &server,
+        "/api/modules/settings",
+        body.to_string().as_bytes(),
+        &[&session],
+    );
+    reached.recv_timeout(deadline.remaining()).unwrap();
+    let retired = state
+        .backend
+        .modules
+        .registry
+        .clear(emp_modules::Module::Aero, None);
+    assert!(retired.is_some());
+    release.send(()).unwrap();
+    let response = complete_response(&mut write);
+    assert!(
+        response.starts_with("HTTP/1.1 409") && response.contains("module_generation_inactive"),
+        "{response}"
+    );
+    assert_eq!(
+        state.backend.configuration.read().unwrap()["aero_profiles"],
+        before
+    );
+    server.shutdown().unwrap();
+}
+
+#[cfg(unix)]
+fn install_team_login_fixture(root: &Path, worker: &str) {
+    crate::server::http::tests::install_worker_fixture(
+        root,
+        emp_modules::Module::Team,
+        "fixture",
+        worker,
+    );
+}
+
+#[cfg(unix)]
+fn stage_api3_team_fixture(server: &ServerHandle) -> crate::modules::registry::Drain<'_> {
+    let registry = &server.state.backend.modules.registry;
+    registry.installs().remove(&emp_modules::Module::Team);
+    let claim = registry.claim("team").unwrap();
+    claim.select_protocol(crate::modules::registry::Protocol::V3);
+    claim.pause().unwrap()
+}
+
+#[cfg(unix)]
+fn install_team_catalog_fixture(root: &Path) {
+    crate::server::http::tests::install_worker_fixture(
+        root,
+        emp_modules::Module::Team,
+        "fixture",
+        "while read -r line; do :; done",
+    );
+}
+
 /// Fails if an image 401 refreshes a shared Other account instead of preserving rejection.
 #[test]
 fn shared_image_account_401_never_enters_credential_refresh() {
@@ -47,14 +152,14 @@ fn shared_image_account_401_never_enters_credential_refresh() {
     assert!(upstream.observed.try_recv().is_err());
     assert_eq!(std::fs::read(&auth_path).unwrap(), original);
     server.shutdown().unwrap();
-    let events = crate::tests::internal_events_contract::journal(directory.path());
+    let events = crate::tests::internal_events_contract::final_journal(directory.path());
     assert!(!events.iter().any(|event| event["event"] == "quota_refresh"));
 }
 
 #[test]
 fn image_credit_uses_the_project_key_and_stops_dispatch_at_the_local_limit() {
     let upstream = super::vertex::VertexFixture::start_for("api.openai.com");
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = crate::tests::credential_root(&directory);
     let home = root.join("codex");
     std::fs::create_dir_all(&home).unwrap();
@@ -81,11 +186,14 @@ fn image_credit_uses_the_project_key_and_stops_dispatch_at_the_local_limit() {
     let url = "/v1/images/generations";
     let access = session_header(&server);
     assert!(
-        !server
+        server
             .state
             .backend
             .modules
-            .active(emp_modules::Module::Gateway)
+            .registry
+            .running(emp_modules::Module::Gateway)
+            .runtime
+            .is_none()
     );
     let timestamp = crate::util::system_now();
     let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
@@ -176,6 +284,7 @@ fn image_credit_uses_the_project_key_and_stops_dispatch_at_the_local_limit() {
     assert!(wire.starts_with("HTTP/1.1 409"), "{wire}");
     assert!(wire.contains("period is inactive"));
     server.shutdown().unwrap();
+    upstream.finish().expect("Vertex fixture worker panicked");
 }
 
 #[test]
@@ -243,7 +352,11 @@ fn image_tools_follow_their_own_http_and_websocket_turn_accounts() {
                 ],
             );
             assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
-            assert!(wire.contains("x-codex-imagegen-request-id: image-request-fixture\r\n"));
+            assert_eq!(
+                response_header(response_parts(&wire).0, "x-codex-imagegen-request-id"),
+                Some("image-request-fixture"),
+                "{wire}"
+            );
             assert!(!wire.to_ascii_lowercase().contains("set-cookie"));
             let observed = upstream.next();
             assert_eq!(
@@ -314,10 +427,26 @@ fn image_tools_keep_upstream_quota_and_error_metadata_without_retrying() {
             ],
         );
         assert!(wire.starts_with(&format!("HTTP/1.1 {status}")), "{wire}");
-        assert!(wire.contains("retry-after: 17\r\n"));
-        assert!(wire.contains("x-codex-active-limit: image_gen\r\n"));
-        assert!(wire.contains("x-image-gen-primary-used-percent: 100\r\n"));
-        assert!(wire.contains("x-codex-imagegen-request-id: image-request-fixture\r\n"));
+        assert_eq!(
+            response_header(response_parts(&wire).0, "retry-after"),
+            Some("17"),
+            "{wire}"
+        );
+        assert_eq!(
+            response_header(response_parts(&wire).0, "x-codex-active-limit"),
+            Some("image_gen"),
+            "{wire}"
+        );
+        assert_eq!(
+            response_header(response_parts(&wire).0, "x-image-gen-primary-used-percent"),
+            Some("100"),
+            "{wire}"
+        );
+        assert_eq!(
+            response_header(response_parts(&wire).0, "x-codex-imagegen-request-id"),
+            Some("image-request-fixture"),
+            "{wire}"
+        );
         assert_eq!(
             serde_json::from_slice::<Value>(response_parts(&wire).1).unwrap()["error"]["type"],
             "usage_limit_reached"
@@ -437,7 +566,8 @@ fn image_tools_keep_the_native_account_for_native_turns() {
 fn image_26_api_routes_without_a_codex_turn_and_preserves_options() {
     let upstream = ImageUpstream::start(200);
     let (_directory, server) = image_server(&upstream.base_url());
-    let mut config = server.state.backend.configuration.read().unwrap().clone();
+    let snapshot = server.state.backend.configuration.versioned().unwrap();
+    let mut config = snapshot.stamp((*snapshot.config).clone());
     config["providers"] = json!([
         {"id":"image-api", "name":"Images", "protocol":"responses", "auth_mode":"api_key",
          "base_url":upstream.base_url(), "api_key":"image-api-fixture", "enabled":true}]);
@@ -520,7 +650,32 @@ fn image_disconnect_cancels_upstream_without_retry() {
     let body = r#"{"model":"gpt-image-2","prompt":"fixture"}"#;
     write!(socket,"POST /v1/images/generations HTTP/1.1\r\nHost: {}\r\n{}\r\nx-codex-image-turn-id: cancel-turn\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", server.local_addr(), session_header(&server), body.len()).unwrap();
     assert!(upstream.next().path.ends_with("/images/generations"));
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+    let cancellation = upstream.observe_cancellation(deadline);
     drop(socket);
-    assert_eq!(upstream.next().path, "/cancelled");
+    assert!(
+        cancellation.wait().unwrap(),
+        "gateway must disconnect the image upstream"
+    );
     server.shutdown().unwrap();
 }
+
+#[tokio::test]
+async fn image_cancellation_probe_and_observer_share_the_scaled_deadline() {
+    let upstream = ImageUpstream::start(499);
+    let mut socket = TcpStream::connect(upstream.address).unwrap();
+    socket
+        .write_all(b"POST /images/generations HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
+        .unwrap();
+    assert_eq!(upstream.next().path, "/images/generations");
+
+    let budget = test_timeout(Duration::from_secs(5));
+    let cancellation = upstream.observe_cancellation(Deadline::after(budget));
+    let observed = tokio::task::spawn_blocking(move || cancellation.wait());
+    tokio::time::sleep(budget.duration().mul_f64(0.7)).await;
+    drop(socket);
+    assert!(observed.await.unwrap().unwrap());
+}
+
+#[cfg(unix)]
+pub(in crate::tests) mod team_hooks;

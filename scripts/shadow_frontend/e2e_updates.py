@@ -44,12 +44,13 @@ def launch_checks(binary, root):
             process = subprocess.Popen([str(executable), 'serve', '--config', str(config), '--port', '0', '--open-browser'],
                 env=env, stdout=log, stderr=log)
             stack.callback(stop, process)
-            match = wait_for(lambda: re.search(r'EMP listening on (http://127.0.0.1:\d+)', log_path.read_text()))
-            if mode == 'normal':
-                wait_for(opened.exists)
             if mode == 'update':
                 wait_for(lambda: (job / 'ready.json').exists())
                 assert json.loads((job / 'ready.json').read_text()) == {'version': version, 'nonce': 'fixture-nonce'}
+                (job / 'success').touch()
+            match = wait_for(lambda: re.search(r'EMP listening on (http://127.0.0.1:\d+)', log_path.read_text()))
+            if mode == 'normal':
+                wait_for(opened.exists)
             assert request(match[1] + '/healthz')[0] == 200
             assert process.poll() is None
         assert opened.read_text().splitlines() == ['opened'], mode

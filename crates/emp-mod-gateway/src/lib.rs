@@ -1,5 +1,5 @@
-use emp_modules::gateway::{Caller, CreatePlan, RemovePlan, ReplacePlan, Request};
-use emp_modules::{Command, GatewayIdentity};
+use emp_modules::Command;
+use emp_modules::gateway_plan::{Caller, Candidate, CreatePlan, RemovePlan, ReplacePlan, Request};
 use serde_json::Value;
 
 pub fn handle(command: Command) -> Result<Value, &'static str> {
@@ -8,6 +8,10 @@ pub fn handle(command: Command) -> Result<Value, &'static str> {
         Command::GatewayIdentify { digest, candidates } => Request::Identify { digest, candidates },
         _ => return Err("invalid_module_command"),
     };
+    plan(request)
+}
+
+pub fn plan(request: Request) -> Result<Value, &'static str> {
     match request {
         Request::Identify { digest, candidates } => {
             serde_json::to_value(identify(&digest, candidates))
@@ -47,7 +51,7 @@ pub fn handle(command: Command) -> Result<Value, &'static str> {
     .map_err(|_| "invalid_gateway_response")
 }
 
-fn identify(digest: &str, candidates: Vec<GatewayIdentity>) -> Option<Caller> {
+fn identify(digest: &str, candidates: Vec<Candidate>) -> Option<Caller> {
     candidates
         .into_iter()
         .find(|candidate| candidate.digest == digest)

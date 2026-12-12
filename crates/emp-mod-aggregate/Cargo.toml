@@ -1,6 +1,6 @@
 [package]
 name = "emp-mod-aggregate"
-version = "0.10.0-beta"
+version = "0.10.11-beta"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -8,6 +8,9 @@ publish = false
 [[bin]]
 name = "empmod-aggregate"
 path = "src/main.rs"
+
+[lints]
+workspace = true
 
 [dependencies]
 emp-modules = { path = "../emp-modules" }

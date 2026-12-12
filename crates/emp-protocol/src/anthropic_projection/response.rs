@@ -1,7 +1,6 @@
-//! Complete Anthropic response projection and its usage/tool helpers.
-
 use super::stream::AnthropicIds;
 use super::{AnthropicError, required_upstream_string, upstream_error};
+use crate::json_truthy;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -14,7 +13,6 @@ fn token_count(value: Option<&Value>) -> Option<u64> {
     }
 }
 
-/// Project Anthropic input, cache, and output usage into Responses usage fields.
 pub fn anthropic_usage(usage: &Value) -> Value {
     let Some(usage) = usage.as_object() else {
         return Value::Object(Map::new());
@@ -112,7 +110,6 @@ pub(super) fn custom_tool_input(arguments: &str) -> String {
     }
 }
 
-/// Build a completed assistant output item.
 pub(super) fn output_message(id: &str, text: &str) -> Value {
     serde_json::json!({
         "id": id, "type": "message", "status": "completed", "role": "assistant",
@@ -120,10 +117,7 @@ pub(super) fn output_message(id: &str, text: &str) -> Value {
     })
 }
 
-/// Project one complete Anthropic Messages response into Responses JSON.
-///
-/// Stable generated IDs are supplied by the caller so concurrent turns cannot
-/// share a fixed fixture identifier and tests remain deterministic.
+/// Project Anthropic replies using caller-supplied IDs unique to each concurrent turn.
 pub fn response_from_anthropic(
     value: &Value,
     requested_model: &str,
@@ -135,7 +129,7 @@ pub fn response_from_anthropic(
             "Anthropic upstream returned invalid content",
         ));
     };
-    if root.get("error").is_some_and(crate::json_truthy) {
+    if root.get("error").is_some_and(json_truthy) {
         return Err(upstream_error("Anthropic upstream returned an error"));
     }
     let mut output = Vec::new();

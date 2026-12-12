@@ -1,10 +1,9 @@
-//! Generic provider model discovery and projection.
-
 use super::*;
 
 pub async fn discover_generic_models(
     client: &HttpClient,
     provider: &Map<String, Value>,
+    official_models: &OfficialModels,
 ) -> Result<Vec<Value>, RouterError> {
     if provider.get("auth_mode").and_then(Value::as_str) != Some("api_key") {
         return Err(discovery_error(
@@ -45,7 +44,6 @@ pub async fn discover_generic_models(
         .unwrap_or(base);
     let headers = bearer_discovery_headers(key);
     let mut budget = DiscoveryBudget::new();
-    // OpenRouter lists models without checking the key, so ask about the key first.
     let host = Url::parse(base)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned));
@@ -53,7 +51,8 @@ pub async fn discover_generic_models(
         get_json(client, &format!("{base}/key"), headers.clone(), &mut budget).await?;
     }
     let value = get_json(client, &format!("{base}/models"), headers, &mut budget).await?;
-    project_generic_models(&value).map(|models| enrich_discovered_models(provider, models))
+    project_generic_models(&value)
+        .map(|models| official_models.enrich_discovered_models(provider, models))
 }
 
 pub fn project_generic_models(value: &Map<String, Value>) -> Result<Vec<Value>, RouterError> {
@@ -116,7 +115,7 @@ pub fn project_generic_models(value: &Map<String, Value>) -> Result<Vec<Value>, 
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(|value| trim_model_field(value).to_lowercase())
+            .map(|value| trim_whitespace(value).to_lowercase())
             .collect::<BTreeSet<_>>();
         let mut capabilities = Map::new();
         let mut extra_sources = Map::new();

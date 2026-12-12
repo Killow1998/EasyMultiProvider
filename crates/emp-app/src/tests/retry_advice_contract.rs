@@ -13,7 +13,7 @@ fn client_failure(
             "x-emp-session".to_owned(),
             session.trim_start_matches("X-EMP-Session: ").to_owned(),
         )]);
-        let mut socket = emp_transport::ClientWebSocket::connect(
+        let mut socket = emp_test_support::websocket::ClientWebSocket::connect(
             &format!("ws://{}/v1/responses", server.local_addr()),
             &headers,
             Duration::from_secs(5),
@@ -21,8 +21,9 @@ fn client_failure(
         .unwrap();
         body["type"] = json!("response.create");
         socket.send_json(body).unwrap();
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(300)));
         loop {
-            let event = socket.receive_json().unwrap().expect("WebSocket event");
+            let event = websocket_event_before(&mut socket, &deadline);
             let terminal = matches!(event["type"].as_str(), Some("error" | "response.failed"));
             events.push(event);
             assert!(events.len() <= 20, "missing terminal failure");
@@ -44,15 +45,17 @@ fn client_failure(
             &[session],
         );
         let status = wire.split_whitespace().nth(1).unwrap().parse().unwrap();
-        let body = wire.split("\r\n\r\n").nth(1).unwrap();
         if status == 200 {
+            let deadline = Deadline::after(response_timeout());
+            let (_, mut reader) = read_sse_head(Cursor::new(&wire), &deadline);
             events.extend(
-                body.lines()
-                    .filter_map(|line| line.strip_prefix("data: "))
-                    .filter(|line| *line != "[DONE]")
-                    .map(|line| serde_json::from_str(line).unwrap()),
+                read_sse_frames(&mut reader)
+                    .filter_map(|frame| frame.data())
+                    .filter(|data| *data != "[DONE]")
+                    .map(|data| serde_json::from_str(&data).unwrap()),
             );
         } else {
+            let body = wire.split("\r\n\r\n").nth(1).unwrap();
             events.push(serde_json::from_str(body).unwrap());
         }
         status
@@ -370,7 +373,7 @@ fn upstream_retry_advice_reaches_http_and_websocket_clients() {
                     "x-emp-session".to_owned(),
                     session.trim_start_matches("X-EMP-Session: ").to_owned(),
                 )]);
-                let mut socket = emp_transport::ClientWebSocket::connect(
+                let mut socket = emp_test_support::websocket::ClientWebSocket::connect(
                     &format!("ws://{}/v1/responses", server.local_addr()),
                     &headers,
                     Duration::from_secs(5),
@@ -379,9 +382,10 @@ fn upstream_retry_advice_reaches_http_and_websocket_clients() {
                 let mut body = body;
                 body["type"] = json!("response.create");
                 socket.send_json(&body).unwrap();
+                let deadline = Deadline::after(test_timeout(Duration::from_secs(300)));
                 let mut failure = None;
                 for _ in 0..4 {
-                    let event = socket.receive_json().unwrap().expect("WebSocket event");
+                    let event = websocket_event_before(&mut socket, &deadline);
                     if event["type"] == "error" {
                         failure = Some(event);
                         break;

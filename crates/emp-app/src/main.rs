@@ -3,15 +3,13 @@
 #[cfg_attr(feature = "hotpath", hotpath::main)]
 fn main() -> std::process::ExitCode {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // Set before starting threads so large request buffers can be unmapped on free.
+    // SAFETY: mallopt takes integer options and runs before application threads start.
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 1024 * 1024);
     }
     #[cfg(windows)]
     if std::env::args_os().nth(1).is_some() {
-        // Desktop starts must not initialize a console before main. Explicit
-        // CLI commands can reuse their parent's console; inherited redirected
-        // standard handles remain available even when no console is attached.
+        // SAFETY: ATTACH_PARENT_PROCESS is a valid console selector and the call takes no pointers.
         unsafe {
             windows_sys::Win32::System::Console::AttachConsole(
                 windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,

@@ -1,0 +1,106 @@
+use super::*;
+
+/// Size-bounded JSON that preserves unknown protocol fields.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct OpaqueJson {
+    value: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for OpaqueJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Map::<String, Value>::deserialize(deserializer)?;
+        OpaqueJson::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+impl OpaqueJson {
+    pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+    pub fn new(value: Map<String, Value>) -> Result<Self, OpaqueJsonError> {
+        Self::with_limit(value, Self::MAX_BYTES)
+    }
+
+    /// Validate against a caller-supplied limit; deserialization uses `MAX_BYTES`.
+    pub fn with_limit(
+        value: Map<String, Value>,
+        max_bytes: usize,
+    ) -> Result<Self, OpaqueJsonError> {
+        let encoded = serde_json::to_vec(&value).map_err(|error| OpaqueJsonError {
+            reason: OpaqueJsonErrorReason::Serialization,
+            message: error.to_string(),
+        })?;
+        if encoded.len() > max_bytes {
+            return Err(OpaqueJsonError {
+                reason: OpaqueJsonErrorReason::TooLarge,
+                message: format!(
+                    "opaque JSON is {} bytes; limit is {} bytes",
+                    encoded.len(),
+                    max_bytes
+                ),
+            });
+        }
+        Ok(Self { value })
+    }
+
+    pub fn value(&self) -> &Map<String, Value> {
+        &self.value
+    }
+
+    pub fn into_value(self) -> Map<String, Value> {
+        self.value
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpaqueJsonErrorReason {
+    TooLarge,
+    Serialization,
+}
+
+/// A bounded serialization failure that never includes JSON content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueJsonError {
+    pub reason: OpaqueJsonErrorReason,
+    message: String,
+}
+
+impl fmt::Display for OpaqueJsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OpaqueJsonError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidationError {
+    EmptyField(&'static str),
+    InvalidFingerprint,
+    InvalidDeploymentIdentity,
+    OpaqueJson(OpaqueJsonError),
+}
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyField(name) => write!(f, "required field is empty: {name}"),
+            Self::InvalidFingerprint => f.write_str("endpoint fingerprint must be sha256:<64 hex>"),
+            Self::InvalidDeploymentIdentity => {
+                f.write_str("deployment identity contains unsupported characters")
+            }
+            Self::OpaqueJson(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
+impl From<OpaqueJsonError> for ValidationError {
+    fn from(value: OpaqueJsonError) -> Self {
+        Self::OpaqueJson(value)
+    }
+}

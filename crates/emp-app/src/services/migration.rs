@@ -1,17 +1,19 @@
-//! Migration commands own encryption/decryption, account publication and catalog.
-//! The HTTP boundary still owns the existing one-use export authorization.
 use crate::app::ServerState;
+use crate::services::catalog;
 use crate::services::observation::operation::{OperationObservation, observe};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use emp_state::{ExportGroups, decrypt_migration_bundle, export_migration_bundle_with_summary};
+use emp_state::{
+    ExportGroups, export_migration_bundle_with_summary,
+    migration::decrypt_migration_bundle_with_registry,
+};
 use serde_json::Value;
 
 const MIN_EXPORT_PASSWORD_UTF8_BYTES: usize = 12;
 pub(crate) mod lan;
 mod preferences;
-mod preview;
-pub(crate) use preview::{MigrationPreviews, preview_request};
+pub(crate) mod preview;
+pub(crate) use preview::MigrationPreviews;
 
 pub(crate) enum MigrationError {
     Invalid {
@@ -21,7 +23,7 @@ pub(crate) enum MigrationError {
     Internal,
 }
 impl MigrationError {
-    pub(super) fn invalid(error: impl std::fmt::Display) -> Self {
+    pub(crate) fn invalid(error: impl std::fmt::Display) -> Self {
         Self::Invalid {
             message: error.to_string(),
             code: None,
@@ -34,20 +36,40 @@ pub(crate) struct Exported {
     pub(crate) summary: Value,
 }
 
+pub(crate) struct Selection {
+    pub(crate) items: Vec<Value>,
+    pub(crate) include_context: bool,
+    pub(crate) include_rename: bool,
+}
+
+impl Selection {
+    fn apply(&self, payload: &Value) -> Result<Value, MigrationError> {
+        emp_state::migration::select_migration_payload(
+            payload,
+            &self.items,
+            self.include_context,
+            self.include_rename,
+        )
+        .map_err(MigrationError::invalid)
+    }
+}
+
+pub(crate) struct ExportOptions {
+    pub(crate) groups: Option<Vec<Value>>,
+    pub(crate) selection: Option<Selection>,
+}
+
 pub(crate) fn export(
     request_id: Option<&str>,
     state: &ServerState,
-    body: &Value,
+    password: &str,
+    options: &ExportOptions,
 ) -> Result<Exported, MigrationError> {
     observe(
         &state.backend.diagnostics,
         request_id,
         "migration_export",
         |receipt| {
-            let password = body
-                .get("password")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
             if password.len() < MIN_EXPORT_PASSWORD_UTF8_BYTES {
                 return Err(MigrationError::Invalid {
                     message: "migration export password must contain at least 12 UTF-8 bytes"
@@ -55,8 +77,7 @@ pub(crate) fn export(
                     code: Some("migration_password_too_short"),
                 });
             }
-            let group_values = body.get("groups").and_then(Value::as_array);
-            let groups = match group_values {
+            let groups = match &options.groups {
                 Some(values) => {
                     let Some(values) = values.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
                     else {
@@ -73,18 +94,18 @@ pub(crate) fn export(
                 .configuration
                 .snapshot()
                 .map_err(|_| MigrationError::Internal)?;
-            state
-                .backend
-                .team
+            crate::modules::legacy_policy(state)
                 .exclude_shared_migration_providers(&mut config)
                 .map_err(|_| MigrationError::Internal)?;
-            if let Some(selections) = body.get("selections").and_then(Value::as_array) {
-                let account_ids: std::collections::BTreeSet<_> = selections
+            if let Some(selection) = &options.selection {
+                let account_ids: std::collections::BTreeSet<_> = selection
+                    .items
                     .iter()
                     .filter(|s| s["kind"] == "account")
                     .filter_map(|s| s["id"].as_str())
                     .collect();
-                let provider_ids: std::collections::BTreeSet<_> = selections
+                let provider_ids: std::collections::BTreeSet<_> = selection
+                    .items
                     .iter()
                     .filter(|s| s["kind"] == "provider")
                     .filter_map(|s| s["id"].as_str())
@@ -115,16 +136,10 @@ pub(crate) fn export(
                     &selected_config,
                     &state.backend.configuration.vault,
                     Some(&selected_groups),
-                    Some(&state.backend.accounts.native_auth_path),
+                    Some(&state.backend.codex.auth_path),
                 )
                 .map_err(MigrationError::invalid)?;
-                let payload = emp_state::migration::select_migration_payload(
-                    &payload,
-                    selections,
-                    body["include_context"].as_bool().unwrap_or(true),
-                    body["include_rename"].as_bool().unwrap_or(true),
-                )
-                .map_err(MigrationError::invalid)?;
+                let payload = selection.apply(&payload)?;
                 let mut salt = [0; 16];
                 getrandom::getrandom(&mut salt).map_err(|_| MigrationError::Internal)?;
                 let plaintext =
@@ -143,7 +158,7 @@ pub(crate) fn export(
                         password,
                         &state.backend.configuration.vault,
                         groups.as_ref(),
-                        Some(&state.backend.accounts.native_auth_path),
+                        Some(&state.backend.codex.auth_path),
                     )
                 })
                 .map_err(MigrationError::invalid)?;
@@ -164,40 +179,35 @@ pub(crate) fn export(
 pub(crate) fn import(
     request_id: Option<&str>,
     state: &ServerState,
-    body: &Value,
+    encoded: &str,
+    password: &str,
 ) -> Result<Value, MigrationError> {
     observe(
         &state.backend.diagnostics,
         request_id,
         "migration_import",
         |receipt| {
-            let password = body
-                .get("password")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let Some(encoded) = body
-                .get("bundle")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-            else {
+            if encoded.is_empty() {
                 return Err(MigrationError::invalid("migration bundle is required"));
-            };
+            }
             let bundle = STANDARD
                 .decode(encoded)
                 .map_err(|_| MigrationError::invalid("migration bundle is not valid base64"))?;
-            // Decrypting (scrypt) needs no configuration; keep it outside the locks.
             let decrypted = receipt
                 .step("decrypt_bundle", || {
-                    decrypt_migration_bundle(&bundle, password)
+                    decrypt_migration_bundle_with_registry(
+                        &bundle,
+                        password,
+                        state.backend.configuration.official_models,
+                    )
                 })
                 .map_err(MigrationError::invalid)?;
-            // Account publication serializes credential replacement with refresh and config writes.
             let summary = receipt.step("commit_bundle", || {
                 crate::services::accounts::import_account_bundle(state, decrypted)
                     .ok_or(MigrationError::Internal)?
                     .map_err(MigrationError::invalid)
             })?;
-            finish_import(state, summary, receipt)
+            Ok(finish_import(state, summary, receipt))
         },
     )
 }
@@ -206,18 +216,17 @@ fn finish_import(
     state: &ServerState,
     summary: emp_state::migration::MigrationImportSummary,
     receipt: &mut OperationObservation,
-) -> Result<Value, MigrationError> {
+) -> Value {
     receipt.check("bundle_committed", Some(true));
-    let (path, _) = receipt.step("publish_catalog", || {
-        crate::services::catalog::refresh_catalog(state).map_err(|_| MigrationError::Internal)
-    })?;
-    receipt.check("catalog_published", Some(true));
+    let published = receipt.step("publish_catalog", || catalog::publish_after_commit(state));
+    receipt.check("catalog_published", Some(matches!(published, Ok(Some(_)))));
     receipt.check("runtime_catalog_matches_target", None);
+    let path = catalog::generated_catalog_path(state);
     let mut result = serde_json::json!({"status":"ok","accounts":summary.accounts,"providers":summary.providers,"models":summary.models,"catalog_path":path.to_string_lossy()});
     if summary.renamed_accounts > 0 {
         result["renamed_accounts"] = summary.renamed_accounts.into();
     }
-    Ok(result)
+    result
 }
 
 fn commit_selected(
@@ -229,14 +238,16 @@ fn commit_selected(
     let summary = receipt.step("commit_bundle", || {
         crate::services::accounts::replacing_account_credentials(state, |config| {
             let resolution = preferences::resolve(state, config, payload, choices, true)?;
-            let (mut target, auth, summary) = emp_state::migration::preview_migration_import(
-                config,
-                &resolution.payload,
-                &state.backend.configuration.config_path,
-                &state.backend.configuration.vault,
-                &std::collections::BTreeMap::new(),
-            )
-            .map_err(MigrationError::invalid)?;
+            let (mut target, auth, summary) =
+                emp_state::migration::preview_migration_import_with_registry(
+                    config,
+                    &resolution.payload,
+                    &state.backend.configuration.config_path,
+                    &state.backend.configuration.vault,
+                    &std::collections::BTreeMap::new(),
+                    state.backend.configuration.official_models,
+                )
+                .map_err(MigrationError::invalid)?;
             preferences::apply(&mut target, &resolution.updates);
             emp_state::config::validate_service_names(config, &target)
                 .map_err(MigrationError::invalid)?;
@@ -247,5 +258,5 @@ fn commit_selected(
         })
         .ok_or(MigrationError::Internal)?
     })?;
-    finish_import(state, summary, receipt)
+    Ok(finish_import(state, summary, receipt))
 }

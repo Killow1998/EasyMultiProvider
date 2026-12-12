@@ -1,5 +1,3 @@
-//! Safe projection of Codex app-server quota JSON-RPC output.
-
 use crate::account_auth_headers;
 use serde_json::{Map, Value, json};
 use std::env;
@@ -43,19 +41,47 @@ type PersistRotation<'a> = &'a mut dyn FnMut(&Value) -> Result<(), QuotaError>;
 #[derive(Clone, Copy)]
 pub struct QuotaControl<'a> {
     pub timeout: Duration,
+    pub deadline: Option<Instant>,
     pub cancelled: Option<&'a AtomicBool>,
     pub account_cancelled: Option<&'a AtomicBool>,
+    /// Checked only before a query starts; a query already running finishes, so a credential
+    /// rotation it began is still persisted.
+    pub start_cancelled: Option<&'a AtomicBool>,
 }
 impl From<Duration> for QuotaControl<'_> {
     fn from(timeout: Duration) -> Self {
         Self {
             timeout,
+            deadline: None,
             cancelled: None,
             account_cancelled: None,
+            start_cancelled: None,
         }
     }
 }
 impl QuotaControl<'_> {
+    /// The checks a query makes before it starts: cancellation (including `start_cancelled`)
+    /// and an absolute deadline that has already passed.
+    pub fn check_start(self) -> Result<(), QuotaError> {
+        self.check()?;
+        if self
+            .start_cancelled
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(QuotaError::new(
+                "Quota check was cancelled",
+                "quota_cancelled",
+            ));
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| deadline <= Instant::now())
+        {
+            return Err(quota_timeout());
+        }
+        Ok(())
+    }
+
     fn check(self) -> Result<(), QuotaError> {
         if [self.cancelled, self.account_cancelled]
             .into_iter()
@@ -145,11 +171,8 @@ pub fn read_native_login_quota<'a>(
     run_quota_query(&auth, codex_binary, control, false).map(|result| result.quota)
 }
 
-/// Execute a quota read in an isolated Codex home.
-///
-/// A changed auth document is returned to the caller. The native-login helper
-/// deliberately discards it; imported-account state decides whether and how to
-/// persist it through EMP's encrypted vault.
+/// Read quota in an isolated Codex home, returning changed auth for the caller to persist;
+/// native login discards it, while imported accounts may save it in EMP's encrypted vault.
 pub fn run_quota_query<'a>(
     auth: &Value,
     codex_binary: &str,
@@ -209,8 +232,7 @@ where
     .map(|result| result.quota)
 }
 
-/// Validate and consume one native reset opportunity without mutating the
-/// native login document.
+/// Validate and consume one native reset opportunity without mutating the native login document.
 pub fn consume_native_quota_reset(
     auth_path: &Path,
     codex_binary: &str,
@@ -344,6 +366,10 @@ pub fn validated_reset_credit_id(value: Option<&str>) -> Result<Option<&str>, Qu
         )),
         _ => Ok(value),
     }
+}
+
+fn quota_timeout() -> QuotaError {
+    QuotaError::new("Codex account quota check timed out", "quota_timeout")
 }
 
 #[cfg(all(test, unix))]

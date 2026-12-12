@@ -26,18 +26,20 @@ pub(crate) fn capture() -> Option<ProxyEnvironment> {
 fn read_system_proxy() -> Result<Option<ProxyEnvironment>, ()> {
     #[cfg(target_os = "linux")]
     {
-        return capture_linux_gnome();
+        capture_linux_gnome()
     }
     #[cfg(target_os = "macos")]
     {
-        return capture_macos();
+        capture_macos()
     }
     #[cfg(windows)]
     {
-        return capture_windows();
+        capture_windows()
     }
-    #[allow(unreachable_code)]
-    Ok(None)
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        Ok(None)
+    }
 }
 
 fn push_unique_no_proxy(environment: &mut ProxyEnvironment, host: String) {
@@ -77,6 +79,10 @@ fn run_command(
             }
             Ok(Some(_)) => return None,
             Ok(None) if Instant::now() < deadline => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "子进程退出需保留取消或超时检查，按既有固定间隔轮询"
+                )]
                 thread::sleep(Duration::from_millis(10));
             }
             Ok(None) | Err(_) => {
@@ -537,7 +543,7 @@ mod tests {
 
     #[test]
     fn windows_registry_tool_uses_absolute_systemroot_path_with_spaces() {
-        let root = std::env::temp_dir().join("EMP Windows Root");
+        let root = std::path::absolute("EMP Windows Root").unwrap();
         let tool = windows_registry_tool_path(Some(root.as_os_str())).expect("absolute root");
         assert!(tool.starts_with(&root));
         assert_eq!(

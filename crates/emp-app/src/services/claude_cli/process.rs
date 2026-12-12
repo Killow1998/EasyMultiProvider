@@ -1,7 +1,8 @@
 //! Bounded CLI execution, cancellation and ownership of the child process tree.
 use super::cancellation::Cancellation;
+use crate::process_tree::ProcessTree;
 use std::io::{Read, Write};
-use std::process::{Child, Command};
+use std::process::{Child, Command, ExitStatus};
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -81,17 +82,29 @@ fn run_with_timeout_policy(
 ) -> Result<Vec<u8>, &'static str> {
     let _permit = admission::acquire(cancelled, &mut cancellation_requested)?;
     thread::scope(|scope| {
-        let child = command.spawn().map_err(|_| "claude_cli_spawn_failed")?;
-        let mut tree = ChildTree::new(child)?;
+        #[cfg(windows)]
+        let creation_flags = windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
+            | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        ProcessTree::configure(
+            &mut command,
+            #[cfg(windows)]
+            creation_flags,
+        );
+        let mut child = command.spawn().map_err(|_| "claude_cli_spawn_failed")?;
+        let tree = ProcessTree::attach(&child).map_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+            "claude_cli_process_tree_unavailable"
+        })?;
+        let mut child = ControlChild { child, tree };
         let (stdout, stderr, stdin) = match (
-            tree.child.stdout.take(),
-            tree.child.stderr.take(),
-            tree.child.stdin.take(),
+            child.child.stdout.take(),
+            child.child.stderr.take(),
+            child.child.stdin.take(),
         ) {
             (Some(stdout), Some(stderr), Some(stdin)) => (stdout, stderr, stdin),
             _ => {
-                tree.stop();
-                let _ = tree.wait();
+                let _ = child.stop();
                 return Err("claude_cli_pipe_failed");
             }
         };
@@ -105,9 +118,9 @@ fn run_with_timeout_policy(
         let mut cancellation_reason = None;
         let deadline = Instant::now() + timeout;
         loop {
-            match tree.child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {}
+            match child.tree.has_exited(&mut child.child) {
+                Ok(true) => break,
+                Ok(false) => {}
                 Err(_) => {
                     cancelled.cancel();
                     break;
@@ -126,12 +139,17 @@ fn run_with_timeout_policy(
             if cancelled.is_cancelled() {
                 break;
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "子进程退出需保留取消或超时检查，按既有固定间隔轮询"
+            )]
             thread::sleep(CHILD_POLL);
         }
-        // Kill the entire process group/job before joining pipes. The CLI
-        // parent may already have exited while a descendant still holds one.
-        tree.stop();
-        let status = tree.wait().ok();
+        let status = if child.tree.is_stopped() {
+            None
+        } else {
+            child.stop().ok()
+        };
         let input_ok = input_task.join().unwrap_or(false);
         let stdout = stdout_task.join().unwrap_or_default();
         let stderr = stderr_task.join().unwrap_or_default();
@@ -158,6 +176,28 @@ fn run_with_timeout_policy(
         }
         Ok(stdout.bytes)
     })
+}
+
+struct ControlChild {
+    child: Child,
+    tree: ProcessTree,
+}
+
+impl ControlChild {
+    fn stop(&mut self) -> std::io::Result<ExitStatus> {
+        self.tree.request_graceful_stop();
+        #[cfg(windows)]
+        let _ = self.child.kill();
+        self.tree.wait(&mut self.child)
+    }
+}
+
+impl Drop for ControlChild {
+    fn drop(&mut self) {
+        if !self.tree.is_stopped() {
+            let _ = self.stop();
+        }
+    }
 }
 
 fn drain_pipe<'scope, R: Read + Send + 'scope>(
@@ -197,88 +237,6 @@ fn drain_pipe<'scope, R: Read + Send + 'scope>(
             budget_exhausted,
         }
     })
-}
-
-struct ChildTree {
-    child: Child,
-    stopped: bool,
-    #[cfg(windows)]
-    job: windows_sys::Win32::Foundation::HANDLE,
-}
-
-impl ChildTree {
-    #[allow(unused_mut)]
-    fn new(mut child: Child) -> Result<Self, &'static str> {
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::System::JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW,
-            };
-            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-            if job.is_null() || unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) } == 0
-            {
-                if !job.is_null() {
-                    unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("claude_cli_process_tree_unavailable");
-            }
-            Ok(Self {
-                child,
-                stopped: false,
-                job,
-            })
-        }
-        #[cfg(not(windows))]
-        {
-            Ok(Self {
-                child,
-                stopped: false,
-            })
-        }
-    }
-
-    fn stop(&mut self) {
-        if self.stopped {
-            return;
-        }
-        self.stopped = true;
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGTERM);
-        }
-        #[cfg(windows)]
-        if !self.job.is_null() {
-            unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job, 1) };
-        }
-        #[cfg(unix)]
-        {
-            thread::sleep(Duration::from_millis(100));
-            unsafe {
-                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-            }
-        }
-        let _ = self.child.kill();
-    }
-
-    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        self.child.wait()
-    }
-}
-
-impl Drop for ChildTree {
-    fn drop(&mut self) {
-        if !self.stopped {
-            self.stop();
-            let _ = self.child.wait();
-        }
-        #[cfg(windows)]
-        if !self.job.is_null() {
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.job) };
-        }
-    }
 }
 
 #[cfg(all(test, unix))]

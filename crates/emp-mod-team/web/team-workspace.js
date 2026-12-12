@@ -1,4 +1,5 @@
 registerUiCopy({
+  "modules.team_sign_in_required": ["此设备的团队登录已过期，请重新登录。", "Team sign-in on this device has expired. Sign in again."],
   "modules.team_sign_in_validity": ["此设备的团队登录有效期为 7 天，到期后需重新登录。", "Team sign-in on this device lasts 7 days. Sign in again when it expires."],
   "modules.sync_removed": ["{count} 个订阅已停止共享。", "{count} subscriptions are no longer shared."],
   "modules.sync_expired": ["{count} 个共享登录已过期，请联系订阅持有者更新。", "{count} shared logins have expired. Ask their owners to update them."],
@@ -157,7 +158,7 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
 
   function open(back) {
     stopPending();
-    if (!current.joined) return pendingAccount ? pending(back, pendingAccount) : join(back, current.sign_in_required);
+    if (!current.joined) return pendingAccount ? pending(back, pendingAccount) : join(back, current.sign_in_required || current.recovery_required);
     remember(current.base, current.identity?.workspace?.name);
     const member = scope();
     const workspace = current.identity.workspace.name;
@@ -246,7 +247,7 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
       current = result;
       if (!current.joined) {
         changed();
-        if (view.isConnected) join(back, current.sign_in_required);
+        if (view.isConnected) join(back, current.sign_in_required || current.recovery_required);
         return;
       }
       if (prior.role !== scope().role || prior.publish !== scope().publish || prior.sync !== scope().sync) {
@@ -255,7 +256,7 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
       }
     }).catch(error => {
       if (!view.isConnected) return;
-      if (error.payload?.error?.code === 'workspace_authentication_required') {
+      if (error.status === 401 || error.payload?.error?.code === 'workspace_authentication_required') {
         current = {joined:false,base:current.base,sign_in_required:true};
         changed();
         join(back, true);
@@ -710,7 +711,7 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
 
   async function sync(button) {
     const label = button.textContent;
-    const summary = $('team_home').querySelector('[data-team-sync-result]');
+    const summary = button.closest('#team_home').querySelector('[data-team-sync-result]');
     const show = (message, important, error = false) => {
       if (summary.isConnected) {
         summary.hidden = false;
@@ -730,7 +731,11 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
         if (result[field] > 0) details.push(tr('modules.' + key,{count:number(result[field])}));
       }
       show(details.join(' ') || tr('modules.synced_count.zero'),details.length > 0);
-      await onSync().catch(error => notice(failure(error), true));
+      try {
+        await onSync();
+      } catch (error) {
+        notice(failure(error), true);
+      }
     } catch (error) {
       const code = error.payload?.error?.code;
       const key = {workspace_timeout:'sync_connection',workspace_connection_failed:'sync_connection',
@@ -763,8 +768,8 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
     const models = [...row.models].sort((left, right) => (tokens(right) ?? 0) - (tokens(left) ?? 0));
     return `<dl class="team-model-usage">
       <dt class="team-model-head">${tr('modules.model')}</dt><dd class="team-model-head">Token</dd><dd class="team-model-head">${tr('modules.spend')}</dd>
-      ${models.map(model => `<dt title="${esc(model.model)}">${esc(model.model)}</dt><dd>${esc(number(tokens(model)))}</dd><dd>${compactSpend(model)}</dd>`).join('')}
-      <dt class="team-breakdown-total">${tr('modules.total')}</dt><dd class="team-breakdown-total">${esc(number(tokens(row)))}</dd><dd class="team-breakdown-total">${compactSpend(row)}</dd>
+      ${models.map(model => `<dt title="${esc(model.model)}">${esc(model.model)}</dt><dd>${esc(number(tokens(model)))}</dd><dd>${esc(money(spend(model)))}</dd>`).join('')}
+      <dt class="team-breakdown-total">${tr('modules.total')}</dt><dd class="team-breakdown-total">${esc(number(tokens(row)))}</dd><dd class="team-breakdown-total">${esc(money(spend(row)))}</dd>
     </dl>`;
   }
 
@@ -1195,5 +1200,5 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
     clearApprovals();
   }
 
-  return {open,refresh,stopInvite,watch,dispose,signInRequired:() => current.sign_in_required === true};
+  return {open,refresh,stopInvite,watch,dispose};
 }

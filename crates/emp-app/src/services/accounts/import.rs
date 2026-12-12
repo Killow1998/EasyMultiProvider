@@ -1,10 +1,11 @@
 use super::{
-    account_public_snapshot, forget_pending_rotation, native_auth_document, notify_quota_update,
-    quota_refresh_lock,
+    account_public_snapshot, native_auth_document, notify_quota_update, quota_refresh_lock,
 };
 use crate::app::ServerState;
+use crate::services::configuration::{CommittedChange, after_commit};
 use emp_state::{
-    FileTransaction, VaultStore, normalize_account, normalize_configuration, validate_auth_json,
+    FileTransaction, VaultStore, config::normalize_configuration_with_registry, normalize_account,
+    validate_auth_json,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -17,31 +18,61 @@ struct ResolvedImport {
     identity_only: bool,
 }
 
-fn resolve(state: &ServerState, body: &Value) -> Result<ResolvedImport, String> {
-    let mut metadata = body
-        .as_object()
-        .cloned()
-        .ok_or("account import body must be an object")?;
-    let auth = metadata
-        .remove("auth_json")
-        .ok_or("auth_json is required")?;
-    let auth = validate_auth_json(&auth).map_err(|error| error.to_string())?;
-    if let Some(id) = metadata.get("id") {
-        let account_id = id
-            .as_str()
-            .ok_or("account.id must be a safe single path segment")?
-            .to_owned();
-        return Ok(ResolvedImport {
-            metadata,
-            auth,
-            account_id,
-            identity_only: false,
-        });
+enum ImportTarget {
+    Explicit {
+        id: String,
+        metadata: serde_json::Map<String, Value>,
+    },
+    Identity(String),
+}
+
+pub(crate) struct AccountImport {
+    auth: Value,
+    target: ImportTarget,
+}
+
+impl AccountImport {
+    pub(crate) fn parse(body: &Value) -> Result<Self, String> {
+        let mut metadata = body
+            .as_object()
+            .cloned()
+            .ok_or("account import body must be an object")?;
+        let auth = metadata
+            .remove("auth_json")
+            .ok_or("auth_json is required")?;
+        let auth = validate_auth_json(&auth).map_err(|error| error.to_string())?;
+        let target = if let Some(id) = metadata.remove("id") {
+            let id = id
+                .as_str()
+                .ok_or("account.id must be a safe single path segment")?
+                .to_owned();
+            ImportTarget::Explicit { id, metadata }
+        } else {
+            let name = metadata
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .ok_or("name is required")?;
+            ImportTarget::Identity(name.to_owned())
+        };
+        Ok(Self { auth, target })
     }
-    let name = body["name"]
-        .as_str()
-        .filter(|name| !name.trim().is_empty())
-        .ok_or("name is required")?;
+}
+
+fn resolve(state: &ServerState, input: AccountImport) -> Result<ResolvedImport, String> {
+    let AccountImport { auth, target } = input;
+    let name = match target {
+        ImportTarget::Explicit { id, metadata } => {
+            return Ok(ResolvedImport {
+                metadata,
+                auth,
+                account_id: id,
+                identity_only: false,
+            });
+        }
+        ImportTarget::Identity(name) => name,
+    };
     let config = state
         .backend
         .configuration
@@ -71,8 +102,8 @@ fn resolve(state: &ServerState, body: &Value) -> Result<ResolvedImport, String> 
         resolved["id"] = Value::String(id.clone());
         resolved["prefix"] = Value::String(id);
     }
-    resolved["name"] = Value::String(name.trim().to_owned());
-    if native_auth_document(&state.backend.accounts.native_auth_path)
+    resolved["name"] = Value::String(name);
+    if native_auth_document(&state.backend.codex.auth_path)
         .is_some_and(|native| emp_state::same_account_auth(&native, &auth))
     {
         resolved["hidden_models"] = config["native_hidden_models"].clone();
@@ -116,20 +147,28 @@ pub(crate) fn import_account_state(
     state: &ServerState,
     body: &Value,
 ) -> Result<Value, String> {
-    import_credentials(request_id, state, body, None)
+    import_parsed_account(request_id, state, AccountImport::parse(body))
 }
 
 pub(crate) fn import_emp_login_account_state(
     state: &ServerState,
     body: &Value,
 ) -> Result<Value, String> {
-    import_credentials(None, state, body, Some("emp_login"))
+    import_credentials(None, state, AccountImport::parse(body), Some("emp_login"))
+}
+
+pub(crate) fn import_parsed_account(
+    request_id: Option<&str>,
+    state: &ServerState,
+    input: Result<AccountImport, String>,
+) -> Result<Value, String> {
+    import_credentials(request_id, state, input, None)
 }
 
 fn import_credentials(
     request_id: Option<&str>,
     state: &ServerState,
-    body: &Value,
+    input: Result<AccountImport, String>,
     credential_source: Option<&str>,
 ) -> Result<Value, String> {
     crate::services::observation::operation::observe(
@@ -142,9 +181,8 @@ fn import_credentials(
                 auth,
                 account_id,
                 identity_only,
-            } = resolve(state, body)?;
+            } = resolve(state, input?)?;
             let account_id = account_id.as_str();
-            // Serialize credential writes with quota refresh and token rotation.
             receipt.subject(account_id);
             let refresh_lock = quota_refresh_lock(state, account_id)
                 .ok_or_else(|| "internal server error".to_owned())?;
@@ -226,8 +264,11 @@ fn import_credentials(
             accounts.push(account);
             let mut updated = config.clone();
             updated["accounts"] = Value::Array(accounts);
-            let mut updated =
-                normalize_configuration(Some(&updated)).map_err(|error| error.to_string())?;
+            let mut updated = normalize_configuration_with_registry(
+                Some(&updated),
+                state.backend.configuration.official_models,
+            )
+            .map_err(|error| error.to_string())?;
             emp_state::config::preserve_service_route_names(&config, &mut updated);
             emp_state::config::validate_service_names(&config, &updated).map_err(str::to_owned)?;
             if config["accounts"]
@@ -236,7 +277,6 @@ fn import_credentials(
                 .flatten()
                 .any(|account| account["id"] == account_id)
             {
-                // Attribute legacy usage before replacing its credentials.
                 receipt
                     .step("settle_history", || {
                         crate::services::quota::settle_legacy_quota_history(
@@ -275,12 +315,12 @@ fn import_credentials(
                     .map_err(|error| error.to_string())
             })?;
             receipt.check("account_and_configuration_committed", Some(true));
-            forget_pending_rotation(state, &auth_path);
+            state.backend.accounts.forget_pending_rotation(&auth_path);
             if let Ok(mut cancellations) = state.backend.accounts.quota_refresh_cancellations.lock()
             {
                 cancellations.insert(account_id.to_owned(), Arc::new(AtomicBool::new(false)));
             }
-            state.catalog_refresh.account_changed(account_id);
+            let _ = after_commit(state, CommittedChange::AccountSource(account_id));
             drop(config);
             notify_quota_update(state, account_id, None);
             receipt.step("read_account_result", || {

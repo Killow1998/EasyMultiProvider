@@ -25,7 +25,7 @@ pub fn handle(command: Command) -> Result<Value, &'static str> {
     }
 }
 
-fn binding_plan(request: Request) -> Result<BindingPlan, &'static str> {
+pub fn binding_plan(request: Request) -> Result<BindingPlan, &'static str> {
     let mut owners = BTreeSet::new();
     let eligible = request.candidates.iter().filter(|candidate| {
         let excluded = candidate.cooling_down

@@ -1,5 +1,7 @@
 use super::*;
+use emp_test_support::{Deadline, Observation, test_timeout};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::Instant;
 
 const ORIGINAL: &str = "# user settings\nopenai_base_url = \"https://native.example/v1\"\n[features]\nunified_exec = true\n";
@@ -15,7 +17,7 @@ fn assert_original(actual: &str) {
 }
 
 fn fixture() -> (tempfile::TempDir, ServerHandle) {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let codex = root.join("codex");
     std::fs::create_dir(&codex).unwrap();
@@ -51,25 +53,155 @@ fn fixture() -> (tempfile::TempDir, ServerHandle) {
 fn exit_restores_before_active_requests_and_websockets_release() {
     let (_directory, server) = fixture();
     let state = Arc::clone(&server.state);
-    let request = state.connection_admission.acquire_request().unwrap();
-    let websocket = state.connection_admission.acquire_websocket().unwrap();
+    let request = state.lifecycle.admission.acquire_request().unwrap();
+    let websocket = state.lifecycle.admission.acquire_websocket().unwrap();
     let start = Instant::now();
     let shutdown = std::thread::spawn(move || server.shutdown());
     while state.backend.integration.manager.status().unwrap().state != "restored" {
         assert!(start.elapsed() < Duration::from_secs(2));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "集成恢复状态通过快照观察，以固定间隔轮询"
+        )]
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_original(
         &std::fs::read_to_string(state.backend.integration.manager.config_path()).unwrap(),
     );
-    assert!(state.connection_admission.acquire_request().is_none());
-    assert!(state.connection_admission.acquire_websocket().is_none());
+    assert!(state.lifecycle.admission.acquire_request().is_none());
+    assert!(state.lifecycle.admission.acquire_websocket().is_none());
     assert!(
         !shutdown.is_finished(),
         "exit waits for admitted handlers after restoring"
     );
     drop((request, websocket));
     shutdown.join().unwrap().unwrap();
+}
+
+fn hold_journal_event(
+    state: &ServerState,
+    event: &'static str,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, writing) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    state
+        .backend
+        .diagnostics
+        .journal
+        .gate_next_event(event, move || {
+            let _ = entered.send(());
+            let _ = release.recv();
+        });
+    (writing, resume)
+}
+
+#[test]
+fn final_journal_flush_waits_for_the_exit_restore_receipt() {
+    let (directory, server) = fixture();
+    let state = Arc::clone(&server.state);
+    let callback_state = Arc::clone(&state);
+    let root = directory.path().to_owned();
+    let callback = Observation::spawn(move |probe| {
+        let result = prepare_exit(&callback_state, false);
+        probe.observe(|_| result.is_ok());
+        probe.observe(|_| {
+            confirm_session_exit_restore(&callback_state, result);
+            crate::tests::live_journal(&root).iter().any(|record| {
+                record["event"] == "session_exit_restore" && record["fields"]["success"] == true
+            })
+        });
+    });
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+    assert!(
+        callback
+            .begin(deadline, "exit callback restored configuration")
+            .wait()
+            .unwrap()
+    );
+    assert_original(
+        &std::fs::read_to_string(state.backend.integration.manager.config_path()).unwrap(),
+    );
+
+    server
+        .shutdown_with_handoff(false, || {
+            let before = crate::tests::flushed_journal(directory.path(), &state);
+            assert!(
+                before
+                    .iter()
+                    .any(|record| record["event"] == "shutdown_start")
+            );
+            assert!(!before.iter().any(|record| {
+                record["event"] == "session_exit_restore" || record["event"] == "shutdown_complete"
+            }));
+            let (writing, resume) = hold_journal_event(&state, "session_exit_restore");
+            let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+            let returned = callback.begin(deadline, "exit callback confirmed its receipt");
+            writing.recv_timeout(deadline.remaining()).unwrap();
+            assert!(state.backend.diagnostics.journal.flush_pending_for_test());
+            assert!(
+                !crate::tests::live_journal(directory.path())
+                    .iter()
+                    .any(|record| record["event"] == "session_exit_restore")
+            );
+            resume.send(()).unwrap();
+            assert!(returned.wait().unwrap());
+            drop(callback);
+        })
+        .unwrap();
+
+    let records = crate::tests::live_journal(directory.path());
+    let receipts: Vec<_> = records
+        .iter()
+        .filter(|record| {
+            record["event"] == "session_exit_restore" || record["event"] == "shutdown_complete"
+        })
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0]["event"], "session_exit_restore");
+    assert_eq!(receipts[0]["fields"]["success"], true);
+    assert_eq!(receipts[1]["event"], "shutdown_complete");
+    assert!(receipts[0]["sequence"].as_u64().unwrap() < receipts[1]["sequence"].as_u64().unwrap());
+}
+
+#[test]
+fn recovery_is_rejected_until_final_journal_confirmation() {
+    let (directory, server) = fixture();
+    let state = Arc::clone(&server.state);
+    let config = &state.backend.configuration.config_path;
+    let run_recovery =
+        || crate::startup_recovery::run(config, &AppError::CredentialKeyMissing, false, false);
+    let shutdown = Observation::spawn(move |probe| {
+        probe.observe(|_| server.shutdown());
+    });
+    let (writing, resume) = hold_journal_event(&state, "shutdown_complete");
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+    let result = shutdown.begin(deadline, "finish shutdown");
+    writing.recv_timeout(deadline.remaining()).unwrap();
+    crate::server::RECOVERY_ACCEPT_FAILURE.set(Some(std::io::ErrorKind::PermissionDenied));
+    assert!(matches!(run_recovery(), Err(AppError::ServiceOwned)));
+    state
+        .backend
+        .diagnostics
+        .journal
+        .event("info", "late_exit_event", &serde_json::Value::Null);
+    resume.send(()).unwrap();
+    result.wait().unwrap().unwrap();
+    assert!(
+        crate::tests::live_journal(directory.path())
+            .iter()
+            .any(|record| record["event"] == "shutdown_complete")
+    );
+    assert!(
+        !crate::tests::flushed_journal(directory.path(), &state)
+            .iter()
+            .any(|record| record["event"] == "late_exit_event")
+    );
+    let recovery = run_recovery();
+    crate::server::RECOVERY_ACCEPT_FAILURE.set(None);
+    assert!(matches!(
+        recovery,
+        Err(AppError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+    ));
 }
 
 #[test]
@@ -84,7 +216,7 @@ fn exit_unwind_restores_before_the_process_finishes() {
     assert_original(
         &std::fs::read_to_string(state.backend.integration.manager.config_path()).unwrap(),
     );
-    assert!(state.shutdown.load(Ordering::Acquire));
+    assert!(state.lifecycle.shutdown.load(Ordering::Acquire));
     server.shutdown().unwrap();
 }
 
@@ -187,11 +319,12 @@ fn exit_serializes_an_admitted_enable_and_rejects_later_activation() {
         .store(false, Ordering::Release);
     let exit_state = Arc::clone(&state);
     let exit = std::thread::spawn(move || prepare_exit(&exit_state, false));
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while !state.shutdown.load(Ordering::Acquire) {
-        assert!(Instant::now() < deadline);
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(1)));
+    while !state.lifecycle.shutdown.load(Ordering::Acquire) {
+        assert!(!deadline.is_expired());
         std::thread::yield_now();
     }
+    deadline.accept((), "exit closed admission").unwrap();
     // Finish an enable that owned the operation lock before the exit event.
     state
         .backend

@@ -1,5 +1,4 @@
-// Route preferences share one dialog; changes apply only after Save succeeds.
-function createRoutingSettings({api, getState, cloneState, persistState, openModal, closeModal, $, esc, tr}) {
+function createRoutingSettings({api, getState, draftFor, openModal, closeModal, $, esc, tr}) {
   const memoryStages = [
     {field:'memory_extraction_model', effort:'memory_extraction_effort', defaultEffort:'low', id:'routing_memory_extraction_model', kind:'memory_extraction', defaultKey:'extract_model', label:'models.memory_extraction_model', help:'models.memory_extraction_help'},
     {field:'memory_model', effort:'memory_consolidation_effort', defaultEffort:'medium', id:'routing_memory_model', kind:'memory_consolidation', defaultKey:'consolidation_model', label:'models.memory_model', help:'models.memory_routing_help'},
@@ -32,10 +31,10 @@ function createRoutingSettings({api, getState, cloneState, persistState, openMod
   const creditModels = ['gpt-image-2.6-flare', 'gpt-image-2.6-sunburst'];
   const creditEndpoint = 'https://api.openai.com/v1';
   const isCreditService = provider => provider?.enabled !== false && provider?.auth_mode === 'api_key' && provider.base_url === creditEndpoint;
-  function connectCredit(back) {
-    const current = getState().image_routing?.credit;
-    const provider = getState().providers.find(item => item.id === current?.provider && isCreditService(item) && /^openai-image-credit(?:-\d+)?$/.test(item.id));
-    const reopen = () => connectCredit(back);
+  function connectCredit(back, done) {
+    const reopen = () => connectCredit(back, done);
+    const config = draftFor(reopen), current = config.snapshot.image_routing?.credit;
+    const provider = config.snapshot.providers.find(item => item.id === current?.provider && isCreditService(item) && /^openai-image-credit(?:-\d+)?$/.test(item.id));
     openModal(tr('models.credit_service'), `<div class="settings-list" id="credit_connect_form">
       <div class="form-links"><a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener">${tr('models.credit_create_key')}</a>
       <button type="button" class="secondary" id="credit_copy_prompt">${tr('models.credit_copy_prompt')}</button></div>
@@ -45,7 +44,7 @@ function createRoutingSettings({api, getState, cloneState, persistState, openMod
       <details><summary>${tr('models.credit_advanced')}</summary><div class="setting-row routing-mode"><label for="credit_connect_percent">${tr('models.credit_percent')}</label><input type="number" id="credit_connect_percent" min="1" max="100" value="${current?.percent ?? 95}" required></div>
       <label><input type="checkbox" id="credit_connect_monthly" ${current?.renew_monthly ? 'checked' : ''}> ${tr('models.credit_monthly')}</label></details>
     </div>`, tr('save_display'), async () => {
-      const form = $('credit_connect_form'), candidate = cloneState();
+      const form = $('credit_connect_form'), candidate = config.copy();
       const now = Math.floor(Date.now()/1000), expiry = new Date($('credit_connect_expiry').value).getTime()/1000;
       const start = current && current.expires_at > now ? current.cycle_started_at : now;
       const key = $('credit_key').value.trim();
@@ -65,8 +64,8 @@ function createRoutingSettings({api, getState, cloneState, persistState, openMod
       candidate.image_routing = {mode:'credit',account_id:'',credit:{provider:id,model:current?.model || creditModels[0],
         cycle_started_at:start,expires_at:expiry,budget_cents:Math.round($('credit_connect_budget').valueAsNumber*100),
         percent:$('credit_connect_percent').valueAsNumber,renew_monthly:$('credit_connect_monthly').checked}};
-      await persistState(tr('models.settings_saved'), candidate);
-      if (form.isConnected) open({back});
+      await config.save(tr('models.settings_saved'), candidate);
+      if (form.isConnected) done ? done(id) : open({back});
     }, null, {back,reopen});
     $('credit_copy_prompt').onclick = async event => {
       const button = event.currentTarget;
@@ -78,8 +77,9 @@ function createRoutingSettings({api, getState, cloneState, persistState, openMod
       }
     };
   }
-  function open({back} = {}, draft) {
-    const state = getState(), eligible = accounts(state);
+  function open({back} = {}, draft, source) {
+    const config = draftFor(() => open({back}), source), state = config.snapshot;
+    const eligible = accounts(state);
     draft ||= {review:state.auto_review_fallback !== false, mode:state.image_routing?.mode || 'follow', account:state.image_routing?.account_id || '', credit:state.image_routing?.credit || {}, memory_model:state.memory_model || '', memory_extraction_model:state.memory_extraction_model ?? state.memory_model ?? '', memory_extraction_effort:state.memory_extraction_effort || '', memory_consolidation_effort:state.memory_consolidation_effort || ''};
     const selected = draft.account || eligible[0]?.id || '';
     const options = eligible.map(account => `<option value="${esc(account.id)}" ${account.id === selected ? 'selected' : ''}>${esc(account.name || account.id)}</option>`).join('');
@@ -119,7 +119,7 @@ function createRoutingSettings({api, getState, cloneState, persistState, openMod
       </div>
       ${memoryRows}
     </div>`, tr("save_display"), async () => {
-      const candidate = cloneState(), form = $('routing_image_mode').closest('.routing-settings'), controls = [...form.querySelectorAll('input,select,button')];
+      const candidate = config.copy(), form = $('routing_image_mode').closest('.routing-settings'), controls = [...form.querySelectorAll('input,select,button')];
       candidate.auto_review_fallback = $('routing_review').getAttribute('aria-checked') === 'true';
       const mode = $('routing_image_mode').value, account = $('routing_image_account').value;
       if (mode === 'account' && !accounts(getState()).some(item => item.id === account)) throw new Error(tr("models.choose_an_available_subscription_account"));
@@ -141,10 +141,10 @@ function createRoutingSettings({api, getState, cloneState, persistState, openMod
       const effortChanged = memoryStages.some(stage => candidate[stage.effort] !== (getState()[stage.effort] ?? ''));
       controls.forEach(control => control.disabled = true);
       try {
-        await persistState(tr(memoryChanged ? 'models.memory_routing_saved' : effortChanged ? 'models.memory_effort_saved' : 'models.routing_settings_saved'), candidate);
+        await config.save(tr(memoryChanged ? 'models.memory_routing_saved' : effortChanged ? 'models.memory_effort_saved' : 'models.routing_settings_saved'), candidate);
         if (form.isConnected) (back || closeModal)();
       } finally { controls.forEach(control => control.disabled = false); }
-    }, null, {back, reopen:() => open({back}, read())});
+    }, null, {back, reopen:() => open({back}, read(), state)});
     function readCredit() {
       return {provider:$('credit_provider').value, model:$('credit_model').value,
         budget_cents:Math.round($('credit_budget').valueAsNumber * 100), percent:$('credit_percent').valueAsNumber,

@@ -1,0 +1,19 @@
+[package]
+name = "emp-mod-aggregate-api3"
+version = "0.1.2"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "empmod-aggregate-api3"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+emp-mod-aggregate = { path = "../emp-mod-aggregate" }
+emp-modules = { path = "../emp-modules" }
+serde.workspace = true
+serde_json.workspace = true

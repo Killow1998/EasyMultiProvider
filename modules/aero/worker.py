@@ -6,10 +6,10 @@ import threading
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from gateway import create_server
+from gateway import configure_worker_diagnostics, create_server
 from settings import ROOT, normalize_config
 
-VERSION = "0.10.0-beta"
+VERSION = "0.10.16-beta"
 
 
 def panel():
@@ -101,6 +101,7 @@ def write(value):
 
 
 def main():
+    configure_worker_diagnostics()
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
     write(

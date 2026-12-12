@@ -3,23 +3,31 @@ use super::*;
 pub(super) struct ImageUpstream {
     pub(super) address: SocketAddr,
     pub(super) observed: mpsc::Receiver<ObservedNativeRequest>,
+    observation: Observation<bool>,
     stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl ImageUpstream {
     pub(super) fn start(status: u16) -> Self {
+        Self::with_websocket(status, true)
+    }
+
+    pub(super) fn with_websocket(status: u16, websocket: bool) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let (sender, observed) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
-        let worker = thread::spawn(move || {
+        let observation = Observation::spawn(move |probe| {
             while !stopped.load(Ordering::Acquire) {
                 let (mut socket, _) = match listener.accept() {
                     Ok(socket) => socket,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                        )]
                         thread::sleep(Duration::from_millis(5));
                         continue;
                     }
@@ -28,15 +36,16 @@ impl ImageUpstream {
                 // Exercise inherited nonblocking mode before the fixture's blocking reads.
                 socket.set_nonblocking(true).unwrap();
                 socket.set_nonblocking(false).unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
                 let raw = read_request_head(&mut socket).unwrap();
                 let head = parse_request(&raw.head).unwrap();
                 if head
                     .header("upgrade")
                     .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
                 {
+                    if !websocket {
+                        socket.write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        continue;
+                    }
                     let headers = head
                         .headers
                         .lines()
@@ -49,9 +58,13 @@ impl ImageUpstream {
                     let accept = websocket_accept(&headers["sec-websocket-key"]).unwrap();
                     write!(socket,"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
                     socket.flush().unwrap();
-                    let mut websocket = WebSocketConnection::new(&mut socket);
-                    let body: Value =
-                        serde_json::from_str(&websocket.receive_text().unwrap().unwrap()).unwrap();
+                    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+                    let mut input = deadline.io(&socket);
+                    let mut websocket = WebSocketConnection::new(&mut input);
+                    let text = receive_upstream_websocket_text(&mut websocket, &deadline)
+                        .unwrap()
+                        .unwrap();
+                    let body = serde_json::from_str(&text).unwrap();
                     sender
                         .send(ObservedNativeRequest {
                             path: head.target.to_owned(),
@@ -63,24 +76,17 @@ impl ImageUpstream {
                     websocket.send_json(&json!({"type":"response.completed","response":{"id":"response_fixture","object":"response","status":"completed","model":"upstream","output":[]}})).unwrap();
                     continue;
                 }
-                let request = finish_native_request(&mut socket, raw);
+                let request = finish_native_request(&socket, raw);
                 let image = request.path.contains("/images/");
                 let streaming = request.body["stream"] == true;
                 sender.send(request).unwrap();
                 if image && status == 499 {
-                    let mut byte = [0];
-                    assert_eq!(
-                        socket.read(&mut byte).unwrap(),
-                        0,
-                        "gateway must disconnect the image upstream"
-                    );
-                    sender
-                        .send(ObservedNativeRequest {
-                            path: "/cancelled".into(),
-                            headers: BTreeMap::new(),
-                            body: Value::Null,
-                        })
-                        .unwrap();
+                    probe.observe(|deadline| {
+                        deadline
+                            .io(&socket)
+                            .read(&mut [0])
+                            .is_ok_and(|count| count == 0)
+                    });
                     continue;
                 }
                 let status = if image { status } else { 200 };
@@ -111,8 +117,8 @@ impl ImageUpstream {
         Self {
             address,
             observed,
+            observation,
             stop,
-            worker: Some(worker),
         }
     }
 
@@ -122,19 +128,41 @@ impl ImageUpstream {
     pub(super) fn next(&self) -> ObservedNativeRequest {
         self.observed.recv_timeout(Duration::from_secs(5)).unwrap()
     }
+
+    pub(super) fn observe_cancellation(
+        &self,
+        deadline: Deadline,
+    ) -> emp_test_support::ObservationResult<bool> {
+        self.observation
+            .begin(deadline, "image upstream cancellation")
+    }
 }
 
 impl Drop for ImageUpstream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            worker.join().unwrap();
-        }
     }
 }
 
 pub(super) fn image_server(base_url: &str) -> (TempDir, ServerHandle) {
-    let directory = tempfile::tempdir().unwrap();
+    image_server_with(base_url, "missing-test-codex", |_, _| {})
+}
+
+pub(super) fn image_server_with(
+    base_url: &str,
+    binary: &str,
+    configure: impl FnOnce(&Path, &mut Value),
+) -> (TempDir, ServerHandle) {
+    image_server_with_client(base_url, binary, None, configure)
+}
+
+pub(super) fn image_server_with_client(
+    base_url: &str,
+    binary: &str,
+    client: Option<emp_transport::HttpClient>,
+    configure: impl FnOnce(&Path, &mut Value),
+) -> (TempDir, ServerHandle) {
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = crate::tests::credential_root(&directory);
     let config_path = root.join("config.json");
     let home = root.join("codex");
@@ -155,6 +183,7 @@ pub(super) fn image_server(base_url: &str) -> (TempDir, ServerHandle) {
         "providers":[],"models":[],"accounts":[
         {"id":"selected","name":"Selected","prefix":"selected","enabled":true},
         {"id":"other","name":"Other","prefix":"other","enabled":true}]});
+    configure(&root, &mut config);
     for index in 0..config["accounts"].as_array().unwrap().len() {
         let id = config["accounts"][index]["id"].as_str().unwrap();
         let path = emp_state::account_auth_path(&config, id, &config_path).unwrap();
@@ -162,13 +191,19 @@ pub(super) fn image_server(base_url: &str) -> (TempDir, ServerHandle) {
         config["accounts"][index]["auth_file"] = json!(path);
     }
     std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let server = ServerHandle::start_with_config_options(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        0,
-        &config_path,
-        "missing-test-codex",
-        home.join("auth.json"),
-    )
+    let host = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let auth = home.join("auth.json");
+    let server = match client {
+        Some(client) => ServerHandle::start_with_config_options_and_http_client(
+            host,
+            0,
+            &config_path,
+            binary,
+            auth,
+            client,
+        ),
+        None => ServerHandle::start_with_config_options(host, 0, &config_path, binary, auth),
+    }
     .unwrap();
     for account in config["accounts"].as_array().unwrap() {
         let id = account["id"].as_str().unwrap();
@@ -179,8 +214,21 @@ pub(super) fn image_server(base_url: &str) -> (TempDir, ServerHandle) {
 }
 
 pub(super) fn select_turn(server: &ServerHandle, model: &str, turn: &str, websocket: bool) {
-    let body = json!({"model":model,"input":[], "client_metadata":{
+    select_turn_with_tier(server, model, turn, websocket, None);
+}
+
+pub(super) fn select_turn_with_tier(
+    server: &ServerHandle,
+    model: &str,
+    turn: &str,
+    websocket: bool,
+    tier: Option<&str>,
+) {
+    let mut body = json!({"model":model,"input":[], "client_metadata":{
         "x-codex-turn-metadata":json!({"turn_id":turn}).to_string()}});
+    if let Some(tier) = tier {
+        body["service_tier"] = json!(tier);
+    }
     if !websocket {
         let response = post(
             server,
@@ -191,19 +239,7 @@ pub(super) fn select_turn(server: &ServerHandle, model: &str, turn: &str, websoc
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         return;
     }
-    let mut socket = TcpStream::connect(server.local_addr()).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    write!(socket,"GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{}\r\n\r\n",server.local_addr().port(),session_header(server)).unwrap();
-    let mut handshake = Vec::new();
-    while !handshake.ends_with(b"\r\n\r\n") {
-        let mut byte = [0];
-        socket.read_exact(&mut byte).unwrap();
-        handshake.push(byte[0]);
-    }
-    assert!(handshake.starts_with(b"HTTP/1.1 101"));
-    let mut body = body;
+    let mut socket = image_socket(server);
     body["type"] = json!("response.create");
     send_masked_websocket_text(&mut socket, &body);
     loop {
@@ -213,4 +249,18 @@ pub(super) fn select_turn(server: &ServerHandle, model: &str, turn: &str, websoc
             break;
         }
     }
+}
+
+pub(super) fn image_socket(server: &ServerHandle) -> emp_test_support::DeadlineIo<TcpStream> {
+    let mut socket = Deadline::after(test_timeout(Duration::from_secs(5)))
+        .io(TcpStream::connect(server.local_addr()).unwrap());
+    write!(socket,"GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{}\r\n\r\n",server.local_addr().port(),session_header(server)).unwrap();
+    let mut handshake = Vec::new();
+    while !handshake.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        socket.read_exact(&mut byte).unwrap();
+        handshake.push(byte[0]);
+    }
+    assert!(handshake.starts_with(b"HTTP/1.1 101"));
+    socket
 }

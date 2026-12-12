@@ -1,9 +1,11 @@
 //! Credential-free model and family controls for the management UI.
-use crate::merged_catalog::{build_catalog, family_identity, strip_context_prefix, usable_context};
+use crate::merged_catalog::{
+    build_catalog_with_registry, family_identity, strip_context_prefix, usable_context,
+};
+use emp_state::official_registry::RegistrySource;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Shadow uses the production aggregation over resolved, credential-free source metadata.
 pub fn aggregate_views(config: &Value, source: &Value) -> Value {
     let mut models = array(source, "models")
         .iter()
@@ -41,8 +43,10 @@ pub fn model_views(
     account_catalogs: &BTreeMap<String, Value>,
     duplicates: &BTreeMap<String, String>,
     native_is_local_key: bool,
+    registry: RegistrySource,
 ) -> Value {
-    let mut catalog = build_catalog(config, native, account_catalogs, duplicates);
+    let mut catalog =
+        build_catalog_with_registry(config, native, account_catalogs, duplicates, registry);
     if native_is_local_key {
         crate::merged_catalog::hide_native_models(&mut catalog, native);
     }
@@ -50,7 +54,13 @@ pub fn model_views(
     baseline_config["catalog_presentations"] = json!({});
     baseline_config["catalog_family_presentations"] = json!({});
     baseline_config["ultra_reasoning_efforts"] = json!({});
-    let baseline = build_catalog(&baseline_config, native, account_catalogs, duplicates);
+    let baseline = build_catalog_with_registry(
+        &baseline_config,
+        native,
+        account_catalogs,
+        duplicates,
+        registry,
+    );
     let models = catalog_models(config, native, &catalog, &baseline);
     let families = catalog_families(config, &models);
     json!({
@@ -59,12 +69,87 @@ pub fn model_views(
     })
 }
 
-/// Subscription edit controls use the owner's unmodified catalog limits, not
-/// context overrides or display visibility from EMP configuration.
+/// API2 management keeps listing provider and account rows Team made
+/// unavailable (runtime access checks deny them). `full` is rendered from every
+/// configured source in `config`; rows, routes and families already in
+/// `public` keep the visible render, and only families gaining a restored row
+/// are rebuilt from their final members. Visible family records keep their
+/// order; a family ID may carry several (Aero appends its own). A rebuilt
+/// family replaces its first record, takes each route from any of them, and
+/// families with no visible record follow in `full` order.
+pub fn keep_listed_sources(config: &Value, full: &Value, public: &mut Value) {
+    let source = |row: &Value| matches!(text(row, "source_type"), "provider" | "account");
+    let shown = array(public, "catalog_models");
+    let restored: BTreeSet<String> = array(full, "catalog_models")
+        .iter()
+        .filter(|row| source(row) && !shown.iter().any(|view| view["id"] == row["id"]))
+        .map(|row| family_id(row).to_owned())
+        .collect();
+    let models = merge_rows(array(full, "catalog_models"), shown, source);
+    let shown_families = array(public, "catalog_families");
+    let rebuild = |id: &str, fallback: &Value| {
+        let members: Vec<Value> = models
+            .iter()
+            .filter(|row| family_id(row) == id)
+            .cloned()
+            .collect();
+        let mut rebuilt = catalog_families(config, &members)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| fallback.clone());
+        for route in rebuilt["routes"].as_array_mut().into_iter().flatten() {
+            let shown = shown_families
+                .iter()
+                .filter(|record| text(record, "id") == id)
+                .flat_map(|record| array(record, "routes"))
+                .find(|old| old["id"] == route["id"] && old["source_type"] == route["source_type"]);
+            if let Some(shown) = shown {
+                *route = shown.clone();
+            }
+        }
+        rebuilt
+    };
+    let mut families = Vec::new();
+    let mut rebuilt = BTreeSet::new();
+    for record in shown_families {
+        let id = text(record, "id");
+        if !restored.contains(id) {
+            families.push(record.clone());
+        } else if rebuilt.insert(id) {
+            families.push(rebuild(id, record));
+        }
+    }
+    for family in array(full, "catalog_families") {
+        let id = text(family, "id");
+        if restored.contains(id) && rebuilt.insert(id) {
+            families.push(rebuild(id, family));
+        }
+    }
+    public["catalog_models"] = json!(models);
+    public["catalog_families"] = json!(families);
+}
+
+/// Rows in `full` order: the shown row when present, else `full`'s when kept;
+/// shown rows absent from `full` follow.
+fn merge_rows(full: &[Value], shown: &[Value], keep: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let find = |rows: &[Value], id: &Value| rows.iter().find(|row| row["id"] == *id).cloned();
+    let mut rows: Vec<Value> = full
+        .iter()
+        .filter_map(|row| find(shown, &row["id"]).or_else(|| keep(row).then(|| row.clone())))
+        .collect();
+    rows.extend(
+        shown
+            .iter()
+            .filter(|row| find(full, &row["id"]).is_none())
+            .cloned(),
+    );
+    rows
+}
+
+/// Subscription edit controls use the owner's catalog limits without EMP overrides or visibility.
 pub fn subscription_model_options(catalog: &Value, include_retained: bool) -> Vec<Value> {
     array(catalog, "models").iter().filter(|model| {
-        model.is_object() && !text(model, "slug").trim().is_empty()
-            && visible(model) && model.get("supported_in_api") != Some(&Value::Bool(false))
+        api_visible(model) && !text(model, "slug").trim().is_empty()
             && (include_retained || model["_emp_catalog_retained"] != true)
     }).map(|model| {
         let percentage = model.get("effective_context_window_percent")
@@ -88,7 +173,7 @@ pub fn subscription_model_options(catalog: &Value, include_retained: bool) -> Ve
 
 fn catalog_models(config: &Value, native: &Value, catalog: &Value, baseline: &Value) -> Vec<Value> {
     array(catalog,"models").iter().filter(|model| {
-        model.is_object() && visible(model) && model.get("supported_in_api")!=Some(&Value::Bool(false))
+        api_visible(model)
             && !text(model,"slug").is_empty()
     }).map(|model| {
         let route = text(model,"slug");
@@ -121,6 +206,76 @@ fn catalog_models(config: &Value, native: &Value, catalog: &Value, baseline: &Va
     }).collect()
 }
 
+pub fn project_catalog(
+    config: &Value,
+    views: &mut Value,
+    catalog: &Value,
+    hidden: &BTreeSet<String>,
+    added: &[(String, Value)],
+) {
+    let visible_ids: BTreeSet<_> = array(catalog, "models")
+        .iter()
+        .filter(|model| api_visible(model))
+        .map(|model| text(model, "slug"))
+        .collect();
+    let models = views["catalog_models"].as_array_mut().expect("model views");
+    let mut affected = BTreeSet::new();
+    models.retain(|model| {
+        let id = text(model, "id");
+        let keep = visible_ids.contains(id) && !hidden.contains(id);
+        if !keep {
+            affected.insert(family_id(model).to_owned());
+        }
+        keep
+    });
+    let additions = json!({"models":added.iter().map(|(_, model)| model).collect::<Vec<_>>()});
+    models.extend(
+        catalog_models(&Value::Null, &additions, &additions, &additions)
+            .into_iter()
+            .zip(added)
+            .map(|(mut model, (owner, _))| {
+                model["source_type"] = json!("module");
+                model["source_id"] = json!(owner);
+                affected.insert(family_id(&model).to_owned());
+                model
+            }),
+    );
+    if affected.is_empty() {
+        return;
+    }
+    let changed = models
+        .iter()
+        .filter(|model| affected.contains(family_id(model)))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut rebuilt = catalog_families(config, &changed);
+    let families = views["catalog_families"]
+        .as_array_mut()
+        .expect("family views");
+    families.retain_mut(|family| {
+        let id = text(family, "id");
+        if !affected.contains(id) {
+            return true;
+        }
+        let Some(index) = rebuilt.iter().position(|new| new["id"] == id) else {
+            return false;
+        };
+        let mut replacement = rebuilt.remove(index);
+        for route in replacement["routes"].as_array_mut().expect("routes") {
+            if let Some(sources) = array(family, "routes")
+                .iter()
+                .find(|original| original["id"] == route["id"])
+                .and_then(|original| original.get("sources"))
+            {
+                route["sources"] = sources.clone();
+            }
+        }
+        *family = replacement;
+        true
+    });
+    families.extend(rebuilt);
+}
+
 fn reasoning_levels(model: &Value) -> Vec<&str> {
     array(model, "supported_reasoning_levels")
         .iter()
@@ -129,7 +284,6 @@ fn reasoning_levels(model: &Value) -> Vec<&str> {
         .collect()
 }
 
-// Match Codex's Ultra resolution: advertised override, max, then last concrete preset.
 fn ultra_default_effort(model: &Value) -> Option<&str> {
     let levels = array(model, "supported_reasoning_levels");
     if !levels.iter().any(|level| text(level, "effort") == "ultra") {
@@ -160,11 +314,7 @@ pub fn catalog_families(config: &Value, models: &[Value]) -> Vec<Value> {
     let mut groups = Vec::<Value>::new();
     for model in models {
         let aggregate = text(model, "source_type") == "aggregate";
-        let family = if aggregate {
-            text(model, "id")
-        } else {
-            nonempty(model, "family_id").unwrap_or(text(model, "id"))
-        };
+        let family = family_id(model);
         let sources = match text(model, "source_type") {
             "provider" => array(config, "providers"),
             "account" => array(config, "accounts"),
@@ -233,6 +383,14 @@ pub fn catalog_families(config: &Value, models: &[Value]) -> Vec<Value> {
     }
     groups
 }
+fn family_id(model: &Value) -> &str {
+    let id = text(model, "id");
+    if model["source_type"] == "aggregate" {
+        id
+    } else {
+        nonempty(model, "family_id").unwrap_or(id)
+    }
+}
 fn rank(source: &str) -> usize {
     match source {
         "native" => 0,
@@ -241,8 +399,10 @@ fn rank(source: &str) -> usize {
         _ => 9,
     }
 }
-fn visible(model: &Value) -> bool {
-    model.get("visibility").is_none_or(|value| value == "list")
+pub fn api_visible(model: &Value) -> bool {
+    model.is_object()
+        && model.get("visibility").is_none_or(|value| value == "list")
+        && model["supported_in_api"] != false
 }
 fn native_model<'a>(native: &'a Value, route: &str) -> &'a Value {
     array(native, "models")
@@ -274,5 +434,100 @@ fn truthy(value: &Value) -> bool {
         Value::Array(value) => !value.is_empty(),
         Value::Object(value) => !value.is_empty(),
         Value::Number(value) => value.as_f64() != Some(0.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listed_sources_keep_every_visible_record_of_unrestored_families_in_order() {
+        let config = json!({"providers":[],"accounts":[]});
+        let models = [
+            json!({"id":"spare/x","source_type":"provider","source_id":"spare","family_id":"x",
+            "context_window":1000,"default_display_name":"x"}),
+        ];
+        let normal = catalog_families(&config, &models);
+        let full = json!({"catalog_models":models, "catalog_families":normal});
+        let aero =
+            json!({"id":"x","routes":[{"id":"aero/x","source_type":"aero","sources":["spare/x"]}]});
+        let other = json!({"id":"y","routes":[{"id":"spare/y","source_type":"provider"}]});
+        let shown = [normal[0].clone(), other.clone(), aero.clone()];
+        let mut public = json!({"catalog_models":models, "catalog_families":shown});
+        keep_listed_sources(&config, &full, &mut public);
+        assert_eq!(public["catalog_families"], json!(shown));
+    }
+
+    #[test]
+    fn listed_sources_rebuild_only_their_families_from_final_members() {
+        let row = |id: &str, kind: &str, family: &str, window: u64| {
+            json!({"id":id,"source_type":kind,"source_id":kind,"family_id":family,"context_window":window,
+                "default_display_name":id,"supports_reasoning_summaries":true})
+        };
+        let config = json!({"providers":[],"accounts":[]});
+        let shared = row("shared/demo", "account", "demo", 128000);
+        let spare = row("spare/demo", "provider", "demo", 32000);
+        let private = row("local/demo", "account", "private", 64000);
+        let group = row("auto/demo", "aggregate", "auto/demo", 32000);
+        let full_models = [
+            shared.clone(),
+            spare.clone(),
+            row("local/demo", "provider", "demo", 1),
+            group,
+        ];
+        let full = json!({
+            "catalog_models":full_models,
+            "catalog_families":catalog_families(&config, &full_models),
+        });
+        let shown_models = [
+            spare.clone(),
+            private.clone(),
+            row("aero/pair", "aero", "aero/pair", 8000),
+            row("aero/demo", "aero", "demo", 8000),
+        ];
+        let aero = |family: &str, id: &str, sources: Value| json!({"id":family,"routes":[{"id":id,"source_id":family,"source_type":"aero","sources":sources}]});
+        let mut shown_families = catalog_families(&config, &shown_models[..2]);
+        shown_families.push(aero("aero/pair", "aero/pair", json!(["spare/demo"])));
+        shown_families.push(aero("demo", "aero/demo", json!(["shared/demo"])));
+        let mut public = json!({"catalog_models":shown_models, "catalog_families":shown_families});
+        keep_listed_sources(&config, &full, &mut public);
+        let ids = |rows: &Value| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&public["catalog_models"]),
+            [
+                json!("shared/demo"),
+                json!("spare/demo"),
+                json!("local/demo"),
+                json!("aero/pair"),
+                json!("aero/demo")
+            ]
+        );
+        assert_eq!(public["catalog_models"][2]["source_type"], "account");
+        assert_eq!(
+            ids(&public["catalog_families"]),
+            [json!("demo"), json!("private"), json!("aero/pair")]
+        );
+        let demo = &public["catalog_families"][0];
+        assert_eq!(
+            ids(&demo["routes"]),
+            [
+                json!("shared/demo"),
+                json!("spare/demo"),
+                json!("aero/demo")
+            ]
+        );
+        assert_eq!(demo["routes"][2]["sources"], json!(["shared/demo"]));
+        assert_eq!(demo["context_window"], 128000);
+        assert_eq!(
+            public["catalog_families"][2]["routes"][0]["sources"],
+            json!(["spare/demo"])
+        );
     }
 }

@@ -1,4 +1,3 @@
-//! Stateless Responses input, media, instructions and portable checkpoints.
 use super::{
     COMPACTION_PREFIX, COMPACTION_SUMMARY_PREFIX, PortableProjectionError, error, python_string,
 };
@@ -166,17 +165,17 @@ fn custom_arguments(value: Option<&Value>) -> Result<String, PortableProjectionE
 }
 
 pub(crate) fn decode_compaction(value: &str) -> Option<String> {
-    // Python translates the URL-safe alphabet before strict decoding, so mixed
-    // alphabets are valid too. It does not reject nonzero unused padding bits.
-    let encoded = value
+    let normalized_base64_alphabet = value
         .strip_prefix(COMPACTION_PREFIX)?
         .replace('-', "+")
         .replace('_', "/");
-    let engine = GeneralPurpose::new(
+    let trailing_bits_compatible_decoder = GeneralPurpose::new(
         &base64::alphabet::STANDARD,
         GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
     );
-    let decoded = engine.decode(encoded).ok()?;
+    let decoded = trailing_bits_compatible_decoder
+        .decode(normalized_base64_alphabet)
+        .ok()?;
     let summary = String::from_utf8(decoded).ok()?;
     (!summary.is_empty()).then_some(summary)
 }

@@ -1,6 +1,8 @@
 use super::*;
 use emp_transport::{HttpClient, HttpClientConfig, HttpClientPolicy, ProxyPolicy, TimeoutPolicy};
 
+mod routes;
+
 pub(super) struct CatalogUpstream {
     address: SocketAddr,
     requests: mpsc::Receiver<(String, BTreeMap<String, String>, Value)>,
@@ -79,14 +81,13 @@ impl CatalogUpstream {
                         stream
                             .set_nonblocking(false)
                             .expect("blocking accepted discovery stream");
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(5)))
-                            .expect("discovery request timeout");
-                        let Some(raw) = read_request_head(&mut stream) else {
+                        let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+                        let mut input = deadline.io(&stream);
+                        let Some(raw) = read_request_head_with(|buffer| input.read(buffer)) else {
                             continue;
                         };
                         let (path, headers, body) =
-                            receive_upstream_request_from_head(&mut stream, raw);
+                            receive_upstream_request_from_head(&mut input, raw);
                         sender
                             .send((path.clone(), headers, body))
                             .expect("record request");
@@ -98,12 +99,20 @@ impl CatalogUpstream {
                         }
                         write!(stream,"HTTP/1.1 {status} {}\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n",status_text(status),payload.len()).expect("head");
                         if let Some(delay) = delay {
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "按用例指定延迟模拟慢目录上游"
+                            )]
                             thread::sleep(delay);
                         }
                         let _ = stream.write_all(&payload);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2))
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                        )]
+                        thread::sleep(Duration::from_millis(2));
                     }
                     Err(error) => panic!("discovery accept: {error}"),
                 }
@@ -150,12 +159,15 @@ impl Drop for CatalogUpstream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
-            worker.join().expect("join discovery server");
+            emp_test_support::join_check(worker, "join discovery server");
         }
     }
 }
 pub(super) fn catalog_server(upstream: &CatalogUpstream) -> (TempDir, ServerHandle) {
-    let directory = tempfile::tempdir().expect("temp dir");
+    catalog_server_in(emp_test_support::fixture_dir().expect("temp dir"), upstream)
+}
+
+fn catalog_server_in(directory: TempDir, upstream: &CatalogUpstream) -> (TempDir, ServerHandle) {
     let root = canonical_root(&directory);
     let config_path = root.join("config.json");
     let native_path = root.join("codex").join("models_cache.json");
@@ -174,12 +186,12 @@ pub(super) fn catalog_server(upstream: &CatalogUpstream) -> (TempDir, ServerHand
         "providers":[{"id":"demo","base_url":upstream.base_url(),"protocol":"chat_completions","api_key":"synthetic-test-key"}],
         "models":[{"id":"demo/old","provider":"demo","upstream_id":"old","context_window":77777}]
     })).expect("config JSON")).expect("write config");
-    let server = ServerHandle::start_with_config_options(
+    let server = ServerHandle::start_with_test_options(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
-        0,
         &config_path,
-        "codex",
         root.join("codex").join("auth.json"),
+        "codex",
+        None,
     )
     .expect("server");
     (directory, server)
@@ -193,25 +205,22 @@ fn metadata_server_with_policy(
     upstream: &CatalogUpstream,
     policy: HttpClientPolicy,
 ) -> (TempDir, ServerHandle) {
-    let mut transport_config = HttpClientConfig::default();
-    transport_config
-        .add_dns_override("generativelanguage.googleapis.com", upstream.address)
-        .expect("Gemini DNS override");
-    let client = HttpClient::with_config(policy, transport_config).expect("metadata HTTP client");
-    metadata_server_with_http_client(upstream, client)
+    metadata_server_at(upstream.address, policy)
 }
 
-fn metadata_server_with_http_client(
-    upstream: &CatalogUpstream,
-    client: HttpClient,
-) -> (TempDir, ServerHandle) {
-    let directory = tempfile::tempdir().expect("metadata temp dir");
+fn metadata_server_at(upstream: SocketAddr, policy: HttpClientPolicy) -> (TempDir, ServerHandle) {
+    let mut transport_config = HttpClientConfig::default();
+    transport_config
+        .add_dns_override("generativelanguage.googleapis.com", upstream)
+        .expect("Gemini DNS override");
+    let client = HttpClient::with_config(policy, transport_config).expect("metadata HTTP client");
+    let directory = emp_test_support::fixture_dir().expect("metadata temp dir");
     let root = canonical_root(&directory);
     let config_path = root.join("config.json");
     let native_path = root.join("codex").join("models_cache.json");
     std::fs::create_dir_all(native_path.parent().expect("parent")).expect("native dir");
     std::fs::write(&native_path, br#"{"models":[]}"#).expect("native catalog");
-    let base_url = format!("http://{}/v1beta/openai", upstream.address);
+    let base_url = format!("http://{upstream}/v1beta/openai");
     std::fs::write(
         &config_path,
         serde_json::to_vec(&json!({
@@ -225,13 +234,12 @@ fn metadata_server_with_http_client(
         .expect("metadata config JSON"),
     )
     .expect("write metadata config");
-    let server = ServerHandle::start_with_config_options_and_http_client(
+    let server = ServerHandle::start_with_test_options(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
-        0,
         &config_path,
-        "codex",
         root.join("codex").join("auth.json"),
-        client,
+        "codex",
+        Some(client),
     )
     .expect("metadata server");
     // The persisted config validator correctly rejects insecure non-loopback
@@ -251,7 +259,7 @@ fn metadata_server_with_http_client(
         .as_object_mut()
         .expect("metadata provider object")["base_url"] = json!(format!(
         "http://generativelanguage.googleapis.com:{}/v1beta/openai",
-        upstream.address.port()
+        upstream.port()
     ));
     (directory, server)
 }
@@ -583,9 +591,6 @@ fn management_body_limits_reject_oversized_plain_and_gzip_bodies() {
     let (_directory, server) = catalog_server(&upstream);
     for (label, data, length, encoding) in cases {
         let mut stream = TcpStream::connect(server.local_addr()).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
         let length = if length.is_empty() {
             data.len().to_string()
         } else {
@@ -600,7 +605,10 @@ fn management_body_limits_reject_oversized_plain_and_gzip_bodies() {
         }
         let _ = stream.shutdown(Shutdown::Write);
         let mut wire = String::new();
-        stream.read_to_string(&mut wire).expect("response");
+        Deadline::after(test_timeout(Duration::from_secs(5)))
+            .io(stream)
+            .read_to_string(&mut wire)
+            .expect("response");
         let status: u16 = wire
             .split_whitespace()
             .nth(1)
@@ -1085,4 +1093,119 @@ fn selection_rolls_back_config_and_keys_if_catalog_destination_is_unsafe() {
     assert_eq!(config["models"][0]["enabled"], true);
     drop(config);
     server.shutdown().expect("shutdown server");
+}
+
+fn discovered_capabilities(item: Value) -> Value {
+    let upstream = CatalogUpstream::start_with_payload(200, json!({"data":[item]}));
+    let (_directory, server) = catalog_server(&upstream);
+    let cookie = session_header(&server);
+    let wire = post(
+        &server,
+        "/api/providers/discover",
+        br#"{"provider":"demo"}"#,
+        &[&cookie],
+    );
+    assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+    upstream.observed();
+    parsed_body(&wire)["models"][0].clone()
+}
+
+#[test]
+fn sync16c_advertised_limits_and_text_only_beat_official_reference() {
+    let model = discovered_capabilities(json!({
+        "id":"gpt-5.6-sol",
+        "max_input_tokens":48000,
+        "max_output_tokens":4000,
+        "input_modalities":["text"],
+    }));
+    assert_eq!(model["context_window"], 48000);
+    assert_eq!(model["output_limit"], 4000);
+    assert_eq!(model["input_modalities"], json!(["text"]));
+    let sources = &model["capability_sources"];
+    for field in ["context_window", "output_limit", "input_modalities"] {
+        assert_eq!(sources[field]["source"], "advertised", "{field}");
+    }
+    assert_eq!(sources["context_window"]["input_only"], true);
+}
+
+#[test]
+fn sync16c_official_limits_require_an_exact_model_id() {
+    let exact = discovered_capabilities(json!({"id":"gpt-5.6-sol"}));
+    assert_eq!(exact["context_window"], 1_050_000);
+    assert_eq!(exact["output_limit"], 128000);
+    assert_eq!(
+        exact["capability_sources"]["context_window"]["source"],
+        "official"
+    );
+    assert_eq!(
+        exact["capability_sources"]["context_window"]["reference_url"],
+        "https://developers.openai.com/api/docs/models/gpt-5.6-sol"
+    );
+
+    let alias = discovered_capabilities(json!({"id":"gpt-5.6-sol-custom-deployment"}));
+    assert_eq!(alias["context_window"], 0);
+    assert_eq!(
+        alias["capability_sources"]["context_window"]["source"],
+        "unknown"
+    );
+}
+
+#[test]
+fn sync16c_video_flag_alone_leaves_image_capability_unknown() {
+    let model = discovered_capabilities(json!({"id":"deployment","supports_video_in":false}));
+    assert_eq!(
+        model["capability_sources"]["input_modalities"]["source"],
+        "unknown"
+    );
+    assert!(model["image_input"].is_null());
+}
+
+#[test]
+fn sync16c_refresh_commits_advertised_evidence_while_preserving_manual_context() {
+    let upstream = CatalogUpstream::start_with_payload(
+        200,
+        json!({"data":[
+            {"id":"old","context_window":128000,"max_output_tokens":8000,"input_modalities":["text"]},
+            {"id":"new","context_window":64000}
+        ]}),
+    );
+    let (_directory, server) = catalog_server(&upstream);
+    let cookie = session_header(&server);
+    let mut config = parsed_body(&request(&server, "/api/config", &[&cookie]));
+    config["models"][0]["context_window"] = json!(76000);
+    let saved = post(
+        &server,
+        "/api/config",
+        config.to_string().as_bytes(),
+        &[&cookie],
+    );
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    let wire = post(
+        &server,
+        "/api/providers/discover",
+        br#"{"provider":"demo","refresh_configured":true}"#,
+        &[&cookie],
+    );
+    assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+    upstream.observed();
+
+    let config = parsed_body(&request(&server, "/api/config", &[&cookie]));
+    let models = config["models"].as_array().expect("configured models");
+    assert_eq!(models.len(), 1);
+    let model = &models[0];
+    assert_eq!(model["id"], "demo/old");
+    assert_eq!(model["context_window"], 76000);
+    assert_eq!(
+        model["capability_sources"]["context_window"]["source"],
+        "manual"
+    );
+    assert_eq!(model["output_limit"], 8000);
+    assert_eq!(
+        model["capability_sources"]["output_limit"]["source"],
+        "advertised"
+    );
+    assert_eq!(
+        model["image_input"],
+        json!({"supported":false,"source":"advertised"})
+    );
 }

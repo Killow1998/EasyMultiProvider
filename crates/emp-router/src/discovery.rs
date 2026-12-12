@@ -1,21 +1,20 @@
-//! Bounded model discovery for OpenAI-compatible provider catalogs.
-
-use emp_core::json_truthy;
+use emp_domain::json_truthy;
 use std::collections::{BTreeMap, BTreeSet};
 
-use emp_state::model_values::{parse_modalities, trim_model_field};
-use emp_state::normalize_reasoning_levels;
+use emp_domain::model_values::{parse_modalities, trim_whitespace};
+use emp_domain::normalize_reasoning_levels;
 use emp_transport::{
     FailureClass, HttpClient, HttpMethod, HttpTransportErrorKind, status_error_class,
 };
 use serde_json::{Map, Value, json};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use time::format_description::well_known::Rfc3339;
 use time::{Date, Month, OffsetDateTime};
+use tokio::time::Instant;
 use url::Url;
 
 use super::{RouterError, RouterErrorKind};
-use crate::official_registry::enrich_discovered_models;
+use emp_domain::official_models::OfficialModels;
 
 mod anthropic;
 mod decisions;
@@ -84,10 +83,11 @@ impl DiscoveryBudget {
 pub async fn discover_models(
     client: &HttpClient,
     provider: &Map<String, Value>,
-    vertex_models: &[emp_state::usage::pricing::ModelMetadata],
+    vertex_models: &[emp_domain::model_metadata::ModelMetadata],
+    official_models: &OfficialModels,
 ) -> Result<Vec<Value>, RouterError> {
     if provider.contains_key("vertex") {
-        return vertex::discover(client, provider, vertex_models).await;
+        return vertex::discover(client, provider, vertex_models, official_models).await;
     }
     let protocol = provider
         .get("protocol")
@@ -99,7 +99,7 @@ pub async fn discover_models(
         .unwrap_or_default();
     if protocol == "anthropic_messages" || (protocol == "auto" && auth_mode == "anthropic_api_key")
     {
-        return discover_anthropic_models(client, provider).await;
+        return discover_anthropic_models(client, provider, official_models).await;
     }
     let is_native_gemini = provider
         .get("base_url")
@@ -109,9 +109,9 @@ pub async fn discover_models(
         .as_deref()
         == Some("generativelanguage.googleapis.com");
     if is_native_gemini {
-        return discover_gemini_models(client, provider).await;
+        return discover_gemini_models(client, provider, official_models).await;
     }
-    discover_generic_models(client, provider).await
+    discover_generic_models(client, provider, official_models).await
 }
 
 pub(crate) fn python_json_error_message(input: &[u8], error: &serde_json::Error) -> String {
@@ -215,7 +215,7 @@ fn advertised_reasoning(metadata: &Map<String, Value>) -> (Option<bool>, Vec<Str
             } else {
                 String::new()
             };
-            let value = trim_model_field(&value).to_owned();
+            let value = trim_whitespace(&value).to_owned();
             if value.is_empty()
                 || value.len() > 64
                 || !value
@@ -274,7 +274,7 @@ fn model_id(value: Option<&Value>) -> Option<String> {
         return None;
     }
     let mut value = python_scalar(value)?;
-    value = trim_model_field(&value).to_owned();
+    value = trim_whitespace(&value).to_owned();
     if value.len() > MAX_DISCOVERY_FIELD_BYTES {
         return None;
     }
@@ -326,11 +326,11 @@ fn created_timestamp(value: Option<&Value>) -> i64 {
     }
     let number = match value {
         Value::Number(number) => number.as_f64(),
-        Value::String(text) => trim_model_field(text).parse::<f64>().ok().or_else(|| {
-            OffsetDateTime::parse(trim_model_field(text), &Rfc3339)
+        Value::String(text) => trim_whitespace(text).parse::<f64>().ok().or_else(|| {
+            OffsetDateTime::parse(trim_whitespace(text), &Rfc3339)
                 .ok()
                 .map(|value| value.unix_timestamp() as f64)
-                .or_else(|| local_date_timestamp(trim_model_field(text)).map(|value| value as f64))
+                .or_else(|| local_date_timestamp(trim_whitespace(text)).map(|value| value as f64))
         }),
         _ => None,
     };
@@ -348,8 +348,7 @@ fn created_timestamp(value: Option<&Value>) -> i64 {
     }
 }
 
-/// Python's `datetime.fromisoformat(date).timestamp()` interprets a date-only
-/// value at local midnight, including the offset in force on that date.
+/// Date-only values use local midnight with the offset in force on that date.
 fn local_date_timestamp(value: &str) -> Option<i64> {
     let bytes = value.as_bytes();
     if bytes.len() != 10
@@ -374,8 +373,10 @@ fn local_date_timestamp(value: &str) -> Option<i64> {
     local.tm_mday = i32::from(day);
     local.tm_isdst = -1;
     #[cfg(unix)]
+    // SAFETY: local is an initialized, writable tm; mktime may normalize its fields and infer DST.
     let seconds = unsafe { libc::mktime(&mut local) as i64 };
     #[cfg(windows)]
+    // SAFETY: local is an initialized, writable tm matching the CRT ABI; _mktime64 may normalize it.
     let seconds = unsafe { _mktime64(&mut local) };
     #[cfg(not(any(unix, windows)))]
     let seconds = 0;
@@ -383,6 +384,7 @@ fn local_date_timestamp(value: &str) -> Option<i64> {
 }
 
 #[cfg(windows)]
+// SAFETY: _mktime64 uses the CRT C ABI with a writable tm pointer and a signed 64-bit result.
 unsafe extern "C" {
     fn _mktime64(local: *mut libc::tm) -> i64;
 }
@@ -594,7 +596,10 @@ fn declared_source(declared: bool) -> Value {
 fn discovered_modalities(raw: Option<&Value>) -> (Vec<String>, Value) {
     match parse_modalities(raw) {
         Some(values) => (values, source("advertised")),
-        None => (vec![emp_state::TEXT_MODALITY.to_owned()], source("unknown")),
+        None => (
+            vec![emp_domain::TEXT_MODALITY.to_owned()],
+            source("unknown"),
+        ),
     }
 }
 

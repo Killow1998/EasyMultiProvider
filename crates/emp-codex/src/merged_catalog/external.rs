@@ -1,19 +1,25 @@
-//! Project an external model into the Codex catalog contract.
 use super::{
     DEFAULT_EFFECTIVE_CONTEXT_PERCENT, description_with_context, display_name, integer, nonempty,
     text,
 };
-use emp_state::{codex_input_modalities, normalize_reasoning_levels};
+use emp_state::{
+    codex_input_modalities, normalize_reasoning_levels, official_registry::RegistrySource,
+};
 use serde_json::{Map, Value, json};
 
-pub(super) fn entry(model: &Value, template: &Value, provider: &Value) -> Value {
+const UNKNOWN_MODEL_TRUNCATION_BYTES: u64 = 10_000;
+
+pub(super) fn entry(
+    model: &Value,
+    template: &Value,
+    provider: &Value,
+    registry: RegistrySource,
+) -> Value {
     let claude_cli = text(provider, "execution_backend") == "claude_cli";
     let mut entry = Map::new();
-    // Codex requires this even before a native catalog has been observed.
-    // Match its unknown-model fallback; a supplied template takes precedence.
     entry.insert(
         "truncation_policy".to_owned(),
-        json!({"mode":"bytes", "limit":10_000}),
+        json!({"mode":"bytes", "limit":UNKNOWN_MODEL_TRUNCATION_BYTES}),
     );
     for field in [
         "base_instructions",
@@ -119,9 +125,7 @@ pub(super) fn entry(model: &Value, template: &Value, provider: &Value) -> Value 
         .extend(fields.as_object().expect("object").clone());
     if !levels.is_empty() {
         let cli_default = claude_cli
-            .then(|| {
-                emp_state::official_registry::claude_cli_default_effort(text(model, "upstream_id"))
-            })
+            .then(|| registry().claude_cli_default_effort(text(model, "upstream_id")))
             .flatten()
             .filter(|level| levels.contains(level));
         entry["default_reasoning_level"] = json!(
@@ -153,8 +157,6 @@ pub(super) fn entry(model: &Value, template: &Value, provider: &Value) -> Value 
         entry["context_window"] = json!(context);
         entry["max_context_window"] = json!(context);
         entry["auto_compact_token_limit"] = json!(context * 4 / 5);
-        // Codex applies this share of the window to every model; state it so
-        // labels and the management UI show what Codex will actually use.
         entry["effective_context_window_percent"] = model
             .get("effective_context_window_percent")
             .filter(|value| {
@@ -165,7 +167,6 @@ pub(super) fn entry(model: &Value, template: &Value, provider: &Value) -> Value 
             .cloned()
             .unwrap_or(json!(DEFAULT_EFFECTIVE_CONTEXT_PERCENT));
     }
-    // Keep default labels stable before applying family and route overrides.
     entry["display_name"] = json!(display_name(&entry, &json!({}), true, ""));
     entry["description"] = json!(description_with_context(&entry, &json!({}), true));
     entry

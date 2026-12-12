@@ -1,97 +1,99 @@
-//! Strict, bounded multipart parser for Codex Voice call creation.
-
 use super::{
     MAX_REALTIME_PART_BYTES, MAX_REALTIME_PART_HEADER_BYTES, MAX_REALTIME_REQUEST_BYTES,
     RealtimeCall, RealtimeError,
 };
-use crate::http::request::read_before;
-use crate::http::request::request_body_deadline;
-use crate::http::request::restore_read_timeout;
+use crate::http::request::Request;
 use serde_json::Value;
 use std::collections::BTreeMap;
-#[cfg(test)]
-use std::io::Read;
-use std::net::TcpStream;
-use std::time::Instant;
-
-#[cfg(test)]
-pub(crate) fn read_realtime_call<R: Read>(
-    headers: &BTreeMap<String, String>,
-    prefix: Vec<u8>,
-    stream: &mut R,
-) -> Result<RealtimeCall, RealtimeError> {
-    read_realtime_call_with_reader(headers, prefix, |buffer, deadline| {
-        let count = stream.read(buffer)?;
-        if Instant::now() >= deadline {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
-        Ok(count)
-    })
-}
-
-pub(crate) fn read_realtime_call_from_socket(
-    headers: &BTreeMap<String, String>,
-    prefix: Vec<u8>,
-    stream: &mut TcpStream,
-) -> Result<RealtimeCall, RealtimeError> {
-    let result = read_realtime_call_with_reader(headers, prefix, |buffer, deadline| {
-        read_before(stream, buffer, deadline)
-    });
-    restore_read_timeout(stream);
-    result
-}
-
-fn read_realtime_call_with_reader(
-    headers: &BTreeMap<String, String>,
-    mut prefix: Vec<u8>,
-    mut read: impl FnMut(&mut [u8], Instant) -> std::io::Result<usize>,
-) -> Result<RealtimeCall, RealtimeError> {
-    let content_encoding = header(headers, "content-encoding").unwrap_or("identity");
-    if !content_encoding.trim().eq_ignore_ascii_case("identity") {
-        return Err(RealtimeError::new(
-            415,
-            "realtime_unsupported_encoding",
-            "Realtime calls require identity Content-Encoding",
-        )
-        .closing());
-    }
-    let content_type = header(headers, "content-type").unwrap_or_default();
-    if media_type(content_type).as_deref() != Some("multipart/form-data") {
-        return Err(RealtimeError::new(
-            415,
-            "realtime_invalid_content_type",
-            "Content-Type must be multipart/form-data for /v1/live",
-        )
-        .closing());
-    }
-    let boundary = multipart_boundary(content_type).ok_or_else(|| {
-        RealtimeError::new(
-            400,
-            "realtime_invalid_multipart",
-            "Realtime multipart boundary is missing or invalid",
-        )
-        .closing()
-    })?;
-
-    if header(headers, "transfer-encoding").is_some() {
+pub(crate) fn validate_headers(request: Request<'_>) -> Result<(), RealtimeError> {
+    if [
+        "Content-Length",
+        "Transfer-Encoding",
+        "Content-Type",
+        "Content-Encoding",
+    ]
+    .iter()
+    .any(|name| request.header_count(name) > 1)
+    {
         return Err(RealtimeError::new(
             400,
             "realtime_invalid_request",
-            "Transfer-Encoding is not supported for realtime calls",
+            "Realtime request contains duplicate framing or media-type headers",
         )
         .closing());
     }
-    let raw_length = header(headers, "content-length").ok_or_else(|| {
-        RealtimeError::new(
-            411,
-            "realtime_length_required",
-            "Content-Length is required for realtime calls",
-        )
-        .closing()
-    })?;
-    let raw_length = raw_length.trim();
-    if let Some(negative) = raw_length.strip_prefix('-') {
-        if negative.is_empty() || !negative.bytes().all(|byte| byte.is_ascii_digit()) {
+    Ok(())
+}
+
+pub(crate) struct RealtimeRead {
+    pub(crate) length: usize,
+    boundary: String,
+}
+
+impl RealtimeRead {
+    pub(crate) fn prepare(headers: &BTreeMap<String, String>) -> Result<Self, RealtimeError> {
+        let content_encoding = header(headers, "content-encoding").unwrap_or("identity");
+        if !content_encoding.trim().eq_ignore_ascii_case("identity") {
+            return Err(RealtimeError::new(
+                415,
+                "realtime_unsupported_encoding",
+                "Realtime calls require identity Content-Encoding",
+            )
+            .closing());
+        }
+        let content_type = header(headers, "content-type").unwrap_or_default();
+        if media_type(content_type).as_deref() != Some("multipart/form-data") {
+            return Err(RealtimeError::new(
+                415,
+                "realtime_invalid_content_type",
+                "Content-Type must be multipart/form-data for /v1/live",
+            )
+            .closing());
+        }
+        let boundary = multipart_boundary(content_type).ok_or_else(|| {
+            RealtimeError::new(
+                400,
+                "realtime_invalid_multipart",
+                "Realtime multipart boundary is missing or invalid",
+            )
+            .closing()
+        })?;
+
+        if header(headers, "transfer-encoding").is_some() {
+            return Err(RealtimeError::new(
+                400,
+                "realtime_invalid_request",
+                "Transfer-Encoding is not supported for realtime calls",
+            )
+            .closing());
+        }
+        let raw_length = header(headers, "content-length").ok_or_else(|| {
+            RealtimeError::new(
+                411,
+                "realtime_length_required",
+                "Content-Length is required for realtime calls",
+            )
+            .closing()
+        })?;
+        let raw_length = raw_length.trim();
+        if let Some(negative) = raw_length.strip_prefix('-') {
+            if negative.is_empty() || !negative.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(RealtimeError::new(
+                    400,
+                    "realtime_invalid_request",
+                    "invalid Content-Length",
+                )
+                .closing());
+            }
+            return Err(RealtimeError::new(
+                400,
+                "realtime_invalid_request",
+                "Content-Length cannot be negative",
+            )
+            .closing());
+        }
+        let positive = raw_length.strip_prefix('+').unwrap_or(raw_length);
+        if positive.is_empty() || !positive.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(RealtimeError::new(
                 400,
                 "realtime_invalid_request",
@@ -99,85 +101,58 @@ fn read_realtime_call_with_reader(
             )
             .closing());
         }
-        return Err(RealtimeError::new(
-            400,
-            "realtime_invalid_request",
-            "Content-Length cannot be negative",
-        )
-        .closing());
+        let length = positive.parse::<u128>().unwrap_or(u128::MAX);
+        if length > MAX_REALTIME_REQUEST_BYTES as u128 {
+            return Err(Self::too_large());
+        }
+        Ok(Self {
+            length: length as usize,
+            boundary,
+        })
     }
-    let positive = raw_length.strip_prefix('+').unwrap_or(raw_length);
-    if positive.is_empty() || !positive.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(
-            RealtimeError::new(400, "realtime_invalid_request", "invalid Content-Length").closing(),
-        );
+
+    pub(crate) fn reserve(
+        &self,
+        body: &mut Vec<u8>,
+        projected: usize,
+    ) -> Result<(), RealtimeError> {
+        if projected > self.length {
+            return Err(Self::too_large());
+        }
+        body.try_reserve_exact(projected.saturating_sub(body.len()))
+            .map_err(|_| Self::too_large())
     }
-    let length = positive.parse::<u128>().unwrap_or(u128::MAX);
-    if length > MAX_REALTIME_REQUEST_BYTES as u128 {
-        return Err(RealtimeError::new(
+
+    pub(crate) fn parse(&self, bytes: &[u8]) -> Result<RealtimeCall, RealtimeError> {
+        parse_realtime_multipart(bytes, &self.boundary)
+    }
+
+    fn too_large() -> RealtimeError {
+        RealtimeError::new(
             413,
             "realtime_request_too_large",
             format!("Realtime request exceeds the {MAX_REALTIME_REQUEST_BYTES} byte limit"),
         )
-        .closing());
+        .closing()
     }
-    let length = length as usize;
-    if prefix.len() > length {
-        prefix.truncate(length);
+
+    pub(crate) fn timeout() -> RealtimeError {
+        RealtimeError::new(
+            408,
+            "realtime_request_timeout",
+            "Realtime request body was not received in time",
+        )
+        .closing()
     }
-    prefix
-        .try_reserve_exact(length.saturating_sub(prefix.len()))
-        .map_err(|_| {
-            RealtimeError::new(
-                413,
-                "realtime_request_too_large",
-                format!("Realtime request exceeds the {MAX_REALTIME_REQUEST_BYTES} byte limit"),
-            )
-            .closing()
-        })?;
-    // Each read is idle-bounded by the socket timeout; the deadline bounds a
-    // peer that keeps trickling bytes.
-    let deadline = request_body_deadline(length);
-    while prefix.len() < length {
-        if Instant::now() >= deadline {
-            return Err(RealtimeError::new(
-                408,
-                "realtime_request_timeout",
-                "Realtime request body was not received in time",
-            )
-            .closing());
-        }
-        let remaining = length - prefix.len();
-        let mut chunk = [0u8; 32 * 1024];
-        let chunk_length = remaining.min(chunk.len());
-        let count = read(&mut chunk[..chunk_length], deadline).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::TimedOut {
-                RealtimeError::new(
-                    408,
-                    "realtime_request_timeout",
-                    "Realtime request body was not received in time",
-                )
-                .closing()
-            } else {
-                RealtimeError::new(
-                    400,
-                    "realtime_invalid_request",
-                    "Realtime request body is incomplete",
-                )
-                .closing()
-            }
-        })?;
-        if count == 0 {
-            return Err(RealtimeError::new(
-                400,
-                "realtime_invalid_request",
-                "Realtime request body is incomplete",
-            )
-            .closing());
-        }
-        prefix.extend_from_slice(&chunk[..count]);
+
+    pub(crate) fn incomplete() -> RealtimeError {
+        RealtimeError::new(
+            400,
+            "realtime_invalid_request",
+            "Realtime request body is incomplete",
+        )
+        .closing()
     }
-    parse_realtime_multipart(&prefix, &boundary)
 }
 
 fn header<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
@@ -433,7 +408,6 @@ fn invalid_multipart(message: &str) -> RealtimeError {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::io::Cursor;
 
     const BOUNDARY: &str = "CodexRealtimeBoundary";
 
@@ -471,15 +445,12 @@ mod tests {
     #[test]
     fn parses_exact_two_part_codex_request() {
         let raw = body(false);
-        let mut stream = Cursor::new(Vec::<u8>::new());
-        let call = read_realtime_call(
-            &headers(
-                &format!("multipart/form-data; boundary={BOUNDARY}"),
-                raw.len(),
-            ),
-            raw,
-            &mut stream,
-        )
+        let call = RealtimeRead::prepare(&headers(
+            &format!("multipart/form-data; boundary={BOUNDARY}"),
+            raw.len(),
+        ))
+        .unwrap()
+        .parse(&raw)
         .unwrap();
         assert_eq!(call.sdp, "v=0\r\no=offer\r\n");
         assert_eq!(
@@ -494,9 +465,9 @@ mod tests {
     #[test]
     fn rejects_wrong_top_level_content_type() {
         let raw = body(false);
-        let mut stream = Cursor::new(Vec::<u8>::new());
-        let error = read_realtime_call(&headers("application/json", raw.len()), raw, &mut stream)
-            .unwrap_err();
+        let error = RealtimeRead::prepare(&headers("application/json", raw.len()))
+            .err()
+            .unwrap();
         assert_eq!(error.status, 415);
         assert_eq!(error.code, "realtime_invalid_content_type");
         assert!(error.close);
@@ -504,22 +475,12 @@ mod tests {
 
     #[test]
     fn rejects_declared_request_over_limit_before_reading() {
-        struct NoRead;
-        impl Read for NoRead {
-            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                panic!("oversized body must be rejected before reading")
-            }
-        }
-        let mut stream = NoRead;
-        let error = read_realtime_call(
-            &headers(
-                &format!("multipart/form-data; boundary={BOUNDARY}"),
-                MAX_REALTIME_REQUEST_BYTES + 1,
-            ),
-            Vec::new(),
-            &mut stream,
-        )
-        .unwrap_err();
+        let error = RealtimeRead::prepare(&headers(
+            &format!("multipart/form-data; boundary={BOUNDARY}"),
+            MAX_REALTIME_REQUEST_BYTES + 1,
+        ))
+        .err()
+        .unwrap();
         assert_eq!(error.status, 413);
         assert!(error.close);
     }

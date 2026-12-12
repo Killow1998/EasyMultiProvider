@@ -1,22 +1,39 @@
 //! Smoke tests for a freshly built package in `artifacts/`: the in-app update
 //! worker replaces or restores a synthetic installation, and on Linux the
 //! archive installer sets up a desktop user. No real Codex state is touched.
+mod legacy;
 mod parent;
 
 use crate::package::{KillOnDrop, Os, Target, http, reserve_loopback_port};
 use crate::{PRODUCT_NAME, Result, copy, physical, project_root, sha256_file, temporary_directory};
-use emp_state::update::extract::extract_candidate;
-use emp_state::update::worker::{MACOS_BUNDLE_BINARY, MACOS_LEGACY_BINARY, installation_target};
+use emp_updater::extract::extract_candidate;
+use emp_updater::worker::{MACOS_BUNDLE_BINARY, MACOS_LEGACY_BINARY, installation_target};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub fn run(args: &[String]) -> Result {
-    if !args.is_empty() {
-        return Err("usage: cargo xtask package-smoke".to_owned());
-    }
+    let legacy_core =
+        match args {
+            [] => None,
+            [core_flag, core, sha_flag, sha]
+                if core_flag == "--legacy-core" && sha_flag == "--legacy-sha256" =>
+            {
+                let actual = sha256_file(Path::new(core))?;
+                if !actual.eq_ignore_ascii_case(sha) {
+                    return Err(format!(
+                        "legacy Core SHA-256 mismatch: expected {sha}, got {actual}"
+                    ));
+                }
+                Some(Path::new(core))
+            }
+            _ => return Err(
+                "usage: cargo xtask package-smoke [--legacy-core PACKAGE --legacy-sha256 SHA256]"
+                    .into(),
+            ),
+        };
     let target = Target::current()?;
     let artifacts = crate::package::artifacts(&project_root());
     let package = artifacts.join(target.update_package());
@@ -37,6 +54,9 @@ pub fn run(args: &[String]) -> Result {
         println!("Linux archive install smoke passed");
         launcher_preserves_arguments_config_and_update_target(target)?;
         println!("Linux launcher smoke passed");
+    }
+    if let Some(core) = legacy_core {
+        legacy::run(target, core, &package, &binary)?;
     }
     Ok(())
 }
@@ -68,17 +88,22 @@ fn hash_tree(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
     Ok(hashes)
 }
 
-fn update_scenario(target: Target, package: &Path, binary: &Path, fails_startup: bool) -> Result {
+fn binary_version(binary: &Path) -> Result<String> {
     let version_output = Command::new(binary)
         .arg("--version")
         .output()
         .map_err(|error| error.to_string())?;
     let reported = String::from_utf8_lossy(&version_output.stdout);
-    let version = reported
+    reported
         .trim()
         .strip_prefix("EMP ")
-        .ok_or("packaged binary reported an unexpected version")?
-        .to_owned();
+        .filter(|_| version_output.status.success())
+        .map(str::to_owned)
+        .ok_or_else(|| "packaged binary reported an unexpected version".into())
+}
+
+fn update_scenario(target: Target, package: &Path, binary: &Path, fails_startup: bool) -> Result {
+    let version = binary_version(binary)?;
     let temporary = temporary_directory("emp-update-smoke-")?;
     let root = physical(temporary.path())?;
     let result = update_in(target, package, binary, fails_startup, &version, &root);
@@ -116,7 +141,6 @@ fn update_in(
     if relative.is_empty() {
         copy(binary, &installed)?;
     } else {
-        // Install from the real DMG, including its launcher, Info.plist and icon.
         let initial = root.join("initial-package");
         fs::create_dir(&initial).map_err(error)?;
         let initial_package = initial.join(&package_name);
@@ -132,6 +156,10 @@ fn update_in(
         hash_tree(&installed_target)?
     };
     let original = sha256_file(&installed)?;
+    if !fails_startup {
+        module_preflight_smoke(&installed, package, &package_name, version)?;
+        println!("update smoke passed (missing required module, zero Core downloads)");
+    }
 
     let copied_package = job.join(&package_name);
     copy(package, &copied_package)?;
@@ -160,6 +188,7 @@ fn update_in(
     let mut installs = serde_json::Map::new();
     for module in emp_modules::Module::STANDARD {
         let asset = package.with_file_name(module.asset());
+        let (_, version) = crate::package::probe_api2(&asset, module)?;
         let digest = sha256_file(&asset)?;
         let destination = modules.join(format!(
             "{}-{digest}{}",
@@ -168,9 +197,12 @@ fn update_in(
         ));
         copy(&asset, &destination)?;
         crate::make_executable(&destination)?;
-        installs.insert(module.id().into(), serde_json::json!({
-            "enabled": true, "versions": {}, "artifact": {"digest":digest, "version":module.version()},
-        }));
+        installs.insert(
+            module.id().into(),
+            serde_json::json!({
+                "enabled": true, "versions": {}, "artifact": {"digest":digest, "version":version},
+            }),
+        );
     }
     fs::write(
         modules.join("modules.json"),
@@ -194,24 +226,12 @@ fn update_in(
     let output_path = root.join("worker-output.txt");
     let output = fs::File::create(&output_path).map_err(error)?;
     let mut command = Command::new(&helper);
+    parent::environment(&mut command, root, &config);
     command
         .arg("--emp-apply-update")
         .arg(&plan_path)
-        .current_dir(root)
-        .env("CODEX_HOME", &codex_home)
-        .env("EASY_MULTI_PROVIDER_CONFIG", &config)
-        .env("EASY_MULTI_PROVIDER_MASTER_KEY", "")
-        .env(
-            "EASY_MULTI_PROVIDER_MASTER_KEY_FILE",
-            root.join("master.key"),
-        )
-        .env_remove("EMP_UPDATE_READY")
-        .env_remove("EMP_UPDATE_RESULT")
-        .stdin(Stdio::null())
         .stdout(output.try_clone().map_err(error)?)
         .stderr(output);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
     let mut worker = KillOnDrop(
         command
             .spawn()
@@ -222,6 +242,10 @@ fn update_in(
         if worker.0.try_wait().map_err(error)?.is_some() || Instant::now() >= ready_deadline {
             return Err("update worker did not become ready before old EMP exits".into());
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "更新 worker 通过文件报告就绪，以固定间隔轮询"
+        )]
         std::thread::sleep(Duration::from_millis(100));
     }
     parent.quit()?;
@@ -233,6 +257,10 @@ fn update_in(
         if Instant::now() > deadline {
             return Err("packaged update worker did not finish".to_owned());
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "子进程退出需保留取消或超时检查，按既有固定间隔轮询"
+        )]
         std::thread::sleep(Duration::from_millis(200));
     };
     let expected_exit = if fails_startup { 1 } else { 0 };
@@ -257,6 +285,10 @@ fn update_in(
         if Instant::now() > deadline {
             return Err("replacement/rollback service did not become healthy".to_owned());
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "替换或回滚服务以固定间隔轮询健康状态"
+        )]
         std::thread::sleep(Duration::from_millis(200));
     }
     let session = fs::read(root.join("state/web-session.json")).map_err(error)?;
@@ -264,23 +296,35 @@ fn update_in(
     let token = session["token"]
         .as_str()
         .ok_or("updated session is unavailable")?;
-    let (status, result) = http(port, "GET", "/api/modules", &[("X-EMP-Session", token)])?;
-    let result: serde_json::Value = serde_json::from_slice(&result).map_err(|e| e.to_string())?;
-    if status != 200
-        || !result["modules"].as_array().is_some_and(|modules| {
-            let active = modules.iter().filter(|row| row["active"] == true);
-            active.clone().count() == installs.len()
-                && installs.iter().all(|(id, install)| {
-                    active.clone().any(|row| {
-                        row["id"] == id.as_str()
-                            && row["active_revision"] == install["artifact"]["digest"]
+    loop {
+        let (status, result) = http(port, "GET", "/api/modules", &[("X-EMP-Session", token)])?;
+        let result: serde_json::Value =
+            serde_json::from_slice(&result).map_err(|e| e.to_string())?;
+        if status == 200
+            && result["modules"].as_array().is_some_and(|modules| {
+                let active = modules.iter().filter(|row| row["active"] == true);
+                active.clone().count() == installs.len()
+                    && installs.iter().all(|(id, install)| {
+                        active.clone().any(|row| {
+                            row["id"] == id.as_str()
+                                && row["active_revision"] == install["artifact"]["digest"]
+                        })
                     })
-                })
-        })
-    {
-        return Err(format!(
-            "updated EMP did not start all packaged modules: {result}"
-        ));
+            })
+        {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "updated EMP did not start all packaged modules: {result}"
+            ));
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "模组状态通过管理接口报告，沿用健康检查的轮询间隔和期限"
+        )]
+        std::thread::sleep(remaining.min(Duration::from_millis(200)));
     }
     if sha256_file(&installed)? != original {
         return Err("installed binary differs from the packaged binary".to_owned());
@@ -314,6 +358,10 @@ fn update_in(
     } else {
         let deadline = Instant::now() + Duration::from_secs(15);
         while job.exists() && Instant::now() < deadline {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "更新清理通过目录消失报告完成，以固定间隔轮询"
+            )]
             std::thread::sleep(Duration::from_millis(200));
         }
         if job.exists() {
@@ -321,6 +369,206 @@ fn update_in(
         }
     }
     Ok(())
+}
+
+fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version: &str) -> Result {
+    use emp_updater::{
+        UpdateError,
+        manager::{UpdateHooks, UpdateManager},
+        release::{MODULE_COMPAT, UpdateEndpoints},
+    };
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
+    };
+
+    enum Event {
+        Updated(Value),
+        FixtureFinished(Result<Option<String>>),
+    }
+
+    let error = |error: std::io::Error| error.to_string();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(error)?;
+    let address = listener.local_addr().map_err(error)?;
+    let base = format!("http://{address}");
+    let tag = format!("v{version}");
+    let core_path = format!("/releases/download/{tag}/{name}");
+    let manifest_path = format!("/releases/download/{tag}/{MODULE_COMPAT}");
+    let manifest = json!({
+        "schema":1, "release_tag":tag, "assets":[],
+        "core_host_apis":[{"major":2,"minor":0},{"major":3,"minor":0}]
+    })
+    .to_string();
+    let release = json!({
+        "tag_name":tag, "draft":false, "prerelease":false,
+        "assets":[
+            {"name":name,"size":fs::metadata(package).map_err(error)?.len(),
+             "digest":format!("sha256:{}", sha256_file(package)?),
+             "browser_download_url":format!("{base}{core_path}")},
+            {"name":MODULE_COMPAT,"size":manifest.len(),
+             "digest":format!("sha256:{:x}", Sha256::digest(&manifest)),
+             "browser_download_url":format!("{base}{manifest_path}")}
+        ]
+    })
+    .to_string();
+    let (events, observed) = mpsc::channel();
+    let fixture_events = events.clone();
+    let hooks = UpdateHooks::new(|| Ok(()), || {}, || Err(UpdateError("unexpected_handoff")))
+        .with_observer(move |event, fields| {
+            if event == "update_finished" && fields["outcome"] != "failed"
+                || event == "update_failed"
+            {
+                let _ = events.send(Event::Updated(fields.clone()));
+            }
+        })
+        .with_module_preparation(|updater, version| {
+            let target = updater.core_release(version)?;
+            let manifest = target.compatibility::<Value, Value>()?;
+            let asset = emp_modules::Module::Decision.asset();
+            let failure = updater
+                .core_module(
+                    &target,
+                    &manifest,
+                    "decision",
+                    Some(&asset),
+                    |_| false,
+                    |_, _| Ok(()),
+                )
+                .err()
+                .ok_or(UpdateError("unexpected_module_candidate"))?;
+            Err(updater.module_preparation_error(&format!("decision: {failure}")))
+        });
+    #[cfg(target_os = "linux")]
+    let query_directory = temporary_directory("emp-smoke-query-")?;
+    #[cfg(target_os = "linux")]
+    let hooks = {
+        let query = query_directory.path().join("dpkg-query");
+        fs::write(&query, "#!/bin/sh\nexit 1\n").map_err(error)?;
+        crate::make_executable(&query)?;
+        hooks.with_dpkg_query(query)
+    };
+    let updater = UpdateManager::with_startup_hooks(
+        installed.to_owned(),
+        vec![],
+        "0.0.0",
+        UpdateEndpoints::for_source(&base, format!("{base}/latest")),
+        false,
+        hooks,
+    )
+    .map_err(|error| error.to_string())?;
+    let (stop, stopped) = mpsc::channel::<()>();
+    let serve_release = move || -> Result<Option<String>> {
+        let error = |error: std::io::Error| format!("release fixture: {error}");
+        for expected in ["/latest", &format!("/latest/tags/{tag}"), &manifest_path] {
+            let (mut stream, _) = listener.accept().map_err(error)?;
+            if stopped.try_recv().is_ok() {
+                return Ok(Some(expected.to_owned()));
+            }
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .map_err(error)?;
+            let mut request = String::new();
+            let mut reader = BufReader::new(&mut stream);
+            reader.read_line(&mut request).map_err(error)?;
+            let path = request.split_whitespace().nth(1);
+            if path != Some(expected) {
+                return Err(format!(
+                    "unexpected release request {path:?}, expected {expected}"
+                ));
+            }
+            loop {
+                request.clear();
+                if reader.read_line(&mut request).map_err(error)? == 0 || request == "\r\n" {
+                    break;
+                }
+            }
+            let body = if expected == manifest_path {
+                &manifest
+            } else {
+                &release
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .map_err(error)?;
+        }
+        Ok(None)
+    };
+    let worker = std::thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(serve_release)
+            .unwrap_or_else(|_| Err("release fixture panicked".into()));
+        let _ = fixture_events.send(Event::FixtureFinished(outcome));
+    });
+    let mut fixture_finished = false;
+    let result = (|| -> Result {
+        let mut observe = |operation| loop {
+            match observed
+                .recv()
+                .map_err(|error| format!("wait for updater {operation}: {error}"))?
+            {
+                Event::Updated(fields) => return Ok::<_, String>(fields),
+                Event::FixtureFinished(outcome) => {
+                    fixture_finished = true;
+                    outcome?;
+                }
+            }
+        };
+        updater.start("check").map_err(|error| error.to_string())?;
+        let check = observe("check")?;
+        if check["outcome"] != "completed" || updater.snapshot().state != "available" {
+            return Err(format!("fixture Core update was not available: {check}"));
+        }
+        updater
+            .start("install")
+            .map_err(|error| error.to_string())?;
+        let failure = observe("install")?;
+        if failure["error"] != "module_update_failed"
+            || failure["reason"] != "decision: package_missing"
+        {
+            return Err(format!(
+                "missing module did not stop Core download: {failure}"
+            ));
+        }
+        Ok(())
+    })();
+    if !fixture_finished && stop.send(()).is_ok() {
+        let _ = TcpStream::connect(address);
+    }
+    worker.join().map_err(|_| "release fixture panicked")?;
+    if !fixture_finished {
+        for event in observed.try_iter() {
+            if let Event::FixtureFinished(outcome) = event
+                && let Some(expected) = outcome?
+            {
+                result?;
+                return Err(format!("release fixture did not receive {expected}"));
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn package_preflight_smoke_rejects_a_missing_module_before_downloading() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let installed = if cfg!(target_os = "macos") {
+        root.path().join("EMP.app").join(MACOS_BUNDLE_BINARY)
+    } else {
+        root.path()
+            .join(format!("EMP{}", std::env::consts::EXE_SUFFIX))
+    };
+    fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    fs::write(&installed, b"existing installation").unwrap();
+    let target = Target::current().unwrap();
+    let name = target.update_package();
+    let package = root.path().join(&name);
+    fs::write(&package, b"candidate package").unwrap();
+    module_preflight_smoke(&installed, &package, &name, "1.0.0").unwrap();
 }
 
 #[cfg(unix)]
@@ -371,7 +619,10 @@ fn stop_processes_under(root: &Path) {
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .status();
     }
-    // Let the OS release file handles before the temporary tree is removed.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "终止打包验收进程后保留既有的一秒资源释放间隔"
+    )]
     std::thread::sleep(Duration::from_secs(1));
 }
 

@@ -1,7 +1,6 @@
-//! Passive receipts for application commands. Only diagnostics are available to
-//! this owner: it cannot access configuration, credentials, routing or workers.
-//! A completed command is distinct from its observed effects and client delivery.
-use emp_state::diagnostics::Diagnostics;
+//! Passive command receipts access only diagnostics, with completion distinct from
+//! observed effects and client delivery.
+use crate::services::observation::diagnostics::Diagnostics;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Instant;
@@ -68,10 +67,8 @@ impl OperationObservation {
         result
     }
 
-    // Fixed application vocabulary only. Never accept a request body, path,
-    // upstream error message, configuration snapshot or credential value.
-    pub(crate) fn fact(&mut self, name: &'static str, value: &'static str) {
-        self.fields["facts"][name] = json!(value);
+    pub(crate) fn fact(&mut self, fixed_name: &'static str, fixed_value: &'static str) {
+        self.fields["facts"][fixed_name] = json!(fixed_value);
     }
 
     /// None means unobserved, not a mismatch. Checks never determine execution.
@@ -97,33 +94,4 @@ impl Drop for OperationObservation {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unavailable_journal_and_mismatches_never_change_or_repeat_execution() {
-        let root = tempfile::tempdir().unwrap();
-        let blocked = root.path().join("not-a-directory");
-        std::fs::write(&blocked, b"fixture").unwrap();
-        let diagnostics = Arc::new(Diagnostics::new(&blocked));
-        let mut executions = 0;
-        let result: Result<usize, &str> = observe(&diagnostics, None, "fixture", |receipt| {
-            receipt.check("expected_matches_actual", Some(false));
-            receipt.step("execute_once", || {
-                executions += 1;
-                Err("private-failure")
-            })
-        });
-        assert_eq!(result, Err("private-failure"));
-        assert_eq!(executions, 1);
-        let result = observe(&diagnostics, None, "fixture", |receipt| {
-            receipt.check("expected_matches_actual", Some(false));
-            receipt.step("execute_once", || {
-                executions += 1;
-                Ok::<_, ()>(42)
-            })
-        });
-        assert_eq!(result, Ok(42));
-        assert_eq!(executions, 2);
-    }
-}
+mod tests;

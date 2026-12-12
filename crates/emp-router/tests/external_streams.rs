@@ -3,7 +3,7 @@
 //! text, non-stream replies are re-framed as a single completed event, and a
 //! truncated stream fails with a stable error instead of a silent success.
 
-use emp_core::{Dialect, Protocol, ResolvedRoute, RouteSource};
+use emp_domain::{Dialect, Protocol, ResolvedRoute, RouteSource};
 use emp_router::{ExternalRouter, ProjectionIds};
 use emp_transport::{FailureClass, HttpClient, HttpClientPolicy};
 use serde_json::{Map, Value, json};
@@ -58,6 +58,10 @@ impl StreamServer {
                             thread::spawn(move || serve(stream, &fixtures, requests));
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                            )]
                             thread::sleep(Duration::from_millis(2));
                         }
                         Err(_) => break,
@@ -90,7 +94,7 @@ impl Drop for StreamServer {
         self.shutdown.store(true, Ordering::Release);
         let _ = TcpStream::connect(self.address);
         if let Some(thread) = self.thread.take() {
-            thread.join().expect("join stream upstream");
+            emp_test_support::join_check(thread, "join stream upstream");
         }
     }
 }
@@ -147,6 +151,10 @@ fn serve(mut stream: TcpStream, fixtures: &Value, requests: Arc<Mutex<Vec<Record
         {
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "假上游按固定间隔分段发送，模拟流式响应"
+        )]
         thread::sleep(Duration::from_millis(1));
     }
 }
@@ -390,7 +398,7 @@ async fn every_stream_protocol_ends_with_one_completed_response() {
     let fixtures = stream_fixtures();
     let server = StreamServer::start(fixtures);
     let client = HttpClient::new(HttpClientPolicy::default()).expect("HTTP client");
-    let router = ExternalRouter::new(&client);
+    let router = ExternalRouter::new(&client, emp_config::official_registry::bundled_snapshot);
     let chat = collect(
         &router,
         &route(&server.base_url(), Protocol::ChatCompletions, "upstream"),
@@ -454,7 +462,7 @@ async fn a_plain_json_reply_is_reframed_as_the_standard_response_event_sequence(
     let fixtures = stream_fixtures();
     let server = StreamServer::start(fixtures);
     let client = HttpClient::new(HttpClientPolicy::default()).expect("HTTP client");
-    let router = ExternalRouter::new(&client);
+    let router = ExternalRouter::new(&client, emp_config::official_registry::bundled_snapshot);
     let ordinary = collect(
         &router,
         &route(&server.base_url(), Protocol::ChatCompletions, "ordinary"),
@@ -486,7 +494,7 @@ async fn a_truncated_stream_fails_instead_of_succeeding_silently() {
     let fixtures = stream_fixtures();
     let server = StreamServer::start(fixtures);
     let client = HttpClient::new(HttpClientPolicy::default()).expect("HTTP client");
-    let router = ExternalRouter::new(&client);
+    let router = ExternalRouter::new(&client, emp_config::official_registry::bundled_snapshot);
     let error = collect_failure(
         &router,
         &route(&server.base_url(), Protocol::ChatCompletions, "incomplete"),

@@ -203,7 +203,7 @@ def main():
             updated_name='Updated shared '+language
             updated['catalog_family_presentations']['shared-upstream']={'catalog_alias':updated_name}
             status,response=request(browser.base+'/execute/async',{'script':
-                'const done=arguments[arguments.length-1];persistState("",arguments[0]).then(()=>done({saved:true}),e=>done({error:e.message}));',
+                'const done=arguments[arguments.length-1];draftFor(null).save("",arguments[0]).then(()=>done({saved:true}),e=>done({error:e.message}));',
                 'args':[updated]})
             assert status==200 and response['value'].get('saved'),response
             after_rename=browser.api('/api/config')

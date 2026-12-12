@@ -1,5 +1,5 @@
 //! Exercise real dial failures through both routing paths and delivery modes.
-use emp_core::{Dialect, Protocol, ResolvedRoute, RouteSource};
+use emp_domain::{Dialect, Protocol, ResolvedRoute, RouteSource};
 use emp_router::{ExternalRouter, ProjectionIds, native_http::NativeRouter};
 use emp_transport::{FailureClass, HttpClient, HttpClientPolicy, ProxyPolicy, TimeoutPolicy};
 use serde_json::json;
@@ -89,7 +89,7 @@ async fn refused_proxy_survives_native_and_external_http_and_sse_routing() {
             assert!(!public.contains(secret));
         }
     }
-    let external = ExternalRouter::new(&client);
+    let external = ExternalRouter::new(&client, emp_config::official_registry::bundled_snapshot);
     let external_route = route(Dialect::PortableResponses);
     let complete = external
         .execute_complete(&external_route, &body, &BTreeMap::new(), &ids)

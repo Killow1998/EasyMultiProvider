@@ -6,11 +6,14 @@ edition.workspace = true
 license.workspace = true
 description = "Behavior-compatible request orchestration for EMP."
 
+[lints]
+workspace = true
+
 [dependencies]
-emp-core = { path = "../emp-core" }
+emp-domain = { path = "../emp-domain" }
 emp-protocol = { path = "../emp-protocol" }
-emp-state = { path = "../emp-state" }
 emp-transport = { path = "../emp-transport" }
+getrandom = "0.2.17"
 google-cloud-auth = "=1.18.0"
 serde.workspace = true
 serde_json.workspace = true
@@ -21,5 +24,7 @@ tokio = { version = "1.53.1", features = ["sync", "time"] }
 url = "2.5.7"
 
 [dev-dependencies]
-tempfile = "3.27"
-tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "time"] }
+emp-test-support = { path = "../emp-test-support" }
+emp-config = { path = "../emp-config" }
+emp-storage = { path = "../emp-storage" }
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "test-util", "time"] }

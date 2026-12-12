@@ -1,10 +1,14 @@
 //! Actual desktop event-loop startup, with synthetic state and no browser window.
 #![cfg(any(windows, target_os = "macos"))]
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "Desktop targets use a platform-specific subset of shared fixtures"
+)]
 mod support;
 
-use std::time::{Duration, Instant};
+use emp_test_support::{Deadline, test_timeout};
+use std::time::Duration;
 use support::{Emp, Upstream, Workspace};
 
 #[test]
@@ -27,20 +31,28 @@ fn desktop_startup_keeps_the_native_tray_alive_through_enable_and_restore() {
             format!("\"{}\" --version", env!("CARGO_BIN_EXE_EMP")),
         );
     let mut emp = Emp::spawn(command);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
     loop {
-        let journal: String = std::fs::read_dir(workspace.root.join("state/logs"))
-            .unwrap()
-            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
-            .collect();
+        let journal: String = match std::fs::read_dir(workspace.root.join("state/logs")) {
+            Ok(entries) => entries
+                .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => panic!("read desktop startup journal: {error}"),
+        };
         assert!(!journal.contains("desktop_tray_unavailable"));
         if journal.lines().any(|line| {
             serde_json::from_str::<serde_json::Value>(line)
                 .is_ok_and(|record| record["event"] == "desktop_tray_started")
         }) {
+            deadline.accept((), "desktop tray startup").unwrap();
             break;
         }
-        assert!(Instant::now() < deadline, "native tray did not start");
+        assert!(!deadline.is_expired(), "native tray did not start");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "原生托盘就绪通过诊断日志报告，以固定间隔轮询"
+        )]
         std::thread::sleep(Duration::from_millis(20));
     }
     for (operation, expected) in [("enable", "emp_applied"), ("restore", "native")] {

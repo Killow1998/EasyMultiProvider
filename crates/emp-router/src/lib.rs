@@ -1,8 +1,4 @@
-//! Request orchestration for one immutable EMP route.
-//!
-//! Executes complete and streamed Responses, Chat Completions and Anthropic requests.
-
-use emp_core::{Dialect, Protocol, ResolvedRoute};
+use emp_domain::{Dialect, Protocol, ResolvedRoute};
 use emp_protocol::anthropic_projection::{
     AnthropicIds, AnthropicStream, response_from_anthropic, responses_to_anthropic,
 };
@@ -23,11 +19,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 pub mod discovery;
+pub mod failure_policy;
 pub mod model_observation;
 pub mod native_http;
 pub mod native_metadata;
 pub mod native_request;
-pub mod official_registry;
 mod retry_after;
 pub use retry_after::parse as parse_retry_after;
 pub mod subscription_catalog;
@@ -160,7 +156,6 @@ pub struct CompleteResponse {
 }
 
 /// An upstream response forwarded without decoding or protocol projection.
-/// This is used only by adapters that must preserve a native provider request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PassthroughResponse {
     pub status: u16,
@@ -187,7 +182,7 @@ impl From<StreamEvent> for StreamResponseEvent {
 enum StreamProjection {
     Chat(ChatStream),
     Gemini {
-        source: vertex::gemini::Stream,
+        source: emp_protocol::gemini::Stream,
         chat: ChatStream,
     },
     Anthropic(AnthropicStream),
@@ -218,15 +213,13 @@ pub struct ExternalStream {
 }
 
 pub struct ExternalRouter<'a> {
+    cancelled: Option<&'a (dyn Fn() -> bool + Sync)>,
+    load_official_models: fn() -> emp_domain::official_models::OfficialModels,
     client: &'a HttpClient,
-    gemini_signatures: Option<std::sync::Arc<emp_state::gemini_signatures::GeminiSignatures>>,
+    gemini_signatures: Option<std::sync::Arc<dyn emp_domain::SignatureStore>>,
 }
 
-/// Return concrete candidates for one frozen route.
-///
-/// A saved observation is trusted only when the endpoint, deployment and raw
-/// upstream model identities still match. This function never mutates saved
-/// configuration; persistence remains owned by the application state layer.
+/// Order candidates using observations that match the resolved route identity.
 pub fn protocol_candidates(route: &ResolvedRoute) -> Vec<Protocol> {
     if route.protocol != Protocol::Auto {
         return vec![route.protocol];
@@ -273,45 +266,21 @@ pub fn protocol_candidates(route: &ResolvedRoute) -> Vec<Protocol> {
         .collect()
 }
 
-/// Return a saved protocol only when its endpoint, deployment, and upstream
-/// model identities still match this frozen route. Candidate order based on a
-/// URL suffix is not an observation and must not be treated as one.
 pub fn observed_protocol(route: &ResolvedRoute) -> Option<Protocol> {
-    let upstream = route
-        .model
-        .value()
-        .get("upstream_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|upstream| !upstream.is_empty())?;
-    for source in [route.model.value(), route.provider.value()] {
-        let protocol = match source.get("resolved_protocol").and_then(Value::as_str) {
-            Some("responses") => Protocol::Responses,
-            Some("chat_completions") => Protocol::ChatCompletions,
-            Some("anthropic_messages") => Protocol::AnthropicMessages,
-            _ => continue,
-        };
-        let Some(observation) = source
-            .get("protocol_observation")
-            .and_then(Value::as_object)
-        else {
-            continue;
-        };
-        if observation
-            .get("endpoint_fingerprint")
-            .and_then(Value::as_str)
-            != Some(route.endpoint_fingerprint.as_str())
-            || observation
-                .get("deployment_identity")
-                .and_then(Value::as_str)
-                != Some(route.deployment_identity.as_str())
-            || observation.get("upstream_model").and_then(Value::as_str) != Some(upstream)
-        {
-            continue;
+    let model = route.model.value();
+    let provider = route.provider.value();
+    let key = emp_domain::ProtocolObservationKey::from_route(route);
+    [model, provider].into_iter().find_map(|entry| {
+        if !key.matches_observation(entry.get("protocol_observation")?) {
+            return None;
         }
-        return Some(protocol);
-    }
-    None
+        match entry.get("resolved_protocol").and_then(Value::as_str) {
+            Some("responses") => Some(Protocol::Responses),
+            Some("chat_completions") => Some(Protocol::ChatCompletions),
+            Some("anthropic_messages") => Some(Protocol::AnthropicMessages),
+            _ => None,
+        }
+    })
 }
 
 /// Project the exact upstream request judged by EMP's destination context guard.

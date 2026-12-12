@@ -1,20 +1,24 @@
 //! Recover only an integration lease that targets this actual listener/catalog.
 use crate::app::ServerState;
 use crate::services::accounts::native_subscription_headers;
-use crate::services::catalog::{generated_catalog_path, refresh_catalog};
-use crate::services::integration::endpoint::is_previous_loopback_url;
+use crate::services::catalog::{self, generated_catalog_path};
+use crate::services::integration::{
+    enable::{EnableError, with_local_auth},
+    endpoint::is_previous_loopback_url,
+};
 use crate::services::runtime::mark_pending;
+use emp_codex::configuration::{IMAGE_MCP_FIELD, REALTIME_SIDEBAND_FIELD};
 use std::sync::atomic::Ordering;
 
 pub(crate) fn reconcile(state: &ServerState) -> Result<(), ()> {
     reconcile_with_base_url(state, &state.base_url)
 }
 
-fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Result<(), ()> {
+pub(crate) fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Result<(), ()> {
     let integration = &state.backend.integration;
     let manager = &integration.manager;
     let _operation = manager.operation_lock().map_err(|_| ())?;
-    if state.shutdown.load(Ordering::Acquire) {
+    if state.lifecycle.shutdown.load(Ordering::Acquire) {
         return Ok(());
     }
     let status = manager.status().map_err(|_| ())?;
@@ -43,7 +47,9 @@ fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Result<(), ()
         }
     }
     let result = manager.recover(true, true).map_err(|_| ())?;
-    if result.ok() && result.action == "re_adopted" && result.state == "active" {
+    if result.action == "re_adopted"
+        && let Some(lease) = result.lease.as_ref()
+    {
         integration.owned.store(true, Ordering::Release);
         crate::services::integration::sync_features(state)?;
         integration
@@ -56,66 +62,52 @@ fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Result<(), ()
             "emp",
             "EMP restarted; runtime catalog was not assumed",
         )?;
-        refresh_catalog(state)?;
-        let dynamic =
-            native_subscription_headers(&state.backend.accounts.native_auth_path).is_some();
-        if let Some(lease) = result.lease.as_ref()
-            && (is_previous_loopback_url(
-                lease.fields["openai_base_url"].applied.value.as_deref(),
-                base_url,
-            ) || dynamic
-                && lease.fields["openai_base_url"].applied.value.as_deref() == Some(base_url)
-                && (lease.fields["model_catalog_json"].applied.present
-                    || lease.fields[emp_integration::REALTIME_SIDEBAND_FIELD]
-                        .applied
+        let previous_base = lease.fields["openai_base_url"].applied.value.as_deref();
+        let previous_sideband = &lease.fields[REALTIME_SIDEBAND_FIELD].applied;
+        let previous_catalog = &lease.fields["model_catalog_json"].applied;
+        let mut migrate = false;
+        let adopted = with_local_auth(state, |_, image_mcp| {
+            let dynamic = native_subscription_headers(&state.backend.codex.auth_path).is_some();
+            migrate = is_previous_loopback_url(previous_base, base_url)
+                || if dynamic {
+                    previous_catalog.present || previous_sideband.value.as_deref() != Some(base_url)
+                } else {
+                    !previous_catalog.present
+                };
+            let unavailable = |_| EnableError::Unavailable(409);
+            if migrate {
+                let restored = manager.restore().map_err(unavailable)?;
+                if !restored.ok() {
+                    return Ok(restored);
+                }
+            }
+            if migrate || image_mcp.is_some() || lease.fields[IMAGE_MCP_FIELD].applied.present {
+                let catalog = (!dynamic).then(|| {
+                    previous_catalog
                         .value
                         .as_deref()
-                        != Some(base_url)))
-        {
-            let catalog = if dynamic {
-                None
+                        .unwrap_or(&catalog.to_string_lossy())
+                        .to_owned()
+                });
+                let sideband = (dynamic
+                    || is_previous_loopback_url(previous_sideband.value.as_deref(), base_url))
+                .then_some(base_url);
+                manager
+                    .enable_with_options(base_url, catalog.as_deref(), true, sideband, image_mcp)
+                    .map_err(unavailable)
             } else {
-                lease.fields["model_catalog_json"].applied.value.as_deref()
-            };
-            let sideband = (dynamic
-                || is_previous_loopback_url(
-                    lease.fields[emp_integration::REALTIME_SIDEBAND_FIELD]
-                        .applied
-                        .value
-                        .as_deref(),
-                    base_url,
-                ))
-            .then_some(base_url);
-            if !manager.restore().map_err(|_| ())?.ok() {
-                return Err(());
+                Ok(result.clone())
             }
-            if !manager
-                .enable_with_options(base_url, catalog, true, sideband, None)
-                .map_err(|_| ())?
-                .ok()
-            {
-                return Err(());
-            }
-            mark_pending(state, "emp", "EMP configuration applied")?;
-        }
-        let auth = emp_integration::local_auth::read(&state.backend.accounts.native_auth_path)
-            .map_err(|_| ())?
-            .unwrap_or_default();
-        if (crate::services::integration::enable::image_mcp_required(&auth)
-            || result.lease.as_ref().is_some_and(|lease| {
-                lease.fields[emp_integration::IMAGE_MCP_FIELD]
-                    .applied
-                    .present
-            }))
-            && !super::integration::enable::apply(state)
-                .map_err(|_| ())?
-                .ok()
-        {
+        })
+        .map_err(|_| ())?;
+        if !adopted.ok() {
             return Err(());
         }
+        if migrate {
+            mark_pending(state, "emp", "EMP configuration applied")?;
+        }
+        let _ = catalog::retry_catalog_publication(state);
     }
-    // Automatic activation may apply only to a clean native configuration. Recovery
-    // conflicts and leases owned by another listener retain the existing guard.
     let auto_enable = state
         .backend
         .configuration
@@ -132,7 +124,6 @@ fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Result<(), ()
     {
         let enabled = match super::integration::enable::apply(state) {
             Ok(enabled) => enabled,
-            // A fresh install with no discovered models stays available for setup.
             Err(super::integration::enable::EnableError::EmptyCatalog) => return Ok(()),
             Err(super::integration::enable::EnableError::Unavailable(_)) => return Err(()),
         };
@@ -143,7 +134,7 @@ fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Result<(), ()
         if super::integration::sync_features(state).is_err() {
             if manager.restore().is_ok_and(|result| result.ok()) {
                 let _ =
-                    emp_integration::local_auth::restore(&state.backend.accounts.native_auth_path);
+                    emp_codex::configuration::local_auth::restore(&state.backend.codex.auth_path);
             }
             return Err(());
         }

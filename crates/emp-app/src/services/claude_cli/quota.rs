@@ -1,6 +1,5 @@
-//! Subscription observations from Claude Code's events and usage control query.
-//! No OAuth extraction or extra inference for quota checks. Only numeric window
-//! fields leave this module; CLI identity is kept in memory to separate logins.
+//! Observe subscription windows through Claude Code events and usage controls without OAuth extraction
+//! or extra inference; export only numeric window fields and keep login identity in memory.
 use emp_codex::quota_history::QuotaHistoryStore;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -59,14 +58,13 @@ impl LocalQuota {
             ("seven_day", "secondary", 10080),
         ] {
             let bucket = &usage["rate_limits"][name];
-            let Some(used) = bucket["utilization"]
+            let Some(used_percent) = bucket["utilization"]
                 .as_f64()
-                .filter(|used| used.is_finite() && *used >= 0.0)
+                .filter(|used_percent| used_percent.is_finite() && *used_percent >= 0.0)
             else {
                 continue;
             };
-            // get_usage reports percentages and RFC 3339 dates.
-            let reset = match bucket.get("resets_at") {
+            let reset_unix_seconds = match bucket.get("resets_at") {
                 Some(Value::String(date)) => match time::OffsetDateTime::parse(
                     date,
                     &time::format_description::well_known::Rfc3339,
@@ -79,7 +77,7 @@ impl LocalQuota {
             };
             windows.insert(
                 kind.into(),
-                json!({"used_percent":used,"window_minutes":minutes,"resets_at":reset}),
+                json!({"used_percent":used_percent,"window_minutes":minutes,"resets_at":reset_unix_seconds}),
             );
         }
         if windows.is_empty() {
@@ -165,7 +163,7 @@ mod tests {
 
     #[test]
     fn control_usage_windows_preserve_units_and_expire_without_inventing_quota() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = emp_test_support::fixture_dir().unwrap();
         let quota = LocalQuota::new(directory.path().join("quota.sqlite3"));
         let generation = quota.begin(Some("account-a".into()));
         assert!(quota.record_usage(
@@ -196,7 +194,7 @@ mod tests {
 
     #[test]
     fn new_login_and_newer_requests_reject_old_observations() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = emp_test_support::fixture_dir().unwrap();
         let quota = LocalQuota::new(directory.path().join("quota.sqlite3"));
         let event = json!({"rate_limits":{"five_hour":{"utilization":110,"resets_at":"1970-01-01T00:08:20Z"}}});
         let old = quota.begin(Some("account-a".into()));
@@ -212,7 +210,7 @@ mod tests {
 
     #[test]
     fn history_survives_restart_and_stays_with_the_verified_login() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = emp_test_support::fixture_dir().unwrap();
         let path = directory.path().join("quota.sqlite3");
         let now = crate::util::system_now();
         let quota = LocalQuota::new(&path);

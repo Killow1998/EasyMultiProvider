@@ -3,6 +3,7 @@ use super::installed_codex::Codex;
 use super::installed_tool_search::response_events;
 use super::support::receive_native_request;
 use super::*;
+use emp_test_support::{Deadline, test_timeout};
 
 #[test]
 #[ignore = "requires an explicitly selected Codex 0.164+ and isolated loopback access"]
@@ -26,7 +27,7 @@ fn completed(codex: &Codex) {
 }
 
 fn switch_and_resume(protocol: &'static str) {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let home = directory.path().canonicalize().unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -36,20 +37,25 @@ fn switch_and_resume(protocol: &'static str) {
             .into_iter()
             .enumerate()
         {
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Deadline::after(test_timeout(Duration::from_secs(20)));
             let mut socket = loop {
-                assert!(Instant::now() < deadline, "revision request deadline");
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
+                assert!(!deadline.is_expired(), "revision request deadline");
+                match accept_blocking(&listener) {
+                    Ok((socket, _)) => {
+                        break deadline
+                            .accept(socket, "fixture accepted upstream connection")
+                            .unwrap();
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                        )]
                         thread::sleep(Duration::from_millis(5));
                     }
                     Err(error) => panic!("{error}"),
                 }
             };
-            socket
-                .set_read_timeout(Some(Duration::from_secs(15)))
-                .unwrap();
             let body = receive_native_request(&mut socket).body;
             let definitions = body["tools"].as_array().expect("real Codex tools");
             let tools = definitions

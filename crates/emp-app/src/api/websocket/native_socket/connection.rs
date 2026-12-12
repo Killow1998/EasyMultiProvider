@@ -5,7 +5,7 @@ use crate::services::native_connections::RouteKey;
 use crate::services::observation::continuation::{ContinuationReason, NativeContinuation};
 use emp_router::native_http::NativeWebSocketPlan;
 use emp_router::native_metadata::native_response_headers;
-use emp_transport::{ClientWebSocket, MAX_RESPONSES_WEBSOCKET_BYTES, WebSocketError};
+use emp_transport::{AsyncClientWebSocket, MAX_RESPONSES_WEBSOCKET_BYTES, WebSocketError};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -28,7 +28,7 @@ fn native_websocket_identity_headers(
 pub(super) struct NativeUpstreamConnection {
     route: RouteKey,
     plaintext_collaboration: bool,
-    pub(super) client: ClientWebSocket,
+    pub(super) client: AsyncClientWebSocket,
     pub(super) replay_inline_ids: bool,
     pub(super) last_response: Option<LastResponse>,
 }
@@ -41,7 +41,7 @@ pub(super) struct LastResponse {
 impl NativeSession {
     pub(in crate::api::websocket) fn check_scope(
         &self,
-        dialect: emp_core::Dialect,
+        dialect: emp_domain::Dialect,
         scope: &(Option<String>, Option<String>),
         previous: Option<&Value>,
         facts: &mut NativeContinuation,
@@ -56,7 +56,7 @@ impl NativeSession {
             .map(|id| last_response.is_some_and(|response| response.id == id));
         facts.upstream_connection_available = Some(self.upstream.is_some());
         facts.scope_matches = last_response.map(|response| scope == &response.scope);
-        let reason = if facts.has_prior && dialect != emp_core::Dialect::CodexNative {
+        let reason = if facts.has_prior && dialect != emp_domain::Dialect::CodexNative {
             Some(ContinuationReason::UnsupportedDialect)
         } else if facts.has_prior && facts.scope_matches == Some(false) {
             Some(ContinuationReason::ScopeMismatch)
@@ -67,7 +67,7 @@ impl NativeSession {
         reason
     }
 
-    pub(super) fn prepare_connection(
+    pub(super) async fn prepare_connection(
         &mut self,
         state: &ServerState,
         plan: &NativeWebSocketPlan,
@@ -127,19 +127,20 @@ impl NativeSession {
         if route_matches {
             return Ok((route_key, false));
         }
-        self.upstream = None;
-        let native_connections = &state.backend.transport.native_connections;
+        NativeUpstreamConnection::close(&mut self.upstream).await;
+        let native_connections = &state.backend.native_websocket_connections;
         if !self.http_only_routes.contains(&route_key)
             && native_connections.allowed(&route_key)
             && let Ok(selected_proxy) = &proxy
         {
             facts.connect_attempts += 1;
-            match ClientWebSocket::connect_with_proxy(
+            match AsyncClientWebSocket::connect_with_proxy(
                 &plan.url,
                 &plan.headers,
                 Duration::from_secs(15),
                 selected_proxy.as_deref(),
             )
+            .await
             .and_then(|mut client| {
                 client.set_max_message_bytes(MAX_RESPONSES_WEBSOCKET_BYTES)?;
                 Ok(client)
@@ -175,11 +176,17 @@ impl NativeSession {
 }
 
 impl NativeUpstreamConnection {
-    pub(super) fn metadata(
-        &self,
+    pub(super) async fn close(upstream: &mut Option<Self>) {
+        if let Some(mut upstream) = upstream.take() {
+            upstream.client.close(1000, "").await;
+        }
+    }
+
+    pub(super) async fn metadata(
+        &mut self,
         plan: &NativeWebSocketPlan,
         connected_now: bool,
-        websocket: &mut ObservedWebSocket<'_, '_>,
+        websocket: &mut ObservedWebSocket<'_>,
     ) -> Result<(), WebSocketError> {
         let selected = native_response_headers(
             &serde_json::json!({"headers":self.client.response_headers()}),
@@ -196,9 +203,9 @@ impl NativeUpstreamConnection {
             })
             .collect::<serde_json::Map<_, _>>();
         if !state_headers.is_empty() {
-            websocket.send_json(
-                &serde_json::json!({"type":"response.metadata","headers":state_headers}),
-            )?;
+            websocket
+                .send_json(&serde_json::json!({"type":"response.metadata","headers":state_headers}))
+                .await?;
         }
         Ok(())
     }

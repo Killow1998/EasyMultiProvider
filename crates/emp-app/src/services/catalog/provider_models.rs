@@ -41,9 +41,7 @@ pub(super) fn provider(state: &ServerState, config: &Value, id: &str) -> Option<
     Some(provider)
 }
 
-fn identity(provider: &Value) -> String {
-    // Connection identity only; renaming a service keeps its saved model list.
-    // Credentials are used in memory, and only the digest is stored on disk.
+fn connection_identity_digest(provider: &Value) -> String {
     let mut fields: Vec<_> = [
         "id",
         "base_url",
@@ -85,17 +83,17 @@ pub(super) fn load(state: &ServerState, provider: &Value) -> Option<SavedModels>
     }
     let bytes = read_file_limited(&path, emp_state::MAX_TRANSACTION_FILE_BYTES).ok()?;
     let mut saved: SavedModels = serde_json::from_slice(&bytes).ok()?;
-    if saved.identity != identity(provider) {
+    if saved.identity != connection_identity_digest(provider) {
         return None;
     }
-    saved.models =
-        emp_state::official_registry::enrich_catalog_models(provider.as_object()?, saved.models);
-    state
-        .backend
-        .usage
-        .ledger
-        .prices
-        .enrich_models(provider.as_object()?, &mut saved.models);
+    let registry = (state.backend.configuration.official_models)();
+    let provider = provider.as_object()?;
+    saved.models = registry.enrich_catalog_models(provider, saved.models);
+    state.backend.usage.ledger.prices.enrich_models(
+        provider,
+        registry.identify_provider(provider).as_deref(),
+        &mut saved.models,
+    );
     Some(saved)
 }
 
@@ -105,7 +103,7 @@ pub(super) fn save(
     models: Vec<Value>,
 ) -> Result<SavedModels, ()> {
     let saved = SavedModels {
-        identity: identity(provider),
+        identity: connection_identity_digest(provider),
         updated_at: emp_state::observed_at_now(),
         models,
     };
@@ -115,8 +113,9 @@ pub(super) fn save(
 }
 
 pub(super) fn unchanged(state: &ServerState, config: &Value, expected: &Value) -> bool {
-    provider(state, config, expected["id"].as_str().unwrap_or_default())
-        .is_some_and(|current| identity(&current) == identity(expected))
+    provider(state, config, expected["id"].as_str().unwrap_or_default()).is_some_and(|current| {
+        connection_identity_digest(&current) == connection_identity_digest(expected)
+    })
 }
 
 #[cfg(test)]
@@ -128,7 +127,7 @@ mod tests {
     #[test]
     fn cached_model_lists_gain_capabilities_without_refetch_or_disk_rewrite() {
         for claude_cli in [false, true] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory = emp_test_support::fixture_dir().unwrap();
             let root = directory.path();
             let config_path = root.join("config.json");
             let mut raw = json!({

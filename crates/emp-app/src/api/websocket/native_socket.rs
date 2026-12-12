@@ -1,15 +1,16 @@
 use super::Turn;
-use super::duplex::{Duplex, Message};
+use super::socket::{ClientRequest, Downstream, DownstreamEvent, PendingTurns};
 use crate::app::ServerState;
 use crate::services::events::stream_event_activity;
 use crate::services::events::terminal_stream_event;
 use crate::services::native_connections::RouteKey;
 use crate::services::observation::continuation::ContinuationReason;
-use crate::services::{activity::ActivityGuard, native};
+use crate::services::{native, request_outcome::RequestGuard};
 use crate::util::random_hex;
-use emp_transport::FailureClass;
+use emp_transport::{AsyncClientWebSocket, ClientWebSocketError, FailureClass, WebSocketEvent};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, io, time::Duration};
+use tokio::time::Instant;
 mod connection;
 mod errors;
 mod prefill;
@@ -21,85 +22,151 @@ pub(super) use errors::{native_stream_error_value, previous_response_error};
 pub(super) struct NativeSession {
     upstream: Option<NativeUpstreamConnection>,
     http_only_routes: BTreeSet<RouteKey>,
+    pub(super) pending_request: PendingTurns,
     missing_connection: Option<(ContinuationReason, Option<u16>)>,
 }
 
 pub(super) enum NativeTurnResult<'a> {
     Finished,
     Closed,
-    HttpFallback(
-        Option<ActivityGuard<'a>>,
-        Option<Box<crate::services::request_outcome::RequestOutcome<'a>>>,
-    ),
+    HttpFallback(Option<Box<RequestGuard<'a>>>),
 }
 
 impl NativeSession {
-    pub(super) fn service_idle_upstream(&mut self) {
-        let Some(upstream) = self.upstream.as_mut() else {
-            return;
-        };
-        if !matches!(upstream.client.service_idle_control(), Ok(true)) {
-            self.missing_connection = Some((
-                ContinuationReason::UpstreamDisconnected,
-                upstream.client.peer_close_code(),
-            ));
-            self.upstream = None;
+    pub(super) async fn close_upstream(&mut self) {
+        NativeUpstreamConnection::close(&mut self.upstream).await;
+    }
+
+    pub(super) async fn read_idle_upstream(
+        &mut self,
+    ) -> Result<WebSocketEvent, ClientWebSocketError> {
+        match self.upstream.as_mut() {
+            Some(upstream) => upstream.client.read_idle().await,
+            None => std::future::pending().await,
         }
     }
 
-    pub(super) fn serve<'a>(
+    pub(super) async fn finish_idle_read(
         &mut self,
-        state: &'a ServerState,
+        event: Result<WebSocketEvent, ClientWebSocketError>,
+    ) {
+        let upstream = self
+            .upstream
+            .as_mut()
+            .expect("idle read requires an upstream socket");
+        if let Ok(WebSocketEvent::Ping(payload)) = event
+            && upstream.client.send_pong(&payload).await.is_ok()
+        {
+            return;
+        }
+        self.missing_connection = Some((
+            ContinuationReason::UpstreamDisconnected,
+            upstream.client.peer_close_code(),
+        ));
+        self.close_upstream().await;
+    }
+
+    pub(super) async fn serve<'a>(
+        &mut self,
+        state: &'a std::sync::Arc<ServerState>,
         turn: &Turn,
-        websocket: &mut super::ObservedWebSocket<'_, '_>,
-        downstream: Option<&std::net::TcpStream>,
-        pending_request: &mut Option<String>,
+        websocket: &mut super::ObservedWebSocket<'_>,
     ) -> NativeTurnResult<'a> {
-        let native_connections = &state.backend.transport.native_connections;
+        let native_connections = &state.backend.native_websocket_connections;
         let Turn {
             route,
             config,
             body: request_body,
             headers: request_headers,
             scope: request_scope,
+            hooks,
             ..
         } = turn;
-        let (mut plan, native_account) = match native::websocket_plan(
-            state,
-            route,
-            config,
-            request_body,
-            request_headers,
-        ) {
+        let (mut plan, identity) = match tokio::task::block_in_place(|| {
+            native::websocket_plan(state, route, config, request_body, request_headers)
+        }) {
             Ok(plan) => plan,
             Err(error) => {
-                websocket.reject(state, route, request_body, request_headers,
-                    &serde_json::json!({"type":"error","status":error.status,"error":error.body["error"]}));
+                websocket.reject(state, route, request_body, request_headers, hooks,
+                    &serde_json::json!({"type":"error","status":error.status,"error":error.body["error"]})).await;
+                return NativeTurnResult::Finished;
+            }
+        };
+        use crate::{
+            modules::{AccessContext, AccessOperation, legacy_policy},
+            server::disconnect::UpstreamCancel,
+        };
+        let (control, mut monitor) = super::control::TurnControl::start(
+            state,
+            websocket,
+            std::mem::take(&mut self.pending_request),
+        );
+        let checked = legacy_policy(state)
+            .check_outbound(
+                route,
+                AccessOperation::Websocket,
+                identity.clone(),
+                plan.payload["service_tier"].as_str(),
+                AccessContext::new(
+                    request_headers,
+                    Some(&mut UpstreamCancel::WebSocketPeer(&mut monitor)),
+                )
+                .with_hooks(hooks),
+            )
+            .await;
+        if matches!(
+            control
+                .finish_access(websocket, &mut self.pending_request, &monitor)
+                .await,
+            super::TurnResult::Closed
+        ) {
+            return NativeTurnResult::Closed;
+        }
+        if monitor.is_interrupted() {
+            return NativeTurnResult::Finished;
+        }
+        let attachment = match checked {
+            Ok(attachment) => attachment,
+            Err(error) => {
+                websocket.reject(state, route, request_body, request_headers, hooks,
+                    &serde_json::json!({"type":"error","status":error.status,"error":error.body["error"]})).await;
                 return NativeTurnResult::Finished;
             }
         };
         let previous = request_body
             .get("previous_response_id")
             .and_then(Value::as_str);
-        let (route_key, connected_now) = match self.prepare_connection(
-            state,
-            &plan,
-            previous,
-            websocket.observation.native_continuation(),
-        ) {
+        let (route_key, connected_now) = match self
+            .prepare_connection(
+                state,
+                &plan,
+                previous,
+                websocket.observation.native_continuation(),
+            )
+            .await
+        {
             Ok(connection) => connection,
             Err(reason) => {
-                websocket.reject(
-                    state,
-                    route,
-                    request_body,
-                    request_headers,
-                    &previous_response_error(reason),
-                );
+                websocket
+                    .reject(
+                        state,
+                        route,
+                        request_body,
+                        request_headers,
+                        hooks,
+                        &previous_response_error(reason),
+                    )
+                    .await;
                 return NativeTurnResult::Finished;
             }
         };
-        let (activity, fallback_usage) = if let Some(upstream) = self.upstream.as_mut() {
+        let Self {
+            upstream: native_upstream,
+            pending_request,
+            missing_connection,
+            ..
+        } = self;
+        let fallback_usage = if let Some(upstream) = native_upstream.as_mut() {
             if upstream.replay_inline_ids {
                 emp_protocol::native_responses::remove_inline_input_ids(&mut plan.payload);
             }
@@ -107,35 +174,39 @@ impl NativeSession {
                 .observation
                 .native_continuation()
                 .connection_reused = Some(!connected_now);
-            if upstream.metadata(&plan, connected_now, websocket).is_err() {
+            if upstream
+                .metadata(&plan, connected_now, websocket)
+                .await
+                .is_err()
+            {
                 return NativeTurnResult::Closed;
             }
             let client = &mut upstream.client;
             let traffic_before = client.traffic();
             let compression = client.compression_enabled();
-            let Some(mut duplex) = downstream.and_then(|socket| Duplex::new(client, socket).ok())
-            else {
-                websocket
-                    .inner
-                    .close(1011, "websocket readiness setup failed");
-                return NativeTurnResult::Closed;
-            };
-            let mut usage = crate::services::request_outcome::RequestOutcome::new(
+            let mut idle_deadline = Instant::now() + UPSTREAM_IDLE;
+            let mut usage = RequestGuard::prepared(
                 state,
                 route,
                 request_body,
                 request_headers,
-                None,
                 "responses",
+                hooks,
             )
             .started_at(websocket.observation.execution_started())
             .transport("websocket");
-            usage.native_credentials(route, &plan.headers, native_account.as_deref());
-            let activity = state.backend.activity.begin(
-                crate::services::activity::ActivityIdentity::from_route(route),
-            );
+            usage.native_credentials(route, &plan.headers, identity.as_deref());
+            usage.access_usage(attachment);
             let payload = if let Some(prefill) = prefill::Prefill::plan(&plan.payload, &plan.url) {
-                let result = prefill.run(client, &mut duplex, websocket, pending_request);
+                let result = prefill
+                    .run(
+                        state,
+                        client,
+                        &mut idle_deadline,
+                        websocket,
+                        pending_request,
+                    )
+                    .await;
                 websocket.observation.native_continuation().traffic(
                     traffic_before,
                     client.traffic(),
@@ -149,12 +220,16 @@ impl NativeSession {
                         usage.disconnected();
                         return NativeTurnResult::Closed;
                     }
+                    Err(prefill::PrefillError::Draining) => {
+                        usage.drained();
+                        return NativeTurnResult::Closed;
+                    }
                     Err(error) => {
                         if matches!(&error, prefill::PrefillError::Transport(_)) {
                             native_connections.defer(route_key.clone());
                         }
-                        error.report(route, websocket, &mut usage);
-                        self.upstream = None;
+                        error.report(route, websocket, &mut usage).await;
+                        NativeUpstreamConnection::close(native_upstream).await;
                         return NativeTurnResult::Finished;
                     }
                 }
@@ -162,11 +237,11 @@ impl NativeSession {
                 std::borrow::Cow::Borrowed(&plan.payload)
             };
             usage.dispatch();
-            if let Err(error) = client.send_json(&payload) {
+            if let Err(error) = client.send_json(&payload).await {
                 websocket.observation.native_continuation().transport_error =
                     Some(error.to_string());
                 if previous.is_none() {
-                    native_connections.defer(route_key.clone());
+                    native_connections.defer(route_key);
                 }
                 websocket.observation.native_continuation().traffic(
                     traffic_before,
@@ -175,7 +250,7 @@ impl NativeSession {
                 );
                 websocket.observation.native_continuation().reason =
                     Some(ContinuationReason::UpstreamDisconnected);
-                self.upstream = None;
+                NativeUpstreamConnection::close(native_upstream).await;
                 let id = format!("resp_{}", random_hex(16).unwrap_or_else(|_| "0".repeat(32)));
                 let error = native_stream_error_value_for_route(
                     502,
@@ -186,7 +261,7 @@ impl NativeSession {
                     false,
                 );
                 usage.observe(&error);
-                let _ = websocket.send_json(&error);
+                let _ = websocket.send_json(&error).await;
                 return NativeTurnResult::Finished;
             }
             let mut terminal = false;
@@ -196,7 +271,14 @@ impl NativeSession {
             let mut replay_allowed = true;
             let mut connection_expired = false;
             loop {
-                let message = match duplex.next(client, websocket.inner, pending_request.is_none())
+                let message = match next_message(
+                    state,
+                    client,
+                    websocket.inner,
+                    &mut idle_deadline,
+                    pending_request,
+                )
+                .await
                 {
                     Ok(Some(message)) => message,
                     Ok(None) => break,
@@ -217,23 +299,20 @@ impl NativeSession {
                         usage.disconnected();
                         return NativeTurnResult::Closed;
                     }
-                    Message::Downstream(text) => {
-                        if serde_json::from_str::<Value>(&text)
-                            .ok()
-                            .is_some_and(|value| value["type"] == "response.interrupt")
-                        {
-                            if let Err(error) = client.send_text(&text) {
-                                websocket.observation.native_continuation().transport_error =
-                                    Some(error.to_string());
-                                break;
-                            }
-                            state.backend.diagnostics.journal.event("info", "websocket_control", &serde_json::json!({
-                                "type":"response.interrupt", "forwarded":true,
-                                "request_id":crate::services::observation::request::request_id(request_headers)
-                            }));
-                        } else {
-                            *pending_request = Some(text);
+                    Message::ServerDraining => {
+                        usage.drained();
+                        return NativeTurnResult::Closed;
+                    }
+                    Message::Interrupt(ClientRequest(text, _)) => {
+                        if let Err(error) = client.send_text(&text).await {
+                            websocket.observation.native_continuation().transport_error =
+                                Some(error.to_string());
+                            break;
                         }
+                        state.backend.diagnostics.journal.event("info", "websocket_control", &serde_json::json!({
+                            "type":"response.interrupt", "forwarded":true,
+                            "request_id":crate::services::observation::request::request_id(request_headers)
+                        }));
                         continue;
                     }
                 };
@@ -252,7 +331,7 @@ impl NativeSession {
                             retry: true,
                         });
                         usage.dispatch();
-                        if let Err(error) = client.send_json(&retry_payload) {
+                        if let Err(error) = client.send_json(&retry_payload).await {
                             websocket.observation.native_continuation().transport_error =
                                 Some(error.to_string());
                             break;
@@ -284,7 +363,7 @@ impl NativeSession {
                             "error":error.body["error"]
                         });
                         usage.observe(&event);
-                        let _ = websocket.send_json(&event);
+                        let _ = websocket.send_json(&event).await;
                         projected_error = true;
                         break;
                     }
@@ -293,10 +372,12 @@ impl NativeSession {
                 if request_body.get("generate") != Some(&Value::Bool(false))
                     && crate::services::context::outcome(&event) == Some(true)
                 {
-                    crate::services::context::record_payload(state, route, &plan.payload, true);
+                    tokio::task::block_in_place(|| {
+                        crate::services::context::record_payload(state, route, &plan.payload, true)
+                    });
                 }
                 terminal = terminal_stream_event(&event);
-                if websocket.send_upstream_json(&event).is_err() {
+                if websocket.send_upstream_json(&event).await.is_err() {
                     return NativeTurnResult::Closed;
                 }
                 delivered_output |= stream_event_activity(&event).0;
@@ -323,11 +404,11 @@ impl NativeSession {
             websocket.observation.native_continuation().peer_close_code = peer_close_code;
             if terminal {
                 if connection_expired {
-                    self.upstream = None;
+                    NativeUpstreamConnection::close(native_upstream).await;
                 }
                 return NativeTurnResult::Finished;
             }
-            self.upstream = None;
+            NativeUpstreamConnection::close(native_upstream).await;
             if projected_error {
                 return NativeTurnResult::Finished;
             }
@@ -335,7 +416,7 @@ impl NativeSession {
                 native_connections.defer(route_key);
             }
             if !received_upstream_event && peer_close_code == Some(1009) && previous.is_none() {
-                (Some(activity), Some(Box::new(usage)))
+                Some(Box::new(usage))
             } else {
                 let reason = ContinuationReason::UpstreamDisconnected;
                 websocket.observation.native_continuation().reason = Some(reason);
@@ -353,14 +434,74 @@ impl NativeSession {
                     )
                 };
                 usage.observe(&event);
-                let _ = websocket.send_json(&event);
+                let _ = websocket.send_json(&event).await;
                 return NativeTurnResult::Finished;
             }
         } else {
-            (None, None)
+            None
         };
-        self.missing_connection = Some((ContinuationReason::IncrementalFallbackUnavailable, None));
+        *missing_connection = Some((ContinuationReason::IncrementalFallbackUnavailable, None));
         websocket.observation.native_continuation().http_fallback = true;
-        NativeTurnResult::HttpFallback(activity, fallback_usage)
+        NativeTurnResult::HttpFallback(fallback_usage)
+    }
+}
+
+const UPSTREAM_IDLE: Duration = Duration::from_secs(300);
+
+enum Message {
+    Upstream(Value),
+    Interrupt(ClientRequest),
+    DownstreamClosed,
+    ServerDraining,
+}
+
+async fn next_message(
+    state: &ServerState,
+    client: &mut AsyncClientWebSocket,
+    downstream: &Downstream,
+    idle_deadline: &mut Instant,
+    pending: &mut PendingTurns,
+) -> io::Result<Option<Message>> {
+    loop {
+        tokio::select! {
+            biased;
+            _ = super::wait_for_drain(state) => {
+                downstream.close(1001, "EMP connection is draining").await;
+                return Ok(Some(Message::ServerDraining));
+            }
+            _ = tokio::time::sleep_until(*idle_deadline) => return Err(io::ErrorKind::TimedOut.into()),
+            event = downstream.read(), if pending.can_read() => {
+                match downstream.finish_read(event).await {
+                    DownstreamEvent::Text(request) => {
+                        if serde_json::from_str::<Value>(&request.0).ok().is_some_and(|value| value["type"] == "response.interrupt") {
+                            return Ok(Some(Message::Interrupt(request)));
+                        }
+                        pending.push(request);
+                    }
+                    DownstreamEvent::Control => {}
+                    DownstreamEvent::Closed => return Ok(Some(Message::DownstreamClosed)),
+                }
+            }
+            event = client.read() => match event {
+                Ok(WebSocketEvent::Text(text)) => {
+                    *idle_deadline = Instant::now() + UPSTREAM_IDLE;
+                    if let Ok(value @ Value::Object(_)) = serde_json::from_str(&text) {
+                        return Ok(Some(Message::Upstream(value)));
+                    }
+                }
+                Ok(WebSocketEvent::Ping(payload)) => {
+                    *idle_deadline = Instant::now() + UPSTREAM_IDLE;
+                    client.send_pong(&payload).await.map_err(io::Error::other)?;
+                }
+                Ok(WebSocketEvent::Closed { .. }) => {
+                    client.close(1000, "").await;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    client.close(1000, "").await;
+                    return Err(io::Error::other(error));
+                }
+            }
+        }
     }
 }

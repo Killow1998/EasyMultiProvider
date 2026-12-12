@@ -1,46 +1,38 @@
-//! Catalog composition, persistence and identity.
-
 use crate::app::ServerState;
-use crate::services::accounts::account_catalog_headers;
-use emp_state::filesystem::write_catalog_json;
+use crate::services::accounts::subscription_auth_headers;
 use serde_json::Value;
 use std::path::Path;
 use std::path::PathBuf;
 
-pub(crate) mod discovery;
+mod accounts;
+mod discovery;
 mod provider_models;
 mod selection;
 mod sources;
 mod validation;
-pub(crate) use selection::select_models;
-use sources::CatalogSources;
+#[cfg(all(test, unix))]
+pub(crate) use accounts::tests::{
+    NEWER_CATALOG, assert_subscription_refresh_receipt, forget_pending_catalog_publication,
+    land_newer_catalog, publish_pending_for_test,
+};
+pub(crate) use accounts::{
+    BackendRoutes, CatalogOutcome, CatalogRefreshError, CatalogState, account_source_changed,
+    effective_catalog, effective_catalog_until, publish_after_commit, refresh_backend_routes,
+    refresh_catalog, refresh_subscription, request_publication, request_refresh,
+    retry_catalog_publication, run_refresh_worker, stop_refresh_worker,
+};
+pub(crate) use discovery::{
+    DiscoveryError, ProviderDiscovery, discover, metadata as model_metadata,
+    saved_models as saved_provider_models,
+};
+pub(crate) use sources::CatalogSources;
 pub(super) use validation::validate_update;
-
-pub(crate) fn refresh_catalog(state: &ServerState) -> Result<(PathBuf, usize), ()> {
-    let config = state.backend.configuration.read().map_err(|_| ())?;
-    state.catalog_refresh.mark_catalog_publication_pending();
-    let catalog = client_catalog(state, &config);
-    let path = generated_catalog_path(state);
-    let previous = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let changed = previous.as_ref() != Some(&catalog);
-    if changed {
-        write_catalog_json(&path, &catalog).map_err(|_| ())?;
-    }
-    state.catalog_refresh.catalog_publication_succeeded();
-    drop(config);
-    if changed {
-        crate::services::runtime::mark_active_pending(state, "EMP model catalog changed");
-    }
-    Ok((path, catalog["models"].as_array().map_or(0, Vec::len)))
-}
 
 pub(crate) fn generated_catalog_path(state: &ServerState) -> PathBuf {
     let home = state
         .backend
-        .accounts
-        .native_auth_path
+        .codex
+        .auth_path
         .parent()
         .unwrap_or_else(|| Path::new("."));
     emp_state::generated_catalog_path(Some(home))
@@ -48,14 +40,36 @@ pub(crate) fn generated_catalog_path(state: &ServerState) -> PathBuf {
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn response_catalog_etag(state: &ServerState) -> Option<String> {
-    let config = state.backend.configuration.read().ok()?.clone();
-    // The revision identifies the shared catalog, before client-version projection.
-    let catalog = codex_catalog(&config, server_catalog(state, &config));
-    emp_state::catalog_etag(&catalog).ok()
+    effective_catalog(state).ok()?.etag()
 }
 
-pub(crate) fn codex_catalog(config: &Value, catalog: Value) -> Value {
-    let mut catalog = emp_state::config::client_catalog(config, catalog);
+impl BackendRoutes {
+    pub(crate) fn etag(&self) -> Option<String> {
+        let catalog = codex_catalog(&self.config, self.catalog.clone());
+        emp_state::catalog_etag(&catalog).ok()
+    }
+}
+
+pub(crate) fn client_catalog(state: &ServerState, config: &Value) -> Value {
+    selected_client_view(state, config, server_catalog(state, config))
+}
+
+pub(crate) fn client_view(
+    config: &Value,
+    server: Value,
+    version: Option<&str>,
+    with_etag: bool,
+) -> (Value, Option<emp_state::ConfigResult<String>>) {
+    let catalog = codex_catalog(config, server);
+    let etag = with_etag.then(|| emp_state::catalog_etag(&catalog));
+    (
+        emp_codex::merged_catalog::for_client_version(catalog, version),
+        etag,
+    )
+}
+
+fn codex_catalog(config: &Value, server: Value) -> Value {
+    let mut catalog = emp_codex::merged_catalog::client_catalog(config, server);
     for model in catalog["models"].as_array_mut().expect("model catalog") {
         if let Some(slug) = model["slug"]
             .as_str()
@@ -67,69 +81,38 @@ pub(crate) fn codex_catalog(config: &Value, catalog: Value) -> Value {
     catalog
 }
 
-pub(crate) fn client_catalog(state: &ServerState, config: &Value) -> Value {
-    let catalog = codex_catalog(config, server_catalog(state, config));
-    emp_codex::merged_catalog::for_client_version(
-        catalog,
-        state
-            .backend
-            .integration
-            .inventory
-            .selected_trusted_version()
-            .as_deref(),
-    )
+fn selected_client_view(state: &ServerState, config: &Value, server: Value) -> Value {
+    let version = state
+        .backend
+        .integration
+        .inventory
+        .selected_trusted_version();
+    client_view(config, server, version.as_deref(), false).0
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub(crate) fn server_catalog(state: &ServerState, config: &Value) -> Value {
-    let mut catalog = source_catalog(state, config);
-    if state.backend.modules.active(emp_modules::Module::Aero) {
-        super::modules::aero::augment_catalog(config, &mut catalog);
-    }
-    catalog
+    server_catalog_with_routes(state, config).0
 }
 
-pub(crate) fn source_catalog(state: &ServerState, config: &Value) -> Value {
-    let hide_aggregates = !state.backend.modules.active(emp_modules::Module::Aggregate)
-        && config["model_groups"]
-            .as_array()
-            .is_some_and(|groups| !groups.is_empty());
-    let unavailable = state.backend.team.unavailable_providers(
-        state.backend.modules.active(emp_modules::Module::Team),
+pub(crate) fn server_catalog_with_routes(
+    state: &ServerState,
+    config: &Value,
+) -> (Value, crate::modules::catalog_hook::CatalogDelta) {
+    crate::modules::legacy_policy(state).execution_catalog(
         config,
-    );
-    let mut visible = config.clone();
-    if hide_aggregates {
-        visible["model_groups"] = serde_json::json!([]);
-    }
-    if !unavailable.is_empty() {
-        visible["accounts"]
-            .as_array_mut()
-            .expect("normalized accounts")
-            .retain(|account| !unavailable.iter().any(|id| account["id"] == *id));
-        visible["models"]
-            .as_array_mut()
-            .expect("normalized models")
-            .retain(|model| {
-                !unavailable
-                    .iter()
-                    .any(|provider| model["provider"] == *provider)
-            });
-    }
-    CatalogSources::load(state, &mut visible).merged(&visible)
+        state.lifecycle.test_hooks.catalog_now(),
+        None,
+        None,
+    )
 }
 
 pub(crate) fn public_configuration(state: &ServerState, config: &Value) -> Value {
     let mut effective = config.clone();
-    let sources = CatalogSources::load(state, &mut effective);
+    let mut sources = CatalogSources::load(state, &mut effective, None, None);
     let mut public = sources.public_configuration(state, &effective);
-    if state.backend.modules.active(emp_modules::Module::Aero) {
-        public["aero_profiles"] = config
-            .get("aero_profiles")
-            .cloned()
-            .unwrap_or(serde_json::json!([]));
-        super::modules::aero::augment_public(config, &mut public);
-    }
+    let policy = crate::modules::legacy_policy(state);
+    policy.augment_public(config, &effective, &mut public, &mut sources);
     public
 }
 
@@ -138,6 +121,10 @@ pub(crate) fn subscription_options(
     config: &Value,
     id: &str,
 ) -> Result<Vec<Value>, &'static str> {
+    let projection = crate::modules::legacy_policy(state).account_projection(config);
+    let config = projection
+        .as_ref()
+        .map_or(config, |projection| &projection.effective);
     let catalog = if id == "@native" {
         Some(emp_codex::load_native_catalog(config))
     } else {
@@ -145,14 +132,16 @@ pub(crate) fn subscription_options(
             .as_array()
             .and_then(|accounts| accounts.iter().find(|account| account["id"] == id))
             .ok_or("Subscription account is unavailable")?;
-        let auth_path = account["auth_file"]
+        let auth_path = account
+            .get("_emp_catalog_auth_file")
+            .unwrap_or(&account["auth_file"])
             .as_str()
             .filter(|path| !path.is_empty())
             .ok_or("Subscription account is unavailable")?;
         emp_codex::cached_subscription_catalog(
             config.as_object().expect("config"),
             auth_path,
-            || super::account_catalog::catalog_headers(state, config, account),
+            || accounts::catalog_headers(state, config, account),
         )
     };
     Ok(catalog.as_ref().map_or_else(Vec::new, |catalog| {
@@ -169,12 +158,11 @@ pub(crate) fn subscription_model(
     let catalog_auth_path =
         account.and_then(|account| account.get("_emp_catalog_auth_file")?.as_str());
     emp_codex::subscription_route_model(config, slug, account, catalog_auth_path, |account| {
-        account_catalog_headers(account, &state.backend.configuration.vault)
+        subscription_auth_headers(account, &state.backend.configuration.vault)
     })
 }
 
-/// The existing refresh button publishes locally, then schedules subscription
-/// refresh. Scheduling is not evidence of background completion or client load.
+/// Publish locally, then schedule subscription refresh without claiming completion or client load.
 pub(crate) fn refresh_for_management(
     request_id: Option<&str>,
     state: &ServerState,
@@ -186,7 +174,7 @@ pub(crate) fn refresh_for_management(
         |receipt| {
             let result = receipt.step("publish_catalog", || refresh_catalog(state))?;
             receipt.check("catalog_published", Some(true));
-            crate::services::account_catalog::request_refresh(state, false);
+            request_refresh(state, false);
             receipt.fact("subscription_refresh", "scheduled");
             receipt.check("runtime_catalog_matches_target", None);
             Ok(result)

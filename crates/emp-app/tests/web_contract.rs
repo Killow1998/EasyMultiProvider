@@ -1,4 +1,9 @@
-use std::io::{BufRead, BufReader, Read, Write};
+#[path = "support/startup.rs"]
+mod startup;
+
+use emp_test_support::{Deadline, OwnedChild, test_timeout};
+use startup::emp_startup_budget;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -15,9 +20,7 @@ fn canonical_root(directory: &TempDir) -> PathBuf {
 }
 
 fn complete_response(stream: &mut TcpStream) -> Vec<u8> {
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .expect("response timeout");
+    let mut stream = Deadline::after(test_timeout(std::time::Duration::from_secs(5))).io(stream);
     let mut response = Vec::new();
     let mut buffer = [0_u8; 4096];
     loop {
@@ -94,14 +97,27 @@ fn session_from(response: &[u8]) -> String {
         .to_string()
 }
 
-fn spawn_emp(config: &std::path::Path) -> (u16, std::process::Child, String) {
+fn spawn_emp(config: &std::path::Path) -> (u16, OwnedChild, String) {
     let root = config.parent().expect("fixture root");
     std::fs::create_dir_all(root.join("home")).expect("private HOME");
     std::fs::create_dir_all(root.join("codex")).expect("private CODEX_HOME");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_EMP"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_EMP"));
+    command
         .env("HOME", root.join("home"))
         .env("USERPROFILE", root.join("home"))
         .env("CODEX_HOME", root.join("codex"))
+        .env("XDG_CONFIG_HOME", root.join("xdg"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("APPDATA", root.join("appdata"))
+        .env("LOCALAPPDATA", root.join("local-appdata"))
+        .env_remove("EASY_MULTI_PROVIDER_CONFIG")
+        .env_remove("EASY_MULTI_PROVIDER_MASTER_KEY_FILE")
+        .env_remove("EASY_MULTI_PROVIDER_MASTER_KEY")
+        .env_remove("EMP_OFFICIAL_MODELS_PATH")
+        .env_remove("EMP_UPDATE_READY")
+        .env_remove("EMP_UPDATE_RESULT")
+        .env_remove("NVM_DIR")
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("ALL_PROXY", "http://127.0.0.1:1")
@@ -120,15 +136,17 @@ fn spawn_emp(config: &std::path::Path) -> (u16, std::process::Child, String) {
             "0",
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("start EMP");
-    let stdout = child.stdout.take().expect("EMP stdout");
-    let mut stdout = BufReader::new(stdout);
-    let mut ready_line = String::new();
-    stdout
-        .read_line(&mut ready_line)
-        .expect("read readiness output");
+        .stderr(Stdio::inherit());
+    let startup_budget = emp_startup_budget();
+    let child = OwnedChild::spawn(command).expect("start EMP");
+    let deadline = Deadline::after(startup_budget);
+    let read_line = || {
+        child
+            .stdout_line(deadline)
+            .expect("read startup output")
+            .expect("EMP closed startup output")
+    };
+    let ready_line = read_line();
     assert!(
         ready_line.starts_with("EMP listening on http://127.0.0.1:"),
         "unexpected readiness line: {ready_line:?}"
@@ -138,18 +156,12 @@ fn spawn_emp(config: &std::path::Path) -> (u16, std::process::Child, String) {
         .next()
         .and_then(|raw| raw.trim_end().parse::<u16>().ok())
         .expect("readiness line contains a port");
-    let mut config_line = String::new();
-    stdout
-        .read_line(&mut config_line)
-        .expect("read configuration path");
+    let config_line = read_line();
     assert_eq!(
         config_line.trim_end(),
         format!("Configuration file: {}", config.display())
     );
-    let mut proxy_line = String::new();
-    stdout
-        .read_line(&mut proxy_line)
-        .expect("read network proxy");
+    let proxy_line = read_line();
     assert!(
         matches!(
             proxy_line.trim_end(),
@@ -157,20 +169,20 @@ fn spawn_emp(config: &std::path::Path) -> (u16, std::process::Child, String) {
         ),
         "unexpected network line: {proxy_line:?}"
     );
-    let mut bootstrap_line = String::new();
-    stdout
-        .read_line(&mut bootstrap_line)
-        .expect("read bootstrap URL");
+    let bootstrap_line = read_line();
     assert!(bootstrap_line.starts_with("Open in browser: "));
     (port, child, bootstrap_line)
 }
 
 #[test]
 fn version_output_reports_the_running_release() {
-    let output = Command::new(env!("CARGO_BIN_EXE_EMP"))
-        .arg("--version")
-        .output()
-        .expect("run EMP --version");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_EMP"));
+    command.arg("--version");
+    let output = OwnedChild::output(
+        command,
+        Deadline::after(test_timeout(std::time::Duration::from_secs(5))),
+    )
+    .expect("run EMP --version");
     assert!(output.status.success());
     let line_ending = if cfg!(windows) { "\r\n" } else { "\n" };
     assert_eq!(
@@ -182,12 +194,12 @@ fn version_output_reports_the_running_release() {
 
 #[test]
 fn valid_session_persists_across_restart() {
-    let directory = TempDir::new().expect("temporary directory");
+    let directory = emp_test_support::fixture_dir().expect("temporary directory");
     let config = canonical_root(&directory).join("config.json");
     let (port, mut child, bootstrap_line) = spawn_emp(&config);
     let page = request(port, "/", &[]);
     assert!(page.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    assert_eq!(body(&page), emp_app::WEB_INDEX_BYTES);
+    assert_eq!(body(&page), include_bytes!("../web/index.html").as_slice());
     // Fetch the shipped page's actual assets through the same listener used by
     // the browser. Feature extraction must not leave a working HTML shell with
     // missing scripts/styles or require a login to render the sign-in page.
@@ -226,12 +238,10 @@ fn valid_session_persists_across_restart() {
         .map(|(_, token)| token.to_string())
         .expect("bootstrap token");
     let session = session_from(&bootstrap_session(port, &token));
-    child.kill().expect("stop first EMP");
-    child.wait().expect("reap first EMP");
+    child.terminate().expect("stop and reap first EMP");
 
     let (port, mut child, _) = spawn_emp(&config);
     let restored = request(port, "/api/config", &[&format!("X-EMP-Session: {session}")]);
     assert!(restored.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    child.kill().expect("stop restarted EMP");
-    child.wait().expect("reap restarted EMP");
+    child.terminate().expect("stop and reap restarted EMP");
 }

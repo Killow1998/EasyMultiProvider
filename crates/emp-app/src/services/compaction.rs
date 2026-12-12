@@ -1,16 +1,15 @@
-//! Destination-model compaction and portable summaries.
-
 use crate::app::ServerState;
+use crate::modules::callbacks::CallbackCancel;
+use crate::services::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::util::random_hex;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE;
-use emp_core::ResolvedRoute;
+use emp_domain::ResolvedRoute;
 use emp_router::CompleteResponse;
-use emp_router::ExternalRouter;
 use emp_router::ProjectionIds;
 use emp_router::RouterError;
+use emp_router::failure_policy::protocol_fallback_allowed;
 use emp_router::protocol_candidates;
-use emp_transport::protocol_fallback_allowed;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -20,7 +19,7 @@ const MAX_EXTERNAL_COMPACTION_SUMMARY_CHARS: usize = 256 * 1024;
 
 pub(crate) enum CompactionError {
     InvalidSummary(&'static str),
-    Route(emp_core::RouteResolutionError),
+    Route(emp_domain::RouteResolutionError),
     Execution(SummaryExecutionError),
 }
 
@@ -38,8 +37,8 @@ pub(crate) fn execute_summary_request(
     body: &Value,
     incoming: &BTreeMap<String, String>,
     ids: &ProjectionIds,
-    monitor: Option<&mut crate::services::disconnect::DisconnectMonitor>,
-    usage: &mut crate::services::request_outcome::RequestOutcome<'_>,
+    monitor: Option<&mut UpstreamCancel<'_>>,
+    usage: &mut crate::services::request_outcome::RequestGuard<'_>,
 ) -> Result<(CompleteResponse, ResolvedRoute), SummaryExecutionError> {
     if crate::services::claude_cli::selected(route) {
         return match crate::services::claude_cli::execute_complete(
@@ -49,7 +48,7 @@ pub(crate) fn execute_summary_request(
             incoming,
             monitor,
             usage,
-            &mut |_, _| Ok(()),
+            |_, _, _| Ok(()),
         ) {
             Ok(completion) => Ok((completion.response, completion.route)),
             Err(crate::services::claude_cli::ClaudeCliError::Router(error)) => {
@@ -62,24 +61,22 @@ pub(crate) fn execute_summary_request(
         };
     }
 
-    let router = ExternalRouter::new(&state.backend.transport.client)
-        .with_gemini_signatures(state.backend.transport.gemini_signatures.clone());
+    let cancel = monitor
+        .as_deref()
+        .and_then(UpstreamCancel::callback)
+        .cloned();
+    let cancelled = || cancel.as_ref().is_some_and(CallbackCancel::is_cancelled);
+    let router = super::external::router(state, &cancelled);
     usage.candidate(route);
     usage.dispatch();
-    match crate::services::disconnect::raced(
+    match UpstreamCancel::raced(
         &state.backend.transport.runtime,
         monitor,
         router.execute_complete(route, body, incoming, ids),
     ) {
-        crate::services::disconnect::DisconnectRace::Ready(Ok(response)) => {
-            Ok((response, route.clone()))
-        }
-        crate::services::disconnect::DisconnectRace::Ready(Err(error)) => {
-            Err(SummaryExecutionError::Router(error))
-        }
-        crate::services::disconnect::DisconnectRace::Disconnected => {
-            Err(SummaryExecutionError::Disconnected)
-        }
+        DisconnectRace::Ready(Ok(response)) => Ok((response, route.clone())),
+        DisconnectRace::Ready(Err(error)) => Err(SummaryExecutionError::Router(error)),
+        DisconnectRace::Disconnected => Err(SummaryExecutionError::Disconnected),
     }
 }
 
@@ -165,10 +162,7 @@ pub(crate) fn summary_output(value: &Value) -> Result<String, &'static str> {
         .ok_or("summary_output_missing")
 }
 
-pub(crate) fn external_compaction_from_summary(
-    body: &Value,
-    summary: &str,
-) -> Result<Value, CompactionError> {
+fn external_compaction_from_summary(body: &Value, summary: &str) -> Result<Value, CompactionError> {
     if summary.trim().is_empty() {
         return Err(CompactionError::InvalidSummary("summary_empty"));
     }
@@ -207,20 +201,17 @@ pub(crate) fn external_compaction_response(
     body: &Value,
     incoming: &BTreeMap<String, String>,
     ids: &ProjectionIds,
-    mut monitor: Option<&mut crate::services::disconnect::DisconnectMonitor>,
-    usage: &mut crate::services::request_outcome::RequestOutcome<'_>,
+    mut monitor: Option<&mut UpstreamCancel<'_>>,
+    usage: &mut crate::services::request_outcome::RequestGuard<'_>,
 ) -> Result<(Value, ResolvedRoute), CompactionError> {
     let summary_body = compaction_summary_body(body);
     let candidates = protocol_candidates(route);
-    let mut activity_guard = None;
     for (index, protocol) in candidates.iter().copied().enumerate() {
         let candidate = route
             .with_protocol(protocol)
             .map_err(CompactionError::Route)?;
-        if activity_guard.is_none() {
-            activity_guard = Some(state.backend.activity.begin(
-                crate::services::activity::ActivityIdentity::from_route(route),
-            ));
+        if index == 0 {
+            usage.track_route();
         }
         match execute_summary_request(
             state,

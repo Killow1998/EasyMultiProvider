@@ -1,10 +1,8 @@
-//! Services providers.
 use crate::app::ServerState;
-use emp_core::ResolvedRoute;
 use emp_state::VaultStore;
+use emp_state::config::{LearnedProtocol, ProtocolSave, remember_learned_protocol};
 use emp_state::provider_api_key;
-use emp_state::remember_resolved_protocol;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub(crate) fn hydrate_provider_keys(config: &mut Value, vault: &VaultStore) {
     let Some(providers) = config.get_mut("providers").and_then(Value::as_array_mut) else {
@@ -18,17 +16,27 @@ pub(crate) fn hydrate_provider_keys(config: &mut Value, vault: &VaultStore) {
     }
 }
 
-pub(crate) fn persist_protocol_observation(state: &ServerState, route: &ResolvedRoute) {
-    let Ok(mut config) = state.backend.configuration.edit() else {
+pub(crate) fn save_learned_protocol(state: &ServerState, candidate: Option<LearnedProtocol>) {
+    let Some(candidate) = candidate else {
         return;
     };
-    let Ok(Some(updated)) = remember_resolved_protocol(
-        &config,
-        &route.provider_id,
-        &route.requested_model,
-        route.protocol.as_config_str(),
-    ) else {
+    let configuration = &state.backend.configuration;
+    let Ok(mut config) = configuration.edit() else {
         return;
     };
-    let _ = config.commit(&updated);
+    match remember_learned_protocol(&config, &candidate, configuration.official_models) {
+        Ok(ProtocolSave::Updated(updated)) => {
+            let _ = config.commit(&updated);
+        }
+        Ok(ProtocolSave::IdentityChanged) => state.backend.diagnostics.journal.event(
+            "warning",
+            "protocol_observation_discarded",
+            &json!({
+                "provider_id": candidate.provider_id,
+                "model_id": candidate.requested_model,
+                "reason": "route_identity_changed",
+            }),
+        ),
+        Ok(ProtocolSave::Superseded) | Err(_) => {}
+    }
 }

@@ -7,7 +7,7 @@ fn native_catalog_model_reaches_the_native_transport_boundary() {
         "id":"resp_native_fixture","object":"response","status":"completed",
         "model":"gpt-native-fixture","output":[]
     }));
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = emp_test_support::fixture_dir().expect("temporary directory");
     let root = canonical_root(&directory);
     let catalog = root.join("models_cache.json");
     std::fs::write(
@@ -67,7 +67,7 @@ fn native_catalog_model_reaches_the_native_transport_boundary() {
 
 #[test]
 fn quota_events_are_bounded_authenticated_and_revision_driven() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = emp_test_support::fixture_dir().expect("temporary directory");
     let config = canonical_root(&directory).join("config.json");
     std::fs::write(&config, b"{}").expect("write config");
     let server = ServerHandle::start_with_config(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &config)
@@ -90,7 +90,13 @@ fn quota_events_are_bounded_authenticated_and_revision_driven() {
     );
 
     let mut streams = (0..QUOTA_EVENT_SLOT_LIMIT)
-        .map(|_| open_quota_events(&server, &session))
+        .map(|index| {
+            let mut stream = open_quota_events(&server, &session);
+            if index != 0 {
+                stop_sse_at_chunk_boundary(&mut stream);
+            }
+            stream
+        })
         .collect::<Vec<_>>();
     let excess = request(&server, "/api/accounts/events", &[&session]);
     assert!(
@@ -99,12 +105,14 @@ fn quota_events_are_bounded_authenticated_and_revision_driven() {
     );
     assert!(excess.contains("Retry-After: 15\r\n"));
 
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+    set_sse_deadline(&mut streams[0], &deadline);
     notify_quota_update(&server.state, "@native", Some("quota_auth_required"));
     assert_eq!(
-        read_sse_frame(&mut streams[0]),
-        "event: quota-updated\ndata: {}\n"
+        read_sse_frame(&mut streams[0]).raw(),
+        "event: quota-updated\ndata: {}\n\n"
     );
-    let accounts = request(&server, "/api/accounts", &[&session]);
+    let accounts = request_before(&server, "/api/accounts", &[&session], &deadline);
     assert!(accounts.starts_with("HTTP/1.1 200 OK\r\n"), "{accounts}");
     let accounts: Value = serde_json::from_str(
         accounts
@@ -115,16 +123,22 @@ fn quota_events_are_bounded_authenticated_and_revision_driven() {
     .expect("account state");
     assert_eq!(accounts["refresh_errors"]["@native"], "quota_auth_required");
 
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+    set_sse_deadline(&mut streams[0], &deadline);
     notify_quota_update(&server.state, "@native", None);
     assert_eq!(
-        read_sse_frame(&mut streams[0]),
-        "event: quota-updated\ndata: {}\n"
+        read_sse_frame(&mut streams[0]).raw(),
+        "event: quota-updated\ndata: {}\n\n"
     );
+    deadline.accept((), "second quota notification").unwrap();
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+    set_sse_deadline(&mut streams[0], &deadline);
     server.shutdown().expect("shutdown");
     let mut tail = Vec::new();
     streams[0]
         .read_to_end(&mut tail)
         .expect("quota stream closes during shutdown");
+    deadline.accept((), "quota stream EOF").unwrap();
 }
 
 #[cfg(unix)]
@@ -132,7 +146,7 @@ fn quota_events_are_bounded_authenticated_and_revision_driven() {
 fn native_and_imported_quota_refresh_cross_the_management_boundary() {
     use std::os::unix::fs::PermissionsExt;
 
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = emp_test_support::fixture_dir().expect("temporary directory");
     let root = crate::tests::credential_root(&directory);
     let auth_path = root.join("auth.json");
     let original_auth = serde_json::to_vec(&json!({
@@ -568,7 +582,7 @@ for line in sys.stdin:
 fn quota_rate_limit_http_error_is_safe() {
     use std::os::unix::fs::PermissionsExt;
 
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = emp_test_support::fixture_dir().expect("temporary directory");
     let root = crate::tests::credential_root(&directory);
     let account_root = root.join("state").join("accounts");
     let auth_file = account_root.join("rate-limited").join("auth.json.enc");

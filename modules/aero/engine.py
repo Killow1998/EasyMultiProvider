@@ -389,10 +389,11 @@ def expand_continuation(body, state):
 
 
 class Engine:
-    def __init__(self, config, backend, save):
+    def __init__(self, config, backend, save, role_backend=None):
         self.config = config
         self.backend = backend
         self.save = save
+        self.role_backend = role_backend
 
     def needs_history(self, body, state):
         source = body.get("input", [])
@@ -578,7 +579,11 @@ class Engine:
             started = time.monotonic()
             if events:
                 events.begin_model()
-            result = self.backend(upstream, cancelled)
+            result = (
+                self.role_backend(upstream, cancelled, role)
+                if self.role_backend
+                else self.backend(upstream, cancelled)
+            )
             if cancelled():
                 raise AeroError("request cancelled", 499)
             if result.get("status") not in (None, "completed"):

@@ -26,7 +26,7 @@ fn failed_turn_checkpoint() -> Vec<Value> {
 #[test]
 fn model_switch_recovers_exact_committed_checkpoint_from_a_failed_turn() {
     for compressed in [false, true] {
-        let directory = tempdir().unwrap();
+        let directory = fixture_dir().unwrap();
         let records = failed_turn_checkpoint();
         let path = if compressed {
             write_zstd(
@@ -46,7 +46,7 @@ fn model_switch_recovers_exact_committed_checkpoint_from_a_failed_turn() {
             {"type":"compaction","encrypted_content":"fixture-committed-checkpoint"},
             {"type":"message","role":"user","content":"later turn is already in the request tail"}
         ],"client_metadata":{"x-codex-turn-metadata":json!({"thread_id":THREAD,"turn_id":TURN}).to_string()}});
-        let prepared = emp_history::prepare_owned(request, &BTreeMap::new(), false, &reader)
+        let prepared = emp_context::prepare_owned(request, &BTreeMap::new(), false, &reader)
             .expect("the committed checkpoint survives its owner's later failure");
         let text = prepared.to_string();
         assert!(text.contains("visible work before the committed checkpoint"));
@@ -117,7 +117,7 @@ fn committed_checkpoint_recovery_does_not_reuse_an_older_summary() {
         {"type":"compaction","encrypted_content":"fixture-committed-checkpoint"},
         {"role":"user","content":"continue after checkpoint"}
     ],"client_metadata":{"x-codex-turn-metadata":json!({"thread_id":THREAD,"turn_id":TURN}).to_string()}});
-    let prepared = emp_history::prepare_owned(request, &BTreeMap::new(), false, &reader).unwrap();
+    let prepared = emp_context::prepare_owned(request, &BTreeMap::new(), false, &reader).unwrap();
     let text = prepared.to_string();
     assert!(text.contains("earlier successful summary"), "{text}");
     assert!(
@@ -150,7 +150,7 @@ fn committed_checkpoint_recovery_does_not_reuse_an_older_summary() {
 
 #[test]
 fn committed_child_checkpoint_recovery_preserves_inherited_history() {
-    let directory = tempdir().unwrap();
+    let directory = fixture_dir().unwrap();
     let parent_path = directory
         .path()
         .join(format!("sessions/2026/09/27/{PARENT}.jsonl"));
@@ -175,7 +175,7 @@ fn committed_child_checkpoint_recovery_preserves_inherited_history() {
         {"type":"compaction","encrypted_content":"fixture-committed-checkpoint"},
         {"role":"user","content":"continue child"}
     ],"client_metadata":{"x-codex-turn-metadata":json!({"thread_id":THREAD,"turn_id":TURN}).to_string()}});
-    let prepared = emp_history::prepare_owned(request, &BTreeMap::new(), false, &reader).unwrap();
+    let prepared = emp_context::prepare_owned(request, &BTreeMap::new(), false, &reader).unwrap();
     let text = prepared.to_string();
     assert!(text.contains("inherited work before the fork"), "{text}");
     assert!(
@@ -188,7 +188,7 @@ fn committed_child_checkpoint_recovery_preserves_inherited_history() {
 
 #[test]
 fn inherited_committed_checkpoint_recovery_stops_at_the_fork() {
-    let directory = tempdir().unwrap();
+    let directory = fixture_dir().unwrap();
     let parent_path = directory
         .path()
         .join(format!("sessions/2026/09/27/{PARENT}.jsonl"));
@@ -219,7 +219,7 @@ fn inherited_committed_checkpoint_recovery_stops_at_the_fork() {
         {"type":"compaction","encrypted_content":"fixture-committed-checkpoint"},
         {"role":"user","content":"child's visible tail"}
     ],"client_metadata":{"x-codex-turn-metadata":json!({"thread_id":THREAD,"turn_id":TURN}).to_string()}});
-    let prepared = emp_history::prepare_owned(request, &BTreeMap::new(), false, &reader).unwrap();
+    let prepared = emp_context::prepare_owned(request, &BTreeMap::new(), false, &reader).unwrap();
     let text = prepared.to_string();
     assert!(
         text.contains("visible work before the committed checkpoint"),

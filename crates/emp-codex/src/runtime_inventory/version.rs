@@ -117,7 +117,8 @@ fn probe(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
     if let Some(directory) = launch_directory {
         match super::launcher::path_with_node(&directory, inherited_path.clone()) {
@@ -170,6 +171,10 @@ fn probe(
                 let _ = child.wait();
                 break Err(failure);
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "子进程退出需保留取消或超时检查，按既有固定间隔轮询"
+            )]
             std::thread::sleep(Duration::from_millis(10));
         })
     })();

@@ -1,19 +1,29 @@
-//! WebSocket public types and shared RFC 6455 handshake/framing primitives.
-use crate::websocket_pump::FrameDecoder;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use compression::PerMessageDeflate;
-use network::ReadWrite;
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use std::fmt;
 
 mod client;
 mod compression;
-mod downstream;
+mod frame;
+mod local;
 mod network;
+mod server;
 #[cfg(test)]
 mod tests;
 
-pub use downstream::WebSocketConnection;
+pub use client::AsyncClientWebSocket;
+pub use frame::WebSocketEvent;
+pub use local::LocalWebSocket;
+pub use server::{WebSocketReader, WebSocketWriter, split_websocket};
+#[doc(hidden)]
+pub mod websocket_codec {
+    pub use super::{
+        frame::{FrameDecodeError, FrameDecoder, FramePoll},
+        frame_length_prefix,
+        server::map_downstream_frame_error,
+    };
+}
+pub const DEFAULT_WEBSOCKET_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 const WEBSOCKET_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub const MAX_RESPONSES_WEBSOCKET_BYTES: usize = 128 * 1024 * 1024;
@@ -25,7 +35,8 @@ pub struct WebSocketError {
 }
 
 impl WebSocketError {
-    const fn new(code: u16, message: &'static str) -> Self {
+    #[doc(hidden)]
+    pub const fn new(code: u16, message: &'static str) -> Self {
         Self { code, message }
     }
     pub const fn close_code(self) -> u16 {
@@ -34,7 +45,7 @@ impl WebSocketError {
 }
 
 /// RFC 6455 payload length prefix: 7-bit inline, 126 + u16, or 127 + u64.
-fn frame_length_prefix(length: usize) -> Vec<u8> {
+pub fn frame_length_prefix(length: usize) -> Vec<u8> {
     if length < 126 {
         vec![length as u8]
     } else if length <= u16::MAX as usize {
@@ -76,7 +87,8 @@ pub struct ClientWebSocketError {
     io_kind: Option<std::io::ErrorKind>,
 }
 impl ClientWebSocketError {
-    pub(crate) const fn new(status: u16, message: &'static str) -> Self {
+    #[doc(hidden)]
+    pub const fn new(status: u16, message: &'static str) -> Self {
         Self {
             status,
             message,
@@ -109,18 +121,6 @@ impl fmt::Display for ClientWebSocketError {
     }
 }
 impl std::error::Error for ClientWebSocketError {}
-
-pub struct ClientWebSocket {
-    stream: Box<dyn ReadWrite>,
-    closed: bool,
-    peer_close_code: Option<u16>,
-    response_headers: std::collections::BTreeMap<String, String>,
-    compression: Option<PerMessageDeflate>,
-    max_message_bytes: usize,
-    frame_decoder: FrameDecoder,
-    local_control: bool,
-    traffic: WebSocketTraffic,
-}
 
 /// Complete text application payload bytes. Partial writes/failed decoding
 /// become unknown; framing, control, handshakes and TLS overhead are excluded.

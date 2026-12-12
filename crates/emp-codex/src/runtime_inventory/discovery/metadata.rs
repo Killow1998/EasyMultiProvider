@@ -27,12 +27,11 @@ fn version(value: &str) -> Option<String> {
 pub(super) fn host_version(source: &str, binary: &Path) -> Option<String> {
     match source {
         "codex_app" => {
-            // The outer host, not its nested CodexCLI engine bundle.
-            let bundle = binary
+            let host_bundle = binary
                 .ancestors()
                 .filter(|p| p.extension().is_some_and(|s| s == "app"))
                 .last()?;
-            let bytes = bounded_bytes(&bundle.join("Contents/Info.plist"))?;
+            let bytes = bounded_bytes(&host_bundle.join("Contents/Info.plist"))?;
             let document = plist::Value::from_reader(std::io::Cursor::new(bytes)).ok()?;
             version(
                 document
@@ -56,7 +55,7 @@ mod tests {
     use super::*;
     #[test]
     fn outer_app_and_editor_metadata_are_distinct_from_engine() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = emp_test_support::fixture_dir().unwrap();
         let bundle = dir.path().join("ChatGPT.app");
         std::fs::create_dir_all(bundle.join("Contents")).unwrap();
         std::fs::write(bundle.join("Contents/Info.plist"), "<plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>26.924.22138</string></dict></plist>").unwrap();

@@ -1,5 +1,6 @@
 use super::{canonical_root, request, session_header};
 use crate::lifecycle::ServerHandle;
+use emp_test_support::{Deadline, test_timeout};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -17,8 +18,8 @@ impl TimedUsageUpstream {
         let address = listener.local_addr().expect("usage upstream address");
         let worker = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept usage request");
-            let raw =
-                crate::http::request::read_request_head(&mut stream).expect("usage request head");
+            let raw = crate::server::transport::read_request_head(&mut stream)
+                .expect("usage request head");
             let parsed = crate::http::request::parse_request(&raw.head).expect("usage request");
             let length = parsed
                 .header("Content-Length")
@@ -40,16 +41,28 @@ impl TimedUsageUpstream {
                 .write_all(b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"perf\",\"status\":\"in_progress\",\"model\":\"upstream\"}}\n\n")
                 .expect("usage created event");
             stream.flush().expect("flush usage created event");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "流式上游按固定间隔发送事件，验证用量更新时序"
+            )]
             thread::sleep(Duration::from_millis(120));
             stream
                 .write_all(b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\n")
                 .expect("usage text event");
             stream.flush().expect("flush usage text event");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "流式上游按固定间隔发送事件，验证用量更新时序"
+            )]
             thread::sleep(Duration::from_millis(120));
             stream
                 .write_all(b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"!\"}\n\n")
                 .expect("usage second text event");
             stream.flush().expect("flush usage second text event");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "流式上游按固定间隔发送事件，验证用量更新时序"
+            )]
             thread::sleep(Duration::from_millis(120));
             stream
                 .write_all(b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"perf\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"upstream\",\"output\":[],\"usage\":{\"output_tokens\":120,\"output_tokens_details\":{\"reasoning_tokens\":90}}}}\n\n")
@@ -70,16 +83,13 @@ impl TimedUsageUpstream {
 impl Drop for TimedUsageUpstream {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
-            worker.join().expect("join usage upstream");
+            emp_test_support::join_check(worker, "join usage upstream");
         }
     }
 }
 
 fn post_response_stream(server: &ServerHandle, body: &[u8], cookie: &str) -> String {
     let mut stream = TcpStream::connect(server.local_addr()).expect("connect EMP responses");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set response timeout");
     write!(
         stream,
         "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAuthorization: Bearer caller\r\n{cookie}\r\nConnection: close\r\n\r\n",
@@ -89,7 +99,8 @@ fn post_response_stream(server: &ServerHandle, body: &[u8], cookie: &str) -> Str
     .expect("write responses head");
     stream.write_all(body).expect("write responses body");
     let mut response = Vec::new();
-    stream
+    Deadline::after(test_timeout(Duration::from_secs(5)))
+        .io(stream)
         .read_to_end(&mut response)
         .expect("read streamed response");
     String::from_utf8(response).expect("stream response UTF-8")
@@ -98,7 +109,7 @@ fn post_response_stream(server: &ServerHandle, body: &[u8], cookie: &str) -> Str
 #[test]
 fn responses_endpoint_records_visible_generation_and_full_request_rates_separately() {
     let upstream = TimedUsageUpstream::start();
-    let directory = tempfile::tempdir().expect("performance temp directory");
+    let directory = emp_test_support::fixture_dir().expect("performance temp directory");
     let root = canonical_root(&directory);
     let config_path = root.join("config.json");
     let native_auth_path = root.join("codex/auth.json");

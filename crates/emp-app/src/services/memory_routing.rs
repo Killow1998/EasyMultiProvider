@@ -1,10 +1,11 @@
 //! Route existing Codex memory jobs; Codex still owns memory generation and files.
 use crate::app::ServerState;
+use crate::services::management_events::{Change, ManagementEvents};
 use crate::services::request_facts::memory_kind;
 use crate::services::request_preparation::{
     PreparedRequest, RequestOperation, RequestPreparationError, prepare_with_config,
 };
-use emp_core::{Dialect, RouteSource};
+use emp_domain::{Dialect, RouteSource};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -32,15 +33,17 @@ impl MemoryStatus {
 pub(crate) fn prepare(
     state: &ServerState,
     mut body: Value,
-    incoming: &BTreeMap<String, String>,
+    context: crate::modules::AccessContext<'_, '_>,
 ) -> Result<PreparedRequest, RequestPreparationError> {
     let config = state
         .backend
         .configuration
         .snapshot()
         .map_err(|_| RequestPreparationError::ConfigurationUnavailable)?;
+    let empty = BTreeMap::new();
+    let incoming = context.incoming.unwrap_or(&empty);
     let Some(kind) = memory_kind(&body, incoming) else {
-        return prepare_with_config(state, config, body, RequestOperation::Responses, incoming);
+        return prepare_with_config(state, config, body, RequestOperation::Responses, context);
     };
     let (field, effort_field) = if kind == "memory_extraction" {
         ("memory_extraction_model", "memory_extraction_effort")
@@ -71,13 +74,7 @@ pub(crate) fn prepare(
     }
     let selected = config[field].as_str().unwrap_or_default().to_owned();
     if selected.is_empty() {
-        return prepare_with_config(
-            state,
-            config,
-            body,
-            RequestOperation::Responses,
-            &BTreeMap::new(),
-        );
+        return prepare_with_config(state, config, body, RequestOperation::Responses, context);
     }
     let fail = |reason: &'static str| {
         if state
@@ -95,7 +92,7 @@ pub(crate) fn prepare(
     let prior = if kind == "memory_extraction" {
         let anchor = body
             .as_object()
-            .map(|body| emp_history::request_history_anchor(body, incoming))
+            .map(|body| emp_context::request_history_anchor(body, incoming))
             .transpose()
             .map_err(|_| fail("source_conflict"))?;
         let thread = anchor
@@ -125,16 +122,10 @@ pub(crate) fn prepare(
         .and_then(|call| call["account_id"].as_str())
         .unwrap_or("@native");
     let route_model = if account_id == "@native" {
-        if !crate::services::accounts::regular_file(&state.backend.accounts.native_auth_path) {
+        if !crate::services::accounts::regular_file(&state.backend.codex.auth_path) {
             return Err(fail("native_unavailable"));
         }
-        let quota = state
-            .backend
-            .accounts
-            .native_quota
-            .lock()
-            .ok()
-            .and_then(|quota| quota.clone());
+        let quota = state.backend.quota.with_native_quota(Value::clone);
         if crate::services::subscription_quota::current_headroom(quota.as_ref())
             .is_some_and(|quota| quota <= 0.0)
         {
@@ -164,14 +155,8 @@ pub(crate) fn prepare(
         format!("{prefix}/{selected}")
     };
     body["model"] = json!(route_model);
-    let prepared = prepare_with_config(
-        state,
-        config,
-        body,
-        RequestOperation::Responses,
-        &BTreeMap::new(),
-    )
-    .map_err(|error| match error {
+    let prepared = prepare_with_config(state, config, body, RequestOperation::Responses, context)
+        .map_err(|error| match error {
         RequestPreparationError::TeamAccess(_) => error,
         _ => fail("model_unavailable"),
     })?;
@@ -209,7 +194,7 @@ pub(crate) fn error_message(reason: &str) -> &'static str {
     }
 }
 
-pub(crate) fn observe(state: &ServerState, event: &Value) {
+pub(super) fn observe(status: &MemoryStatus, events: &ManagementEvents, event: &Value) {
     if !matches!(
         event["route"].as_str(),
         Some("memory_extraction" | "memory_consolidation")
@@ -227,13 +212,10 @@ pub(crate) fn observe(state: &ServerState, event: &Value) {
     } else {
         Some("request_failed")
     };
-    if state.backend.memory_status.update(
+    if status.update(
         json!({"state":if reason.is_some() {"paused"} else {"ready"},"reason":reason,
             "model":event["upstream_model"],"account_id":event["account_id"],"kind":event["route"]}),
     ) {
-        state
-            .backend
-            .management_events
-            .publish(crate::services::management_events::Change::Quota);
+        events.publish(Change::Quota);
     }
 }

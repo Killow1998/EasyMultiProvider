@@ -1,13 +1,18 @@
-//! A temporary real TUI per user turn. Codex owns history and tool execution.
 mod attachments;
-mod protocol;
 mod session;
 mod terminal;
 mod transcript;
 
-use super::{Cancellation, ClaudeCliCompletion, ClaudeCliError, cancellation_reason, projection};
-use crate::{app::ServerState, services::disconnect::DisconnectMonitor};
-use emp_core::{Protocol, ResolvedRoute};
+use super::{
+    Cancellation, ClaudeCliCompletion, ClaudeCliError, process::CancellationReason, projection,
+    stop_reason,
+};
+use crate::{
+    app::ServerState,
+    modules::callbacks::CallbackCancel,
+    services::disconnect::{DisconnectRace, UpstreamCancel},
+};
+use emp_domain::{Protocol, ResolvedRoute};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, hash_map::DefaultHasher},
@@ -17,9 +22,31 @@ use std::{
     time::Duration,
 };
 
-type SharedTurn = Arc<Mutex<Turn>>;
+type TurnKey = (String, String, bool);
+type SharedTurn = Arc<tokio::sync::Mutex<Option<Turn>>>;
+
 #[derive(Default)]
-pub(crate) struct TurnPool(Mutex<BTreeMap<(String, String), SharedTurn>>);
+pub(crate) struct TurnPool(Mutex<BTreeMap<TurnKey, SharedTurn>>);
+
+struct TurnSlot<'a> {
+    pool: &'a TurnPool,
+    key: TurnKey,
+    turn: SharedTurn,
+}
+
+impl Drop for TurnSlot<'_> {
+    fn drop(&mut self) {
+        let mut pool = self.pool.0.lock().expect("Claude turn pool");
+        if Arc::strong_count(&self.turn) == 2
+            && self.turn.try_lock().is_ok_and(|turn| turn.is_none())
+            && pool
+                .get(&self.key)
+                .is_some_and(|turn| Arc::ptr_eq(turn, &self.turn))
+        {
+            pool.remove(&self.key);
+        }
+    }
+}
 
 enum Reply {
     Dispatched,
@@ -28,16 +55,21 @@ enum Reply {
 }
 
 struct ToolResults {
+    callback: Option<CallbackCancel>,
     input: Vec<Value>,
     tools: Value,
 }
 
 struct Turn {
+    callback: Option<CallbackCancel>,
     sender: mpsc::Sender<ToolResults>,
     receiver: mpsc::Receiver<Reply>,
     cancelled: Arc<Cancellation>,
     worker: Option<JoinHandle<()>>,
     pending: Vec<String>,
+    /// Count and digest of the normalized assistant output a continuation
+    /// must replay before its tool results; the items themselves are not kept.
+    output: (usize, u64),
     turn_id: Option<String>,
     input_len: usize,
     history: u64,
@@ -52,28 +84,36 @@ impl Drop for Turn {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn execute(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The turn executor needs routing, child identity, cancellation, accounting and streamed output"
+)]
+pub(super) fn execute<'request, Output: AsMut<super::RequestGuard<'request>>>(
     state: &ServerState,
     route: &ResolvedRoute,
     body: &Value,
     incoming: &BTreeMap<String, String>,
     executable: &emp_codex::installed_cli::InstalledClaudeCli,
-    mut monitor: Option<&mut DisconnectMonitor>,
-    usage: &mut crate::services::request_outcome::RequestOutcome<'_>,
-    text: &mut dyn FnMut(&str, &str) -> std::io::Result<()>,
+    mut monitor: Option<&mut UpstreamCancel<'_>>,
+    output: &mut Output,
+    mut text: impl FnMut(&mut Output, &str, &str) -> std::io::Result<()>,
 ) -> Result<ClaudeCliCompletion, ClaudeCliError> {
     let candidate = route
         .with_protocol(Protocol::AnthropicMessages)
         .map_err(|_| ClaudeCliError::Failure("unsupported_provider_protocol"))?;
-    usage.candidate(&candidate);
-    let identity = identity(body, incoming);
+    output.as_mut().candidate(&candidate);
+    let callback = monitor
+        .as_deref()
+        .and_then(UpstreamCancel::callback)
+        .cloned();
+    let identity = identity(body, incoming, callback.is_some());
     let stateless = identity.is_none();
     let (key, turn_id) = identity.unwrap_or_else(|| {
         (
             (
                 String::new(),
                 crate::util::random_hex(16).expect("request identity"),
+                false,
             ),
             None,
         )
@@ -82,6 +122,13 @@ pub(super) fn execute(
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let (items, role_context) = match items.split_last() {
+        Some((context, items)) if callback.is_some() && context["role"] == "developer" => {
+            (items, Some(context))
+        }
+        _ => (items, None),
+    };
+    let history = |items: &[Value]| history(body, items, route, role_context);
     let after_user = items
         .iter()
         .rposition(|item| item["role"] == "user")
@@ -95,122 +142,143 @@ pub(super) fn execute(
             )
         })
         .collect::<Vec<_>>();
-    let prior = state
-        .backend
-        .claude_turns
-        .0
-        .lock()
-        .map_err(|_| ClaudeCliError::Failure("claude_cli_capacity_unavailable"))?
-        .get(&key)
-        .cloned();
-    let mut reuse: Option<SharedTurn> = None;
-    if let Some(prior) = prior {
-        let turn = prior
-            .lock()
-            .map_err(|_| ClaudeCliError::Failure("claude_cli_process_failed"))?;
-        if !turn.cancelled.is_cancelled()
+    let slot = state.backend.claude_turns.slot(key);
+    let mut current = if callback.is_some() {
+        match UpstreamCancel::raced(
+            &state.backend.transport.runtime,
+            monitor.as_deref_mut(),
+            slot.turn.lock(),
+        ) {
+            DisconnectRace::Ready(turn) => turn,
+            DisconnectRace::Disconnected => return Err(ClaudeCliError::Disconnected),
+        }
+    } else {
+        slot.turn.blocking_lock()
+    };
+    let stop = || stop_reason(&state.lifecycle.shutdown, callback.as_ref());
+    if callback.is_some()
+        && let Some(reason) = stop()
+    {
+        return Err(reason.into());
+    }
+    let reuse = current.as_ref().is_some_and(|turn| {
+        !turn.cancelled.is_cancelled()
+            && callback.as_ref().is_none_or(|callback| {
+                turn.callback
+                    .as_ref()
+                    .is_some_and(|prior| prior.same_generation(callback))
+            })
             && !turn.pending.is_empty()
             && turn.input_len <= items.len()
-            && turn.history == history(body, &items[..turn.input_len], route)
+            && turn.history == history(&items[..turn.input_len])
+            && (callback.is_none() || {
+                let (count, replayed) = turn.output;
+                let rest = &items[turn.input_len..];
+                rest.len() == count + turn.pending.len()
+                    && digest(&rest[..count]) == replayed
+                    && rest[count..]
+                        .iter()
+                        .all(|item| tool_outputs.contains(&item))
+            })
             && (turn_id.is_none() || turn.turn_id.is_none() || turn_id == turn.turn_id)
             && turn
                 .pending
                 .iter()
                 .all(|id| tool_outputs.iter().any(|item| item["call_id"] == *id))
-        {
-            reuse = Some(Arc::clone(&prior));
-        }
+    });
+    if !reuse {
+        drop(current.take());
+        let cancelled = Arc::new(Cancellation::new());
+        let (sender, input) = mpsc::channel();
+        let (result, receiver) = mpsc::channel();
+        let context = session::Context::prepare(
+            state,
+            &candidate,
+            body,
+            incoming,
+            executable,
+            Arc::clone(&cancelled),
+            callback.clone(),
+        )?;
+        let worker = std::thread::Builder::new()
+            .name("emp-claude-turn".into())
+            .spawn(move || {
+                let mut metrics = transcript::Metrics::default();
+                if let Err(error) = session::run(context, input, &result, &mut metrics) {
+                    let _ = result.send(Reply::Complete(
+                        metrics.output(json!({"answer":"","tool_calls":[]})),
+                        Err(error),
+                    ));
+                }
+            })
+            .map_err(|_| ClaudeCliError::Failure("claude_cli_spawn_failed"))?;
+        *current = Some(Turn {
+            callback: callback.clone(),
+            sender,
+            receiver,
+            cancelled,
+            worker: Some(worker),
+            pending: Vec::new(),
+            output: (0, digest(&[])),
+            turn_id,
+            input_len: items.len(),
+            history: history(items),
+        });
     }
-    let turn = match reuse {
-        Some(turn) => turn,
-        None => {
-            let old = state
-                .backend
-                .claude_turns
-                .0
-                .lock()
-                .map_err(|_| ClaudeCliError::Failure("claude_cli_capacity_unavailable"))?
-                .remove(&key);
-            drop(old);
-            let cancelled = Arc::new(Cancellation::new());
-            let (sender, input) = mpsc::channel();
-            let (result, receiver) = mpsc::channel();
-            let context = session::Context::prepare(
-                state,
-                &candidate,
-                body,
-                incoming,
-                executable,
-                Arc::clone(&cancelled),
-            )?;
-            let worker = std::thread::Builder::new()
-                .name("emp-claude-turn".into())
-                .spawn(move || {
-                    let mut metrics = transcript::Metrics::default();
-                    if let Err(error) = session::run(context, input, &result, &mut metrics) {
-                        let _ = result.send(Reply::Complete(
-                            metrics.output(json!({"answer":"","tool_calls":[]})),
-                            Err(error),
-                        ));
-                    }
-                })
-                .map_err(|_| ClaudeCliError::Failure("claude_cli_spawn_failed"))?;
-            let turn = Arc::new(Mutex::new(Turn {
-                sender,
-                receiver,
-                cancelled,
-                worker: Some(worker),
-                pending: Vec::new(),
-                turn_id,
-                input_len: items.len(),
-                history: history(body, items, route),
-            }));
-            state
-                .backend
-                .claude_turns
-                .0
-                .lock()
-                .map_err(|_| ClaudeCliError::Failure("claude_cli_capacity_unavailable"))?
-                .insert(key.clone(), Arc::clone(&turn));
-            turn
-        }
-    };
-    let mut turn = turn
-        .lock()
-        .map_err(|_| ClaudeCliError::Failure("claude_cli_process_failed"))?;
+    let turn = current.as_mut().expect("Claude turn");
     if !turn.pending.is_empty() {
         turn.input_len = items.len();
-        turn.history = history(body, items, route);
+        turn.history = history(items);
         let selected = tool_outputs
             .into_iter()
             .filter(|item| turn.pending.iter().any(|id| item["call_id"] == *id))
             .cloned()
             .collect::<Vec<_>>();
-        turn.sender
-            .send(ToolResults {
-                input: selected,
-                tools: body["tools"].clone(),
-            })
-            .map_err(|_| ClaudeCliError::Failure("claude_cli_process_failed"))?;
+        let results = ToolResults {
+            callback: callback.clone(),
+            input: selected,
+            tools: body["tools"].clone(),
+        };
+        if callback.as_ref().is_some_and(CallbackCancel::is_cancelled) {
+            drop(current.take());
+            return Err(ClaudeCliError::Disconnected);
+        }
+        if turn.sender.send(results).is_err() {
+            drop(current.take());
+            return Err(ClaudeCliError::Failure("claude_cli_process_failed"));
+        }
     }
     let mut cancelled = None;
-    let (output, completed) = loop {
-        if cancelled.is_none()
-            && let Some(reason) = cancellation_reason(state, &mut monitor)
-        {
-            turn.cancelled.cancel();
-            cancelled = Some(match reason {
-                super::process::CancellationReason::ServerShutdown => ClaudeCliError::ShuttingDown,
-                super::process::CancellationReason::Steering => {
-                    ClaudeCliError::Failure("claude_cli_interrupted")
-                }
-                _ => ClaudeCliError::Disconnected,
+    let (transcript, completed) = loop {
+        if cancelled.is_none() {
+            let reason = stop().or_else(|| {
+                monitor
+                    .as_deref_mut()
+                    .and_then(UpstreamCancel::peer)
+                    .and_then(|monitor| {
+                        let race = state.backend.transport.runtime.block_on(async {
+                            monitor
+                                .race(tokio::time::sleep(Duration::from_millis(25)))
+                                .await
+                        });
+                        matches!(race, DisconnectRace::Disconnected).then(|| {
+                            if monitor.is_interrupted() {
+                                CancellationReason::Steering
+                            } else {
+                                CancellationReason::DownstreamDisconnected
+                            }
+                        })
+                    })
             });
+            if let Some(reason) = reason {
+                turn.cancelled.cancel();
+                cancelled = Some(reason.into());
+            }
         }
         match turn.receiver.recv_timeout(Duration::from_millis(25)) {
-            Ok(Reply::Dispatched) => usage.dispatch(),
+            Ok(Reply::Dispatched) => output.as_mut().dispatch(),
             Ok(Reply::Text(id, delta)) => {
-                if cancelled.is_none() && text(&id, &delta).is_err() {
+                if cancelled.is_none() && text(output, &id, &delta).is_err() {
                     turn.cancelled.cancel();
                     cancelled = Some(ClaudeCliError::Disconnected);
                 }
@@ -227,28 +295,53 @@ pub(super) fn execute(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     };
-    let result =
-        completed.and_then(|()| projection::response_from_cli(&output, &candidate, body, 200));
-    if result.is_err() && output["usage"].is_object() {
-        usage.observe_upstream(
-            &json!({"usage":emp_protocol::anthropic_projection::anthropic_usage(&output["usage"])}),
+    let result = completed.and_then(|()| {
+        if callback.as_ref().is_some_and(CallbackCancel::is_cancelled) {
+            return Err(ClaudeCliError::Disconnected);
+        }
+        projection::response_from_cli(&transcript, &candidate, body, 200)
+    });
+    if result.is_err() && transcript["usage"].is_object() {
+        output.as_mut().observe_upstream(
+            &json!({"usage":emp_protocol::anthropic_projection::anthropic_usage(&transcript["usage"])}),
         );
     }
-    turn.pending = result
+    let output = result
         .as_ref()
         .ok()
-        .into_iter()
-        .flat_map(|response| response.body["output"].as_array().into_iter().flatten())
+        .map(|response| &response.body["output"]);
+    let items = output
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    turn.pending = items
+        .iter()
+        .filter(|item| match item["name"].as_str() {
+            Some("exit_plan_mode" | "enter_plan_mode") => callback.is_none(),
+            _ => true,
+        })
         .filter_map(|item| item["call_id"].as_str().map(str::to_owned))
         .collect();
-    if stateless || turn.pending.is_empty() || result.is_err() {
-        state
-            .backend
-            .claude_turns
-            .0
-            .lock()
-            .map_err(|_| ClaudeCliError::Failure("claude_cli_capacity_unavailable"))?
-            .remove(&key);
+    if stateless || turn.pending.is_empty() {
+        drop(current.take());
+    } else if callback.is_some() {
+        let normalized = items
+            .iter()
+            .cloned()
+            .map(|mut item| {
+                let fields = item.as_object_mut().expect("projected response item");
+                fields.retain(|key, value| match key.as_str() {
+                    "id" | "status" => false,
+                    "namespace" => value != "",
+                    _ => true,
+                });
+                if item["type"] == "message" {
+                    item["content"][0] =
+                        json!({"type":"output_text","text":item["content"][0]["text"]});
+                }
+                item
+            })
+            .collect::<Vec<_>>();
+        turn.output = (normalized.len(), digest(&normalized));
     }
     result.map(|response| ClaudeCliCompletion {
         response,
@@ -256,10 +349,22 @@ pub(super) fn execute(
     })
 }
 
-fn history(body: &Value, items: &[Value], route: &ResolvedRoute) -> u64 {
+fn digest(items: &[Value]) -> u64 {
+    let mut hash = DefaultHasher::new();
+    items.hash(&mut hash);
+    hash.finish()
+}
+
+fn history(
+    body: &Value,
+    items: &[Value],
+    route: &ResolvedRoute,
+    role_context: Option<&Value>,
+) -> u64 {
     let mut hash = DefaultHasher::new();
     (
         items,
+        role_context,
         &body["instructions"],
         &body["reasoning"],
         &body["max_output_tokens"],
@@ -276,7 +381,8 @@ fn history(body: &Value, items: &[Value], route: &ResolvedRoute) -> u64 {
 fn identity(
     body: &Value,
     incoming: &BTreeMap<String, String>,
-) -> Option<((String, String), Option<String>)> {
+    private: bool,
+) -> Option<(TurnKey, Option<String>)> {
     let header = |name: &str| {
         incoming
             .iter()
@@ -285,37 +391,59 @@ fn identity(
     };
     let anchor = body
         .as_object()
-        .and_then(|body| emp_history::request_history_anchor(body, incoming).ok());
-    let thread = anchor
-        .as_ref()
-        .and_then(|anchor| anchor.thread_id.as_deref())
-        .or_else(|| header("session-id"))?;
-    Some((
-        (
-            header("x-emp-caller-id").unwrap_or("local").into(),
-            thread.into(),
-        ),
-        anchor.and_then(|anchor| anchor.turn_id),
-    ))
+        .and_then(|body| emp_context::request_history_anchor(body, incoming).ok());
+    let thread = if private {
+        header("x-emp-aero-role-session").or_else(|| header("session-id"))
+    } else {
+        anchor
+            .as_ref()
+            .and_then(|anchor| anchor.thread_id.as_deref())
+            .or_else(|| header("session-id"))
+    }?;
+    let caller = header("x-emp-caller-id").unwrap_or("local");
+    let key = (caller.into(), thread.into(), private);
+    Some((key, anchor.and_then(|anchor| anchor.turn_id)))
 }
 
 impl TurnPool {
+    fn slot(&self, key: TurnKey) -> TurnSlot<'_> {
+        let turn = self
+            .0
+            .lock()
+            .expect("Claude turn pool")
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        TurnSlot {
+            pool: self,
+            key,
+            turn,
+        }
+    }
+
     pub(crate) fn selected(
         &self,
         route: &ResolvedRoute,
         body: &Value,
         incoming: &BTreeMap<String, String>,
+        callback: Option<&CallbackCancel>,
     ) {
         if super::selected(route)
+            || callback.is_some_and(|cancel| !cancel.claude_cli)
             || body["generate"] == false
             || route.upstream_model == "codex-auto-review"
             || crate::services::request_facts::memory_kind(body, incoming).is_some()
         {
             return;
         }
-        if let Some((key, _)) = identity(body, incoming) {
-            let old = self.0.lock().expect("Claude turn pool").remove(&key);
-            drop(old);
+        if let Some((key, _)) = identity(body, incoming, callback.is_some()) {
+            let mut pool = self.0.lock().expect("Claude turn pool");
+            let idle = pool.get(&key).map(Arc::strong_count) == Some(1);
+            if callback.is_none() || idle {
+                let old = pool.remove(&key);
+                drop(pool);
+                drop(old);
+            }
         }
     }
 }

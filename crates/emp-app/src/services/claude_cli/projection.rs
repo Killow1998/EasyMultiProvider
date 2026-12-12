@@ -27,7 +27,6 @@ fn sanitize_private_reasoning_items(body: &mut Value) {
 }
 
 pub(super) fn proposal_schema() -> Value {
-    // The MCP context carries the catalog; validate proposed identities against it.
     json!({
         "type":"object",
         "additionalProperties":false,
@@ -60,8 +59,6 @@ pub(super) fn effort(body: &Value) -> Result<Option<&'static str>, &'static str>
     else {
         return Ok(None);
     };
-    // Responses represents an absent optional effort as either omission or
-    // JSON null. Neither requests a CLI override; the string "none" does.
     if value.is_null() {
         return Ok(None);
     }

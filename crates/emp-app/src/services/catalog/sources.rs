@@ -1,28 +1,38 @@
 use crate::app::ServerState;
-use crate::services::accounts::{account_credentials, native_auth_document, regular_file};
+use crate::services::accounts::{credentials_from, native_auth_document, regular_file};
+use emp_codex::merged_catalog::CatalogOrigin;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub(super) struct CatalogSources {
+pub(crate) struct CatalogSources {
     pub(super) native: Value,
-    pub(super) accounts: BTreeMap<String, Value>,
+    pub(crate) accounts: BTreeMap<String, Value>,
     duplicates: BTreeMap<String, String>,
     native_is_local_key: bool,
+    registry: emp_state::official_registry::RegistrySource,
 }
 
 impl CatalogSources {
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
-    pub(super) fn load(state: &ServerState, config: &mut Value) -> Self {
+    pub(crate) fn load(
+        state: &ServerState,
+        config: &mut Value,
+        request: Option<&crate::modules::CallHooks>,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
         let native = emp_codex::load_native_catalog(config);
-        let credentials = account_credentials(config, &state.backend.configuration.vault);
+        let team = crate::modules::legacy_policy(state);
+        let credentials = team.catalog_credentials(config, request, deadline, |config| {
+            credentials_from(config, &state.backend.configuration.vault, |account| {
+                account
+                    .get("_emp_catalog_auth_file")
+                    .unwrap_or(&account["auth_file"])
+            })
+        });
         let by_id: BTreeMap<_, _> = credentials
             .iter()
             .map(|(id, auth)| (id.as_str(), auth))
             .collect();
-        state
-            .backend
-            .team
-            .project_subscription_credentials(state, config);
         let mut accounts = BTreeMap::new();
         let configured_accounts = config["accounts"].as_array().expect("normalized accounts");
         for record in configured_accounts {
@@ -47,25 +57,32 @@ impl CatalogSources {
             });
             accounts.insert(id.to_owned(), catalog);
         }
-        let native_auth = native_auth_document(&state.backend.accounts.native_auth_path);
+        let native_auth = native_auth_document(&state.backend.codex.auth_path);
         let duplicates = emp_state::duplicate_account_status(native_auth.as_ref(), &credentials);
         let native_is_local_key = native_auth
             .as_ref()
-            .is_some_and(emp_integration::local_auth::is_local);
+            .is_some_and(emp_codex::configuration::local_auth::is_local);
         Self {
             native,
             accounts,
             duplicates,
             native_is_local_key,
+            registry: state.backend.configuration.official_models,
         }
     }
 
-    pub(super) fn merged(&self, config: &Value) -> Value {
-        let mut catalog = emp_codex::merged_catalog::build_catalog(
+    pub(crate) fn merged(
+        &self,
+        config: &Value,
+        origins: Option<&mut BTreeMap<String, CatalogOrigin>>,
+    ) -> Value {
+        let mut catalog = emp_codex::merged_catalog::build_catalog_with_origins(
             config,
             &self.native,
             &self.accounts,
             &self.duplicates,
+            self.registry,
+            origins,
         );
         if self.native_is_local_key {
             emp_codex::merged_catalog::hide_native_models(&mut catalog, &self.native);
@@ -79,10 +96,7 @@ impl CatalogSources {
             &self.duplicates,
             regular_file,
         );
-        state
-            .backend
-            .team
-            .label_subscription_permissions(&mut public["accounts"]);
+        crate::modules::legacy_policy(state).public_configuration_permissions(config, &mut public);
         public["claude_quota"] = state
             .backend
             .claude_quota
@@ -104,17 +118,21 @@ impl CatalogSources {
             .unwrap_or_else(|_| json!({"unavailable":true}));
         public["native_account"] =
             crate::services::accounts::native_account_snapshot(state, config);
+        public
+    }
+
+    pub(crate) fn render_views(&self, config: &Value, public: &mut Value) {
         let views = emp_codex::management_views::model_views(
             config,
             &self.native,
             &self.accounts,
             &self.duplicates,
             self.native_is_local_key,
+            self.registry,
         );
         public
             .as_object_mut()
             .expect("public config")
             .extend(views.as_object().expect("model views").clone());
-        public
     }
 }

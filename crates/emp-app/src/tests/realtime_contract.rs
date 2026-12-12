@@ -1,12 +1,12 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) struct UpstreamResponse {
-    pub(super) status: u16,
-    pub(super) reason: &'static str,
-    pub(super) content_type: &'static str,
-    pub(super) location: Option<&'static str>,
-    pub(super) body: &'static [u8],
+pub(crate) struct UpstreamResponse {
+    pub(crate) status: u16,
+    pub(crate) reason: &'static str,
+    pub(crate) content_type: &'static str,
+    pub(crate) location: Option<&'static str>,
+    pub(crate) body: &'static [u8],
 }
 
 struct UpstreamRequest {
@@ -16,64 +16,44 @@ struct UpstreamRequest {
     body: Vec<u8>,
 }
 
-pub(super) struct RealtimeUpstream {
+pub(crate) struct RealtimeUpstream {
     address: SocketAddr,
     request: mpsc::Receiver<UpstreamRequest>,
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<std::io::Result<()>>>,
 }
 
 impl RealtimeUpstream {
-    pub(super) fn start(response: UpstreamResponse) -> Self {
+    pub(crate) fn start(response: UpstreamResponse) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind Voice upstream");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking Voice upstream");
         let address = listener.local_addr().expect("Voice upstream address");
         let (sender, request) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&stop);
         let worker = thread::spawn(move || {
-            while !stopped.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        stream
-                            .set_nonblocking(true)
-                            .expect("nonblocking accepted Voice stream");
-                        stream
-                            .set_nonblocking(false)
-                            .expect("blocking accepted Voice stream");
-                        let observed = receive_request(&mut stream);
-                        sender.send(observed).expect("record Voice call");
-                        let location = response
-                            .location
-                            .map(|value| format!("Location: {value}\r\n"))
-                            .unwrap_or_default();
-                        write!(
-                            stream,
-                            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{location}Connection: close\r\n\r\n",
-                            response.status,
-                            response.reason,
-                            response.content_type,
-                            response.body.len()
-                        )
-                        .expect("write Voice response headers");
-                        stream
-                            .write_all(response.body)
-                            .expect("write Voice response body");
-                        break;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => break,
+            loop {
+                let (mut stream, _) = listener.accept()?;
+                let mut input = Deadline::after(test_timeout(Duration::from_secs(5))).io(&stream);
+                if input.peek(&mut [0])? == 0 {
+                    return Ok(());
                 }
+                let observed = receive_request(&mut input);
+                sender.send(observed).expect("record Voice call");
+                let location = response
+                    .location
+                    .map(|value| format!("Location: {value}\r\n"))
+                    .unwrap_or_default();
+                write!(
+                    stream,
+                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{location}Connection: close\r\n\r\n",
+                    response.status,
+                    response.reason,
+                    response.content_type,
+                    response.body.len()
+                )?;
+                stream.write_all(response.body)?;
             }
         });
         Self {
             address,
             request,
-            stop,
             worker: Some(worker),
         }
     }
@@ -88,25 +68,50 @@ impl RealtimeUpstream {
             .expect("upstream call received")
     }
 
-    pub(super) fn no_request(&self) -> bool {
+    #[cfg(unix)]
+    pub(crate) fn assert_only_call(self) {
+        assert_eq!(self.observed().method, "POST");
+        self.assert_no_more_requests();
+    }
+
+    pub(super) fn assert_no_more_requests(mut self) {
+        finish_upstream(self.address, &mut self.worker).expect("finish Voice fake upstream");
+        assert!(
+            matches!(
+                self.request.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ),
+            "unexpected Voice request"
+        );
+    }
+
+    pub(crate) fn no_request(&self) -> bool {
         matches!(self.request.try_recv(), Err(mpsc::TryRecvError::Empty))
     }
 }
 
 impl Drop for RealtimeUpstream {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(self.address);
-        if let Some(worker) = self.worker.take() {
-            worker.join().expect("join Voice fake upstream");
-        }
+        let _ = finish_upstream(self.address, &mut self.worker);
     }
 }
 
-fn receive_request(stream: &mut TcpStream) -> UpstreamRequest {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("upstream read timeout");
+#[test]
+fn dropping_the_realtime_fixture_does_not_propagate_upstream_panics() {
+    let upstream = RealtimeUpstream::start(UpstreamResponse {
+        status: 200,
+        reason: "OK",
+        content_type: "application/json",
+        location: None,
+        body: b"{}",
+    });
+    let mut client = TcpStream::connect(upstream.address).unwrap();
+    client.write_all(b"truncated request").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    drop(upstream);
+}
+
+fn receive_request(stream: &mut impl Read) -> UpstreamRequest {
     let mut raw = Vec::new();
     let mut buffer = [0u8; 4096];
     let (separator, body_length) = loop {
@@ -148,7 +153,7 @@ fn receive_request(stream: &mut TcpStream) -> UpstreamRequest {
     }
 }
 
-fn multipart_offer() -> Vec<u8> {
+pub(crate) fn multipart_offer() -> Vec<u8> {
     let boundary = "VoiceFixtureBoundary";
     format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"sdp\"\r\nContent-Type: application/sdp\r\n\r\nv=0\r\no=offer\r\n\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"session\"\r\nContent-Type: application/json\r\n\r\n{{\"model\":\"gpt-live\",\"delegation\":{{\"type\":\"client\"}}}}\r\n--{boundary}--\r\n"
@@ -181,11 +186,11 @@ fn error_code(raw: &str) -> String {
         .to_owned()
 }
 
-pub(super) fn app_server_for(
+pub(crate) fn app_server_for(
     upstream: &RealtimeUpstream,
     native_auth: &Path,
 ) -> (TempDir, ServerHandle) {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = emp_test_support::fixture_dir().expect("temporary directory");
     let app_config = canonical_root(&directory).join("config.json");
     std::fs::write(
         &app_config,
@@ -197,11 +202,9 @@ pub(super) fn app_server_for(
         .expect("encode fixture config"),
     )
     .expect("write fixture config");
-    let server = ServerHandle::start_with_config_options(
+    let server = ServerHandle::start_for_test(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
-        0,
         &app_config,
-        "missing-test-codex",
         native_auth.to_path_buf(),
     )
     .expect("start realtime fixture server");
@@ -210,7 +213,7 @@ pub(super) fn app_server_for(
 
 #[test]
 fn live_call_forwards_the_native_session_over_real_http() {
-    let directory = tempfile::tempdir().expect("fixture root");
+    let directory = emp_test_support::fixture_dir().expect("fixture root");
     let native_auth = canonical_root(&directory).join("codex/auth.json");
     std::fs::create_dir_all(native_auth.parent().unwrap()).expect("native auth directory");
     std::fs::write(
@@ -270,11 +273,12 @@ fn live_call_forwards_the_native_session_over_real_http() {
     assert_eq!(request.headers["chatgpt-account-id"], "acct-native");
     assert!(!request.headers.contains_key("x-ignored-secret"));
     server.shutdown().expect("shutdown realtime fixture server");
+    upstream.assert_no_more_requests();
 }
 
 #[test]
 fn live_call_preserves_non_success_redirect_without_retry() {
-    let directory = tempfile::tempdir().expect("fixture root");
+    let directory = emp_test_support::fixture_dir().expect("fixture root");
     let native_auth = canonical_root(&directory).join("codex/auth.json");
     std::fs::create_dir_all(native_auth.parent().unwrap()).expect("native auth directory");
     std::fs::write(
@@ -311,6 +315,7 @@ fn live_call_preserves_non_success_redirect_without_retry() {
         "/backend/realtime/calls?intent=quicksilver&architecture=avas"
     );
     server.shutdown().expect("shutdown realtime fixture server");
+    upstream.assert_no_more_requests();
 }
 
 #[test]
@@ -341,7 +346,7 @@ fn live_call_preserves_upstream_auth_error_and_clarifies_empty_unsupported_error
             Some("native_realtime_unsupported"),
         ),
     ] {
-        let directory = tempfile::tempdir().expect("fixture root");
+        let directory = emp_test_support::fixture_dir().expect("fixture root");
         let native_auth = canonical_root(&directory).join("codex/auth.json");
         std::fs::create_dir_all(native_auth.parent().unwrap()).expect("native auth directory");
         std::fs::write(
@@ -371,12 +376,13 @@ fn live_call_preserves_upstream_auth_error_and_clarifies_empty_unsupported_error
         let observed = upstream.observed();
         assert_eq!(observed.path, "/backend/realtime/calls?intent=quicksilver&architecture=avas");
         server.shutdown().expect("shutdown realtime fixture server");
+    upstream.assert_no_more_requests();
     }
 }
 
 #[test]
 fn live_success_requires_location_before_sideband_can_start() {
-    let directory = tempfile::tempdir().expect("fixture root");
+    let directory = emp_test_support::fixture_dir().expect("fixture root");
     let native_auth = canonical_root(&directory).join("codex/auth.json");
     std::fs::create_dir_all(native_auth.parent().unwrap()).expect("native auth directory");
     std::fs::write(
@@ -416,11 +422,12 @@ fn live_success_requires_location_before_sideband_can_start() {
         "/backend/realtime/calls?intent=quicksilver&architecture=avas"
     );
     server.shutdown().expect("shutdown realtime fixture server");
+    upstream.assert_no_more_requests();
 }
 
 #[test]
 fn live_caller_auth_is_checked_before_upstream_connect() {
-    let directory = tempfile::tempdir().expect("fixture root");
+    let directory = emp_test_support::fixture_dir().expect("fixture root");
     let native_auth = canonical_root(&directory).join("codex/auth.json");
     std::fs::create_dir_all(native_auth.parent().unwrap()).expect("native auth directory");
     std::fs::write(
@@ -448,16 +455,13 @@ fn live_caller_auth_is_checked_before_upstream_connect() {
     let (status, _, _) = response_parts(&response);
     assert_eq!(status, 401);
     assert_eq!(error_code(&response), "realtime_caller_unauthorized");
-    assert!(matches!(
-        upstream.request.try_recv(),
-        Err(mpsc::TryRecvError::Empty)
-    ));
     server.shutdown().expect("shutdown realtime fixture server");
+    upstream.assert_no_more_requests();
 }
 
 #[test]
 fn live_call_rejects_duplicate_framing_and_media_headers() {
-    let directory = tempfile::tempdir().expect("fixture root");
+    let directory = emp_test_support::fixture_dir().expect("fixture root");
     let native_auth = canonical_root(&directory).join("codex/auth.json");
     std::fs::create_dir_all(native_auth.parent().unwrap()).expect("native auth directory");
     std::fs::write(
@@ -491,16 +495,13 @@ fn live_call_rejects_duplicate_framing_and_media_headers() {
         assert_eq!(response_parts(&response).0, 400, "{response}");
         assert_eq!(error_code(&response), "realtime_invalid_request");
     }
-    assert!(matches!(
-        upstream.request.try_recv(),
-        Err(mpsc::TryRecvError::Empty)
-    ));
     server.shutdown().expect("shutdown realtime fixture server");
+    upstream.assert_no_more_requests();
 }
 
 #[test]
 fn live_reports_missing_native_auth_after_caller_authentication() {
-    let directory = tempfile::tempdir().expect("fixture root");
+    let directory = emp_test_support::fixture_dir().expect("fixture root");
     let native_auth = canonical_root(&directory).join("codex/auth.json");
     std::fs::create_dir_all(native_auth.parent().unwrap()).expect("native auth directory");
     let upstream = RealtimeUpstream::start(UpstreamResponse {
@@ -524,9 +525,6 @@ fn live_reports_missing_native_auth_after_caller_authentication() {
     let (status, _, _) = response_parts(&response);
     assert_eq!(status, 401);
     assert_eq!(error_code(&response), "native_subscription_unavailable");
-    assert!(matches!(
-        upstream.request.try_recv(),
-        Err(mpsc::TryRecvError::Empty)
-    ));
     server.shutdown().expect("shutdown realtime fixture server");
+    upstream.assert_no_more_requests();
 }

@@ -5,7 +5,7 @@ function createCodexAccountImport({$, tr, api, openModal, closeModal, notice, on
     if (!auth || typeof auth !== 'object' || Array.isArray(auth)) throw new Error(tr("services.auth_json_must_contain_a_json_object"));
     return auth;
   }
-  function form(back = modalReturn()) {
+  function form({back = modalReturn(), done} = {}) {
     openModal(tr("services.import_codex_subscription"), `<div id="codex_import_form">
       <div class="toolbar"><label for="modal_account_auth">${tr("services.auth_json_contents")}</label><button type="button" class="secondary" data-icon="upload" data-ui-action="account-import-file">${tr("services.choose_a_file")}</button></div>
       <p id="account_import_filename" class="muted" hidden></p>
@@ -15,9 +15,10 @@ function createCodexAccountImport({$, tr, api, openModal, closeModal, notice, on
       const name = $('modal_account_name').value.trim();
       if (!name) throw new Error(tr("services.enter_a_name_2"));
       const authJson = parse($('modal_account_auth').value);
-      await api('/api/accounts/import', {method:'POST', body:JSON.stringify({name, auth_json:authJson})});
-      if ($('codex_import_form') === node) closeModal();
+      const account = await api('/api/accounts/import', {method:'POST', body:JSON.stringify({name, auth_json:authJson})});
+      if (!done && node.isConnected) closeModal();
       await onSaved();
+      if (done && node.isConnected) done(account.id);
     }, null, {back});
     const node = $('codex_import_form');
     $('modal_account_auth').focus();
@@ -39,5 +40,5 @@ function createCodexAccountImport({$, tr, api, openModal, closeModal, notice, on
     } catch (error) { if ($('codex_import_form') === owner) notice(error.message, true); }
     finally { input.value = ''; }
   }
-  return {open:() => form(), chooseFile, fileChosen};
+  return {open:form, chooseFile, fileChosen};
 }

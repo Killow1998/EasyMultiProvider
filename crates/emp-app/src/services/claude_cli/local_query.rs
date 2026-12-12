@@ -1,4 +1,3 @@
-//! Authenticated, isolated local control queries shared by quota and model discovery.
 use super::{Cancellation, ClaudeCliError, process, verify_local_subscription};
 use crate::app::ServerState;
 
@@ -18,17 +17,18 @@ pub(super) fn with_login<T>(
         std::fs::create_dir(path).map_err(|_| "claude_cli_temp_unavailable")?;
     }
     let cancelled = Cancellation::new();
-    let login = verify_local_subscription(
-        state,
-        &executable,
-        &home,
-        &config,
-        &cache,
-        temp.path(),
-        &cwd,
-        &cancelled,
-        &mut None,
-    );
+    let command = process::LocalCommandConfig {
+        executable: &executable.executable,
+        child_path: &executable.child_path,
+        home: &home,
+        config_home: &config,
+        cache_home: &cache,
+        temp: temp.path(),
+        working_directory: &cwd,
+    };
+    let login = verify_local_subscription(command, &cancelled, || {
+        super::stop_reason(&state.lifecycle.shutdown, None)
+    });
     let identity = match login {
         Ok(Some(identity)) => identity,
         Err(ClaudeCliError::Failure("claude_cli_capacity_unavailable")) => {
@@ -55,17 +55,5 @@ pub(super) fn with_login<T>(
         .backend
         .management_events
         .publish(crate::services::management_events::Change::Quota);
-    read(
-        process::LocalCommandConfig {
-            executable: &executable.executable,
-            child_path: &executable.child_path,
-            home: &home,
-            config_home: &config,
-            cache_home: &cache,
-            temp: temp.path(),
-            working_directory: &cwd,
-        },
-        generation,
-        &cancelled,
-    )
+    read(command, generation, &cancelled)
 }

@@ -3,8 +3,9 @@
 //! keep a hostile catalog from exhausting memory.
 
 use emp_router::discovery::{
-    discover_gemini_models, discover_generic_models, discover_models, model_metadata,
-    project_anthropic_models, project_gemini_models, project_generic_models,
+    discover_decision_models_with_plan, discover_gemini_models, discover_generic_models,
+    discover_models, model_metadata, project_anthropic_models, project_gemini_models,
+    project_generic_models,
 };
 use emp_transport::{HttpClient, HttpClientConfig, HttpClientPolicy};
 use serde_json::{Value, json};
@@ -350,6 +351,7 @@ async fn discovery_requests_carry_auth_headers_and_follow_pagination() {
     let models = discover_gemini_models(
         &client,
         gemini_provider.as_object().expect("Gemini provider"),
+        &emp_config::official_registry::bundled_snapshot(),
     )
     .await
     .expect("Gemini discovery");
@@ -367,6 +369,7 @@ async fn discovery_requests_carry_auth_headers_and_follow_pagination() {
         &client,
         anthropic_provider.as_object().expect("Anthropic provider"),
         &[],
+        &emp_config::official_registry::bundled_snapshot(),
     )
     .await
     .expect("Anthropic discovery");
@@ -416,9 +419,13 @@ async fn generic_discovery_uses_bounded_native_transport() {
         "api_key": "test-key"
     });
     let client = HttpClient::new(HttpClientPolicy::default()).expect("HTTP client");
-    let models = discover_generic_models(&client, provider.as_object().expect("provider object"))
-        .await
-        .expect("generic discovery");
+    let models = discover_generic_models(
+        &client,
+        provider.as_object().expect("provider object"),
+        &emp_config::official_registry::bundled_snapshot(),
+    )
+    .await
+    .expect("generic discovery");
     server.join().expect("join discovery upstream");
     assert_eq!(models.len(), 2);
 }
@@ -430,18 +437,26 @@ async fn discovery_without_usable_credentials_fails_before_any_network_call() {
         "id": "demo", "base_url": "https://external.example/v1",
         "protocol": "chat_completions", "auth_mode": "api_key"
     });
-    let error = discover_generic_models(&client, provider.as_object().expect("provider object"))
-        .await
-        .expect_err("missing key must fail");
+    let error = discover_generic_models(
+        &client,
+        provider.as_object().expect("provider object"),
+        &emp_config::official_registry::bundled_snapshot(),
+    )
+    .await
+    .expect_err("missing key must fail");
     assert_eq!(error.status(), 503);
 
     let provider = json!({
         "id": "demo", "base_url": "https://external.example/v1",
         "protocol": "chat_completions", "auth_mode": "none"
     });
-    let error = discover_generic_models(&client, provider.as_object().expect("provider object"))
-        .await
-        .expect_err("incompatible auth mode must fail");
+    let error = discover_generic_models(
+        &client,
+        provider.as_object().expect("provider object"),
+        &emp_config::official_registry::bundled_snapshot(),
+    )
+    .await
+    .expect_err("incompatible auth mode must fail");
     assert_eq!(error.status(), 400);
 }
 
@@ -519,4 +534,59 @@ async fn gemini_model_metadata_follows_same_origin_redirect_with_api_key() {
     assert_eq!(metadata["input_token_limit"], 32768);
     assert_eq!(metadata["output_token_limit"], 8192);
     worker.join().expect("join metadata upstream");
+}
+
+#[tokio::test]
+async fn decision_key_and_models_share_the_discovery_deadline() {
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        time::{advance, pause, resume, timeout},
+    };
+
+    let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://{}/v1", server.local_addr().unwrap());
+    let client = HttpClient::new(HttpClientPolicy::default()).unwrap();
+    let fixture_budget = emp_test_support::test_timeout(Duration::from_secs(15)).duration();
+    let (result, ()) = tokio::join!(
+        discover_decision_models_with_plan(&client, &base, "test-key", "openrouter", true, true),
+        async {
+            for (path, body) in [
+                ("/v1/key", "{}"),
+                ("/v1/models?output_modalities=decisions", r#"{"data":[]}"#),
+            ] {
+                let mut stream = timeout(fixture_budget, async {
+                    let (stream, _) = server.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+                    loop {
+                        line.clear();
+                        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            return stream;
+                        }
+                    }
+                })
+                .await
+                .expect("upstream request");
+                pause();
+                advance(Duration::from_secs(40)).await;
+                resume();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let sent = stream.write_all(reply.as_bytes()).await;
+                if path == "/v1/key" {
+                    sent.unwrap();
+                }
+            }
+        }
+    );
+    let error = result.expect_err("the models GET must use the time remaining after the key GET");
+    assert_eq!(error.status(), 504);
+    assert_eq!(error.to_string(), "provider discovery timed out");
 }

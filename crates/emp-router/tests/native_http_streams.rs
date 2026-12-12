@@ -2,7 +2,7 @@
 //! headers rewritten, bad JSON frames are skipped, collaboration tool calls
 //! survive in plaintext mode, and 401/429 openings surface as errors.
 
-use emp_core::{Dialect, Protocol, ResolvedRoute, RouteSource};
+use emp_domain::{Dialect, Protocol, ResolvedRoute, RouteSource};
 use emp_router::native_http::{NativeHttpError, NativeRouter};
 use emp_router::native_request::{NativeAuth, request_headers};
 use emp_transport::{HttpClient, HttpClientPolicy};
@@ -56,6 +56,10 @@ impl NativeUpstream {
                             thread::spawn(move || serve(stream, requests, attempts));
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                            )]
                             thread::sleep(Duration::from_millis(2));
                         }
                         Err(_) => break,
@@ -85,15 +89,15 @@ impl Drop for NativeUpstream {
         self.stop.store(true, Ordering::Release);
         let _ = TcpStream::connect(self.address);
         if let Some(worker) = self.worker.take() {
-            worker.join().expect("join upstream");
+            emp_test_support::join_check(worker, "join upstream");
         }
     }
 }
 
-fn receive(mut stream: &TcpStream) -> RecordedRequest {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("request timeout");
+fn receive(stream: &TcpStream) -> RecordedRequest {
+    let mut stream =
+        emp_test_support::Deadline::after(emp_test_support::test_timeout(Duration::from_secs(5)))
+            .io(stream);
     let mut wire = Vec::new();
     let header_end = loop {
         if let Some(position) = wire.windows(4).position(|window| window == b"\r\n\r\n") {

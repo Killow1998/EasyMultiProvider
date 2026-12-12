@@ -1,6 +1,5 @@
-//! Complete native Responses HTTP forwarding over the shared connection pool.
-//! A request is projected once; retries retain that projection and credential
-//! snapshot except for explicit account refresh and effort fallback.
+//! Project each native request once; retries retain the request and credential snapshot
+//! except for explicit account refresh and effort fallback.
 
 use crate::discovery::python_json_error_message;
 use crate::native_metadata::{native_response_headers, rewrite_native_model_event};
@@ -8,7 +7,7 @@ use crate::{
     MAX_UPSTREAM_BODY_BYTES, MAX_UPSTREAM_ERROR_BYTES, ProjectionIds, RouterError, RouterErrorKind,
     endpoint, response_json_stream_events, retry_after,
 };
-use emp_core::{Dialect, Protocol, ResolvedRoute};
+use emp_domain::{Dialect, Protocol, ResolvedRoute};
 use emp_protocol::collaboration::{
     CollaborationError, prepare_collaboration, restore_collaboration,
 };
@@ -183,10 +182,25 @@ fn compact_endpoint(provider: &Map<String, Value>) -> Result<String, NativeHttpE
     })
 }
 
+type BeforeRequest<'a> = dyn Fn(
+        Option<String>,
+        Option<std::time::Instant>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), NativeHttpError>> + Send + 'a>>
+    + Sync
+    + 'a;
+
+type RefreshHeaders<'a> = dyn Fn(
+        std::time::Instant,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<BTreeMap<String, String>, NativeHttpError>> + Send + 'a>,
+    > + Sync
+    + 'a;
+
 pub struct NativeRouter<'a> {
     client: &'a HttpClient,
     retry_observer: Option<&'a (dyn Fn(NativeRetryDecision) + Sync)>,
-    attempt_observer: Option<&'a (dyn Fn() + Sync)>,
+    before_request: Option<&'a BeforeRequest<'a>>,
+    refresh_headers: Option<&'a RefreshHeaders<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -208,12 +222,12 @@ impl<'a> NativeRouter<'a> {
         Self {
             client,
             retry_observer: None,
-            attempt_observer: None,
+            before_request: None,
+            refresh_headers: None,
         }
     }
 
-    /// Report decisions without depending on an application logger or exposing
-    /// request bodies, account credentials or upstream error text.
+    /// Report retry decisions without exposing request bodies, credentials or upstream error text.
     pub fn with_retry_observer(
         mut self,
         observer: &'a (dyn Fn(NativeRetryDecision) + Sync),
@@ -223,8 +237,13 @@ impl<'a> NativeRouter<'a> {
     }
 
     /// Called after projection and authentication, immediately before HTTP dispatch.
-    pub fn with_attempt_observer(mut self, observer: &'a (dyn Fn() + Sync)) -> Self {
-        self.attempt_observer = Some(observer);
+    pub fn with_before_request(mut self, check: &'a BeforeRequest<'a>) -> Self {
+        self.before_request = Some(check);
+        self
+    }
+
+    pub fn with_refresh_headers(mut self, refresh: &'a RefreshHeaders<'a>) -> Self {
+        self.refresh_headers = Some(refresh);
         self
     }
 
@@ -308,42 +327,19 @@ impl<'a> NativeRouter<'a> {
             body,
             plaintext_collaboration,
             allow_retries,
-            false,
+            (false, None),
             resolve_headers,
         )
         .await
     }
 
-    pub async fn execute_compact<F>(
-        &self,
-        route: &ResolvedRoute,
-        body: &Map<String, Value>,
-        plaintext_collaboration: bool,
-        resolve_headers: F,
-    ) -> Result<NativeCompleteResponse, NativeHttpError>
-    where
-        F: FnMut(bool) -> Result<BTreeMap<String, String>, NativeHttpError>,
-    {
-        self.execute_buffered(
-            route,
-            body,
-            plaintext_collaboration,
-            true,
-            true,
-            resolve_headers,
-        )
-        .await
-    }
-
-    /// Header resolution occurs after projection. `refresh=true` means the
-    /// first account attempt returned 401; failures retain that original 401.
-    async fn execute_buffered<F>(
+    pub async fn execute_buffered<F>(
         &self,
         route: &ResolvedRoute,
         body: &Map<String, Value>,
         plaintext_collaboration: bool,
         allow_retries: bool,
-        compact: bool,
+        (compact, deadline): (bool, Option<std::time::Instant>),
         mut resolve_headers: F,
     ) -> Result<NativeCompleteResponse, NativeHttpError>
     where
@@ -361,10 +357,12 @@ impl<'a> NativeRouter<'a> {
             prepare_collaboration(payload.as_object_mut().expect("projected object"))
                 .map_err(collaboration_error)?;
         }
-        // Native Lite rejects some Zstd requests containing inline images.
         let compress = !has_inline_image(&payload["input"]);
         let mut data = encoded(&payload, compress)?;
-        let deadline = Instant::now() + self.client.policy().timeout_policy().non_stream_wall_clock;
+        let deadline = deadline.map_or_else(
+            || Instant::now() + self.client.policy().timeout_policy().non_stream_wall_clock,
+            Instant::from_std,
+        );
         let url = if compact {
             compact_endpoint(route.provider.value())?
         } else {
@@ -383,24 +381,16 @@ impl<'a> NativeRouter<'a> {
             if headers.is_none() {
                 headers = Some(resolve_headers(false)?);
             }
-            let mut request_headers = headers.as_ref().expect("resolved headers").clone();
-            if compress {
-                request_headers.insert("Content-Encoding".to_owned(), "zstd".to_owned());
+            let request_headers = headers.as_ref().expect("resolved headers").clone();
+            if let Some(check) = self.before_request {
+                check(
+                    payload["service_tier"].as_str().map(str::to_owned),
+                    Some(deadline.into_std()),
+                )
+                .await?;
             }
-            if let Some(observer) = self.attempt_observer {
-                observer();
-            }
-            let opened = timeout_at(
-                deadline,
-                self.client.open(
-                    HttpMethod::Post,
-                    &url,
-                    request_headers,
-                    Some(data.clone()),
-                    false,
-                ),
-            )
-            .await;
+            let send = self.send(&url, request_headers, data.clone(), compress, false);
+            let opened = timeout_at(deadline, send).await;
             let response = match opened {
                 Ok(Ok(response)) => response,
                 result => {
@@ -460,6 +450,7 @@ impl<'a> NativeRouter<'a> {
                 if allow_retries
                     && attempt == 0
                     && status == 401
+                    && let Some(refresh) = self.refresh_headers
                     && route
                         .provider
                         .value()
@@ -467,15 +458,24 @@ impl<'a> NativeRouter<'a> {
                         .and_then(Value::as_str)
                         == Some("account")
                 {
-                    let refreshed = resolve_headers(true);
+                    let refreshed = timeout_at(deadline, refresh(deadline.into_std()))
+                        .await
+                        .map_err(|_| NativeHttpError::router(504, "upstream request timed out"))?;
+                    if Instant::now() >= deadline {
+                        return Err(NativeHttpError::router(504, "upstream request timed out"));
+                    }
                     self.retry_decision(
                         NativeRetryReason::AccountRefresh,
                         status,
                         refreshed.is_ok(),
                     );
-                    if let Ok(refreshed) = refreshed {
-                        headers = Some(refreshed);
-                        continue;
+                    match refreshed {
+                        Ok(refreshed) => {
+                            headers = Some(refreshed);
+                            continue;
+                        }
+                        Err(error) if matches!(error.status, 499 | 504) => return Err(error),
+                        Err(_) => {}
                     }
                 }
                 if allow_retries
@@ -548,6 +548,22 @@ impl<'a> NativeRouter<'a> {
         Err(NativeHttpError::router(502, "upstream request failed"))
     }
 
+    fn send<'request>(
+        &'request self,
+        url: &'request str,
+        mut headers: BTreeMap<String, String>,
+        data: Vec<u8>,
+        compress: bool,
+        stream: bool,
+    ) -> impl Future<Output = Result<HttpResponse, emp_transport::HttpTransportError>> + 'request
+    {
+        if compress {
+            headers.insert("Content-Encoding".to_owned(), "zstd".to_owned());
+        }
+        self.client
+            .open(HttpMethod::Post, url, headers, Some(data), stream)
+    }
+
     pub async fn open_stream<F>(
         &self,
         route: &ResolvedRoute,
@@ -576,22 +592,12 @@ impl<'a> NativeRouter<'a> {
         let data = encoded(&payload, compress)?;
         let url = endpoint(route.provider.value(), Protocol::Responses)
             .map_err(|error| NativeHttpError::router(error.status(), error.to_string()))?;
-        let mut request_headers = resolve_headers(false)?;
-        if compress {
-            request_headers.insert("Content-Encoding".to_owned(), "zstd".to_owned());
-        }
-        if let Some(observer) = self.attempt_observer {
-            observer();
+        let request_headers = resolve_headers(false)?;
+        if let Some(check) = self.before_request {
+            check(payload["service_tier"].as_str().map(str::to_owned), None).await?;
         }
         let response = self
-            .client
-            .open(
-                HttpMethod::Post,
-                &url,
-                request_headers,
-                Some(data.clone()),
-                true,
-            )
+            .send(&url, request_headers, data, compress, true)
             .await
             .map_err(|error| send_error(error.kind()))?;
         let status = response.status();

@@ -1,10 +1,12 @@
 use super::{OneShotUpstream, credential_root, post, session_header};
-use crate::http::request::{parse_request, read_request_head};
+use crate::http::request::parse_request;
 use crate::lifecycle::ServerHandle;
+use crate::server::transport::read_request_head;
 use crate::services::auto_review::{automatic_review_candidates, resolve_auto_review_route};
-use crate::services::request_outcome::RequestOutcome;
+use crate::services::request_outcome::RequestGuard;
 use emp_codex::{account_auth_headers, native_catalog_owner};
-use emp_core::{ResolvedRoute, RouteResolutionError};
+use emp_domain::{ResolvedRoute, RouteResolutionError};
+use emp_test_support::{Deadline, test_timeout};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -12,6 +14,31 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+#[test]
+fn guardian_explicit_personal_model_works_before_parent_completion() {
+    let upstream = OneShotUpstream::start(json!({
+        "id":"resp_personal_approval","object":"response","status":"completed","output":[]
+    }));
+    let (_directory, server) =
+        super::configured_protocol_server(&upstream.base_url(), "responses", "api_key");
+    let reply = post(
+        &server,
+        "/v1/responses",
+        json!({
+            "model":"Demo/model","input":"approve","stream":false,
+            "client_metadata":{"x-openai-subagent":"guardian","x-codex-parent-thread-id":"first-turn"}
+        })
+        .to_string()
+        .as_bytes(),
+        &[&session_header(&server)],
+    );
+    assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+    let (_, headers, body) = upstream.observed();
+    assert_eq!(body["model"], "upstream-model");
+    assert_eq!(headers["authorization"], "Bearer upstream-secret");
+    server.shutdown().unwrap();
+}
 
 fn resolve_shared_route(
     server: &ServerHandle,
@@ -21,7 +48,7 @@ fn resolve_shared_route(
     if let Some(route) = resolve_auto_review_route(&server.state, config, requested_model) {
         return route;
     }
-    emp_core::resolve_route(config, requested_model, |config, slug, account| {
+    emp_domain::resolve_route(config, requested_model, |config, slug, account| {
         crate::services::catalog::subscription_model(&server.state, config, slug, account)
     })
 }
@@ -31,7 +58,20 @@ pub(super) fn make_review_server(
     accounts: &[Value],
     native_auth: Option<&str>,
 ) -> (tempfile::TempDir, ServerHandle, Value) {
-    let directory = tempfile::tempdir().expect("auto-review tempdir");
+    make_review_server_in(
+        emp_test_support::fixture_dir().expect("auto-review tempdir"),
+        base_url,
+        accounts,
+        native_auth,
+    )
+}
+
+pub(super) fn make_review_server_in(
+    directory: tempfile::TempDir,
+    base_url: &str,
+    accounts: &[Value],
+    native_auth: Option<&str>,
+) -> (tempfile::TempDir, ServerHandle, Value) {
     let root = credential_root(&directory);
     let catalog = root.join("models_cache.json");
     std::fs::write(
@@ -115,8 +155,14 @@ pub(super) fn make_review_server(
     (directory, server, config)
 }
 
-#[cfg_attr(windows, allow(dead_code))]
-pub(super) fn write_owned_account_catalog(
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "The account catalog fixture is shared with tests gated to Unix"
+    )
+)]
+pub(super) fn write_owned_subscription_catalog(
     server: &ServerHandle,
     account: &Value,
     base_url: &str,
@@ -248,18 +294,23 @@ fn auto_review_selects_candidates_by_headroom_and_cooldown() {
             && (index < 3 || index == 4)
         {
             if index == 4 {
-                std::fs::remove_file(&server.state.backend.accounts.native_auth_path)
+                std::fs::remove_file(&server.state.backend.codex.auth_path)
                     .expect("make native auth unavailable for ordinary fallback");
             }
-            *server.state.backend.accounts.native_quota.lock().unwrap() = native_quota.clone();
+            server
+                .state
+                .backend
+                .quota
+                .set_native_quota(native_quota.clone())
+                .unwrap();
             set_cooldowns(&server, &case["cooldowns"]);
             let mut runtime_config = case_config.clone();
             runtime_config["_native_auth_path"] = Value::String(
                 server
                     .state
                     .backend
-                    .accounts
-                    .native_auth_path
+                    .codex
+                    .auth_path
                     .to_string_lossy()
                     .into_owned(),
             );
@@ -309,7 +360,7 @@ fn compact_keeps_the_requested_account_even_when_review_would_choose_another() {
 
 #[cfg(unix)]
 #[test]
-fn http_auto_review_skips_symlink_native_and_missing_account_catalog_without_leaking_auth() {
+fn http_auto_review_skips_symlink_native_and_missing_subscription_catalog_without_leaking_auth() {
     let upstream = OneShotUpstream::start(json!({
         "id":"auto-review-http","object":"response","status":"completed",
         "model":"codex-auto-review","output":[]
@@ -321,9 +372,9 @@ fn http_auto_review_skips_symlink_native_and_missing_account_catalog_without_lea
     let (_directory, server, config) =
         make_review_server(&upstream.base_url(), &accounts, Some("symlink"));
     assert!(!crate::services::accounts::regular_file(
-        &server.state.backend.accounts.native_auth_path
+        &server.state.backend.codex.auth_path
     ));
-    write_owned_account_catalog(
+    write_owned_subscription_catalog(
         &server,
         &config["accounts"][0],
         &upstream.base_url(),
@@ -380,13 +431,17 @@ fn http_auto_review_excludes_free_and_go_before_and_after_quota_refresh() {
                 native_document = native_document["tokens"].take();
             }
             std::fs::write(
-                &server.state.backend.accounts.native_auth_path,
+                &server.state.backend.codex.auth_path,
                 serde_json::to_vec(&native_document).unwrap(),
             )
             .unwrap();
             if quota_known {
-                *server.state.backend.accounts.native_quota.lock().unwrap() =
-                    Some(json!({"plan_type":native_plan}));
+                server
+                    .state
+                    .backend
+                    .quota
+                    .set_native_quota(Some(json!({"plan_type":native_plan})))
+                    .unwrap();
             }
             for (index, plan) in ["free", "go", "plus"].into_iter().enumerate() {
                 let path =
@@ -445,13 +500,11 @@ fn http_auto_review_excludes_free_and_go_before_and_after_quota_refresh() {
             config["accounts"][2]["enabled"] = json!(true);
             config["auto_review_fallback"] = json!(false);
             assert!(
-                resolve_auto_review_route(&server.state, &mut config, "codex-auto-review")
+                resolve_auto_review_route(&server.state, &config, "codex-auto-review")
                     .unwrap()
                     .is_err()
             );
-            assert!(
-                resolve_auto_review_route(&server.state, &mut config, "ordinary-model").is_none()
-            );
+            assert!(resolve_auto_review_route(&server.state, &config, "ordinary-model").is_none());
         }
     }
 }
@@ -473,7 +526,7 @@ fn http_auto_review_uses_imported_subscription_when_native_has_no_subscription()
             [json!({"id":"imported","name":"Imported","prefix":"imported","enabled":true})];
         let (_directory, server, _) = make_review_server(&upstream.base_url(), &accounts, None);
         if let Some(auth) = native_auth {
-            std::fs::write(&server.state.backend.accounts.native_auth_path, auth).unwrap();
+            std::fs::write(&server.state.backend.codex.auth_path, auth).unwrap();
         }
         let wire = post(
             &server,
@@ -488,14 +541,26 @@ fn http_auto_review_uses_imported_subscription_when_native_has_no_subscription()
     }
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "The streaming fixture is shared with tests gated to Unix"
+    )
+)]
 struct ReviewStreamUpstream {
     address: SocketAddr,
     observed: mpsc::Receiver<(String, BTreeMap<String, String>, Value)>,
     worker: Option<JoinHandle<()>>,
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "The streaming fixture is shared with tests gated to Unix"
+    )
+)]
 impl ReviewStreamUpstream {
     fn start() -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind WS upstream");
@@ -513,8 +578,9 @@ impl ReviewStreamUpstream {
                     .write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     .expect("reject native WebSocket and exercise HTTP fallback");
                 drop(stream);
-                let (mut fallback, _) = listener.accept().expect("accept HTTP fallback");
-                let (path, headers, body) = super::receive_upstream_request(&mut fallback);
+                let (fallback, _) = listener.accept().expect("accept HTTP fallback");
+                let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+                let (path, headers, body) = super::receive_upstream_request(&fallback, &deadline);
                 sender.send((path, headers, body)).unwrap();
                 stream = fallback;
             } else {
@@ -586,7 +652,7 @@ impl Drop for ReviewStreamUpstream {
                 let _ =
                     stream.write_all(b"POST /v1/responses HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
             }
-            worker.join().expect("join WS upstream");
+            emp_test_support::join_check(worker, "join WS upstream");
         }
     }
 }
@@ -603,7 +669,12 @@ fn websocket_auto_review_excludes_free_and_go_in_the_shared_route() {
     ];
     let (_directory, server, _) =
         make_review_server(&upstream.base_url(), &accounts, Some("regular"));
-    *server.state.backend.accounts.native_quota.lock().unwrap() = Some(json!({"plan_type":"free"}));
+    server
+        .state
+        .backend
+        .quota
+        .set_native_quota(Some(json!({"plan_type":"free"})))
+        .unwrap();
     let url = format!("ws://{}/v1/responses", server.local_addr());
     let headers = BTreeMap::from([(
         "x-emp-session".to_owned(),
@@ -611,9 +682,12 @@ fn websocket_auto_review_excludes_free_and_go_in_the_shared_route() {
             .trim_start_matches("X-EMP-Session: ")
             .to_owned(),
     )]);
-    let mut socket =
-        emp_transport::ClientWebSocket::connect(&url, &headers, Duration::from_secs(5))
-            .expect("connect local Responses websocket");
+    let mut socket = emp_test_support::websocket::ClientWebSocket::connect(
+        &url,
+        &headers,
+        Duration::from_secs(5),
+    )
+    .expect("connect local Responses websocket");
     socket.send_json(&json!({"type":"response.create","model":"stale/ws-prefix/codex-auto-review","input":"review"})).expect("send auto-review WS request");
     let mut completed = false;
     for _ in 0..12 {
@@ -652,15 +726,15 @@ fn observation_failure_and_success_update_the_next_request_candidates() {
             server
                 .state
                 .backend
-                .accounts
-                .native_auth_path
+                .codex
+                .auth_path
                 .to_string_lossy()
                 .into_owned(),
         );
         resolve_shared_route(&server, &mut config, "codex-auto-review").expect("initial route")
     };
     assert_eq!(route.provider_id, "codex-native");
-    let mut failed = RequestOutcome::new(
+    let mut failed = RequestGuard::new(
         &server.state,
         &route,
         &model,
@@ -676,8 +750,8 @@ fn observation_failure_and_success_update_the_next_request_candidates() {
             server
                 .state
                 .backend
-                .accounts
-                .native_auth_path
+                .codex
+                .auth_path
                 .to_string_lossy()
                 .into_owned(),
         );
@@ -686,7 +760,7 @@ fn observation_failure_and_success_update_the_next_request_candidates() {
     };
     assert_eq!(after_failure.provider_id, "review-account");
 
-    let mut succeeded = RequestOutcome::new(
+    let mut succeeded = RequestGuard::new(
         &server.state,
         &after_failure,
         &model,
@@ -723,8 +797,8 @@ fn observation_failure_and_success_update_the_next_request_candidates() {
             server
                 .state
                 .backend
-                .accounts
-                .native_auth_path
+                .codex
+                .auth_path
                 .to_string_lossy()
                 .into_owned(),
         );

@@ -2,6 +2,7 @@
 use super::installed_codex::Codex;
 use super::support::receive_native_request;
 use super::*;
+use emp_test_support::{Deadline, test_timeout};
 
 #[test]
 #[ignore = "requires an explicitly selected Codex CLI and isolated loopback access; run explicitly"]
@@ -27,7 +28,7 @@ fn installed_codex_external_tool_roundtrips_do_not_request_history_replays() {
 }
 
 fn tool_search(protocol: &'static str, native: bool, websocket: bool) {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let home = root.join("codex");
     std::fs::create_dir(&home).unwrap();
@@ -44,20 +45,25 @@ fn tool_search(protocol: &'static str, native: bool, websocket: bool) {
     let upstream = thread::spawn(move || {
         let mut calls = Vec::new();
         for stage in 0..5 {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
             let mut socket = loop {
-                assert!(Instant::now() < deadline, "Tool Search upstream deadline");
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
+                assert!(!deadline.is_expired(), "Tool Search upstream deadline");
+                match accept_blocking(&listener) {
+                    Ok((socket, _)) => {
+                        break deadline
+                            .accept(socket, "fixture accepted upstream connection")
+                            .unwrap();
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                        )]
                         thread::sleep(Duration::from_millis(5));
                     }
                     Err(error) => panic!("{error}"),
                 }
             };
-            socket
-                .set_read_timeout(Some(Duration::from_secs(15)))
-                .unwrap();
             let body = receive_native_request(&mut socket).body;
             let serialized = body.to_string();
             if stage == 0 && native {
@@ -225,7 +231,7 @@ fn tool_search(protocol: &'static str, native: bool, websocket: bool) {
     upstream.join().unwrap();
     let state = std::sync::Arc::clone(&server.state);
     server.shutdown().unwrap();
-    let journal = crate::tests::internal_events_contract::journal(&root);
+    let journal = crate::tests::internal_events_contract::final_journal(&root);
     if websocket {
         let finished = journal
             .iter()

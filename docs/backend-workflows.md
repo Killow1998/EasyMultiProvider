@@ -4,25 +4,29 @@
 
 [State lifecycle map: owners, transitions and verification](state-lifecycles.md)
 
-This is the current implementation contract for the eight library crates and
+This is the current implementation contract for the library crates and
 their composition in `emp-app`. It supersedes proposals to add availability
 gates, cooldowns or recovery probes as part of this refactor. The existing UI,
 routes, confirmations, source selection, retries and error contracts remain.
 
-## Ownership of all eight modules
+## Library ownership
 
 | Module | Owns | Application boundary / decision |
 | --- | --- | --- |
-| `emp-core` | Route identities, provider/model values and capabilities | Shared typed facts; retain opaque upstream fields. |
+| `emp-domain` | Route identities, provider/model values and capabilities, usage bounds and session metadata | Pure shared facts; retain opaque upstream fields. |
 | `emp-state` | Configuration, vault, file transactions, usage and diagnostic storage | Configuration and account commands own writes; HTTP adapters do not hydrate credentials or coordinate transactions. |
 | `emp-codex` | Concrete Codex history, catalogs, quota helpers and runtime observations | Catalog, account/quota and integration services own the complete user operation. |
-| `emp-integration` | Configuration leases, conflict detection, restoration | Integration commands own apply/restore/search/runtime sequencing; the lease manager retains transactional authority. |
-| `emp-history` | History/context preparation and compaction algorithms | Existing request preparation and history services retain ownership; preserve tool pairing and continuation behavior. |
+| `emp-codex::configuration` | Configuration leases, conflict detection, restoration | Integration commands own apply/restore/search/runtime sequencing; the lease manager retains transactional authority. |
+| `emp-context` | History/context preparation and compaction algorithms | Existing request preparation and history services retain ownership; preserve tool pairing and continuation behavior. |
 | `emp-router` | Protocol selection, projection and upstream dispatch | Existing native/external/Claude executors retain retry and outcome decisions. Provider discovery now belongs to the catalog service. |
 | `emp-protocol` | Responses/Chat/Anthropic projection and stream state | Keep the concrete protocol machines; do not impose one universal wire pipeline. |
 | `emp-transport` | Connections, TLS/proxy policy, limits, framing and socket lifecycle | Executors use the existing transport; wire adapters own downstream delivery evidence. |
 
-Crate dependency directions are unchanged. No library depends on `emp-app`. The useful
+`emp-state` and `emp-modules` depend directly on `emp-domain` for shared model,
+session and usage contracts. Ledger persistence stays in `emp-state`, which
+re-exports model and session values at their existing paths. The SDK re-exports
+the usage model name limit at `emp_modules::workspace::MAX_USAGE_MODEL_BYTES`.
+No library depends on `emp-app`. The useful
 consolidation is complete-operation ownership in the application, not merging
 independent protocol, persistence and transport implementations into one crate.
 
@@ -93,6 +97,29 @@ Balance visibility follows the backend's supported metadata in both product UI
 and Shadow. `real_config.py` owns Shadow's cross-version metadata projection;
 the HTTP handler owns authentication and read-only forwarding.
 
+## History and destination context contracts
+
+Codex owns durable threads and history. Request routing reads visible history
+only when needed and never writes Codex databases or rollouts; explicit local
+history repair is a separate operation. `previous_response_id` is transport
+continuity, not permission to reconstruct history. Explicit thread identity is
+distinct from the `session-id` cache-affinity key, and WebSocket turn metadata
+comes from the current request rather than stale handshake metadata.
+Without explicit thread identity, EMP uses `session-id` to locate history only
+when the `version` header identifies a stable Codex 0.x release at or below
+`0.154.0`. If the version is missing, unrecognized, a prerelease, or above the
+cutoff, `session-id` alone leaves the history thread unidentified.
+
+Destination compaction preserves the active request and complete tool pairs,
+retains the newest complete history units and summarizes only older visible
+context through the selected destination. An oversized atomic unit fails
+explicitly instead of being clipped. Summary calls do not recursively prepare
+history or execute tools. The final translated payload, including tool schemas
+and output reserve, must pass Context Guard before normal generation. Context
+calibration belongs to the endpoint/deployment/model/protocol identity. Only
+explicit context failures lower its bound; network, authentication and rate-limit
+errors do not change it.
+
 ## Before / after
 
 These are responsibility diagrams, not a complete crate dependency graph.
@@ -109,12 +136,12 @@ flowchart TD
   API --> S[emp-state: configuration / vault]
   API --> D[emp-router: discovery]
   API --> C[emp-codex: quota / runtime]
-  API --> I[emp-integration: leases / restore]
-  R --> H[emp-history]
+  API --> I[emp-codex configuration: leases / restore]
+  R --> H[emp-context]
   R --> D
   D --> P[emp-protocol]
   D --> T[emp-transport]
-  R --> K[emp-core: route facts]
+  R --> K[emp-domain: route facts]
   API -. HTTP result .-> J[Existing diagnostic journal]
   R -. request / upstream result .-> J
   C -. helper and worker result .-> J
@@ -130,15 +157,15 @@ flowchart TD
   API --> R[Request preparation / history / concrete executors]
   API --> M[Account / settings / catalog / quota commands]
   API --> L[Integration commands / shutdown preparation]
-  R --> K[emp-core: route facts]
-  R --> H[emp-history]
+  R --> K[emp-domain: route facts]
+  R --> H[emp-context]
   R --> D[emp-router]
   D --> P[emp-protocol]
   D --> T[emp-transport]
   M --> S[emp-state: configuration / vault / transactions]
   M --> C[emp-codex: catalogs / quota / history access]
   M --> D
-  L --> I[emp-integration: leases / restoration]
+  L --> I[emp-codex configuration: leases / restoration]
   L --> C
   API -. HTTP request ID / actual write .-> J[Existing bounded journal]
   R -. request ID / attempts / upstream outcome .-> J
@@ -181,11 +208,15 @@ reported with the remaining directory. Contracts live in
 | `services/accounts` | Validate → serialize account → settle legacy history when needed → commit credentials/configuration → publish account result | Import/delete receipt, pseudonymous account, history and complete transaction stages. Failed public-result reading does not erase a successful commit. |
 | `services/configuration/settings` | Validate → commit/reload → request existing downstream work | Saved state is separate from catalog publication and queued work. Usage scan command ID links to existing worker receipts. |
 | `services/catalog/discovery` | Resolve provider/credentials → discover or read metadata → optionally commit selection/catalog | A discovery result does not imply a saved selection. Selection retains its config/catalog rollback transaction. |
-| `services/catalog`, `services/account_catalog` | Publish local catalog; separately request existing subscription refresh / fetch and identity-check a subscription catalog | Requested work is not completed work. Source generation and pseudonym identify background outcomes; publication has its own result. No new polling or probes. |
+| `services/catalog` | Publish local catalog; separately request existing subscription refresh / fetch and identity-check a subscription catalog | Requested work is not completed work. Source generation and pseudonym identify background outcomes; publication has its own result. No new polling or probes. |
 | `services/migration` | After existing one-use export authorization: encrypt; or decode/decrypt → commit account bundle → publish catalog | Bundle commit and later catalog publication have separate receipts. Passwords and bundles never enter observation. |
 | `services/quota/commands` | Validate account → hold existing account lock → read quota, or explicitly reset then read quota | Reset outcome (`reset`, no credit, nothing to reset, already redeemed) and follow-up read are separate. A failed follow-up read does not cause another reset. |
 | `services/integration/commands` | Confirm → temporarily drain admission for restore → hold operation lock → convert coordinated idle EMP history with backups → restore search/configuration → runtime observation → summary → reopen admission | Busy or unreadable history is counted as skipped; it does not create a pending-conversion notice. Confirmed EMP checkpoints awaiting conversion retain the native WebUI action. Each normal restore checks idle history again. Runtime observation failure does not undo a committed restore. Only Quit EMP requests process exit. |
 | `services/shutdown` | Check update and active-work constraints → restore owned integration → verify native configuration → return readiness | An applied or unresolved previous listener lease keeps EMP running. Readiness is not proof of process exit, client receipt or desktop recovery. HTTP, tray and lifecycle owners perform delivery and stopping. |
+
+During Claude CLI startup, slash commands may still be unregistered when
+`prompts/list` returns. Wait for terminal autocomplete to confirm the command
+before sending Enter.
 
 Desktop menus live in `src/tray`, with separate StatusNotifier, Windows and
 AppKit adapters. Both mouse buttons open the same three-item menu. The

@@ -1,7 +1,6 @@
 //! Freeze image account choice per turn; never replay an ambiguous image outcome.
 use crate::app::ServerState;
-use crate::services::request_preparation::{RequestOperation, prepare_request};
-use emp_core::{Dialect, ResolvedRoute, RouteSource, resolved_route_from_parts};
+use emp_domain::{Dialect, ResolvedRoute, RouteSource, resolved_route_from_parts};
 use emp_router::native_http::NativeHttpError;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -47,7 +46,7 @@ impl ImageRoutes {
     ) {
         let Some(turn) = body
             .as_object()
-            .and_then(|body| emp_history::request_history_anchor(body, incoming).ok())
+            .and_then(|body| emp_context::request_history_anchor(body, incoming).ok())
             .and_then(|anchor| anchor.turn_id)
         else {
             return;
@@ -78,13 +77,14 @@ impl ImageRoutes {
         &self,
         state: &ServerState,
         body: &Value,
-        incoming: &BTreeMap<String, String>,
+        context: crate::modules::AccessContext<'_, '_>,
     ) -> Result<ResolvedRoute, NativeHttpError> {
+        let incoming = context.incoming.expect("image request headers");
         let model = body["model"]
             .as_str()
             .filter(|model| !model.trim().is_empty())
             .ok_or_else(|| NativeHttpError::router(400, "image request.model is required"))?;
-        let config = state
+        let mut config = state
             .backend
             .configuration
             .read()
@@ -92,19 +92,16 @@ impl ImageRoutes {
                 NativeHttpError::router(503, "image routing configuration is unavailable")
             })?
             .clone();
+        let hooks = context.captured_hooks(state);
+        let context = context.with_hooks(&hooks);
+        let policy = crate::modules::legacy_policy(state);
+        let scan = policy.subscription_scan(&context);
+        scan.project_accounts(&mut config, &context);
         if let Some(provider_id) = incoming
             .get("X-EMP-Provider")
             .or_else(|| incoming.get("x-emp-provider"))
         {
-            state
-                .backend
-                .team
-                .check_route(
-                    provider_id,
-                    state.backend.modules.active(emp_modules::Module::Team),
-                    None,
-                )
-                .map_err(|error| error.public_error(state))?;
+            scan.image_candidate(provider_id, None)?;
             if config["image_routing"]["mode"] == "credit"
                 && config["image_routing"]["credit"]["provider"] == *provider_id
             {
@@ -165,7 +162,9 @@ impl ImageRoutes {
                         ),
                         "auto" => Target::Account(match &asset_account {
                             Some(account) => account.clone(),
-                            None => selection::automatic(state, &config, &routes.limited)?,
+                            None => {
+                                selection::automatic(state, &config, &routes.limited, &context)?
+                            }
                         }),
                         "credit" => Target::Credit,
                         _ => Target::Follow {
@@ -182,36 +181,40 @@ impl ImageRoutes {
         let route = match target {
             Target::Credit => {
                 if let Some(account) = asset_account.as_deref() {
-                    selection::account_route(state, &config, account, model)
+                    selection::account_route(state, &config, account, model, &context)
                 } else {
                     match super::credit::route(state, &config, body) {
                         Ok(route) => Ok(route),
                         Err(credit_unavailable) => {
                             let routes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-                            let account = selection::automatic(state, &config, &routes.limited)
-                                .map_err(|_| credit_unavailable)?;
-                            selection::account_route(state, &config, &account, model)
+                            let account =
+                                selection::automatic(state, &config, &routes.limited, &context)
+                                    .map_err(|_| credit_unavailable)?;
+                            selection::account_route(state, &config, &account, model, &context)
                         }
                     }
                 }
             }
-            Target::Account(account) => selection::account_route(state, &config, &account, model),
+            Target::Account(account) => {
+                selection::account_route(state, &config, &account, model, &context)
+            }
             Target::Follow {
                 model: selected,
                 provider,
             } => {
-                let prepared = prepare_request(
-                    state,
-                    json!({"model":selected}),
-                    RequestOperation::Images,
-                    &Default::default(),
-                )
-                .map_err(|_| {
-                    NativeHttpError::router(
-                        409,
-                        "The image tool's selected account is no longer available",
-                    )
-                })?;
+                if policy.unavailable_projection(&config, &provider) {
+                    return Err(
+                        crate::modules::TeamRequestDenied::ModuleUnavailable.public_error(state)
+                    );
+                }
+                let prepared = scan
+                    .image_follow(config, json!({"model":selected}), context)
+                    .map_err(|_| {
+                        NativeHttpError::router(
+                            409,
+                            "The image tool's selected account is no longer available",
+                        )
+                    })?;
                 if prepared.route.provider_id != provider
                     || prepared.route.dialect != Dialect::CodexNative
                 {

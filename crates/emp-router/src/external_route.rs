@@ -1,23 +1,45 @@
-//! Complete and streamed external request execution.
-
 use super::*;
 
 const MAX_ANTHROPIC_PASSTHROUGH_BYTES: usize = 12 * 1024 * 1024;
 
 impl<'a> ExternalRouter<'a> {
-    pub const fn new(client: &'a HttpClient) -> Self {
+    pub const fn new(
+        client: &'a HttpClient,
+        load_official_models: fn() -> emp_domain::official_models::OfficialModels,
+    ) -> Self {
         Self {
             client,
+            cancelled: None,
+            load_official_models,
             gemini_signatures: None,
         }
     }
 
     pub fn with_gemini_signatures(
         mut self,
-        store: std::sync::Arc<emp_state::gemini_signatures::GeminiSignatures>,
+        store: std::sync::Arc<dyn emp_domain::SignatureStore>,
     ) -> Self {
         self.gemini_signatures = Some(store);
         self
+    }
+
+    pub fn with_cancellation(mut self, cancelled: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        self.cancelled = Some(cancelled);
+        self
+    }
+
+    fn check_cancelled(&self) -> Result<(), RouterError> {
+        if self.cancelled.is_some_and(|cancelled| cancelled()) {
+            return Err(RouterError::new(
+                RouterErrorKind::Transport,
+                499,
+                FailureClass::ClientDisconnect,
+                None,
+                None,
+                "client disconnected",
+            ));
+        }
+        Ok(())
     }
 
     pub async fn execute_complete(
@@ -31,7 +53,7 @@ impl<'a> ExternalRouter<'a> {
         let mut tools = external_tools(route);
         let prepared = tools.prepare_or_borrow(body).map_err(tool_request_error)?;
         let body = prepared.as_ref();
-        let (endpoint, headers) = target(self.client, route, incoming, false).await?;
+        let (endpoint, headers) = self.target(route, incoming, false).await?;
         let mut payload = project_prepared_external_payload(route, body)?;
         let gemini = vertex::GeminiContext::for_route(route, self.gemini_signatures.as_ref())?;
         if let Some(context) = &gemini {
@@ -39,15 +61,13 @@ impl<'a> ExternalRouter<'a> {
         }
         let native_gemini = route.provider.value()["auth_mode"] == "vertex_api_key";
         if native_gemini {
-            payload = vertex::gemini::request_for_model(&payload, Some(route.model.value()))?;
+            payload = vertex::gemini_request(
+                &payload,
+                Some(route.model.value()),
+                self.load_official_models,
+            )?;
         }
-        let encoded = request_encoding::encode_projected_request(&payload);
-        drop(payload);
-        let response = self
-            .client
-            .open(HttpMethod::Post, &endpoint, headers, Some(encoded), false)
-            .await
-            .map_err(transport_error)?;
+        let response = self.send(&endpoint, headers, payload, false).await?;
         let status = response.status();
         let content_type = response
             .header("content-type")
@@ -78,7 +98,8 @@ impl<'a> ExternalRouter<'a> {
             )
         })?;
         if native_gemini {
-            upstream = vertex::gemini::complete(&upstream, ids.response_id())?;
+            upstream = emp_protocol::gemini::complete(&upstream, ids.response_id())
+                .map_err(gemini_error)?;
         }
         if let Some(context) = &gemini
             && let Some(calls) = upstream
@@ -136,7 +157,6 @@ impl<'a> ExternalRouter<'a> {
                 == Some(true),
         )
         .map_err(portable_response_error)?;
-        // Custom-call projection changes the required fields of the output item.
         if route.protocol == Protocol::Responses {
             validate_responses_body(&projected, true).map_err(responses_validation_error)?;
         }
@@ -150,10 +170,8 @@ impl<'a> ExternalRouter<'a> {
         })
     }
 
-    /// Send a native Anthropic Messages request through EMP's configured
-    /// transport and credentials while preserving its body and response bytes.
-    /// Only the configured upstream model and routing/auth headers are owned
-    /// by EMP; protocol headers emitted by the caller are allow-listed.
+    /// Preserve native Anthropic request and response bytes through configured transport and credentials;
+    /// EMP owns only the upstream model and routing/auth headers, and allow-lists caller protocol headers.
     pub async fn execute_anthropic_passthrough(
         &self,
         route: &ResolvedRoute,
@@ -213,8 +231,6 @@ impl<'a> ExternalRouter<'a> {
         }
 
         let mut upstream_body = body.clone();
-        // [1m] selects CLI context behavior; it is not part of an API model ID.
-        // Keep custom gateway mappings, but do not reintroduce the stripped tag.
         let model = route.upstream_model.as_str();
         let suffix = model.len().saturating_sub(4);
         let model = if model
@@ -286,7 +302,7 @@ impl<'a> ExternalRouter<'a> {
         let mut tools = external_tools(route);
         let prepared = tools.prepare_or_borrow(body).map_err(tool_request_error)?;
         let body = prepared.as_ref();
-        let (endpoint, mut headers) = target(self.client, route, incoming, true).await?;
+        let (endpoint, mut headers) = self.target(route, incoming, true).await?;
         headers.insert("Accept".to_owned(), "text/event-stream".to_owned());
         let mut payload = project_prepared_external_payload(route, body)?;
         let gemini = vertex::GeminiContext::for_route(route, self.gemini_signatures.as_ref())?;
@@ -295,7 +311,11 @@ impl<'a> ExternalRouter<'a> {
         }
         let native_gemini = route.provider.value()["auth_mode"] == "vertex_api_key";
         if native_gemini {
-            payload = vertex::gemini::request_for_model(&payload, Some(route.model.value()))?;
+            payload = vertex::gemini_request(
+                &payload,
+                Some(route.model.value()),
+                self.load_official_models,
+            )?;
         } else {
             payload["stream"] = Value::Bool(true);
         }
@@ -328,7 +348,7 @@ impl<'a> ExternalRouter<'a> {
                     .with_custom_names(&custom_name_refs);
                 if native_gemini {
                     StreamProjection::Gemini {
-                        source: vertex::gemini::Stream::new(ids.response_id()),
+                        source: emp_protocol::gemini::Stream::new(ids.response_id()),
                         chat: stream,
                     }
                 } else {
@@ -347,13 +367,7 @@ impl<'a> ExternalRouter<'a> {
                 saw_terminal: false,
             },
         };
-        let encoded = request_encoding::encode_projected_request(&payload);
-        drop(payload);
-        let response = self
-            .client
-            .open(HttpMethod::Post, &endpoint, headers, Some(encoded), true)
-            .await
-            .map_err(transport_error)?;
+        let response = self.send(&endpoint, headers, payload, true).await?;
         let status = response.status();
         let retry_after_seconds = retry_after::parse(response.header("retry-after"));
         if !(200..300).contains(&status) {
@@ -420,24 +434,41 @@ impl<'a> ExternalRouter<'a> {
         }
         Ok(stream)
     }
-}
 
-async fn target(
-    client: &HttpClient,
-    route: &ResolvedRoute,
-    incoming: &BTreeMap<String, String>,
-    stream: bool,
-) -> Result<(String, BTreeMap<String, String>), RouterError> {
-    let provider = route.provider.value();
-    if provider.contains_key("vertex") {
-        Ok((
-            vertex::endpoint(route, stream)?,
-            vertex::headers(client, provider, incoming).await?,
-        ))
-    } else {
-        Ok((
-            endpoint(provider, route.protocol)?,
-            upstream_headers(provider, route.protocol, incoming)?,
-        ))
+    async fn send(
+        &self,
+        endpoint: &str,
+        headers: BTreeMap<String, String>,
+        payload: Value,
+        stream: bool,
+    ) -> Result<emp_transport::HttpResponse, RouterError> {
+        let encoded = request_encoding::encode_projected_request(&payload);
+        drop(payload);
+        self.check_cancelled()?;
+        self.client
+            .open(HttpMethod::Post, endpoint, headers, Some(encoded), stream)
+            .await
+            .map_err(transport_error)
+    }
+
+    async fn target(
+        &self,
+        route: &ResolvedRoute,
+        incoming: &BTreeMap<String, String>,
+        stream: bool,
+    ) -> Result<(String, BTreeMap<String, String>), RouterError> {
+        let provider = route.provider.value();
+        if provider.contains_key("vertex") {
+            self.check_cancelled()?;
+            Ok((
+                vertex::endpoint(route, stream)?,
+                vertex::headers(self.client, provider, incoming).await?,
+            ))
+        } else {
+            Ok((
+                endpoint(provider, route.protocol)?,
+                upstream_headers(provider, route.protocol, incoming)?,
+            ))
+        }
     }
 }

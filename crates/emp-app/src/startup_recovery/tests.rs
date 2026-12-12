@@ -4,7 +4,7 @@ use serde_json::json;
 use std::fs;
 
 fn fixture() -> (tempfile::TempDir, PathBuf, Vec<u8>) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = emp_test_support::fixture_dir().unwrap();
     let state = dir.path().join("state");
     create_private_directory(&state).unwrap();
     let vault = VaultStore::from_sources(None, &state.join("master.key")).unwrap();
@@ -29,49 +29,10 @@ fn missing_key_does_not_silently_replace_saved_credentials_key() {
     fs::remove_file(&key).unwrap();
     let config: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
     assert!(matches!(
-        open_vault_with(&config, &dir.path().join("state"), false),
+        open_vault(&config, &dir.path().join("state"), false),
         Err(AppError::CredentialKeyMissing)
     ));
     assert!(!key.exists());
-}
-
-#[test]
-fn saved_device_keys_use_credential_recovery_without_rotating_the_master_key() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    create_private_directory(&state).unwrap();
-    let path = state.join("gateway-clients.json");
-    fs::write(&path, b"[]").unwrap();
-    let config = json!({"providers": [], "accounts": []});
-    let vault = open_vault_with(&config, &state, false).unwrap();
-    let clients =
-        crate::services::gateway_clients::GatewayClients::open(path.clone(), &vault).unwrap();
-    use crate::services::modules::{Modules, Startup};
-    let modules = Modules::open(state.join("modules"), Startup::Normal).unwrap();
-    let saved =
-        serde_json::to_value(clients.issue("Test PC", None, &vault, &modules).unwrap()).unwrap();
-    fs::remove_file(state.join("master.key")).unwrap();
-    assert!(matches!(
-        open_vault_with(&config, &state, false),
-        Err(AppError::CredentialKeyMissing)
-    ));
-    assert!(!state.join("master.key").exists());
-    let wrong = VaultStore::from_sources(None, &state.join("master.key")).unwrap();
-    assert!(matches!(
-        open_vault_with(&config, &state, false),
-        Err(AppError::Filesystem(
-            FilesystemError::CredentialDecryptFailed
-        ))
-    ));
-    let error = crate::services::gateway_clients::GatewayClients::open(path.clone(), &wrong)
-        .err()
-        .unwrap();
-    assert!(recoverable(&error));
-    let restored = crate::services::gateway_clients::GatewayClients::open(path, &vault).unwrap();
-    assert_eq!(
-        serde_json::to_value(restored.list()).unwrap()[0]["api_key"],
-        saved["api_key"]
-    );
 }
 
 #[test]
@@ -82,7 +43,7 @@ fn mismatched_key_is_visible_but_one_bad_account_does_not_block_good_accounts() 
     let vault = VaultStore::from_sources(None, &state.join("master.key")).unwrap();
     let mut config: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
     assert!(matches!(
-        open_vault_with(&config, &state, false),
+        open_vault(&config, &state, false),
         Err(AppError::Filesystem(
             FilesystemError::CredentialDecryptFailed
         ))
@@ -92,7 +53,7 @@ fn mismatched_key_is_visible_but_one_bad_account_does_not_block_good_accounts() 
         .write_encrypted_text(&good, "another-fixture")
         .unwrap();
     config["accounts"] = json!([{"auth_file":good}]);
-    assert!(open_vault_with(&config, &state, false).is_ok());
+    assert!(open_vault(&config, &state, false).is_ok());
 }
 
 #[test]
@@ -176,7 +137,7 @@ fn incomplete_marker_blocks_startup_but_confirmed_reset_recovers() {
     reset::rebuild_with(&config, false, || Ok(())).unwrap();
     assert!(check_pending(&config).is_ok());
     let fresh = emp_state::load_configuration(Some(&config)).unwrap();
-    assert!(open_vault_with(&fresh, &dir.path().join("state"), false).is_ok());
+    assert!(open_vault(&fresh, &dir.path().join("state"), false).is_ok());
 }
 
 #[test]
@@ -214,7 +175,7 @@ fn interrupted_moves_can_be_reset_again_with_or_without_backup() {
             assert!(check_pending(&config).is_ok());
             let fresh = emp_state::load_configuration(Some(&config)).unwrap();
             assert!(fresh["providers"].as_array().unwrap().is_empty());
-            assert!(open_vault_with(&fresh, &state, false).is_ok());
+            assert!(open_vault(&fresh, &state, false).is_ok());
             assert_ne!(fs::read(state.join("master.key")).unwrap(), old_key);
             if keep && phase >= 2 {
                 assert_eq!(fs::read(saved.join("state/master.key")).unwrap(), old_key);
@@ -241,7 +202,7 @@ fn failed_repeat_reset_preserves_pending_data_and_can_continue() {
 #[test]
 fn pending_marker_never_authorizes_clearing_an_external_directory() {
     let (dir, config, _) = fixture();
-    let outside = tempfile::tempdir().unwrap();
+    let outside = emp_test_support::fixture_dir().unwrap();
     fs::write(outside.path().join("keep"), b"untouched").unwrap();
     write_new_private_file(
         &dir.path().join("state/recovery-reset.json"),
@@ -273,4 +234,220 @@ fn recovery_refuses_config_symlinks_and_never_deletes_link_targets() {
     symlink(&outside, dir.path().join("state/external-link")).unwrap();
     reset::rebuild_with(&config, false, || Ok(())).unwrap();
     assert_eq!(fs::read_to_string(outside).unwrap(), "keep-outside");
+}
+
+#[test]
+fn recovery_wire_contract_before_reset_or_exit() {
+    use crate::server::{
+        ServerControl,
+        http::tests::{
+            exchange_wire, request,
+            wire_contract::{assert_json_reply, assert_reply, asset_head, json_head},
+        },
+    };
+    use crate::services::connection_admission::{ConnectionAdmission, ConnectionAdmissionConfig};
+    use std::{net::TcpListener, sync::Arc};
+
+    const PAGE: &str = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "Content-Length: {}\r\n",
+        "X-Frame-Options: DENY\r\n",
+        "Content-Security-Policy: frame-ancestors 'none'\r\n",
+        "X-Content-Type-Options: nosniff\r\n",
+        "Cache-Control: no-store\r\n",
+        "Referrer-Policy: no-referrer\r\n",
+        "Connection: close\r\n\r\n",
+    );
+    const UNAUTHORIZED: &str = json_head!("401 Unauthorized", "37");
+    const SESSION_REQUIRED: &[u8] = br#"{"error":"recovery_session_required"}"#;
+    const BAD_REQUEST: &str = json_head!("400 Bad Request", "27");
+    const INVALID: &[u8] = br#"{"error":"invalid_request"}"#;
+
+    {
+        for restart in [false, true] {
+            let (directory, config, _) = fixture();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let worker_config = config.clone();
+            let worker = std::thread::spawn(move || {
+                crate::server::recovery::serve(
+                    listener,
+                    &worker_config,
+                    false,
+                    "config_invalid",
+                    "recovery-fixture",
+                    Arc::new(ServerControl::recovery(Arc::new(ConnectionAdmission::new(
+                        ConnectionAdmissionConfig::default(),
+                    )))),
+                )
+                .unwrap()
+            });
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let auth = "X-EMP-Recovery: recovery-fixture";
+                    let empty = "Content-Length: 0";
+                    let malformed =
+                        request(address.port(), "GET", "/", &["Invalid Header: x"], b"");
+                    let rejection = exchange_wire(address, &malformed, false).await;
+                    assert_json_reply(
+                        "recovery invalid HTTP head",
+                        &rejection,
+                        "400 Bad Request",
+                        &serde_json::json!({"error":{"message":"invalid HTTP request"}}),
+                    );
+                    let page = include_bytes!("../../web/recovery.html").as_slice();
+                    let script = include_bytes!("../../web/i18n.js").as_slice();
+                    let copy = include_bytes!("../../web/copy-recovery.js").as_slice();
+                    let page_head = PAGE.replace("{}", &page.len().to_string());
+                    let script_head = asset_head!("text/javascript; charset=utf-8", script.len());
+                    let copy_head = asset_head!("text/javascript; charset=utf-8", copy.len());
+                    let mut cases = vec![
+                        ("GET", "/", vec![], page_head.as_str(), page),
+                        (
+                            "GET",
+                            "/healthz",
+                            vec![],
+                            json_head!("503 Service Unavailable", "30"),
+                            br#"{"status":"recovery_required"}"#.as_slice(),
+                        ),
+                        (
+                            "GET",
+                            "/assets/i18n.js",
+                            vec![],
+                            script_head.as_str(),
+                            script,
+                        ),
+                        (
+                            "GET",
+                            "/assets/copy-recovery.js",
+                            vec![],
+                            copy_head.as_str(),
+                            copy,
+                        ),
+                        (
+                            "GET",
+                            "/api/recovery",
+                            vec![auth],
+                            json_head!("200 OK", "27"),
+                            br#"{"reason":"config_invalid"}"#.as_slice(),
+                        ),
+                        (
+                            "GET",
+                            "/api/recovery",
+                            vec![],
+                            UNAUTHORIZED,
+                            SESSION_REQUIRED,
+                        ),
+                        (
+                            "GET",
+                            "/api/recovery?extra=1",
+                            vec![auth],
+                            BAD_REQUEST,
+                            INVALID,
+                        ),
+                        ("HEAD", "/", vec![auth], BAD_REQUEST, INVALID),
+                        (
+                            "GET",
+                            "/",
+                            vec!["Origin: https://other.invalid"],
+                            json_head!("403 Forbidden", "27"),
+                            br#"{"error":"origin_rejected"}"#.as_slice(),
+                        ),
+                        (
+                            "POST",
+                            "/api/recovery/reset",
+                            vec![auth, empty],
+                            json_head!("409 Error", "33"),
+                            br#"{"error":"confirmation_required"}"#.as_slice(),
+                        ),
+                        (
+                            "POST",
+                            "/api/recovery/exit",
+                            vec![auth, "Content-Length: 1"],
+                            BAD_REQUEST,
+                            INVALID,
+                        ),
+                        (
+                            "POST",
+                            "/api/recovery/reset",
+                            vec![empty],
+                            UNAUTHORIZED,
+                            SESSION_REQUIRED,
+                        ),
+                        (
+                            "POST",
+                            "/api/recovery/exit",
+                            vec![empty],
+                            UNAUTHORIZED,
+                            SESSION_REQUIRED,
+                        ),
+                    ];
+                    let (path, head, body) = if restart {
+                        (
+                            "/api/recovery/reset",
+                            json_head!("200 OK", "62"),
+                            br#"{"backup_path":null,"cleanup_pending":false,"restarting":true}"#
+                                .as_slice(),
+                        )
+                    } else {
+                        (
+                            "/api/recovery/exit",
+                            json_head!("200 OK", "16"),
+                            br#"{"exiting":true}"#.as_slice(),
+                        )
+                    };
+                    cases.push((
+                        "POST",
+                        path,
+                        vec![auth, empty, "X-EMP-Recovery-Confirm: clear-and-reset"],
+                        head,
+                        body,
+                    ));
+
+                    for (method, path, headers, head, body) in cases {
+                        let wire = request(address.port(), method, path, &headers, b"");
+                        let reply = exchange_wire(address, &wire, true).await;
+                        assert_reply(&format!("{method} {path}"), &reply, head, body);
+                    }
+                });
+            assert_eq!(worker.join().unwrap(), restart);
+            assert!(std::net::TcpStream::connect(address).is_err());
+            assert_eq!(directory.path().join("state/old.enc").exists(), !restart);
+            assert!(config.is_file());
+        }
+    }
+}
+
+#[test]
+fn recovery_accept_failure_returns_from_startup_and_releases_service_lock() {
+    use std::{io, sync::mpsc, time::Duration};
+
+    let (directory, config, _) = fixture();
+    let path = directory.path().join("state/service.lock");
+    let owner =
+        emp_state::IntegrationFileLock::acquire(&path, Duration::ZERO, Duration::ZERO).unwrap();
+    assert!(matches!(
+        run(&config, &AppError::CredentialKeyMissing, false, false),
+        Err(AppError::ServiceOwned)
+    ));
+    drop(owner);
+
+    let (send, receive) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        crate::server::RECOVERY_ACCEPT_FAILURE.set(Some(io::ErrorKind::PermissionDenied));
+        let result = run(&config, &AppError::CredentialKeyMissing, false, false);
+        send.send(result).unwrap();
+    });
+    let result = receive
+        .recv_timeout(Duration::from_secs(3))
+        .expect("recovery surfaced the accept error");
+    assert!(
+        matches!(result, Err(AppError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+    );
+    worker.join().unwrap();
+    assert!(emp_state::IntegrationFileLock::acquire(&path, Duration::ZERO, Duration::ZERO).is_ok());
 }

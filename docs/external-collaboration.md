@@ -144,9 +144,9 @@ including actual children in both directions and subsequent model switching.
 See [acceptance scope and evidence](claude-switch-failures.md#real-model-switch-acceptance-and-modularization-2026-10-19-utc).
 
 Request policy and whole-request preflight belong to
-`emp-app/services/collaboration.rs`; `collaboration/state.rs` owns bounded in-memory
+`emp-app/src/services/collaboration.rs`; `collaboration/state.rs` owns bounded in-memory
 provenance and cached recovery, while `message.rs` validates envelopes and
-`recovery.rs` resolves/accounts the helper call. `emp-protocol/tool_bridge.rs`
+`recovery.rs` resolves/accounts the helper call. `emp-protocol/src/tool_bridge.rs`
 owns external request identities, with definition adaptation and response
 restoration in sibling modules. These boundaries preserve Codex's agent lifecycle
 and keep external plaintext restoration separate from Native tool rewriting.
@@ -163,6 +163,13 @@ top-level field leaves Lite delegation encrypted. Altered additional-tools items
 receive a deterministic new ID because Codex derives their identity from their
 schema. WebSocket output restoration also applies to incremental requests that
 omit inherited tool definitions.
+
+Schema identities use UUID5/SHA-1 for deterministic identity, not security.
+Their input retains spaced, sorted-key JSON with ASCII escaping and UTF-16
+surrogate pairs; changing that encoding changes tool IDs. Reserved-namespace
+collisions are checked across all tool containers before projection. Array
+iteration accepts objects and strings without iterating them; other non-array
+values passed to that iterator are errors.
 
 The external Responses projection maps readable agent messages to user messages.
 Unrecovered encrypted messages are rejected rather than sent as incomplete tasks.

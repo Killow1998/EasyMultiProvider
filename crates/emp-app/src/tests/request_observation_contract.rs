@@ -1,32 +1,183 @@
 //! Loopback acceptance: receipts explain execution without controlling it.
-use super::internal_events_contract::journal;
 use super::*;
+use crate::services::request_outcome::RequestGuard;
+use crate::services::request_preparation::{RequestOperation, prepare_request};
+
+fn settlement_fixture() -> (TempDir, ServerHandle, rusqlite::Connection) {
+    let (root, server) = configured_server("http://127.0.0.1:1/v1");
+    let db = settlement_db(root.path(), &server);
+    (root, server, db)
+}
+
+pub(super) fn settlement_db(root: &Path, server: &ServerHandle) -> rusqlite::Connection {
+    server
+        .state
+        .backend
+        .usage
+        .ledger
+        .query(0.0, 1.0, "all", 1.0, None)
+        .unwrap();
+    rusqlite::Connection::open(root.join("state/usage.sqlite3")).unwrap()
+}
+
+pub(super) fn lock_settlement_writes(db: &mut rusqlite::Connection) -> rusqlite::Transaction<'_> {
+    db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap()
+}
+
+fn settlement_outcome<'a>(
+    server: &'a ServerHandle,
+    operation: &str,
+    request_id: &str,
+) -> RequestGuard<'a> {
+    let headers = BTreeMap::from([("x-emp-request-id".into(), request_id.into())]);
+    let prepared = prepare_request(
+        &server.state,
+        json!({"model":"demo/model","input":"hello"}),
+        RequestOperation::Responses,
+        crate::modules::AccessContext::new(&headers, None),
+    )
+    .unwrap();
+    RequestGuard::new(
+        &server.state,
+        &prepared.route,
+        &prepared.body,
+        &headers,
+        None,
+        operation,
+    )
+}
+
+#[test]
+fn receipt_failure_only_marks_usage_unavailable_for_billable_calls() {
+    let (root, server, db) = settlement_fixture();
+    db.execute_batch(
+        "CREATE TRIGGER reject_receipt BEFORE INSERT ON call_records
+         BEGIN SELECT RAISE(ABORT, 'fixture rejected receipt'); END;",
+    )
+    .unwrap();
+    for (operation, request_id, billable) in [
+        ("history_summary", "0123456789abcde1", false),
+        ("responses", "0123456789abcde2", true),
+    ] {
+        let mut outcome = settlement_outcome(&server, operation, request_id);
+        outcome.dispatch();
+        outcome.observe(&json!({"type":"response.completed","response":{
+            "status":"completed","usage":{"input_tokens":3,"output_tokens":2}
+        }}));
+        outcome.finish();
+
+        let report = server
+            .state
+            .backend
+            .usage
+            .ledger
+            .query(0.0, 1.0, "all", 1.0, None)
+            .unwrap();
+        assert_eq!(report["write_error"], billable, "{operation}");
+        assert!(
+            flushed_journal(root.path(), &server.state)
+                .iter()
+                .any(|record| {
+                    record["event"] == "call_record_save_failed"
+                        && record["fields"]["request_id"] == request_id
+                }),
+            "{operation}"
+        );
+    }
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn route_diagnostics_are_visible_before_a_locked_receipt_can_commit() {
+    let (_root, server, mut db) = settlement_fixture();
+    for (operation, request_id, error, receipt_state) in [
+        ("history_summary", "0123456789abcde1", "", "completed"),
+        (
+            "responses",
+            "0123456789abcde2",
+            "previous_response_not_found",
+            "recovery_required",
+        ),
+    ] {
+        let mut outcome = settlement_outcome(&server, operation, request_id);
+        if error.is_empty() {
+            outcome.http_status(200);
+        } else {
+            outcome.native_error(&emp_router::native_http::NativeHttpError {
+                status: 400,
+                body: json!({"error":{"origin":"emp","code":error}}),
+                headers: BTreeMap::new(),
+            });
+        }
+        thread::scope(|scope| {
+            let lock = lock_settlement_writes(&mut db);
+            let worker = scope.spawn(move || outcome.finish());
+            wait_for(&Deadline::after(response_timeout()), || {
+                server.state.backend.diagnostics.snapshot()["records"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|record| {
+                        record["request_id"] == request_id
+                            && record["route"] == operation
+                            && record["error_code"] == error
+                    })
+            });
+            let exists: bool = lock
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM call_records WHERE request_id=?)",
+                    [request_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!exists, "{operation}");
+            lock.commit().unwrap();
+            worker.join().unwrap();
+        });
+        let state: String = db
+            .query_row(
+                "SELECT state FROM call_records WHERE request_id=? AND operation=?",
+                [request_id, operation],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|error| panic!("missing {operation} receipt after unlocking: {error}"));
+        assert_eq!(state, receipt_state, "{operation}");
+    }
+    server.shutdown().unwrap();
+}
 
 #[test]
 fn cancelled_compaction_does_not_claim_a_terminal_write() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap();
-    let (accepted, ready) = mpsc::sync_channel(1);
-    let worker = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        receive_upstream_request(&mut stream);
-        accepted.send(()).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut byte = [0];
-        matches!(stream.read(&mut byte), Ok(0))
+    listener.set_nonblocking(true).unwrap();
+    let observation = Observation::spawn(move |probe| {
+        let Some(dispatch) = probe.next_request() else {
+            return;
+        };
+        let stream = accept_before(&listener, dispatch.deadline());
+        receive_upstream_request(&stream, dispatch.deadline());
+        dispatch.complete(true);
+        probe.observe(|deadline| matches!(deadline.io(stream).read(&mut [0]), Ok(0)));
     });
     let (root, server) = configured_server(&format!("http://{address}/v1"));
+    let dispatched = observation.begin(
+        Deadline::after(test_timeout(Duration::from_secs(3))),
+        "upstream request ready",
+    );
     let downstream = open_post_stream(
         &server,
         "/v1/responses",
         br#"{"model":"demo/model","input":[{"role":"user","content":"synthetic input"},{"type":"compaction_trigger"}],"stream":true}"#,
         &[&session_header(&server)],
     );
-    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(dispatched.wait().unwrap());
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(3)));
+    let cancellation = observation.begin(deadline, "upstream cancellation");
     drop(downstream);
-    let upstream_closed = worker.join().unwrap();
+    let upstream_closed = cancellation.wait().unwrap();
+    drop(observation);
     let records = finished(root.path(), 1);
     server.shutdown().unwrap();
     assert!(upstream_closed);
@@ -89,27 +240,40 @@ fn generated_compaction_sse_records_its_actual_terminal_event() {
     assert_eq!(done["fields"]["downstream_terminal"], "completed", "{done}");
 }
 
+#[track_caller]
 pub(super) fn finished(root: &Path, count: usize) -> Vec<Value> {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let records = journal(root);
-        if records
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(10)));
+    let mut records = Vec::new();
+    wait_for(&deadline, || {
+        records = live_journal_until(root, &deadline);
+        let actual = records
             .iter()
             .filter(|r| r["event"] == "request_finished")
-            .count()
-            == count
-        {
-            return records;
-        }
-        assert!(Instant::now() < deadline, "missing request receipts");
-        thread::sleep(Duration::from_millis(5));
-    }
+            .count();
+        assert!(
+            actual <= count,
+            "extra request receipts: expected {count}, found {actual}"
+        );
+        actual == count
+    });
+    records
 }
 
 fn chat_answer() -> Value {
     json!({"id":"chat_fixture","model":"upstream-model","choices":[{"index":0,
         "message":{"role":"assistant","content":"private-answer"},"finish_reason":"stop"}],
         "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}})
+}
+
+fn request_phases<'a>(records: &'a [Value], request_id: &Value) -> Vec<&'a str> {
+    records
+        .iter()
+        .filter(|record| {
+            record["event"] == "request_phase_started"
+                && record["fields"]["request_id"] == *request_id
+        })
+        .map(|record| record["fields"]["phase"].as_str().unwrap())
+        .collect()
 }
 
 #[test]
@@ -183,6 +347,19 @@ fn http_and_compact_use_one_id_from_entry_through_dispatch_and_write() {
         assert_eq!(done["fields"]["requested_effort"], "medium");
         assert_eq!(done["fields"]["provider_id"], "demo");
         assert_eq!(done["fields"]["last_phase"], "execute_and_relay");
+        let mut expected_phases = vec!["read_body", "resolve_route"];
+        if path == "/v1/responses" {
+            expected_phases.push("validate_input");
+        }
+        expected_phases.extend([
+            "prepare_history",
+            "prepare_destination",
+            "execute_and_relay",
+        ]);
+        assert_eq!(
+            request_phases(&records, &done["fields"]["request_id"]),
+            expected_phases
+        );
         let outcome = records
             .iter()
             .find(|r| r["event"] == "route_observation")
@@ -371,7 +548,7 @@ fn websocket_rejection_and_success_have_separate_turn_ids_on_the_same_connection
         "x-emp-session".into(),
         session.trim_start_matches("X-EMP-Session: ").into(),
     )]);
-    let mut socket = emp_transport::ClientWebSocket::connect(
+    let mut socket = emp_test_support::websocket::ClientWebSocket::connect(
         &format!("ws://{}/v1/responses", server.local_addr()),
         &headers,
         Duration::from_secs(3),
@@ -381,9 +558,26 @@ fn websocket_rejection_and_success_have_separate_turn_ids_on_the_same_connection
         .send_json(&json!({"type":"private-invalid-type"}))
         .unwrap();
     assert_eq!(socket.receive_json().unwrap().unwrap()["type"], "error");
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(300)));
+    socket
+        .send_json(&json!({"type":"response.create","input":"private-question"}))
+        .unwrap();
+    assert_eq!(
+        websocket_event_before(&mut socket, &deadline),
+        json!({
+            "type":"error",
+            "status":400,
+            "error":{
+                "code":"invalid_request",
+                "origin":"emp",
+                "message":"EMP 请求处理出错\n[EMP] request.model is required",
+                "summary":"EMP 请求处理出错"
+            }
+        })
+    );
     socket.send_json(&json!({"type":"response.create","model":"demo/model","input":"private-question","reasoning":{"effort":"low"}})).unwrap();
     loop {
-        let event = socket.receive_json().unwrap().unwrap();
+        let event = websocket_event_before(&mut socket, &deadline);
         assert!(
             !matches!(
                 event["type"].as_str(),
@@ -396,7 +590,7 @@ fn websocket_rejection_and_success_have_separate_turn_ids_on_the_same_connection
         }
     }
     let (_, sent_headers, _) = upstream.observed();
-    let records = finished(root.path(), 2);
+    let records = finished(root.path(), 3);
     let done: Vec<_> = records
         .iter()
         .filter(|r| r["event"] == "request_finished")
@@ -405,17 +599,35 @@ fn websocket_rejection_and_success_have_separate_turn_ids_on_the_same_connection
         done[0]["fields"]["request_id"],
         done[1]["fields"]["request_id"]
     );
-    assert_eq!(
-        done[0]["fields"]["connection_id"],
-        done[1]["fields"]["connection_id"]
-    );
-    assert!(done[0]["fields"]["connection_id"].as_str().is_some());
+    let connection_id = done[0]["fields"]["connection_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .expect("first turn has a nonempty connection ID");
+    for turn in &done[1..] {
+        assert_eq!(turn["fields"]["connection_id"], connection_id);
+    }
     assert_eq!(done[0]["fields"]["downstream_terminal"], "error");
+    assert_eq!(done[1]["fields"]["downstream_terminal"], "error");
     assert_eq!(
-        done[1]["fields"]["request_id"],
+        request_phases(&records, &done[1]["fields"]["request_id"]),
+        ["read_body", "resolve_route"]
+    );
+    assert_eq!(
+        done[2]["fields"]["request_id"],
         sent_headers["x-emp-request-id"]
     );
-    assert_eq!(done[1]["fields"]["downstream_terminal"], "completed");
+    assert_eq!(done[2]["fields"]["downstream_terminal"], "completed");
+    assert_eq!(
+        request_phases(&records, &done[2]["fields"]["request_id"]),
+        [
+            "read_body",
+            "resolve_route",
+            "validate_input",
+            "prepare_history",
+            "prepare_destination",
+            "execute_and_relay",
+        ]
+    );
     assert_eq!(
         records
             .iter()
@@ -435,7 +647,7 @@ fn websocket_rejection_and_success_have_separate_turn_ids_on_the_same_connection
 #[test]
 fn an_unavailable_journal_does_not_prevent_a_real_request_or_add_attempts() {
     let upstream = OneShotUpstream::start(chat_answer());
-    let root = tempfile::tempdir().unwrap();
+    let root = emp_test_support::fixture_dir().unwrap();
     let path = canonical_root(&root);
     std::fs::create_dir_all(path.join("state")).unwrap();
     std::fs::write(path.join("state/logs"), b"block journal directory").unwrap();
@@ -465,14 +677,12 @@ fn an_unavailable_journal_does_not_prevent_a_real_request_or_add_attempts() {
 #[test]
 fn downstream_write_failure_does_not_rewrite_or_repeat_upstream_accounting() {
     use crate::services::observation::request::RequestObservation;
-    use crate::services::request_outcome::RequestOutcome;
-    use crate::services::request_preparation::{RequestOperation, prepare_request};
     let (root, server) = configured_server("http://127.0.0.1:1/v1");
     let prepared = prepare_request(
         &server.state,
         json!({"model":"demo/model","input":"hello"}),
         RequestOperation::Responses,
-        &Default::default(),
+        crate::modules::AccessContext::default(),
     )
     .ok()
     .unwrap();
@@ -486,7 +696,7 @@ fn downstream_write_failure_does_not_rewrite_or_repeat_upstream_accounting() {
     let headers = receipt.headers(BTreeMap::new());
     let terminal = json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":3,"output_tokens":2}}});
     {
-        let mut upstream = RequestOutcome::new(
+        let mut upstream = RequestGuard::new(
             &server.state,
             &prepared.route,
             &prepared.body,
@@ -525,7 +735,6 @@ fn downstream_write_failure_does_not_rewrite_or_repeat_upstream_accounting() {
 
 #[test]
 fn ledger_keeps_execution_facts_after_activity_eviction() {
-    use crate::services::request_outcome::RequestOutcome;
     use emp_router::native_http::{NativeRetryDecision, NativeRetryReason};
     let (_root, server) = configured_server("http://127.0.0.1:1/v1");
     let config = server
@@ -536,11 +745,10 @@ fn ledger_keeps_execution_facts_after_activity_eviction() {
         .lock()
         .unwrap()
         .clone();
-    let route = emp_core::resolve_route_without_catalog(&config, "demo/model").unwrap();
+    let route = emp_domain::resolve_route_without_catalog(&config, "demo/model").unwrap();
     let body = json!({"model":"demo/model","input":"private-fixture"});
     let headers = BTreeMap::from([("x-emp-request-id".into(), "long-request".into())]);
-    let mut outcome =
-        RequestOutcome::new(&server.state, &route, &body, &headers, None, "responses");
+    let mut outcome = RequestGuard::new(&server.state, &route, &body, &headers, None, "responses");
     outcome.dispatch();
     outcome.native_retry(NativeRetryDecision {
         retry: true,
@@ -552,7 +760,7 @@ fn ledger_keeps_execution_facts_after_activity_eviction() {
     for index in 0..128 {
         let headers = BTreeMap::from([("x-emp-request-id".into(), format!("short-{index}"))]);
         let mut short =
-            RequestOutcome::new(&server.state, &route, &body, &headers, None, "responses");
+            RequestGuard::new(&server.state, &route, &body, &headers, None, "responses");
         short.dispatch();
         short.http_status(200);
         short.finish();

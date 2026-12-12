@@ -1,5 +1,6 @@
 use super::support::*;
 use super::*;
+use emp_test_support::test_timeout;
 
 #[test]
 fn responses_websocket_keeps_connection_and_requests_full_recovery_for_missing_previous() {
@@ -7,15 +8,13 @@ fn responses_websocket_keeps_connection_and_requests_full_recovery_for_missing_p
     let (_directory, server) = native_alias_server(&upstream.base_url());
     let cookie = session_header(&server);
     let mut stream = TcpStream::connect(server.local_addr()).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
     let mut request = format!("GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\noriginator: codex_cli_rs\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{cookie}\r\nAuthorization: Bearer caller\r\nthread-id: websocket-thread\r\n\r\n",server.local_addr().port()).into_bytes();
     request.extend_from_slice(&masked_websocket_text(
         &json!({"type":"response.create","model":"native/alias","input":"hello"}),
     ));
     stream.write_all(&request).unwrap();
     stream.flush().unwrap();
+    let mut stream = Deadline::after(test_timeout(Duration::from_secs(5))).io(stream);
     let mut handshake = Vec::new();
     while !handshake.windows(4).any(|part| part == b"\r\n\r\n") {
         let mut byte = [0u8; 1];
@@ -24,7 +23,11 @@ fn responses_websocket_keeps_connection_and_requests_full_recovery_for_missing_p
     }
     let handshake = String::from_utf8(handshake).unwrap();
     assert!(handshake.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
-    assert!(handshake.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+    assert_eq!(
+        response_header(&handshake, "sec-websocket-accept"),
+        Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        "{handshake}"
+    );
     let mut events = Vec::new();
     loop {
         let event = receive_websocket_json(&mut stream);
@@ -136,13 +139,15 @@ fn responses_websocket_keeps_connection_and_requests_full_recovery_for_missing_p
 }
 
 #[test]
-fn responses_websocket_disconnect_cancels_external_http_stream() {
+fn responses_websocket_streams_first_external_event_and_cancels_on_disconnect() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap();
-    let (request_sender, request_ready) = mpsc::sync_channel::<()>(1);
-    let (closed_sender, closed) = mpsc::sync_channel::<bool>(1);
-    let worker = thread::spawn(move || {
-        let (mut upstream, _) = listener.accept().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let observation = Observation::spawn(move |probe| {
+        let Some(dispatch) = probe.next_request() else {
+            return;
+        };
+        let mut upstream = accept_before(&listener, dispatch.deadline());
         let raw = read_request_head(&mut upstream).unwrap();
         let request = parse_request(&raw.head).unwrap();
         assert_eq!(request.raw_path(), "/v1/responses");
@@ -151,38 +156,26 @@ fn responses_websocket_disconnect_cancels_external_http_stream() {
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(0);
         let mut body = raw.body_prefix;
+        let mut io = dispatch.deadline().io(&upstream);
         while body.len() < length {
             let mut buffer = [0_u8; 4096];
-            let count = upstream.read(&mut buffer).unwrap();
+            let count = io.read(&mut buffer).unwrap();
             assert_ne!(count, 0, "external request body ended early");
             body.extend_from_slice(&buffer[..count]);
         }
-        upstream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
-            )
-            .unwrap();
-        upstream.flush().unwrap();
-        upstream
+        io.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        io.flush().unwrap();
+        io
             .write_all(b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ws\",\"status\":\"in_progress\",\"model\":\"upstream\"}}\n\n")
             .unwrap();
-        upstream.flush().unwrap();
-        request_sender.send(()).unwrap();
-        upstream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut byte = [0_u8; 1];
-        let ended = match upstream.read(&mut byte) {
-            Ok(0) => true,
-            Err(error) => matches!(
-                error.kind(),
-                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
-            ),
-            Ok(_) => false,
-        };
-        closed_sender.send(ended).unwrap();
+        io.flush().unwrap();
+        dispatch.complete(true);
+        probe.observe(|deadline| upstream_closed_before(&upstream, deadline));
     });
-    let directory = tempfile::tempdir().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = canonical_root(&directory);
     let config = root.join("config.json");
     std::fs::write(
@@ -194,19 +187,26 @@ fn responses_websocket_disconnect_cancels_external_http_stream() {
         .unwrap(),
     )
     .unwrap();
-    let server =
-        ServerHandle::start_with_config(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, &config).unwrap();
+    let server = ServerHandle::start_for_test(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        &config,
+        root.join("codex/auth.json"),
+    )
+    .unwrap();
     let cookie = session_header(&server);
-    let mut stream = TcpStream::connect(server.local_addr()).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let address = server.local_addr();
+    let mut stream = TcpStream::connect(address).unwrap();
     let mut request = format!("GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\noriginator: codex_cli_rs\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{cookie}\r\nAuthorization: Bearer caller\r\nthread-id: external-ws-thread\r\n\r\n",server.local_addr().port()).into_bytes();
     request.extend_from_slice(&masked_websocket_text(
         &json!({"type":"response.create","model":"demo/model","input":"hello"}),
     ));
+    let dispatched = observation.begin(
+        Deadline::after(test_timeout(Duration::from_secs(2))),
+        "upstream request ready",
+    );
     stream.write_all(&request).unwrap();
     stream.flush().unwrap();
+    let mut stream = Deadline::after(test_timeout(Duration::from_secs(5))).io(stream);
     let mut handshake = Vec::new();
     while !handshake.windows(4).any(|part| part == b"\r\n\r\n") {
         let mut byte = [0_u8; 1];
@@ -226,14 +226,16 @@ fn responses_websocket_disconnect_cancels_external_http_stream() {
         receive_websocket_json(&mut stream)["type"],
         "response.created"
     );
-    request_ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(dispatched.wait().unwrap());
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+    let cancellation = observation.begin(deadline, "upstream cancellation");
     drop(stream);
     assert!(
-        closed.recv_timeout(Duration::from_secs(5)).unwrap(),
+        cancellation.wait().unwrap(),
         "EMP retained the external HTTP stream after the websocket client disconnected"
     );
     server.shutdown().unwrap();
-    worker.join().unwrap();
+    drop(observation);
 }
 
 #[test]
@@ -241,10 +243,8 @@ fn generic_websocket_client_receives_only_public_responses_events() {
     let upstream = NativeSseUpstream::start(false);
     let (_directory, server) = native_alias_server(&upstream.base_url());
     let mut socket = TcpStream::connect(server.local_addr()).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
     write!(socket, "GET /v1/responses HTTP/1.1\r\nHost: {}\r\n{}\r\nAuthorization: Bearer fixture\r\nUser-Agent: async-openai\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",server.local_addr(),session_header(&server)).unwrap();
+    let mut socket = Deadline::after(test_timeout(Duration::from_secs(5))).io(socket);
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         let mut byte = [0];

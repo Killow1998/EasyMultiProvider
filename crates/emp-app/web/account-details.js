@@ -1,12 +1,10 @@
-// Owns account detail reads and alias interaction; routing and configuration stay outside.
-function createAccountDetails({getState, $, tr, esc, api, services, serviceUsage, persistState,
+function createAccountDetails({getState, $, tr, esc, api, services, serviceUsage, draftFor,
   uiIcon, renderInfo, confirmRemoval, notice,
   onRemoved, closeModal, syncSavedCatalog}) {
   let current = null;
   const removing = new Set();
   const usage = new Map(), maxAge = 60_000;
   let revision = 0;
-  // Closing details detaches the view, not the account's shared read.
   function stop() { current = null; }
   function findAccount(id) { return [getState().native_account, ...(getState().accounts || [])].filter(Boolean).find(account => account.id === id); }
   const identity = account => JSON.stringify([account?.auth_mode, account?.credential_set, account?.credential_status, account?.quota?.account_label]);
@@ -47,7 +45,6 @@ function createAccountDetails({getState, $, tr, esc, api, services, serviceUsage
         }
       } finally {
         entry.pending = null;
-        // A usage event during the read needs one follow-up, never a cancelled restart.
         if (succeeded && ownsView(entry) && startedRevision !== revision) void readUsage(entry);
       }
     })();
@@ -67,19 +64,30 @@ function createAccountDetails({getState, $, tr, esc, api, services, serviceUsage
   function refreshAccountDetailsUsage() { revision++; return showUsage(); }
   function reset() { for (const id of usage.keys()) discard(id); }
   async function openAccountDetails(id, navigation = {}) {
-    const account = findAccount(id); if (!account) return;
+    const config = draftFor(() => openAccountDetails(id, navigation));
+    const {native_account, accounts} = config.snapshot;
+    const account = native_account?.id === id ? native_account : accounts.find(account => account.id === id);
+    if (!account) return false;
     services.open(id, 'account', 'details', renderInfo(account), '', null, navigation);
-    current = {id, node:$('account_usage')};
+    current = {id, node:$('account_usage'), config, navigation};
     await showUsage();
   }
   async function saveAccountAlias(element) {
-    const candidate = structuredClone(getState()), account = candidate.accounts.find(item => item.id === element.dataset.id);
+    const view = current, candidate = view.config.copy(), account = candidate.accounts.find(item => item.id === view.id);
     if (!account) return;
     const name = $('account_alias').value.trim();
     if (!name) { $('modal_status').textContent = tr("services.enter_a_name"); return; }
     const node = $('account_alias');
     account.name = name; element.disabled = true;
-    try { await persistState(tr("services.name_saved"), candidate); if ($('account_alias') === node) { services.mount({id:element.dataset.id, kind:'account', active:'details'}); element.innerHTML = uiIcon('check'); } }
+    try {
+      await view.config.save(tr("services.name_saved"), candidate);
+      if (current === view) {
+        view.config = draftFor(() => openAccountDetails(view.id, view.navigation));
+        node.value = view.config.snapshot.accounts.find(item => item.id === view.id)?.name ?? name;
+        services.mount({id:view.id, kind:'account', active:'details'});
+        element.innerHTML = uiIcon('check');
+      }
+    }
     catch (error) { if ($('account_alias') === node) $('modal_status').textContent = error.message; }
     finally { element.disabled = false; }
   }
@@ -92,7 +100,7 @@ function createAccountDetails({getState, $, tr, esc, api, services, serviceUsage
     try {
       await api('/api/accounts/'+encodeURIComponent(id),{method:'DELETE'});
       discard(id);
-      onRemoved(await api('/api/config'));
+      await onRemoved();
       if(current===owner && owner?.id===id)closeModal();
       notice(tr("services.account_removed"));
       void syncSavedCatalog();

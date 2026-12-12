@@ -3,7 +3,7 @@
 //! credentials per protocol, tool calls and reasoning kept out of the answer
 //! text, and upstream errors surfaced with stable classes.
 
-use emp_core::{Dialect, Protocol, ResolvedRoute, RouteSource};
+use emp_domain::{Dialect, Protocol, ResolvedRoute, RouteSource};
 use emp_protocol::portable_responses::terminal_observation;
 use emp_router::{ExternalRouter, ProjectionIds};
 use emp_transport::{FailureClass, HttpClient, HttpClientPolicy};
@@ -65,6 +65,10 @@ impl UpstreamServer {
                             });
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                            )]
                             thread::sleep(Duration::from_millis(2));
                         }
                         Err(_) => break,
@@ -97,7 +101,7 @@ impl Drop for UpstreamServer {
         self.shutdown.store(true, Ordering::Release);
         let _ = TcpStream::connect(self.address);
         if let Some(thread) = self.thread.take() {
-            thread.join().expect("join upstream");
+            emp_test_support::join_check(thread, "join upstream");
         }
     }
 }
@@ -312,7 +316,7 @@ fn terminal(value: &Value) -> Value {
 async fn each_protocol_reaches_its_own_endpoint_with_its_own_credentials() {
     let server = UpstreamServer::start();
     let client = HttpClient::new(HttpClientPolicy::default()).expect("HTTP client");
-    let router = ExternalRouter::new(&client);
+    let router = ExternalRouter::new(&client, emp_config::official_registry::bundled_snapshot);
     let incoming = BTreeMap::from([("X-EMP-Request-ID".to_owned(), "0123456789abcdef".to_owned())]);
 
     let chat = router
@@ -388,7 +392,7 @@ async fn each_protocol_reaches_its_own_endpoint_with_its_own_credentials() {
 async fn upstream_failures_map_to_stable_public_error_classes() {
     let server = UpstreamServer::start();
     let client = HttpClient::new(HttpClientPolicy::default()).expect("HTTP client");
-    let router = ExternalRouter::new(&client);
+    let router = ExternalRouter::new(&client, emp_config::official_registry::bundled_snapshot);
     let incoming = BTreeMap::new();
 
     let failure = router
@@ -423,7 +427,7 @@ async fn upstream_failures_map_to_stable_public_error_classes() {
 async fn a_dropped_connection_is_surfaced_as_a_network_failure() {
     let server = UpstreamServer::start();
     let client = HttpClient::new(HttpClientPolicy::default()).expect("HTTP client");
-    let router = ExternalRouter::new(&client);
+    let router = ExternalRouter::new(&client, emp_config::official_registry::bundled_snapshot);
     let error = router
         .execute_complete(
             &route(&server.base_url(), Protocol::Responses, "retry"),
@@ -450,7 +454,7 @@ async fn a_dropped_connection_is_surfaced_as_a_network_failure() {
 async fn anthropic_passthrough_preserves_cli_body_and_raw_response() {
     let server = UpstreamServer::start();
     let client = HttpClient::new(HttpClientPolicy::default()).expect("HTTP client");
-    let router = ExternalRouter::new(&client);
+    let router = ExternalRouter::new(&client, || panic!("passthrough read the model registry"));
     let request = json!({
         "model":"claude-cli-model",
         "stream":true,

@@ -1,6 +1,3 @@
-//! Service ownership, background-worker registration and ordered shutdown.
-
-mod connections;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod memory;
 mod resources;
@@ -13,16 +10,19 @@ mod windows;
 use crate::app::ServerState;
 use crate::error::AppError;
 use crate::http::auth::codex_auth_path;
+use emp_storage::diagnostics::ServiceOwner;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
+use tokio::sync::watch;
 
 pub(crate) struct ServerHandle {
     local_addr: SocketAddr,
     pub(crate) state: Arc<ServerState>,
+    listener: Option<JoinHandle<Result<(), crate::server::ServeError>>>,
     workers: Vec<JoinHandle<()>>,
-    _service_owner: emp_state::IntegrationFileLock,
+    service_owner: Arc<ServiceOwner>,
 }
 
 #[derive(Clone, Default)]
@@ -32,20 +32,22 @@ struct UpdateStartupMarkers {
 }
 
 impl ServerHandle {
-    fn spawn_worker(
-        &mut self,
-        name: &str,
-        run: impl FnOnce(Arc<ServerState>) + Send + 'static,
-    ) -> Result<(), AppError> {
-        let state = Arc::clone(&self.state);
-        let worker = thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || run(state))
-            .map_err(AppError::Io)?;
-        self.workers.push(worker);
-        Ok(())
+    fn confirm_worker_startup_failure(&self, fields: &serde_json::Value) {
+        self.state.request_shutdown();
+        self.signal_worker_stop(shutdown::WorkerStop::All);
+        self.state
+            .backend
+            .diagnostics
+            .journal
+            .event_and_flush_blocking("warning", "startup_failure", fields);
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn listener_finished(&self) -> bool {
+        self.listener.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    #[cfg(test)]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -83,6 +85,20 @@ impl ServerHandle {
     }
 }
 
+pub(crate) fn after_ready(
+    start: &watch::Receiver<bool>,
+    state: Arc<ServerState>,
+    run: impl FnOnce(Arc<ServerState>) + Send + 'static,
+) -> impl FnOnce() + Send + 'static {
+    let mut start = start.clone();
+    move || {
+        let ready = start.wait_for(|ready| *ready);
+        if state.backend.transport.runtime.block_on(ready).is_ok() {
+            run(state);
+        }
+    }
+}
+
 pub(crate) fn run_server(
     config: Option<&Path>,
     host: IpAddr,
@@ -93,7 +109,7 @@ pub(crate) fn run_server(
     let config_path = config
         .map(Path::to_path_buf)
         .unwrap_or_else(emp_state::config_path);
-    let mut server = ServerHandle::start_with_config_options_and_browser(
+    let (server, signals) = ServerHandle::start_with_config_options_and_browser(
         host,
         port,
         &config_path,
@@ -102,42 +118,23 @@ pub(crate) fn run_server(
         open_browser,
         markers.clone(),
     )?;
-    let signals = {
-        let _entered = server.state.backend.transport.runtime.enter();
-        signals::ExitSignals::new(Arc::clone(&server.state))
-    };
-    let signals = match signals {
-        Ok(signals) => signals,
-        Err(error) => {
-            let _ = server.shutdown();
-            return Err(error.into());
-        }
-    };
+    run_started_server(server, open_browser, markers, signals)
+}
+
+fn run_started_server(
+    server: ServerHandle,
+    open_browser: bool,
+    markers: UpdateStartupMarkers,
+    signals: signals::ExitSignals,
+) -> Result<(), AppError> {
+    let pending = server.state.lifecycle.updates().manager.startup_pending();
     let mut restore = shutdown::RestoreBeforeExit::new(Arc::clone(&server.state));
-    let prepared = (|| {
-        server
-            .state
-            .backend
-            .configuration
-            .set_listener(host, server.local_addr().port())
-            .map_err(|_| AppError::ServerStopped)?;
+    if !pending {
+        crate::services::catalog::refresh_backend_routes(&server.state);
         server.reconcile_startup();
-        let usage_workers = crate::services::usage::workers(&server.state)?;
-        server.workers.extend(usage_workers);
-        Ok::<(), AppError>(())
-    })();
-    if let Err(error) = prepared {
-        server.state.backend.diagnostics.journal.event(
-            "warning",
-            "startup_failure",
-            &serde_json::json!({"stage":"background_workers", "error_class":"startup_error"}),
-        );
-        let _ = server.shutdown();
-        restore.disarm();
-        return Err(error);
     }
-    let result = server.state.backend.transport.runtime.block_on(async {
-        let local_addr = server.local_addr();
+    let external_exit = server.state.backend.transport.runtime.block_on(async {
+        let local_addr = server.local_addr;
         println!("EMP listening on http://{local_addr}");
         println!(
             "Configuration file: {}",
@@ -154,28 +151,22 @@ pub(crate) fn run_server(
         );
         let bootstrap_url = server.bootstrap_url();
         println!("Open in browser: {bootstrap_url}");
-        // Update and rollback keep the existing browser session and tab.
         let initial_launch = markers.ready_path.is_none() && !markers.rolled_back;
         if open_browser && initial_launch && !crate::cli::desktop::open_browser(&bootstrap_url) {
             println!("Browser did not open automatically; use the URL above.");
         }
-        emp_state::update::worker::mark_ready(crate::VERSION, markers.ready_path.clone())
-            .map_err(std::io::Error::other)?;
         if !(open_browser && crate::tray::wait(Arc::clone(&server.state))) {
             server.state.wait_for_shutdown().await;
         }
-        Ok::<bool, std::io::Error>(signals.external_exit())
+        signals.external_exit()
     });
-    // Only the updater's own handoff retains integration. Closing a terminal
-    // during an update still restores native routing before this process exits.
-    let handoff =
-        matches!(result, Ok(false)) && server.state.updates.snapshot().state == "installing";
+    let handoff = pending
+        || !external_exit && server.state.lifecycle.updates().snapshot().state == "installing";
     if handoff {
         restore.disarm();
     }
-    let cleanup = server.shutdown_with_handoff(handoff);
+    let cleanup = server.shutdown_with_handoff(handoff, || drop(signals));
     restore.disarm();
-    result?;
     cleanup
 }
 

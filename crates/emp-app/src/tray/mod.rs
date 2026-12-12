@@ -1,4 +1,3 @@
-//! Desktop-only entry point; the service and WebUI share the same lifecycle commands.
 mod actions;
 mod copy;
 mod icon;
@@ -208,10 +207,11 @@ pub(crate) fn wait(state: Arc<ServerState>) -> bool {
     #[cfg(windows)]
     crate::cli::desktop::hide_owned_console();
     let mut current = initial;
-    while !state.shutdown.load(Ordering::Acquire) {
+    while !state.lifecycle.shutdown.load(Ordering::Acquire) {
         tray.pump();
         #[cfg(windows)]
-        if let Some((title, message)) = state.backend.team.take_desktop_notice() {
+        if let Some((title, message)) = crate::modules::legacy_policy(&state).take_desktop_notice()
+        {
             tray.notify_budget(&title, &message);
         }
         let revision = state.backend.app_icon.revision.load(Ordering::Acquire);

@@ -18,6 +18,7 @@ from settings import ROOT
 from verify import call, reply, text
 from verify_features import CompactReply, LiveText
 from verify_lifecycle import ControlledUpstream, JsonResponse, completed_response
+from worker import VERSION
 
 INBOUND = "aero-inbound-fixture"
 DELEGATED = "aero-delegated-fixture"
@@ -43,8 +44,8 @@ class Worker:
         hello = self.messages.get(timeout=5)
         assert hello == {
             "module": "aero",
-            "version": "0.10.0-beta",
-            "module_version": "0.10.0-beta",
+            "version": VERSION,
+            "module_version": VERSION,
             "protocol": 1,
             "host_api": 2,
         }, hello
@@ -481,7 +482,7 @@ if __name__ == "__main__":
         json.dumps(
             {
                 "module": "aero",
-                "version": "0.10.0-beta",
+                "version": VERSION,
                 "worker": "passed",
                 "legacy_compacted_session_and_restart": "passed",
                 "live_configure_and_eof_drain": "passed",

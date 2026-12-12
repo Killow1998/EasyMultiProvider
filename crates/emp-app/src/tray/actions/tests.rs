@@ -1,11 +1,11 @@
 use super::*;
 use crate::lifecycle::ServerHandle;
-use std::time::Instant;
+use emp_test_support::{Deadline, test_timeout};
 
 #[test]
 fn tray_restore_and_quit_wait_for_every_admitted_request() {
     for action in [Action::Restore, Action::Quit] {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = emp_test_support::fixture_dir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let codex = root.join("codex");
         std::fs::create_dir(&codex).unwrap();
@@ -21,7 +21,8 @@ fn tray_restore_and_quit_wait_for_every_admitted_request() {
         .unwrap();
         let state = Arc::clone(&server.state);
         let mut changes = state.backend.management_events.subscribe().unwrap();
-        changes.next(Duration::ZERO).unwrap();
+        let runtime = &state.backend.transport.runtime;
+        runtime.block_on(changes.next(Duration::ZERO)).unwrap();
         assert!(
             state
                 .backend
@@ -36,14 +37,18 @@ fn tray_restore_and_quit_wait_for_every_admitted_request() {
             .integration
             .owned
             .store(true, Ordering::Release);
-        let admitted = state.connection_admission.acquire_request().unwrap();
+        let admitted = state.lifecycle.admission.acquire_request().unwrap();
         let waiting = Arc::clone(&state);
         let (actions, receive) = mpsc::sync_channel(4);
         let (updates, observed) = mpsc::sync_channel(8);
         let worker = std::thread::spawn(move || run(waiting, receive, updates));
         actions.send(action).unwrap();
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(2)));
         let busy = loop {
-            let snapshot = observed.recv_timeout(Duration::from_secs(2)).unwrap();
+            let snapshot = observed.recv_timeout(deadline.remaining()).unwrap();
+            let snapshot = deadline
+                .accept(snapshot, "tray entered busy state")
+                .unwrap();
             if snapshot.busy == Some(action) {
                 break snapshot;
             }
@@ -62,11 +67,20 @@ fn tray_restore_and_quit_wait_for_every_admitted_request() {
             }
         );
         assert!(busy.tooltip().contains("历史"));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while state.connection_admission.acquire_request().is_some() {
-            assert!(Instant::now() < deadline);
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(2)));
+        while state.lifecycle.admission.acquire_request().is_some() {
+            assert!(!deadline.is_expired());
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "请求准入关闭没有通知接口，以固定间隔轮询"
+            )]
             std::thread::sleep(Duration::from_millis(10));
         }
+        deadline.accept((), "tray closed admission").unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "保持请求未排空的观察窗口，验证托盘动作继续等待"
+        )]
         std::thread::sleep(Duration::from_millis(150));
         assert!(
             !worker.is_finished(),
@@ -76,14 +90,15 @@ fn tray_restore_and_quit_wait_for_every_admitted_request() {
             state.backend.integration.manager.status().unwrap().state,
             "active"
         );
-        assert!(!state.shutdown.load(Ordering::Acquire));
+        assert!(!state.lifecycle.shutdown.load(Ordering::Acquire));
         drop(admitted);
         let ready = observed.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(ready.busy, None);
         drop(actions);
         worker.join().unwrap();
         if action == Action::Restore {
-            assert!(changes.next(Duration::ZERO).unwrap().integration);
+            let change = runtime.block_on(changes.next(Duration::ZERO)).unwrap();
+            assert!(change.integration);
         }
         assert!(matches!(
             state
@@ -97,7 +112,7 @@ fn tray_restore_and_quit_wait_for_every_admitted_request() {
             "native" | "restored"
         ));
         assert_eq!(
-            state.shutdown.load(Ordering::Acquire),
+            state.lifecycle.shutdown.load(Ordering::Acquire),
             action == Action::Quit
         );
         assert!(

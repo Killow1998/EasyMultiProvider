@@ -1,47 +1,52 @@
-//! Shared application service ownership.
 use crate::error::AppError;
+use crate::server::transport::HttpListener;
 use crate::services::accounts::AccountState;
 use crate::services::activity::ActivityService;
-use crate::services::configuration::ConfigurationState;
+use crate::services::configuration::{ConfigurationState, load_server_configuration};
 use crate::services::integration::IntegrationState;
+use crate::services::observation::diagnostics::Diagnostics;
+use crate::services::quota::QuotaState;
 use crate::util::{random_hex, system_now};
-use emp_state::{load_configuration, save_configuration};
+use emp_state::config::save_configuration_with_registry;
+use emp_state::official_registry::RegistrySource;
 use emp_transport::{
     HttpClientPolicy, ProxyEnvironment, ProxyPolicy, RequestLimitsConfig, TimeoutPolicy,
 };
-use std::path::Path;
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::Path,
+};
 use tokio::runtime::Builder as RuntimeBuilder;
 
 use crate::http::auth::BootstrapToken;
 use crate::http::auth::SessionStore;
-use emp_codex::quota_history::QuotaHistoryStore;
-use emp_integration::IntegrationManager;
+use emp_codex::configuration::IntegrationManager;
 use emp_transport::HttpClient;
 use emp_transport::RequestLimits;
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use tokio::runtime::Runtime;
 
 pub(crate) struct ServerState {
-    pub(crate) shutdown: Arc<AtomicBool>,
-    pub(crate) shutdown_wake: Arc<tokio::sync::Notify>,
-    pub(crate) catalog_refresh: crate::services::account_catalog::CatalogRefreshState,
+    pub(crate) lifecycle: Arc<crate::server::ServerControl>,
+    pub(crate) catalog: crate::services::catalog::CatalogState,
     pub(crate) sessions: Arc<SessionStore>,
-    pub(crate) connection_admission: crate::services::connection_admission::ConnectionAdmission,
     pub(crate) bootstrap: BootstrapToken,
     pub(crate) reopen_bootstrap: Mutex<Option<BootstrapToken>>,
     pub(crate) backend: BackendState,
     pub(crate) port: u16,
     pub(crate) base_url: String,
-    pub(crate) updates: crate::services::updates::UpdateState,
+    pub(crate) test_sideband_address: crate::api::realtime::sideband::SidebandProbeAddress,
 }
 
 impl ServerState {
+    pub(crate) fn shared(&self) -> Option<Arc<Self>> {
+        self.backend.modules.registry.host_state.get()?.upgrade()
+    }
+
     pub(crate) fn reopen_url(&self) -> Result<String, AppError> {
         let token = BootstrapToken {
             token: crate::util::random_hex(emp_state::WEB_SESSION_TOKEN_BYTES)?,
@@ -57,50 +62,50 @@ impl ServerState {
     }
 
     pub(crate) fn request_shutdown(&self) {
-        self.shutdown
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.shutdown_wake.notify_waiters();
+        self.lifecycle
+            .stop(crate::server::ShutdownReason::Requested);
     }
 
     pub(crate) async fn wait_for_shutdown(&self) {
-        // Register before checking the flag: shutdown may race this waiter.
-        let notified = self.shutdown_wake.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !self.shutdown.load(std::sync::atomic::Ordering::Acquire) {
-            notified.await;
-        }
+        self.lifecycle.signal().wait().await;
     }
 }
 
 pub(crate) struct BackendState {
-    pub(crate) history_summaries: emp_history::context::SummaryCache,
+    pub(crate) history_summaries: emp_context::context::SummaryCache,
     pub(crate) modules: Arc<crate::services::modules::Modules>,
-    pub(crate) team: crate::services::team::TeamState,
-    pub(crate) aero_callers: crate::services::modules::aero::Callers,
+    pub(crate) team: crate::modules::TeamStateHandle,
+    pub(crate) aero_callers: crate::modules::Callers,
     pub(crate) gateway_key: String,
-    pub(crate) gateway_clients: crate::services::gateway_clients::GatewayClients,
     pub(crate) claude_turns: crate::services::claude_cli::tui::TurnPool,
     pub(crate) configuration: ConfigurationState,
     pub(crate) transport: TransportState,
+    pub(crate) native_websocket_connections: crate::services::native_connections::NativeConnections,
+    pub(crate) codex: CodexPaths,
     pub(crate) accounts: AccountState,
+    pub(crate) quota: QuotaState,
     pub(crate) activity: ActivityService,
     pub(crate) claude_quota: crate::services::claude_cli::quota::LocalQuota,
     pub(crate) provider_balances: crate::services::provider_balance::Balances,
     pub(crate) provider_quotas: crate::services::cpa_quota::PoolQuotas,
     pub(crate) app_icon: crate::services::app_icon::AppIcon,
-    pub(crate) guides: Arc<crate::services::hot_adapter::Guides>,
     pub(crate) auto_review: crate::services::auto_review::ReviewState,
-    pub(crate) aggregate_availability: crate::services::auto_review::ReviewState,
+    pub(crate) aggregate_availability: crate::modules::AggregateAvailability,
     pub(crate) memory_status: crate::services::memory_routing::MemoryStatus,
     pub(crate) management_events: Arc<crate::services::management_events::ManagementEvents>,
     pub(crate) integration: IntegrationState,
     pub(crate) usage: crate::services::usage::UsageState,
-    pub(crate) diagnostics: Arc<emp_state::diagnostics::Diagnostics>,
+    pub(crate) diagnostics: Arc<Diagnostics>,
     pub(crate) migration_previews: crate::services::migration::MigrationPreviews,
     pub(crate) native_login: crate::services::native_login::LoginSession,
     pub(crate) account_login: crate::services::native_login::LoginSession,
     pub(crate) lan_migration: crate::services::migration::lan::LanMigration,
+}
+
+pub(crate) struct CodexPaths {
+    pub(crate) auth_path: PathBuf,
+    pub(crate) home: PathBuf,
+    pub(crate) binary: String,
 }
 
 pub(crate) struct TransportState {
@@ -108,27 +113,34 @@ pub(crate) struct TransportState {
     pub(crate) support_network: crate::services::network_evidence::NetworkSnapshot,
     pub(crate) runtime: Runtime,
     pub(crate) request_limits: Arc<RequestLimits>,
-    pub(crate) native_connections: crate::services::native_connections::NativeConnections,
     pub(crate) image_routes: crate::services::native::images::ImageRoutes,
     pub(crate) gemini_signatures: Arc<emp_state::gemini_signatures::GeminiSignatures>,
 }
 
+pub(crate) struct BackendSources {
+    pub(crate) listen: (IpAddr, u16),
+    pub(crate) external_key: bool,
+    pub(crate) official_models: RegistrySource,
+}
+
 impl BackendState {
-    pub(crate) fn new(
+    pub(crate) fn open(
         config_path: &Path,
         codex_binary: &str,
         native_auth_path: PathBuf,
         http_client_override: Option<HttpClient>,
-        diagnostics: Arc<emp_state::diagnostics::Diagnostics>,
+        diagnostics: Arc<Diagnostics>,
         updating: crate::services::modules::Startup,
-    ) -> Result<Self, AppError> {
+        sources: BackendSources,
+    ) -> Result<(Self, HttpListener, HttpListener, SocketAddr), AppError> {
         crate::startup_recovery::check_pending(config_path)?;
-        let mut config = load_configuration(Some(config_path))?;
+        let mut config = load_server_configuration(config_path, sources.official_models)?;
         let state_root = config_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("state");
-        let vault = crate::startup_recovery::open_vault(&config, &state_root)?;
+        let vault =
+            crate::startup_recovery::open_vault(&config, &state_root, sources.external_key)?;
         if config
             .get("providers")
             .and_then(Value::as_array)
@@ -141,8 +153,13 @@ impl BackendState {
                 })
             })
         {
-            save_configuration(&config, Some(config_path), &vault)?;
-            config = load_configuration(Some(config_path))?;
+            save_configuration_with_registry(
+                &config,
+                Some(config_path),
+                &vault,
+                sources.official_models,
+            )?;
+            config = load_server_configuration(config_path, sources.official_models)?;
         }
         let proxy_snapshot = ProxyEnvironment::capture_current();
         let support_network = crate::services::network_evidence::NetworkSnapshot::capture(
@@ -180,68 +197,73 @@ impl BackendState {
         )
         .map_err(|_| AppError::ServerStopped)?
         .with_lock_path(codex_home.join("easy-multi-provider/integration/lease.lock"));
-        let management_events =
-            Arc::new(crate::services::management_events::ManagementEvents::default());
-        let modules = crate::services::modules::Modules::open(state_root.join("modules"), updating)
-            .map_err(std::io::Error::other)?;
         let gateway_path = state_root.join("gateway-clients.json");
-        let gateway_clients = match crate::services::gateway_clients::GatewayClients::open(
-            gateway_path.clone(),
-            &vault,
-        ) {
-            Ok(clients) => clients,
-            Err(AppError::Filesystem(emp_state::FilesystemError::InvalidJson)) => {
-                modules.mark_unavailable(emp_modules::Module::Gateway, "invalid_gateway_clients");
-                crate::services::gateway_clients::GatewayClients::empty(gateway_path)
-            }
-            Err(error) => return Err(error),
-        };
-        Ok(Self {
+        let gateway_clients = crate::modules::GatewayClientsHandle::open(gateway_path, &vault);
+        let modules = crate::services::modules::Modules::open(state_root.join("modules"));
+        modules.validate_required(updating)?;
+        let gateway_key = emp_state::gateway_key::load_or_create(&state_root.join("gateway-key"))?;
+        let (host, port) = sources.listen;
+        let (listener, local_addr) = HttpListener::bind(host, port)?;
+        let (callbacks, callback_addr) = HttpListener::bind(Ipv4Addr::LOCALHOST.into(), 0)?;
+        let modules = modules.activate(
+            updating,
+            &config,
+            gateway_clients,
+            Some(crate::services::modules::V3Host::new(
+                runtime.handle().clone(),
+                local_addr.port(),
+                callback_addr
+                    .port()
+                    .try_into()
+                    .expect("bound callback port"),
+                gateway_key.len(),
+                diagnostics.clone(),
+            )),
+        )?;
+        config["host"] = Value::String(local_addr.ip().to_string());
+        config["port"] = Value::from(local_addr.port());
+        let management_events = Arc::clone(&modules.registry.management_events);
+        let backend = Self {
             history_summaries: Default::default(),
             modules: Arc::new(modules),
-            guides: Arc::new(crate::services::hot_adapter::Guides::open(
-                state_root.join("hot-adapter/guide"),
-            )),
             aero_callers: Default::default(),
-            team: crate::services::team::TeamState::open(
+            team: crate::modules::TeamStateHandle::open(
                 state_root.join("team-profile.json"),
                 &vault,
                 &config,
             ),
-            gateway_key: emp_state::gateway_key::load_or_create(&state_root.join("gateway-key"))?,
-            gateway_clients,
+            gateway_key,
             claude_turns: Default::default(),
             usage: crate::services::usage::UsageState::new(
                 &state_root,
                 Arc::clone(&management_events),
             ),
             diagnostics,
-            configuration: ConfigurationState::new(config, config_path.to_path_buf(), vault),
+            configuration: ConfigurationState::new(
+                emp_state::ConfigurationSnapshot::new(config)
+                    .map_err(|_| AppError::RandomUnavailable)?,
+                config_path.to_path_buf(),
+                vault,
+                sources.official_models,
+            ),
+            native_websocket_connections: Default::default(),
             transport: TransportState {
                 client: Arc::new(client),
                 support_network,
                 runtime,
                 request_limits,
-                native_connections: Default::default(),
                 image_routes: Default::default(),
                 gemini_signatures: Arc::new(emp_state::gemini_signatures::GeminiSignatures::new(
                     state_root.join("gemini-signatures.sqlite3"),
                 )),
             },
-            accounts: AccountState {
-                native_auth_path,
-                codex_home: codex_home.clone(),
-                codex_binary: codex_binary.to_owned(),
-                native_quota: Mutex::new(None),
-                quota_refresh_errors: Mutex::new(BTreeMap::new()),
-                quota_refresh_locks: Mutex::new(BTreeMap::new()),
-                quota_refresh_cancellations: Mutex::new(BTreeMap::new()),
-                quota_history: QuotaHistoryStore::new(state_root.join("quota_history.sqlite3")),
-                quota_sampler_wait: Mutex::new(()),
-                quota_sampler_condition: Condvar::new(),
-                pending_rotations: Mutex::new(BTreeMap::new()),
-                credential_operations: Default::default(),
+            codex: CodexPaths {
+                auth_path: native_auth_path,
+                home: codex_home.clone(),
+                binary: codex_binary.to_owned(),
             },
+            accounts: AccountState::default(),
+            quota: QuotaState::new(&state_root),
             activity: ActivityService::new(Arc::clone(&management_events)),
             auto_review: Default::default(),
             aggregate_availability: Default::default(),
@@ -258,6 +280,7 @@ impl BackendState {
             ),
             management_events,
             integration: IntegrationState::new(integration, codex_home, codex_binary),
-        })
+        };
+        Ok((backend, listener, callbacks, local_addr))
     }
 }

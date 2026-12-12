@@ -1,4 +1,3 @@
-// Native replacement and subscription import own separate pending login jobs.
 function createNativeLogin({getState,onImported}) {
   let timer=null, view=null;
   function stop() {clearTimeout(timer);view=null;}
@@ -28,7 +27,7 @@ function createNativeLogin({getState,onImported}) {
   async function saveCredential(operation,body,owner) {
     try {
       const result=await api('/api/native/login/'+operation,{method:'POST',body:JSON.stringify(body)});
-      state=await api('/api/config');fill();if(owner.isConnected)closeModal();notice(tr(result.integration_updated?'login.credential_saved':'login.credential_integration_failed'),!result.integration_updated);
+      await refreshConfiguration();if(owner.isConnected)closeModal();notice(tr(result.integration_updated?'login.credential_saved':'login.credential_integration_failed'),!result.integration_updated);
     } catch(error) {
       const key='login.'+(error.payload?.error?.code||error.message);
       throw new Error(tr(key)===key?error.message:tr(key));
@@ -44,21 +43,21 @@ function createNativeLogin({getState,onImported}) {
       button.disabled=true;
       try {
         const result=await api('/api/native/login/use-local-key',{method:'POST',body:JSON.stringify({account_action:subscription?owner.querySelector('[name=native_key_action]:checked').value:'remove'})});
-        state=await api('/api/config');fill();if(owner.isConnected)closeModal();notice(tr(result.integration_updated?'login.switch_done':'login.switch_integration_failed'),!result.integration_updated);
+        await refreshConfiguration();if(owner.isConnected)closeModal();notice(tr(result.integration_updated?'login.switch_done':'login.switch_integration_failed'),!result.integration_updated);
       } catch(error) {
         if(owner.isConnected){const key='login.'+(error.payload?.error?.code||error.message);$('modal_status').textContent=tr(key)===key?error.message:tr(key);button.disabled=false;}
       }
     };
   }
-  function open({importing=false,back=openServiceChooser}={}) {
+  function open({importing=false,back=openServiceChooser,done}={}) {
     const mode=state.native_account?.auth_mode || 'missing';
     const nativeLabel=mode==='local_key'?'replace_local_key':mode==='api_key'?'replace_api_key':mode==='missing'?'use_native':'replace_native';
     const description=`<p>${tr('login.mode_'+mode)}</p><fieldset id="device_login_target" class="login-choice-group"><legend><span class="form-label">${tr('login.destination')}${shadowHelp('').replace('class="shadow-help"','id="device_login_help" class="shadow-help"')}</span></legend><div class="choice-grid">${[['other','use_other'],['native',nativeLabel]].map(([value,label])=>`<label class="choice native-key-choice"><input type="radio" name="device_login_target" value="${value}" ${(value==='other')===importing?'checked':''}><span><strong>${tr('login.'+label)}</strong></span></label>`).join('')}</div></fieldset><label id="device_account_fields">${tr('services.name')}<input id="device_account_name" maxlength="256" autocomplete="off" placeholder="${tr('services.for_example_work_account')}"></label>`;
     const methods=`<fieldset id="native_login_method" class="login-choice-group"><legend><span class="form-label">${tr('login.method')}${shadowHelp(tr('login.browser_help'))}</span></legend><div class="choice-grid">${['device','browser'].map(method=>`<label class="choice native-key-choice"><input type="radio" name="native_login_method" value="${method}" ${method==='device'?'checked':''}><span><strong>${tr('login.'+(method==='device'?'device_sign_in':'browser_sign_in'))}</strong></span></label>`).join('')}</div></fieldset>`;
     openModal(tr('login.subscription'),`<div id="native_login">${description}${methods}<div class="form-actions"><button type="button" data-native-login-start>${tr('login.sign_in')}</button>${!importing&&mode==='local_key'?`<button type="button" class="danger" data-native-key-remove>${tr('login.remove_key')}</button>`:''}</div><div id="native_login_progress" role="status" aria-live="polite"></div></div>`,'',null,null,{back});
-    const owner={node:$('native_login')};view=owner;
+    const owner={node:$('native_login'),done};view=owner;
     function selectDestination() {
-      owner.importing=$('device_login_target').querySelector(':checked').value==='other';owner.signature=null;
+      owner.importing=$('device_login_target').querySelector(':checked').value==='other';owner.signature=null;owner.attemptId=null;
       $('device_account_fields').hidden=!owner.importing;
       const remove=owner.node.querySelector('[data-native-key-remove]');if(remove)remove.hidden=owner.importing;
       {const hint=$('device_login_help'),text=tr(owner.importing?'login.other_help':'login.native_help');hint.dataset.shadowHelp=text;hint.setAttribute('aria-label',text);}
@@ -69,7 +68,7 @@ function createNativeLogin({getState,onImported}) {
     owner.node.querySelector('[data-native-login-start]').onclick=()=>run(owner,'start');
     owner.node.querySelector('[data-native-key-remove]')?.addEventListener('click',async()=>{
       if(!confirm(tr('login.remove_confirm')))return;
-      try {await api('/api/native/login/cancel',{method:'POST',body:'{}'});await api('/api/integration/restore',{method:'POST',body:JSON.stringify({confirm_reload:true})});state=await api('/api/config');fill();if(active(owner))closeModal();notice(tr('login.removed'));}
+      try {await api('/api/native/login/cancel',{method:'POST',body:'{}'});await api('/api/integration/restore',{method:'POST',body:JSON.stringify({confirm_reload:true})});await refreshConfiguration();if(active(owner))closeModal();notice(tr('login.removed'));}
       catch(error){if(active(owner))$('modal_status').textContent=error.message;}
     });
     selectDestination();
@@ -84,22 +83,27 @@ function createNativeLogin({getState,onImported}) {
     const destination=owner.node.querySelector('#device_login_target');destination.disabled=true;
     const method=owner.node.querySelector('#native_login_method');method.disabled=true;
     const remove=owner.node.querySelector('[data-native-key-remove]');if(remove)remove.disabled=true;
+    const endpoint=(owner.importing?'/api/accounts/login/':'/api/native/login/');
     try {
       const name=owner.node.querySelector('#device_account_name');
       if(operation==='start'&&owner.importing&&!name.value.trim())throw new Error(tr('login.login_name_required'));
-      const result=await api((owner.importing?'/api/accounts/login/':'/api/native/login/')+operation,{method:'POST',body:JSON.stringify(operation==='start'?{method:method.querySelector(':checked').value,...(owner.importing?{name:name.value.trim()}:{})}:{})});
+      const result=await api(endpoint+operation,{method:'POST',body:JSON.stringify(operation==='start'?{method:method.querySelector(':checked').value,...(owner.importing?{name:name.value.trim()}:{})}:{attempt_id:owner.attemptId ?? undefined})});
       if(!active(owner)||owner.request!==request)return;
       const pending=['starting','pending'].includes(result.status);
+      if(operation==='start'&&result.started)owner.attemptId=result.attempt_id;
+      const owned=result.attempt_id!=null&&owner.attemptId===result.attempt_id;
+      const completed=result.status==='completed'&&owned&&(owner.importing?result.account_id!=null:Object.hasOwn(result,'integration_updated'));
       button.disabled=pending;destination.disabled=pending;
       method.disabled=pending;
       if(remove)remove.disabled=pending;
       if(name)name.disabled=pending;
       if(pending)timer=setTimeout(()=>run(owner,'status'),1000);
-      const signature=JSON.stringify([result.status,result.user_code,result.verification_url,result.code]);
-      if(owner.signature===signature)return;
+      const signature=JSON.stringify([result.status,result.attempt_id,owned,result.user_code,result.verification_url,result.code]);
+      if(owner.signature===signature&&!completed)return;
       owner.signature=signature;
       const box=$('native_login_progress');
       box.replaceChildren();
+      if(result.status==='completed'&&!completed)return;
       if(result.status==='pending') {
         box.innerHTML=`${result.method==='browser'?`<p>${tr('login.browser_help')}</p>`:`<p>${tr('login.enter_code')}</p><p><strong class="device-code">${esc(result.user_code)}</strong> <button type="button" class="secondary" data-login-copy aria-label="${esc(tr('login.copy_code'))}">${uiIcon('copy')}</button></p>`}<p><a target="_blank" rel="noopener noreferrer" href="${esc(result.verification_url)}">${tr('login.open_page')}</a></p><p class="muted">${tr('login.expires',{time:new Date(result.expires_at*1000).toLocaleTimeString()})}</p><button type="button" class="secondary" data-login-cancel>${tr('login.cancel')}</button>`;
         box.querySelector('[data-login-copy]')?.addEventListener('click',()=>navigator.clipboard.writeText(result.user_code).catch(error=>notice(error.message,true)));
@@ -107,12 +111,29 @@ function createNativeLogin({getState,onImported}) {
         box.innerHTML=`<p>${tr('login.starting')}</p><button type="button" class="secondary" data-login-cancel>${tr('login.cancel')}</button>`;
       } else if(result.status==='failed') box.textContent=tr('login.'+result.code);
       else if(result.status!=='idle') box.textContent=tr('login.'+(result.status==='completed'?(owner.importing?'import_completed':result.integration_updated===false?'credential_integration_failed':'completed'):result.status));
-      box.querySelector('[data-login-cancel]')?.addEventListener('click',()=>run(owner,'cancel'));
-      if(result.status==='completed'){
-        if(owner.importing)await onImported();
-        else {state=await api('/api/config');fill();if(remove)remove.hidden=state.native_account?.auth_mode!=='local_key';}
+      if(pending&&!owned){
+        const resume=document.createElement('button');
+        resume.type='button';resume.className='secondary';resume.textContent=tr('login.continue_waiting');
+        resume.onclick=()=>{owner.attemptId=result.attempt_id;void run(owner,'status');};
+        box.append(resume);
       }
-    } catch(error){if(active(owner)&&owner.request===request){const key='login.'+(error.payload?.error?.code||error.message);$('modal_status').textContent=tr(key)===key?error.message:tr(key);button.disabled=false;destination.disabled=false;method.disabled=false;if(remove)remove.disabled=false;}}
+      box.querySelector('[data-login-cancel]')?.addEventListener('click',()=>run(owner,'cancel'));
+      if(completed){
+        if (owner.importing) {
+          await owner.done?.(result.account_id);
+          void onImported().catch(panelRefreshFailed);
+        } else {
+          await refreshConfiguration();
+          if (!active(owner) || owner.request !== request) return;
+          if (remove) remove.hidden = state.native_account?.auth_mode !== 'local_key';
+          await owner.done?.('@native');
+        }
+        void api(endpoint+'status',{method:'POST',body:JSON.stringify({attempt_id:result.attempt_id,confirm:true})}).catch(()=>{});
+      }
+    } catch(error){if(active(owner)&&owner.request===request){
+      if(operation==='status'&&owner.attemptId&&!error.status)timer=setTimeout(()=>run(owner,'status'),1000);
+      const key='login.'+(error.payload?.error?.code||error.message);$('modal_status').textContent=tr(key)===key?error.message:tr(key);button.disabled=false;destination.disabled=false;method.disabled=false;if(remove)remove.disabled=false;
+    }}
   }
   return {open,manage,openLocalKey,stop};
 }

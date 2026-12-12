@@ -1,13 +1,14 @@
 //! Codex's create -> interrupt -> incomplete -> incremental continuation contract.
 use super::support::*;
 use super::*;
-use emp_transport::ClientWebSocket;
+use emp_test_support::websocket::ClientWebSocket;
+use emp_test_support::{Deadline, DeadlineIo, test_timeout};
 
 fn accept_upstream(listener: TcpListener) -> TcpStream {
-    let (mut stream, _) = listener.accept().unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    complete_upgrade(listener.accept().unwrap().0)
+}
+
+pub(super) fn complete_upgrade(mut stream: TcpStream) -> TcpStream {
     let raw = read_request_head(&mut stream).unwrap();
     let request = parse_request(&raw.head).unwrap();
     let accept = websocket_accept(request.header("Sec-WebSocket-Key").unwrap()).unwrap();
@@ -17,7 +18,7 @@ fn accept_upstream(listener: TcpListener) -> TcpStream {
 }
 
 fn connect(server: &ServerHandle) -> ClientWebSocket {
-    let client = ClientWebSocket::connect(
+    ClientWebSocket::connect(
         &format!("ws://{}/v1/responses", server.local_addr()),
         &BTreeMap::from([
             ("originator".into(), "codex_cli_rs".into()),
@@ -27,50 +28,34 @@ fn connect(server: &ServerHandle) -> ClientWebSocket {
         ]),
         Duration::from_secs(5),
     )
-    .unwrap();
-    client
-        .readiness_stream()
-        .unwrap()
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    client
+    .unwrap()
 }
 
 fn event(client: &mut ClientWebSocket, kind: &str) -> Value {
     // Bound even broken implementations whose receive_json retries socket timeouts.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
     loop {
-        assert!(Instant::now() < deadline, "waiting for {kind}");
-        match client.poll_receive_text().unwrap() {
-            emp_transport::WebSocketPoll::Text(text) => {
+        assert!(!deadline.is_expired(), "waiting for {kind}");
+        match client
+            .poll_receive_text_with_timeout(deadline.remaining())
+            .unwrap()
+        {
+            emp_test_support::websocket::WebSocketPoll::Text(text) => {
                 let value: Value = serde_json::from_str(&text).unwrap();
                 if value["type"] == kind {
-                    return value;
+                    return deadline.accept(value, kind).unwrap();
                 }
                 assert_ne!(value["type"], "error", "{value}");
                 assert_ne!(value["type"], "response.failed", "{value}");
             }
-            emp_transport::WebSocketPoll::Pending => {}
+            emp_test_support::websocket::WebSocketPoll::Pending => {}
             other => panic!("unexpected frame: {other:?}"),
         }
     }
 }
 
-fn request(ws: &mut WebSocketConnection<'_, TcpStream>) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "upstream did not receive a request"
-        );
-        match ws.poll_text().unwrap() {
-            emp_transport::WebSocketPoll::Text(text) => {
-                return serde_json::from_str(&text).unwrap();
-            }
-            emp_transport::WebSocketPoll::Pending => {}
-            other => panic!("unexpected upstream frame: {other:?}"),
-        }
-    }
+fn request(ws: &mut WebSocketConnection<'_, DeadlineIo<&TcpStream>>) -> Value {
+    upstream_websocket_request(ws, &Deadline::after(test_timeout(Duration::from_secs(5))))
 }
 
 #[test]
@@ -93,8 +78,9 @@ fn native_websocket_busy_and_size_errors_preserve_progress_without_replay() {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
             let worker = thread::spawn(move || {
-                let mut stream = accept_upstream(listener);
-                let mut ws = WebSocketConnection::new(&mut stream);
+                let stream = accept_upstream(listener);
+                let mut io = Deadline::after(test_timeout(Duration::from_secs(5))).io(&stream);
+                let mut ws = WebSocketConnection::new(&mut io);
                 request(&mut ws);
                 if phase == "text" {
                     ws.send_json(&json!({"type":"response.output_text.delta","delta":"partial"}))
@@ -148,8 +134,9 @@ fn local_and_upstream_websocket_errors_have_distinct_receipts_and_preserve_upstr
     }});
     let expected = upstream_error.clone();
     let worker = thread::spawn(move || {
-        let mut stream = accept_upstream(listener);
-        let mut ws = WebSocketConnection::new(&mut stream);
+        let stream = accept_upstream(listener);
+        let mut io = Deadline::after(test_timeout(Duration::from_secs(5))).io(&stream);
+        let mut ws = WebSocketConnection::new(&mut io);
         request(&mut ws);
         ws.send_json(&upstream_error).unwrap();
     });
@@ -225,7 +212,7 @@ fn local_and_upstream_websocket_errors_have_distinct_receipts_and_preserve_upstr
     assert_eq!(report["summary"]["failed"], 1);
     assert_eq!(report["records"][0]["error_origin"], "upstream");
     server.shutdown().unwrap();
-    let journal = crate::tests::internal_events_contract::journal(root.path());
+    let journal = crate::tests::internal_events_contract::final_journal(root.path());
     for (code, origin) in [
         ("invalid_request", "emp"),
         ("rate_limit_exceeded", "upstream"),
@@ -256,8 +243,9 @@ fn interrupt_is_forwarded_during_generation_and_its_response_can_be_continued() 
         "mode":"discard_partial_items","future_control":{"keep":true}});
     let expected = interrupt.clone();
     let worker = thread::spawn(move || {
-        let mut stream = accept_upstream(listener);
-        let mut ws = WebSocketConnection::new(&mut stream);
+        let stream = accept_upstream(listener);
+        let mut io = Deadline::after(test_timeout(Duration::from_secs(5))).io(&stream);
+        let mut ws = WebSocketConnection::new(&mut io);
         let create = request(&mut ws);
         assert_eq!(create["model"], "upstream");
         ws.send_json(&json!({"type":"response.created","response":{"id":"resp_interrupted"}}))
@@ -324,32 +312,40 @@ fn interrupt_is_forwarded_during_generation_and_its_response_can_be_continued() 
 fn disconnect_cancels_a_native_websocket_while_its_upstream_is_silent() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let (closed_tx, closed) = mpsc::channel();
-    let worker = thread::spawn(move || {
-        let mut stream = accept_upstream(listener);
-        let mut ws = WebSocketConnection::new(&mut stream);
+    listener.set_nonblocking(true).unwrap();
+    let observation = Observation::spawn(move |probe| {
+        let Some(dispatch) = probe.next_request() else {
+            return;
+        };
+        let stream = complete_upgrade(accept_before(&listener, dispatch.deadline()));
+        dispatch.complete(true);
+        let mut io = Deadline::after(test_timeout(Duration::from_secs(5))).io(&stream);
+        let mut ws = WebSocketConnection::new(&mut io);
         request(&mut ws);
         ws.send_json(&json!({"type":"response.created","response":{"id":"resp_waiting"}}))
             .unwrap();
-        closed_tx
-            .send(matches!(
+        probe.observe(|deadline| {
+            ws.get_mut().set_deadline(deadline);
+            matches!(
                 ws.poll_text(),
-                Ok(emp_transport::WebSocketPoll::Closed { .. })
-            ))
-            .unwrap();
+                Ok(emp_test_support::websocket::WebSocketPoll::Closed { .. })
+            )
+        });
     });
     let (_root, server) = native_alias_server(&base_url);
     let mut client = connect(&server);
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+    let upgraded = observation.begin(deadline, "native upstream WebSocket upgrade");
     client
         .send_json(&json!({"type":"response.create","model":"native/alias","input":"wait"}))
         .unwrap();
+    assert!(upgraded.wait().unwrap());
     event(&mut client, "response.created");
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(2)));
+    let cancellation = observation.begin(deadline, "upstream cancellation");
     drop(client);
-    assert!(
-        closed.recv_timeout(Duration::from_secs(2)).unwrap(),
-        "upstream was not cancelled"
-    );
-    worker.join().unwrap();
+    assert!(cancellation.wait().unwrap(), "upstream was not cancelled");
+    drop(observation);
     server.shutdown().unwrap();
 }
 
@@ -359,8 +355,9 @@ fn next_create_queued_during_a_native_turn_is_dispatched_after_its_terminal() {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let (release, wait) = mpsc::channel();
     let worker = thread::spawn(move || {
-        let mut stream = accept_upstream(listener);
-        let mut ws = WebSocketConnection::new(&mut stream);
+        let stream = accept_upstream(listener);
+        let mut io = Deadline::after(test_timeout(Duration::from_secs(5))).io(&stream);
+        let mut ws = WebSocketConnection::new(&mut io);
         request(&mut ws);
         ws.send_json(&json!({"type":"response.created","response":{"id":"resp_first"}}))
             .unwrap();
@@ -398,8 +395,9 @@ fn incremental_disconnect_after_output_does_not_request_a_full_replay() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let worker = thread::spawn(move || {
-        let mut stream = accept_upstream(listener);
-        let mut ws = WebSocketConnection::new(&mut stream);
+        let stream = accept_upstream(listener);
+        let mut io = Deadline::after(test_timeout(Duration::from_secs(5))).io(&stream);
+        let mut ws = WebSocketConnection::new(&mut io);
         request(&mut ws);
         ws.send_json(
             &json!({"type":"response.completed","response":{"id":"resp_base",

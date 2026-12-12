@@ -32,7 +32,9 @@ impl<P: Pipe> CancellablePipe<P> {
         #[cfg(unix)]
         {
             let fd = pipe.as_raw_fd();
+            // SAFETY: the live pipe owns fd; F_GETFL takes no additional argument.
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            // SAFETY: the live pipe owns fd; F_SETFL takes the integer flags value.
             if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
             {
                 return Err(io::Error::last_os_error());
@@ -51,6 +53,7 @@ impl<P: Pipe> Read for CancellablePipe<P> {
                     Foundation::ERROR_BROKEN_PIPE, System::Pipes::PeekNamedPipe,
                 };
                 let mut available = 0;
+                // SAFETY: the pipe handle is live, available is writable, and unused outputs are null.
                 if unsafe {
                     PeekNamedPipe(
                         self.pipe.as_raw_handle(),
@@ -70,6 +73,10 @@ impl<P: Pipe> Read for CancellablePipe<P> {
                     };
                 }
                 if available == 0 {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "Windows 管道以固定间隔轮询可读字节，并检查取消标志"
+                    )]
                     thread::sleep(Duration::from_millis(20));
                     continue;
                 }
@@ -78,7 +85,11 @@ impl<P: Pipe> Read for CancellablePipe<P> {
             };
             match self.pipe.read(buffer) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(20))
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "非阻塞管道暂无字节时按固定间隔重试，并检查取消标志"
+                    )]
+                    thread::sleep(Duration::from_millis(20));
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 result => return result,

@@ -1,13 +1,11 @@
-//! Native request headers after the application resolves the credential owner.
-//! This layer never reads credentials or treats the caller's bearer as an
-//! account selection; the account/implicit-native decision is request-local.
+//! The application resolves request-local credential ownership; this layer never reads credentials
+//! or uses the caller's bearer to select an account.
 
 use crate::{EMP_VERSION, RouterError, RouterErrorKind};
 use emp_transport::FailureClass;
 use std::collections::BTreeMap;
 
-/// Credentials have already been resolved by the owning application boundary.
-/// `Implicit(None)` uses incoming auth when no native login is available;
+/// The application resolves credentials; `Implicit(None)` uses incoming auth without a native login.
 /// `Implicit(Some(empty))` deliberately does not fall back.
 pub enum NativeAuth<'a> {
     Forward,
@@ -82,10 +80,11 @@ pub fn request_headers(
                 ("authorization", "Authorization"),
                 ("chatgpt-account-id", "chatgpt-account-id"),
             ] {
-                if let Some(value) = lower
-                    .get(source)
-                    .filter(|value| !value.is_empty() && !value.starts_with("Bearer emp-local-"))
-                {
+                if let Some(value) = lower.get(source).filter(|value| {
+                    !value.is_empty()
+                        && !emp_transport::bearer_token(value)
+                            .is_some_and(|token| token.starts_with("emp-local-"))
+                }) {
                     headers.insert(target.to_owned(), (*value).clone());
                 }
             }

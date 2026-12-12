@@ -1,14 +1,26 @@
 //! Startup recovery is available without decrypting the normal application state.
-mod reset;
-mod server;
+pub(crate) mod reset;
 #[cfg(test)]
 mod tests;
 
 use crate::error::AppError;
-use emp_state::{FilesystemError, VaultStore};
+pub(crate) use crate::server::recovery::run;
+use emp_state::filesystem::{OpenRegularError, open_regular};
+use emp_state::{FilesystemError, VaultStore, vault::has_vault_header};
 use serde_json::Value;
-pub(crate) use server::run;
-use std::path::{Path, PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+fn encrypted(path: &Path) -> io::Result<bool> {
+    let file = match open_regular(path) {
+        Ok(Some((file, _))) => file,
+        Ok(None) | Err(OpenRegularError::NotRegular) => return Ok(false),
+        Err(OpenRegularError::Io(error)) => return Err(error),
+    };
+    has_vault_header(file)
+}
 
 pub(crate) fn external_key() -> bool {
     [
@@ -37,23 +49,17 @@ fn credential_paths(config: &Value) -> Vec<PathBuf> {
         .collect()
 }
 
-pub(crate) fn open_vault(config: &Value, state_root: &Path) -> Result<VaultStore, AppError> {
-    open_vault_with(config, state_root, external_key())
-}
-
-fn open_vault_with(
+pub(crate) fn open_vault(
     config: &Value,
     state_root: &Path,
     external: bool,
 ) -> Result<VaultStore, AppError> {
     let mut paths = credential_paths(config);
-    let clients = state_root.join("gateway-clients.json");
-    if std::fs::read(&clients).is_ok_and(|raw| raw.starts_with(emp_state::vault::VAULT_MAGIC)) {
-        paths.push(clients);
-    }
+    let private = ["team-profile.json", "gateway-clients.json"].map(|name| {
+        let path = state_root.join(name);
+        (encrypted(&path), path)
+    });
     let key = state_root.join("master.key");
-    // Never create a replacement key silently when a saved credential still
-    // refers to the lost key. The recovery page must explain the decision.
     let inline_key = external
         && std::env::var_os(emp_state::filesystem::MASTER_KEY_ENV)
             .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
@@ -67,7 +73,10 @@ fn open_vault_with(
         key.clone()
     };
     if !inline_key
-        && !paths.is_empty()
+        && (!paths.is_empty()
+            || private
+                .iter()
+                .any(|(header, _)| !matches!(header, Ok(false))))
         && !emp_state::config::resolve_user_path(&source).try_exists()?
     {
         return Err(AppError::CredentialKeyMissing);
@@ -77,13 +86,17 @@ fn open_vault_with(
     } else {
         VaultStore::from_sources(None, &key)?
     };
-    if !paths.is_empty()
-        && paths.iter().all(|path| {
-            matches!(
-                vault.read_encrypted_bytes(path),
-                Err(FilesystemError::CredentialDecryptFailed)
-            )
-        })
+    paths.extend(
+        private
+            .into_iter()
+            .filter_map(|(header, path)| matches!(header, Ok(true)).then_some(path)),
+    );
+    let results: Vec<_> = paths
+        .iter()
+        .map(|path| vault.read_encrypted_bytes(path).map(|_| ()))
+        .collect();
+    if !results.iter().any(Result::is_ok)
+        && results.contains(&Err(FilesystemError::CredentialDecryptFailed))
     {
         return Err(FilesystemError::CredentialDecryptFailed.into());
     }
@@ -100,7 +113,7 @@ pub(crate) fn recoverable(error: &AppError) -> bool {
     )
 }
 
-fn issue(error: &AppError) -> &'static str {
+pub(crate) fn issue(error: &AppError) -> &'static str {
     match error {
         AppError::Config(_) => "config_invalid",
         AppError::CredentialKeyMissing => "key_missing",

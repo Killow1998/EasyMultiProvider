@@ -1,12 +1,16 @@
 //! Real-process exit checks, with only synthetic configuration and loopback IO.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "This target uses only the exit-related subset of shared process fixtures"
+)]
 mod support;
 
 #[cfg(windows)]
 #[path = "exit_process/windows.rs"]
 mod windows;
 
-use std::time::{Duration, Instant};
+use emp_test_support::{Deadline, test_timeout};
+use std::time::Duration;
 use support::{Emp, ORIGINAL_CODEX_CONFIG, Upstream, Workspace};
 
 fn assert_native(workspace: &Workspace) {
@@ -28,19 +32,24 @@ fn assert_native(workspace: &Workspace) {
 }
 
 fn await_native(workspace: &Workspace) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(2)));
     loop {
         let lease: serde_json::Value = serde_json::from_slice(
             &std::fs::read(workspace.integration_dir().join("lease.json")).unwrap(),
         )
         .unwrap();
         if lease["status"] == "restored" {
+            deadline.accept((), "native routing restored").unwrap();
             break;
         }
         assert!(
-            Instant::now() < deadline,
+            !deadline.is_expired(),
             "native routing was not restored before the exit deadline"
         );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "退出恢复结果写入配置文件，以固定间隔轮询"
+        )]
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_native(workspace);
@@ -96,7 +105,7 @@ fn exit_restores_while_runtime_observation_is_stalled() {
     use std::os::unix::net::UnixListener;
 
     let upstream = Upstream::start();
-    let workspace = Workspace::with_routes(&upstream);
+    let workspace = Workspace::with_routes_in(&upstream, "/tmp");
     let mut emp = workspace.start();
     enable(&emp, &workspace);
     let control = workspace.codex_home.join("app-server-control");
@@ -104,19 +113,23 @@ fn exit_restores_while_runtime_observation_is_stalled() {
     let listener = UnixListener::bind(control.join("app-server-control.sock")).unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut observation = TcpStream::connect(("127.0.0.1", emp.port)).unwrap();
-    observation
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
     write!(observation, "POST /api/integration/verify HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-EMP-Session: {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}", emp.port, emp.session).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(3)));
     let mut socket = loop {
         if let Ok((socket, _)) = listener.accept() {
-            break socket;
+            socket.set_nonblocking(false).unwrap();
+            break deadline
+                .accept(socket, "runtime observation started")
+                .unwrap();
         }
         assert!(
-            Instant::now() < deadline,
+            !deadline.is_expired(),
             "EMP never started the runtime observation"
         );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "运行时观测通过管理接口提供，以固定间隔轮询"
+        )]
         std::thread::sleep(Duration::from_millis(10));
     };
     socket
@@ -132,6 +145,5 @@ fn exit_restores_while_runtime_observation_is_stalled() {
     drop(socket);
     drop(listener);
     assert_eq!(emp.wait_exit(), Some(0));
-    // The terminating service may close this request without an HTTP reply.
-    let _ = observation.read_to_end(&mut Vec::new());
+    drop(observation);
 }

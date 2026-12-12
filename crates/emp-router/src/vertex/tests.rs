@@ -1,5 +1,6 @@
 use super::*;
-use emp_core::RouteSource;
+use emp_domain::{RouteSource, SignatureStore};
+use emp_protocol::gemini;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -98,7 +99,7 @@ fn google_and_claude_use_their_documented_paths() {
 
 #[test]
 fn signatures_survive_restart_and_are_scoped_to_the_project_and_model() {
-    let root = tempfile::tempdir().unwrap();
+    let root = emp_test_support::fixture_dir().unwrap();
     let path = root.path().join("signatures.sqlite3");
     let route = route(
         "vertex_adc",
@@ -107,16 +108,17 @@ fn signatures_survive_restart_and_are_scoped_to_the_project_and_model() {
         "global",
         "fixture-project",
     );
-    let store = Arc::new(emp_state::gemini_signatures::GeminiSignatures::new(
-        path.clone(),
-    ));
+    let store: Arc<dyn SignatureStore> = Arc::new(
+        emp_storage::gemini_signatures::GeminiSignatures::new(path.clone()),
+    );
     let context = GeminiContext::for_route(&route, Some(&store))
         .unwrap()
         .unwrap();
     context.remember(&json!({"call_id":"call_1","extra_content":{"google":{"thought_signature":"TEST_SIGNATURE"}}})).unwrap();
     drop(context);
     drop(store);
-    let reopened = Arc::new(emp_state::gemini_signatures::GeminiSignatures::new(path));
+    let reopened: Arc<dyn SignatureStore> =
+        Arc::new(emp_storage::gemini_signatures::GeminiSignatures::new(path));
     let context = GeminiContext::for_route(&route, Some(&reopened))
         .unwrap()
         .unwrap();
@@ -144,7 +146,8 @@ fn gemini_request_keeps_images_tools_and_parallel_result_order() {
         {"role":"tool","tool_call_id":"call_1","content":"first"}],
         "tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],
         "max_tokens":100,"reasoning_effort":"low"});
-    let body = gemini::request(&chat).unwrap();
+    let body =
+        gemini_request(&chat, None, emp_config::official_registry::bundled_snapshot).unwrap();
     assert_eq!(body["systemInstruction"]["parts"][0]["text"], "system");
     assert_eq!(
         body["contents"][0]["parts"][1]["inlineData"]["mimeType"],
@@ -181,7 +184,12 @@ fn gemini_request_keeps_images_tools_and_parallel_result_order() {
     );
     let carbon = json!({"model":"gemini-4-carbon","reasoning_effort":"high","messages":[{"role":"user","content":"hello"}]});
     assert_eq!(
-        gemini::request(&carbon).unwrap()["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        gemini_request(
+            &carbon,
+            None,
+            emp_config::official_registry::bundled_snapshot
+        )
+        .unwrap()["generationConfig"]["thinkingConfig"]["thinkingLevel"],
         "HIGH"
     );
     for (model, expected) in [
@@ -192,35 +200,15 @@ fn gemini_request_keeps_images_tools_and_parallel_result_order() {
     ] {
         let request = json!({"model":model,"reasoning_effort":"xhigh","messages":[{"role":"user","content":"hello"}]});
         assert_eq!(
-            gemini::request(&request).unwrap()["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            gemini_request(
+                &request,
+                None,
+                emp_config::official_registry::bundled_snapshot
+            )
+            .unwrap()["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             expected,
             "{model}"
         );
-    }
-}
-
-#[test]
-fn gemini_output_usage_keeps_thought_only_zero_and_unknown_distinct() {
-    for (usage, expected) in [
-        (json!({}), None),
-        (json!({"thoughtsTokenCount":7}), Some(7)),
-        (json!({"thoughtsTokenCount":0}), Some(0)),
-        (json!({"candidatesTokenCount":0}), Some(0)),
-        (
-            json!({"candidatesTokenCount":10,"thoughtsTokenCount":7}),
-            Some(17),
-        ),
-    ] {
-        let response = json!({"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":usage});
-        let complete = gemini::complete(&response, "resp_usage").unwrap();
-        assert_eq!(
-            complete["usage"]["completion_tokens"].as_u64(),
-            expected,
-            "{usage}"
-        );
-        let chunks = gemini::Stream::new("resp_usage").push(&response).unwrap();
-        let streamed = chunks.iter().find_map(|chunk| chunk.get("usage")).unwrap();
-        assert_eq!(streamed["completion_tokens"].as_u64(), expected, "{usage}");
     }
 }
 
@@ -247,29 +235,4 @@ fn gemini_reported_version_survives_complete_and_metadata_only_stream_frames() {
     let facts = observation.project("gemini-3-flash-preview");
     assert_eq!(facts["response_model"], version);
     assert_ne!(facts["model_name_status"], "missing");
-}
-
-#[test]
-fn gemini_stream_keeps_reasoning_separate_and_counts_thinking_tokens() {
-    let mut converter = gemini::Stream::new("resp_123");
-    let chunk = json!({"candidates":[{"content":{"parts":[{"text":"private thinking","thought":true},
-        {"text":"visible"},{"functionCall":{"name":"read","args":{"path":"one"}},"thoughtSignature":"TEST_SIGNATURE"}]},"finishReason":"STOP"}],
-        "usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":10,"thoughtsTokenCount":7,"cachedContentTokenCount":80,"totalTokenCount":117}});
-    let chunks = converter.push(&chunk).unwrap();
-    assert!(converter.finished());
-    assert_eq!(
-        chunks[0]["choices"][0]["delta"]["reasoning_content"],
-        "private thinking"
-    );
-    assert_eq!(chunks[1]["choices"][0]["delta"]["content"], "visible");
-    assert_eq!(
-        chunks[2]["choices"][0]["delta"]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
-        "TEST_SIGNATURE"
-    );
-    assert_eq!(chunks[3]["choices"][0]["finish_reason"], "tool_calls");
-    assert_eq!(chunks[4]["usage"]["completion_tokens"], 17);
-    assert_eq!(
-        chunks[4]["usage"]["prompt_tokens_details"]["cached_tokens"],
-        80
-    );
 }

@@ -1,6 +1,7 @@
 //! Codex and EMP against a local TLS Vertex fixture, with no cloud credentials.
 use super::installed_codex::Codex;
 use super::*;
+use emp_test_support::OwnedChild;
 use emp_transport::{HttpClient, HttpClientConfig, HttpClientPolicy};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -10,9 +11,9 @@ use rustls::{
     ServerConfig, ServerConnection, StreamOwned,
     pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
 };
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
-pub(super) struct VertexFixture {
+pub(crate) struct VertexFixture {
     host: String,
     address: SocketAddr,
     root: Vec<u8>,
@@ -21,44 +22,49 @@ pub(super) struct VertexFixture {
     worker: Option<JoinHandle<()>>,
 }
 
+pub(crate) fn fixture_tls(host: &str) -> (Arc<ServerConfig>, Vec<u8>) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.not_before = date_time_ymd(2025, 1, 1);
+    ca.not_after = date_time_ymd(2030, 1, 1);
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyCertSign,
+    ];
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca, ca_key);
+    let mut leaf = CertificateParams::new(vec![host.to_owned()]).unwrap();
+    leaf.not_before = date_time_ymd(2025, 1, 1);
+    leaf.not_after = date_time_ymd(2030, 1, 1);
+    leaf.distinguished_name = DistinguishedName::new();
+    leaf.distinguished_name.push(DnType::CommonName, host);
+    leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    leaf.use_authority_key_identifier_extension = true;
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
+    let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+    let config = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf_cert.der().clone(), ca_cert.der().clone()],
+                private_key,
+            )
+            .unwrap(),
+    );
+    (config, ca_cert.der().to_vec())
+}
+
 impl VertexFixture {
     fn start() -> Self {
         Self::start_for("aiplatform.googleapis.com")
     }
 
-    pub(super) fn start_for(host: &str) -> Self {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
-        ca.not_before = date_time_ymd(2025, 1, 1);
-        ca.not_after = date_time_ymd(2030, 1, 1);
-        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyCertSign,
-        ];
-        let ca_key = KeyPair::generate().unwrap();
-        let ca_cert = ca.self_signed(&ca_key).unwrap();
-        let issuer = Issuer::new(ca, ca_key);
-        let mut leaf = CertificateParams::new(vec![host.to_owned()]).unwrap();
-        leaf.not_before = date_time_ymd(2025, 1, 1);
-        leaf.not_after = date_time_ymd(2030, 1, 1);
-        leaf.distinguished_name = DistinguishedName::new();
-        leaf.distinguished_name.push(DnType::CommonName, host);
-        leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        leaf.use_authority_key_identifier_extension = true;
-        let leaf_key = KeyPair::generate().unwrap();
-        let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
-        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
-        let config = Arc::new(
-            ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![leaf_cert.der().clone(), ca_cert.der().clone()],
-                    private_key,
-                )
-                .unwrap(),
-        );
+    pub(crate) fn start_for(host: &str) -> Self {
+        let (config, root) = fixture_tls(host);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -67,20 +73,23 @@ impl VertexFixture {
         let stopped = Arc::clone(&stop);
         let worker = thread::spawn(move || {
             while !stopped.load(Ordering::Acquire) {
-                let stream = match listener.accept() {
+                let stream = match accept_blocking(&listener) {
                     Ok((stream, _)) => stream,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "假上游以固定间隔重试非阻塞 accept，避免空转"
+                        )]
                         thread::sleep(Duration::from_millis(10));
                         continue;
                     }
                     Err(error) => panic!("accept TLS fixture: {error}"),
                 };
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(10)))
-                    .unwrap();
                 let connection = ServerConnection::new(Arc::clone(&config)).unwrap();
-                let mut input = BufReader::new(StreamOwned::new(connection, stream));
+                let mut input = BufReader::new(StreamOwned::new(
+                    connection,
+                    Deadline::after(test_timeout(Duration::from_secs(10))).io(stream),
+                ));
                 let mut first = String::new();
                 input.read_line(&mut first).unwrap();
                 let mut headers = BTreeMap::new();
@@ -202,14 +211,14 @@ impl VertexFixture {
         Self {
             host: host.to_owned(),
             address,
-            root: ca_cert.der().to_vec(),
+            root,
             requests,
             stop,
             worker: Some(worker),
         }
     }
 
-    pub(super) fn client(&self) -> HttpClient {
+    pub(crate) fn client(&self) -> HttpClient {
         let mut config = HttpClientConfig::default();
         config.add_root_certificate_der(&self.root).unwrap();
         config.use_only_configured_root_certificates().unwrap();
@@ -222,15 +231,34 @@ impl VertexFixture {
             .recv_timeout(Duration::from_secs(15))
             .expect("TLS fixture request")
     }
+
+    pub(crate) fn finish(mut self) -> thread::Result<()> {
+        self.shutdown()
+    }
+
+    fn shutdown(&mut self) -> thread::Result<()> {
+        self.stop.store(true, Ordering::Release);
+        self.worker.take().map_or(Ok(()), JoinHandle::join)
+    }
 }
 
 impl Drop for VertexFixture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            worker.join().unwrap();
+        if self.shutdown().is_err() {
+            let _ = writeln!(std::io::stderr(), "Vertex fixture worker panicked");
         }
     }
+}
+
+#[test]
+#[should_panic(expected = "Vertex fixture worker panicked")]
+fn finishing_vertex_fixture_reports_worker_panic() {
+    let upstream = VertexFixture::start();
+    let connection = TcpStream::connect(upstream.address).unwrap();
+    connection.shutdown(std::net::Shutdown::Write).unwrap();
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(10)));
+    assert_eq!(deadline.io(&connection).read(&mut [0]).unwrap(), 0);
+    upstream.finish().expect("Vertex fixture worker panicked");
 }
 
 fn server(root: &Path, upstream: &VertexFixture) -> ServerHandle {
@@ -284,7 +312,7 @@ fn assert_signature(body: &Value) {
 
 #[test]
 fn vertex_key_discovers_litellm_models_and_caches_express_count_tokens() {
-    let directory = TempDir::new().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     setup(&root);
     let config_path = root.join("config.json");
@@ -375,11 +403,12 @@ fn vertex_key_discovers_litellm_models_and_caches_express_count_tokens() {
     );
     assert!(upstream.requests.try_recv().is_err());
     server.shutdown().unwrap();
+    upstream.finish().expect("Vertex fixture worker panicked");
 }
 
 #[test]
 fn vertex_key_keeps_thought_only_usage_and_reported_model_in_call_records() {
-    let directory = TempDir::new().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     setup(&root);
     let upstream = VertexFixture::start();
@@ -421,11 +450,12 @@ fn vertex_key_keeps_thought_only_usage_and_reported_model_in_call_records() {
         assert_ne!(record["model_name_status"], "missing");
     }
     server.shutdown().unwrap();
+    upstream.finish().expect("Vertex fixture worker panicked");
 }
 
 #[test]
 fn vertex_key_roundtrips_a_tool_signature_after_emp_restart() {
-    let directory = TempDir::new().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     setup(&root);
     let config_path = root.join("config.json");
@@ -495,12 +525,13 @@ fn vertex_key_roundtrips_a_tool_signature_after_emp_restart() {
         initial["body"]["contents"][0]["parts"][1]
     );
     second.shutdown().unwrap();
+    upstream.finish().expect("Vertex fixture worker panicked");
 }
 
 #[test]
 #[ignore = "temporarily sets ADC environment and requires isolated loopback access; run alone"]
 fn vertex_adc_routes_gemini_and_claude_with_refreshed_oauth() {
-    let directory = TempDir::new().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     setup(&root);
     let oauth = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -508,10 +539,8 @@ fn vertex_adc_routes_gemini_and_claude_with_refreshed_oauth() {
     let token_worker = thread::spawn(move || {
         for number in 1..=2 {
             let (stream, _) = oauth.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            let mut input = BufReader::new(stream);
+            let mut input =
+                BufReader::new(Deadline::after(test_timeout(Duration::from_secs(10))).io(stream));
             let mut first = String::new();
             input.read_line(&mut first).unwrap();
             assert!(first.starts_with("POST /token "));
@@ -545,6 +574,7 @@ fn vertex_adc_routes_gemini_and_claude_with_refreshed_oauth() {
     .unwrap();
     let previous = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS");
     // This ignored test runs alone, with a synthetic file and no other test threads.
+    // SAFETY: the isolated runner guarantees no concurrent environment access; the token worker only serves loopback HTTP.
     unsafe {
         std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", &credential_path);
     }
@@ -570,6 +600,10 @@ fn vertex_adc_routes_gemini_and_claude_with_refreshed_oauth() {
     .enumerate()
     {
         if index > 0 {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "等待首个令牌真实过期，验证后续请求会刷新并复用新令牌"
+            )]
             thread::sleep(Duration::from_secs(2));
         }
         let body = json!({"model":model,"input":"Hello","stream":false});
@@ -637,6 +671,7 @@ fn vertex_adc_routes_gemini_and_claude_with_refreshed_oauth() {
     );
     server.shutdown().unwrap();
     token_worker.join().unwrap();
+    // SAFETY: the server and token worker have stopped before this isolated test restores the environment.
     unsafe {
         if let Some(value) = previous {
             std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", value);
@@ -644,20 +679,13 @@ fn vertex_adc_routes_gemini_and_claude_with_refreshed_oauth() {
             std::env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
         }
     }
-}
-
-struct Executor(Child);
-impl Drop for Executor {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
+    upstream.finish().expect("Vertex fixture worker panicked");
 }
 
 #[test]
 #[ignore = "requires installed Codex CLI and isolated loopback access; run explicitly"]
 fn installed_codex_roundtrips_a_vertex_tool_with_real_emp() {
-    let directory = TempDir::new().unwrap();
+    let directory = emp_test_support::fixture_dir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     setup(&root);
     let home = root.join("codex");
@@ -673,31 +701,39 @@ fn installed_codex_roundtrips_a_vertex_tool_with_real_emp() {
     let log = home.join("executor.log");
     let stdout = std::fs::File::create(&log).unwrap();
     let stderr = stdout.try_clone().unwrap();
-    let executor = Executor(
-        Command::new(std::env::var_os("EMP_TEST_CODEX_CLI").unwrap_or_else(|| "codex".into()))
-            .args(["exec-server", "--listen", "ws://127.0.0.1:0"])
-            .env("HOME", &home)
-            .env("CODEX_HOME", &home)
-            .current_dir(&home)
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr)
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut command =
+        Command::new(std::env::var_os("EMP_TEST_CODEX_CLI").unwrap_or_else(|| "codex".into()));
+    command
+        .args(["exec-server", "--listen", "ws://127.0.0.1:0"])
+        .env("HOME", &home)
+        .env("CODEX_HOME", &home)
+        .current_dir(&home)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    let executor = OwnedChild::spawn(command).unwrap();
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
     let url = loop {
         let text = std::fs::read_to_string(&log).unwrap();
         if let Some((_, rest)) = text.split_once("ws://127.0.0.1:") {
             let port: String = rest.chars().take_while(char::is_ascii_digit).collect();
             if !port.is_empty() {
-                break format!("ws://127.0.0.1:{port}");
+                break deadline
+                    .accept(
+                        format!("ws://127.0.0.1:{port}"),
+                        "Codex exec-server started",
+                    )
+                    .unwrap();
             }
         }
         assert!(
-            Instant::now() < deadline,
+            !deadline.is_expired(),
             "Codex exec-server did not start: {text}"
         );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Codex exec-server 通过日志报告地址，以固定间隔轮询"
+        )]
         thread::sleep(Duration::from_millis(30));
     };
     let mut codex = Codex::start(&home);
@@ -738,4 +774,5 @@ fn installed_codex_roundtrips_a_vertex_tool_with_real_emp() {
     drop(codex);
     drop(executor);
     server.shutdown().unwrap();
+    upstream.finish().expect("Vertex fixture worker panicked");
 }

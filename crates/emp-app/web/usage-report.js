@@ -1,8 +1,8 @@
-// Owns data and outstanding work for one usage window.
-function createUsageReport({api, $, tr, esc, getState, getLanguage, persistState, openModal,
+function createUsageReport({api, $, tr, esc, getState, getLanguage, draftFor, openModal,
   serviceUsage, callReports, eventsConnected, periods}) {
   const {periodPickerHtml, registerPeriodPicker, setPeriod, periodPickers, periodLocalInput, timeAxisSvg} = periods;
   let usageQuery = null, usagePayload = null, usagePoll = null, scanController = null;
+  let pricingDraft;
   const usageSource = value => ({native:'Native', subscription:tr("reports.other_subscription"), external:'External Provider', unknown:tr("reports.unknown_source")}[value] || value);
   const usageMoney = nanos => new Intl.NumberFormat(getLanguage() === 'en' ? 'en-US' : 'zh-CN', {style:'currency', currency:'USD', minimumFractionDigits:2, maximumFractionDigits:4}).format(nanos / 1e9);
   const usageNumber = value => new Intl.NumberFormat(getLanguage() === 'en' ? 'en-US' : 'zh-CN').format(value || 0);
@@ -83,7 +83,6 @@ function createUsageReport({api, $, tr, esc, getState, getLanguage, persistState
   function zoomUsage(start,end) {
     setPeriod('usage', {preset:'', start:Math.max(start,usagePayload.start), end:Math.min(end,usagePayload.end)}, {user:true});
   }
-  // History rows only know the route they were recorded under, so that route is the source.
   const usageRowSource = row => row.category === 'unknown' && row.owner.startsWith('history:') ? tr("reports.historical_route") : usageSource(row.category);
   function usageOwner(row) {
     if (row.owner.startsWith('history:')) return row.category === 'unknown' ? row.owner.slice(8) : tr("reports.historical_route_2") + row.owner.slice(8);
@@ -92,9 +91,9 @@ function createUsageReport({api, $, tr, esc, getState, getLanguage, persistState
     if (row.owner.startsWith('credential:')) return (row.owner_name || row.owner.slice(11,19)) + tr("reports.identity_unconfirmed");
     return tr("reports.legacy_record_or_route_account_identity_unconfirmed");
   }
-  // Models without a public price cost 0 unless they are priced as another model.
   function usagePricingEditor(data) {
-    const aliases = getState()?.pricing_aliases || {};
+    const config = pricingDraft = draftFor(renderUsage);
+    const aliases = config.snapshot.pricing_aliases || {};
     const counts = new Map((data.unpriced_models || []).map(row => [row.route_model, row.requests]));
     const models = [...new Set([...counts.keys(), ...Object.keys(aliases)])].filter(Boolean);
     if (!models.length) return '';
@@ -103,14 +102,15 @@ function createUsageReport({api, $, tr, esc, getState, getLanguage, persistState
   }
   async function saveUsagePricing() {
     const root = $('usage_report'); if (!root) return;
-    const aliases = {...(getState().pricing_aliases || {})};
+    const config = pricingDraft, candidate = config.copy();
+    const aliases = candidate.pricing_aliases ||= {};
     root.querySelectorAll('[data-pricing-alias]').forEach(input => {
       const value = input.value.trim();
       if (value) aliases[input.dataset.pricingAlias] = value; else delete aliases[input.dataset.pricingAlias];
     });
-    const candidate = structuredClone(getState()); candidate.pricing_aliases = aliases;
-    try { await persistState(tr("reports.pricing_references_saved_re_pricing"), candidate); }
-    catch (error) { if ($('usage_report') === root) setReportState(root,false,error.message,tr); return; }
+    const visible = () => pricingDraft === config && $('usage_report') === root;
+    try { await config.save(tr("reports.pricing_references_saved_re_pricing"), candidate, {current:visible}); }
+    catch (error) { if (visible()) setReportState(root,false,error.message,tr); return; }
     if ($('usage_report') !== root) return;
     clearTimeout(usagePoll);
     usagePoll = setTimeout(() => { if ($('usage_report') === root) loadUsage(); },1500);

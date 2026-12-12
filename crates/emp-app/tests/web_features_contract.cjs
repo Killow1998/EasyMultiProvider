@@ -289,3 +289,32 @@ test('usage service colors distinguish colliding identities and stay stable acro
   assert.deepEqual(reversed.chartSeries.map(row=>row.color),colors);
   assert.equal(serviceChart.periods.reduce((sum,row)=>sum+row.tokens,0),36);
 });
+
+test('catalog display keeps record order and edits the clicked record when a family ID has several records', () => {
+  const element = () => ({value:'', innerHTML:'', title:'', disabled:false, setAttribute() {}, toggleAttribute() {},
+    querySelector:() => element(), classList:{toggle() {}, add() {}, remove() {}, contains:() => false}});
+  const elements = {};
+  const opened = [];
+  const routes = (id, type) => [{id, source_id:type, source_type:type}];
+  const state = {
+    catalog_show_context:false, providers:[{id:'spare', name:'Spare'}], accounts:[], model_groups:[], catalog_presentations:{}, catalog_family_presentations:{},
+    catalog_models:[{id:'spare/pair', family_id:'aero/pair'}, {id:'spare/other', family_id:'other'}, {id:'aero/pair', family_id:'aero/pair'}, {id:'pool', family_id:'aero/pair'}],
+    catalog_families:[{id:'aero/pair', default_display_name:'Pair', routes:routes('spare/pair', 'provider')},
+      {id:'other', default_display_name:'Other', routes:routes('spare/other', 'provider')},
+      {id:'aero/pair', default_display_name:'Pair', routes:routes('aero/pair', 'aero')},
+      {id:'pool', default_display_name:'Pool', routes:routes('pool', 'aggregate')}],
+  };
+  const display = feature('catalog-display.js', 'createCatalogDisplay')({
+    getState:() => state, $:id => elements[id] ??= element(), tr, t:key => key, esc, openModal:(...args) => opened.push(['modal', ...args]),
+    draftFor:() => ({snapshot:structuredClone(state)}),
+    activityIndicatorHtml:() => '', updateActivityDots() {},
+    editModuleModel:(type, family) => { opened.push([type, family]); return type === 'aero'; },
+  });
+  display.render();
+  const buttons = [...elements.catalog_display_models.innerHTML.matchAll(/data-id="([^"]+)" data-source-type="([^"]*)"/g)]
+    .map(match => ({dataset:{uiAction:'catalog-display-editor', id:match[1], sourceType:match[2]}}));
+  assert.deepEqual(buttons.map(button => [button.dataset.id, button.dataset.sourceType]),
+    [['aero/pair', 'provider'], ['pool', 'aggregate'], ['other', 'provider'], ['aero/pair', 'aero']]);
+  display.openEditor(buttons[3]);
+  assert.deepEqual(opened, [['aero', 'aero/pair']]);
+});

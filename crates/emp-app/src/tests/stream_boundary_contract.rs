@@ -128,7 +128,8 @@ fn streaming_flushes_before_upstream_eof() {
     let (release, released) = mpsc::sync_channel(1);
     let worker = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept upstream");
-        let _ = receive_upstream_request(&mut stream);
+        let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+        let _ = receive_upstream_request(&stream, &deadline);
         stream
                 .write_all(
                     format!(
@@ -141,7 +142,7 @@ fn streaming_flushes_before_upstream_eof() {
         stream.flush().expect("flush first SSE event");
         first_sent.send(()).expect("announce first SSE event");
         released
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(test_timeout(Duration::from_secs(3)).duration())
             .expect("release terminal SSE event");
         stream.write_all(&last).expect("write terminal SSE event");
     });
@@ -151,26 +152,23 @@ fn streaming_flushes_before_upstream_eof() {
         "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]
     }))
     .expect("request JSON");
-    let mut downstream =
-        open_post_stream(&server, "/v1/responses", &body, &[&session_header(&server)]);
+    let downstream = open_post_stream(&server, "/v1/responses", &body, &[&session_header(&server)]);
     first_ready
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(test_timeout(Duration::from_secs(2)).duration())
         .expect("upstream first event");
-    downstream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .expect("downstream timeout");
+    let mut input = Deadline::after(test_timeout(Duration::from_secs(2))).io(&downstream);
     let mut response = Vec::new();
     while !response
         .windows(b"event: response.output_text.delta\n".len())
         .any(|window| window == b"event: response.output_text.delta\n")
     {
         let mut chunk = [0_u8; 4096];
-        let count = downstream.read(&mut chunk).expect("incremental SSE read");
+        let count = input.read(&mut chunk).expect("incremental SSE read");
         assert!(count > 0, "downstream ended before visible output");
         response.extend_from_slice(&chunk[..count]);
     }
     release.send(()).expect("release terminal SSE event");
-    downstream
+    input
         .read_to_end(&mut response)
         .expect("finish downstream SSE");
     let response = String::from_utf8(response).expect("UTF-8 SSE response");
@@ -183,33 +181,21 @@ fn streaming_flushes_before_upstream_eof() {
 fn downstream_disconnect_cancels_a_waiting_upstream_stream() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind upstream");
     let address = listener.local_addr().expect("upstream address");
-    let (head_sent, head_ready) = mpsc::sync_channel(1);
-    let (closed_sender, closed) = mpsc::sync_channel(1);
-    let worker = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept upstream");
-        let _ = receive_upstream_request(&mut stream);
+    listener.set_nonblocking(true).unwrap();
+    let observation = Observation::spawn(move |probe| {
+        let Some(dispatch) = probe.next_request() else {
+            return;
+        };
+        let mut stream = accept_before(&listener, dispatch.deadline());
+        let _ = receive_upstream_request(&stream, dispatch.deadline());
         stream
             .write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
             )
             .expect("write upstream response head");
         stream.flush().expect("flush upstream response head");
-        head_sent.send(()).expect("announce upstream head");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("upstream close timeout");
-        let mut byte = [0_u8; 1];
-        let closed_by_emp = match stream.read(&mut byte) {
-            Ok(0) => true,
-            Err(error) => matches!(
-                error.kind(),
-                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
-            ),
-            Ok(_) => false,
-        };
-        closed_sender
-            .send(closed_by_emp)
-            .expect("report upstream cancellation");
+        dispatch.complete(true);
+        probe.observe(|deadline| upstream_closed_before(&stream, deadline));
     });
     let (_directory, server) = configured_server(&format!("http://{address}/v1"));
     let body = serde_json::to_vec(&json!({
@@ -217,19 +203,21 @@ fn downstream_disconnect_cancels_a_waiting_upstream_stream() {
         "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]
     }))
     .expect("request JSON");
+    let dispatched = observation.begin(
+        Deadline::after(test_timeout(Duration::from_secs(2))),
+        "upstream response head",
+    );
     let downstream = open_post_stream(&server, "/v1/responses", &body, &[&session_header(&server)]);
-    head_ready
-        .recv_timeout(Duration::from_secs(2))
-        .expect("upstream response head");
+    assert!(dispatched.wait().unwrap());
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(3)));
+    let cancellation = observation.begin(deadline, "upstream cancellation");
     drop(downstream);
     assert!(
-        closed
-            .recv_timeout(Duration::from_secs(3))
-            .expect("upstream cancellation result"),
+        cancellation.wait().unwrap(),
         "EMP kept the upstream stream open after its downstream disconnected"
     );
     server.shutdown().expect("shutdown");
-    worker.join().expect("join upstream");
+    drop(observation);
 }
 
 #[test]
@@ -280,12 +268,14 @@ fn stream_errors_keep_pre_and_post_output_boundaries() {
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
     assert!(response.contains("event: response.output_text.delta\n"));
     assert!(response.contains("event: response.failed\n"));
-    let failed: Value = response
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+    let deadline = Deadline::after(response_timeout());
+    let (_, mut reader) = read_sse_head(Cursor::new(&response), &deadline);
+    let failed: Value = read_sse_frames(&mut reader)
+        .filter_map(|frame| frame.data())
+        .filter_map(|data| serde_json::from_str::<Value>(&data).ok())
         .find(|event| event["type"] == "response.failed")
         .expect("terminal failure is valid SSE JSON");
+    stop_sse_at_chunk_boundary(&mut reader);
     assert_eq!(failed["response"]["error"]["status"], 502, "{failed}");
     assert!(response.contains("Selected source 'Demo' and model 'upstream-model'"));
     assert!(response.contains("Some output was delivered"));
@@ -350,8 +340,12 @@ fn auto_protocol_falls_back_only_after_explicit_endpoint_rejection() {
     assert!(response.contains("\"text\":\"answer\""));
     assert_eq!(
         [
-            paths.recv_timeout(Duration::from_secs(2)).unwrap(),
-            paths.recv_timeout(Duration::from_secs(2)).unwrap(),
+            paths
+                .recv_timeout(test_timeout(Duration::from_secs(2)).duration())
+                .unwrap(),
+            paths
+                .recv_timeout(test_timeout(Duration::from_secs(2)).duration())
+                .unwrap(),
         ],
         ["/v1/chat/completions", "/v1/responses"]
     );
@@ -399,8 +393,12 @@ fn auto_protocol_falls_back_only_after_explicit_endpoint_rejection() {
     assert!(response.contains("event: response.completed\n"));
     assert_eq!(
         [
-            paths.recv_timeout(Duration::from_secs(2)).unwrap(),
-            paths.recv_timeout(Duration::from_secs(2)).unwrap(),
+            paths
+                .recv_timeout(test_timeout(Duration::from_secs(2)).duration())
+                .unwrap(),
+            paths
+                .recv_timeout(test_timeout(Duration::from_secs(2)).duration())
+                .unwrap(),
         ],
         ["/v1/chat/completions", "/v1/responses"]
     );
@@ -445,8 +443,12 @@ fn external_pre_output_retry_is_single_and_route_local() {
     assert!(response.contains("\"text\":\"answer\""));
     assert_eq!(
         [
-            paths.recv_timeout(Duration::from_secs(2)).unwrap(),
-            paths.recv_timeout(Duration::from_secs(2)).unwrap(),
+            paths
+                .recv_timeout(test_timeout(Duration::from_secs(2)).duration())
+                .unwrap(),
+            paths
+                .recv_timeout(test_timeout(Duration::from_secs(2)).duration())
+                .unwrap(),
         ],
         ["/v1/chat/completions", "/v1/chat/completions"]
     );
@@ -485,8 +487,12 @@ fn external_pre_output_retry_is_single_and_route_local() {
     assert!(response.contains("event: response.completed\n"));
     assert_eq!(
         [
-            paths.recv_timeout(Duration::from_secs(2)).unwrap(),
-            paths.recv_timeout(Duration::from_secs(2)).unwrap(),
+            paths
+                .recv_timeout(test_timeout(Duration::from_secs(2)).duration())
+                .unwrap(),
+            paths
+                .recv_timeout(test_timeout(Duration::from_secs(2)).duration())
+                .unwrap(),
         ],
         ["/v1/chat/completions", "/v1/chat/completions"]
     );
@@ -505,7 +511,7 @@ fn external_pre_output_retry_is_single_and_route_local() {
 }
 
 fn assert_retry_journal(directory: &TempDir) {
-    let records = super::internal_events_contract::journal(directory.path());
+    let records = super::internal_events_contract::final_journal(directory.path());
     let retries: Vec<_> = records
         .iter()
         .filter(|record| record["event"] == "model_retry_scheduled")
@@ -551,18 +557,23 @@ fn stream_boundary_frames_and_activity_are_directly_asserted() {
         json!({"type":"response.output_text.delta","delta":"回答, key: value"}),
         json!({"type":"response.output_item.added","item":{"id":"call_1","type":"function_call"}}),
     ];
-    // Frames round-trip: the event name leads and the payload is valid JSON
-    // with a trailing blank line, so any SSE client can parse them.
     for event in &events {
-        let frame =
-            String::from_utf8(sse_frame(event["type"].as_str().unwrap(), event).unwrap()).unwrap();
-        let (event_name, data) = frame
-            .strip_prefix("event: ")
-            .and_then(|frame| frame.split_once("\ndata: "))
-            .expect("SSE event and data lines");
-        assert_eq!(event_name, event["type"]);
-        assert!(frame.ends_with("\n\n"));
-        let parsed: Value = serde_json::from_str(data.trim_end_matches("\n\n")).expect("SSE JSON");
+        let name = event["type"].as_str().unwrap();
+        let wire = sse_frame(name, event).unwrap();
+        let frames = sse::frames(&wire)
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap();
+        let [frame] = frames.as_slice() else {
+            panic!("expected exactly one SSE frame: {frames:?}");
+        };
+        assert!(
+            frame.raw().starts_with(&format!("event: {name}\ndata: ")),
+            "{frame:?}"
+        );
+        assert_eq!(frame.event(), Some(name), "{frame:?}");
+        assert!(frame.raw().ends_with("\n\n"), "{frame:?}");
+        let data = frame.data().expect("SSE data");
+        let parsed: Value = serde_json::from_str(&data).expect("SSE JSON");
         assert_eq!(parsed, *event);
     }
     // Activity marks text deltas as output and tool items as tool calls.

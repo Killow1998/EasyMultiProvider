@@ -1,13 +1,99 @@
-//! Render workflow failures at the HTTP/SSE/WebSocket boundary.
-use crate::api::failure_response::{route_resolution_response, router_error_response};
-use crate::http::response::response;
+use crate::api::failure_response::{
+    request_router_error_response, route_resolution_response, router_error_reply,
+    router_error_response_for_route,
+};
+use crate::api::streaming::ObservedSse;
+use crate::app::ServerState;
+use crate::proxy::workflow::PrepareFailure;
+use crate::server::http::error::HttpReply;
+use crate::server::http::{inference::InferenceOutcome, stream::BodyOutput};
 use crate::services::compaction::{CompactionError, SummaryExecutionError};
+use crate::services::events::sse_frame;
 use crate::services::history::DestinationPrepareError;
 use crate::services::observation::request::RequestObservation;
+use crate::services::request_preparation::RequestPreparationError;
 use crate::util::random_hex;
-use emp_core::ResolvedRoute;
-use emp_history::HistoryError;
+use emp_context::HistoryError;
 use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub(super) enum PreparationOutput<'a, 'connection> {
+    Compact,
+    Responses,
+    Sse(
+        &'a mut BodyOutput<'connection>,
+        &'a BTreeMap<String, String>,
+    ),
+}
+
+pub(super) fn prepare_http_error(
+    state: &ServerState,
+    error: PrepareFailure<'_>,
+    observation: &mut RequestObservation,
+    output: PreparationOutput<'_, '_>,
+) -> InferenceOutcome {
+    let (history, at_destination) = match error {
+        PrepareFailure::Request(error) => {
+            let reply = match error {
+                RequestPreparationError::ModelRequired => {
+                    request_router_error_response(400, "request.model is required")
+                }
+                RequestPreparationError::Route(error) => route_resolution_response(error),
+                RequestPreparationError::TeamAccess(error) => {
+                    super::native_response::error_reply(error.public_error(state))
+                }
+                RequestPreparationError::MemoryUnavailable(reason)
+                    if !matches!(output, PreparationOutput::Compact) =>
+                {
+                    request_router_error_response(
+                        503,
+                        crate::services::memory_routing::error_message(reason),
+                    )
+                }
+                RequestPreparationError::ConfigurationUnavailable
+                    if matches!(output, PreparationOutput::Compact) =>
+                {
+                    HttpReply::error(500, "configuration is unavailable", None)
+                }
+                RequestPreparationError::ConfigurationUnavailable
+                | RequestPreparationError::ModelSnapshotTooLarge
+                | RequestPreparationError::MemoryUnavailable(_) => {
+                    HttpReply::error(500, "internal server error", None)
+                }
+            };
+            return reply.into();
+        }
+        PrepareFailure::History(error) => (error, false),
+        PrepareFailure::Destination(DestinationPrepareError::History(reason), _)
+            if matches!(output, PreparationOutput::Sse(..)) =>
+        {
+            (HistoryError::new(reason), true)
+        }
+        PrepareFailure::Destination(DestinationPrepareError::Disconnected, _)
+            if !matches!(output, PreparationOutput::Compact) =>
+        {
+            return InferenceOutcome::NoBufferedReply;
+        }
+        PrepareFailure::Destination(error, _) => {
+            return destination_error_response(error, observation).into();
+        }
+    };
+    let PreparationOutput::Sse(downstream, headers) = output else {
+        return history_http_error(&history, observation).into();
+    };
+    let failed = history_stream_error(&history, observation);
+    if let Ok(frame) = sse_frame("response.failed", &failed) {
+        let _ = observation.written(
+            downstream.head(200, "text/event-stream", std::iter::empty()),
+            false,
+        );
+        let mut downstream = ObservedSse::new(downstream, observation, headers);
+        let _ = downstream.frames(&[frame], "response.failed");
+    } else if !at_destination {
+        return HttpReply::error(500, "internal server error", None).into();
+    }
+    InferenceOutcome::NoBufferedReply
+}
 
 fn history_error_detail(error: &HistoryError) -> Value {
     let diagnostic = error.diagnostic();
@@ -24,8 +110,12 @@ fn history_error_detail(error: &HistoryError) -> Value {
 pub(crate) fn history_http_error(
     error: &HistoryError,
     observation: &mut RequestObservation,
-) -> Vec<u8> {
+) -> HttpReply {
     observation.history_failed(error);
+    history_conflict(error)
+}
+
+pub(crate) fn history_conflict(error: &HistoryError) -> HttpReply {
     let mut detail = history_error_detail(error);
     detail["code"] = "history_reconstruction_failed".into();
     detail.as_object_mut().unwrap().remove("type");
@@ -33,7 +123,7 @@ pub(crate) fn history_http_error(
         "error": detail
     }))
     .expect("history error is serializable");
-    response("HTTP/1.1 409 Conflict", "application/json", &body, &[])
+    HttpReply::new(409, body).with_status_text("Conflict")
 }
 
 pub(crate) fn history_stream_error(
@@ -53,27 +143,21 @@ pub(crate) fn history_stream_error(
     })
 }
 
-pub(crate) fn destination_error_response(
+fn destination_error_response(
     error: DestinationPrepareError,
     observation: &mut RequestObservation,
-) -> Vec<u8> {
-    match error {
+) -> Option<HttpReply> {
+    Some(match error {
         DestinationPrepareError::Collaboration {
             status,
             code,
             message,
-        } => crate::http::response::json_error_response(
-            status,
-            crate::http::response::status_text(status),
-            message,
-            Some(code),
-            &[],
-        ),
-        DestinationPrepareError::Router(error) => router_error_response(error),
+        } => HttpReply::error(status, message, Some(code)),
+        DestinationPrepareError::Router(error) => router_error_reply(error),
         DestinationPrepareError::ClaudeCli(error) => {
-            crate::api::claude_response::http_response(&error)
+            return crate::api::claude_response::http_response(&error);
         }
-        DestinationPrepareError::Disconnected => Vec::new(),
+        DestinationPrepareError::Disconnected => return None,
         DestinationPrepareError::History(reason) => {
             history_http_error(&HistoryError::new(reason), observation)
         }
@@ -88,17 +172,13 @@ pub(crate) fn destination_error_response(
                 "code":"context_length_exceeded", "type":"context_length_exceeded",
                 "origin":"emp", "message":format!("[EMP] context length exceeded: estimated input {estimate} tokens, safe input limit {limit}; provider {}, model {}; next action: reduce input or use native remote compaction", assessment.provider_id, assessment.model_id)
             }});
-            response(
-                "HTTP/1.1 413 Payload Too Large",
-                "application/json",
-                &serde_json::to_vec(&body).expect("context error JSON"),
-                &[],
-            )
+            HttpReply::new(413, serde_json::to_vec(&body).expect("context error JSON"))
+                .with_status_text("Payload Too Large")
         }
-    }
+    })
 }
 
-fn external_compaction_error(reason: &str) -> Vec<u8> {
+fn external_compaction_error(reason: &str) -> HttpReply {
     let message = format!("external_compaction_failed: reason={reason}");
     let body = serde_json::to_vec(&serde_json::json!({
         "error": {
@@ -109,21 +189,24 @@ fn external_compaction_error(reason: &str) -> Vec<u8> {
         }
     }))
     .expect("external compaction error is serializable");
-    response("HTTP/1.1 502 Bad Gateway", "application/json", &body, &[])
+    HttpReply::new(502, body)
 }
 
-pub(crate) fn compaction_error_response(error: CompactionError, route: &ResolvedRoute) -> Vec<u8> {
-    match error {
+pub(crate) fn compaction_error_response(
+    error: CompactionError,
+    route: &emp_domain::ResolvedRoute,
+) -> Option<HttpReply> {
+    Some(match error {
         CompactionError::InvalidSummary(reason) => external_compaction_error(reason),
         CompactionError::Route(error) => route_resolution_response(error),
         CompactionError::Execution(SummaryExecutionError::Router(error)) => {
-            crate::api::failure_response::router_error_response_for_route(error, route)
+            router_error_response_for_route(error, route)
         }
         CompactionError::Execution(SummaryExecutionError::ClaudeCli(error)) => {
-            crate::api::claude_response::http_response_for_route(&error, route)
+            return crate::api::claude_response::http_response_for_route(&error, route);
         }
-        CompactionError::Execution(SummaryExecutionError::Disconnected) => Vec::new(),
-    }
+        CompactionError::Execution(SummaryExecutionError::Disconnected) => return None,
+    })
 }
 
 #[cfg(test)]
@@ -136,14 +219,14 @@ mod tests {
         use crate::services::history::DestinationPrepareError;
         use crate::services::observation::request::{Phase, RequestObservation};
         for disabled in [false, true] {
-            let root = tempfile::tempdir().unwrap();
+            let root = emp_test_support::fixture_dir().unwrap();
             let path = root.path().canonicalize().unwrap();
             if disabled {
                 std::fs::write(path.join("logs"), "block journal directory").unwrap();
             }
-            let diagnostics = Arc::new(emp_state::diagnostics::Diagnostics::new(&path));
+            let diagnostics = crate::tests::attached_diagnostics(&path);
             let mut receipt = RequestObservation::new(
-                diagnostics,
+                Arc::clone(&diagnostics),
                 Some("0123456789abcdef".into()),
                 None,
                 "http",
@@ -155,12 +238,13 @@ mod tests {
                 &mut receipt,
             );
             drop(receipt);
-            let text = String::from_utf8(response).unwrap();
+            let text = String::from_utf8(response.unwrap().encode()).unwrap();
             assert!(text.starts_with("HTTP/1.1 409"));
             let body: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
             assert_eq!(body["error"]["category"], "destination_compaction");
             assert_eq!(body["error"]["reason"], "summary_output_missing");
             if !disabled {
+                diagnostics.journal.flush_blocking();
                 let records: Vec<Value> = std::fs::read_dir(path.join("logs"))
                     .unwrap()
                     .flat_map(|entry| {

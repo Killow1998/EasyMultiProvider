@@ -1,135 +1,54 @@
-//! Api catalog.
-
-use crate::api::failure_response::router_error_response;
 use crate::app::ServerState;
-use crate::http::auth::same_origin;
 use crate::http::request::Request;
 use crate::http::request::percent_decode;
 use crate::http::request::query_values;
-use crate::http::request::read_json_body;
-use crate::http::response::body_error_response;
-use crate::http::response::cross_origin_response;
-use crate::http::response::json_error_response;
-use crate::http::response::response;
-use crate::http::response::status_text;
-use crate::http::response::unauthorized_response;
-use crate::services::catalog::refresh_for_management;
-use crate::services::catalog::server_catalog;
-use emp_codex::preserve_native_catalog;
+use crate::http::response::json_error_body;
+use crate::server::http::error::{EntryError, JsonReply};
+use crate::services::catalog::{self, DiscoveryError, effective_catalog};
+use emp_codex::{native_catalog_needs_preservation, preserve_native_catalog};
 use serde_json::Value;
 use serde_json::json;
-use std::net::TcpStream;
-
-pub(crate) fn management_request(
-    stream: &mut TcpStream,
-    request: Request<'_>,
-    body_prefix: Vec<u8>,
-    state: &ServerState,
-    now: f64,
-) -> Vec<u8> {
-    if !same_origin(request, state.port) {
-        return cross_origin_response("management session is required");
-    }
-    let session = request.session_token();
-    if !state.sessions.contains(session.as_deref(), now) {
-        return unauthorized_response();
-    }
-    let body = match read_json_body(stream, request, body_prefix, state) {
-        Ok(body) => body,
-        Err(error) => return body_error_response(error),
-    };
-    if request.raw_path() == "/api/language" {
-        let Some(language) = body["language"].as_str() else {
-            return config_error("language is required");
-        };
-        return match crate::services::configuration::update_language(state, language) {
-            Ok(()) => json_response(&json!({"language":language})),
-            Err(error) => config_error(&error),
-        };
-    }
-    if request.raw_path() == "/api/config" {
-        return update_configuration(request, state, &body);
-    }
-    if request.raw_path() == "/api/catalog/context-preference" {
-        return update_catalog_context_preference(request, state, &body);
-    }
-    if request.raw_path() == "/api/catalog/refresh" {
-        let (path, model_count) = match refresh_for_management(request.observation_id, state) {
-            Ok(result) => result,
-            Err(()) => return internal_error(),
-        };
-        return json_response(
-            &json!({"status":"ok","catalog_path":path,"model_count":model_count}),
-        );
-    }
-    let metadata = request.raw_path() == "/api/models/metadata";
-    let result = if request.raw_path() == "/api/decisions/models" {
-        crate::api::decisions::discover(state, &body)
-    } else if metadata {
-        crate::services::catalog::discovery::metadata(request.observation_id, state, &body)
-    } else {
-        crate::services::catalog::discovery::discover(request.observation_id, state, &body)
-    };
+pub(crate) fn discovery_reply(
+    result: Result<Value, DiscoveryError>,
+    upstream_error: impl FnOnce(emp_router::RouterError) -> JsonReply,
+) -> JsonReply {
     match result {
-        Ok(value) => json_response(&value),
-        Err(crate::services::catalog::discovery::DiscoveryError::Invalid(message)) => {
-            config_error(&message)
-        }
-        Err(crate::services::catalog::discovery::DiscoveryError::Unavailable) => internal_error(),
-        Err(crate::services::catalog::discovery::DiscoveryError::LocalCli(code)) => {
+        Ok(value) => JsonReply::ok_json(&value),
+        Err(DiscoveryError::Invalid(message)) => JsonReply::error(400, &message, None),
+        Err(DiscoveryError::CatalogConflict) => JsonReply::error(
+            409,
+            "Model catalog changed during selection; retry the selection",
+            None,
+        ),
+        Err(DiscoveryError::Unavailable) => EntryError::internal().reply(),
+        Err(DiscoveryError::LocalCli(code)) => {
             let (status, code, message) = crate::services::claude_cli::failure_details(code);
-            json_error_response(status, status_text(status), message, Some(code), &[])
+            JsonReply::error(status, message, Some(code))
         }
-        Err(crate::services::catalog::discovery::DiscoveryError::Upstream(error)) if metadata => {
-            if error.status() == 500 && error.to_string() == "internal server error" {
-                internal_error()
-            } else {
-                metadata_error_response(error)
-            }
-        }
-        Err(crate::services::catalog::discovery::DiscoveryError::Upstream(error)) => {
-            router_error_response(error)
-        }
+        Err(DiscoveryError::Upstream(error)) => upstream_error(error),
     }
 }
 
-fn update_configuration(request: Request<'_>, state: &ServerState, incoming: &Value) -> Vec<u8> {
-    match crate::services::configuration::settings::update(request.observation_id, state, incoming)
-    {
-        Ok(()) => read_management_request(request, state),
-        Err(error) => change_error(error),
-    }
+pub(crate) fn metadata_request(
+    request_id: Option<&str>,
+    state: &ServerState,
+    body: &Value,
+) -> JsonReply {
+    discovery_reply(catalog::model_metadata(request_id, state, body), |error| {
+        if error.status() == 500 && error.to_string() == "internal server error" {
+            EntryError::internal().reply()
+        } else {
+            metadata_error_response(error)
+        }
+    })
 }
 
-fn update_catalog_context_preference(
+pub(crate) fn models_request(
     request: Request<'_>,
     state: &ServerState,
-    incoming: &Value,
-) -> Vec<u8> {
-    match crate::services::configuration::settings::context_preference(
-        request.observation_id,
-        state,
-        incoming,
-    ) {
-        Ok(show_context) => json_response(&json!({"catalog_show_context":show_context})),
-        Err(error) => change_error(error),
-    }
-}
-
-fn change_error(error: crate::services::configuration::ChangeError) -> Vec<u8> {
-    match error {
-        crate::services::configuration::ChangeError::Invalid(message) => config_error(&message),
-        crate::services::configuration::ChangeError::Unavailable => internal_error(),
-    }
-}
-
-pub(crate) fn models_request(request: Request<'_>, state: &ServerState) -> Vec<u8> {
-    let config = match state.backend.configuration.read() {
-        Ok(config) => config.clone(),
-        Err(_) => return internal_error(),
-    };
+) -> Result<JsonReply, EntryError> {
     if request.raw_path() == "/v1/models" {
-        crate::services::account_catalog::request_refresh(state, false);
+        crate::services::catalog::request_refresh(state, false);
     }
     let versions = query_values(request.target, "client_version");
     let client_version = versions
@@ -137,110 +56,102 @@ pub(crate) fn models_request(request: Request<'_>, state: &ServerState) -> Vec<u
         .find(|version| !version.is_empty())
         .map(String::as_str);
     let rich = request.raw_path() == "/v1/models" && client_version.is_some();
-    if rich && preserve_native_catalog(&config).is_err() {
-        return internal_error();
-    }
-    let catalog = server_catalog(state, &config);
-    if request.raw_path().starts_with("/v1/models/") {
-        let id = percent_decode(&request.raw_path()["/v1/models/".len()..], false);
-        let canonical =
-            emp_state::config::resolve_client_model(&config, &id).unwrap_or_else(|| id.clone());
-        if catalog["models"].as_array().is_some_and(|models| {
-            models
-                .iter()
-                .any(|model| model.get("slug").and_then(Value::as_str) == Some(canonical.as_str()))
-        }) {
-            return json_response(&json!({"id":id,"object":"model","created":0}));
+    if rich {
+        let permit = state.lifecycle.updates().enter();
+        let config = state
+            .backend
+            .configuration
+            .published()
+            .map_err(|_| EntryError::internal())?;
+        if permit.is_some() {
+            preserve_native_catalog(&config).map_err(|_| EntryError::internal())?;
+        } else if native_catalog_needs_preservation(&config) {
+            return Err(EntryError::Updating);
         }
-        return json_error_response(
+    }
+    let snapshot = effective_catalog(state).map_err(|_| EntryError::internal())?;
+    let config = &snapshot.config;
+    let catalog = &snapshot.catalog;
+    if let Some(raw_id) = request.raw_path().strip_prefix("/v1/models/") {
+        let id = percent_decode(raw_id, false);
+        if snapshot.routes.unpublished_backend(&id) {
+            let (status, code, message) = crate::modules::backend::UNAVAILABLE;
+            return Ok(JsonReply::error(status, message, Some(code)));
+        }
+        let ordinary = emp_state::config::resolve_client_model(config, &id);
+        let canonical = ordinary.as_deref().or_else(|| snapshot.routes.resolve(&id));
+        if let Some(canonical) = canonical
+            && catalog["models"].as_array().is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|model| model.get("slug").and_then(Value::as_str) == Some(canonical))
+            })
+        {
+            return Ok(JsonReply::ok_json(
+                &json!({"id":id,"object":"model","created":0}),
+            ));
+        }
+        return Ok(JsonReply::new(
             404,
-            status_text(404),
-            &format!("unknown model: {id}"),
-            None,
-            &[],
-        );
+            json_error_body(&format!("unknown model: {id}"), None),
+        ));
     }
     if rich {
-        let catalog = crate::services::catalog::codex_catalog(&config, catalog);
-        let etag = emp_state::catalog_etag(&catalog);
-        let catalog = emp_codex::merged_catalog::for_client_version(catalog, client_version);
-        return match etag {
-            Ok(etag) => response(
-                "HTTP/1.1 200 OK",
-                "application/json",
-                &serde_json::to_vec(&catalog).expect("catalog JSON"),
-                &[("ETag", etag.as_str())],
-            ),
-            Err(_) => internal_error(),
-        };
+        let (catalog, etag) = catalog::client_view(config, catalog.clone(), client_version, true);
+        let etag = etag
+            .expect("rich model ETag")
+            .map_err(|_| EntryError::internal())?;
+        return Ok(JsonReply::ok_json(&catalog).with_header("ETag", etag));
     }
-    let catalog = emp_state::config::client_catalog(&config, catalog);
-    let models = catalog["models"].as_array().expect("catalog models").iter()
-        .filter(|model|model.get("visibility").and_then(Value::as_str).unwrap_or("list")=="list")
-        .map(|model|json!({"id":model.get("slug"),"object":"model","created":0,"owned_by":"easy-multi-provider"})).collect::<Vec<_>>();
-    json_response(&json!({"object":"list","data":models}))
+    let catalog = emp_codex::merged_catalog::client_catalog(config, catalog.clone());
+    let models = catalog["models"]
+        .as_array()
+        .expect("catalog models")
+        .iter()
+        .filter(|model| {
+            model
+                .get("visibility")
+                .and_then(Value::as_str)
+                .unwrap_or("list")
+                == "list"
+        })
+        .filter_map(|model| model["slug"].as_str())
+        .map(|id| json!({"id":id,"object":"model","created":0,"owned_by":"easy-multi-provider"}))
+        .collect::<Vec<_>>();
+    Ok(JsonReply::ok_json(&json!({"object":"list","data":models})))
 }
 
-/// Caller has already checked the browser session and same-origin boundary.
-pub(crate) fn read_management_request(request: Request<'_>, state: &ServerState) -> Vec<u8> {
-    let config = match state.backend.configuration.read() {
-        Ok(config) => config.clone(),
-        Err(_) => return internal_error(),
+pub(crate) fn read_configuration(state: &ServerState) -> JsonReply {
+    let Ok(snapshot) = state.backend.configuration.versioned() else {
+        return EntryError::internal().reply();
     };
-    if request.raw_path() == "/api/config" {
-        let mut public = crate::services::catalog::public_configuration(state, &config);
-        public["provider_balances"] = crate::services::provider_balance::snapshot(state, &config);
-        public["provider_quotas"] = crate::services::cpa_quota::snapshot(state, &config);
-        public["app_icon"] = state.backend.app_icon.snapshot().metadata();
-        return json_response(&public);
-    }
-    if let Some(id) = request
-        .raw_path()
-        .strip_prefix("/api/providers/")
-        .and_then(|path| path.strip_suffix("/models"))
-    {
-        return match crate::services::catalog::discovery::saved_models(
-            state,
-            &percent_decode(id, false),
-        ) {
-            Ok(value) => json_response(&value),
-            Err(crate::services::catalog::discovery::DiscoveryError::Invalid(message)) => {
-                config_error(&message)
-            }
-            Err(crate::services::catalog::discovery::DiscoveryError::LocalCli(code)) => {
-                let (status, code, message) = crate::services::claude_cli::failure_details(code);
-                json_error_response(status, status_text(status), message, Some(code), &[])
-            }
-            Err(_) => internal_error(),
-        };
-    }
-    let id = percent_decode(
-        request
-            .raw_path()
-            .strip_prefix("/api/accounts/")
-            .and_then(|path| path.strip_suffix("/models"))
-            .unwrap_or_default(),
-        false,
-    );
-    match crate::services::catalog::subscription_options(state, &config, &id) {
-        Ok(models) => json_response(&json!({"models":models})),
-        Err(message) => config_error(message),
-    }
+    configuration_reply(state, snapshot)
 }
 
-fn json_response(value: &Value) -> Vec<u8> {
-    response(
-        "HTTP/1.1 200 OK",
-        "application/json",
-        &serde_json::to_vec(value).expect("JSON response"),
-        &[],
-    )
-}
-fn config_error(message: &str) -> Vec<u8> {
-    json_error_response(400, status_text(400), message, None, &[])
+pub(super) fn configuration_reply(
+    state: &ServerState,
+    snapshot: emp_state::ConfigurationSnapshot,
+) -> JsonReply {
+    let config = &snapshot.config;
+    let mut public = crate::services::catalog::public_configuration(state, config);
+    public["provider_balances"] = crate::services::provider_balance::snapshot(state, config);
+    public["provider_quotas"] = crate::services::cpa_quota::snapshot(state, config);
+    public["app_icon"] = state.backend.app_icon.snapshot().metadata();
+    JsonReply::ok_json(&snapshot.stamp(public))
 }
 
-fn metadata_error_response(error: emp_router::RouterError) -> Vec<u8> {
+pub(crate) fn provider_models_request(id: Option<&str>, state: &ServerState) -> JsonReply {
+    let result = match id {
+        Some(id) => catalog::saved_provider_models(state, &percent_decode(id, false)),
+        None if state.backend.configuration.read().is_err() => Err(DiscoveryError::Unavailable),
+        None => Err(DiscoveryError::Invalid(
+            "Subscription account is unavailable".into(),
+        )),
+    };
+    discovery_reply(result, |_| EntryError::internal().reply())
+}
+
+fn metadata_error_response(error: emp_router::RouterError) -> JsonReply {
     let error_class = error.error_class().as_str();
     let code = if error.error_class() == emp_transport::FailureClass::RateLimit {
         "rate_limit_exceeded"
@@ -259,23 +170,9 @@ fn metadata_error_response(error: emp_router::RouterError) -> Vec<u8> {
         detail["retry_after_seconds"] = Value::from(delay);
     }
     let body = serde_json::to_vec(&json!({"error":detail})).expect("JSON error response");
-    let retry = error.retry_after_seconds().map(|delay| delay.to_string());
-    let headers = retry
-        .as_deref()
-        .map(|value| vec![("Retry-After", value)])
-        .unwrap_or_default();
-    response(
-        &format!(
-            "HTTP/1.1 {} {}",
-            error.status(),
-            status_text(error.status())
-        ),
-        "application/json",
-        &body,
-        &headers,
-    )
-}
-
-pub(crate) fn internal_error() -> Vec<u8> {
-    json_error_response(500, status_text(500), "internal server error", None, &[])
+    let reply = JsonReply::new(error.status(), body);
+    match error.retry_after_seconds() {
+        Some(delay) => reply.with_header("Retry-After", delay.to_string()),
+        None => reply,
+    }
 }

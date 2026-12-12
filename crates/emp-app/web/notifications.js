@@ -20,7 +20,7 @@ function createNotifications({$, tr, getLanguage}) {
       return Array.isArray(ids) ? ids : [];
     } catch (_) { return []; }
   }
-  // Lucide info / circle-alert icons (ISC); the message itself is always plain text.
+  // Lucide info / circle-alert icons (ISC).
   function icon(error) {
     return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/>${error ? '<path d="M12 8v4M12 16h.01"/>' : '<path d="M12 16v-4M12 8h.01"/>'}</svg>`;
   }
@@ -34,7 +34,7 @@ function createNotifications({$, tr, getLanguage}) {
     } catch (_) { return items; }
   }
   function save() {
-    try { localStorage.setItem(storageKey, JSON.stringify(items)); } catch (_) { /* Still usable without browser storage. */ }
+    try { localStorage.setItem(storageKey, JSON.stringify(items)); } catch (_) {}
   }
   const isOpen = () => inbox.matches(':popover-open');
   function refresh() {
@@ -64,23 +64,24 @@ function createNotifications({$, tr, getLanguage}) {
       body.append(text,time); row.append(symbol,body); list.append(row);
     }
   }
-  // Persistent notices carry actions (copy, approve, decline) and stay until their owner withdraws them.
-  // They stack: the newest shows, and resolving it reveals the next. Ordinary notices pass over briefly.
   let stickies = [];
   const top = () => stickies.at(-1) || null;
   const showingSticky = () => stickies.some(item => item.id === currentId);
   const STACK_LIMIT = 3;
-  const actionButtons = actions => (actions || []).map(action => {
+  const actionAttributes = ['data-lan-copy','data-lan-decline','data-lan-approve','data-island-member-approve','data-island-member-decline'];
+  const actionButtons = item => (item.actions || []).map(action => {
     const button = document.createElement('button');
     button.type = 'button'; button.textContent = action.label;
     button.className = action.primary ? 'notification-action primary' : 'notification-action';
-    for (const [name,value] of Object.entries(action.attributes || {})) button.setAttribute(name, value);
-    button.onclick = () => action.run?.();
+    if (action.id !== undefined) button.dataset.notificationAction = action.id;
+    if (action.attributes) for (const name of actionAttributes) {
+      if (Object.hasOwn(action.attributes, name)) button.setAttribute(name, action.attributes[name]);
+    }
+    button.onclick = () => {
+      if (item.persist ? stickies.includes(item) : currentId === item.id) action.run?.();
+    };
     return button;
   });
-  // Several persistent notices share one island: the oldest three show as rows with their own actions,
-  // and each resolved row lets the next waiting notice slide in. Grouped notices (join requests) keep this
-  // layout even when only one is left, so the island does not change shape between requests.
   const stacked = () => stickies.length > 1 || stickies.some(item => item.group);
   function displayStack() {
     const fresh = island.dataset.stack !== 'true' || island.hidden;
@@ -97,7 +98,7 @@ function createNotifications({$, tr, getLanguage}) {
     list.replaceChildren(...shown.map(item => {
       const row = document.createElement('li'), text = document.createElement('p'), actions = document.createElement('span');
       row.dataset.id = item.id; text.textContent = item.message; actions.className = 'notification-row-actions';
-      actions.append(...actionButtons(item.actions));
+      actions.append(...actionButtons(item));
       row.append(text, actions);
       if (!before.has(item.id) && !fresh && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
         row.animate([{opacity:0,transform:'translateY(-6px)'},{opacity:1,transform:'none'}],{duration:220,easing:'ease-out'});
@@ -147,25 +148,23 @@ function createNotifications({$, tr, getLanguage}) {
     $('status').setAttribute('role', item.quiet ? 'none' : item.error ? 'alert' : 'status');
     $('status').setAttribute('aria-live', item.quiet ? 'off' : item.error ? 'assertive' : 'polite');
     $('notification_close').hidden = Boolean(item.persist);
-    $('notification_actions').append(...actionButtons(item.actions));
+    $('notification_actions').append(...actionButtons(item));
     island.hidden = false; island.showPopover(); $('status').textContent = item.message;
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
       entrance = island.animate([{opacity:0,transform:'translate(-50%, -8px) scale(.97)'},{opacity:1,transform:'translate(-50%, 0) scale(1)'}],{duration:250,easing:'ease-out'});
     }
     if (item.persist) return;
-    // The bar is the timer: pausing it also pauses dismissal, without a second clock.
     countdown = $('notification_progress').animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],{duration:item.error ? 10000 : 5000,fill:'forwards'});
     countdown.onfinish = () => { hide(); restore(); };
     pauseWhenReading();
   }
-  // `quiet` is for text another live region (the dialog status) already announces.
   function show(message, error = false, {quiet = false, actions = null, persist = false, group = null} = {}) {
     if (!message) return null;
     const item = {id:`${Date.now()}-${Math.random().toString(36).slice(2)}`, message:String(message).slice(0,10000), time:Date.now(), error:Boolean(error), read:isOpen()};
     if (persist) {
       const entry = {...item, quiet, actions, persist:true, group};
       stickies.push(entry);
-      if (currentId && !showingSticky()) return item.id;  // a passing notice finishes first, then restore() shows it
+      if (currentId && !showingSticky()) return item.id;
       display(entry);
       return item.id;
     }

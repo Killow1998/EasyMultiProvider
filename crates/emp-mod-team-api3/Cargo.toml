@@ -1,0 +1,25 @@
+[package]
+name = "emp-mod-team-api3"
+version = "0.1.14"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "empmod-team-api3"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+emp-files = { path = "../emp-files" }
+emp-modules = { path = "../emp-modules" }
+emp-transport = { path = "../emp-transport" }
+if-addrs = "=0.15.0"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10.9"
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+url = "2.5.7"

@@ -1,7 +1,9 @@
 #![cfg(unix)]
 
 use super::*;
-use crate::services::accounts::{account_allows_refresh, import_emp_login_account_state};
+use crate::services::accounts::{
+    AccountState, account_allows_refresh, import_emp_login_account_state,
+};
 use crate::services::quota::{consume_quota_reset_for_account, refresh_account_serialized};
 use std::os::unix::fs::PermissionsExt;
 
@@ -14,7 +16,7 @@ struct QuotaFixture {
 
 impl QuotaFixture {
     fn start(source: Option<&str>) -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = emp_test_support::fixture_dir().unwrap();
         let root = credential_root(&directory);
         let config_path = root.join("config.json");
         let auth_path = root.join("state/accounts/demo/auth.json.enc");
@@ -145,16 +147,10 @@ fn shared_quota_reads_and_resets_use_snapshots_without_persisting() {
         }
         let original = std::fs::read(&fixture.auth_path).unwrap();
         let failing_path = fixture.auth_path.to_str().unwrap().to_owned();
-        crate::services::quota::FAIL_ROTATION_SAVES_TO
-            .lock()
-            .unwrap()
-            .insert(failing_path.clone());
+        AccountState::test_fail_rotation_saves_to(&failing_path, true);
         let read = refresh_account_serialized(&fixture.server.state, "demo");
         let reset = fixture.reset();
-        crate::services::quota::FAIL_ROTATION_SAVES_TO
-            .lock()
-            .unwrap()
-            .remove(&failing_path);
+        AccountState::test_fail_rotation_saves_to(&failing_path, false);
         assert!(read.is_ok(), "{read:?}");
         assert_eq!(reset.unwrap(), "reset");
         assert_eq!(fixture.account()["credential_status"], "valid");
@@ -174,10 +170,7 @@ fn shared_quota_reads_and_resets_use_snapshots_without_persisting() {
                 .state
                 .backend
                 .accounts
-                .pending_rotations
-                .lock()
-                .unwrap()
-                .is_empty()
+                .test_pending_rotations_empty()
         );
         fixture.server.shutdown().unwrap();
     }
@@ -209,6 +202,23 @@ fn shared_quota_auth_failures_invalidate_without_retrying() {
     assert_eq!(calls.len(), 3);
     assert!(calls.iter().all(|call| call["refresh"] == false));
     assert_eq!(std::fs::read(&fixture.auth_path).unwrap(), original);
+    fixture.server.shutdown().unwrap();
+}
+
+#[test]
+fn cancelled_quota_retry_does_not_read_credentials_again() {
+    let fixture = QuotaFixture::start(Some("emp_login"));
+    fixture.mode("routing");
+    let state = &fixture.server.state;
+    let cancelled = crate::services::accounts::quota_refresh_cancellation(state, "demo").unwrap();
+    let auth_path = fixture.auth_path.clone();
+    *state.lifecycle.test_hooks.quota_retry.lock().unwrap() = Some(Box::new(move || {
+        std::fs::write(auth_path, b"unreadable credentials").unwrap();
+        cancelled.store(true, std::sync::atomic::Ordering::Release);
+    }));
+    let error = refresh_account_serialized(state, "demo").unwrap_err();
+    assert_eq!(error.code(), "quota_cancelled", "{error}");
+    assert_eq!(fixture.calls().len(), 1);
     fixture.server.shutdown().unwrap();
 }
 

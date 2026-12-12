@@ -1,7 +1,6 @@
-//! Anthropic SSE stream state and event synthesis.
-
 use super::response::{anthropic_usage, incomplete_reason};
 use super::{AnthropicError, stream_error, upstream_error};
+use crate::json_truthy;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -65,10 +64,7 @@ struct AnthropicBlockState {
     kind: AnthropicBlockKind,
 }
 
-/// Pure Anthropic Messages stream state machine.
-///
-/// The transport supplies already parsed JSON events. This type owns event
-/// ordering, block validation, usage accumulation and terminal truth.
+/// Consume parsed JSON events while owning ordering, block validation, usage and terminal state.
 #[derive(Clone)]
 pub struct AnthropicStream {
     ids: AnthropicIds,
@@ -174,7 +170,7 @@ impl AnthropicStream {
                     .get("delta")
                     .and_then(Value::as_object)
                     .and_then(|delta| delta.get("stop_reason"))
-                    .filter(|reason| crate::json_truthy(reason))
+                    .filter(|reason| json_truthy(reason))
                 {
                     self.stop_reason = Some(reason.clone());
                 }

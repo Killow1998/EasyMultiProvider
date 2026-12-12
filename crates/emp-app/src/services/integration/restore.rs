@@ -1,16 +1,22 @@
 //! Restore this service's configuration before its listener goes away.
 use super::IntegrationState;
 use crate::error::AppError;
-use emp_integration::IntegrationManager;
+use emp_codex::configuration::IntegrationManager;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 pub(crate) fn restore_native_configuration(
     manager: &IntegrationManager,
-    search: &emp_integration::search::SearchFeatureManager,
-    preferences: &emp_integration::preferences::CodexPreferences,
+    search: &emp_codex::configuration::search::SearchFeatureManager,
+    preferences: &emp_codex::configuration::preferences::CodexPreferences,
     home: &std::path::Path,
-) -> Result<(emp_integration::IntegrationResult, serde_json::Value), &'static str> {
+) -> Result<
+    (
+        emp_codex::configuration::IntegrationResult,
+        serde_json::Value,
+    ),
+    &'static str,
+> {
     if manager
         .status()
         .map_err(|_| "integration_status_unavailable")?
@@ -58,7 +64,7 @@ pub(crate) fn restore_native_configuration(
         .restore()
         .map_err(|_| "native_configuration_restore_failed")?;
     if result.ok() {
-        emp_integration::local_auth::restore(&home.join("auth.json"))
+        emp_codex::configuration::local_auth::restore(&home.join("auth.json"))
             .map_err(|_| "native_authentication_restore_failed")?;
     }
     drop(history_lock);
@@ -84,14 +90,13 @@ pub(super) fn read_history_restore(
             && outcome["report"].is_object()
             && outcome["report"]["threads_skipped"].is_null()
         {
-            // Older reports counted uninspected histories as deferred. They
-            // cannot establish that an EMP checkpoint actually needs repair.
-            let count = outcome["report"]["threads_deferred"].as_u64().unwrap_or(0);
+            let unclassified_histories =
+                outcome["report"]["threads_deferred"].as_u64().unwrap_or(0);
             outcome["status"] = "unchecked".into();
             outcome["report"]["threads_deferred"] = 0.into();
-            outcome["report"]["threads_skipped"] = count.into();
+            outcome["report"]["threads_skipped"] = unclassified_histories.into();
             outcome["report"]["skipped_reasons"] =
-                serde_json::json!({"legacy_report_unclassified":count});
+                serde_json::json!({"legacy_report_unclassified":unclassified_histories});
         }
         outcome
     } else {
@@ -103,7 +108,7 @@ impl IntegrationState {
     pub(crate) fn restore_native_configuration(
         &self,
         manager: &IntegrationManager,
-    ) -> Result<emp_integration::IntegrationResult, &'static str> {
+    ) -> Result<emp_codex::configuration::IntegrationResult, &'static str> {
         let (result, report) = restore_native_configuration(
             manager,
             &self.search,
@@ -140,8 +145,6 @@ impl IntegrationState {
         let _operation = manager
             .operation_lock()
             .map_err(|_| AppError::NativeRestoreBlocked("integration_busy"))?;
-        // An enable admitted before shutdown may have finished while we were
-        // waiting. Check ownership inside the same lock as all config writes.
         let owned = self.owned.load(Ordering::Acquire);
         if !owned && !exiting {
             return Ok(());
@@ -156,12 +159,7 @@ impl IntegrationState {
                 Ok(())
             };
         }
-        // Enable can unwind after writing its lease but before publishing the
-        // in-memory flag. The persisted instance identity is authoritative.
         let search = if exiting {
-            // A user edit to optional search settings must not prevent removal
-            // of our routing override. Attempt both restores before returning
-            // the search error; both managers still compare ownership.
             self.search.restore()
         } else {
             Ok(())
@@ -184,7 +182,7 @@ impl IntegrationState {
                 "native_configuration_conflict",
             ));
         }
-        emp_integration::local_auth::restore(&self.codex_home.join("auth.json"))
+        emp_codex::configuration::local_auth::restore(&self.codex_home.join("auth.json"))
             .map_err(|_| AppError::NativeRestoreBlocked("native_authentication_restore_failed"))?;
         search
             .map_err(|_| AppError::NativeRestoreBlocked("search_configuration_restore_failed"))?;

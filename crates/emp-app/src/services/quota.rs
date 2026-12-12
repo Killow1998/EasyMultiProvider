@@ -1,4 +1,3 @@
-//! Account-scoped quota refresh, reset and history operations.
 pub(crate) mod commands;
 #[cfg(all(test, unix))]
 mod locks_tests;
@@ -7,14 +6,13 @@ mod sampler;
 pub(crate) use sampler::{run as run_sampler, sample_quotas_once};
 
 use crate::app::ServerState;
-use crate::services::accounts::CredentialOperation;
+use crate::services::accounts::AccountCredentials;
 use crate::services::accounts::account_allows_refresh;
-use crate::services::accounts::account_public_snapshot;
 use crate::services::accounts::native_account_snapshot;
 use crate::services::accounts::native_auth_document;
+use crate::services::accounts::project_public_accounts;
 use crate::services::accounts::{
-    notify_quota_update, quota_owner_key, quota_refresh_cancellation, quota_refresh_lock,
-    quota_refresh_locks,
+    notify_quota_update, quota_owner_key, quota_refresh_cancellation, quota_refresh_locks,
 };
 use crate::util::system_now;
 use emp_codex::quota::QuotaControl;
@@ -26,18 +24,230 @@ use emp_codex::quota::run_quota_query;
 use emp_codex::quota::run_quota_query_persisting;
 use emp_codex::quota::run_quota_reset;
 use emp_codex::quota::run_quota_reset_persisting;
-use emp_codex::quota_history::QuotaHistoryError;
+use emp_codex::quota_history::{QuotaHistoryError, QuotaHistoryStore};
+use emp_state::ConfigurationSnapshot;
 use emp_state::same_account_auth;
 use serde_json::Value;
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+
+pub(crate) struct QuotaState {
+    native: Mutex<Option<Value>>,
+    history: QuotaHistoryStore,
+    sampler_wait: Mutex<()>,
+    sampler_condition: Condvar,
+}
+
+impl QuotaState {
+    pub(crate) fn new(state_root: &Path) -> Self {
+        Self {
+            native: Mutex::new(None),
+            history: QuotaHistoryStore::new(state_root.join("quota_history.sqlite3")),
+            sampler_wait: Mutex::new(()),
+            sampler_condition: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn with_native_quota<T>(&self, read: impl FnOnce(&Value) -> T) -> Option<T> {
+        self.native.lock().ok()?.as_ref().map(read)
+    }
+
+    pub(crate) fn set_native_quota(&self, quota: Option<Value>) -> Result<(), QuotaError> {
+        let mut current = self
+            .native
+            .lock()
+            .map_err(|_| QuotaError::new("Codex account quota check failed", "quota_error"))?;
+        *current = quota;
+        Ok(())
+    }
+
+    pub(crate) fn record_snapshot(
+        &self,
+        owner: &str,
+        quota: &Value,
+        observed_at: i64,
+    ) -> Result<usize, QuotaHistoryError> {
+        self.history.append_snapshot(owner, quota, observed_at)
+    }
+
+    pub(crate) fn history_for_period(
+        &self,
+        owner: &str,
+        start: i64,
+        end: i64,
+    ) -> Result<Value, QuotaHistoryError> {
+        self.history.query_period(owner, start, end)
+    }
+
+    pub(crate) fn history_for_range(
+        &self,
+        owner: &str,
+        range_name: &str,
+        now: i64,
+    ) -> Result<Value, QuotaHistoryError> {
+        self.history.query(owner, range_name, now)
+    }
+}
 
 fn quota_control(state: &ServerState) -> QuotaControl<'_> {
     QuotaControl {
         timeout: Duration::from_secs(45),
-        cancelled: Some(&state.shutdown),
+        deadline: None,
+        cancelled: Some(&state.lifecycle.shutdown),
         account_cancelled: None,
+        start_cancelled: None,
+    }
+}
+
+mod refresh_window {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct RefreshWindow<'a>(QuotaControl<'a>);
+
+    impl<'a> RefreshWindow<'a> {
+        pub(super) fn new(mut control: QuotaControl<'a>) -> Self {
+            control
+                .deadline
+                .get_or_insert_with(|| Instant::now() + control.timeout);
+            Self(control)
+        }
+
+        pub(super) fn with_account_cancelled<'b>(
+            self,
+            cancelled: &'b AtomicBool,
+        ) -> RefreshWindow<'b>
+        where
+            'a: 'b,
+        {
+            RefreshWindow(QuotaControl {
+                account_cancelled: Some(cancelled),
+                ..self.0
+            })
+        }
+
+        /// The control for the refresh's next step; fails once the refresh is no longer wanted
+        /// or its deadline has passed, before any credential read or helper lookup.
+        pub(super) fn next_query(&self) -> Result<QuotaControl<'a>, QuotaError> {
+            self.0.check_start().map(|()| self.0)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn refresh_steps_keep_the_original_deadline_and_stop_once_unwanted() {
+            let budget = emp_test_support::test_timeout(Duration::from_secs(10)).duration();
+            let deadline = Instant::now() + budget;
+            let (wanted, account) = (AtomicBool::new(false), AtomicBool::new(false));
+            let window = RefreshWindow::new(QuotaControl {
+                deadline: Some(deadline),
+                start_cancelled: Some(&wanted),
+                ..QuotaControl::from(Duration::from_secs(1))
+            })
+            .with_account_cancelled(&account);
+            assert_eq!(window.next_query().unwrap().deadline, Some(deadline));
+            account.store(true, std::sync::atomic::Ordering::Release);
+            assert_eq!(window.next_query().err().unwrap().code(), "quota_cancelled");
+            account.store(false, std::sync::atomic::Ordering::Release);
+            wanted.store(true, std::sync::atomic::Ordering::Release);
+            assert_eq!(window.next_query().err().unwrap().code(), "quota_cancelled");
+            let expired = RefreshWindow::new(QuotaControl {
+                deadline: Some(Instant::now()),
+                ..QuotaControl::from(Duration::from_secs(1))
+            });
+            assert_eq!(expired.next_query().err().unwrap().code(), "quota_timeout");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_query_does_not_spawn_once_cancelled_or_past_its_deadline() {
+            use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::Ordering};
+
+            let root = emp_test_support::fixture_dir().unwrap();
+            let helper = root.path().join("codex");
+            fs::write(&helper, "#!/bin/sh\nprintf started > \"$0.started\"\n").unwrap();
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+            let auth =
+                serde_json::json!({"tokens":{"access_token":"fixture","account_id":"fixture"}});
+            let (wanted, account) = (AtomicBool::new(false), AtomicBool::new(false));
+            let window = RefreshWindow::new(QuotaControl {
+                start_cancelled: Some(&wanted),
+                ..QuotaControl::from(Duration::from_secs(10))
+            })
+            .with_account_cancelled(&account);
+            let run = |control| {
+                run_quota_query(&auth, helper.to_str().unwrap(), control, true)
+                    .err()
+                    .unwrap()
+                    .code()
+                    .to_owned()
+            };
+            let control = window.next_query().unwrap();
+            wanted.store(true, Ordering::Release);
+            let start_cancelled = run(control);
+            wanted.store(false, Ordering::Release);
+            account.store(true, Ordering::Release);
+            let account_cancelled = run(control);
+            account.store(false, Ordering::Release);
+            let expired = run(QuotaControl {
+                deadline: Some(Instant::now()),
+                ..control
+            });
+            assert_eq!(
+                [start_cancelled, account_cancelled, expired],
+                ["quota_cancelled", "quota_cancelled", "quota_timeout"]
+            );
+            assert!(!helper.with_extension("started").exists());
+        }
+    }
+}
+use refresh_window::RefreshWindow;
+
+enum QuotaSnapshot {
+    Public(Value, ConfigurationSnapshot),
+    Configuration(ConfigurationSnapshot),
+}
+
+impl QuotaSnapshot {
+    fn imported(state: &ServerState, account: &str) -> Result<Self, QuotaError> {
+        let snapshot = state
+            .backend
+            .configuration
+            .versioned()
+            .map_err(|()| QuotaError::new("Codex account quota check failed", "quota_error"))?;
+        crate::modules::legacy_policy(state).quota_snapshot(
+            || Ok(Self::Configuration(snapshot.clone())),
+            || {
+                let (account, snapshot) =
+                    Self::Configuration(snapshot.clone()).public(state, account)?;
+                Ok(Self::Public(account, snapshot))
+            },
+        )
+    }
+
+    fn public(
+        self,
+        state: &ServerState,
+        id: &str,
+    ) -> Result<(Value, ConfigurationSnapshot), QuotaError> {
+        match self {
+            Self::Public(account, snapshot) => Ok((account, snapshot)),
+            Self::Configuration(snapshot) => {
+                project_public_accounts(state, &mut (*snapshot.config).clone())
+                    .into_iter()
+                    .find(|account| account["id"] == id)
+                    .map(|account| (account, snapshot))
+                    .ok_or_else(|| {
+                        QuotaError::new("account changed during quota refresh", "quota_error")
+                    })
+            }
+        }
     }
 }
 
@@ -47,7 +257,7 @@ fn save_account_quota_state(
     auth_file: &str,
     status: &str,
     quota: Option<&Value>,
-) -> Result<Value, QuotaError> {
+) -> Result<QuotaSnapshot, QuotaError> {
     let mut config = state
         .backend
         .configuration
@@ -69,13 +279,11 @@ fn save_account_quota_state(
             "quota_error",
         ));
     };
-    // The sampler runs every 44 s; leave config.json alone when nothing changed.
     let unchanged = account.get("credential_status").and_then(Value::as_str) == Some(status)
         && quota.is_none_or(|quota| account.get("quota") == Some(quota));
     if unchanged {
         drop(config);
-        return account_public_snapshot(state, account_id)
-            .ok_or_else(|| QuotaError::new("account changed during quota refresh", "quota_error"));
+        return QuotaSnapshot::imported(state, account_id);
     }
     account["credential_status"] = Value::String(status.to_owned());
     if let Some(quota) = quota {
@@ -85,206 +293,11 @@ fn save_account_quota_state(
         .commit(&updated)
         .map_err(|_| QuotaError::new("Codex account quota check failed", "quota_error"))?;
     drop(config);
-    account_public_snapshot(state, account_id)
-        .ok_or_else(|| QuotaError::new("account changed during quota refresh", "quota_error"))
+    QuotaSnapshot::imported(state, account_id)
 }
 
-/// Durable-save attempts for credentials Codex rotated during a quota check.
-const PERSIST_ROTATION_ATTEMPTS: u32 = 3;
-
-/// Test-only fault injection: rotated-credential saves to these auth files
-/// fail. A set, so tests running in parallel do not clear each other's paths.
-#[cfg(test)]
-pub(crate) static FAIL_ROTATION_SAVES_TO: std::sync::Mutex<std::collections::BTreeSet<String>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-fn save_rotated_credential(
-    vault: &emp_state::VaultStore,
-    auth_path: &Path,
-    auth: &Value,
-) -> Result<(), ()> {
-    #[cfg(test)]
-    if FAIL_ROTATION_SAVES_TO.lock().is_ok_and(|failing| {
-        auth_path
-            .to_str()
-            .is_some_and(|path| failing.contains(path))
-    }) {
-        return Err(());
-    }
-    vault.write_encrypted_json(auth_path, auth).map_err(|_| ())
-}
-
-/// The stored credentials of one imported account, as quota refresh and
-/// reset both read and rotate them.
-struct AccountCredentials<'a> {
-    state: &'a ServerState,
-    auth_file: String,
-    /// Keeps shutdown from its final save until a rotation here is saved or
-    /// pending; `None` for the saves themselves.
-    _operation: Option<CredentialOperation<'a>>,
-}
-
-impl<'a> AccountCredentials<'a> {
-    fn for_account(state: &'a ServerState, account_id: &str) -> Result<Self, QuotaError> {
-        let operation = state
-            .backend
-            .accounts
-            .credential_operations
-            .enter()
-            .ok_or_else(|| QuotaError::new("EMP is shutting down", "quota_error"))?;
-        let target = state
-            .backend
-            .configuration
-            .read()
-            .ok()
-            .and_then(|config| {
-                config
-                    .get("accounts")?
-                    .as_array()?
-                    .iter()
-                    .find(|account| account.get("id").and_then(Value::as_str) == Some(account_id))
-                    .cloned()
-            })
-            .ok_or_else(|| {
-                QuotaError::new(format!("unknown account: {account_id}"), "quota_error")
-            })?;
-        let auth_file = target
-            .get("auth_file")
-            .and_then(Value::as_str)
-            .filter(|path| !path.is_empty())
-            .ok_or_else(|| {
-                QuotaError::new("account credentials are not configured", "quota_error")
-            })?
-            .to_owned();
-        Ok(Self {
-            state,
-            auth_file,
-            _operation: Some(operation),
-        })
-    }
-
-    fn auth_path(&self) -> &Path {
-        Path::new(&self.auth_file)
-    }
-
-    fn vault(&self) -> &emp_state::VaultStore {
-        &self.state.backend.configuration.vault
-    }
-
-    fn pending(&self) -> &Mutex<std::collections::BTreeMap<String, Value>> {
-        &self.state.backend.accounts.pending_rotations
-    }
-
-    /// Current credential: a rotated credential whose save failed supersedes
-    /// the stored copy, whose refresh token Codex may already have
-    /// invalidated upstream.
-    fn read(&self) -> Result<Value, QuotaError> {
-        let rotated = self
-            .pending()
-            .lock()
-            .ok()
-            .and_then(|pending| pending.get(&self.auth_file).cloned());
-        if let Some(rotated) = rotated {
-            if save_rotated_credential(self.vault(), self.auth_path(), &rotated).is_ok()
-                && let Ok(mut pending) = self.pending().lock()
-            {
-                pending.remove(&self.auth_file);
-            }
-            return Ok(rotated);
-        }
-        self.vault()
-            .read_encrypted_json(self.auth_path())
-            .map_err(|_| QuotaError::new("stored encrypted auth.json is invalid", "quota_error"))
-    }
-
-    /// Durably save a credential Codex rotated. On failure the credential is
-    /// kept in memory: the next check uses it, and the quota sampler and
-    /// shutdown retry the save ([`flush_pending_rotations`]).
-    fn persist(&self, refreshed: &Value) -> Result<(), ()> {
-        for attempt in 0..PERSIST_ROTATION_ATTEMPTS {
-            if save_rotated_credential(self.vault(), self.auth_path(), refreshed).is_ok() {
-                if let Ok(mut pending) = self.pending().lock() {
-                    pending.remove(&self.auth_file);
-                }
-                return Ok(());
-            }
-            if attempt + 1 < PERSIST_ROTATION_ATTEMPTS {
-                std::thread::sleep(Duration::from_millis(100 << attempt));
-            }
-        }
-        if let Ok(mut pending) = self.pending().lock() {
-            pending.insert(self.auth_file.clone(), refreshed.clone());
-        }
-        Err(())
-    }
-}
-
-/// Retry the durable save of every rotated credential still held in memory.
-/// Each save runs under its account's refresh lock, so it cannot overwrite a
-/// newer rotation a concurrent check persisted. Credentials of accounts that
-/// are gone are dropped. Returns the number still unsaved.
-pub(crate) fn flush_pending_rotations(state: &ServerState) -> usize {
-    let pending_files = state
-        .backend
-        .accounts
-        .pending_rotations
-        .lock()
-        .map(|pending| pending.keys().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    if pending_files.is_empty() {
-        return 0;
-    }
-    let owners = state
-        .backend
-        .configuration
-        .read()
-        .ok()
-        .and_then(|config| config.get("accounts").and_then(Value::as_array).cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|account| {
-            Some((
-                account.get("auth_file")?.as_str()?.to_owned(),
-                account.get("id")?.as_str()?.to_owned(),
-            ))
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let mut unsaved = 0;
-    for auth_file in pending_files {
-        let Some(account_id) = owners.get(&auth_file) else {
-            crate::services::accounts::forget_pending_rotation(state, Path::new(&auth_file));
-            continue;
-        };
-        let Some(lock) = quota_refresh_lock(state, account_id) else {
-            unsaved += 1;
-            continue;
-        };
-        let Ok(_guard) = lock.lock() else {
-            unsaved += 1;
-            continue;
-        };
-        let credentials = AccountCredentials {
-            state,
-            auth_file,
-            _operation: None,
-        };
-        let rotated = credentials
-            .pending()
-            .lock()
-            .ok()
-            .and_then(|pending| pending.get(&credentials.auth_file).cloned());
-        if let Some(rotated) = rotated
-            && credentials.persist(&rotated).is_err()
-        {
-            unsaved += 1;
-        }
-    }
-    unsaved
-}
-
-/// Adopt an imported account's legacy ID-keyed rows into its credential identity.
-/// Those rows used that entry's credentials; success includes no rows to move.
-/// Never adopt `@native`: the current login cannot identify historical logins.
+/// Adopt an imported account's legacy rows into its credential identity; no rows is also success.
+/// Excludes `@native`, whose current login cannot identify historical logins.
 pub(crate) fn adopt_legacy_quota_history(state: &ServerState, account_id: &str) -> bool {
     if account_id == "@native" {
         return false;
@@ -300,16 +313,15 @@ fn adopt_owned_legacy_quota_history(
     owner.is_ok_and(|owner| {
         state
             .backend
-            .accounts
-            .quota_history
+            .quota
+            .history
             .adopt_legacy_key(account_id, &owner)
             .is_ok()
     })
 }
 
-/// Adopt or delete legacy rows before freeing/reassigning an account ID, so its
-/// next owner cannot inherit them. Run with final validation and commit under
-/// the configuration lock; on error, the caller must not reassign the ID.
+/// Adopt or delete legacy rows under the configuration lock before freeing or reassigning an account ID.
+/// Final validation and commit must hold that lock; on error, the caller must not reassign the ID.
 pub(crate) fn settle_legacy_quota_history(
     state: &ServerState,
     config: &Value,
@@ -324,16 +336,11 @@ pub(crate) fn settle_legacy_quota_history(
     {
         return Ok(());
     }
-    state
-        .backend
-        .accounts
-        .quota_history
-        .delete_account(account_id)
+    state.backend.quota.history.delete_account(account_id)
 }
 
-/// Run [`adopt_legacy_quota_history`] for every imported account. Accounts
-/// whose identity cannot be derived yet keep their rows until they can, or
-/// until [`settle_legacy_quota_history`] runs for them.
+/// Adopt every imported account's legacy rows, retaining rows with unknown identity
+/// until attribution succeeds or [`settle_legacy_quota_history`] runs.
 pub(crate) fn migrate_legacy_quota_history(state: &ServerState) {
     let accounts = state
         .backend
@@ -353,9 +360,8 @@ fn record_quota_snapshot(state: &ServerState, account_id: &str, quota: &Value) {
     let result = quota_owner_key(state, account_id).ok().and_then(|owner| {
         state
             .backend
-            .accounts
-            .quota_history
-            .append_snapshot(&owner, quota, system_now().trunc() as i64)
+            .quota
+            .record_snapshot(&owner, quota, system_now().trunc() as i64)
             .ok()
     });
     if result.is_none() {
@@ -364,38 +370,27 @@ fn record_quota_snapshot(state: &ServerState, account_id: &str, quota: &Value) {
     }
 }
 
-fn refresh_imported_account(state: &ServerState, account_id: &str) -> Result<Value, QuotaError> {
-    let shared = state.backend.team.shared_subscription(account_id);
-    if shared
-        && let Err(message) = state.backend.team.check_route(
-            account_id,
-            state.backend.modules.active(emp_modules::Module::Team),
-            None,
-        )
-    {
-        let error = message.public_error(state);
-        let message = error.body["error"]["message"]
-            .as_str()
-            .expect("public error message");
-        return Err(QuotaError::new(message, "quota_auth_required"));
-    }
+fn refresh_imported_account(
+    state: &ServerState,
+    account_id: &str,
+    window: RefreshWindow<'_>,
+) -> Result<QuotaSnapshot, QuotaError> {
+    crate::modules::legacy_policy(state)
+        .refresh_access(account_id)
+        .map_err(quota_auth_required)?;
     let cancellation = quota_refresh_cancellation(state, account_id)
         .ok_or_else(|| QuotaError::new("Codex account quota check failed", "quota_error"))?;
-    let control = QuotaControl {
-        account_cancelled: Some(&cancellation),
-        ..quota_control(state)
-    };
-    if cancellation.load(std::sync::atomic::Ordering::Acquire) {
-        return Err(QuotaError::new(
-            "Quota check was cancelled",
-            "quota_cancelled",
-        ));
-    }
+    let window = window.with_account_cancelled(&cancellation);
+    window.next_query()?;
     let credentials = AccountCredentials::for_account(state, account_id)?;
-    let auth_file = credentials.auth_file.clone();
+    let auth_file = credentials.auth_file();
     let allow_refresh = account_allows_refresh(state, account_id);
-    let read_auth = || credentials.read();
+    let read_auth = || {
+        window.next_query()?;
+        credentials.read()
+    };
     let query = |auth: &Value, refresh: bool| {
+        let control = window.next_query()?;
         let binary = crate::services::runtime::helper_binary(state)?;
         if !allow_refresh {
             return run_quota_query(&access_token_snapshot(auth), &binary, control, false)
@@ -406,25 +401,24 @@ fn refresh_imported_account(state: &ServerState, account_id: &str) -> Result<Val
         })
     };
     let auth = read_auth()?;
-    if native_auth_document(&state.backend.accounts.native_auth_path)
+    window.next_query()?;
+    if native_auth_document(&state.backend.codex.auth_path)
         .is_some_and(|native| same_account_auth(&auth, &native))
     {
+        let control = window.next_query()?;
         return match read_native_login_quota(
-            &state.backend.accounts.native_auth_path,
+            &state.backend.codex.auth_path,
             &crate::services::runtime::helper_binary(state)?,
             control,
         ) {
             Ok(quota) => {
-                if let Ok(mut native) = state.backend.accounts.native_quota.lock() {
-                    *native = Some(quota.clone());
-                }
-                save_account_quota_state(state, account_id, &auth_file, "valid", Some(&quota))
+                let _ = state.backend.quota.set_native_quota(Some(quota.clone()));
+                save_account_quota_state(state, account_id, auth_file, "valid", Some(&quota))
                     .inspect(|_| record_quota_snapshot(state, account_id, &quota))
             }
             Err(error) => {
                 if error.code() == "quota_auth_required" {
-                    let _ =
-                        save_account_quota_state(state, account_id, &auth_file, "invalid", None);
+                    let _ = save_account_quota_state(state, account_id, auth_file, "invalid", None);
                 }
                 Err(error)
             }
@@ -433,7 +427,7 @@ fn refresh_imported_account(state: &ServerState, account_id: &str) -> Result<Val
     let quota = match query(&auth, false) {
         Ok(quota) => quota,
         Err(error) if !allow_refresh && error.code() == "quota_auth_required" => {
-            let _ = save_account_quota_state(state, account_id, &auth_file, "invalid", None);
+            let _ = save_account_quota_state(state, account_id, auth_file, "invalid", None);
             return Err(error);
         }
         Err(error)
@@ -441,14 +435,14 @@ fn refresh_imported_account(state: &ServerState, account_id: &str) -> Result<Val
                 && (error.code() == "quota_auth_required"
                     || error.should_retry_imported_refresh()) =>
         {
+            state.lifecycle.test_hooks.quota_retry();
             let refreshed = read_auth()?;
             match query(&refreshed, true) {
                 Ok(quota) => quota,
                 Err(error) => {
                     if error.code() == "quota_auth_required" {
-                        let _ = save_account_quota_state(
-                            state, account_id, &auth_file, "invalid", None,
-                        );
+                        let _ =
+                            save_account_quota_state(state, account_id, auth_file, "invalid", None);
                     }
                     return Err(error);
                 }
@@ -456,91 +450,110 @@ fn refresh_imported_account(state: &ServerState, account_id: &str) -> Result<Val
         }
         Err(error) => return Err(error),
     };
-    save_account_quota_state(state, account_id, &auth_file, "valid", Some(&quota))
+    save_account_quota_state(state, account_id, auth_file, "valid", Some(&quota))
         .inspect(|_| record_quota_snapshot(state, account_id, &quota))
 }
 
-fn replacement_account(state: &ServerState, account_id: &str) -> Option<String> {
-    if account_id == "@native" {
-        return None;
-    }
-    let config = state.backend.configuration.read().ok()?;
-    let accounts = config["accounts"].as_array()?;
-    let account = accounts
-        .iter()
-        .find(|account| account["id"] == account_id)?;
-    state
-        .backend
-        .team
-        .replacement_subscription(state, accounts, account)?["id"]
-        .as_str()
-        .map(str::to_owned)
+fn quota_auth_required(error: emp_router::native_http::NativeHttpError) -> QuotaError {
+    QuotaError::new(
+        error.body["error"]["message"]
+            .as_str()
+            .expect("public error message"),
+        "quota_auth_required",
+    )
 }
 
 fn with_refresh_target<T>(
     state: &ServerState,
     account_id: &str,
-    refresh: impl FnOnce(Option<&str>) -> T,
+    refresh: impl FnOnce(Option<&str>, Result<(), QuotaError>) -> T,
 ) -> Option<T> {
+    let team = crate::modules::legacy_policy(state);
+    let mut refresh = Some(refresh);
     loop {
-        let replacement = replacement_account(state, account_id);
-        let locks = quota_refresh_locks(
-            state,
-            std::iter::once(account_id).chain(replacement.as_deref()),
-        )?;
-        let _guards = locks
-            .iter()
-            .map(|lock| lock.lock().ok())
-            .collect::<Option<Vec<_>>>()?;
-        if replacement_account(state, account_id) == replacement {
-            return Some(refresh(replacement.as_deref()));
+        let target = team.refresh_target(account_id)?;
+        state.lifecycle.test_hooks.quota_target_checked();
+        if let Some(result) = with_refresh_target_locks(state, account_id, target, |target| {
+            target.unchanged(state, account_id).then(|| {
+                refresh.take().expect("refresh target checked")(
+                    target.replacement.as_deref(),
+                    target.authorized.map_err(quota_auth_required),
+                )
+            })
+        })
+        .ok()?
+        {
+            return Some(result);
         }
     }
+}
+
+fn with_refresh_target_locks<T>(
+    state: &ServerState,
+    account_id: &str,
+    target: crate::modules::RefreshTarget,
+    refresh: impl FnOnce(crate::modules::RefreshTarget) -> T,
+) -> Result<T, ()> {
+    let locks = quota_refresh_locks(
+        state,
+        std::iter::once(account_id).chain(target.replacement.as_deref()),
+    )
+    .ok_or(())?;
+    let _guards = locks
+        .iter()
+        .map(|lock| lock.lock().ok())
+        .collect::<Option<Vec<_>>>()
+        .ok_or(())?;
+    Ok(refresh(target))
 }
 
 fn refresh_locked_account_inner(
     state: &ServerState,
     account_id: &str,
     replacement: Option<&str>,
-) -> Result<Value, QuotaError> {
+    control: QuotaControl<'_>,
+) -> Result<QuotaSnapshot, QuotaError> {
     if let Some(source) = replacement {
-        refresh_locked_account(state, source, None)?;
-        return account_public_snapshot(state, account_id)
-            .ok_or_else(|| QuotaError::new("account changed during quota refresh", "quota_error"));
+        refresh_locked_account_with(state, source, None, control)?;
+        return QuotaSnapshot::imported(state, account_id);
     }
     if account_id != "@native" {
-        return refresh_imported_account(state, account_id);
+        return refresh_imported_account(state, account_id, RefreshWindow::new(control));
     }
     let quota = read_native_login_quota(
-        &state.backend.accounts.native_auth_path,
+        &state.backend.codex.auth_path,
         &crate::services::runtime::helper_binary(state)?,
-        quota_control(state),
+        control,
     )?;
-    if let Ok(mut current) = state.backend.accounts.native_quota.lock() {
-        *current = Some(quota.clone());
-    } else {
-        return Err(QuotaError::new(
-            "Codex account quota check failed",
-            "quota_error",
-        ));
-    }
+    state.backend.quota.set_native_quota(Some(quota.clone()))?;
     let config = state
         .backend
         .configuration
-        .read()
-        .map_err(|_| QuotaError::new("Codex account quota check failed", "quota_error"))?
-        .clone();
+        .versioned()
+        .map_err(|_| QuotaError::new("Codex account quota check failed", "quota_error"))?;
     record_quota_snapshot(state, account_id, &quota);
-    Ok(native_account_snapshot(state, &config))
+    Ok(QuotaSnapshot::Public(
+        native_account_snapshot(state, &config.config),
+        config,
+    ))
 }
 
 fn refresh_locked_account(
     state: &ServerState,
     account_id: &str,
     replacement: Option<&str>,
-) -> Result<Value, QuotaError> {
+) -> Result<QuotaSnapshot, QuotaError> {
+    refresh_locked_account_with(state, account_id, replacement, quota_control(state))
+}
+
+fn refresh_locked_account_with(
+    state: &ServerState,
+    account_id: &str,
+    replacement: Option<&str>,
+    control: QuotaControl<'_>,
+) -> Result<QuotaSnapshot, QuotaError> {
     let started = std::time::Instant::now();
-    let result = refresh_locked_account_inner(state, account_id, replacement);
+    let result = refresh_locked_account_inner(state, account_id, replacement, control);
     let journal = &state.backend.diagnostics.journal;
     journal.event(
         if result.is_ok() { "info" } else { "warning" },
@@ -557,9 +570,9 @@ fn refresh_locked_account(
         let saved = quota_owner_key(state, account_id).ok().and_then(|owner| {
             state
                 .backend
-                .accounts
-                .quota_history
-                .append_failure(&owner, error, system_now().trunc() as i64)
+                .quota
+                .history
+                .append_failure(&owner, &error.diagnostics(), system_now().trunc() as i64)
                 .ok()
         });
         if saved.is_none() {
@@ -586,10 +599,10 @@ pub(crate) fn quota_history_response(
     now: i64,
 ) -> Result<Value, QuotaHistoryResponseError> {
     let owner = quota_owner_key(state, account_id).map_err(QuotaHistoryResponseError::Account)?;
-    let history = &state.backend.accounts.quota_history;
+    let quota = &state.backend.quota;
     let mut result = match period {
-        Some((start, end)) => history.query_period(&owner, start, end),
-        None => history.query(&owner, range_name, now),
+        Some((start, end)) => quota.history_for_period(&owner, start, end),
+        None => quota.history_for_range(&owner, range_name, now),
     }
     .map_err(QuotaHistoryResponseError::History)?;
     result["account_id"] = Value::String(account_id.to_owned());
@@ -609,7 +622,7 @@ pub(crate) fn consume_quota_reset_for_account(
 ) -> Result<String, QuotaError> {
     if account_id == "@native" {
         return consume_native_quota_reset(
-            &state.backend.accounts.native_auth_path,
+            &state.backend.codex.auth_path,
             &crate::services::runtime::helper_binary(state)?,
             Duration::from_secs(45),
             idempotency_key,
@@ -620,11 +633,11 @@ pub(crate) fn consume_quota_reset_for_account(
     let allow_refresh = account_allows_refresh(state, account_id);
     let read_auth = || credentials.read();
     let auth = read_auth()?;
-    if native_auth_document(&state.backend.accounts.native_auth_path)
+    if native_auth_document(&state.backend.codex.auth_path)
         .is_some_and(|native| same_account_auth(&auth, &native))
     {
         return consume_native_quota_reset(
-            &state.backend.accounts.native_auth_path,
+            &state.backend.codex.auth_path,
             &crate::services::runtime::helper_binary(state)?,
             Duration::from_secs(45),
             idempotency_key,
@@ -635,7 +648,7 @@ pub(crate) fn consume_quota_reset_for_account(
                 let _ = save_account_quota_state(
                     state,
                     account_id,
-                    &credentials.auth_file,
+                    credentials.auth_file(),
                     "invalid",
                     None,
                 );
@@ -677,7 +690,7 @@ pub(crate) fn consume_quota_reset_for_account(
             .is_err_and(|error| error.code() == "quota_auth_required")
     {
         let _ =
-            save_account_quota_state(state, account_id, &credentials.auth_file, "invalid", None);
+            save_account_quota_state(state, account_id, credentials.auth_file(), "invalid", None);
     }
     result
 }
@@ -686,10 +699,104 @@ pub(crate) fn refresh_account_serialized(
     state: &ServerState,
     account_id: &str,
 ) -> Result<Value, QuotaError> {
-    with_refresh_target(state, account_id, |replacement| {
+    with_refresh_target(state, account_id, |replacement, authorized| {
+        authorized?;
         refresh_locked_account(state, account_id, replacement)
     })
-    .ok_or_else(|| QuotaError::new("Codex account quota check failed", "quota_error"))?
+    .ok_or_else(|| QuotaError::new("Codex account quota check failed", "quota_error"))??
+    .public(state, account_id)
+    .map(|(account, _)| account)
+}
+
+#[derive(Clone, Default)]
+pub(super) struct RetryRefresh(Arc<RetryRefreshState>);
+
+#[derive(Default)]
+struct RetryRefreshState {
+    cancelled: std::sync::atomic::AtomicBool,
+    completion: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+impl RetryRefresh {
+    fn begin(&self) -> Option<oneshot::Sender<()>> {
+        let mut completion = self.0.completion.lock().unwrap();
+        if self.0.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let (finished, receiver) = oneshot::channel();
+        *completion = Some(receiver);
+        Some(finished)
+    }
+
+    pub(super) fn cancel(&self) -> Option<oneshot::Receiver<()>> {
+        let mut completion = self.0.completion.lock().unwrap();
+        self.0
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        completion.take()
+    }
+}
+
+pub(super) async fn refresh_for_retry(
+    state: &ServerState,
+    account_id: &str,
+    mut context: crate::modules::AccessContext<'_, '_>,
+    deadline: std::time::Instant,
+    refresh: &RetryRefresh,
+) -> Result<(), emp_router::native_http::NativeHttpError> {
+    use emp_router::native_http::NativeHttpError;
+
+    let state = state.shared().expect("request has a live host");
+    let unavailable = || NativeHttpError::router(503, "Codex account quota check failed");
+    let hooks = context.captured_hooks(&state);
+    let generation = hooks.projection_generation();
+    let generation_changed = move |state: &ServerState| {
+        crate::modules::legacy_policy(state).projection_generation() != generation
+    };
+    loop {
+        if generation_changed(&state) {
+            return Err(unavailable());
+        }
+        let team = crate::modules::legacy_policy(&state);
+        let target = team
+            .refresh_target_until(account_id, context.reborrow().with_hooks(&hooks))
+            .await?;
+        state.lifecycle.test_hooks.quota_target_checked();
+        let state = Arc::clone(&state);
+        let refresh = refresh.clone();
+        let account_id = account_id.to_owned();
+        let refreshed = tokio::task::spawn_blocking(move || {
+            with_refresh_target_locks(&state, &account_id, target, |target| {
+                if generation_changed(&state) {
+                    return Err(unavailable());
+                }
+                if !target.unchanged(&state, &account_id) {
+                    return Ok(None);
+                }
+                target.authorized?;
+                let deadline = deadline.min(Instant::now() + Duration::from_secs(45));
+                let _finished = refresh.begin().ok_or_else(unavailable)?;
+                refresh_locked_account_with(
+                    &state,
+                    &account_id,
+                    target.replacement.as_deref(),
+                    QuotaControl {
+                        deadline: Some(deadline),
+                        start_cancelled: Some(&refresh.0.cancelled),
+                        ..quota_control(&state)
+                    },
+                )
+                .map(Some)
+                .map_err(|error| NativeHttpError::router(503, error.to_string()))
+            })
+            .map_err(|()| unavailable())?
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        if refreshed.is_some() {
+            return Ok(());
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

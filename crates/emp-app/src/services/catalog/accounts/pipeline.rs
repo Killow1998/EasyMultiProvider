@@ -1,0 +1,382 @@
+use crate::services::accounts::{duplicate_accounts, native_subscription_headers};
+use crate::{app::ServerState, modules::ProjectedAccounts};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+
+pub(super) struct RefreshSource {
+    pub(super) id: String,
+    pub(super) path: PathBuf,
+    pub(super) base: String,
+    pub(super) headers: BTreeMap<String, String>,
+    pub(super) owner: String,
+    credential_fingerprint: String,
+    pub(super) client_version: String,
+    pub(super) generation: u64,
+    pub(super) native: bool,
+    pub(super) worker_eligible: bool,
+}
+
+impl RefreshSource {
+    pub(super) fn native(
+        state: &ServerState,
+        config: &Value,
+        base: &str,
+        client_version: String,
+    ) -> Option<Self> {
+        let headers = native_subscription_headers(&state.backend.codex.auth_path)?;
+        let owner = emp_codex::native_catalog_owner(&headers);
+        let credential_fingerprint = credential_fingerprint(&headers);
+        let path = emp_codex::native_catalog_path(config.as_object()?);
+        Some(Self {
+            id: "@native".to_owned(),
+            path,
+            base: base.to_owned(),
+            headers,
+            owner,
+            credential_fingerprint,
+            client_version,
+            generation: 0,
+            native: true,
+            worker_eligible: false,
+        })
+    }
+
+    pub(super) fn account(
+        state: &ServerState,
+        config: &Value,
+        account: &Value,
+        base: &str,
+        client_version: String,
+        generation: u64,
+        worker_eligible: bool,
+    ) -> Option<Self> {
+        let id = account.get("id")?.as_str()?;
+        let path = managed_account_catalog_path(state, config, account)?;
+        let headers = catalog_headers(state, config, account)?;
+        let owner = emp_codex::native_catalog_owner(&headers);
+        let credential_fingerprint = credential_fingerprint(&headers);
+        Some(Self {
+            id: id.to_owned(),
+            path,
+            base: base.to_owned(),
+            headers,
+            owner,
+            credential_fingerprint,
+            client_version,
+            generation,
+            native: false,
+            worker_eligible,
+        })
+    }
+
+    pub(super) fn fingerprint(&self) -> String {
+        format!(
+            "{}\0{}\0{}\0{}\0{}\0{}",
+            self.base,
+            self.path.display(),
+            self.owner,
+            self.credential_fingerprint,
+            self.client_version,
+            self.native
+        )
+    }
+}
+
+fn credential_fingerprint(headers: &BTreeMap<String, String>) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"emp-catalog-credential-v1\0");
+    for (name, value) in headers {
+        digest.update(name.to_ascii_lowercase().as_bytes());
+        digest.update([0]);
+        digest.update(value.as_bytes());
+        digest.update([0]);
+    }
+    format!("sha256:{:x}", digest.finalize())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PersistError {
+    RuntimeChanged,
+    SourceChanged,
+    Internal,
+}
+
+pub(super) enum FetchAndPersistOutcome {
+    Persisted(Value),
+    UpstreamError(emp_router::RouterError),
+    PersistenceError(PersistError),
+    Stopped,
+}
+
+pub(super) fn fetch_and_persist(
+    state: &ServerState,
+    source: &RefreshSource,
+    projection: Option<&ProjectedAccounts>,
+) -> FetchAndPersistOutcome {
+    let outcome = fetch_and_persist_inner(state, source, projection);
+    let (result, status) = match &outcome {
+        FetchAndPersistOutcome::Persisted(_) => ("persisted", None),
+        FetchAndPersistOutcome::UpstreamError(error) => ("upstream_error", Some(error.status())),
+        FetchAndPersistOutcome::Stopped => ("cancelled", None),
+        FetchAndPersistOutcome::PersistenceError(PersistError::RuntimeChanged) => {
+            ("runtime_changed", None)
+        }
+        FetchAndPersistOutcome::PersistenceError(PersistError::SourceChanged) => {
+            ("source_changed", None)
+        }
+        FetchAndPersistOutcome::PersistenceError(PersistError::Internal) => {
+            ("persistence_error", None)
+        }
+    };
+    let journal = &state.backend.diagnostics.journal;
+    journal.event(
+        if matches!(result, "upstream_error" | "persistence_error") { "warning" } else { "info" },
+        "catalog_refresh",
+        &serde_json::json!({"source": journal.pseudonym(&source.id), "result": result, "http_status": status, "source_generation":source.generation}),
+    );
+    outcome
+}
+
+fn fetch_and_persist_inner(
+    state: &ServerState,
+    source: &RefreshSource,
+    projection: Option<&ProjectedAccounts>,
+) -> FetchAndPersistOutcome {
+    if projection.is_some_and(|projection| !projection.current(state)) {
+        return FetchAndPersistOutcome::PersistenceError(PersistError::SourceChanged);
+    }
+    let request = emp_router::subscription_catalog::fetch(
+        &state.backend.transport.client,
+        &source.base,
+        &source.headers,
+        &source.client_version,
+    );
+    let fetched = state.backend.transport.runtime.block_on(async move {
+        tokio::select! {
+            biased;
+            _ = state.wait_for_shutdown() => None,
+            result = request => Some(result),
+        }
+    });
+    let Some(fetched) = fetched else {
+        return FetchAndPersistOutcome::Stopped;
+    };
+    let catalog = match fetched {
+        Ok(catalog) => catalog,
+        Err(error) => return FetchAndPersistOutcome::UpstreamError(error),
+    };
+    if state.lifecycle.shutdown.load(Ordering::Acquire) {
+        return FetchAndPersistOutcome::Stopped;
+    }
+    match persist_fetched_catalog(state, source, projection, catalog) {
+        Ok(persisted) => FetchAndPersistOutcome::Persisted(persisted),
+        Err(error) => FetchAndPersistOutcome::PersistenceError(error),
+    }
+}
+
+pub(super) fn persist_fetched_catalog(
+    state: &ServerState,
+    source: &RefreshSource,
+    projection: Option<&ProjectedAccounts>,
+    mut catalog: Value,
+) -> Result<Value, PersistError> {
+    let current_version = state
+        .backend
+        .integration
+        .inventory
+        .selected_trusted_version();
+    if current_version.as_deref() != Some(source.client_version.as_str()) {
+        return Err(PersistError::RuntimeChanged);
+    }
+
+    let current = state
+        .backend
+        .configuration
+        .read()
+        .map_err(|_| PersistError::Internal)?;
+    if projection.is_some_and(|projection| !projection.unchanged(state, &current)) {
+        return Err(PersistError::SourceChanged);
+    }
+    if current.get("codex_base_url").and_then(Value::as_str) != Some(&source.base) {
+        return Err(PersistError::SourceChanged);
+    }
+    let path = if source.native {
+        let current_headers = native_subscription_headers(&state.backend.codex.auth_path);
+        let current_map = current.as_object().expect("normalized config");
+        if emp_codex::native_catalog_path(current_map) != source.path
+            || current_headers.as_ref() != Some(&source.headers)
+        {
+            return Err(PersistError::SourceChanged);
+        }
+        emp_codex::preserved_native_catalog_path(current_map)
+    } else {
+        let config = projection.map_or(&*current, |projection| &projection.effective);
+        let account = config["accounts"]
+            .as_array()
+            .expect("normalized accounts")
+            .iter()
+            .find(|account| account["id"] == source.id)
+            .ok_or(PersistError::SourceChanged)?;
+        if source.worker_eligible && account["enabled"] == false {
+            return Err(PersistError::SourceChanged);
+        }
+        let current_path = managed_account_catalog_path(state, config, account);
+        let current_headers = catalog_headers(state, config, account);
+        let current_owner = current_headers
+            .as_ref()
+            .map(emp_codex::native_catalog_owner);
+        if current_path.as_ref() != Some(&source.path)
+            || current_owner.as_deref() != Some(&source.owner)
+            || state.catalog.refresh.account_generation(&source.id) != source.generation
+        {
+            return Err(PersistError::SourceChanged);
+        }
+        if source.worker_eligible {
+            let duplicates = duplicate_accounts(
+                &current,
+                &state.backend.configuration.vault,
+                &state.backend.codex.auth_path,
+            );
+            if duplicates.contains_key(&source.id) {
+                return Err(PersistError::SourceChanged);
+            }
+        }
+        source.path.clone()
+    };
+
+    let version_after_lock = state
+        .backend
+        .integration
+        .inventory
+        .selected_trusted_version();
+    if version_after_lock.as_deref() != Some(source.client_version.as_str()) {
+        return Err(PersistError::RuntimeChanged);
+    }
+
+    let previous = if source.native {
+        emp_codex::load_native_catalog(&current)
+    } else {
+        emp_codex::read_subscription_catalog(&path).unwrap_or_else(|| json!({}))
+    };
+    let retained = retain_known_models(&mut catalog, &previous, source);
+    catalog["account_owner"] = json!(source.owner);
+    catalog["base_url"] = json!(source.base);
+    let changed = previous != catalog;
+    if changed {
+        emp_state::filesystem::write_catalog_json(&path, &catalog)
+            .map_err(|_| PersistError::Internal)?;
+        state.catalog.refresh.mark_catalog_publication_pending();
+    }
+    if source.native && emp_codex::preserve_native_catalog(&current).is_err() {
+        return Err(PersistError::Internal);
+    }
+    if retained > 0 {
+        let journal = &state.backend.diagnostics.journal;
+        journal.event(
+            "info",
+            "catalog_models_retained",
+            &json!({
+                "source": journal.pseudonym(&source.id), "model_count": retained
+            }),
+        );
+    }
+    Ok(catalog)
+}
+
+/// Retain omitted models only for the same account/backend; fresh entries, including supported_in_api=false, win.
+/// Discovery does not authorize inference.
+fn retain_known_models(catalog: &mut Value, previous: &Value, source: &RefreshSource) -> usize {
+    let matches_source = |field: &str, expected: &str| {
+        previous
+            .get(field)
+            .and_then(Value::as_str)
+            .map_or(source.native && previous.get(field).is_none(), |value| {
+                value == expected
+            })
+    };
+    if !matches_source("account_owner", &source.owner) || !matches_source("base_url", &source.base)
+    {
+        return 0;
+    }
+    let (Some(known), Some(models)) = (
+        previous.get("models").and_then(Value::as_array),
+        catalog.get_mut("models").and_then(Value::as_array_mut),
+    ) else {
+        return 0;
+    };
+    let fresh_count = models.len();
+    for model in known {
+        if let Some(slug) = model.get("slug").and_then(Value::as_str)
+            && !models.iter().any(|fresh| fresh["slug"] == slug)
+        {
+            let mut retained = model.clone();
+            retained["_emp_catalog_retained"] = json!(true);
+            models.push(retained);
+        }
+    }
+    models.len() - fresh_count
+}
+
+pub(in crate::services::catalog) fn catalog_headers(
+    state: &ServerState,
+    config: &Value,
+    account: &Value,
+) -> Option<BTreeMap<String, String>> {
+    let source = crate::modules::legacy_policy(state).catalog_account(config, account)?;
+    crate::services::accounts::subscription_auth_headers(
+        source.as_object()?,
+        &state.backend.configuration.vault,
+    )
+}
+
+pub(super) fn managed_account_catalog_path(
+    state: &ServerState,
+    config: &Value,
+    account: &Value,
+) -> Option<PathBuf> {
+    let id = account.get("id")?.as_str()?;
+    let configured_auth = account
+        .get("_emp_catalog_auth_file")
+        .unwrap_or(&account["auth_file"])
+        .as_str()?;
+    if configured_auth.is_empty() {
+        return None;
+    }
+    let expected =
+        emp_state::account_auth_path(config, id, &state.backend.configuration.config_path).ok()?;
+    let configured = emp_state::config::resolve_user_path(&PathBuf::from(configured_auth));
+    if configured != expected {
+        return None;
+    }
+    Some(expected.parent()?.join("models_cache.json"))
+}
+
+pub(super) fn publish_pending_catalog(state: &ServerState) -> Result<(), ()> {
+    let path = super::generated_catalog_path(state);
+    if !state.catalog.refresh.catalog_publication_pending() && path.is_file() {
+        return Ok(());
+    }
+    report_publication(state, super::refresh_catalog(state))
+}
+
+pub(crate) fn retry_catalog_publication(state: &ServerState) -> Result<(), ()> {
+    report_publication(
+        state,
+        super::publish_after_commit(state).and_then(|path| path.ok_or(())),
+    )
+}
+
+fn report_publication<T>(state: &ServerState, result: Result<T, ()>) -> Result<(), ()> {
+    state.backend.diagnostics.journal.event(
+        if result.is_ok() { "info" } else { "warning" },
+        "catalog_publication",
+        &serde_json::json!({"success":result.is_ok()}),
+    );
+    result.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests;

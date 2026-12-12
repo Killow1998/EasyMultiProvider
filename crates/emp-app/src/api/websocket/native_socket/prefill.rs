@@ -1,12 +1,13 @@
 //! Establish large native context using generation-free, connection-local turns.
 //! Never split an input item, break a tool pair, or replay a generated turn.
 use super::super::ObservedWebSocket;
-use super::super::duplex::{Duplex, Message};
+use super::super::socket::{ClientRequest, PendingTurns};
 use super::errors::native_stream_error_value_for_route;
+use super::{Message, next_message};
 use crate::services::observation::continuation::ContinuationReason;
-use crate::services::request_outcome::RequestOutcome;
-use emp_core::ResolvedRoute;
-use emp_transport::{ClientWebSocket, FailureClass};
+use crate::services::request_outcome::RequestGuard;
+use emp_domain::ResolvedRoute;
+use emp_transport::{AsyncClientWebSocket, FailureClass};
 use serde_json::Value;
 
 mod plan;
@@ -15,6 +16,7 @@ use plan::json_bytes;
 
 pub(super) enum PrefillError {
     Disconnected,
+    Draining,
     Transport(std::io::Error),
     Rejected(Value),
     InvalidResponse,
@@ -23,12 +25,13 @@ pub(super) enum PrefillError {
 impl Prefill<'_> {
     /// Prefix completions stay private. Only the final generated turn is
     /// projected to the client and counted as inference/usage by its owner.
-    pub(super) fn run(
+    pub(super) async fn run(
         self,
-        client: &mut ClientWebSocket,
-        duplex: &mut Duplex,
-        websocket: &mut ObservedWebSocket<'_, '_>,
-        pending_request: &mut Option<String>,
+        state: &crate::app::ServerState,
+        client: &mut AsyncClientWebSocket,
+        idle_deadline: &mut tokio::time::Instant,
+        websocket: &mut ObservedWebSocket<'_>,
+        pending_request: &mut PendingTurns,
     ) -> Result<Value, PrefillError> {
         let count = self.chunks.len();
         let mut previous = None;
@@ -49,35 +52,32 @@ impl Prefill<'_> {
             }
             client
                 .send_json(&payload)
+                .await
                 .map_err(|error| PrefillError::Transport(std::io::Error::other(error)))?;
             websocket.observation.native_prefill_sent(bytes);
             loop {
-                let message = duplex
-                    .next(client, websocket.inner, pending_request.is_none())
-                    .map_err(PrefillError::Transport)?
-                    .ok_or_else(|| {
-                        PrefillError::Transport(std::io::ErrorKind::UnexpectedEof.into())
-                    })?;
+                let message = next_message(
+                    state,
+                    client,
+                    websocket.inner,
+                    idle_deadline,
+                    pending_request,
+                )
+                .await
+                .map_err(PrefillError::Transport)?
+                .ok_or_else(|| PrefillError::Transport(std::io::ErrorKind::UnexpectedEof.into()))?;
                 let event = match message {
                     Message::Upstream(event) => event,
                     Message::DownstreamClosed => return Err(PrefillError::Disconnected),
-                    Message::Downstream(text) => {
-                        if serde_json::from_str::<Value>(&text)
-                            .ok()
-                            .is_some_and(|value| value["type"] == "response.interrupt")
-                        {
-                            client.send_text(&text).map_err(|error| {
-                                PrefillError::Transport(std::io::Error::other(error))
-                            })?;
-                        } else {
-                            *pending_request = Some(text);
-                        }
+                    Message::ServerDraining => return Err(PrefillError::Draining),
+                    Message::Interrupt(ClientRequest(text, _)) => {
+                        client.send_text(&text).await.map_err(|error| {
+                            PrefillError::Transport(std::io::Error::other(error))
+                        })?;
                         continue;
                     }
                 };
                 let kind = event["type"].as_str().unwrap_or("");
-                // A peer that generates during prefill must never cause an
-                // automatic replay, a second tool execution, or false success.
                 if kind.starts_with("response.output")
                     || kind.starts_with("response.function")
                     || event["response"]["output"]
@@ -117,11 +117,11 @@ impl Prefill<'_> {
 }
 
 impl PrefillError {
-    pub(super) fn report(
+    pub(super) async fn report(
         self,
         route: &ResolvedRoute,
-        websocket: &mut ObservedWebSocket<'_, '_>,
-        usage: &mut RequestOutcome<'_>,
+        websocket: &mut ObservedWebSocket<'_>,
+        usage: &mut RequestGuard<'_>,
     ) {
         if let Self::Transport(error) = &self {
             websocket.observation.native_continuation().transport_error = Some(error.to_string());
@@ -159,10 +159,10 @@ impl PrefillError {
         };
         if upstream_rejection {
             usage.observe_upstream(&event);
-            let _ = websocket.send_upstream_json(&event);
+            let _ = websocket.send_upstream_json(&event).await;
         } else {
             usage.observe(&event);
-            let _ = websocket.send_json(&event);
+            let _ = websocket.send_json(&event).await;
         }
     }
 }
