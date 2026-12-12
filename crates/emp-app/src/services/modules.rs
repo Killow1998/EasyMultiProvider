@@ -319,14 +319,15 @@ impl Modules {
                 install.enabled
                     && (!install.has_v3()
                         && (install.version(None).is_some() || install.previous.is_some())
-                        || self.packages.needs_v3_repair(
-                            **module,
-                            install,
-                            matches!(
-                                self.registry.running(**module).runtime,
-                                Some(Runtime::V3(_))
-                            ),
-                        )
+                        || {
+                            let running = self.registry.running(**module);
+                            let artifact = running.runtime.as_ref().and_then(Runtime::artifact);
+                            self.packages.needs_v3_repair(
+                                **module,
+                                install,
+                                running.protocol.zip(artifact),
+                            )
+                        }
                         || pending.iter().any(|id| id == module.id()))
             })
             .map(|(&module, install)| (module, install.clone()))
@@ -390,7 +391,7 @@ impl Modules {
     ) -> ModuleQuery {
         let serving_v3 = matches!(serving, Some((Protocol::V3, _)));
         let repair_api3 =
-            self.v3.is_some() && self.packages.needs_v3_repair(module, install, serving_v3);
+            self.v3.is_some() && self.packages.needs_v3_repair(module, install, serving);
         let (api2, api3) = match serving {
             Some((Protocol::V3, artifact)) => (None, Some(artifact)),
             Some((Protocol::V2, artifact)) => (

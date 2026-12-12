@@ -484,6 +484,45 @@ fn failed_migration_offers_same_version_reinstall_for_a_missing_api3_package() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn running_api3_that_lost_its_file_offers_same_version_reinstall() {
+    let workspace = Workspace::new();
+    let (_, artifact) = api3(&workspace, "valid", "3.1.0");
+    let (candidate, published) = api3(&Workspace::new(), "valid", "3.1.0");
+    assert_eq!(published["digest"], artifact["digest"]);
+    save(
+        &workspace,
+        &json!({"gateway":install(None, Some(&artifact))}),
+    );
+    let release = ModuleRelease::start(&[candidate]);
+    let (emp, _side) = launch(&workspace, &release);
+    eventually(&deadline(), "registered package serving", || {
+        let row = status(&emp, "gateway");
+        (row["active_revision"] == artifact["digest"]).then_some(())
+    });
+    let digest = artifact["digest"].as_str().unwrap();
+    fs::remove_file(
+        workspace
+            .root
+            .join(format!("state/modules/gateway-{digest}")),
+    )
+    .unwrap();
+    let row = status(&emp, "gateway");
+    assert_eq!(row["active"], true, "{row}");
+    assert_eq!(row["error"], "module_artifact_missing", "{row}");
+    let quote = offer(&emp);
+    assert_eq!(quote["current_version"], "3.1.0", "{quote}");
+    assert_eq!(quote["latest_version"], "3.1.0", "{quote}");
+    let action = json!({"id":"gateway","action":"update","revision":quote["revision"]});
+    let response = emp.post(MODS, &action);
+    assert_eq!(response.status, 200, "{}", response.text());
+    let row = status(&emp, "gateway");
+    assert_eq!(row["active_revision"], artifact["digest"], "{row}");
+    assert!(row["error"].is_null(), "{row}");
+    emp.stop();
+}
+
 fn release_record(base: &str, tag: &str, assets: &[(&str, usize, Option<&str>)]) -> Value {
     let assets: Vec<_> = assets
         .iter()

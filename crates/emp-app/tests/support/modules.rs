@@ -722,12 +722,20 @@ impl ModuleEmp {
     }
 
     pub fn active(&self, module: &BuiltModule) -> i32 {
-        let workers = self.active_processes(module);
+        self.active_reporting(module, None)
+    }
+
+    pub fn active_reporting(&self, module: &BuiltModule, error: Option<&str>) -> i32 {
+        let workers = self.active_processes_reporting(module, error);
         assert_eq!(workers.len(), 1, "expected one real {} worker", module.id);
         workers[0]
     }
 
     pub fn active_processes(&self, module: &BuiltModule) -> Vec<i32> {
+        self.active_processes_reporting(module, None)
+    }
+
+    fn active_processes_reporting(&self, module: &BuiltModule, error: Option<&str>) -> Vec<i32> {
         let row = self.status(&module.id);
         assert_eq!(row["enabled"], true, "{row}");
         assert_eq!(row["active"], true, "{row}");
@@ -735,7 +743,7 @@ impl ModuleEmp {
         assert_eq!(row["active_version"], module.version, "{row}");
         assert_eq!(row["active_revision"], module.digest, "{row}");
         assert_eq!(row["restart_required"], false, "{row}");
-        assert!(row["error"].is_null(), "{row}");
+        assert_eq!(row["error"].as_str(), error, "{row}");
         let binary = module.installed_path(&self.root);
         let snapshot =
             processes(Deadline::after(io_timeout())).expect("enumerate module processes");
