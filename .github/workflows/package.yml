@@ -6,7 +6,7 @@ on:
       release_tag:
         description: >-
           Optional Core or API3 module release tag (for example v0.15.9
-          or emp-mod-team-api3-v0.1.0)
+          or emp-mod-team-api3-v0.11.0)
         required: false
         default: ""
         type: string
