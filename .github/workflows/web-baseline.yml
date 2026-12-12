@@ -45,7 +45,7 @@ jobs:
               printf 'EMP_E2E_AERO_API3_PACKAGE=%s\n' "$asset" >> "$GITHUB_ENV"
             fi
           done
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: "22"
       - name: Install browser test dependencies
