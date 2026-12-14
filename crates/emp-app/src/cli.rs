@@ -197,6 +197,12 @@ fn serve(
             open_browser,
         ) {
             Ok(()) => return Ok(()),
+            #[cfg(target_os = "linux")]
+            Err(AppError::ServiceOwned)
+                if open_browser && desktop::reopen_healthy(selected_port) =>
+            {
+                return Ok(());
+            }
             Err(error) => error,
         };
         if !crate::startup_recovery::recoverable(&error) {

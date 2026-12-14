@@ -93,6 +93,44 @@ fn system_directory_from_root(root: Option<std::ffi::OsString>) -> std::path::Pa
     root.join("System32")
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn reopen_healthy(port: u16) -> bool {
+    use crate::http::response::HEALTH_JSON_BYTES;
+    use emp_transport::{HttpClient, HttpClientPolicy, HttpMethod, ProxyPolicy, TimeoutPolicy};
+    let url = format!("http://127.0.0.1:{port}/");
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    let check = async {
+        let client = HttpClient::new(HttpClientPolicy::new(
+            ProxyPolicy::explicit(None),
+            TimeoutPolicy::default(),
+        ))?;
+        let response = client
+            .open(
+                HttpMethod::Get,
+                &format!("{url}healthz"),
+                Default::default(),
+                None,
+                false,
+            )
+            .await?;
+        Ok::<_, emp_transport::HttpTransportError>(
+            response.status() == 200
+                && response.read_limited(HEALTH_JSON_BYTES.len()).await? == HEALTH_JSON_BYTES,
+        )
+    };
+    matches!(
+        runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), check).await
+        }),
+        Ok(Ok(true))
+    ) && open_browser(&url)
+}
+
 pub(crate) fn open_browser(url: &str) -> bool {
     if let Some(configured) = variable("BROWSER") {
         for command in configured.split(if cfg!(windows) { ';' } else { ':' }) {

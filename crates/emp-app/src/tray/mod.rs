@@ -117,7 +117,12 @@ impl Recovery {
             mode: Mode::Unresolved,
             busy: None,
         };
-        let tray = match platform::Tray::new(snapshot, sender) {
+        let tray = match platform::Tray::new(
+            snapshot,
+            sender,
+            #[cfg(target_os = "linux")]
+            None,
+        ) {
             Ok(tray) => tray,
             Err(_) => {
                 let copy = snapshot.copy();
@@ -161,7 +166,12 @@ pub(crate) fn wait(state: Arc<ServerState>) -> bool {
     }
     let initial = actions::snapshot(&state, None);
     let (send, receive) = mpsc::sync_channel(4);
-    let mut tray = match platform::Tray::new(initial, send) {
+    let mut tray = match platform::Tray::new(
+        initial,
+        send,
+        #[cfg(target_os = "linux")]
+        Some(state.backend.diagnostics.clone()),
+    ) {
         Ok(tray) => tray,
         Err(error) => {
             eprintln!("EMP system tray is unavailable: {error}");

@@ -261,6 +261,15 @@ impl ServerHandle {
         };
         let owner = match owner {
             Ok(owner) => Arc::new(owner),
+            #[cfg(target_os = "linux")]
+            Err(AppError::ServiceOwned) if context.open_browser => {
+                diagnostics.journal.abandon_unowned(
+                    "info",
+                    "desktop_instance_busy",
+                    &startup_error_fields(&AppError::ServiceOwned),
+                );
+                return Err(AppError::ServiceOwned);
+            }
             Err(error) => {
                 diagnostics.journal.abandon_unowned(
                     "warning",
