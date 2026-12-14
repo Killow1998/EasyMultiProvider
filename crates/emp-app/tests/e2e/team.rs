@@ -1908,7 +1908,13 @@ fn guardian_preserves_personal_and_team_access_when_workspace_is_offline(protoco
                 "content":[{"type":"output_text","text":"FIXTURE_COMPLETE","annotations":[]}]}]
         })]);
         let reply = send_owner(&legacy_review);
-        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert_eq!(
+            reply.status,
+            200,
+            "legacy review, personal={}: {}",
+            token == personal_token,
+            reply.text()
+        );
         assert!(
             reply.text().contains("response.completed"),
             "{}",

@@ -97,6 +97,9 @@ impl<'a> ExternalRouter<'a> {
                 "upstream response is not valid JSON",
             )
         })?;
+        if route.protocol == Protocol::ChatCompletions && !native_gemini {
+            errors::check_chat_error(&upstream)?;
+        }
         if native_gemini {
             upstream = emp_protocol::gemini::complete(&upstream, ids.response_id())
                 .map_err(gemini_error)?;

@@ -172,6 +172,9 @@ impl ExternalStream {
     }
 
     fn consume_json(&mut self, mut value: Value, frame: ChatFrame) -> Result<(), RouterError> {
+        if matches!(self.projection, StreamProjection::Chat(_)) {
+            errors::check_chat_error(&value)?;
+        }
         let failure = normalize_upstream_error_event(&mut value);
         self.observation
             .observe(&value, matches!(frame, ChatFrame::Sse));

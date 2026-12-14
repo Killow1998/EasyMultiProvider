@@ -325,6 +325,20 @@ pub fn resolved_route_from_parts(
 }
 
 impl ResolvedRoute {
+    pub fn can_try_cpa_websocket(&self) -> bool {
+        let provider = self.provider.value();
+        self.protocol == Protocol::Responses
+            && self.dialect == Dialect::PortableResponses
+            && provider.get("cpa").and_then(Value::as_str) == Some("codex")
+            && provider.get("auth_mode").and_then(Value::as_str) == Some("api_key")
+            && [provider, self.model.value()].into_iter().all(|source| {
+                source
+                    .get("websocket")
+                    .or_else(|| source.get("capabilities")?.get("websocket"))
+                    != Some(&Value::Bool(false))
+            })
+    }
+
     /// Return a new immutable route with a concrete negotiated protocol.
     pub fn with_protocol(&self, protocol: Protocol) -> Result<Self, RouteResolutionError> {
         if self.protocol == protocol {

@@ -4,7 +4,7 @@ use super::{PortableProjectionError, error};
 use serde_json::{Map, Value};
 use url::Url;
 
-const PORTABLE_TOP_LEVEL: &[&str] = &[
+pub const PORTABLE_TOP_LEVEL: &[&str] = &[
     "model",
     "instructions",
     "tools",
