@@ -269,5 +269,17 @@ impl CatalogRefreshState {
     }
 }
 
+impl super::CatalogState {
+    pub(crate) fn recheck_subscription(&self, id: &str) {
+        if let Ok(mut queue) = self.refresh.queue.lock() {
+            if let Some(poll) = queue.polls.get_mut(id) {
+                poll.expires_at = None;
+            }
+            queue.pending = true;
+            self.refresh.wake.notify_one();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

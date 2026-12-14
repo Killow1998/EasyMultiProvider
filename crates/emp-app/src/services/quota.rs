@@ -14,6 +14,7 @@ use crate::services::accounts::project_public_accounts;
 use crate::services::accounts::{
     notify_quota_update, quota_owner_key, quota_refresh_cancellation, quota_refresh_locks,
 };
+use crate::services::catalog;
 use crate::util::system_now;
 use emp_codex::quota::QuotaControl;
 use emp_codex::quota::QuotaError;
@@ -251,6 +252,15 @@ impl QuotaSnapshot {
     }
 }
 
+fn save_native_quota(state: &ServerState, quota: &Value) -> Result<(), QuotaError> {
+    let previous = catalog::native_plan(state);
+    state.backend.quota.set_native_quota(Some(quota.clone()))?;
+    if previous != catalog::subscription_plan(quota) {
+        catalog::account_source_changed(state, "@native");
+    }
+    Ok(())
+}
+
 fn save_account_quota_state(
     state: &ServerState,
     account_id: &str,
@@ -285,6 +295,9 @@ fn save_account_quota_state(
         drop(config);
         return QuotaSnapshot::imported(state, account_id);
     }
+    let plan_changed = quota.is_some_and(|quota| {
+        catalog::subscription_plan(&account["quota"]) != catalog::subscription_plan(quota)
+    });
     account["credential_status"] = Value::String(status.to_owned());
     if let Some(quota) = quota {
         account["quota"] = quota.clone();
@@ -293,6 +306,9 @@ fn save_account_quota_state(
         .commit(&updated)
         .map_err(|_| QuotaError::new("Codex account quota check failed", "quota_error"))?;
     drop(config);
+    if plan_changed {
+        catalog::account_source_changed(state, account_id);
+    }
     QuotaSnapshot::imported(state, account_id)
 }
 
@@ -412,7 +428,7 @@ fn refresh_imported_account(
             control,
         ) {
             Ok(quota) => {
-                let _ = state.backend.quota.set_native_quota(Some(quota.clone()));
+                let _ = save_native_quota(state, &quota);
                 save_account_quota_state(state, account_id, auth_file, "valid", Some(&quota))
                     .inspect(|_| record_quota_snapshot(state, account_id, &quota))
             }
@@ -525,7 +541,7 @@ fn refresh_locked_account_inner(
         &crate::services::runtime::helper_binary(state)?,
         control,
     )?;
-    state.backend.quota.set_native_quota(Some(quota.clone()))?;
+    save_native_quota(state, &quota)?;
     let config = state
         .backend
         .configuration

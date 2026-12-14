@@ -13,6 +13,16 @@ pub(super) fn finish_request(
     completion: Option<Arc<HookOperation>>,
 ) {
     let event = &outcome.event;
+    if event["error_origin"] == "upstream"
+        && (event["error_code"] == "model_not_found"
+            || event["failure_reason"] == "model_not_found")
+        && let Some(id) = outcome
+            .identity
+            .as_ref()
+            .and_then(|route| route.account_id.as_deref())
+    {
+        state.catalog.recheck_subscription(id);
+    }
     let recorded = if event["route"] == "prewarm" {
         state.backend.diagnostics.journal.event(
             "info",

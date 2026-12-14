@@ -414,11 +414,7 @@ pub(crate) fn refresh_subscription(
                     .configuration
                     .read()
                     .map_err(|_| CatalogRefreshError::Internal)?;
-                let generation = if id == "@native" {
-                    0
-                } else {
-                    state.catalog.refresh.account_generation(id)
-                };
+                let generation = state.catalog.refresh.account_generation(id);
                 (current.clone(), generation)
             };
             let projection = crate::modules::legacy_policy(state).account_projection(&config);
@@ -440,8 +436,11 @@ pub(crate) fn refresh_subscription(
                 .ok_or(CatalogRefreshError::Invalid(
                     "Codex engine version is unavailable; model refresh was not started",
                 ))?;
-            let source = (if id == "@native" {
-                RefreshSource::native(state, config, base, client_version)
+            let (source, plan) = if id == "@native" {
+                (
+                    RefreshSource::native(state, config, base, client_version),
+                    super::sources::native_plan(state),
+                )
             } else {
                 let account = config["accounts"]
                     .as_array()
@@ -449,7 +448,7 @@ pub(crate) fn refresh_subscription(
                     .ok_or(CatalogRefreshError::Invalid(
                         "Subscription account is unavailable",
                     ))?;
-                RefreshSource::account(
+                let source = RefreshSource::account(
                     state,
                     config,
                     account,
@@ -457,12 +456,13 @@ pub(crate) fn refresh_subscription(
                     client_version,
                     generation,
                     false,
-                )
-            })
-            .ok_or(CatalogRefreshError::Invalid(
+                );
+                (source, super::subscription_plan(&account["quota"]))
+            };
+            let source = source.ok_or(CatalogRefreshError::Invalid(
                 "Subscription credentials are unavailable",
             ))?;
-            let persisted = receipt.step("fetch_and_persist", || {
+            let mut persisted = receipt.step("fetch_and_persist", || {
                 match fetch_and_persist(state, &source, projection.as_ref()) {
                     FetchAndPersistOutcome::Persisted(persisted) => Ok(persisted),
                     FetchAndPersistOutcome::UpstreamError(error) => {
@@ -489,6 +489,7 @@ pub(crate) fn refresh_subscription(
             );
             let published = receipt.step("publish_catalog", || retry_catalog_publication(state));
             receipt.check("catalog_published", Some(published.is_ok()));
+            super::sources::apply_plan(&mut persisted, plan);
             Ok(
                 json!({"models":emp_codex::management_views::subscription_model_options(&persisted, false)}),
             )

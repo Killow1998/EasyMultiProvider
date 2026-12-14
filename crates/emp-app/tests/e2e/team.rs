@@ -294,8 +294,20 @@ fn sync16b_preserves_account_and_classifies_shares(protocol: Protocol) {
         fixture.relay.share_snapshot(Some(snapshot));
         assert_eq!(team(emp, "sync", json!({}), 200)["expired"], 1);
         assert_eq!(fs::read(&auth_path).unwrap(), credential);
+        let expired = &report(emp, "/api/accounts")["accounts"][0];
+        assert_eq!(expired["id"], "kept");
+        assert_eq!(expired["team_login_issue"], "team_shared_login_expired");
+        assert_eq!(expired["credential_status"], "invalid");
+        let settings = report(emp, "/api/config");
+        let saved = emp.post("/api/config", &settings);
+        assert_eq!(saved.status, 200, "{}", saved.text());
+        assert_eq!(rows()[0]["enabled"], true);
         fixture.relay.share_snapshot(None);
         assert_eq!(team(emp, "sync", json!({}), 200)["synced"], 1);
+        let renewed = &report(emp, "/api/accounts")["accounts"][0];
+        assert!(renewed.get("team_login_issue").is_none());
+        assert_ne!(renewed["credential_status"], "invalid");
+        assert_eq!(renewed["enabled"], true);
     }
 
     team(

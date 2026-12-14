@@ -16,6 +16,7 @@ mod publish_retry;
 #[derive(Clone)]
 struct RefreshReply {
     status: u16,
+    catalog: Option<Value>,
 }
 
 struct RefreshCatalogFixture {
@@ -36,7 +37,10 @@ impl RefreshCatalogFixture {
         let address = listener.local_addr().expect("refresh address");
         let (request_sender, requests) = mpsc::channel();
         let (release_sender, release_receiver) = mpsc::channel();
-        let reply = Arc::new(Mutex::new(RefreshReply { status: 200 }));
+        let reply = Arc::new(Mutex::new(RefreshReply {
+            status: 200,
+            catalog: None,
+        }));
         let worker_reply = Arc::clone(&reply);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
@@ -101,7 +105,8 @@ impl RefreshCatalogFixture {
                 request_sender
                     .send(request.clone())
                     .expect("send refresh request");
-                let status = worker_reply.lock().expect("refresh reply lock").status;
+                let reply = worker_reply.lock().expect("refresh reply lock").clone();
+                let status = reply.status;
                 if hold_first && request_number == 1 {
                     release_receiver
                         .recv_timeout(std::time::Duration::from_secs(10))
@@ -116,8 +121,10 @@ impl RefreshCatalogFixture {
                 } else {
                     "unknown-account-model"
                 };
-                let response = input.map_or_else(
-                    || {
+                let (status, response) = match (input, reply.catalog) {
+                    (None, Some(catalog)) => (status, catalog),
+                    (None, None) => (
+                        status,
                         json!({"models":[{
                             "slug":model,
                             "display_name":model,
@@ -125,16 +132,29 @@ impl RefreshCatalogFixture {
                             "supports_reasoning_summaries":true,
                             "capabilities":{"parallel_tools":true},
                             "schema_marker":{"origin":"authenticated-models-route"}
-                        }]})
-                    },
-                    |input| {
-                        json!({"id":"resp_fixture", "object":"response",
-                    "status":"completed", "model":input["model"], "output":[]})
-                    },
-                );
+                        }]}),
+                    ),
+                    (Some(body), Some(catalog))
+                        if !catalog["models"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|entry| entry["slug"] == body["model"]) =>
+                    {
+                        (
+                            400,
+                            json!({"error":{"code":"model_not_found","message":"model not found"}}),
+                        )
+                    }
+                    (Some(body), _) => (
+                        status,
+                        json!({"id":"resp_fixture","object":"response",
+                        "status":"completed","model":body["model"],"output":[]}),
+                    ),
+                };
                 let body = serde_json::to_vec(&response).expect("refresh catalog JSON");
                 write!(stream,"HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",body.len()).expect("refresh head");
-                if status == 200 {
+                if status == 200 || status == 400 {
                     stream.write_all(&body).expect("refresh body");
                 }
             }
@@ -241,6 +261,111 @@ fn http_request(
 fn http_json(wire: &str) -> Value {
     serde_json::from_str(wire.split_once("\r\n\r\n").expect("HTTP response body").1)
         .expect("HTTP JSON")
+}
+
+#[test]
+fn subscription_picker_tracks_plan_changes_and_upstream_rejections() {
+    let upstream = RefreshCatalogFixture::start(false);
+    let directory = emp_test_support::fixture_dir().unwrap();
+    let (server, _) = start_server(&directory, &upstream.address, "0.177.1");
+    let wait = || {
+        assert!(
+            server
+                .state
+                .catalog
+                .wait_until_idle(std::time::Duration::from_secs(10))
+        )
+    };
+    let quota = |account: &str, plan: &str| {
+        std::fs::write(directory.path().join("plan"), format!("{plan}\n")).unwrap();
+        let response = http_request(
+            &server,
+            "POST",
+            &format!("/api/accounts/{account}/quota"),
+            b"{}",
+            true,
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        wait();
+    };
+    let picker = || {
+        http_json(&http_request(
+            &server,
+            "GET",
+            "/v1/models?client_version=0.177.1",
+            &[],
+            false,
+        ))
+    };
+    let visible = |catalog: &Value, slug: &str| {
+        catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["slug"] == slug && model["visibility"] != "hide")
+    };
+    upstream.reply.lock().unwrap().catalog = Some(json!({"models":[
+        {"slug":"paid","available_in_plans":["prolite", "plus"]}, {"slug":"withdrawn"}
+    ]}));
+    quota("demo", "pro_lite");
+    assert!(visible(&picker(), "Demo/paid"));
+    upstream.take_request();
+    std::fs::write(
+        &server.state.backend.codex.auth_path,
+        br#"{"tokens":{"access_token":"native-secret","account_id":"native-owner"}}"#,
+    )
+    .unwrap();
+    quota("%40native", "chatgpt_plus");
+    assert!(upstream.take_request().contains("Bearer native-secret"));
+    quota("demo", "free");
+    let free = picker();
+    assert!(visible(&free, "paid"));
+    assert!(!visible(&free, "Demo/paid"));
+    assert!(visible(&free, "Demo/withdrawn"));
+    assert!(upstream.take_request().contains("Bearer selected-secret"));
+    let options = http_json(&http_request(
+        &server,
+        "GET",
+        "/api/accounts/demo/models",
+        &[],
+        true,
+    ));
+    assert_eq!(options["models"].as_array().unwrap().len(), 1);
+    quota("demo", "pro_lite");
+    assert!(visible(&picker(), "Demo/paid"));
+    upstream.take_request();
+    quota("%40native", "free");
+    let native_free = picker();
+    assert!(!visible(&native_free, "paid"));
+    assert!(visible(&native_free, "Demo/paid"));
+    assert!(upstream.take_request().contains("Bearer native-secret"));
+    quota("demo", "pro_lite");
+    assert!(
+        upstream.requests.try_recv().is_err(),
+        "unchanged plans reuse the directory"
+    );
+    upstream.reply.lock().unwrap().catalog = Some(json!({"models":[{"slug":"paid"}]}));
+    let rejected = http_request(
+        &server,
+        "POST",
+        "/v1/responses",
+        br#"{"model":"Demo/withdrawn","stream":false,"input":"test"}"#,
+        true,
+    );
+    assert!(rejected.contains("model_not_found"), "{rejected}");
+    assert!(upstream.take_request().starts_with("POST /v1/responses"));
+    assert!(upstream.take_request().starts_with("GET /v1/models"));
+    wait();
+    let updated = picker();
+    assert!(
+        updated["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["slug"] == "Demo/withdrawn" && model["visibility"] == "hide")
+    );
+    assert!(visible(&updated, "Demo/paid"));
+    server.shutdown().unwrap();
 }
 
 #[test]
