@@ -141,6 +141,8 @@ registerUiCopy({
   "services.service_removed": ["服务已移除","Service removed"],
   "services.not_signed_in": ["未登录","Not signed in"],
   "services.team_credentials_removed": ["本机已没有此订阅的登录凭据。请重新同步团队订阅，或导入个人登录凭据。","This device no longer has credentials for this subscription. Sync from Team Workspace or import your own credentials."],
+  "services.team_login_expired": ["{name} 在本机的登录已过期，请到团队空间同步订阅。","The login for {name} has expired on this device. Sync subscriptions in Team Workspace."],
+  "services.team_shared_login_expired": ["上次同步时，{name} 的共享登录已过期。请持有者重新上传后再同步。","The shared login for {name} had expired at the last sync. Ask the owner to upload it again, then sync."],
   "services.sign_in_expired": ["登录已失效","Sign-in expired"],
   "services.models_managed_by_native": ["模型由 Native 管理","Models managed by Native"],
   "services.duplicate_account": ["重复账号","Duplicate account"],

@@ -386,8 +386,11 @@ fn merge_web_update_at_time(
             if let Some(identity) = old.and_then(|record| record.get("retained_identity")) {
                 account.insert("retained_identity".into(), identity.clone());
             }
-            if old.and_then(|value| value.get("workspace_shared")) == Some(&Value::Bool(true)) {
+            if let Some(shared) = old.filter(|record| record["workspace_shared"] == true) {
                 account.insert("workspace_shared".to_owned(), Value::Bool(true));
+                if account.get("team_available") == Some(&Value::Bool(false)) {
+                    account.insert("enabled".to_owned(), shared["enabled"].clone());
+                }
             }
             let incoming_file = account.get("auth_file");
             let old_file = old.and_then(|value| value.get("auth_file"));

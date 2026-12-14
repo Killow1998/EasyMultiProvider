@@ -1174,9 +1174,12 @@ const subscriptionSettings=createSubscriptionSettings({draftFor,$,tr,esc,api,ser
 function editAccount(id,navigation={}) { return subscriptionSettings.open(id,navigation); }
 function quotaErrorText(error, id) {
   const code = error.payload?.error?.code;
+  const account = state.accounts.find(account => account.id === id);
+  const teamMessage = account && services.teamLoginMessage(account, code);
+  if (teamMessage) return teamMessage;
   if (code === 'quota_auth_required') {
     if (id === state.native_account?.id) return tr("core.the_current_codex_login_is_no_longer_valid_sign");
-    const source = state.accounts.find(account => account.id === id)?.credential_source;
+    const source = account?.credential_source;
     if (source === 'team') return tr("core.quota_sync_team_subscription");
     if (source === 'emp_login') return tr("core.quota_sign_in_other_again");
     return tr("core.the_imported_credentials_are_no_longer_valid_sign_in");

@@ -234,6 +234,31 @@ impl<'state> LegacyPolicy<'state> {
         } else {
             self.legacy_account_permissions(accounts);
         }
+        for account in accounts.as_array_mut().expect("public accounts") {
+            if account["team_shared"] == true
+                && let Some(issue) =
+                    self.expired_team_login(config, account["id"].as_str().expect("account ID"))
+            {
+                account["credential_status"] = "invalid".into();
+                account["team_login_issue"] = issue.into();
+            }
+        }
+    }
+
+    pub(crate) fn expired_team_login(&self, config: &Value, id: &str) -> Option<&'static str> {
+        if find_account(config, id)?["workspace_shared"] != true {
+            return None;
+        }
+        let store = self.0.backend.team.profile().store.lock().ok()?;
+        let store = store.as_ref()?;
+        let record = store.grant(id)?;
+        if !record.available || !store.session.as_ref()?.can_sync(record) {
+            return None;
+        }
+        if record.expired {
+            return Some("team_shared_login_expired");
+        }
+        (!record.usable()).then_some("team_login_expired")
     }
 
     pub(crate) fn unavailable_projection(&self, config: &Value, id: &str) -> bool {
