@@ -1,25 +1,41 @@
 use crate::{Result, ci::run_counted_tests, project_root, temporary_directory};
 use serde_json::Value;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const MODULES: [&str; 4] = ["decision", "gateway", "aggregate", "team"];
-const USAGE: &str =
-    "usage: cargo xtask module-e2e [--skip-aero | --aero-only | --package-aero DIR]";
+const USAGE: &str = "usage: cargo xtask module-e2e [--skip-aero | --aero-only | --package-aero DIR]\n\
+    [--aero-api2 PATH] [--aero-api3 PATH] [--aero-test NAME_PREFIX (with --aero-only)]";
 const IGNORED: [&str; 4] = ["--", "--ignored", "--test-threads=1", "--nocapture"];
 
 pub fn run(args: &[String]) -> Result {
-    let (skip_aero, aero_only) = match args {
-        [] => (false, false),
-        [flag] if flag == "--skip-aero" => (true, false),
-        [flag] if flag == "--aero-only" => (false, true),
+    let (aero_only, options) = match args {
+        [flag, rest @ ..] if flag == "--aero-only" => (true, rest),
         [flag, output] if flag == "--package-aero" => {
-            build_aero_pair(Path::new(output))?;
+            build_aero_pair(Path::new(output), [None, None])?;
             return Ok(());
         }
-        _ => return Err(USAGE.into()),
+        _ => (false, args),
     };
+    let skip_aero = matches!(args, [flag] if flag == "--skip-aero");
+    let (mut api2, mut api3, mut filter) = (None, None, None);
+    let options = if skip_aero { &[] } else { options };
+    for pair in options.chunks(2) {
+        let [flag, value] = pair else {
+            return Err(USAGE.into());
+        };
+        let slot = match flag.as_str() {
+            "--aero-api2" => &mut api2,
+            "--aero-api3" => &mut api3,
+            "--aero-test" if aero_only => &mut filter,
+            _ => return Err(USAGE.into()),
+        };
+        if slot.replace(value.as_str()).is_some() || value.starts_with("--") || value.is_empty() {
+            return Err(USAGE.into());
+        }
+    }
     if !cfg!(unix) {
         return Err("module-e2e requires Unix process inspection; CI runs it on Linux".into());
     }
@@ -77,20 +93,31 @@ pub fn run(args: &[String]) -> Result {
         )?;
     }
     if !skip_aero {
-        let (api2, api3) = build_aero_pair(&temporary.path().join("aero"))?;
+        let (api2, api3) = build_aero_pair(&temporary.path().join("aero"), [api2, api3])?;
         let aero = || {
             let mut test = e2e();
-            test.env("EMP_E2E_AERO_PACKAGE", &api2)
-                .env("EMP_E2E_AERO_API3_PACKAGE", &api3)
+            test.env("EMP_E2E_AERO_PACKAGE", &api2.path)
+                .env("EMP_E2E_AERO_VERSION", &api2.version)
+                .env("EMP_E2E_AERO_SHA256", &api2.sha256)
+                .env("EMP_E2E_AERO_API3_PACKAGE", &api3.path)
+                .env("EMP_E2E_AERO_API3_VERSION", &api3.version)
+                .env("EMP_E2E_AERO_API3_SHA256", &api3.sha256)
                 .env("EMP_E2E_TEAM_PACKAGES", &team_packages)
                 .args(IGNORED);
             test
         };
-        run_counted_tests("module-e2e M04", aero().arg("m04_"))?;
-        run_counted_tests(
-            "module-e2e Aero additional scenarios",
-            aero().args(["e2e::aero::", "--skip", "m04_"]),
-        )?;
+        if let Some(filter) = filter {
+            run_counted_tests(
+                "module-e2e Aero selection",
+                aero().arg(format!("e2e::aero::{filter}")),
+            )?;
+        } else {
+            run_counted_tests("module-e2e M04", aero().arg("m04_"))?;
+            run_counted_tests(
+                "module-e2e Aero additional scenarios",
+                aero().args(["e2e::aero::", "--skip", "m04_"]),
+            )?;
+        }
     }
     if aero_only {
         return Ok(());
@@ -139,19 +166,70 @@ pub fn run(args: &[String]) -> Result {
     Ok(())
 }
 
-fn build_aero_pair(output: &Path) -> Result<(PathBuf, PathBuf)> {
-    let api2 = crate::physical(&crate::package::build_aero(&output.join("2"), false)?)?;
-    let api3 = crate::physical(&crate::package::build_aero(&output.join("3"), true)?)?;
-    let probe = api3.with_added_extension("probe.json");
-    eprintln!(
-        "module-e2e Aero API3 probe: {}",
-        fs::read_to_string(&probe).map_err(|error| format!("{}: {error}", probe.display()))?
-    );
+struct AeroAsset {
+    path: PathBuf,
+    version: String,
+    sha256: String,
+}
+
+fn aero_asset(output: &Path, supplied: Option<&str>, api3: bool) -> Result<AeroAsset> {
+    let path = match supplied {
+        Some(path) => crate::physical(Path::new(path))?,
+        None => crate::physical(&crate::package::build_aero(output, api3)?)?,
+    };
+    let sha256 = crate::sha256_file(&path)?;
+    let checksum = path.with_added_extension("sha256");
+    match fs::read_to_string(&checksum) {
+        Ok(contents) if contents.split_whitespace().next() == Some(sha256.as_str()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound && supplied.is_some() => {}
+        Err(error) => return Err(format!("{}: {error}", checksum.display())),
+        Ok(_) => return Err(format!("{}: SHA256 mismatch", checksum.display())),
+    }
+    let version = if api3 {
+        let probe = path.with_added_extension("probe.json");
+        match fs::read_to_string(&probe) {
+            Ok(report) => {
+                let asset: Value = serde_json::from_str(&report)
+                    .map_err(|error| format!("{}: {error}", probe.display()))?;
+                if asset["sha256"] != sha256 {
+                    return Err(format!("{}: SHA256 mismatch", probe.display()));
+                }
+                eprintln!("module-e2e Aero API3 probe: {report}");
+                asset["module_version"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound && supplied.is_some() => {
+                crate::package::probe_aero_version(&path, true)?
+            }
+            Err(error) => return Err(format!("{}: {error}", probe.display())),
+        }
+    } else {
+        crate::package::probe_aero_version(&path, false)?
+    };
+    if emp_updater::release::module_version(&version).is_none() {
+        let asset = path.display();
+        return Err(format!("{asset}: invalid Aero module version {version:?}"));
+    }
+    Ok(AeroAsset {
+        path,
+        version,
+        sha256,
+    })
+}
+
+fn build_aero_pair(
+    output: &Path,
+    [api2, api3]: [Option<&str>; 2],
+) -> Result<(AeroAsset, AeroAsset)> {
+    let api2 = aero_asset(&output.join("2"), api2, false)?;
+    let api3 = aero_asset(&output.join("3"), api3, true)?;
     println!(
         "{}",
         serde_json::json!({
-            "api2": {"asset": api2, "checksum": api2.with_added_extension("sha256"), "sha256": crate::sha256_file(&api2)?},
-            "api3": {"asset": api3, "checksum": api3.with_added_extension("sha256"), "probe": probe},
+            "api2": {"asset": api2.path, "checksum": api2.path.with_added_extension("sha256"), "sha256": api2.sha256, "version": api2.version},
+            "api3": {"asset": api3.path, "checksum": api3.path.with_added_extension("sha256"), "probe": api3.path.with_added_extension("probe.json"), "sha256": api3.sha256, "version": api3.version},
         })
     );
     Ok((api2, api3))

@@ -9,6 +9,7 @@ use emp_modules::{
 };
 use emp_test_support::{Deadline, OwnedChild};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, BufReader, PipeReader, PipeWriter, Write},
@@ -22,22 +23,20 @@ use emp_modules::peer::CallError;
 #[cfg(unix)]
 mod handoff;
 
-pub(super) fn package() -> PathBuf {
-    std::env::var_os("EMP_E2E_AERO_API3_PACKAGE")
-        .expect("API3 Aero package from module-e2e")
-        .into()
+fn package() -> PathBuf {
+    let path = super::package_path(true);
+    let digest = Sha256::digest(fs::read(&path).unwrap());
+    super::assert_package_digest(true, &format!("{digest:x}"));
+    path
 }
 
 pub(super) fn aero_install(workspace: &Workspace, v3: bool) -> Value {
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
+    let artifact = super::packaged_module(v3).stage(&directory);
     if v3 {
-        let artifact = BuiltModule::from_api3_binary(&package(), "aero", super::version(true))
-            .stage(&directory);
         json!({"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}})
     } else {
-        let package = PathBuf::from(std::env::var_os("EMP_E2E_AERO_PACKAGE").unwrap());
-        let artifact = BuiltModule::from_binary(&package, "aero").stage(&directory);
         json!({"enabled":true,"versions":{},"artifact":artifact})
     }
 }
@@ -584,7 +583,7 @@ fn unusable_state_leaves_core_routes_available(
     let upstream = Upstream::start();
     let workspace = Workspace::with_routes(&upstream);
     let directory = prepare(&workspace);
-    let api3 = BuiltModule::from_api3_binary(&package(), "aero", super::version(true));
+    let api3 = super::packaged_module(true);
     let artifact = api3.stage(&directory);
     fs::write(
         directory.join("modules.json"),
