@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.16.1 (2026-12-14)
+
+### 中文
+
+#### 问题修复
+
+- **订阅套餐变化后，模型列表会跟着更新。** EMP 在刷新额度时发现套餐变化，会重新读取该账号的模型列表。上游明确标注了适用套餐的模型，只在符合条件的订阅下显示。收到上游的 `model_not_found` 时，EMP 也会重新检查该账号的列表，不会重发对话。
+- **共享订阅登录过期时，EMP 会告诉你下一步怎么做。** 如果本机登录过期，请到团队空间同步。如果上次同步时共享登录就已过期，请持有者重新上传后再同步。过期期间保存其他设置，不会再把原本启用的订阅永久停用。
+
+### English
+
+#### Fixes
+
+- **The model picker now follows subscription plan changes.** When a quota refresh detects a plan change, EMP reloads that account’s model list and applies any plan restrictions listed by the provider. An upstream `model_not_found` also prompts a catalog check without resending your conversation.
+- **Expired shared logins now show the next step.** Sync in Team Workspace if the local login has expired. If the shared login was already expired at the last sync, ask the owner to upload it again before syncing. Saving other settings during expiry no longer leaves an enabled subscription turned off.
+
 ## 0.16.0 (2026-12-11)
 
 ### 中文
