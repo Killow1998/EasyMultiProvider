@@ -1,7 +1,7 @@
 use super::super::ObservedWebSocket;
 use super::NativeSession;
 use crate::app::ServerState;
-use crate::services::native_connections::RouteKey;
+use crate::services::native_connections::{Fallback, RouteKey};
 use crate::services::observation::continuation::{ContinuationReason, NativeContinuation};
 use emp_router::native_http::NativeWebSocketPlan;
 use emp_router::native_metadata::native_response_headers;
@@ -30,6 +30,7 @@ pub(super) struct NativeUpstreamConnection {
     plaintext_collaboration: bool,
     pub(super) client: AsyncClientWebSocket,
     pub(super) replay_inline_ids: bool,
+    pub(super) stateless: bool,
     pub(super) last_response: Option<LastResponse>,
 }
 
@@ -41,7 +42,7 @@ pub(super) struct LastResponse {
 impl NativeSession {
     pub(in crate::api::websocket) fn check_scope(
         &self,
-        dialect: emp_domain::Dialect,
+        stateful: bool,
         scope: &(Option<String>, Option<String>),
         previous: Option<&Value>,
         facts: &mut NativeContinuation,
@@ -56,8 +57,10 @@ impl NativeSession {
             .map(|id| last_response.is_some_and(|response| response.id == id));
         facts.upstream_connection_available = Some(self.upstream.is_some());
         facts.scope_matches = last_response.map(|response| scope == &response.scope);
-        let reason = if facts.has_prior && dialect != emp_domain::Dialect::CodexNative {
+        let reason = if facts.has_prior && !stateful {
             Some(ContinuationReason::UnsupportedDialect)
+        } else if facts.has_prior && facts.local_prior_matches.is_none() {
+            Some(ContinuationReason::PriorResponseMismatch)
         } else if facts.has_prior && facts.scope_matches == Some(false) {
             Some(ContinuationReason::ScopeMismatch)
         } else {
@@ -80,12 +83,14 @@ impl NativeSession {
             .client
             .websocket_proxy_for(&plan.url);
         let route_key = RouteKey {
+            provider: plan.provider_id.clone(),
             endpoint: plan.url.clone(),
             proxy: proxy.as_ref().ok().cloned().flatten(),
             identity: native_websocket_identity_headers(&plan.headers),
         };
         let endpoint_matches = self.upstream.as_ref().map(|upstream| {
-            upstream.route.endpoint == route_key.endpoint
+            upstream.route.provider == route_key.provider
+                && upstream.route.endpoint == route_key.endpoint
                 && upstream.plaintext_collaboration == plan.plaintext_collaboration
                 && proxy.is_ok()
                 && upstream.route.proxy == route_key.proxy
@@ -129,8 +134,9 @@ impl NativeSession {
         }
         NativeUpstreamConnection::close(&mut self.upstream).await;
         let native_connections = &state.backend.native_websocket_connections;
+        let fallback = native_connections.fallback(&route_key);
         if !self.http_only_routes.contains(&route_key)
-            && native_connections.allowed(&route_key)
+            && fallback != Some(Fallback::Http)
             && let Ok(selected_proxy) = &proxy
         {
             facts.connect_attempts += 1;
@@ -155,6 +161,7 @@ impl NativeSession {
                         plaintext_collaboration: plan.plaintext_collaboration,
                         client,
                         replay_inline_ids: false,
+                        stateless: fallback == Some(Fallback::FullHistory),
                         last_response: None,
                     });
                     return Ok((route_key, true));
@@ -167,7 +174,7 @@ impl NativeSession {
                     if matches!(error.status(), 400 | 404 | 405 | 415 | 426 | 501) {
                         self.http_only_routes.insert(route_key.clone());
                     }
-                    native_connections.defer(route_key.clone());
+                    native_connections.defer(route_key.clone(), Fallback::Http);
                 }
             }
         }

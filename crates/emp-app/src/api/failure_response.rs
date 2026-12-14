@@ -96,6 +96,13 @@ pub(crate) fn request_router_error_response(status: u16, message: &str) -> JsonR
     )
 }
 
+fn annotate_router_error(detail: &mut Value, error: &RouterError) {
+    error_origin::annotate(detail, error_origin::router(error));
+    if let Some(fields) = error.upstream_fields() {
+        detail.as_object_mut().unwrap().extend(fields.clone());
+    }
+}
+
 fn routed_message(error: &RouterError, route: &ResolvedRoute, output_started: bool) -> String {
     let detail = (error.kind() != RouterErrorKind::Transport).then(|| error.to_string());
     failure_feedback::message(
@@ -144,7 +151,7 @@ fn router_error_response_with_route(
             |route| routed_message(&error, route, false),
         ),
     });
-    error_origin::annotate(&mut detail, error_origin::router(&error));
+    annotate_router_error(&mut detail, &error);
     if let Some(reason) = failure_reason {
         detail["failure_reason"] = Value::String(reason);
     }
@@ -222,7 +229,7 @@ fn pre_output_router_error_response_with_route(
         ),
         "param": Value::Null,
     });
-    error_origin::annotate(&mut detail, error_origin::router(error));
+    annotate_router_error(&mut detail, error);
     if let Some(reason) = error.failure_reason()
         && error_class != FailureClass::StreamIncomplete
     {

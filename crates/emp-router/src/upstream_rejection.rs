@@ -74,8 +74,14 @@ pub(crate) fn details(status: u16, content_type: &str, raw: &[u8]) -> (Option<St
     if detail.trim().is_empty() {
         detail = "Upstream returned an empty error response.".to_owned();
     }
-    detail =
-        emp_domain::redaction::redact_sensitive_text(&format!("HTTP {status}{metadata}: {detail}"));
+    (
+        code,
+        bounded_detail(&format!("HTTP {status}{metadata}: {detail}")),
+    )
+}
+
+pub(crate) fn bounded_detail(raw: &str) -> String {
+    let mut detail = emp_domain::redaction::redact_sensitive_text(raw);
     detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
     if detail.chars().count() > 512 {
         detail = detail
@@ -86,5 +92,5 @@ pub(crate) fn details(status: u16, content_type: &str, raw: &[u8]) -> (Option<St
             .to_owned()
             + "...";
     }
-    (code, detail)
+    detail
 }

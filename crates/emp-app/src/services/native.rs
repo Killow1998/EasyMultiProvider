@@ -182,7 +182,21 @@ pub(crate) fn websocket_plan(
     body: &Value,
     incoming: &BTreeMap<String, String>,
 ) -> Result<(NativeWebSocketPlan, Option<String>), NativeHttpError> {
-    let headers = resolve_headers(state, route, incoming, true, false, None)?;
+    let headers = if route.can_try_cpa_websocket() {
+        let mut headers =
+            emp_router::upstream_headers(route.provider.value(), route.protocol, incoming)
+                .map_err(|error| NativeHttpError::router(error.status(), error.to_string()))?;
+        headers.insert(
+            "OpenAI-Beta".into(),
+            "responses_websockets=2026-02-06".into(),
+        );
+        auth::ResolvedHeaders {
+            headers,
+            identity: None,
+        }
+    } else {
+        resolve_headers(state, route, incoming, true, false, None)?
+    };
     NativeRouter::new(&state.backend.transport.client)
         .prepare_websocket(
             route,

@@ -410,7 +410,9 @@ impl<'a> RequestGuard<'a> {
         pending.status(error.status(), error.error_class().as_str());
         pending.event["failure_reason"] = json!(error.failure_reason());
         pending.event["retry_after_seconds"] = json!(error.retry_after_seconds());
-        if error.kind() == emp_router::RouterErrorKind::Upstream {
+        if let Some(fields) = error.upstream_fields() {
+            pending.upstream_error_detail(journal, &Value::Object(fields.clone()).to_string());
+        } else if error.kind() == emp_router::RouterErrorKind::Upstream {
             pending.upstream_error_detail(journal, &error.to_string());
         }
     }

@@ -46,6 +46,7 @@ pub enum RouterErrorKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouterError {
+    upstream_fields: Option<Box<Map<String, Value>>>,
     kind: RouterErrorKind,
     status: u16,
     error_class: FailureClass,
@@ -64,6 +65,7 @@ impl RouterError {
         message: impl Into<String>,
     ) -> Self {
         Self {
+            upstream_fields: None,
             kind,
             status,
             error_class,
@@ -75,6 +77,10 @@ impl RouterError {
 
     pub const fn kind(&self) -> RouterErrorKind {
         self.kind
+    }
+
+    pub fn upstream_fields(&self) -> Option<&Map<String, Value>> {
+        self.upstream_fields.as_deref()
     }
 
     pub const fn status(&self) -> u16 {

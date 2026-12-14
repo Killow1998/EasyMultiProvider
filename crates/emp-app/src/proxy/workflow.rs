@@ -80,8 +80,16 @@ impl<'a> ContextPreparation<'a> {
         observation: &mut RequestObservation,
         disconnect: Option<&WebSocketDisconnect>,
     ) -> Result<Value, PrepareFailure<'a>> {
-        let body = websocket_object(block_in_place(|| self.history(body))?)?;
+        let mut body = websocket_object(block_in_place(|| self.history(body))?)?;
         observation.phase(Phase::PrepareDestination);
+        if self.route.can_try_cpa_websocket() {
+            if body["previous_response_id"].is_string() {
+                crate::services::collaboration::validate(self.state, &body, self.headers)
+                    .map_err(|error| PrepareFailure::Destination(error, self.route))?;
+                return Ok(body);
+            }
+            body.as_object_mut().unwrap().remove("previous_response_id");
+        }
         let body = if let Some(disconnect) = disconnect {
             disconnect
                 .watch(|monitor| {

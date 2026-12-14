@@ -593,8 +593,12 @@ async fn responses_turns(
             .observation
             .native_continuation()
             .downstream_decoded_bytes = Some(decoded_bytes);
+        let stateful = route.dialect == emp_domain::Dialect::CodexNative
+            || (route.can_try_cpa_websocket()
+                && request_body["generate"] != false
+                && !crate::services::compaction::has_trailing_compaction_trigger(&request_body));
         if let Some(reason) = native_session.check_scope(
-            route.dialect,
+            stateful,
             &request_scope,
             request_body.get("previous_response_id"),
             websocket.observation.native_continuation(),
@@ -637,7 +641,7 @@ async fn responses_turns(
             scope: request_scope,
             hooks,
         };
-        let native_usage = if turn.route.dialect == emp_domain::Dialect::CodexNative {
+        let native_usage = if stateful {
             match native_session.serve(state, &turn, &mut websocket).await {
                 NativeTurnResult::Finished => continue,
                 NativeTurnResult::Closed => return,
