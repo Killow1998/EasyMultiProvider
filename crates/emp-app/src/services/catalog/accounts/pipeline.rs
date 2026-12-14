@@ -38,7 +38,7 @@ impl RefreshSource {
             owner,
             credential_fingerprint,
             client_version,
-            generation: 0,
+            generation: state.catalog.refresh.account_generation("@native"),
             native: true,
             worker_eligible: false,
         })
@@ -200,7 +200,9 @@ pub(super) fn persist_fetched_catalog(
     if projection.is_some_and(|projection| !projection.unchanged(state, &current)) {
         return Err(PersistError::SourceChanged);
     }
-    if current.get("codex_base_url").and_then(Value::as_str) != Some(&source.base) {
+    if current.get("codex_base_url").and_then(Value::as_str) != Some(&source.base)
+        || state.catalog.refresh.account_generation(&source.id) != source.generation
+    {
         return Err(PersistError::SourceChanged);
     }
     let path = if source.native {
@@ -230,7 +232,6 @@ pub(super) fn persist_fetched_catalog(
             .map(emp_codex::native_catalog_owner);
         if current_path.as_ref() != Some(&source.path)
             || current_owner.as_deref() != Some(&source.owner)
-            || state.catalog.refresh.account_generation(&source.id) != source.generation
         {
             return Err(PersistError::SourceChanged);
         }

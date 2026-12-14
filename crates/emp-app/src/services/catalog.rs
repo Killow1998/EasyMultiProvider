@@ -25,7 +25,7 @@ pub(crate) use discovery::{
     DiscoveryError, ProviderDiscovery, discover, metadata as model_metadata,
     saved_models as saved_provider_models,
 };
-pub(crate) use sources::CatalogSources;
+pub(crate) use sources::{CatalogSources, native_plan, subscription_plan};
 pub(super) use validation::validate_update;
 
 pub(crate) fn generated_catalog_path(state: &ServerState) -> PathBuf {
@@ -125,8 +125,11 @@ pub(crate) fn subscription_options(
     let config = projection
         .as_ref()
         .map_or(config, |projection| &projection.effective);
-    let catalog = if id == "@native" {
-        Some(emp_codex::load_native_catalog(config))
+    let (catalog, plan) = if id == "@native" {
+        (
+            Some(emp_codex::load_native_catalog(config)),
+            sources::native_plan(state),
+        )
     } else {
         let account = config["accounts"]
             .as_array()
@@ -138,14 +141,16 @@ pub(crate) fn subscription_options(
             .as_str()
             .filter(|path| !path.is_empty())
             .ok_or("Subscription account is unavailable")?;
-        emp_codex::cached_subscription_catalog(
+        let catalog = emp_codex::cached_subscription_catalog(
             config.as_object().expect("config"),
             auth_path,
             || accounts::catalog_headers(state, config, account),
-        )
+        );
+        (catalog, subscription_plan(&account["quota"]))
     };
-    Ok(catalog.as_ref().map_or_else(Vec::new, |catalog| {
-        emp_codex::management_views::subscription_model_options(catalog, false)
+    Ok(catalog.map_or_else(Vec::new, |mut catalog| {
+        sources::apply_plan(&mut catalog, plan);
+        emp_codex::management_views::subscription_model_options(&catalog, false)
     }))
 }
 

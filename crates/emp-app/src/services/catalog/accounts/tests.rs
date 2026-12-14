@@ -104,7 +104,17 @@ fn start_server(
     std::fs::write(
             &executable,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli {runtime_version}'; else exit 99; fi\n"
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'codex-cli {runtime_version}'; exit; fi
+IFS= read -r plan < '{}/plan' || exit 99
+while IFS= read -r request; do
+    case "$request" in
+        *'"initialize"'*) echo '{{"id":1,"result":{{}}}}' ;;
+        *'account/read'*) printf '{{"id":2,"result":{{"account":{{"planType":"%s"}}}}}}\n' "$plan" ;;
+        *'account/rateLimits/read'*) printf '{{"id":3,"result":{{"rateLimits":{{"limitId":"codex","planType":"%s"}}}}}}\n' "$plan"; exit ;;
+    esac
+done
+"#, root.display()
             ),
         )
         .expect("fake runtime");

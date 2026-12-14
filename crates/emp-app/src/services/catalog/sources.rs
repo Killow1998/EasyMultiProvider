@@ -4,6 +4,55 @@ use emp_codex::merged_catalog::CatalogOrigin;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+fn plan_key(plan: &Value) -> Option<String> {
+    let key = plan
+        .as_str()?
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-', '_'], "");
+    match key.as_str() {
+        "" | "unknown" => None,
+        "litepro" => Some("prolite".into()),
+        "chatgptplus" => Some("plus".into()),
+        "chatgptpro" => Some("pro".into()),
+        _ => Some(key),
+    }
+}
+
+pub(crate) fn subscription_plan(quota: &Value) -> Option<String> {
+    [
+        &quota["rate_limits_by_limit_id"]["codex"]["planType"],
+        &quota["rate_limits"]["planType"],
+        &quota["plan_type"],
+    ]
+    .into_iter()
+    .find_map(plan_key)
+}
+
+pub(super) fn apply_plan(catalog: &mut Value, plan: Option<String>) {
+    let Some(plan) = plan else { return };
+    for model in catalog["models"].as_array_mut().into_iter().flatten() {
+        let Some(plans) = model["available_in_plans"].as_array() else {
+            continue;
+        };
+        if !plans.is_empty()
+            && plans
+                .iter()
+                .all(|entry| plan_key(entry).is_some_and(|allowed| allowed != plan))
+        {
+            model["_emp_catalog_retained"] = json!(true);
+        }
+    }
+}
+
+pub(crate) fn native_plan(state: &ServerState) -> Option<String> {
+    state
+        .backend
+        .quota
+        .with_native_quota(subscription_plan)
+        .flatten()
+}
+
 pub(crate) struct CatalogSources {
     pub(super) native: Value,
     pub(crate) accounts: BTreeMap<String, Value>,
@@ -20,7 +69,7 @@ impl CatalogSources {
         request: Option<&crate::modules::CallHooks>,
         deadline: Option<std::time::Instant>,
     ) -> Self {
-        let native = emp_codex::load_native_catalog(config);
+        let mut native = emp_codex::load_native_catalog(config);
         let team = crate::modules::legacy_policy(state);
         let credentials = team.catalog_credentials(config, request, deadline, |config| {
             credentials_from(config, &state.backend.configuration.vault, |account| {
@@ -41,7 +90,7 @@ impl CatalogSources {
             let auth_path = record
                 .get("_emp_catalog_auth_file")
                 .unwrap_or(&record["auth_file"]);
-            let catalog = emp_codex::cached_subscription_catalog(
+            let mut catalog = emp_codex::cached_subscription_catalog(
                 config.as_object().expect("config object"),
                 auth_path.as_str().expect("normalized auth path"),
                 || {
@@ -55,8 +104,10 @@ impl CatalogSources {
                 catalog["_emp_catalog_origin"] = serde_json::json!("reference");
                 catalog
             });
+            apply_plan(&mut catalog, subscription_plan(&record["quota"]));
             accounts.insert(id.to_owned(), catalog);
         }
+        apply_plan(&mut native, native_plan(state));
         let native_auth = native_auth_document(&state.backend.codex.auth_path);
         let duplicates = emp_state::duplicate_account_status(native_auth.as_ref(), &credentials);
         let native_is_local_key = native_auth
