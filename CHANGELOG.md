@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+## 0.16.2 (2026-12-14)
+
+### 中文
+
+#### 新功能
+
+- **OpenAI CPA 长对话不必每轮重传历史。** 在「添加服务 → OpenAI CPA」中选择 Responses，EMP 会自动判断号池能否续接。支持时，后续只发送新增消息和工具结果。已有的 Responses 服务也会自动使用，无需重新添加。
+
+#### 使用改进
+
+- **添加号池时更容易选对入口。** Claude CPA 页面会提示 GPT 和 ChatGPT 号池应从「OpenAI CPA」接入。
+
+#### 问题修复
+
+- **Linux 托盘可以在桌面就绪后恢复。** 即使面板晚于 EMP 启动或中途重启，图标也能重新注册。再次点击启动器会打开已在运行的管理页。
+- **Chat Completions 拒绝请求时能看到具体原因。** 即使上游通过成功响应返回错误，EMP 也会显示可用的错误类型、参数和说明，区分参数错误与临时故障。
+
+### English
+
+#### Added
+
+- **OpenAI CPA can resume long conversations without resending the entire history.** Choose Responses under Add service → OpenAI CPA. EMP automatically detects whether the pool supports continuation over WebSocket. Compatible pools receive only new messages and tool results on later turns. Existing Responses services benefit without reconfiguration.
+
+#### Improved
+
+- **Clearer account pool setup.** The Claude CPA form now directs users with GPT or ChatGPT pools to OpenAI CPA.
+
+#### Fixed
+
+- **The Linux tray icon returns when the panel starts late or restarts.** Launching EMP again opens the running instance’s management page.
+- **Chat Completions rejections now identify the cause when available.** EMP shows the error type, parameter and explanation even when the upstream embeds an error in a successful HTTP response.
+
 ## 0.16.1 (2026-12-14)
 
 ### 中文
