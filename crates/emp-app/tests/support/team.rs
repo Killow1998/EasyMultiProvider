@@ -197,12 +197,10 @@ impl TeamRelay {
                         let method = line.split_whitespace().next().expect("Team HTTP method");
                         let path = line.split_whitespace().nth(1).expect("Team HTTP path");
                         if method == "GET" && path.split('?').next() == Some("/v1/models") {
-                            let model = if headers.get("chatgpt-account-id").map(String::as_str)
-                                == Some("m03-subscription")
-                            {
-                                SHARED_MODEL
-                            } else {
-                                PERSONAL_MODEL
+                            let model = match headers.get("chatgpt-account-id").map(String::as_str) {
+                                Some("m03-subscription") => SHARED_MODEL,
+                                Some("m03-personal-review") => "codex-auto-review",
+                                _ => PERSONAL_MODEL,
                             };
                             let catalog = catalog(model).to_string();
                             write!(
