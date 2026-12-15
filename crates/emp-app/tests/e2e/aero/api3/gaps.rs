@@ -460,41 +460,65 @@ fn unavailable_pair_is_hidden_but_editable_and_does_not_fall_back() {
         let saved = emp.post(path, &config);
         assert_eq!(saved.status, 200, "{}", saved.text());
     };
-    let outcomes = [("planner", "low"), ("executor", "high")].map(|(role, effort)| {
-        let route = format!("{role}/model");
-        change_route(&route, false);
-        assert!(!visible(), "{route}");
-        let mut pairing = report(&emp, path)["aero_profiles"][0].clone();
-        assert_eq!(pairing["id"], "aero/inference");
-        let error = post_inference(&emp, RESPONSES, "hidden-pair", &resume);
-
-        pairing[role]["effort"] = json!(effort);
+    let current_pairing = || report(&emp, path)["aero_profiles"][0].clone();
+    let save_pairing = |pairing: &Value| {
         let status = emp.status("aero");
-        let edited = emp.post(
+        emp.post(
             "/api/modules/settings",
             &json!({
                 "module":"aero","panel":"settings","generation":status["ui"]["panel"]["generation"],
                 "id":pairing["id"],"value":pairing
             }),
-        );
-        change_route(&route, true);
-        assert!(visible(), "{route}");
-        let settings = edited.json();
-        json!({"role":role,"continuation":[error.status,error.json()],
-            "edit":[edited.status,settings["aero_profiles"][0][role]["effort"],settings["error"]]})
-    });
-    let unknown_pair = json!({"error":{
-        "code":"router_error","type":"router_error","origin":"emp","message":"[EMP] unknown model: aero/Inference"
+        )
+    };
+    let original = current_pairing();
+    let unknown_ws = json!({"type":"error","status":404,"error":{
+        "code":"router_error","origin":"emp","summary":"EMP 请求处理出错",
+        "message":"EMP 请求处理出错\n[EMP] unknown model: aero/Inference"
     }});
-    assert_eq!(
-        outcomes,
-        [
-            json!({"role":"planner","continuation":[404,unknown_pair],"edit":[200,"low",null]}),
-            json!({"role":"executor","continuation":[404,unknown_pair],"edit":[200,"high",null]})
-        ]
-    );
-    planner.assert_no_request();
-    executor.assert_no_request();
+    let mut unknown_pair = json!({"error":unknown_ws["error"]});
+    unknown_pair["error"]["type"] = json!("router_error");
+    for (role, other, effort) in [
+        ("planner", "executor", "low"),
+        ("executor", "planner", "high"),
+    ] {
+        let route = original[role]["model"].as_str().unwrap();
+        change_route(route, false);
+        assert!(!visible(), "{route}");
+        for path in [RESPONSES, COMPACT] {
+            let error = post_inference(&emp, path, "hidden-pair", &resume);
+            assert_eq!(error.status, 404, "{route} {path}: {}", error.text());
+            assert_eq!(error.json(), unknown_pair, "{route} {path}");
+        }
+        let mut socket = WebSocket::connect_with_thread(emp.port, "thread-id: hidden-pair\r\n");
+        let deadline = Deadline::after(io_timeout());
+        let mut turn = resume.clone();
+        turn["type"] = json!("response.create");
+        socket.send_json(&turn, &deadline);
+        assert_eq!(ws_event(&mut socket, "error", &deadline), unknown_ws);
+        socket.close(&deadline);
+        planner.assert_no_request();
+        executor.assert_no_request();
+
+        let mut edited = original.clone();
+        edited[role]["effort"] = json!(effort);
+        let rejected = save_pairing(&edited);
+        assert_eq!(rejected.status, 400, "{}", rejected.text());
+        assert_eq!(rejected.json()["error"]["message"], "aero.choose_models");
+        assert_eq!(current_pairing(), original);
+
+        change_route(route, true);
+        assert!(visible(), "{route}");
+        change_route(route, false);
+        edited[role]["model"] = original[other]["model"].clone();
+        let saved = save_pairing(&edited);
+        assert_eq!(saved.status, 200, "{}", saved.text());
+        assert_eq!(current_pairing(), edited);
+        assert!(visible(), "{route}");
+        change_route(route, true);
+        let restored = save_pairing(&original);
+        assert_eq!(restored.status, 200, "{}", restored.text());
+    }
     planner.reply_response_script(&[answer("After route restoration")]);
     let resumed = complete(&emp, RESPONSES, "hidden-pair", &resume);
     assert_answer(&resumed, "After route restoration");

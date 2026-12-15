@@ -64,6 +64,9 @@ pub(crate) fn lookup_backend<'a>(
     if routes.unpublished_backend(model) {
         return CatalogOutcome::Pending;
     }
+    if route.model.is_none() {
+        return CatalogOutcome::Complete(None);
+    }
     let backend_id = route_id.split_once('/').map_or(route_id, |(id, _)| id);
     let Some((responses, compactions)) = module.backends.get(backend_id) else {
         return CatalogOutcome::Complete(None);
