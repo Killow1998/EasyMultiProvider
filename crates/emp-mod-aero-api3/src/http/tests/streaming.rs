@@ -316,3 +316,28 @@ async fn sse_upstream_eof_or_client_disconnect_leaves_the_last_completed_row() {
         assert_eq!(saved(&db), before);
     }
 }
+
+#[tokio::test]
+async fn direct_hosted_search_stream_indexes_match_the_completed_output() {
+    let search =
+        json!({"type":"tool_search_call","execution":"server","arguments":{"query":"weather"}});
+    let result = json!({"type":"tool_search_output","execution":"server","status":"completed",
+        "tools":[{"type":"function","name":"weather"}]});
+    let core = FakeCore::start([reply(json!([search, result, text("found")]))]).await;
+    let input = super::direct::same_route(request(json!({"model":MODEL,"stream":true,
+        "input":"find a tool","tools":[{"type":"tool_search"}]})));
+    for _ in 0..2 {
+        let events = Stream::open(&core, &input).await.rest().await;
+        let output = events.last().unwrap()["response"]["output"].clone();
+        let done: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.done")
+            .collect();
+        assert_eq!(done.len(), engine::items(&output).len());
+        for event in done {
+            let index = event["output_index"].as_u64().unwrap() as usize;
+            assert_eq!(event["item"]["id"], output[index]["id"]);
+        }
+    }
+    assert_eq!(core.calls.len(), 1);
+}

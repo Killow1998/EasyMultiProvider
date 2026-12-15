@@ -292,7 +292,7 @@ pub async fn run<Recorded: Future<Output = ()> + Send>(
         let mut usage = json!({});
         sum_usage(&mut usage, &model_usage);
         let (mut visible, calls): (Vec<_>, Vec<_>) =
-            visible_items(&output).partition(|(_, item)| !client_call(item));
+            visible_items(&output).partition(|(_, item)| !is_tool_call(item));
         visible.extend(calls);
         events.accept(Event::Items(visible, final_answer)).await;
         events.accept(Event::Completed(usage)).await;
