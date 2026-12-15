@@ -63,7 +63,10 @@ async fn portable_compaction_retains_plan_without_executor_reasoning() {
 
 #[tokio::test]
 async fn opaque_compaction_trigger_uses_planner_summary_and_replays() {
-    let compacted = checkpoint("opaque");
+    let mut compacted = checkpoint("opaque");
+    let kept = json!({"type":"message","role":"assistant",
+        "content":[{"type":"output_text","text":"kept"}]});
+    compacted["output"].as_array_mut().unwrap().insert(0, kept);
     let mut core = FakeCore::start([
         Json(compacted.clone()).into_response(),
         stream(
@@ -85,10 +88,25 @@ async fn opaque_compaction_trigger_uses_planner_summary_and_replays() {
             .into_iter()
             .map(Value::Object)
             .collect();
-        let [created, added, done, terminal] = events.as_slice() else {
-            panic!("expected four compaction events: {events:?}");
+        let (created, terminal) = (&events[0], events.last().unwrap());
+        let items: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["type"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("response.output_item.")
+            })
+            .collect();
+        let [message, kept, added, done] = items.as_slice() else {
+            panic!("expected two compaction items: {events:?}");
         };
         assert_eq!(created["type"], "response.created");
+        assert_eq!(message["type"], "response.output_item.added");
+        assert_eq!(kept["type"], "response.output_item.done");
+        assert_eq!(kept["item"]["phase"], message["item"]["phase"]);
+        assert_eq!(kept["item"]["phase"], "commentary");
+        assert_eq!(kept["item"]["content"][0]["annotations"], json!([]));
         assert_eq!(added["type"], "response.output_item.added");
         assert_eq!(done["type"], "response.output_item.done");
         assert_eq!(terminal["type"], "response.completed");

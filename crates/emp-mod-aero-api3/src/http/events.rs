@@ -100,6 +100,19 @@ impl Frames {
                     wire["id"] = item_id();
                 }
                 wire["status"] = json!("completed");
+                if wire["type"] == "message" {
+                    if wire["phase"] != "final_answer" {
+                        wire["phase"] = json!("commentary");
+                    }
+                    if let Some(parts) = wire["content"].as_array_mut() {
+                        for part in parts
+                            .iter_mut()
+                            .filter(|part| part["type"] == "output_text")
+                        {
+                            default_annotations(part);
+                        }
+                    }
+                }
                 &wire
             } else {
                 item
