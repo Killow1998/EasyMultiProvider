@@ -157,11 +157,10 @@ impl State {
         let was_direct = self.direct_checkpoint.is_some()
             && self.direct_checkpoint.as_ref() == self.latest_checkpoint();
         if was_direct != direct {
-            self.history.clone_from(&self.public);
+            self.history = self.readable_public_history();
             self.role = Role::Planner;
             self.plan.clear();
             self.executor_calls = 0;
-            self.finished = false;
             self.review_due.clear();
             self.pending.clear();
         }
@@ -257,8 +256,25 @@ pub async fn run<Recorded: Future<Output = ()> + Send>(
     upstream.remove("previous_response_id");
     upstream.insert("stream".into(), json!(true));
     upstream.insert("store".into(), json!(false));
-    if profile.direct() {
-        state.append(incoming, upstream.remove("_aero_visible_input"))?;
+    let direct = profile.direct();
+    let client_tools = if direct {
+        Vec::new()
+    } else {
+        let tools = tools::filtered(upstream.get("tools").map_or(&[], items));
+        let names = tools::names(&tools, &[]);
+        if names.contains(tools::EXIT) || names.contains(tools::ENTER) {
+            return Err(Error::aero(400, "handoff tool names are reserved by aero"));
+        }
+        tools
+    };
+    state.append(incoming, upstream.remove("_aero_visible_input"))?;
+    if state.finished {
+        return Err(Error::aero(
+            409,
+            "the previous turn is complete; a new user message is required",
+        ));
+    }
+    if direct {
         upstream.insert("model".into(), json!(profile.planner.model));
         upstream.insert("input".into(), json!(state.history));
         if let Some(effort) = &profile.planner.effort {
@@ -267,6 +283,7 @@ pub async fn run<Recorded: Future<Output = ()> + Send>(
         let (output, normalized, model_usage) =
             model_turn(upstream, None, false, backend, events, &observe).await?;
         let final_answer = !normalized.iter().any(is_tool_call);
+        state.finished = final_answer;
         state.history.extend(normalized);
         let mut usage = json!({});
         sum_usage(&mut usage, &model_usage);
@@ -276,18 +293,6 @@ pub async fn run<Recorded: Future<Output = ()> + Send>(
         events.accept(Event::Items(visible, final_answer)).await;
         events.accept(Event::Completed(usage)).await;
         return Ok(());
-    }
-    let client_tools = tools::filtered(upstream.get("tools").map_or(&[], items));
-    let names = tools::names(&client_tools, &[]);
-    if names.contains(tools::EXIT) || names.contains(tools::ENTER) {
-        return Err(Error::aero(400, "handoff tool names are reserved by aero"));
-    }
-    state.append(incoming, upstream.remove("_aero_visible_input"))?;
-    if state.finished {
-        return Err(Error::aero(
-            409,
-            "the previous turn is complete; a new user message is required",
-        ));
     }
     for field in ["include", "tool_choice", "metadata"] {
         upstream.remove(field);

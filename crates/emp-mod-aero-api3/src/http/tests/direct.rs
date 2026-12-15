@@ -1,6 +1,6 @@
 use super::*;
 
-fn same_route(mut envelope: Value) -> Value {
+pub(super) fn same_route(mut envelope: Value) -> Value {
     let profile = &mut envelope["settings"][0];
     profile["executor"] = profile["planner"].clone();
     envelope
@@ -119,8 +119,15 @@ async fn changing_mode_continues_only_public_history_and_restarts_at_planner() {
 #[tokio::test]
 async fn direct_compaction_keeps_single_route_checkpoint_without_a_summary_call() {
     let checkpoint = json!({"id":"checkpoint","object":"response.compaction",
-        "output":[{"type":"compaction","encrypted_content":"opaque"}],"usage":{"total_tokens":9}});
-    let mut core = FakeCore::start([Json(checkpoint.clone()).into_response()]).await;
+        "output":[
+            {"type":"message","role":"developer","content":[{"type":"input_text","text":"keep me"}]},
+            {"type":"compaction","encrypted_content":"opaque"}
+        ],"usage":{"total_tokens":9}});
+    let mut core = FakeCore::start([
+        Json(checkpoint.clone()).into_response(),
+        reply(json!([text("planner resumed")])),
+    ])
+    .await;
     let input = same_route(request(
         json!({"model":MODEL,"input":"compact me","instructions":"client"}),
     ));
@@ -139,4 +146,58 @@ async fn direct_compaction_keeps_single_route_checkpoint_without_a_summary_call(
     );
     assert!(body["reasoning"].is_null());
     assert!(core.calls.try_recv().is_err());
+    let next = request(json!({"model":MODEL,"input":response["output"]}));
+    core.send(next, StatusCode::OK).await;
+    let (path, headers, body) = core.calls.try_recv().unwrap();
+    assert_eq!(path, RESPONSES);
+    assert!(headers.contains_key("x-emp-aero-role-session"));
+    assert_eq!(body["model"], "plan");
+    assert_eq!(
+        &engine::items(&body["input"])[..2],
+        engine::items(&checkpoint["output"])
+    );
+    assert_eq!(
+        body["input"][2]["content"][0]["text"],
+        "Current role: planner"
+    );
+    assert!(core.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn direct_requires_a_new_user_after_final_answer_but_accepts_tool_output() {
+    let mut core = FakeCore::start([
+        reply(json!([text("first answer")])),
+        reply(json!([tool("lookup", json!({}))])),
+        reply(json!([text("answer after tool")])),
+    ])
+    .await;
+    let first = same_route(request(json!({"model":MODEL,"input":"start"})));
+    let first = core.send(first, StatusCode::OK).await;
+    core.calls.try_recv().unwrap();
+    let next =
+        |id: &Value, input| request(json!({"model":MODEL,"previous_response_id":id,"input":input}));
+    let empty = next(&first["id"], json!([]));
+    for envelope in [same_route(empty.clone()), empty] {
+        let error = core.send(envelope, StatusCode::CONFLICT).await;
+        assert_eq!(error["error"]["code"], "aero_error");
+        assert_eq!(
+            error["error"]["message"],
+            "the previous turn is complete; a new user message is required"
+        );
+        assert!(core.calls.try_recv().is_err());
+    }
+    let next_turn = same_route(next(&first["id"], json!("next user message")));
+    let called = core.send(next_turn, StatusCode::OK).await;
+    core.calls.try_recv().unwrap();
+    assert_eq!(called["output"][0]["call_id"], "lookup");
+    let result = json!({"type":"function_call_output","call_id":"lookup","output":"found"});
+    core.send(
+        same_route(next(&called["id"], json!([result]))),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        engine::items(&core.calls.try_recv().unwrap().2["input"]).last(),
+        Some(&result)
+    );
 }

@@ -7,6 +7,37 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use serde_json::{Value, json};
 
 impl State {
+    pub(super) fn readable_public_history(&self) -> Vec<Value> {
+        let compacted = normalize(self.compact_response["output"].clone());
+        let opaque = compacted.iter().any(|item| {
+            item["type"] == "compaction"
+                && item["encrypted_content"]
+                    .as_str()
+                    .is_none_or(|content| !content.starts_with("emp1:"))
+        });
+        let summary = self
+            .history
+            .first()
+            .filter(|item| item["type"] == "message" && item["role"] == "developer");
+        let Some(summary) = summary.filter(|_| {
+            opaque && self.public.starts_with(&compacted) && !self.history.starts_with(&compacted)
+        }) else {
+            return self.public.clone();
+        };
+        let mut summary = Some(summary.clone());
+        self.public
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                if index < compacted.len() && item["type"] == "compaction" {
+                    summary.take()
+                } else {
+                    Some(item.clone())
+                }
+            })
+            .collect()
+    }
+
     pub async fn compact(
         &mut self,
         mut body: Value,
