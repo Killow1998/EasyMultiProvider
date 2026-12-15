@@ -13,23 +13,26 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 emp-domain = { path = "../emp-domain" }
 emp-files = { path = "../emp-files" }
 emp-modules = { path = "../emp-modules" }
 emp-transport = { path = "../emp-transport" }
 percent-encoding = "2.3.2"
+reqwest = { version = "0.13.5", default-features = false }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 ryu = "1.0.23"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "0.10.9"
+shlex = "2.0.1"
 subtle = "2.6.1"
 tempfile = "3.27"
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 url = "2.5.8"
+uuid = { version = "1.28.0", features = ["v4"] }
 
 [dev-dependencies]
 emp-test-support = { path = "../emp-test-support" }

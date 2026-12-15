@@ -1,0 +1,296 @@
+use super::*;
+use axum::{body::Body, http::HeaderMap};
+use emp_test_support::fixture_dir;
+use rusqlite::Connection;
+use std::{collections::VecDeque, io, path::PathBuf, process::Command, sync::Mutex};
+use tokio::sync::mpsc;
+use tower::ServiceExt;
+
+const MODEL: &str = "aero/Pair";
+const SESSION: &str = "session";
+
+struct FakeCore {
+    app: Router,
+    calls: mpsc::UnboundedReceiver<(HeaderMap, Value)>,
+    state: tempfile::TempDir,
+}
+
+impl FakeCore {
+    async fn start(replies: impl IntoIterator<Item = Response>) -> Self {
+        let (send, calls) = mpsc::unbounded_channel();
+        let replies = Arc::new(Mutex::new(replies.into_iter().collect::<VecDeque<_>>()));
+        let route = post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            send.send((headers, body)).unwrap();
+            let response = replies.lock().unwrap().pop_front();
+            async { response.unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response()) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = NonZeroU16::new(listener.local_addr().unwrap().port());
+        let core = Router::new().route(RESPONSES, route);
+        tokio::spawn(async move { axum::serve(listener, core).await.unwrap() });
+        let state = fixture_dir().unwrap();
+        let store = Store::check(state.path()).unwrap();
+        let app = router(store, port, "module".into(), "core".into());
+        Self { app, calls, state }
+    }
+
+    async fn send(&self, envelope: Value, expected: StatusCode) -> Value {
+        let request = axum::http::Request::post(RESPONSES)
+            .header("authorization", "Bearer module")
+            .header("x-emp-operation", "operation")
+            .body(Body::from(envelope.to_string()))
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let (parts, body) = response.into_parts();
+        let payload = to_bytes(body, BODY_LIMIT).await.unwrap();
+        let output: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(parts.status, expected, "{output}");
+        output
+    }
+
+    fn database(&self) -> PathBuf {
+        self.state.path().join("sessions.sqlite3")
+    }
+}
+
+fn request(body: Value) -> Value {
+    json!({
+        "body":body, "caller_id":"local", "thread_id":SESSION, "route_id":"aero/pair",
+        "headers":{"session-id":"overridden","x-codex-thread-id":"codex","authorization":"private"},
+        "settings":[{"id":"aero/pair","name":"Pair","route_names":["aero/old"],
+            "planner":{"model":"plan","effort":"high"},"executor":{"model":"exec","effort":"low"}}]
+    })
+}
+
+fn completed(output: Value) -> Value {
+    json!({"status":"completed","output":output,"usage":{"input_tokens":5,"total_tokens":5}})
+}
+
+fn reply(output: Value) -> Response {
+    Json(completed(output)).into_response()
+}
+
+fn stream(data: Value) -> Response {
+    let data = format!("data: {data}");
+    ([(header::CONTENT_TYPE, "text/event-stream")], data).into_response()
+}
+
+fn text(value: &str) -> Value {
+    json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":value}]})
+}
+
+fn tool(name: &str, args: Value) -> Value {
+    json!({"type":"function_call","name":name,"call_id":name,"arguments":args.to_string()})
+}
+
+fn exit_plan() -> Value {
+    tool("exit_plan_mode", json!({"plan":"inspect"}))
+}
+
+#[tokio::test]
+async fn handoffs_hide_internal_tools_and_delegate_with_role_settings() {
+    let enter = tool("enter_plan_mode", json!({"reason":"verified"}));
+    let mut core = FakeCore::start([
+        reply(json!([tool("spawn_agent", json!({}))])),
+        reply(json!([exit_plan()])),
+        reply(json!([enter])),
+        stream(json!({"type":"response.completed","response":completed(json!([text("done")]))})),
+    ])
+    .await;
+    let input = request(json!({
+        "model":MODEL,"input":"start","stream":false,"reasoning":{"effort":"max"},"include":["reasoning.encrypted_content"]
+    }));
+    let output = core.send(input, StatusCode::OK).await;
+    assert_eq!(output["output"].as_array().unwrap().len(), 1);
+    assert_eq!(output["output"][0]["content"][0]["text"], "done");
+    assert_eq!(output["usage"]["total_tokens"], 20);
+
+    let key = session_key("local", SESSION, MODEL);
+    for (model, role, effort, receipt) in [
+        ("plan", "planner", "high", ""),
+        ("plan", "planner", "high", "spawn_agent"),
+        ("exec", "executor", "low", "exit_plan_mode"),
+        ("plan", "planner", "high", "enter_plan_mode"),
+    ] {
+        let (headers, body) = core.calls.try_recv().unwrap();
+        assert_eq!(body["model"], model);
+        assert_eq!(body["reasoning"], json!({"effort":effort}));
+        assert!(body.get("include").is_none());
+        if !receipt.is_empty() {
+            assert!(engine::items(&body["input"]).iter().any(|item| {
+                item["type"] == "function_call_output" && item["call_id"] == receipt
+            }));
+        }
+        for (name, expected) in [
+            ("authorization", "Bearer core"),
+            ("x-emp-operation", "operation"),
+            ("x-emp-client", "aero"),
+            ("user-agent", "aero/0.1"),
+            ("x-codex-thread-id", "codex"),
+        ] {
+            assert_eq!(headers[name], expected);
+        }
+        let model = digest(&to_raw_value(model).unwrap()).unwrap();
+        let role = digest(&to_raw_value(&(&key, role)).unwrap()).unwrap();
+        assert_eq!(headers["session-id"], format!("{SESSION}:{}", &model[..12]));
+        assert_eq!(headers["x-emp-aero-role-session"], role);
+    }
+}
+
+#[tokio::test]
+async fn malformed_handoffs_are_rejected() {
+    let read = tool("aero_list_files", json!({"path":"."}));
+    let core = FakeCore::start([
+        reply(json!([tool("exit_plan_mode", json!({"plan":"  "}))])),
+        reply(json!([exit_plan(), read])),
+    ])
+    .await;
+    for input in ["empty", "multiple"] {
+        let envelope = request(json!({"model":MODEL,"input":input}));
+        core.send(envelope, StatusCode::BAD_GATEWAY).await;
+    }
+}
+
+#[tokio::test]
+async fn planner_read_uses_the_latest_discovered_tool_and_restores_the_result_type() {
+    let mut read = tool("aero_list_files", json!({"path":"src dir"}));
+    read["call_id"] = json!("read-42");
+    let mut core =
+        FakeCore::start([reply(json!([read])), reply(json!([text("read verified")]))]).await;
+    let initial = request(json!({"model":MODEL,
+        "tools":[{"type":"namespace","name":"mcp","tools":[{"type":"function","name":"shell_command"}]}],
+        "input":[{"role":"user","content":"read"},{"type":"additional_tools","tools":[
+            {"type":"namespace","name":"mcp","tools":[{"type":"custom","name":"exec"}]}
+        ]}]
+    }));
+    let first = core.send(initial, StatusCode::OK).await;
+    let call = &first["output"][0];
+    assert_eq!(call["type"], "custom_tool_call");
+    assert_eq!(call["name"], "mcp.exec");
+    assert_eq!(call["call_id"], "read-42");
+    let code = call["input"].as_str().unwrap();
+    assert!(code.contains("rg --files --hidden -g '!.git' -- 'src dir'"));
+    let next = request(json!({"model":MODEL,"previous_response_id":first["id"],
+        "input":[{"type":"custom_tool_call_output","call_id":"read-42","output":"README"}]
+    }));
+    core.send(next, StatusCode::OK).await;
+    core.calls.try_recv().unwrap();
+    let (_, callback) = core.calls.try_recv().unwrap();
+    let restored = json!({"type":"function_call_output","call_id":"read-42","output":"README"});
+    assert!(engine::items(&callback["input"]).contains(&restored));
+}
+
+#[tokio::test]
+async fn continuation_requires_the_latest_id_in_scope_and_replay_does_not_delegate() {
+    let mut core =
+        FakeCore::start([reply(json!([text("first")])), reply(json!([text("next")]))]).await;
+    let first = request(json!({"model":MODEL,"input":"first"}));
+    let first = core.send(first, StatusCode::OK).await;
+    let next = request(json!({"model":MODEL,"previous_response_id":first["id"],"input":"next"}));
+    let next = core.send(next, StatusCode::OK).await;
+    core.calls.try_recv().unwrap();
+    let (_, callback) = core.calls.try_recv().unwrap();
+    assert!(callback.get("previous_response_id").is_none());
+    assert_eq!(callback["input"][0]["content"][0]["text"], "first");
+    assert_eq!(callback["input"][2]["content"][0]["text"], "next");
+    let replay = request(json!({"model":MODEL,"input":[
+        {"role":"user","content":"first"}, text("first"), {"role":"user","content":"next"}
+    ]}));
+    assert_eq!(core.send(replay, StatusCode::OK).await, next);
+    for (caller, session, model, id) in [
+        ("local", SESSION, MODEL, &first["id"]),
+        ("another", SESSION, MODEL, &next["id"]),
+        ("local", "another", MODEL, &next["id"]),
+        ("local", SESSION, "aero/old", &next["id"]),
+    ] {
+        let mut input = request(json!({"model":model,"previous_response_id":id,"input":"later"}));
+        input["caller_id"] = json!(caller);
+        input["thread_id"] = json!(session);
+        let error = core.send(input, StatusCode::BAD_REQUEST).await;
+        assert_eq!(error["error"]["code"], "previous_response_not_found");
+    }
+    assert!(core.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn executor_failure_does_not_commit_or_fall_back_to_planner() {
+    let detail = json!({"error":{"code":"workspace_denied","message":"denied"}});
+    let core = FakeCore::start([
+        reply(json!([text("saved")])),
+        reply(json!([exit_plan()])),
+        StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        reply(json!([exit_plan()])),
+        (StatusCode::FORBIDDEN, Json(detail.clone())).into_response(),
+    ])
+    .await;
+    let first = request(json!({"model":MODEL,"input":"first"}));
+    let first = core.send(first, StatusCode::OK).await;
+    let db = Connection::open(core.database()).unwrap();
+    let saved = || -> rusqlite::Result<String> {
+        db.query_row("SELECT state FROM sessions", [], |row| row.get(0))
+    };
+    let before = saved().unwrap();
+    let next = request(json!({"model":MODEL,"previous_response_id":first["id"],"input":"next"}));
+    core.send(next.clone(), StatusCode::BAD_GATEWAY).await;
+    assert_eq!(saved().unwrap(), before);
+    assert_eq!(core.send(next, StatusCode::FORBIDDEN).await, detail);
+    assert_eq!(saved().unwrap(), before);
+    assert_eq!(core.calls.len(), 5);
+}
+
+#[tokio::test]
+async fn python_reads_a_legacy_session_after_rust_continues_it() {
+    let fixture = include_str!("../../../../modules/aero/fixtures/legacy-compacted-session.json");
+    let fixture: Value = serde_json::from_str(fixture).unwrap();
+    let mut core = FakeCore::start([
+        reply(json!([text("executor report")])),
+        reply(json!([text("reviewed")])),
+    ])
+    .await;
+    let db = Connection::open(core.database()).unwrap();
+    let key = fixture["key"].as_str().unwrap();
+    let state = fixture["state"].to_string();
+    let create = "CREATE TABLE sessions (id TEXT PRIMARY KEY, state TEXT NOT NULL)";
+    db.execute(create, []).unwrap();
+    db.execute("INSERT INTO sessions VALUES (?, ?)", [key, &state])
+        .unwrap();
+    drop(db);
+    let mut input = request(fixture["request"].clone());
+    input["thread_id"] = fixture["session"].clone();
+    input["settings"] = json!([{"id":"aero/legacy","name":"Legacy pair","route_names":[],
+        "planner":fixture["profile"]["planner"],"executor":fixture["profile"]["executor"]}]);
+    let response = core.send(input, StatusCode::OK).await;
+    let (_, executor) = core.calls.try_recv().unwrap();
+    assert_eq!(executor["model"], "executor-fixture");
+    assert!(executor.get("reasoning").is_none());
+    assert_eq!(executor["input"][0], fixture["state"]["history"][0]);
+    let script = r#"
+import json, sqlite3, sys
+key, before, response = (json.loads(arg) for arg in sys.argv[2:])
+with sqlite3.connect(sys.argv[1]) as db:
+    [(actual, encoded)] = db.execute("SELECT id, state FROM sessions")
+state = json.loads(encoded)
+assert actual == key and state["response"] == response
+assert state["role"] == "planner" and state["finished"] is True
+assert state["executor_calls"] == 2 and state["review_due"] == "" and state["pending"] == {}
+assert state["history"][:1] == before["history"] and state["public"][:1] == before["public"]
+assert isinstance(state["request"], str)
+for name in ("users", "plan", "compact_request", "compact_response"):
+    assert state[name] == before[name], name
+"#;
+    let result = Command::new("python3")
+        .args(["-I", "-c", script])
+        .arg(core.database())
+        .args([fixture["key"].to_string(), state, response.to_string()])
+        .output();
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!("skipping Python state read: python3 not found")
+        }
+        result => {
+            let output = result.unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}

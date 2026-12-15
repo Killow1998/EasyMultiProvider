@@ -14,19 +14,19 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Deserialize, Serialize)]
-struct Profile {
+pub(crate) struct Profile {
     id: String,
     name: String,
-    planner: Role,
-    executor: Role,
+    pub planner: Role,
+    pub executor: Role,
     route_names: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize)]
-struct Role {
-    model: String,
+pub(crate) struct Role {
+    pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<String>,
+    pub effort: Option<String>,
 }
 
 fn role(choice: &Value) -> Result<Role, ResponseError> {
@@ -46,6 +46,11 @@ fn role(choice: &Value) -> Result<Role, ResponseError> {
 }
 
 impl Profile {
+    pub fn matches(&self, model: &str) -> bool {
+        self.routes()
+            .any(|route| route == model || encoded(&route) == model)
+    }
+
     fn routes(&self) -> impl Iterator<Item = String> + '_ {
         std::iter::once(format!("aero/{}", self.name)).chain(self.route_names.iter().cloned())
     }
