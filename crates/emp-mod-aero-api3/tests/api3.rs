@@ -10,8 +10,6 @@ use std::{
     time::Duration,
 };
 
-const PYTHON_PANEL: &[u8] = include_bytes!("../../../modules/aero/web-api3/panel.js");
-
 fn worker() -> Command {
     let mut worker = Command::new(env!("CARGO_BIN_EXE_empmod-aero-api3"));
     worker.stdin(Stdio::piped()).stderr(Stdio::piped());
@@ -97,7 +95,7 @@ fn probe_manifest_panel_and_activation() {
         "Aero panel unavailable",
     );
     let panel = rpc(&peer, "module.panel.read", json!({"entry":"panel.js"})).unwrap();
-    assert_eq!(panel.as_str().unwrap().as_bytes(), PYTHON_PANEL);
+    assert_eq!(panel.as_str().unwrap(), include_str!("../web/panel.js"));
     assert_eq!(rpc(&peer, "aero.drain", json!(0)).unwrap(), true);
     assert_eq!(fs::read(&store).unwrap(), b"not a database");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);

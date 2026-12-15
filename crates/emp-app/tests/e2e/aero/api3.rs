@@ -465,10 +465,13 @@ fn packaged_settings_and_catalog_agree_with_api2() {
         Some("text/javascript; charset=utf-8")
     );
     assert_eq!(esm.header("cache-control"), Some("no-store"));
-    assert_eq!(
-        esm.text(),
-        include_str!("../../../../../modules/aero/web-api3/panel.js").replace("\r\n", "\n")
-    );
+    let version = status["active_version"].as_str().unwrap();
+    let source = if supports_direct(version) {
+        include_str!("../../../../emp-mod-aero-api3/web/panel.js")
+    } else {
+        include_str!("../../../../../modules/aero/web-api3/panel.js")
+    };
+    assert_eq!(esm.text(), source.replace("\r\n", "\n"));
     let foreign = crate::support::http::http(
         new.port,
         "GET",
@@ -851,6 +854,102 @@ fn ws_event(socket: &mut crate::support::WebSocket, kind: &str, deadline: &Deadl
             "{event}"
         );
     }
+}
+
+fn supports_direct(version: &str) -> bool {
+    emp_updater::release::module_version(version).unwrap() >= (0, 11, 0, false, 0)
+}
+
+#[test]
+#[ignore = "needs packaged API3 Aero"]
+fn packaged_api3_uses_one_model_only_for_equal_routes_and_efforts() {
+    let upstream = Upstream::start();
+    let workspace = inference_fixture(&upstream);
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
+    config["aero_profiles"] = json!([
+        {"id":"aero/equal","name":"Equal","planner":{"model":"responses/model","effort":"high"},
+            "executor":{"model":"responses/model","effort":"high"}},
+        {"id":"aero/distinct","name":"Distinct","planner":{"model":"responses/model","effort":"high"},
+            "executor":{"model":"responses/model","effort":"low"}}
+    ]);
+    workspace.write_config(config);
+    let emp = start_aero(&workspace, true, false);
+    let status = emp.status("aero");
+    let version = status["active_version"]
+        .as_str()
+        .expect("loaded Aero version");
+    for (model, session, websocket, equal) in [
+        ("aero/Equal", "equal-http", false, true),
+        ("aero/Equal", "equal-ws", true, true),
+        ("aero/Distinct", "distinct-http", false, false),
+    ] {
+        let direct = equal && supports_direct(version);
+        let mut replies = Vec::new();
+        if !direct {
+            replies.push(super::response("resp_plan", json!({"type":"function_call",
+                "name":"exit_plan_mode","call_id":"call_plan","arguments":r#"{"plan":"private plan"}"#}), 2, 3));
+            replies.push(super::response(
+                "resp_exec",
+                super::message("msg_exec", "executor report"),
+                2,
+                3,
+            ));
+        }
+        replies.push(super::response(
+            "resp_done",
+            super::message("msg_done", "caller answer"),
+            2,
+            3,
+        ));
+        upstream.reply_response_script(&replies);
+        let mut body = json!({"model":model,"input":"start","instructions":"client instructions"});
+        let response = if websocket {
+            let deadline = Deadline::after(io_timeout());
+            let mut ws = crate::support::WebSocket::connect_with_thread(
+                emp.port,
+                &format!("thread-id: {session}\r\n"),
+            );
+            body["type"] = json!("response.create");
+            ws.send_json(&body, &deadline);
+            ws_event(&mut ws, "response.completed", &deadline)["response"].clone()
+        } else {
+            let reply = post_inference(&emp, "/v1/responses", session, &body);
+            assert_eq!(reply.status, 200, "{}", reply.text());
+            reply.json()
+        };
+        assert_eq!(response["model"], model);
+        assert_eq!(
+            response["usage"]["total_tokens"],
+            if direct { 5 } else { 15 }
+        );
+        assert!(response["output"].to_string().contains("caller answer"));
+        let first = upstream.next_forwarded().body.unwrap();
+        assert_eq!(first["model"], "upstream-model");
+        assert_eq!(first["reasoning"]["effort"], "high");
+        if direct {
+            assert_eq!(first["instructions"], "client instructions");
+            assert!(!first.to_string().contains("exit_plan_mode"));
+        } else {
+            assert!(
+                first["instructions"]
+                    .to_string()
+                    .contains("<aero_protocol>")
+            );
+            let executor = upstream.next_forwarded().body.unwrap();
+            assert_eq!(
+                executor["reasoning"]["effort"],
+                if equal { "high" } else { "low" }
+            );
+            assert!(executor["input"].to_string().contains("private plan"));
+            assert_eq!(
+                upstream.next_forwarded().body.unwrap()["reasoning"]["effort"],
+                "high"
+            );
+        }
+        upstream.assert_idle();
+    }
+    emp.stop();
 }
 
 #[test]

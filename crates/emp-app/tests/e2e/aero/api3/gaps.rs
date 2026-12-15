@@ -317,6 +317,7 @@ fn legacy_opaque_checkpoint_resumes_and_replays_without_forwarding_ciphertext() 
     let mut config: Value =
         serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
     config["aero_profiles"][0]["name"] = json!("Legacy pair");
+    config["aero_profiles"][0]["planner"]["effort"] = json!("high");
     workspace.write_config(config);
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../../../../modules/aero/fixtures/legacy-compacted-session.json"

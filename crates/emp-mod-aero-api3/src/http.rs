@@ -352,6 +352,7 @@ async fn respond_authorized(http: &Http, mut parts: Parts, body: Body) -> Result
         let _cancel_on_drop = cancel_on_drop;
         let mut output = Output::new(&model, frames);
         let result = async {
+            state.prepare_mode(profile.direct());
             if compact {
                 output.response = state
                     .compact(
@@ -381,10 +382,11 @@ async fn respond_authorized(http: &Http, mut parts: Parts, body: Body) -> Result
                 state.request = Some(fingerprint);
                 state.response = output.response.clone();
             }
+            state.remember_mode(profile.direct());
             row.commit(serde_json::to_string(&state)?, connection)
                 .await?;
             if compact {
-                observe(state.compacted_event()).await;
+                observe(state.compacted_event(profile.direct())).await;
                 if let Some(frames) = &mut output.frames {
                     frames.replay(&output.response, true).await;
                 }

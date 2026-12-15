@@ -20,17 +20,20 @@ impl State {
             body.as_object_mut().unwrap().remove("_aero_visible_input"),
         )?;
         let planner = &profile.planner;
-        let context = format!(
-            "Current role: {}\nCurrent implementation plan:\n{}",
-            self.role, self.plan
-        );
+        let direct = profile.direct();
         let mut history: Vec<_> = self
             .history
             .iter()
             .filter(|item| item["type"] != "reasoning")
             .cloned()
             .collect();
-        history.push(message("developer", &context));
+        if !direct {
+            let context = format!(
+                "Current role: {}\nCurrent implementation plan:\n{}",
+                self.role, self.plan
+            );
+            history.push(message("developer", &context));
+        }
         let request = json!({
             "model":planner.model,"input":history,
             "instructions":body["instructions"].as_str().unwrap_or_default()
@@ -38,7 +41,7 @@ impl State {
         let mut response = backend.request(COMPACT, Some(request), None, None).await?;
         let output = response["output"]
             .as_array()
-            .filter(|items| items.iter().all(Value::is_object))
+            .filter(|items| (!direct || !items.is_empty()) && items.iter().all(Value::is_object))
             .ok_or_else(|| Error::aero(502, "The compaction model returned no output"))?;
         let mut portable = Vec::new();
         for checkpoint in output
@@ -58,7 +61,7 @@ impl State {
             .cloned()
             .unwrap_or_default()
             .into();
-        if summary.is_empty() {
+        if !direct && summary.is_empty() {
             let mut request = json!({
                 "model":planner.model,"input":output,"tools":[],"stream":true,"store":false,
                 "instructions":"Return a concise, readable checkpoint summary of the conversation. Preserve the task, current plan, progress, tool evidence, decisions, user constraints and remaining work. Return only the summary."
@@ -79,7 +82,7 @@ impl State {
                 .join("\n");
             sum_usage(&mut usage, &readable["usage"]);
         }
-        if summary.trim().is_empty() {
+        if !direct && summary.trim().is_empty() {
             return Err(Error::aero(
                 502,
                 "The compaction model returned an empty summary",
@@ -91,8 +94,12 @@ impl State {
             response["object"] = json!("response");
             response["status"] = json!("completed");
         }
-        self.history = vec![message("developer", &summary)];
         self.public = normalize(response["output"].clone());
+        self.history = if summary.trim().is_empty() {
+            self.public.clone()
+        } else {
+            vec![message("developer", &summary)]
+        };
         self.users = users_digest(&self.public)?;
         self.compact_request = Some(fingerprint);
         self.compact_response = response.clone();
@@ -100,10 +107,11 @@ impl State {
         Ok(response)
     }
 
-    pub fn compacted_event(&self) -> Value {
+    pub fn compacted_event(&self, direct: bool) -> Value {
         json!({
-            "kind":"compacted","role":self.role,
-            "summary_characters":self.history[0]["content"][0]["text"].as_str().unwrap().chars().count()
+            "kind":"compacted","role":if direct { "direct".into() } else { self.role.to_string() },
+            "summary_characters":self.history.first().and_then(|item| item.pointer("/content/0/text"))
+                .and_then(Value::as_str).map_or(0, |text| text.chars().count())
         })
     }
 }

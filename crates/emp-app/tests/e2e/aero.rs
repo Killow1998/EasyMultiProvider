@@ -507,7 +507,7 @@ fn callback_completes_with_public_slots_full_and_during_drain(api3: bool) {
             {"id":"fixture/model","provider":"fixture","upstream_id":"callback-upstream","enabled":true},
             {"id":"public/model","provider":"public","upstream_id":"public-upstream","enabled":true}
         ],
-        "aero_profiles": [{"id":"aero/saturation","name":"Saturation","planner":{"model":"fixture/model"},"executor":{"model":"fixture/model"}}]
+        "aero_profiles": [{"id":"aero/saturation","name":"Saturation","planner":{"model":"fixture/model","effort":"high"},"executor":{"model":"fixture/model"}}]
     }));
     let (emp, workers, release) = if api3 {
         let emp = api3::start_aero(&workspace, true, false);
