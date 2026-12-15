@@ -226,6 +226,46 @@ async fn failed_sqlite_commit_rolls_back_and_preserves_the_old_row() {
 }
 
 #[tokio::test]
+async fn first_read_recovers_a_hot_journal_left_by_a_crash() {
+    let root = fixture_dir().unwrap();
+    let (live, crashed) = (root.path().join("live"), root.path().join("crashed"));
+    fs::create_dir_all(&live).unwrap();
+    fs::create_dir_all(&crashed).unwrap();
+    let journal = "sessions.sqlite3-journal";
+    let mut writer = Connection::open(live.join(DATABASE)).unwrap();
+    writer
+        .execute_batch(&format!(
+            "PRAGMA journal_mode=DELETE; PRAGMA cache_size=1; {CREATE}"
+        ))
+        .unwrap();
+    writer.execute(SAVE, ["key", "committed"]).unwrap();
+    let transaction = writer.transaction().unwrap();
+    let filler = "x".repeat(4096);
+    for index in 0..64 {
+        transaction
+            .execute(SAVE, [index.to_string(), filler.clone()])
+            .unwrap();
+    }
+    transaction.execute(SAVE, ["key", "uncommitted"]).unwrap();
+    for name in [DATABASE, journal] {
+        fs::copy(live.join(name), crashed.join(name)).unwrap();
+    }
+    drop(transaction);
+    let read_only = Connection::open_with_flags(crashed.join(DATABASE), READ).unwrap();
+    assert!(
+        read_only
+            .query_row(LOAD, ["key"], |row| row.get::<_, String>(0))
+            .is_err()
+    );
+    drop(read_only);
+    let store = Store::check(&crashed).unwrap();
+    let token = CancellationToken::new();
+    let session = store.session("key".into(), &token).await.unwrap();
+    assert_eq!(session.load().await.unwrap().as_deref(), Some("committed"));
+    assert!(!crashed.join(journal).exists());
+}
+
+#[tokio::test]
 async fn same_session_serializes_other_sessions_progress_and_waiters_can_cancel() {
     let root = fixture_dir().unwrap();
     let store = Store::check(root.path()).unwrap();

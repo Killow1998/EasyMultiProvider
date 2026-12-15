@@ -194,6 +194,21 @@ impl Inner {
     fn ensure_directory(&self) -> io::Result<()> {
         create_private_directory(&self.directory).map_err(io::Error::other)
     }
+
+    fn existing<'a>(
+        &self,
+        db: &'a mut Option<Connection>,
+    ) -> Result<Option<&'a mut Connection>, StoreError> {
+        if db.is_none() {
+            let path = self.directory.join(DATABASE);
+            let Some((file, _)) = open_regular(&path).map_err(io::Error::from)? else {
+                return Ok(None);
+            };
+            set_private_file_mode(&file, 0o600).map_err(io::Error::other)?;
+            *db = Some(Connection::open_with_flags(path, WRITE)?);
+        }
+        Ok(db.as_mut())
+    }
 }
 
 impl Session {
@@ -201,16 +216,11 @@ impl Session {
         let store = self.store.clone();
         let key = self.key.clone();
         tokio::task::spawn_blocking(move || {
-            let db = store.0.db.lock().unwrap();
-            let read = |db: &Connection| db.query_row(LOAD, [&key], |row| row.get(0)).optional();
-            if let Some(db) = db.as_ref() {
-                return Ok(read(db)?);
-            }
-            let path = store.0.directory.join(DATABASE);
-            if open_regular(&path).map_err(io::Error::from)?.is_none() {
+            let mut db = store.0.db.lock().unwrap();
+            let Some(db) = store.0.existing(&mut db)? else {
                 return Ok(None);
-            }
-            Ok(read(&Connection::open_with_flags(path, READ)?)?)
+            };
+            Ok(db.query_row(LOAD, [&key], |row| row.get(0)).optional()?)
         })
         .await?
     }
@@ -224,20 +234,16 @@ impl Session {
         if self.cancelled.is_cancelled() {
             return Err(StoreError::Cancelled);
         }
-        if connection.is_none() {
-            let inner = &self.store.0;
+        let inner = &self.store.0;
+        if inner.existing(&mut connection)?.is_none() {
             inner.ensure_directory()?;
             let path = inner.directory.join(DATABASE);
-            if let Some((file, _)) = open_regular(&path).map_err(io::Error::from)? {
-                set_private_file_mode(&file, 0o600).map_err(io::Error::other)?;
-            } else {
-                let temporary = tempfile::NamedTempFile::new_in(&inner.directory)?;
-                set_private_file_mode(temporary.as_file(), 0o600).map_err(io::Error::other)?;
-                Connection::open_with_flags(temporary.path(), WRITE)?.execute_batch(CREATE)?;
-                temporary
-                    .persist_noclobber(&path)
-                    .map_err(|error| error.error)?;
-            }
+            let temporary = tempfile::NamedTempFile::new_in(&inner.directory)?;
+            set_private_file_mode(temporary.as_file(), 0o600).map_err(io::Error::other)?;
+            Connection::open_with_flags(temporary.path(), WRITE)?.execute_batch(CREATE)?;
+            temporary
+                .persist_noclobber(&path)
+                .map_err(|error| error.error)?;
             *connection = Some(Connection::open_with_flags(&path, WRITE)?);
         }
         let transaction = connection.as_mut().unwrap().transaction()?;
