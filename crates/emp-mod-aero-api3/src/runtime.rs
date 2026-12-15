@@ -1,12 +1,13 @@
 use crate::{API, INTERNAL_ERROR, INVALID_PARAMS, rpc_error};
 use axum::{
-    Router,
+    Extension, Router,
     extract::State,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::IntoResponse,
     routing::post,
     serve::IncomingStream,
 };
+use emp_mod_aero_api3::store::Store;
 use emp_modules::{
     handshake::Initialize,
     peer::{CancellationToken, ResponseError},
@@ -16,6 +17,7 @@ use std::{
     future::ready,
     io,
     num::NonZeroU16,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -39,7 +41,8 @@ enum Endpoint {
     #[default]
     Uninitialized,
     Bound {
-        activate: Option<oneshot::Sender<()>>,
+        directory: PathBuf,
+        activate: Option<oneshot::Sender<Store>>,
         stop: oneshot::Sender<()>,
         task: JoinHandle<io::Result<()>>,
         connections: watch::Receiver<usize>,
@@ -78,13 +81,16 @@ impl Runtime {
         let (activate, activated) = oneshot::channel();
         let (stop, stopped) = oneshot::channel();
         let (count, connections) = watch::channel(0);
+        let directory = input.state_dir;
+        let bearer = Arc::<str>::from(format!("Bearer {}", input.module_bearer));
         let task = self.executor.spawn(async move {
-            if activated.await.is_ok() {
+            if let Ok(store) = activated.await {
                 let app = Router::new()
                     .route(RESPONSES, post(unavailable))
                     .route(COMPACT, post(unavailable))
                     .method_not_allowed_fallback(|| async { StatusCode::NOT_FOUND })
-                    .with_state(Arc::<str>::from(format!("Bearer {}", input.module_bearer)));
+                    .with_state(bearer)
+                    .layer(Extension(store));
                 let connections = service_fn(move |_: IncomingStream<'_, _>| {
                     count.send_modify(|active| *active += 1);
                     let connection = Arc::new(Connection(count.clone()));
@@ -103,6 +109,7 @@ impl Runtime {
             Ok(())
         });
         *endpoint = Endpoint::Bound {
+            directory,
             activate: Some(activate),
             stop,
             task,
@@ -111,19 +118,33 @@ impl Runtime {
         Ok(port)
     }
 
-    pub fn activate(&self, cancelled: &CancellationToken) -> Result<(), ResponseError> {
+    pub fn activate(
+        &self,
+        state_dir: Option<PathBuf>,
+        cancelled: &CancellationToken,
+    ) -> Result<(), ResponseError> {
         let mut endpoint = self.endpoint.lock().unwrap();
         let error = || rpc_error(INVALID_PARAMS, "Aero cannot activate");
-        let Endpoint::Bound { activate, .. } = &mut *endpoint else {
+        let Endpoint::Bound {
+            directory,
+            activate,
+            ..
+        } = &mut *endpoint
+        else {
             return Err(error());
         };
+        if activate.is_none() || cancelled.is_cancelled() {
+            return Err(error());
+        }
+        let store = Store::check(state_dir.as_deref().unwrap_or(directory))
+            .map_err(|error| rpc_error(error.activation_code(), "Aero state unavailable"))?;
         if cancelled.is_cancelled() {
             return Err(error());
         }
         activate
             .take()
             .ok_or_else(error)?
-            .send(())
+            .send(store)
             .map_err(|_| error())
     }
 

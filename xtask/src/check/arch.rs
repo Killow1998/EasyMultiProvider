@@ -24,6 +24,7 @@ const NORMAL_BUILD: &[(&str, &str)] = &[
     ("emp-config", "emp-storage"),
     ("emp-context", "emp-domain"),
     ("emp-mod-aero-api3", "emp-domain"),
+    ("emp-mod-aero-api3", "emp-files"),
     ("emp-mod-aero-api3", "emp-modules"),
     ("emp-mod-aero-api3", "emp-transport"),
     ("emp-mod-aggregate", "emp-modules"),
