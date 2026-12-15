@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## 0.16.3 (2026-12-15)
+
+### 中文
+
+#### 使用改进
+
+- **重连时，EMP 会提示为什么可能要多等一会儿。** 桌面通知会区分 WebSocket 中断和已改用 HTTP 传输。改用 HTTP 后，Codex 可能需要重新上传会话历史。重连次数和等待时间由 Codex 决定。
+
+#### 问题修复
+
+- **长会话上传不再沿用建连时限。** 上游暂时停止读取时，EMP 不会因为建连时限已过而中断上传。一次断线也不会让同一账号的其他会话跟着改走 HTTP。
+- **历史压缩中断后，不必从头做摘要。** 在 EMP 仍运行且缓存可用时，重试同一批历史会复用已完成的分片。若只有最后的合并失败，就只需重新合并。
+- **OpenAI CPA 丢失单条响应时，后续仍可增量续接。** 只有号池明确拒绝续接参数时，EMP 才会暂时改发完整历史。
+
+### English
+
+#### Improved
+
+- **Desktop notifications explain slower uploads during recovery.** EMP distinguishes a WebSocket interruption from an actual switch to HTTP, which can require uploading the conversation again. Codex controls reconnect attempts and how long to wait.
+
+#### Fixed
+
+- **Long conversations no longer inherit the connection timeout.** EMP keeps uploading when the upstream pauses reads. One dropped connection no longer switches other conversations on the same account to HTTP.
+- **Interrupted history summaries can resume.** Retrying the same history reuses completed batches while they remain in the running EMP instance’s cache. If only the final merge failed, only that merge needs to run again.
+- **OpenAI CPA can resume incremental turns after losing a response ID.** EMP temporarily switches to full history only when the pool explicitly rejects the continuation parameter.
+
 ## 0.16.2 (2026-12-14)
 
 ### 中文
