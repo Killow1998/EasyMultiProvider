@@ -20,6 +20,7 @@ use std::{
 
 #[cfg(unix)]
 use emp_modules::peer::CallError;
+mod gaps;
 #[cfg(unix)]
 mod handoff;
 

@@ -34,6 +34,7 @@ struct Reply {
 }
 
 struct GatedReply {
+    before_head: bool,
     tail: Option<Vec<u8>>,
     released: Mutex<Receiver<()>>,
     observe_socket: Option<Sender<TcpStream>>,
@@ -51,9 +52,17 @@ impl GatedReply {
 pub struct StreamGate {
     release: Sender<()>,
     observation: Observation<()>,
+    held: Receiver<()>,
 }
 
 impl StreamGate {
+    #[allow(dead_code, reason = "Used by the packaged Aero E2E target")]
+    pub fn wait_until_held(&self, deadline: &Deadline) {
+        self.held
+            .recv_timeout(deadline.remaining())
+            .expect("upstream reached the gate");
+    }
+
     pub fn finish(self) {
         self.release.send(()).expect("release upstream tail");
     }
@@ -150,13 +159,25 @@ impl Upstream {
     }
 
     pub fn gate_stream(&self, first: String, tail: Option<String>) -> StreamGate {
+        self.gate_response(first, tail, false)
+    }
+
+    #[allow(dead_code, reason = "Used by the packaged Aero E2E target")]
+    pub fn gate_before_head(&self) -> StreamGate {
+        self.gate_response(String::new(), None, true)
+    }
+
+    fn gate_response(&self, first: String, tail: Option<String>, before_head: bool) -> StreamGate {
         let (socket, sockets) = mpsc::channel();
-        let release = self.configure_gated_reply("text/event-stream", first, tail, Some(socket));
+        let (ready, held) = mpsc::channel();
+        let release =
+            self.configure_gated_reply("text/event-stream", first, tail, Some(socket), before_head);
         let observation = Observation::spawn(move |probe| {
             probe.observe(|deadline| {
                 let stream = sockets
                     .recv_timeout(deadline.remaining())
                     .expect("gated upstream socket");
+                let _ = ready.send(());
                 match deadline.io(stream).peek(&mut [0]) {
                     Ok(0) => {}
                     Err(error)
@@ -171,12 +192,13 @@ impl Upstream {
         StreamGate {
             release,
             observation,
+            held,
         }
     }
 
     #[cfg(target_os = "linux")]
     pub fn hold_stream(&self, first: String, tail: String) -> Sender<()> {
-        self.configure_gated_reply("text/event-stream", first, Some(tail), None)
+        self.configure_gated_reply("text/event-stream", first, Some(tail), None, false)
     }
 
     #[cfg(target_os = "linux")]
@@ -190,6 +212,7 @@ impl Upstream {
             String::new(),
             Some(value.to_string()),
             None,
+            false,
         )
     }
 
@@ -199,10 +222,12 @@ impl Upstream {
         first: String,
         tail: Option<String>,
         observe_socket: Option<Sender<TcpStream>>,
+        before_head: bool,
     ) -> Sender<()> {
         self.configure(200, content_type, first);
         let (release, released) = mpsc::channel();
         self.reply.lock().expect("reply").gate = Some(Arc::new(GatedReply {
+            before_head,
             tail: tail.map(String::into_bytes),
             released: Mutex::new(released),
             observe_socket,
@@ -329,6 +354,12 @@ fn serve_upstream(
     };
     let reply = scripted.as_ref().unwrap_or(reply);
     let _ = sender.send(request);
+    if let Some(gate) = &reply.gate
+        && gate.before_head
+        && !gate.wait_for_tail(&stream)
+    {
+        return;
+    }
     let length = reply.body.len()
         + reply
             .gate
@@ -356,6 +387,7 @@ fn serve_upstream(
         }
     }
     if let Some(gate) = &reply.gate
+        && !gate.before_head
         && gate.wait_for_tail(&stream)
         && let Some(tail) = &gate.tail
     {
