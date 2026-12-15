@@ -519,6 +519,25 @@ fn unavailable_pair_is_hidden_but_editable_and_does_not_fall_back() {
         let restored = save_pairing(&original);
         assert_eq!(restored.status, 200, "{}", restored.text());
     }
+    let mut auto_review = original.clone();
+    auto_review["id"] = json!("aero/auto-review");
+    auto_review["name"] = json!("codex-auto-review");
+    let saved = save_pairing(&auto_review);
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    let route = original["planner"]["model"].as_str().unwrap();
+    change_route(route, false);
+    let hidden = json!({"model":"aero/codex-auto-review","input":"Hidden review name"});
+    for path in [RESPONSES, COMPACT] {
+        let error = post_inference(&emp, path, "hidden-auto-review", &hidden);
+        assert_eq!(error.status, 404, "{path}: {}", error.text());
+        assert_eq!(
+            error.json()["error"]["message"],
+            "EMP 请求处理出错\n[EMP] unknown model: aero/codex-auto-review"
+        );
+    }
+    change_route(route, true);
+    planner.assert_no_request();
+    executor.assert_no_request();
     planner.reply_response_script(&[answer("After route restoration")]);
     let resumed = complete(&emp, RESPONSES, "hidden-pair", &resume);
     assert_answer(&resumed, "After route restoration");

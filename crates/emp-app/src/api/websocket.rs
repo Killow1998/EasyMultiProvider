@@ -398,11 +398,18 @@ async fn responses_turns(
             (Ok(snapshot), Some(model)) => {
                 block_in_place(|| backend::lookup_backend(state, snapshot, model, false))
             }
-            (Ok(_), None) => CatalogOutcome::Complete(None),
+            (Ok(_), None) => CatalogOutcome::Complete(backend::Backend::Absent),
             (Err(_), _) => CatalogOutcome::Unavailable,
         };
         let backend = match target {
-            CatalogOutcome::Complete(target) => target,
+            CatalogOutcome::Complete(backend::Backend::Hidden(error)) => {
+                let error = emp_websocket_error(error.status(), "router_error", &error.to_string());
+                if websocket.send_json(&error).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            CatalogOutcome::Complete(target) => target.target(),
             _ => {
                 let (status, code, message) = backend::UNAVAILABLE;
                 if websocket

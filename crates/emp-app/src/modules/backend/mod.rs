@@ -17,6 +17,7 @@ use crate::{
         observation::request::{Phase, RequestObservation},
     },
 };
+use emp_domain::RouteResolutionError;
 use emp_modules::{
     handshake::OPERATION_HEADER,
     manifest::backend::{BackendInput, BackendRequest},
@@ -32,12 +33,27 @@ pub(crate) struct BackendTarget<'a> {
     settings: Option<&'a Value>,
 }
 
+pub(crate) enum Backend<'a> {
+    Absent,
+    Hidden(RouteResolutionError),
+    Target(BackendTarget<'a>),
+}
+
+impl<'a> Backend<'a> {
+    pub(crate) fn target(self) -> Option<BackendTarget<'a>> {
+        match self {
+            Self::Target(target) => Some(target),
+            Self::Absent | Self::Hidden(_) => None,
+        }
+    }
+}
+
 pub(crate) fn lookup_backend<'a>(
     state: &ServerState,
     snapshot: &'a BackendRoutes,
     model: &str,
     compact: bool,
-) -> CatalogOutcome<Option<BackendTarget<'a>>> {
+) -> CatalogOutcome<Backend<'a>> {
     let routes = &snapshot.routes;
     let Some((route, route_id)) = routes
         .route(model)
@@ -46,13 +62,13 @@ pub(crate) fn lookup_backend<'a>(
         return if routes.unpublished_backend(model) {
             CatalogOutcome::Pending
         } else {
-            CatalogOutcome::Complete(None)
+            CatalogOutcome::Complete(Backend::Absent)
         };
     };
     let registry = &state.backend.modules.registry;
     let active = registry.get(&route.owner);
     if active.is_none() && route.owner == "aero" && registry.aero_uses_api2() {
-        return CatalogOutcome::Complete(None);
+        return CatalogOutcome::Complete(Backend::Absent);
     }
     let Some((module, settings)) = routes.backend(&route.owner).filter(|(module, _)| {
         active
@@ -65,13 +81,15 @@ pub(crate) fn lookup_backend<'a>(
         return CatalogOutcome::Pending;
     }
     if route.model.is_none() {
-        return CatalogOutcome::Complete(None);
+        return CatalogOutcome::Complete(Backend::Hidden(RouteResolutionError::UnknownModel(
+            model.to_owned(),
+        )));
     }
     let backend_id = route_id.split_once('/').map_or(route_id, |(id, _)| id);
     let Some((responses, compactions)) = module.backends.get(backend_id) else {
-        return CatalogOutcome::Complete(None);
+        return CatalogOutcome::Complete(Backend::Absent);
     };
-    CatalogOutcome::Complete(Some(BackendTarget {
+    CatalogOutcome::Complete(Backend::Target(BackendTarget {
         endpoint: module
             .data_endpoint
             .as_ref()
@@ -108,7 +126,11 @@ pub(crate) fn relay_http<'a>(
             effective_catalog_until(state, Some(deadline)).ok()
         })?;
     let target = match lookup_backend(state, &snapshot, model, compact) {
-        CatalogOutcome::Complete(target) => target?,
+        CatalogOutcome::Complete(Backend::Target(target)) => target,
+        CatalogOutcome::Complete(Backend::Absent) => return None,
+        CatalogOutcome::Complete(Backend::Hidden(error)) => {
+            return Some(crate::api::route_resolution_response(error).into());
+        }
         CatalogOutcome::Pending | CatalogOutcome::Unavailable => {
             return Some(unavailable_reply().into());
         }
