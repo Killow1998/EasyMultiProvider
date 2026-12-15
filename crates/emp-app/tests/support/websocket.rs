@@ -174,6 +174,13 @@ impl WebSocket {
         self.send_frame(8, true, &1000_u16.to_be_bytes(), deadline)
             .expect("client WS close");
     }
+
+    #[allow(dead_code, reason = "Used by the packaged Aero E2E target")]
+    pub fn reset(self) {
+        socket2::SockRef::from(&self.stream)
+            .set_linger(Some(Duration::ZERO))
+            .expect("reset client WebSocket on drop");
+    }
 }
 
 pub struct WebSocketUpstream {
