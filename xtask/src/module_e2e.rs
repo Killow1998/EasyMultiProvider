@@ -173,12 +173,16 @@ struct AeroAsset {
 }
 
 fn aero_asset(output: &Path, supplied: Option<&str>, api3: bool) -> Result<AeroAsset> {
-    let path = match supplied {
-        Some(path) => crate::physical(Path::new(path))?,
-        None => crate::physical(&crate::package::build_aero(output, api3)?)?,
+    // Sidecars belong to the path the caller named; only the binary itself is resolved.
+    let (named, path) = match supplied {
+        Some(path) => (PathBuf::from(path), crate::physical(Path::new(path))?),
+        None => {
+            let built = crate::physical(&crate::package::build_aero(output, api3)?)?;
+            (built.clone(), built)
+        }
     };
     let sha256 = crate::sha256_file(&path)?;
-    let checksum = path.with_added_extension("sha256");
+    let checksum = named.with_added_extension("sha256");
     match fs::read_to_string(&checksum) {
         Ok(contents) if contents.split_whitespace().next() == Some(sha256.as_str()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound && supplied.is_some() => {}
@@ -186,7 +190,7 @@ fn aero_asset(output: &Path, supplied: Option<&str>, api3: bool) -> Result<AeroA
         Ok(_) => return Err(format!("{}: SHA256 mismatch", checksum.display())),
     }
     let version = if api3 {
-        let probe = path.with_added_extension("probe.json");
+        let probe = named.with_added_extension("probe.json");
         match fs::read_to_string(&probe) {
             Ok(report) => {
                 let asset: Value = serde_json::from_str(&report)
