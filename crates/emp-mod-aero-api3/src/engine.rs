@@ -1,3 +1,4 @@
+mod compact;
 mod tools;
 
 use crate::{
@@ -150,7 +151,13 @@ pub fn normalize(value: Value) -> Vec<Value> {
 }
 
 impl State {
-    fn append(&mut self, incoming: &[Value]) -> Result<(), Error> {
+    fn append(&mut self, incoming: &[Value], visible: Option<Value>) -> Result<(), Error> {
+        if let Some(visible) = visible {
+            self.history = normalize(visible);
+            self.public = incoming.to_vec();
+            self.pending.clear();
+            self.finished = false;
+        }
         let Some(delta) = incoming.strip_prefix(self.public.as_slice()) else {
             return Err(Error::aero(
                 409,
@@ -170,23 +177,13 @@ impl State {
             }
             self.history.push(item);
         }
-        let users: Vec<_> = incoming
-            .iter()
-            .filter(|item| item["role"] == "user")
-            .collect();
-        let users = digest(&to_raw_value(&users)?)?;
+        let users = users_digest(incoming)?;
         if users != self.users {
             if self.role == Role::Executor {
                 self.review_due = "A new user message arrived. Report the previous work before the planner processes it.".into();
             }
             self.finished = false;
             self.users = users;
-        }
-        if self.finished {
-            return Err(Error::aero(
-                409,
-                "the previous turn is complete; a new user message is required",
-            ));
         }
         Ok(())
     }
@@ -233,15 +230,20 @@ pub async fn run<Recorded: Future<Output = ()> + Send>(
     if names.contains(tools::EXIT) || names.contains(tools::ENTER) {
         return Err(Error::aero(400, "handoff tool names are reserved by aero"));
     }
-    state.append(incoming)?;
     let mut upstream = body;
+    state.append(incoming, upstream.remove("_aero_visible_input"))?;
+    if state.finished {
+        return Err(Error::aero(
+            409,
+            "the previous turn is complete; a new user message is required",
+        ));
+    }
     for field in [
         "reasoning",
         "include",
         "previous_response_id",
         "tool_choice",
         "metadata",
-        "_aero_visible_input",
     ] {
         upstream.remove(field);
     }
@@ -420,4 +422,12 @@ fn sum_usage(total: &mut Value, usage: &Value) {
     ] {
         add(&mut total[key][field], &usage[key][field]);
     }
+}
+
+fn users_digest(incoming: &[Value]) -> Result<String, Error> {
+    let users: Vec<_> = incoming
+        .iter()
+        .filter(|item| item["role"] == "user")
+        .collect();
+    Ok(digest(&to_raw_value(&users)?)?)
 }

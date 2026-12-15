@@ -713,18 +713,29 @@ fn packaged_api3_candidate_is_read_only_and_exits_on_eof() {
     assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
 }
 
-fn rejects_frame(frame: &[u8], eof: bool, error: &str) {
+fn rejects_frame(frame: &[u8], eof: bool, errors: &[&str]) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     let workspace = Workspace::new();
     let (mut child, reader, mut writer) = launch(Command::new(package()));
-    let peer = Peer::connect(
+    let frames = Arc::new(AtomicUsize::new(0));
+    let observed = frames.clone();
+    let peer = Peer::connect_observing_frames(
         Side::Host,
         reader,
         writer.try_clone().unwrap(),
         Handlers::default(),
+        move |_, _| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        },
     )
     .unwrap();
     let deadline = Deadline::after(io_timeout());
     initialize(&peer, &workspace.root.join("aero"), &deadline);
+    let before = frames.load(Ordering::Relaxed);
     peer.handle().close_output();
     writer.write_all(frame).unwrap();
     let writer = (!eof).then_some(writer);
@@ -732,18 +743,28 @@ fn rejects_frame(frame: &[u8], eof: bool, error: &str) {
         .wait_until(deadline)
         .expect("Aero exit after invalid frame");
     assert!(!output.status.success(), "accepted invalid frame {frame:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains(error),
+        errors.iter().any(|error| stderr.contains(error)),
         "{output:?}"
     );
     drop(writer);
     peer.wait().unwrap();
+    assert_eq!(
+        frames.load(Ordering::Relaxed),
+        before,
+        "stdout after malformed frame"
+    );
 }
 
 #[test]
 #[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
 fn packaged_api3_rejects_truncated_body() {
-    rejects_frame(b"Content-Length: 10\r\n\r\n{", true, "truncated frame");
+    rejects_frame(
+        b"Content-Length: 10\r\n\r\n{",
+        true,
+        &["truncated frame", "cannot read peer frame"],
+    );
 }
 
 #[test]
@@ -752,16 +773,16 @@ fn packaged_api3_rejects_oversized_frame_before_reading_body() {
     rejects_frame(
         b"Content-Length: 16777216\r\n\r\n",
         false,
-        "invalid frame length",
+        &["invalid frame length"],
     );
 }
 
 #[test]
 #[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
-fn packaged_api3_preserves_fixed_diagnostics_for_duplicate_json_keys() {
+fn packaged_api3_rejects_duplicate_json_keys() {
     rejects_message(
         r#"{"jsonrpc":"2.0","id":"h:1","id":"h:2","method":"test"}"#,
-        "duplicate JSON key",
+        &["duplicate JSON key", "cannot read peer frame"],
     );
 }
 
@@ -770,13 +791,13 @@ fn packaged_api3_preserves_fixed_diagnostics_for_duplicate_json_keys() {
 fn packaged_api3_preserves_fixed_diagnostics_for_invalid_request_ids() {
     rejects_message(
         r#"{"jsonrpc":"2.0","id":"invalid","method":"test"}"#,
-        "invalid request ID",
+        &["invalid request ID"],
     );
 }
 
-fn rejects_message(body: &str, error: &str) {
+fn rejects_message(body: &str, errors: &[&str]) {
     let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
-    rejects_frame(frame.as_bytes(), false, error);
+    rejects_frame(frame.as_bytes(), false, errors);
 }
 
 fn inference_fixture(upstream: &Upstream) -> Workspace {

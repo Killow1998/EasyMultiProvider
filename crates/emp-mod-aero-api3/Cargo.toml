@@ -14,6 +14,7 @@ workspace = true
 
 [dependencies]
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22.1"
 emp-domain = { path = "../emp-domain" }
 emp-files = { path = "../emp-files" }
 emp-modules = { path = "../emp-modules" }

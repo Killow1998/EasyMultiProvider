@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 const MODULES: [&str; 4] = ["decision", "gateway", "aggregate", "team"];
 const USAGE: &str = "usage: cargo xtask module-e2e [--skip-aero | --aero-only | --package-aero DIR]\n\
-    [--aero-api2 PATH] [--aero-api3 PATH] [--aero-test NAME_PREFIX (with --aero-only)]";
+    [--aero-api2 PATH] [--aero-api3 PATH] [--aero-api3-baseline PATH] [--aero-test NAME_PREFIX (with --aero-only)]";
 const IGNORED: [&str; 4] = ["--", "--ignored", "--test-threads=1", "--nocapture"];
 
 pub fn run(args: &[String]) -> Result {
@@ -20,7 +20,7 @@ pub fn run(args: &[String]) -> Result {
         _ => (false, args),
     };
     let skip_aero = matches!(args, [flag] if flag == "--skip-aero");
-    let (mut api2, mut api3, mut filter) = (None, None, None);
+    let (mut api2, mut api3, mut baseline, mut filter) = (None, None, None, None);
     let options = if skip_aero { &[] } else { options };
     for pair in options.chunks(2) {
         let [flag, value] = pair else {
@@ -29,6 +29,7 @@ pub fn run(args: &[String]) -> Result {
         let slot = match flag.as_str() {
             "--aero-api2" => &mut api2,
             "--aero-api3" => &mut api3,
+            "--aero-api3-baseline" => &mut baseline,
             "--aero-test" if aero_only => &mut filter,
             _ => return Err(USAGE.into()),
         };
@@ -93,7 +94,11 @@ pub fn run(args: &[String]) -> Result {
         )?;
     }
     if !skip_aero {
-        let (api2, api3) = build_aero_pair(&temporary.path().join("aero"), [api2, api3])?;
+        let output = temporary.path().join("aero");
+        let (api2, api3) = build_aero_pair(&output, [api2, api3])?;
+        let baseline = baseline
+            .map(|path| aero_asset(&output, Some(path), true))
+            .transpose()?;
         let aero = || {
             let mut test = e2e();
             test.env("EMP_E2E_AERO_PACKAGE", &api2.path)
@@ -104,6 +109,13 @@ pub fn run(args: &[String]) -> Result {
                 .env("EMP_E2E_AERO_API3_SHA256", &api3.sha256)
                 .env("EMP_E2E_TEAM_PACKAGES", &team_packages)
                 .args(IGNORED);
+            if let Some(baseline) = &baseline {
+                test.env("EMP_E2E_AERO_API3_BASELINE_PACKAGE", &baseline.path)
+                    .env("EMP_E2E_AERO_API3_BASELINE_VERSION", &baseline.version)
+                    .env("EMP_E2E_AERO_API3_BASELINE_SHA256", &baseline.sha256);
+            } else {
+                test.args(["--skip", "api3::handoff::packaged_api3_cross_runtime_"]);
+            }
             test
         };
         if let Some(filter) = filter {

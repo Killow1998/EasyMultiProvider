@@ -13,6 +13,7 @@ use axum::{
 };
 use callback::{Callback, RoleCallback};
 use emp_mod_aero_api3::store::{Store, StoreError, digest, session_key};
+use emp_modules::manifest::backend::{MATERIALIZE, MaterializedHistory};
 use events::{Frames, Output};
 use serde::Deserialize;
 use serde_json::{Value, json, value::to_raw_value};
@@ -203,13 +204,10 @@ async fn respond_authorized(http: &Http, mut parts: Parts, body: Body) -> Result
     drop(payload);
     let session = context.session()?;
     let body = &context.body;
-    if parts.uri.path() == COMPACT
+    let compact = parts.uri.path() == COMPACT
         || engine::items(&body["input"])
             .last()
-            .is_some_and(|item| item["type"] == "compaction_trigger")
-    {
-        return Err(Error::unavailable());
-    }
+            .is_some_and(|item| item["type"] == "compaction_trigger");
     let model = body["model"].as_str().unwrap_or_default().to_owned();
     let profile = context
         .settings
@@ -228,13 +226,11 @@ async fn respond_authorized(http: &Http, mut parts: Parts, body: Body) -> Result
         .map(serde_json::from_str)
         .transpose()?
         .unwrap_or_default();
-    let Value::Object(mut fields) = context.body else {
+    let Value::Object(mut original) = context.body else {
         return Err(Error::aero(400, "request body must be an object"));
     };
-    let delta = fields.remove("input").unwrap_or_else(|| json!([]));
-    let mut incoming = Vec::new();
-    if let Some(id) = fields
-        .remove("previous_response_id")
+    let mut expanded = if let Some(id) = original
+        .get("previous_response_id")
         .filter(|id| !id.is_null())
     {
         let latest = if state.request.is_some() {
@@ -244,7 +240,7 @@ async fn respond_authorized(http: &Http, mut parts: Parts, body: Body) -> Result
         };
         if id.as_str().is_none_or(str::is_empty)
             || latest["status"] != "completed"
-            || id != latest["id"]
+            || id != &latest["id"]
         {
             return Err(Error::coded(
                 400,
@@ -252,17 +248,36 @@ async fn respond_authorized(http: &Http, mut parts: Parts, body: Body) -> Result
                 "The previous response is not the latest completed response for this session and model",
             ));
         }
-        if !delta.is_array() && !delta.is_string() {
-            return Err(Error::aero(
-                400,
-                "Continuation input must be text or an array of input items",
-            ));
-        }
-        incoming.clone_from(&state.public);
-    }
-    incoming.extend(engine::normalize(delta));
-    fields.insert("input".into(), json!(incoming));
-    let fingerprint = digest(&to_raw_value(&fields)?)?;
+        let mut expanded = original.clone();
+        let delta = expanded.remove("input").unwrap_or_else(|| json!([]));
+        let delta = match delta {
+            Value::Array(items) => items,
+            Value::String(_) => engine::normalize(delta),
+            _ => {
+                return Err(Error::aero(
+                    400,
+                    "Continuation input must be text or an array of input items",
+                ));
+            }
+        };
+        let mut input = state.public.clone();
+        input.extend(delta);
+        expanded.insert("input".into(), Value::Array(input));
+        expanded.remove("previous_response_id");
+        Some(expanded)
+    } else {
+        None
+    };
+    let fields = expanded.as_ref().unwrap_or(&original);
+    let incoming = engine::normalize(fields.get("input").cloned().unwrap_or_default());
+    let normalized = json!(incoming);
+    let compact_digest = || digest(&to_raw_value(fields)?);
+    let request_digest = || inference_digest(fields, &normalized);
+    let mut fingerprint = if compact {
+        compact_digest()?
+    } else {
+        request_digest()?
+    };
     let store = http.store.clone();
     let session_tag = key[..12].to_owned();
     let observe = move |mut event: Value| {
@@ -275,56 +290,107 @@ async fn respond_authorized(http: &Http, mut parts: Parts, body: Body) -> Result
             let _ = store.record_event(&event).await;
         }
     };
-    if state.request.as_ref() == Some(&fingerprint) {
+    let upstream = RoleCallback {
+        headers: callback.headers(&parts.headers, context.headers)?,
+        callback,
+        session,
+        key,
+    };
+    if !fields.contains_key("_aero_visible_input")
+        && (previous.is_none() || !incoming.starts_with(&state.public))
+        && incoming.iter().any(|item| item["type"] == "compaction")
+        && match &state.request {
+            Some(request) if compact => request != &request_digest()?,
+            request => request.as_ref() != Some(&fingerprint),
+        }
+        && match &state.compact_request {
+            Some(request) if !compact => request != &compact_digest()?,
+            request => request.as_ref() != Some(&fingerprint),
+        }
+    {
+        let history: MaterializedHistory =
+            serde_json::from_value(upstream.request(MATERIALIZE, None, None, None).await?)?;
+        original.insert("_aero_visible_input".into(), history.input);
+        if to_raw_value(&original)?.get().len() > BODY_LIMIT {
+            return Err(size_error());
+        }
+        if let Some(fields) = &mut expanded {
+            fields.insert(
+                "_aero_visible_input".into(),
+                original.remove("_aero_visible_input").unwrap(),
+            );
+        }
+        let fields = expanded.as_ref().unwrap_or(&original);
+        fingerprint = if compact {
+            digest(&to_raw_value(fields)?)?
+        } else {
+            inference_digest(fields, &normalized)?
+        };
+    }
+    let replay = if compact {
+        (state.compact_request.as_ref() == Some(&fingerprint)).then_some(&state.compact_response)
+    } else if state.request.as_ref() == Some(&fingerprint) {
         observe(json!({"kind":"replay"})).await;
+        Some(&state.response)
+    } else {
+        None
+    };
+    if let Some(response) = replay.cloned() {
         return Ok(if stream {
             events::stream(|mut frames| async move {
-                frames.replay(&state.response).await;
-                frames.terminal(&Ok(state.response)).await;
+                frames.replay(&response, compact).await;
+                frames.terminal(&Ok(response)).await;
             })
         } else {
-            Json(state.response).into_response()
+            Json(response).into_response()
         });
     }
-    if (previous.is_none() || !incoming.starts_with(&state.public))
-        && incoming.iter().any(|item| item["type"] == "compaction")
-    {
-        return Err(Error::unavailable());
-    }
-    fields.remove("input");
-
-    let headers = callback.headers(&parts.headers, context.headers)?;
+    let mut fields = expanded.unwrap_or(original);
     let connection = parts.extensions.remove::<Arc<Connection>>();
     let store = http.store.clone();
     let generate = move |frames: Option<Frames>| async move {
         let _cancel_on_drop = cancel_on_drop;
         let mut output = Output::new(&model, frames);
-        let upstream = RoleCallback {
-            callback,
-            headers,
-            session,
-            key,
-        };
         let result = async {
-            engine::run(
-                &mut state,
-                fields,
-                &incoming,
-                &profile,
-                &upstream,
-                &mut output,
-                observe,
-            )
-            .await?;
-            state.public = incoming;
-            state
-                .public
-                .extend(engine::normalize(output.response["output"].clone()));
-            state.request = Some(fingerprint);
-            state.response = output.response.clone();
+            if compact {
+                output.response = state
+                    .compact(
+                        Value::Object(fields),
+                        &incoming,
+                        &profile,
+                        &upstream,
+                        fingerprint,
+                    )
+                    .await?;
+            } else {
+                fields.remove("input");
+                engine::run(
+                    &mut state,
+                    fields,
+                    &incoming,
+                    &profile,
+                    &upstream,
+                    &mut output,
+                    &observe,
+                )
+                .await?;
+                state.public = incoming;
+                state
+                    .public
+                    .extend(engine::normalize(output.response["output"].clone()));
+                state.request = Some(fingerprint);
+                state.response = output.response.clone();
+            }
             row.commit(serde_json::to_string(&state)?, connection)
                 .await?;
-            output.committed().await;
+            if compact {
+                observe(state.compacted_event()).await;
+                if let Some(frames) = &mut output.frames {
+                    frames.replay(&output.response, true).await;
+                }
+            } else {
+                output.committed().await;
+            }
             Ok(())
         }
         .await
@@ -346,6 +412,18 @@ async fn respond_authorized(http: &Http, mut parts: Parts, body: Body) -> Result
             .await
             .map(|response| Json(response).into_response())
     }
+}
+
+fn inference_digest(
+    fields: &serde_json::Map<String, Value>,
+    input: &Value,
+) -> serde_json::Result<String> {
+    let mut request: BTreeMap<_, _> = fields
+        .iter()
+        .map(|(name, value)| (name.as_str(), value))
+        .collect();
+    request.insert("input", input);
+    digest(&to_raw_value(&request)?)
 }
 
 #[cfg(test)]
