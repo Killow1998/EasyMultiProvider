@@ -35,17 +35,21 @@ impl FakeCore {
     }
 
     async fn send(&self, envelope: Value, expected: StatusCode) -> Value {
-        let request = axum::http::Request::post(RESPONSES)
-            .header("authorization", "Bearer module")
-            .header("x-emp-operation", "operation")
-            .body(Body::from(envelope.to_string()))
-            .unwrap();
-        let response = self.app.clone().oneshot(request).await.unwrap();
+        let response = self.respond(envelope).await;
         let (parts, body) = response.into_parts();
         let payload = to_bytes(body, BODY_LIMIT).await.unwrap();
         let output: Value = serde_json::from_slice(&payload).unwrap();
         assert_eq!(parts.status, expected, "{output}");
         output
+    }
+
+    async fn respond(&self, envelope: Value) -> Response {
+        let request = axum::http::Request::post(RESPONSES)
+            .header("authorization", "Bearer module")
+            .header("x-emp-operation", "operation")
+            .body(Body::from(envelope.to_string()))
+            .unwrap();
+        self.app.clone().oneshot(request).await.unwrap()
     }
 
     fn database(&self) -> PathBuf {
@@ -85,6 +89,140 @@ fn tool(name: &str, args: Value) -> Value {
 
 fn exit_plan() -> Value {
     tool("exit_plan_mode", json!({"plan":"inspect"}))
+}
+
+#[tokio::test]
+async fn regression_private_responses_close_the_connection() {
+    let core = FakeCore::start([reply(json!([text("done")]))]).await;
+    let input = request(json!({"model":MODEL,"input":"start"}));
+    let missing = request(json!({"model":"unknown","input":"start"}));
+    for (envelope, expected) in [
+        (input.clone(), StatusCode::OK),
+        (input, StatusCode::OK),
+        (missing, StatusCode::NOT_FOUND),
+    ] {
+        let response = core.respond(envelope).await;
+        assert_eq!(response.status(), expected);
+        assert_eq!(response.headers()[header::CONNECTION], "close");
+    }
+}
+
+#[tokio::test]
+async fn regression_incomplete_executor_tool_calls_do_not_commit() {
+    let core = FakeCore::start([
+        reply(json!([text("saved")])),
+        reply(json!([exit_plan()])),
+        reply(json!([{"type":"function_call","name":"exec_command","call_id":"cmd"}])),
+        reply(json!([exit_plan()])),
+        reply(json!([{"type":"custom_tool_call","name":"exec","call_id":"code"}])),
+    ])
+    .await;
+    let first = request(json!({"model":MODEL,"input":"start"}));
+    let first = core.send(first, StatusCode::OK).await;
+    let db = Connection::open(core.database()).unwrap();
+    let saved = || {
+        db.query_row("SELECT state FROM sessions", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    let before = saved();
+    for (kind, name) in [("function", "exec_command"), ("custom", "exec")] {
+        let next = request(
+            json!({"model":MODEL,"previous_response_id":first["id"],"input":"next",
+            "tools":[{"type":kind,"name":name}]}),
+        );
+        core.send(next, StatusCode::BAD_GATEWAY).await;
+        assert_eq!(saved(), before);
+    }
+}
+
+#[tokio::test]
+async fn regression_server_tool_search_needs_no_client_call_id() {
+    let search =
+        json!({"type":"tool_search_call","execution":"server","arguments":{"query":"weather"}});
+    let result = json!({"type":"tool_search_output","execution":"server","status":"completed",
+        "tools":[{"type":"function","name":"weather"}]});
+    let core = FakeCore::start([
+        reply(json!([exit_plan()])),
+        reply(json!([search, result, text("found")])),
+    ])
+    .await;
+    let input = request(json!({
+        "model":MODEL,"input":"find a tool","tools":[{"type":"tool_search"}]
+    }));
+    let output = core.send(input, StatusCode::OK).await;
+    let output = engine::normalize(output["output"].clone());
+    assert_eq!(output.len(), 3);
+    assert!(output.contains(&search));
+    assert!(output.contains(&result));
+    assert!(output.contains(&text("found")));
+}
+
+#[tokio::test]
+async fn regression_orchestration_writes_python_diagnostic_events() {
+    let mut planned = completed(json!([exit_plan()]));
+    planned["model"] = json!("actual-plan");
+    planned["usage"]["attribution"] = json!({"account":"private"});
+    let core = FakeCore::start([
+        Json(planned).into_response(),
+        reply(json!([text("report")])),
+        reply(json!([text("done")])),
+    ])
+    .await;
+    let mut input = request(json!({"model":MODEL,"input":"start"}));
+    input["request_id"] = json!("original");
+    let first = core.send(input.clone(), StatusCode::OK).await;
+    input["request_id"] = json!("retry");
+    assert_eq!(core.send(input, StatusCode::OK).await, first);
+    let stale = request(json!({"model":MODEL,"previous_response_id":"stale","input":"later"}));
+    core.send(stale, StatusCode::BAD_REQUEST).await;
+
+    let log = std::fs::read_to_string(core.state.path().join("events.jsonl")).unwrap();
+    let session = session_key("local", SESSION, MODEL);
+    let mut events: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for event in &mut events {
+        let fields = event.as_object_mut().unwrap();
+        let kind = fields["kind"].as_str().unwrap();
+        if kind == "request_failed" {
+            continue;
+        }
+        let request_id = if kind == "replay" {
+            "retry"
+        } else {
+            "original"
+        };
+        if kind == "model_done" {
+            let seconds = fields.remove("seconds").unwrap();
+            assert!(seconds.as_f64().unwrap() >= 0.0);
+        }
+        assert_eq!(fields.remove("session").unwrap(), &session[..12]);
+        assert_eq!(fields.remove("request_id").unwrap(), request_id);
+    }
+    let start =
+        |role, model| json!({"kind":"model_start","role":role,"model":model,"review_due":false});
+    let done = |role, model| {
+        json!({"kind":"model_done","role":role,"model":model,
+        "usage":{"input_tokens":5,"total_tokens":5}})
+    };
+    assert_eq!(
+        events,
+        [
+            start("planner", "plan"),
+            done("planner", "actual-plan"),
+            json!({"kind":"handoff","from":"planner","to":"executor"}),
+            start("executor", "exec"),
+            done("executor", "exec"),
+            json!({"kind":"handoff","from":"executor","to":"planner","automatic":true}),
+            start("planner", "plan"),
+            done("planner", "plan"),
+            json!({"kind":"replay"}),
+            json!({"kind":"request_failed","status":400,"error":"The previous response is not the latest completed response for this session and model"}),
+        ]
+    );
 }
 
 #[tokio::test]

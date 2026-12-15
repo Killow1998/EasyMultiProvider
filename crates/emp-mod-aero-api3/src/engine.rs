@@ -4,7 +4,7 @@ use crate::{http::Error, profiles::Profile};
 use emp_mod_aero_api3::store::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json, value::to_raw_value};
-use std::{collections::BTreeMap, fmt::Display, future::Future};
+use std::{collections::BTreeMap, fmt::Display, future::Future, time::Instant};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -56,6 +56,13 @@ pub fn items(value: &Value) -> &[Value] {
 
 fn message(role: &str, text: &str) -> Value {
     json!({"type":"message","role":role,"content":[{"type":"input_text","text":text}]})
+}
+
+fn hosted_search(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("tool_search_call" | "tool_search_output")
+    ) && item["execution"] == "server"
 }
 
 pub fn normalize(value: Value) -> Vec<Value> {
@@ -144,6 +151,7 @@ impl State {
             if item["type"]
                 .as_str()
                 .is_some_and(|kind| kind.ends_with("_output"))
+                && !hosted_search(&item)
                 && let Some(kind) = item["call_id"]
                     .as_str()
                     .and_then(|id| self.pending.remove(id))
@@ -201,13 +209,14 @@ impl State {
     }
 }
 
-pub async fn run<Reply: Future<Output = Result<Value, Error>>>(
+pub async fn run<Reply: Future<Output = Result<Value, Error>>, Recorded: Future<Output = ()>>(
     state: &mut State,
     body: Map<String, Value>,
     incoming: &[Value],
     profile: &Profile,
     mut call_core: impl FnMut(Role, Value) -> Reply,
     mut emit: impl FnMut(Event),
+    mut observe: impl FnMut(Value) -> Recorded,
 ) -> Result<(), Error> {
     let client_tools = tools::filtered(body.get("tools").map_or(&[], items));
     let names = tools::names(&client_tools, &[]);
@@ -268,7 +277,22 @@ pub async fn run<Reply: Future<Output = Result<Value, Error>>>(
         history.push(message("developer", &context));
         request.insert("input".into(), Value::Array(history));
 
-        let mut response = call_core(state.role, Value::Object(request)).await?;
+        let active_role = state.role;
+        observe(json!({
+            "kind":"model_start","role":active_role,"model":role.model,"review_due":review
+        }))
+        .await;
+        let started = Instant::now();
+        let mut response = call_core(active_role, Value::Object(request)).await?;
+        let seconds = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+        let model = json!(role.model);
+        let mut observed_usage = response["usage"].as_object().cloned().unwrap_or_default();
+        observed_usage.remove("attribution");
+        observe(json!({
+            "kind":"model_done","role":active_role,"model":response.get("model").unwrap_or(&model),
+            "seconds":seconds,"usage":observed_usage
+        }))
+        .await;
         let output = response["output"].take();
         let normalized = normalize(output.clone());
         if normalized.is_empty() {
@@ -281,11 +305,21 @@ pub async fn run<Reply: Future<Output = Result<Value, Error>>>(
             )
         };
         let calls: Vec<_> = normalized.iter().filter(|item| is_call(item)).collect();
-        if calls
-            .iter()
-            .any(|call| call["call_id"].as_str().is_none_or(str::is_empty))
-        {
-            return Err(Error::aero(502, "upstream tool call has no call_id"));
+        for call in calls.iter().filter(|call| !hosted_search(call)) {
+            if call["call_id"].as_str().is_none_or(str::is_empty) {
+                return Err(Error::aero(502, "upstream tool call has no call_id"));
+            }
+            let required = match call["type"].as_str() {
+                Some("function_call") => ["name", "arguments"].as_slice(),
+                Some("custom_tool_call") => ["name", "input"].as_slice(),
+                _ => &[],
+            };
+            if let Some(field) = required.iter().find(|&&field| !call[field].is_string()) {
+                return Err(Error::aero(
+                    502,
+                    &format!("upstream tool call has no {field}"),
+                ));
+            }
         }
         let visible = items(&output)
             .iter()
@@ -306,16 +340,20 @@ pub async fn run<Reply: Future<Output = Result<Value, Error>>>(
                 ));
             }
             state.handoff(handoff)?;
+            observe(json!({"kind":"handoff","from":active_role,"to":state.role})).await;
         } else if !calls.is_empty() {
             let allowed = tools::names(&offered, if !planner && !review { incoming } else { &[] });
-            if calls
+            let denied: Vec<_> = calls
                 .iter()
-                .any(|call| !allowed.contains(&tools::call_name(call)))
-            {
-                state.history.extend(calls.iter().map(|call| json!({
+                .filter(|call| !allowed.contains(&tools::call_name(call)))
+                .map(|call| &call["name"])
+                .collect();
+            if !denied.is_empty() {
+                state.history.extend(calls.iter().filter(|call| !hosted_search(call)).map(|call| json!({
                     "type":format!("{}_output",call["type"].as_str().unwrap()),"call_id":call["call_id"],
                     "output":"Tool blocked in this phase. Use the offered tools; hand back when review is due."
                 })));
+                observe(json!({"kind":"tool_gate","role":active_role,"denied":denied})).await;
                 continue;
             }
             let mut visible: Vec<_> = visible.collect();
@@ -347,6 +385,10 @@ pub async fn run<Reply: Future<Output = Result<Value, Error>>>(
             state.review_due.clear();
             state.history.push(message("developer",
                 "[plan review] The executor ended without a tool handback. Review its report and evidence; finish or revise the plan."));
+            observe(json!({
+                "kind":"handoff","from":active_role,"to":state.role,"automatic":true
+            }))
+            .await;
         }
         emit(Event::Items(visible.collect(), false));
     }

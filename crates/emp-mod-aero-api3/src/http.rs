@@ -6,9 +6,10 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    body::to_bytes,
+    body::{Body, to_bytes},
     extract::{Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderValue, StatusCode, header, request::Parts},
+    middleware,
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -94,8 +95,7 @@ impl From<StoreError> for Error {
 struct Envelope {
     body: Value,
     headers: BTreeMap<String, String>,
-    #[serde(rename = "request_id")]
-    _request_id: Option<String>,
+    request_id: Option<String>,
     caller_id: String,
     thread_id: Option<String>,
     #[serde(rename = "route_id")]
@@ -150,6 +150,12 @@ pub fn router(
         .route(RESPONSES, post(respond))
         .route(COMPACT, post(respond))
         .method_not_allowed_fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(middleware::map_response(async |mut response: Response| {
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            response
+        }))
         .with_state(Arc::new(Http {
             store,
             bearer: format!("Bearer {bearer}"),
@@ -175,6 +181,19 @@ async fn respond(State(http): State<Arc<Http>>, request: Request) -> Result<Json
             json!({"error":{"message":"local Codex caller authentication is required"}}),
         ));
     }
+    let result = respond_authorized(&http, parts, body).await;
+    if let Err(Error(status, error)) = &result {
+        let _ = http
+            .store
+            .record_event(&json!({
+                "kind":"request_failed","status":status.as_u16(),"error":error["error"]["message"]
+            }))
+            .await;
+    }
+    result
+}
+
+async fn respond_authorized(http: &Http, parts: Parts, body: Body) -> Result<Json<Value>, Error> {
     let callback = http.callback.as_ref().ok_or_else(Error::unavailable)?;
     let size_error = || Error::aero(400, "request body must be 1..67108864 bytes");
     let payload = to_bytes(body, usize::MAX).await.map_err(|_| size_error())?;
@@ -204,6 +223,16 @@ async fn respond(State(http): State<Arc<Http>>, request: Request) -> Result<Json
         .find(|profile| profile.matches(&model))
         .ok_or_else(|| Error::aero(404, &format!("unknown aero model {model:?}")))?;
     let key = session_key(&context.caller_id, &session, &model);
+    let request_id = context.request_id.as_deref().filter(|id| !id.is_empty());
+    let session_tag = &key[..12];
+    let store = &http.store;
+    let observe = |mut event: Value| async move {
+        event["session"] = json!(session_tag);
+        if let Some(id) = request_id {
+            event["request_id"] = json!(id);
+        }
+        let _ = store.record_event(&event).await;
+    };
     let cancelled = CancellationToken::new();
     let _cancel_on_drop = cancelled.clone().drop_guard();
     let row = http.store.session(key.clone(), &cancelled).await?;
@@ -249,6 +278,7 @@ async fn respond(State(http): State<Arc<Http>>, request: Request) -> Result<Json
     fields.insert("input".into(), json!(incoming));
     let fingerprint = digest(&to_raw_value(fields)?)?;
     if state.request.as_ref() == Some(&fingerprint) {
+        observe(json!({"kind":"replay"})).await;
         return Ok(Json(state.response));
     }
     if (previous.is_none() || !incoming.starts_with(&state.public))
@@ -273,6 +303,7 @@ async fn respond(State(http): State<Arc<Http>>, request: Request) -> Result<Json
             }
             Event::Completed(total) => usage = total,
         },
+        observe,
     )
     .await?;
 
