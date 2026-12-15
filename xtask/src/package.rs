@@ -547,6 +547,19 @@ impl Drop for ProbeProcess<'_> {
     }
 }
 
+pub(crate) fn probe_aero_version(binary: &Path, api3: bool) -> Result<String> {
+    if !api3 {
+        return probe_api2(binary, Module::Aero).map(|(_, version)| version);
+    }
+    let (manifest, _) = probe_api3(Command::new(binary), binary, true, |manifest| {
+        if manifest.id != Module::Aero.id() || manifest.validate(HOST_API_V3).is_err() {
+            return Err("expected Aero API3 manifest".into());
+        }
+        Ok(None)
+    })?;
+    Ok(manifest.module_version)
+}
+
 fn probe_api3(
     mut command: Command,
     executable: &Path,

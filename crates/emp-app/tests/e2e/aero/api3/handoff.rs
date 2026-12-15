@@ -40,7 +40,7 @@ fn candidate_version(mode: &str) -> &'static str {
         "missing-catalog" => "0.10.3-beta",
         "missing-history" => "0.10.6-beta",
         "compatible" => "0.10.19-beta",
-        _ => super::super::version(true),
+        _ => "0.10.23-beta",
     }
 }
 
@@ -59,7 +59,7 @@ fn child_process() {
     let version = if mode == "previous" {
         "0.10.14-beta"
     } else if is_api2(&mode) {
-        super::super::version(false)
+        "0.10.16-beta"
     } else {
         candidate_version(&mode)
     };

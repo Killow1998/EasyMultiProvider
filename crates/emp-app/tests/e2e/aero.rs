@@ -35,16 +35,24 @@ fn catalog(emp: &Emp) -> Vec<Value> {
         .clone()
 }
 
-fn version(api3: bool) -> &'static str {
-    let worker = if api3 {
-        include_str!("../../../../modules/aero/worker_api3.py")
-    } else {
-        include_str!("../../../../modules/aero/worker.py")
-    };
-    worker
-        .lines()
-        .find_map(|line| line.strip_prefix("VERSION = \"")?.strip_suffix('"'))
-        .expect("Aero package source version")
+fn package_var(api3: bool, key: &str) -> String {
+    let protocol = if api3 { "_API3" } else { "" };
+    format!("EMP_E2E_AERO{protocol}_{key}")
+}
+
+fn package_path(api3: bool) -> PathBuf {
+    std::env::var_os(package_var(api3, "PACKAGE"))
+        .expect("Aero package from module-e2e")
+        .into()
+}
+
+fn version(api3: bool) -> String {
+    std::env::var(package_var(api3, "VERSION")).expect("Aero version from module-e2e")
+}
+
+fn assert_package_digest(api3: bool, digest: &str) {
+    let expected = std::env::var(package_var(api3, "SHA256")).expect("Aero SHA256 from module-e2e");
+    assert_eq!(digest, expected, "unexpected Aero package SHA256");
 }
 
 #[test]
@@ -60,28 +68,15 @@ fn m04_packaged_api3_routes_roles_and_records_actual_outbound_usage() {
 }
 
 fn packaged_module(api3: bool) -> BuiltModule {
-    let package = if api3 {
-        api3::package()
-    } else {
-        PathBuf::from(std::env::var_os("EMP_E2E_AERO_PACKAGE").expect(
-            "设置 EMP_AERO_PYTHON 指向装有 PyInstaller 的 Python，然后运行 cargo xtask module-e2e",
-        ))
-    };
+    let package = package_path(api3);
+    let version = version(api3);
     let module = if api3 {
-        BuiltModule::from_api3_binary(&package, "aero", version(true))
+        BuiltModule::from_api3_binary(&package, "aero", &version)
     } else {
         BuiltModule::from_binary(&package, "aero")
     };
-    assert_eq!(module.version, version(api3), "stale Aero package");
-    let checksum = std::fs::read_to_string(package.with_file_name(format!(
-        "{}.sha256",
-        package.file_name().expect("package filename").to_string_lossy()
-    )))
-    .expect("package checksum");
-    assert_eq!(
-        checksum.split_whitespace().next(),
-        Some(module.digest.as_str())
-    );
+    assert_eq!(module.version, version, "stale Aero package");
+    assert_package_digest(api3, &module.digest);
     module
 }
 
@@ -516,7 +511,7 @@ fn callback_completes_with_public_slots_full_and_during_drain(api3: bool) {
     }));
     let (emp, workers, release) = if api3 {
         let emp = api3::start_aero(&workspace, true, false);
-        let module = BuiltModule::from_api3_binary(&api3::package(), "aero", version(true));
+        let module = packaged_module(true);
         let workers = emp.active_processes(&module);
         (emp, workers, None)
     } else {
