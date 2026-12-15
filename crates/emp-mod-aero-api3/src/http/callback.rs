@@ -1,4 +1,4 @@
-use super::{Error, RESPONSES};
+use super::{Error, RESPONSES, events::Output};
 use crate::engine::Role;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use emp_mod_aero_api3::store::digest;
@@ -6,6 +6,7 @@ use emp_transport::SseJsonParser;
 use serde_json::{Value, value::to_raw_value};
 use std::{collections::BTreeMap, num::NonZeroU16, time::Duration};
 
+#[derive(Clone)]
 pub struct Callback {
     url: String,
     bearer: HeaderValue,
@@ -59,24 +60,32 @@ impl Callback {
         headers.insert(header::AUTHORIZATION, self.bearer.clone());
         Ok(headers)
     }
+}
 
+pub(crate) struct RoleCallback {
+    pub(super) callback: Callback,
+    pub(super) headers: HeaderMap,
+    pub(super) session: String,
+    pub(super) key: String,
+}
+
+impl RoleCallback {
     pub async fn respond(
         &self,
-        headers: &HeaderMap,
-        session: &str,
-        key: &str,
         role: Role,
         body: Value,
+        output: &mut Output,
     ) -> Result<Value, Error> {
         let model_hash = digest(&to_raw_value(&body["model"])?)?;
-        let role_session = digest(&to_raw_value(&(key, role))?)?;
+        let role_session = digest(&to_raw_value(&(&self.key, role))?)?;
         let mut response = self
+            .callback
             .client
-            .post(&self.url)
-            .headers(headers.clone())
+            .post(&self.callback.url)
+            .headers(self.headers.clone())
             .header(
                 "session-id",
-                latin1(&format!("{session}:{}", &model_hash[..12]))?,
+                latin1(&format!("{}:{}", self.session, &model_hash[..12]))?,
             )
             .header("x-emp-aero-role-session", role_session)
             .body(serde_json::to_vec(&body)?)
@@ -117,19 +126,21 @@ impl Callback {
             .is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream"))
         {
             let mut parser = SseJsonParser::new();
-            let mut final_response = None;
-            while let Some(chunk) = response.chunk().await.map_err(upstream_error)? {
-                accept_events(
-                    parser.push(&chunk).map_err(upstream_error)?,
-                    &mut final_response,
-                )?;
+            loop {
+                let Some(chunk) = response.chunk().await.map_err(upstream_error)? else {
+                    let tail = parser.finish_frames().map_err(upstream_error)?;
+                    break accept_events(tail.into_iter().map(Ok).collect(), output)
+                        .await?
+                        .ok_or_else(|| {
+                            Error::aero(502, "EMP stream ended without a completed response")
+                        })?;
+                };
+                if let Some(result) =
+                    accept_events(parser.push_frame_results(&chunk), output).await?
+                {
+                    break result;
+                }
             }
-            accept_events(
-                parser.finish().map_err(upstream_error)?,
-                &mut final_response,
-            )?;
-            final_response
-                .ok_or_else(|| Error::aero(502, "EMP stream ended without a completed response"))?
         } else {
             serde_json::from_slice(&response.bytes().await.map_err(upstream_error)?)
                 .map_err(upstream_error)?
@@ -153,18 +164,29 @@ fn upstream_error(error: impl std::fmt::Display) -> Error {
     Error::aero(502, &format!("EMP response failed: {error}"))
 }
 
-fn accept_events(
-    events: Vec<serde_json::Map<String, Value>>,
-    final_response: &mut Option<Value>,
-) -> Result<(), Error> {
-    for mut event in events {
+async fn accept_events(
+    frames: Vec<Result<emp_transport::SseFrame, emp_transport::TransportError>>,
+    output: &mut Output,
+) -> Result<Option<Value>, Error> {
+    for frame in frames {
+        let emp_transport::SseFrame::Json(mut event) = frame.map_err(upstream_error)? else {
+            continue;
+        };
         match event.get("type").and_then(Value::as_str) {
-            Some("response.completed") => *final_response = event.remove("response"),
+            Some("response.completed") => {
+                return event
+                    .remove("response")
+                    .filter(Value::is_object)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        Error::aero(502, "EMP stream ended without a completed response")
+                    });
+            }
             Some("error" | "response.failed" | "response.incomplete") => {
                 return Err(Error::aero(502, "upstream did not complete"));
             }
-            _ => {}
+            _ => output.upstream(event).await,
         }
     }
-    Ok(())
+    Ok(None)
 }

@@ -122,7 +122,7 @@ conn.close()
         serde_json::from_str::<Value>(&state).unwrap(),
         data["state"]
     );
-    session.commit(format!("{state}\n")).await.unwrap();
+    session.commit(format!("{state}\n"), ()).await.unwrap();
     drop(store);
     let output = python("read").unwrap();
     assert!(
@@ -179,7 +179,7 @@ async fn failed_sqlite_commit_rolls_back_and_preserves_the_old_row() {
     let session = store.session(key.clone(), &token).await.unwrap();
     assert_eq!(session.load().await.unwrap(), None);
     assert!(!directory.exists());
-    session.commit("1".into()).await.unwrap();
+    session.commit("1".into(), ()).await.unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -214,13 +214,13 @@ async fn failed_sqlite_commit_rolls_back_and_preserves_the_old_row() {
     assert_eq!(original, "1");
     let session = store.session(key.clone(), &token).await.unwrap();
     assert!(matches!(
-        session.commit("2".into()).await,
+        session.commit("2".into(), ()).await,
         Err(StoreError::Sqlite(error)) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
     ));
     transaction.rollback().unwrap();
     let session = store.session(key.clone(), &token).await.unwrap();
     assert_eq!(session.load().await.unwrap().as_deref(), Some("1"));
-    session.commit("3".into()).await.unwrap();
+    session.commit("3".into(), ()).await.unwrap();
     let latest = store.session(key, &token).await.unwrap();
     assert_eq!(latest.load().await.unwrap().as_deref(), Some("3"));
 }
@@ -285,15 +285,15 @@ async fn same_session_serializes_other_sessions_progress_and_waiters_can_cancel(
     assert!(second.as_mut().poll(&mut context).is_pending());
     tokio::time::timeout(budget, async {
         let other = store.session("other".into(), &token).await.unwrap();
-        other.commit("2".into()).await.unwrap();
+        other.commit("2".into(), ()).await.unwrap();
     })
     .await
     .unwrap();
     assert_eq!(first.load().await.unwrap(), None);
-    first.commit("1".into()).await.unwrap();
+    first.commit("1".into(), ()).await.unwrap();
     let second = tokio::time::timeout(budget, second).await.unwrap().unwrap();
     assert_eq!(second.load().await.unwrap().as_deref(), Some("1"));
-    second.commit("3".into()).await.unwrap();
+    second.commit("3".into(), ()).await.unwrap();
 }
 
 #[tokio::test]

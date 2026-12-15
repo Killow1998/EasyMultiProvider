@@ -79,20 +79,24 @@ impl Runtime {
                     input.module_bearer,
                     input.core_bearer,
                 );
+                let active = count.clone();
                 let connections = service_fn(move |_: IncomingStream<'_, _>| {
-                    count.send_modify(|active| *active += 1);
-                    let connection = Arc::new(Connection(count.clone()));
+                    active.send_modify(|count| *count += 1);
+                    let connection = Arc::new(Connection(active.clone()));
                     let app = app.clone();
-                    ready(Ok::<_, Infallible>(service_fn(move |request| {
-                        let _connection = &connection;
-                        app.clone().oneshot(request)
-                    })))
+                    ready(Ok::<_, Infallible>(service_fn(
+                        move |mut request: axum::extract::Request| {
+                            request.extensions_mut().insert(connection.clone());
+                            app.clone().oneshot(request)
+                        },
+                    )))
                 });
                 axum::serve(listener, connections)
                     .with_graceful_shutdown(async {
                         let _ = stopped.await;
                     })
                     .await?;
+                let _ = count.subscribe().wait_for(|active| *active == 0).await;
             }
             Ok(())
         });
@@ -171,7 +175,7 @@ impl Runtime {
     }
 }
 
-struct Connection(watch::Sender<usize>);
+pub(crate) struct Connection(watch::Sender<usize>);
 
 impl Drop for Connection {
     fn drop(&mut self) {
