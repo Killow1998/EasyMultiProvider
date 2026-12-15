@@ -1000,15 +1000,22 @@ version = "0.11.0-beta"
 dependencies = [
  "axum",
  "emp-domain",
+ "emp-files",
  "emp-modules",
  "emp-test-support",
  "emp-transport",
  "percent-encoding",
+ "rusqlite",
+ "ryu",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subtle",
+ "tempfile",
  "tokio",
+ "tokio-util",
  "tower",
+ "url",
 ]
 
 [[package]]
@@ -3773,6 +3780,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

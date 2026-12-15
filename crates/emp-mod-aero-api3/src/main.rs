@@ -41,11 +41,9 @@ fn main() -> io::Result<()> {
         move |input: Initialize, cancelled| initializing.initialize(input, cancelled).map(probe),
     );
     let activating = runtime.clone();
-    register(
-        &mut handlers,
-        AERO_ACTIVATE,
-        move |_: Option<std::path::PathBuf>, cancelled| activating.activate(cancelled),
-    );
+    register(&mut handlers, AERO_ACTIVATE, move |directory, cancelled| {
+        activating.activate(directory, cancelled)
+    });
     let draining = runtime.clone();
     register(&mut handlers, AERO_DRAIN, move |timeout_ms: u64, _| {
         Ok(draining.drain(timeout_ms))

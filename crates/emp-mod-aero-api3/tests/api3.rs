@@ -101,16 +101,24 @@ fn probe_manifest_panel_and_activation() {
     assert_eq!(rpc(&peer, "aero.drain", json!(0)).unwrap(), true);
     assert_eq!(fs::read(&store).unwrap(), b"not a database");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_error(
+        rpc(&peer, "aero.activate", Value::Null),
+        -32010,
+        "Aero state unavailable",
+    );
+    assert_eq!(fs::read(&store).unwrap(), b"not a database");
 
     let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
     let port = u16::try_from(probe["data_port"].as_u64().unwrap()).unwrap();
     let socket = deadline
         .connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
         .unwrap();
+    let missing = dir.path().join("missing");
     assert_eq!(
-        rpc(&peer, "aero.activate", Value::Null).unwrap(),
+        rpc(&peer, "aero.activate", json!(missing)).unwrap(),
         Value::Null
     );
+    assert!(!missing.exists());
     let mut stream = deadline.io(socket);
     stream.write_all(b"POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer private\r\nContent-Length: 0\r\n\r\n").unwrap();
     let (status, _, body) = read_message(&mut stream, false).unwrap();
