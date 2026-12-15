@@ -18,6 +18,7 @@ emp-domain = { path = "../emp-domain" }
 emp-files = { path = "../emp-files" }
 emp-modules = { path = "../emp-modules" }
 emp-transport = { path = "../emp-transport" }
+futures-util = { version = "0.3", default-features = false }
 percent-encoding = "2.3.2"
 reqwest = { version = "0.13.5", default-features = false }
 rusqlite = { version = "0.40.2", features = ["bundled"] }

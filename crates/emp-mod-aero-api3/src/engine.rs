@@ -1,10 +1,13 @@
 mod tools;
 
-use crate::{http::Error, profiles::Profile};
+use crate::{
+    http::{Error, callback::RoleCallback, events::Output},
+    profiles::Profile,
+};
 use emp_mod_aero_api3::store::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json, value::to_raw_value};
-use std::{collections::BTreeMap, fmt::Display, future::Future, time::Instant};
+use std::{collections::BTreeMap, fmt::Display, time::Instant};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,12 +49,19 @@ pub struct State {
 }
 
 pub enum Event {
-    Items(Vec<Value>, bool),
+    Items(Vec<(Option<u64>, Value)>, bool),
     Completed(Value),
 }
 
 pub fn items(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+pub fn is_tool_call(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("function_call" | "custom_tool_call" | "tool_search_call")
+    )
 }
 
 fn message(role: &str, text: &str) -> Value {
@@ -209,13 +219,13 @@ impl State {
     }
 }
 
-pub async fn run<Reply: Future<Output = Result<Value, Error>>, Recorded: Future<Output = ()>>(
+pub async fn run<Recorded: Future<Output = ()> + Send>(
     state: &mut State,
     body: Map<String, Value>,
     incoming: &[Value],
     profile: &Profile,
-    mut call_core: impl FnMut(Role, Value) -> Reply,
-    mut emit: impl FnMut(Event),
+    backend: &RoleCallback,
+    events: &mut Output,
     mut observe: impl FnMut(Value) -> Recorded,
 ) -> Result<(), Error> {
     let client_tools = tools::filtered(body.get("tools").map_or(&[], items));
@@ -283,7 +293,10 @@ pub async fn run<Reply: Future<Output = Result<Value, Error>>, Recorded: Future<
         }))
         .await;
         let started = Instant::now();
-        let mut response = call_core(active_role, Value::Object(request)).await?;
+        events.begin_model().await;
+        let mut response = backend
+            .respond(active_role, Value::Object(request), events)
+            .await?;
         let seconds = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         let model = json!(role.model);
         let mut observed_usage = response["usage"].as_object().cloned().unwrap_or_default();
@@ -298,13 +311,10 @@ pub async fn run<Reply: Future<Output = Result<Value, Error>>, Recorded: Future<
         if normalized.is_empty() {
             return Err(Error::aero(502, "upstream returned no usable output"));
         }
-        let is_call = |item: &Value| {
-            matches!(
-                item["type"].as_str(),
-                Some("function_call" | "custom_tool_call" | "tool_search_call")
-            )
-        };
-        let calls: Vec<_> = normalized.iter().filter(|item| is_call(item)).collect();
+        let calls: Vec<_> = normalized
+            .iter()
+            .filter(|item| is_tool_call(item))
+            .collect();
         for call in calls.iter().filter(|call| !hosted_search(call)) {
             if call["call_id"].as_str().is_none_or(str::is_empty) {
                 return Err(Error::aero(502, "upstream tool call has no call_id"));
@@ -323,8 +333,9 @@ pub async fn run<Reply: Future<Output = Result<Value, Error>>, Recorded: Future<
         }
         let visible = items(&output)
             .iter()
-            .filter(|item| !is_call(item) && item["type"] != "reasoning")
-            .cloned();
+            .enumerate()
+            .filter(|(_, item)| !is_tool_call(item) && item["type"] != "reasoning")
+            .map(|(index, item)| (Some(index as u64), item.clone()));
         state.history.extend(normalized.iter().cloned());
         state.executor_calls += u64::from(!planner);
         sum_usage(&mut usage, &response["usage"]);
@@ -369,16 +380,16 @@ pub async fn run<Reply: Future<Output = Result<Value, Error>>, Recorded: Future<
                         format!("{}_output", call["type"].as_str().unwrap()),
                     );
                 }
-                visible.push(actual);
+                visible.push((None, actual));
             }
             if !planner && state.executor_calls >= 30 {
                 state.review_due = "Scheduled progress review. Report done, verified, failures, drift and remaining work.".into();
             }
-            emit(Event::Items(visible, false));
+            events.accept(Event::Items(visible, false)).await;
             break;
         } else if planner {
             state.finished = true;
-            emit(Event::Items(visible.collect(), true));
+            events.accept(Event::Items(visible.collect(), true)).await;
             break;
         } else {
             state.role = Role::Planner;
@@ -390,9 +401,9 @@ pub async fn run<Reply: Future<Output = Result<Value, Error>>, Recorded: Future<
             }))
             .await;
         }
-        emit(Event::Items(visible.collect(), false));
+        events.accept(Event::Items(visible.collect(), false)).await;
     }
-    emit(Event::Completed(usage));
+    events.accept(Event::Completed(usage)).await;
     Ok(())
 }
 

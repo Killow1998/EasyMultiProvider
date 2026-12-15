@@ -225,8 +225,16 @@ impl Session {
         .await?
     }
 
-    pub async fn commit(self, state: String) -> Result<(), StoreError> {
-        tokio::task::spawn_blocking(move || self.commit_blocking(&state)).await?
+    pub async fn commit(
+        self,
+        state: String,
+        connection_lease: impl Send + 'static,
+    ) -> Result<(), StoreError> {
+        tokio::task::spawn_blocking(move || {
+            let _connection_lease = connection_lease;
+            self.commit_blocking(&state)
+        })
+        .await?
     }
 
     fn commit_blocking(self, state: &str) -> Result<(), StoreError> {

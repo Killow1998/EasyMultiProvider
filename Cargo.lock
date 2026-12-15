@@ -1006,6 +1006,7 @@ dependencies = [
  "emp-modules",
  "emp-test-support",
  "emp-transport",
+ "futures-util",
  "percent-encoding",
  "reqwest",
  "rusqlite",

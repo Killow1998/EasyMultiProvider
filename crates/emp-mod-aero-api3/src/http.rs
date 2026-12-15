@@ -1,9 +1,7 @@
-mod callback;
+pub(crate) mod callback;
+pub(crate) mod events;
 
-use crate::{
-    engine::{self, Event},
-    profiles::Profile,
-};
+use crate::{engine, profiles::Profile, runtime::Connection};
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -13,19 +11,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use callback::Callback;
+use callback::{Callback, RoleCallback};
 use emp_mod_aero_api3::store::{Store, StoreError, digest, session_key};
+use events::{Frames, Output};
 use serde::Deserialize;
 use serde_json::{Value, json, value::to_raw_value};
-use std::{
-    collections::BTreeMap,
-    num::NonZeroU16,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, num::NonZeroU16, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 pub const RESPONSES: &str = "/v1/responses";
 pub const COMPACT: &str = "/v1/responses/compact";
@@ -163,7 +156,7 @@ pub fn router(
         }))
 }
 
-async fn respond(State(http): State<Arc<Http>>, request: Request) -> Result<Json<Value>, Error> {
+async fn respond(State(http): State<Arc<Http>>, request: Request) -> Result<Response, Error> {
     let (parts, body) = request.into_parts();
     let bytes = |name| {
         parts
@@ -182,33 +175,35 @@ async fn respond(State(http): State<Arc<Http>>, request: Request) -> Result<Json
         ));
     }
     let result = respond_authorized(&http, parts, body).await;
-    if let Err(Error(status, error)) = &result {
-        let _ = http
-            .store
-            .record_event(&json!({
-                "kind":"request_failed","status":status.as_u16(),"error":error["error"]["message"]
-            }))
-            .await;
+    if let Err(error) = &result {
+        record_failure(&http.store, error).await;
     }
     result
 }
 
-async fn respond_authorized(http: &Http, parts: Parts, body: Body) -> Result<Json<Value>, Error> {
-    let callback = http.callback.as_ref().ok_or_else(Error::unavailable)?;
+async fn record_failure(store: &Store, Error(status, error): &Error) {
+    let _ = store
+        .record_event(&json!({
+            "kind":"request_failed","status":status.as_u16(),"error":error["error"]["message"]
+        }))
+        .await;
+}
+
+async fn respond_authorized(http: &Http, mut parts: Parts, body: Body) -> Result<Response, Error> {
+    let callback = http.callback.clone().ok_or_else(Error::unavailable)?;
     let size_error = || Error::aero(400, "request body must be 1..67108864 bytes");
     let payload = to_bytes(body, usize::MAX).await.map_err(|_| size_error())?;
     if payload.is_empty() {
         return Err(size_error());
     }
-    let mut context: Envelope = serde_json::from_slice(&payload)?;
+    let context: Envelope = serde_json::from_slice(&payload)?;
     if payload.len() > BODY_LIMIT && to_raw_value(&context.body)?.get().len() > BODY_LIMIT {
         return Err(size_error());
     }
     drop(payload);
     let session = context.session()?;
-    let body = &mut context.body;
+    let body = &context.body;
     if parts.uri.path() == COMPACT
-        || emp_domain::json_truthy(&body["stream"])
         || engine::items(&body["input"])
             .last()
             .is_some_and(|item| item["type"] == "compaction_trigger")
@@ -218,23 +213,14 @@ async fn respond_authorized(http: &Http, parts: Parts, body: Body) -> Result<Jso
     let model = body["model"].as_str().unwrap_or_default().to_owned();
     let profile = context
         .settings
-        .iter()
+        .into_iter()
         .rev()
         .find(|profile| profile.matches(&model))
         .ok_or_else(|| Error::aero(404, &format!("unknown aero model {model:?}")))?;
+    let stream = emp_domain::json_truthy(&body["stream"]);
     let key = session_key(&context.caller_id, &session, &model);
-    let request_id = context.request_id.as_deref().filter(|id| !id.is_empty());
-    let session_tag = &key[..12];
-    let store = &http.store;
-    let observe = |mut event: Value| async move {
-        event["session"] = json!(session_tag);
-        if let Some(id) = request_id {
-            event["request_id"] = json!(id);
-        }
-        let _ = store.record_event(&event).await;
-    };
     let cancelled = CancellationToken::new();
-    let _cancel_on_drop = cancelled.clone().drop_guard();
+    let cancel_on_drop = cancelled.clone().drop_guard();
     let row = http.store.session(key.clone(), &cancelled).await?;
     let previous = row.load().await?;
     let mut state: engine::State = previous
@@ -242,9 +228,9 @@ async fn respond_authorized(http: &Http, parts: Parts, body: Body) -> Result<Jso
         .map(serde_json::from_str)
         .transpose()?
         .unwrap_or_default();
-    let fields = body
-        .as_object_mut()
-        .ok_or_else(|| Error::aero(400, "request body must be an object"))?;
+    let Value::Object(mut fields) = context.body else {
+        return Err(Error::aero(400, "request body must be an object"));
+    };
     let delta = fields.remove("input").unwrap_or_else(|| json!([]));
     let mut incoming = Vec::new();
     if let Some(id) = fields
@@ -276,10 +262,29 @@ async fn respond_authorized(http: &Http, parts: Parts, body: Body) -> Result<Jso
     }
     incoming.extend(engine::normalize(delta));
     fields.insert("input".into(), json!(incoming));
-    let fingerprint = digest(&to_raw_value(fields)?)?;
+    let fingerprint = digest(&to_raw_value(&fields)?)?;
+    let store = http.store.clone();
+    let session_tag = key[..12].to_owned();
+    let observe = move |mut event: Value| {
+        event["session"] = json!(session_tag);
+        if let Some(id) = context.request_id.as_deref().filter(|id| !id.is_empty()) {
+            event["request_id"] = json!(id);
+        }
+        let store = store.clone();
+        async move {
+            let _ = store.record_event(&event).await;
+        }
+    };
     if state.request.as_ref() == Some(&fingerprint) {
         observe(json!({"kind":"replay"})).await;
-        return Ok(Json(state.response));
+        return Ok(if stream {
+            events::stream(|mut frames| async move {
+                frames.replay(&state.response).await;
+                frames.terminal(&Ok(state.response)).await;
+            })
+        } else {
+            Json(state.response).into_response()
+        });
     }
     if (previous.is_none() || !incoming.starts_with(&state.public))
         && incoming.iter().any(|item| item["type"] == "compaction")
@@ -289,57 +294,58 @@ async fn respond_authorized(http: &Http, parts: Parts, body: Body) -> Result<Jso
     fields.remove("input");
 
     let headers = callback.headers(&parts.headers, context.headers)?;
-    let mut output = Vec::new();
-    let mut usage = Value::Null;
-    engine::run(
-        &mut state,
-        std::mem::take(fields),
-        &incoming,
-        profile,
-        |role, request| callback.respond(&headers, &session, &key, role, request),
-        |event| match event {
-            Event::Items(items, final_answer) => {
-                output.extend(items.into_iter().map(|item| wire_item(item, final_answer)))
-            }
-            Event::Completed(total) => usage = total,
-        },
-        observe,
-    )
-    .await?;
-
-    let response = json!({
-        "id":format!("resp_aero_{}", Uuid::new_v4().simple()), "object":"response",
-        "created_at":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
-        "status":"completed", "model":model, "output":output, "usage":usage,
-        "error":null, "incomplete_details":null, "parallel_tool_calls":false
-    });
-    state.public = incoming;
-    state.public.extend(engine::normalize(Value::Array(output)));
-    state.request = Some(fingerprint);
-    state.response = response.clone();
-    row.commit(serde_json::to_string(&state)?).await?;
-    Ok(Json(response))
-}
-
-fn wire_item(mut item: Value, final_answer: bool) -> Value {
-    item["id"] = json!(format!("item_aero_{}", Uuid::new_v4().simple()));
-    item["status"] = json!("completed");
-    if item["type"] == "message" {
-        item["phase"] = json!(if final_answer {
-            "final_answer"
-        } else {
-            "commentary"
-        });
-        if let Some(parts) = item["content"].as_array_mut() {
-            for part in parts
-                .iter_mut()
-                .filter(|part| part["type"] == "output_text")
-            {
-                part["annotations"] = json!([]);
-            }
+    let connection = parts.extensions.remove::<Arc<Connection>>();
+    let store = http.store.clone();
+    let generate = move |frames: Option<Frames>| async move {
+        let _cancel_on_drop = cancel_on_drop;
+        let mut output = Output::new(&model, frames);
+        let upstream = RoleCallback {
+            callback,
+            headers,
+            session,
+            key,
+        };
+        let result = async {
+            engine::run(
+                &mut state,
+                fields,
+                &incoming,
+                &profile,
+                &upstream,
+                &mut output,
+                observe,
+            )
+            .await?;
+            state.public = incoming;
+            state
+                .public
+                .extend(engine::normalize(output.response["output"].clone()));
+            state.request = Some(fingerprint);
+            state.response = output.response.clone();
+            row.commit(serde_json::to_string(&state)?, connection)
+                .await?;
+            output.committed().await;
+            Ok(())
         }
+        .await
+        .map(|()| output.response);
+        if let Some(mut frames) = output.frames {
+            if let Err(error) = &result {
+                record_failure(&store, error).await;
+            }
+            frames.terminal(&result).await;
+        }
+        result
+    };
+    if stream {
+        Ok(events::stream(|frames| async move {
+            let _ = generate(Some(frames)).await;
+        }))
+    } else {
+        generate(None)
+            .await
+            .map(|response| Json(response).into_response())
     }
-    item
 }
 
 #[cfg(test)]

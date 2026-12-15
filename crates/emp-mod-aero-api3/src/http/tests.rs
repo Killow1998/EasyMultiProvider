@@ -432,3 +432,5 @@ for name in ("users", "plan", "compact_request", "compact_response"):
         }
     }
 }
+
+mod streaming;
