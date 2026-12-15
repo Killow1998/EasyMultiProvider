@@ -9,15 +9,18 @@ use serde_json::{Value, json};
 impl State {
     pub(super) fn readable_public_history(&self) -> Vec<Value> {
         let compacted = normalize(self.compact_response["output"].clone());
+        let checkpoint = |item: &Value| item["type"] == "compaction";
         let opaque = compacted.iter().any(|item| {
-            item["type"] == "compaction"
+            checkpoint(item)
                 && item["encrypted_content"]
                     .as_str()
                     .is_none_or(|content| !content.starts_with("emp1:"))
         });
+        let at = compacted.iter().position(checkpoint).unwrap_or_default();
+        let expanded = self.history.get(..at) == Some(&compacted[..at]);
         let summary = self
             .history
-            .first()
+            .get(if expanded { at } else { 0 })
             .filter(|item| item["type"] == "message" && item["role"] == "developer");
         let Some(summary) = summary.filter(|_| {
             opaque && self.public.starts_with(&compacted) && !self.history.starts_with(&compacted)
@@ -29,7 +32,7 @@ impl State {
             .iter()
             .enumerate()
             .filter_map(|(index, item)| {
-                if index < compacted.len() && item["type"] == "compaction" {
+                if index < compacted.len() && checkpoint(item) {
                     summary.take()
                 } else {
                     Some(item.clone())

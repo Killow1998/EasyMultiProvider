@@ -78,6 +78,10 @@ fn hosted_search(item: &Value) -> bool {
     ) && item["execution"] == "server"
 }
 
+fn client_call(item: &Value) -> bool {
+    is_tool_call(item) && !hosted_search(item)
+}
+
 pub fn normalize(value: Value) -> Vec<Value> {
     let items = match value {
         Value::String(text) => vec![message("user", &text)],
@@ -282,13 +286,13 @@ pub async fn run<Recorded: Future<Output = ()> + Send>(
         }
         let (output, normalized, model_usage) =
             model_turn(upstream, None, false, backend, events, &observe).await?;
-        let final_answer = !normalized.iter().any(is_tool_call);
+        let final_answer = !normalized.iter().any(client_call);
         state.finished = final_answer;
         state.history.extend(normalized);
         let mut usage = json!({});
         sum_usage(&mut usage, &model_usage);
         let (mut visible, calls): (Vec<_>, Vec<_>) =
-            visible_items(&output).partition(|(_, item)| !is_tool_call(item));
+            visible_items(&output).partition(|(_, item)| !client_call(item));
         visible.extend(calls);
         events.accept(Event::Items(visible, final_answer)).await;
         events.accept(Event::Completed(usage)).await;
@@ -463,10 +467,7 @@ async fn model_turn<Recorded: Future<Output = ()> + Send>(
     if normalized.is_empty() {
         return Err(Error::aero(502, "upstream returned no usable output"));
     }
-    for call in normalized
-        .iter()
-        .filter(|item| is_tool_call(item) && !hosted_search(item))
-    {
+    for call in normalized.iter().filter(|item| client_call(item)) {
         if call["call_id"].as_str().is_none_or(str::is_empty) {
             return Err(Error::aero(502, "upstream tool call has no call_id"));
         }

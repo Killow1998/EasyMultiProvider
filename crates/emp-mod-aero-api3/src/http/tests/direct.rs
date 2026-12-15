@@ -201,3 +201,20 @@ async fn direct_requires_a_new_user_after_final_answer_but_accepts_tool_output()
         Some(&result)
     );
 }
+
+#[tokio::test]
+async fn direct_hosted_search_with_a_final_answer_closes_the_turn() {
+    let search =
+        json!({"type":"tool_search_call","execution":"server","arguments":{"query":"weather"}});
+    let result = json!({"type":"tool_search_output","execution":"server","status":"completed",
+        "tools":[{"type":"function","name":"weather"}]});
+    let mut core = FakeCore::start([reply(json!([search, result, text("found")]))]).await;
+    let first = same_route(request(json!({"model":MODEL,"input":"find a tool",
+        "tools":[{"type":"tool_search"}]})));
+    let first = core.send(first, StatusCode::OK).await;
+    core.calls.try_recv().unwrap();
+    let empty = request(json!({"model":MODEL,"previous_response_id":first["id"],"input":[]}));
+    let error = core.send(same_route(empty), StatusCode::CONFLICT).await;
+    assert_eq!(error["error"]["code"], "aero_error");
+    assert!(core.calls.try_recv().is_err());
+}
