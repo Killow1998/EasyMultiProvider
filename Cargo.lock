@@ -995,6 +995,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "emp-mod-aero-api3"
+version = "0.11.0-beta"
+dependencies = [
+ "axum",
+ "emp-domain",
+ "emp-modules",
+ "emp-test-support",
+ "emp-transport",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "emp-mod-aggregate"
 version = "0.10.11-beta"
 dependencies = [
