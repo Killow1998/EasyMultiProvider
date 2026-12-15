@@ -224,6 +224,27 @@ pub(crate) fn wait(state: Arc<ServerState>) -> bool {
         {
             tray.notify_budget(&title, &message);
         }
+        if let Some(status) = state.backend.native_websocket_connections.take_notice() {
+            use crate::services::native_connections::TransportState;
+            let message = match (status, current.english) {
+                (TransportState::Interrupted, false) => {
+                    "WebSocket 连接中断。如果 Codex 重连失败，可能会改用 HTTPS，上传长会话需要更久。"
+                }
+                (TransportState::Interrupted, true) => {
+                    "WebSocket disconnected. If Codex cannot reconnect, it may switch to HTTPS. Long conversations can take longer to upload."
+                }
+                (_, false) => {
+                    "本次请求已改用 HTTP 传输，可能需要重新上传会话历史，等待时间会更长。"
+                }
+                (_, true) => {
+                    "This request switched to HTTP. Uploading the conversation history again may take longer."
+                }
+            };
+            #[cfg(windows)]
+            tray.notify_budget("EMP", message);
+            #[cfg(not(windows))]
+            crate::cli::desktop::notify_budget("EMP", message.into());
+        }
         let revision = state.backend.app_icon.revision.load(Ordering::Acquire);
         if revision != icon_revision {
             if let Err(error) = tray.set_icon(&state.backend.app_icon.snapshot()) {

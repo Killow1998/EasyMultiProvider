@@ -1,4 +1,3 @@
-//! One content-free receipt per downstream turn. Unknown measurements stay null.
 use serde::Serialize;
 
 #[derive(Clone, Copy, Serialize)]
@@ -32,6 +31,7 @@ pub(crate) struct NativeContinuation {
     pub(crate) peer_close_code: Option<u16>,
     pub(crate) transport_error: Option<String>,
     pub(crate) http_fallback: bool,
+    pub(crate) upload_ms: Option<u64>,
     pub(crate) prefill_requests: u32,
     pub(crate) prefill_application_bytes: u64,
     pub(crate) downstream_decoded_bytes: Option<u64>,
@@ -49,7 +49,6 @@ impl NativeContinuation {
         after: emp_transport::WebSocketTraffic,
         compression: bool,
     ) {
-        // Byte counts cover text application payloads, excluding framing and lower transport layers.
         self.upstream_decoded_bytes_sent = delta(before.decoded_sent, after.decoded_sent);
         self.upstream_encoded_bytes_sent = delta(before.encoded_sent, after.encoded_sent);
         self.upstream_decoded_bytes_received =

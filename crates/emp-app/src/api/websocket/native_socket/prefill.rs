@@ -1,9 +1,7 @@
-//! Establish large native context using generation-free, connection-local turns.
-//! Never split an input item, break a tool pair, or replay a generated turn.
 use super::super::ObservedWebSocket;
 use super::super::socket::{ClientRequest, PendingTurns};
 use super::errors::native_stream_error_value_for_route;
-use super::{Message, next_message};
+use super::{Message, next_message, upload};
 use crate::services::observation::continuation::ContinuationReason;
 use crate::services::request_outcome::RequestGuard;
 use emp_domain::ResolvedRoute;
@@ -12,7 +10,7 @@ use serde_json::Value;
 
 mod plan;
 pub(super) use plan::Prefill;
-use plan::json_bytes;
+pub(super) use plan::json_bytes;
 
 pub(super) enum PrefillError {
     Disconnected,
@@ -23,13 +21,10 @@ pub(super) enum PrefillError {
 }
 
 impl Prefill<'_> {
-    /// Prefix completions stay private. Only the final generated turn is
-    /// projected to the client and counted as inference/usage by its owner.
     pub(super) async fn run(
         self,
         state: &crate::app::ServerState,
         client: &mut AsyncClientWebSocket,
-        idle_deadline: &mut tokio::time::Instant,
         websocket: &mut ObservedWebSocket<'_>,
         pending_request: &mut PendingTurns,
     ) -> Result<Value, PrefillError> {
@@ -50,22 +45,15 @@ impl Prefill<'_> {
             if bytes > self.budget {
                 return Err(PrefillError::InvalidResponse);
             }
-            client
-                .send_json(&payload)
-                .await
-                .map_err(|error| PrefillError::Transport(std::io::Error::other(error)))?;
+            upload(state, client, websocket, pending_request, &payload).await?;
             websocket.observation.native_prefill_sent(bytes);
             loop {
-                let message = next_message(
-                    state,
-                    client,
-                    websocket.inner,
-                    idle_deadline,
-                    pending_request,
-                )
-                .await
-                .map_err(PrefillError::Transport)?
-                .ok_or_else(|| PrefillError::Transport(std::io::ErrorKind::UnexpectedEof.into()))?;
+                let message = next_message(state, client, websocket.inner, pending_request)
+                    .await
+                    .map_err(PrefillError::Transport)?
+                    .ok_or_else(|| {
+                        PrefillError::Transport(std::io::ErrorKind::UnexpectedEof.into())
+                    })?;
                 let event = match message {
                     Message::Upstream(event) => event,
                     Message::DownstreamClosed => return Err(PrefillError::Disconnected),
@@ -117,6 +105,19 @@ impl Prefill<'_> {
 }
 
 impl PrefillError {
+    pub(super) fn into_transport_error(
+        self,
+        usage: &mut RequestGuard<'_>,
+    ) -> Option<std::io::Error> {
+        match self {
+            Self::Transport(error) => return Some(error),
+            Self::Disconnected => usage.disconnected(),
+            Self::Draining => usage.drained(),
+            Self::Rejected(_) | Self::InvalidResponse => unreachable!("no response during upload"),
+        }
+        None
+    }
+
     pub(super) async fn report(
         self,
         route: &ResolvedRoute,

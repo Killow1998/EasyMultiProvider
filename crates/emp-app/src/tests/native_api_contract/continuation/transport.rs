@@ -1,4 +1,3 @@
-//! A failing large upload must not trap client retries on the same transport.
 use super::*;
 
 #[test]
@@ -80,82 +79,74 @@ fn check_idle_ping(after_notices: bool) {
 }
 
 #[test]
-fn native_failed_upload_recovers_over_http_without_replaying_or_disrupting_healthy_sockets() {
+fn closing_codex_releases_a_blocked_upload_without_waiting_for_the_peer() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (_directory, server, model) = server_at(listener.local_addr().unwrap(), true);
+    let mut client = connect(&server, "cancel-upload");
+    let mut full = small_request(&model, None, "window");
+    full["input"][0]["content"] = json!("x".repeat(12 * 1024 * 1024));
+    let deadline = Deadline::after(large_context_turn());
+    client.send_json_before(&full, &deadline).unwrap();
+    let mut peer = super::super::interrupt::complete_upgrade(accept_before(&listener, &deadline));
+    deadline.io(&mut peer).read_exact(&mut [0u8; 1]).unwrap();
+    let admission = &server.state.lifecycle.admission;
+    assert_eq!(admission.active_websockets(), 1);
+    client.close();
+    assert!(
+        admission.wait_for_websocket_release(0, test_timeout(Duration::from_secs(5)).duration())
+    );
+    drop(peer);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn failed_upload_does_not_force_another_session_or_retry_to_http() {
+    use crate::services::native_connections::TransportState;
     for imported in [false, true] {
-        let upstream = Upstream::with_fault(10 * 1024 * 1024, Fault::DisconnectFull);
+        let upstream = Upstream::with_fault(10 * 1024 * 1024, Fault::DisconnectFullOnce);
         let (directory, server, model) = server(&upstream, imported);
-        let mut healthy = connect(&server, "healthy-transport-fixture");
-        let healthy_id = completed(turn(&mut healthy, &small_request(&model, None, "window")));
-        let mut input = initial_input();
-        input.truncate(17);
-        let full = json!({"type":"response.create","model":model,"input":input});
-        let mut client = connect(&server, "failed-upload-fixture");
-        let failed = turn(&mut client, &full);
-        assert_eq!(failed["response"]["error"]["status"], 502, "{failed}");
-        assert_eq!(
-            upstream.traffic.lock().unwrap().http_requests,
-            0,
-            "an uncertain failed send must not automatically repeat inference"
-        );
-        completed(turn(
-            &mut healthy,
-            &small_request(&model, Some(&healthy_id), "window"),
-        ));
+        let notices = &server.state.backend.native_websocket_connections;
+        let thread = "11111111-1111-4111-8111-111111111111";
+        let mut full = small_request(&model, None, "window");
+        full["input"] = json!([{"role":"user","content":"x".repeat(600*1024)}]);
+        let mut client = connect(&server, thread);
+        let first = turn(&mut client, &full);
+        assert_eq!(first["response"]["error"]["status"], 502, "{first}");
+        assert_eq!(notices.take_notice(), Some(TransportState::Interrupted));
+        assert_eq!(notices.take_notice(), None);
         client.close();
-        client = connect(&server, "failed-upload-fixture");
-        let recovered_id = completed(turn(&mut client, &full));
-        assert!(recovered_id.is_empty());
-        let delta = json!({"role":"user","content":"continue after HTTP recovery"});
-        let recovery = turn(
-            &mut client,
-            &json!({"type":"response.create","model":model,"previous_response_id":"resp_http_1","input":[delta]}),
-        );
-        assert_eq!(recovery["error"]["code"], "previous_response_not_found");
-        input.push(delta);
+        let mut other = connect(&server, "22222222-2222-4222-8222-222222222222");
+        assert!(!completed(turn(&mut other, &small_request(&model, None, "window"))).is_empty());
+        other.close();
+        let mut client = connect(&server, thread);
+        let id = completed(turn(&mut client, &full));
+        assert!(!id.is_empty());
         completed(turn(
             &mut client,
-            &json!({"type":"response.create","model":model,"input":input}),
+            &small_request(&model, Some(&id), "window"),
         ));
         client.close();
-        healthy.close();
         server.shutdown().unwrap();
         let stats = upstream.traffic.lock().unwrap();
-        assert_eq!(
-            stats.ws_connections, 2,
-            "only the healthy and failed sockets"
-        );
-        assert_eq!(stats.http_requests, 2, "explicit full retries use HTTP");
-        assert_eq!(
-            stats.generated_hashes.len(),
-            4,
-            "one execution per successful request"
-        );
+        assert_eq!((stats.ws_connections, stats.http_requests), (3, 0));
+        assert_eq!(stats.generated_hashes.len(), 3);
         let mut hash = Sha256::new();
         append_input(&mut hash, &full);
-        assert_eq!(stats.generated_hashes[2], format!("{:x}", hash.finalize()));
-        let mut hash = Sha256::new();
-        append_input(&mut hash, &json!({"input":input}));
-        assert_eq!(stats.generated_hashes[3], format!("{:x}", hash.finalize()));
+        assert_eq!(stats.generated_hashes[1], format!("{:x}", hash.finalize()));
         let journal = crate::tests::internal_events_contract::final_journal(directory.path());
         let receipts = receipts(&journal);
-        assert!(
-            receipts
-                .iter()
-                .any(|receipt| receipt["peer_close_code"] == 1011)
-        );
-        assert_eq!(
-            receipts
-                .iter()
-                .filter(|receipt| receipt["http_fallback"] == true)
-                .count(),
-            2
-        );
+        assert!(receipts.iter().any(|r| r["peer_close_code"] == 1011));
+        let delta = receipts.last().unwrap();
+        assert_eq!(delta["connection_reused"], true);
+        assert!(delta["upload_ms"].is_number());
+        assert!(delta["upstream_encoded_bytes_sent"].as_u64().unwrap() < 4096);
         assert_private(&journal);
     }
 }
 
 #[test]
-fn native_write_and_prefill_disconnects_use_http_only_after_the_client_retries() {
+fn native_write_and_prefill_disconnects_wait_for_client_websocket_retry() {
     for prefill in [false, true] {
         let upstream = Upstream::with_fault(10 * 1024 * 1024, Fault::ResetConnection);
         let (directory, server, model) = server(&upstream, true);
@@ -174,8 +165,8 @@ fn native_write_and_prefill_disconnects_use_http_only_after_the_client_retries()
         client.close();
         server.shutdown().unwrap();
         let stats = upstream.traffic.lock().unwrap();
-        assert_eq!(stats.ws_connections, 1, "prefill={prefill}");
-        assert_eq!(stats.http_requests, 1, "prefill={prefill}");
+        assert_eq!(stats.ws_connections, 2, "prefill={prefill}");
+        assert_eq!(stats.http_requests, 0, "prefill={prefill}");
         let mut hash = Sha256::new();
         append_input(&mut hash, &full);
         assert_eq!(stats.generated_hashes, [format!("{:x}", hash.finalize())]);
@@ -190,113 +181,40 @@ fn native_write_and_prefill_disconnects_use_http_only_after_the_client_retries()
 }
 
 #[test]
-fn native_http_fallback_recovers_on_the_same_connection_after_cooldown() {
-    let mut cases = Vec::new();
-    for (imported, fault) in [
-        (false, Fault::DisconnectFullOnce),
-        (true, Fault::DisconnectFullOnce),
-        (true, Fault::DisconnectFull),
-        (false, Fault::None),
-    ] {
-        let limit = if fault == Fault::None {
-            4096
-        } else {
-            10 * 1024 * 1024
-        };
-        let upstream = Upstream::with_fault(limit, fault);
-        let (directory, server, model) = server(&upstream, imported);
-        let mut client = connect(&server, "transient-transport-fixture");
-        let mut full = small_request(&model, None, "window");
-        full["input"] = json!([{"role":"user","content":"x".repeat(600 * 1024)}]);
-        let first = turn(&mut client, &full);
-        if fault == Fault::None {
-            completed(first);
-        } else {
-            assert_eq!(first["response"]["error"]["status"], 502);
-            assert_eq!(upstream.traffic.lock().unwrap().http_requests, 0);
-            completed(turn(&mut client, &full));
-        }
-        let http_id = completed(turn(&mut client, &full));
-        assert!(http_id.is_empty());
-        assert_eq!(upstream.traffic.lock().unwrap().ws_connections, 1);
-        assert_eq!(upstream.traffic.lock().unwrap().http_requests, 2);
-        cases.push((upstream, directory, server, model, client, full, fault));
-    }
-    // Exercise the real cooldown without a test clock or production test hooks.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "等待真实的三十秒冷却期结束，保留既有续接验收时序"
-    )]
-    thread::sleep(Duration::from_secs(30));
-    for (upstream, directory, server, model, mut client, mut full, fault) in cases {
-        let stale = turn(
-            &mut client,
-            &small_request(&model, Some("resp_http_2"), "window"),
-        );
-        assert_eq!(stale["error"]["code"], "previous_response_not_found");
-        assert_eq!(
-            upstream.traffic.lock().unwrap().ws_connections,
-            1,
-            "an HTTP response ID cannot be sent to a fresh WebSocket"
-        );
-        if fault == Fault::None {
-            full["input"] = json!([{"role":"user","content":"synthetic compacted history"}]);
-        }
-        let result = turn(&mut client, &full);
-        assert_eq!(
-            upstream.traffic.lock().unwrap().ws_connections,
-            2,
-            "full-history requests must regain WebSocket after cooldown"
-        );
-        if fault == Fault::DisconnectFull {
-            assert_eq!(result["response"]["error"]["status"], 502);
-            assert_eq!(
-                upstream.traffic.lock().unwrap().http_requests,
-                2,
-                "a failed probe must not automatically repeat inference"
-            );
-            completed(turn(&mut client, &full));
-            completed(turn(&mut client, &full));
-        } else {
-            let prior = completed(result);
-            let mut hash = Sha256::new();
-            append_input(&mut hash, &full);
-            assert_eq!(
-                upstream
-                    .traffic
-                    .lock()
-                    .unwrap()
-                    .generated_hashes
-                    .last()
-                    .unwrap(),
-                &format!("{:x}", hash.finalize()),
-                "recovery must resend complete history"
-            );
-            completed(turn(
-                &mut client,
-                &small_request(&model, Some(&prior), "window"),
-            ));
-        }
-        client.close();
-        server.shutdown().unwrap();
-        let stats = upstream.traffic.lock().unwrap();
-        assert_eq!(
-            stats.ws_connections, 2,
-            "one new attempt after the cooldown"
-        );
-        assert_eq!(
-            stats.http_requests,
-            if fault == Fault::DisconnectFull { 4 } else { 2 }
-        );
-        assert_eq!(
-            stats.generated_hashes.len(),
-            4,
-            "one execution per successful request"
-        );
-        assert_private(&crate::tests::internal_events_contract::final_journal(
-            directory.path(),
-        ));
-    }
+fn only_a_definite_size_rejection_falls_back_and_the_next_small_turn_uses_websocket() {
+    use crate::services::native_connections::TransportState;
+    let upstream = Upstream::with_fault(4096, Fault::None);
+    let (_directory, server, model) = server(&upstream, false);
+    let mut client = connect(&server, "11111111-1111-4111-8111-111111111111");
+    let mut full = small_request(&model, None, "window");
+    full["input"] = json!([{"role":"user","content":"x".repeat(600*1024)}]);
+    assert!(completed(turn(&mut client, &full)).is_empty());
+    assert_eq!(
+        server
+            .state
+            .backend
+            .native_websocket_connections
+            .take_notice(),
+        Some(TransportState::HttpFallback)
+    );
+    assert!(completed(turn(&mut client, &full)).is_empty());
+    assert_eq!(
+        server
+            .state
+            .backend
+            .native_websocket_connections
+            .take_notice(),
+        None
+    );
+    let id = completed(turn(&mut client, &small_request(&model, None, "window")));
+    assert!(!id.is_empty());
+    completed(turn(
+        &mut client,
+        &small_request(&model, Some(&id), "window"),
+    ));
+    let stats = upstream.traffic.lock().unwrap();
+    assert_eq!((stats.ws_connections, stats.http_requests), (2, 2));
+    assert_eq!(stats.generated_hashes.len(), 4);
 }
 
 #[test]
@@ -334,9 +252,14 @@ fn native_connection_expiry_discards_the_old_socket_and_keeps_new_connections_na
 #[test]
 #[ignore = "requires an explicitly selected installed Codex and isolated loopback access"]
 fn installed_codex_recovers_a_failed_native_upload_then_resumes_websocket() {
+    check_installed_recovery(Fault::DisconnectFullOnce);
+    check_installed_recovery(Fault::DisconnectFull);
+}
+
+fn check_installed_recovery(fault: Fault) {
     use super::super::installed_codex::Codex;
     assert!(std::env::var_os("EMP_TEST_CODEX_CLI").is_some());
-    let upstream = Upstream::with_fault(10 * 1024 * 1024, Fault::DisconnectFullOnce);
+    let upstream = Upstream::with_fault(10 * 1024 * 1024, fault);
     let (directory, server, model) = server(&upstream, true);
     let home = directory.path().canonicalize().unwrap().join("runtime");
     std::fs::create_dir(&home).unwrap();
@@ -373,19 +296,18 @@ fn installed_codex_recovers_a_failed_native_upload_then_resumes_websocket() {
     let thread = codex.rpc(2, "thread/start", json!({"model":model,"cwd":home,"ephemeral":true,
         "approvalPolicy":"never","sandbox":"read-only","baseInstructions":"Reply only OK. Do not call tools."}));
     let id = &thread["thread"]["id"];
-    for (number, text) in [
+    let turns = [
         (3, format!("{}Reply only OK.", "fixture ".repeat(100_000))),
         (4, "Reply only OK.".into()),
         (5, "Reply only OK.".into()),
         (6, "Reply only OK.".into()),
-    ] {
-        if number == 5 {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "等待真实的三十秒冷却期结束，保留既有续接验收时序"
-            )]
-            thread::sleep(Duration::from_secs(30));
-        }
+    ];
+    let count = if fault == Fault::DisconnectFull {
+        1
+    } else {
+        turns.len()
+    };
+    for (number, text) in turns.into_iter().take(count) {
         codex.rpc(
             number,
             "turn/start",
@@ -408,15 +330,32 @@ fn installed_codex_recovers_a_failed_native_upload_then_resumes_websocket() {
         );
     }
     drop(codex);
+    let notice = server
+        .state
+        .backend
+        .native_websocket_connections
+        .take_notice();
+    eprintln!("transport notice: {notice:?}");
     server.shutdown().unwrap();
     let stats = upstream.traffic.lock().unwrap();
+    if fault == Fault::DisconnectFull {
+        eprintln!("persistent disconnect: {stats:?}");
+        assert!(stats.ws_connections > 1);
+        assert_eq!(stats.http_requests, 1);
+        assert_eq!(stats.generated_hashes.len(), 1);
+        assert_eq!(
+            notice,
+            Some(crate::services::native_connections::TransportState::HttpFallback)
+        );
+        return;
+    }
     assert_eq!(
         stats.ws_connections, 2,
         "one failed and one recovered native connection"
     );
     assert_eq!(
-        stats.http_requests, 2,
-        "only the two cooldown turns use HTTP"
+        stats.http_requests, 0,
+        "a transient disconnect must not disable WebSocket"
     );
     assert_eq!(
         stats.generated_hashes.len(),
@@ -425,7 +364,22 @@ fn installed_codex_recovers_a_failed_native_upload_then_resumes_websocket() {
     );
     let journal = crate::tests::internal_events_contract::final_journal(directory.path());
     let receipts = receipts(&journal);
-    let restored = receipts[receipts.len() - 2];
+    eprintln!(
+        "encoded upload bytes: {:?}",
+        receipts
+            .iter()
+            .map(|r| (&r["upstream_encoded_bytes_sent"], &r["has_prior"]))
+            .collect::<Vec<_>>()
+    );
+    let restored = receipts
+        .iter()
+        .find(|r| {
+            r["upstream_encoded_bytes_sent"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 512 * 1024)
+                && r["peer_close_code"].is_null()
+        })
+        .unwrap();
     let incremental = receipts[receipts.len() - 1];
     assert_eq!(incremental["connection_reused"], true);
     assert!(

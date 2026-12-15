@@ -1,7 +1,7 @@
 use super::super::ObservedWebSocket;
 use super::NativeSession;
 use crate::app::ServerState;
-use crate::services::native_connections::{Fallback, RouteKey};
+use crate::services::native_connections::RouteKey;
 use crate::services::observation::continuation::{ContinuationReason, NativeContinuation};
 use emp_router::native_http::NativeWebSocketPlan;
 use emp_router::native_metadata::native_response_headers;
@@ -133,10 +133,14 @@ impl NativeSession {
             return Ok((route_key, false));
         }
         NativeUpstreamConnection::close(&mut self.upstream).await;
+        if let Some((route, size)) = &self.size_rejection
+            && route == &route_key
+            && super::prefill::json_bytes(&plan.payload) >= *size
+        {
+            return Ok((route_key, false));
+        }
         let native_connections = &state.backend.native_websocket_connections;
-        let fallback = native_connections.fallback(&route_key);
         if !self.http_only_routes.contains(&route_key)
-            && fallback != Some(Fallback::Http)
             && let Ok(selected_proxy) = &proxy
         {
             facts.connect_attempts += 1;
@@ -161,7 +165,7 @@ impl NativeSession {
                         plaintext_collaboration: plan.plaintext_collaboration,
                         client,
                         replay_inline_ids: false,
-                        stateless: fallback == Some(Fallback::FullHistory),
+                        stateless: native_connections.requires_full_history(&route_key),
                         last_response: None,
                     });
                     return Ok((route_key, true));
@@ -174,7 +178,6 @@ impl NativeSession {
                     if matches!(error.status(), 400 | 404 | 405 | 415 | 426 | 501) {
                         self.http_only_routes.insert(route_key.clone());
                     }
-                    native_connections.defer(route_key.clone(), Fallback::Http);
                 }
             }
         }

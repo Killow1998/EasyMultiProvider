@@ -17,7 +17,6 @@ pub(super) fn cpa_rejected_continuation(event: &Value) -> bool {
         return false;
     }
     match error["code"].as_str().or_else(|| error["type"].as_str()) {
-        Some("previous_response_not_found") => true,
         Some(
             "unsupported_parameter"
             | "unknown_parameter"

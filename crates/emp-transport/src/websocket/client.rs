@@ -118,6 +118,7 @@ impl AsyncClientWebSocket {
         opcode: u8,
         payload: &[u8],
         compressed: bool,
+        timeout: Option<Duration>,
     ) -> Result<(), ClientWebSocketError> {
         if self.closed {
             return Err(ClientWebSocketError::new(
@@ -127,26 +128,37 @@ impl AsyncClientWebSocket {
         }
         let mask = client_mask()?;
         let first = 0x80 | if compressed { 0x40 } else { 0 } | opcode;
-        let result = write_frame(
-            &mut *self.stream,
-            first,
-            payload,
-            Some(mask),
-            Some(self.write_timeout),
-        )
-        .await;
+        let result = write_frame(&mut *self.stream, first, payload, Some(mask), timeout).await;
         self.closed = opcode == 8 || result.is_err();
         result.map_err(client_write_error)
     }
 
     pub async fn send_json(&mut self, value: &Value) -> Result<(), ClientWebSocketError> {
+        self.send_json_with_timeout(value, Some(self.write_timeout))
+            .await
+    }
+
+    pub async fn send_json_with_timeout(
+        &mut self,
+        value: &Value,
+        timeout: Option<Duration>,
+    ) -> Result<(), ClientWebSocketError> {
         let payload = serde_json::to_string(value).map_err(|_| {
             ClientWebSocketError::new(500, "native websocket request serialization failed")
         })?;
-        self.send_text(&payload).await
+        self.send_text_with_timeout(&payload, timeout).await
     }
 
     pub async fn send_text(&mut self, text: &str) -> Result<(), ClientWebSocketError> {
+        self.send_text_with_timeout(text, Some(self.write_timeout))
+            .await
+    }
+
+    async fn send_text_with_timeout(
+        &mut self,
+        text: &str,
+        timeout: Option<Duration>,
+    ) -> Result<(), ClientWebSocketError> {
         if text.len() > self.max_message_bytes {
             return Err(ClientWebSocketError::new(
                 413,
@@ -155,9 +167,15 @@ impl AsyncClientWebSocket {
         }
         let (result, encoded_bytes) = if let Some(compression) = self.compression.as_mut() {
             let payload = compression.compress(text.as_bytes(), self.max_message_bytes)?;
-            (self.send_frame(1, &payload, true).await, payload.len())
+            (
+                self.send_frame(1, &payload, true, timeout).await,
+                payload.len(),
+            )
         } else {
-            (self.send_frame(1, text.as_bytes(), false).await, text.len())
+            (
+                self.send_frame(1, text.as_bytes(), false, timeout).await,
+                text.len(),
+            )
         };
         if result.is_ok() {
             self.traffic.decoded_sent = self
@@ -182,14 +200,20 @@ impl AsyncClientWebSocket {
                 "invalid upstream websocket ping",
             ));
         }
-        self.send_frame(10, payload, false).await
+        self.send_frame(10, payload, false, Some(self.write_timeout))
+            .await
     }
 
     pub async fn close(&mut self, code: u16, reason: &str) {
         if !self.closed {
             let (code, reason) = self.protocol_close.take().unwrap_or((code, reason));
             let _ = self
-                .send_frame(8, &close_payload(code, reason), false)
+                .send_frame(
+                    8,
+                    &close_payload(code, reason),
+                    false,
+                    Some(self.write_timeout),
+                )
                 .await;
         }
     }
