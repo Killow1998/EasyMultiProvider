@@ -146,6 +146,7 @@ pub(crate) fn prepare_destination_context(
             candidate.protocol.as_config_str(),
         ]
     });
+    let mut stats = emp_context::context::SummaryStats::default();
     let compacted = emp_context::context::compact_with_cache(
         &body,
         candidate.model.value(),
@@ -153,6 +154,7 @@ pub(crate) fn prepare_destination_context(
         scope
             .as_ref()
             .map(|scope| (&state.backend.history_summaries, scope.as_slice())),
+        &mut stats,
         |summary_body| {
             let (ids, request_id) = match (projection_ids(), crate::util::random_hex(8)) {
                 (Ok(ids), Ok(request_id)) => (ids, request_id),
@@ -211,8 +213,12 @@ pub(crate) fn prepare_destination_context(
                 }
             }
         },
-    )
-    .map_err(|reason| {
+    );
+    state.backend.diagnostics.journal.event(
+        "info", "history_compaction",
+        &serde_json::json!({"request_id": crate::services::observation::request::request_id(incoming),"summary": stats}),
+    );
+    let compacted = compacted.map_err(|reason| {
         if reason == "compaction_unit_too_large" {
             return DestinationPrepareError::Context(Box::new(assessment.clone()));
         }

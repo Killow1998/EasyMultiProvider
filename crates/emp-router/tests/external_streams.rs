@@ -490,6 +490,60 @@ async fn a_plain_json_reply_is_reframed_as_the_standard_response_event_sequence(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn chat_rejections_survive_json_and_stream_projection_without_echoing_the_body() {
+    let rejection = json!({"error":{"type":"invalid_request_error","code":"unsupported_value",
+        "param":"tool_choice","message":"Use auto instead. Authorization: Bearer private-token",
+        "arguments":"secret-tool-input"},"prompt":"secret-input"});
+    let server = StreamServer::start(
+        json!({"chat":[frame(rejection.clone())],"chat_ordinary":[rejection.to_string()]}),
+    );
+    let client = HttpClient::new(HttpClientPolicy::default()).unwrap();
+    let router = ExternalRouter::new(&client, emp_config::official_registry::bundled_snapshot);
+    let mut request = body();
+    request["stream"] = json!(false);
+    let ordinary = route(&server.base_url(), Protocol::ChatCompletions, "ordinary");
+    let complete = router
+        .execute_complete(&ordinary, &request, &BTreeMap::new(), &ids())
+        .await
+        .err()
+        .unwrap();
+    for model in ["ordinary", "stream"] {
+        let mut stream = router
+            .open_stream(
+                &route(&server.base_url(), Protocol::ChatCompletions, model),
+                &body(),
+                &BTreeMap::new(),
+                &ids(),
+            )
+            .await
+            .unwrap();
+        let error = loop {
+            match stream.next_event().await {
+                Ok(Some(event)) => assert!(matches!(
+                    event.event.as_str(),
+                    "response.created" | "response.in_progress"
+                )),
+                Ok(None) => panic!("missing upstream rejection"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.status(), 400);
+        assert_eq!(complete.status(), error.status());
+        assert_eq!(complete.to_string(), error.to_string());
+        let message = error.to_string();
+        for field in [
+            "invalid_request_error",
+            "unsupported_value",
+            "tool_choice",
+            "Use auto instead",
+        ] {
+            assert!(message.contains(field), "{message}");
+        }
+        assert!(!message.contains("private-token") && !message.contains("secret-"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_truncated_stream_fails_instead_of_succeeding_silently() {
     let fixtures = stream_fixtures();
     let server = StreamServer::start(fixtures);

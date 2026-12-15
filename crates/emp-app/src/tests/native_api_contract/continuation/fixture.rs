@@ -27,6 +27,9 @@ pub(super) struct Traffic {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Fault {
+    StatefulCpa,
+    StatelessCpa,
+    HttpOnlyCpa,
     None,
     DisconnectIncremental,
     DisconnectFull,
@@ -126,8 +129,18 @@ impl Upstream {
                     stream.set_nonblocking(false).unwrap();
                     let raw = read_request_head(&mut stream).unwrap();
                     let request = parse_request(&raw.head).unwrap();
-                    assert_eq!(request.header("Authorization"), Some("Bearer fixture-access"));
-                    assert_eq!(request.header("chatgpt-account-id"), Some("fixture-owner"));
+                    if matches!(fault, Fault::StatefulCpa | Fault::StatelessCpa | Fault::HttpOnlyCpa) {
+                        assert_eq!(request.header("Authorization"), Some("Bearer synthetic-cpa-key"));
+                        assert_eq!(request.header("chatgpt-account-id"), None);
+                        assert_eq!(request.header("x-emp-session"), None);
+                        if fault == Fault::HttpOnlyCpa && request.header("Upgrade").is_some() {
+                            write!(stream,"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                            return;
+                        }
+                    } else {
+                        assert_eq!(request.header("Authorization"), Some("Bearer fixture-access"));
+                        assert_eq!(request.header("chatgpt-account-id"), Some("fixture-owner"));
+                    }
                     if request.header("Upgrade").is_none() {
                         let size: usize = request.header("Content-Length").unwrap().parse().unwrap();
                         let encoding = request.header("Content-Encoding").unwrap_or("").to_owned();
@@ -149,7 +162,7 @@ impl Upstream {
                         stats.socket_read_bytes += raw.head.len() + size;
                         stats.application_bytes += bytes.len();
                         stats.generated_hashes.push(format!("{:x}", hash.finalize()));
-                        let output = if matches!(fault, Fault::DisconnectFull | Fault::DisconnectFullOnce | Fault::DisconnectIncremental | Fault::RejectIncremental) {
+                        let output = if matches!(fault, Fault::HttpOnlyCpa | Fault::DisconnectFull | Fault::DisconnectFullOnce | Fault::DisconnectIncremental | Fault::RejectIncremental) {
                             json!([{"id":format!("msg_http_{}",stats.http_requests),"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]}])
                         } else {
                             json!([])
@@ -169,7 +182,7 @@ impl Upstream {
                         stats.socket_read_bytes += raw.head.len() + raw.body_prefix.len();
                         stats.ws_connections
                     };
-                    if fault == Fault::ResetConnection {
+                    if fault == Fault::ResetConnection && connection == 1 {
                         stream.shutdown(std::net::Shutdown::Both).unwrap();
                         return;
                     }
@@ -182,6 +195,7 @@ impl Upstream {
                     }
                     let mut hash = Sha256::new();
                     let mut last_id = String::new();
+                    let mut tag = String::new();
                     let mut sequence = 0;
                     let mut context_bytes = 0;
                     while !stop.load(Ordering::Acquire) {
@@ -237,9 +251,9 @@ impl Upstream {
                         }
                         let fault_applies = match fault {
                             Fault::DisconnectFull | Fault::DisconnectFullOnce => !warmup && context_bytes > 512 * 1024,
-                            Fault::DisconnectIncremental | Fault::RejectIncremental | Fault::ExpireIncremental => body["previous_response_id"].is_string(),
+                            Fault::DisconnectIncremental | Fault::RejectIncremental | Fault::ExpireIncremental | Fault::StatelessCpa => body["previous_response_id"].is_string(),
                             Fault::RejectPrefill | Fault::GeneratePrefill | Fault::SilentPrefill => warmup,
-                            Fault::None | Fault::IdlePing { .. } | Fault::ResetConnection | Fault::RejectInlineIds(_) | Fault::RejectAllInputs(_) | Fault::RejectAfterCreated(_) => false,
+                            Fault::None | Fault::StatefulCpa | Fault::HttpOnlyCpa | Fault::IdlePing { .. } | Fault::ResetConnection | Fault::RejectInlineIds(_) | Fault::RejectAllInputs(_) | Fault::RejectAfterCreated(_) => false,
                         };
                         if fault_applies && (fault == Fault::DisconnectFull || !fault_used.swap(true, Ordering::AcqRel)) {
                             match fault {
@@ -249,6 +263,12 @@ impl Upstream {
                                     continue;
                                 }
                                 Fault::DisconnectIncremental => { ws.close(1011, "synthetic disconnect"); break; }
+                                Fault::StatelessCpa => {
+                                    ws.send_json(&json!({"type":"error","status":400,"error":{
+                                        "code":"unsupported_parameter","param":"previous_response_id"
+                                    }})).unwrap();
+                                    continue;
+                                }
                                 Fault::RejectIncremental => {
                                     ws.send_json(&json!({"type":"error","status":400,"error":{"code":"previous_response_not_found","message":"synthetic state loss"}})).unwrap();
                                     last_id.clear();
@@ -303,7 +323,25 @@ impl Upstream {
                         last_id = format!("resp_{connection}_{sequence}");
                         ws.send_json(&json!({"type":"response.created","response":{"id":last_id,"status":"in_progress"}})).unwrap();
                         let mut output = Vec::new();
-                        if !warmup && matches!(fault, Fault::IdlePing { .. } | Fault::RejectInlineIds(_) | Fault::DisconnectFullOnce | Fault::DisconnectIncremental | Fault::RejectIncremental) {
+                        if fault == Fault::StatefulCpa {
+                            assert!(body.get("client_metadata").is_none());
+                            if sequence == 1 {
+                                tag = body["input"][0]["content"].as_str().unwrap().to_owned();
+                                output.push(json!({"type":"function_call","call_id":"call_fixture","name":"read","arguments":"{}","status":"completed"}));
+                            } else {
+                                assert!(body["previous_response_id"].is_string());
+                                assert_eq!(body["input"].as_array().unwrap().len(),1);
+                                if sequence == 2 {
+                                    assert_eq!(body["model"],"second");
+                                    assert_eq!(body["input"][0]["call_id"],"call_fixture");
+                                    assert_eq!(body["input"][0]["output"],"result");
+                                } else {
+                                    assert_eq!(body["model"],"first");
+                                }
+                                output.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":tag}]}));
+                            }
+                        }
+                        if !warmup && matches!(fault, Fault::IdlePing { .. } | Fault::RejectInlineIds(_) | Fault::DisconnectFullOnce | Fault::DisconnectIncremental | Fault::RejectIncremental | Fault::StatelessCpa) {
                             let item = json!({"id":format!("msg_{connection}_{sequence}"),"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]});
                             ws.send_json(&json!({"type":"response.output_item.added","output_index":0,"item":item})).unwrap();
                             ws.send_json(&json!({"type":"response.output_text.delta","item_id":item["id"],"output_index":0,"content_index":0,"delta":"OK"})).unwrap();
@@ -368,6 +406,10 @@ impl Drop for Upstream {
 }
 
 pub(super) fn server(upstream: &Upstream, imported: bool) -> (TempDir, ServerHandle, String) {
+    server_at(upstream.address, imported)
+}
+
+pub(super) fn server_at(address: SocketAddr, imported: bool) -> (TempDir, ServerHandle, String) {
     let directory = emp_test_support::fixture_dir().unwrap();
     let root = crate::tests::credential_root(&directory);
     let config_path = root.join("config.json");
@@ -377,7 +419,7 @@ pub(super) fn server(upstream: &Upstream, imported: bool) -> (TempDir, ServerHan
     std::fs::write(&native, serde_json::to_vec(&auth).unwrap()).unwrap();
     let catalog = root.join("native-catalog.json");
     std::fs::write(&catalog, serde_json::to_vec(&json!({"models":[{"slug":"gpt-fixture","display_name":"Fixture","visibility":"list"}]})).unwrap()).unwrap();
-    let mut config = json!({"codex_base_url":format!("http://{}/v1",upstream.address),"providers":[],"models":[],"accounts":[],"native_catalog_path":catalog});
+    let mut config = json!({"codex_base_url":format!("http://{address}/v1"),"providers":[],"models":[],"accounts":[],"native_catalog_path":catalog});
     let auth_path = if imported {
         config["accounts"] =
             json!([{"id":"fixture","name":"Fixture","prefix":"fixture","enabled":true}]);

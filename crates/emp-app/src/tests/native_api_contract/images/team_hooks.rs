@@ -446,6 +446,48 @@ fn api3_routes_responses_websocket_and_images_with_projected_credentials() {
 }
 
 #[test]
+fn shared_expiry_matches_account_and_refresh_results() {
+    for (expired, code) in [
+        (false, "team_login_expired"),
+        (true, "team_shared_login_expired"),
+    ] {
+        let case = Case::with_config(
+            claim(
+                json!({"credentials":{}, "permissions":{(SHARED):{"available":false,"reset_allowed":false}}}),
+            ),
+            allow(),
+            |root, config| {
+                config["accounts"][1]["credential_status"] = json!("valid");
+                seed_profile(
+                    root,
+                    json!([]),
+                    json!({(SHARED):{"workspace":WORKSPACE,"share":SHARE,"version":1,
+                        "available":true,"expires_at":1,"expired":expired}}),
+                );
+            },
+        );
+        for path in ["/api/config", "/api/accounts"] {
+            let response = request(&case.server, path, &[&session_header(&case.server)]);
+            let body = crate::tests::catalog_api_contract::parsed_body(&response);
+            let account = body["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == SHARED)
+                .unwrap();
+            assert_eq!(account["credential_status"], "invalid");
+            assert_eq!(account["team_login_issue"], code);
+        }
+        for action in ["models/refresh", "quota"] {
+            let response = case.post(&format!("/api/accounts/{SHARED}/{action}"), json!({}), &[]);
+            let body = crate::tests::catalog_api_contract::parsed_body(&response);
+            assert_eq!(body["error"]["code"], code);
+        }
+        case.close();
+    }
+}
+
+#[test]
 fn api3_invalid_projection_rejects_the_whole_delta() {
     let case = Case::new(
         project(json!({"selected":SHARED,"unknown":SHARED})),

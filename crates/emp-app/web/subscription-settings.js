@@ -114,7 +114,11 @@ function createSubscriptionSettings({draftFor,$,tr,esc,api,services,closeModal,n
     let result;
     try{
       result=await api('/api/accounts/'+encodeURIComponent(candidate.account.id)+'/models'+(refresh?'/refresh':''),{...(refresh?{method:'POST',body:'{}'}:{}),signal:controller.signal});
-    }catch(error){if(current(candidate)&&!controller.signal.aborted)$('modal_status').textContent=error.message;}
+    }catch(error){
+      if(current(candidate)&&!controller.signal.aborted){
+        $('modal_status').textContent=services.teamLoginMessage(candidate.account,error.payload?.error?.code)||error.message;
+      }
+    }
     if(!current(candidate)||controller.signal.aborted)return;
     button.disabled=false;
     list.inert=false;

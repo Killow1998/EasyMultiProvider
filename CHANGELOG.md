@@ -2,6 +2,80 @@
 
 ## Unreleased
 
+## 0.16.3 (2026-12-15)
+
+### 中文
+
+#### 使用改进
+
+- **重连时，EMP 会提示为什么可能要多等一会儿。** 桌面通知会区分 WebSocket 中断和已改用 HTTP 传输。改用 HTTP 后，Codex 可能需要重新上传会话历史。重连次数和等待时间由 Codex 决定。
+
+#### 问题修复
+
+- **长会话上传不再沿用建连时限。** 上游暂时停止读取时，EMP 不会因为建连时限已过而中断上传。一次断线也不会让同一账号的其他会话跟着改走 HTTP。
+- **历史压缩中断后，不必从头做摘要。** 在 EMP 仍运行且缓存可用时，重试同一批历史会复用已完成的分片。若只有最后的合并失败，就只需重新合并。
+- **OpenAI CPA 丢失单条响应时，后续仍可增量续接。** 只有号池明确拒绝续接参数时，EMP 才会暂时改发完整历史。
+
+### English
+
+#### Improved
+
+- **Desktop notifications explain slower uploads during recovery.** EMP distinguishes a WebSocket interruption from an actual switch to HTTP, which can require uploading the conversation again. Codex controls reconnect attempts and how long to wait.
+
+#### Fixed
+
+- **Long conversations no longer inherit the connection timeout.** EMP keeps uploading when the upstream pauses reads. One dropped connection no longer switches other conversations on the same account to HTTP.
+- **Interrupted history summaries can resume.** Retrying the same history reuses completed batches while they remain in the running EMP instance’s cache. If only the final merge failed, only that merge needs to run again.
+- **OpenAI CPA can resume incremental turns after losing a response ID.** EMP temporarily switches to full history only when the pool explicitly rejects the continuation parameter.
+
+## 0.16.2 (2026-12-14)
+
+### 中文
+
+#### 新功能
+
+- **OpenAI CPA 长对话不必每轮重传历史。** 在「添加服务 → OpenAI CPA」中选择 Responses，EMP 会自动判断号池能否续接。支持时，后续只发送新增消息和工具结果。已有的 Responses 服务也会自动使用，无需重新添加。
+
+#### 使用改进
+
+- **添加号池时更容易选对入口。** Claude CPA 页面会提示 GPT 和 ChatGPT 号池应从「OpenAI CPA」接入。
+
+#### 问题修复
+
+- **Linux 托盘可以在桌面就绪后恢复。** 即使面板晚于 EMP 启动或中途重启，图标也能重新注册。再次点击启动器会打开已在运行的管理页。
+- **Chat Completions 拒绝请求时能看到具体原因。** 即使上游通过成功响应返回错误，EMP 也会显示可用的错误类型、参数和说明，区分参数错误与临时故障。
+
+### English
+
+#### Added
+
+- **OpenAI CPA can resume long conversations without resending the entire history.** Choose Responses under Add service → OpenAI CPA. EMP automatically detects whether the pool supports continuation over WebSocket. Compatible pools receive only new messages and tool results on later turns. Existing Responses services benefit without reconfiguration.
+
+#### Improved
+
+- **Clearer account pool setup.** The Claude CPA form now directs users with GPT or ChatGPT pools to OpenAI CPA.
+
+#### Fixed
+
+- **The Linux tray icon returns when the panel starts late or restarts.** Launching EMP again opens the running instance’s management page.
+- **Chat Completions rejections now identify the cause when available.** EMP shows the error type, parameter and explanation even when the upstream embeds an error in a successful HTTP response.
+
+## 0.16.1 (2026-12-14)
+
+### 中文
+
+#### 问题修复
+
+- **订阅套餐变化后，模型列表会跟着更新。** EMP 在刷新额度时发现套餐变化，会重新读取该账号的模型列表。上游明确标注了适用套餐的模型，只在符合条件的订阅下显示。收到上游的 `model_not_found` 时，EMP 也会重新检查该账号的列表，不会重发对话。
+- **共享订阅登录过期时，EMP 会告诉你下一步怎么做。** 如果本机登录过期，请到团队空间同步。如果上次同步时共享登录就已过期，请持有者重新上传后再同步。过期期间保存其他设置，不会再把原本启用的订阅永久停用。
+
+### English
+
+#### Fixes
+
+- **The model picker now follows subscription plan changes.** When a quota refresh detects a plan change, EMP reloads that account’s model list and applies any plan restrictions listed by the provider. An upstream `model_not_found` also prompts a catalog check without resending your conversation.
+- **Expired shared logins now show the next step.** Sync in Team Workspace if the local login has expired. If the shared login was already expired at the last sync, ask the owner to upload it again before syncing. Saving other settings during expiry no longer leaves an enabled subscription turned off.
+
 ## 0.16.0 (2026-12-11)
 
 ### 中文

@@ -324,6 +324,143 @@ fn completed(event: Value) -> String {
     event["response"]["id"].as_str().unwrap().into()
 }
 
+fn configure_cpa(server: &ServerHandle, upstream: &Upstream) {
+    let mut config = server
+        .state
+        .backend
+        .configuration
+        .test_config()
+        .lock()
+        .unwrap();
+    config["providers"] = json!([{"id":"pool","name":"pool","cpa":"codex","auth_mode":"api_key",
+            "api_key":"synthetic-cpa-key","base_url":format!("http://{}/v1",upstream.address),
+            "protocol":"responses","enabled":true}]);
+    config["models"] = json!([
+        {"id":"pool/first","provider":"pool","upstream_id":"first","enabled":true},
+        {"id":"pool/second","provider":"pool","upstream_id":"second","enabled":true}
+    ]);
+}
+
+#[test]
+fn websocket_chat_rejection_preserves_parameter_without_echoing_private_context() {
+    let upstream = OneShotUpstream::start_sse(vec![format!("data: {}\n\n", json!({
+        "error":{"type":"invalid_request_error","code":"unsupported_value","param":"tool_choice",
+            "message":"Use auto instead. Bearer synthetic-secret"},
+        "input":"private-prompt"
+    })).into_bytes()]);
+    let (_directory, server) = configured_server(&upstream.base_url());
+    let mut client = connect(&server, "11111111-1111-4111-8111-111111111111");
+    let event = turn(
+        &mut client,
+        &small_request("demo/model", None, "window-one"),
+    );
+    assert_eq!(event["status"], 400, "{event}");
+    assert_eq!(event["error"]["origin"], "upstream");
+    assert_eq!(event["error"]["upstream_type"], "invalid_request_error");
+    assert_eq!(event["error"]["upstream_code"], "unsupported_value");
+    assert_eq!(event["error"]["param"], "tool_choice");
+    assert!(
+        event["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Use auto instead")
+    );
+    assert!(!event.to_string().contains("private-prompt"));
+    assert!(!event.to_string().contains("synthetic-secret"));
+}
+
+#[test]
+fn cpa_http_fallback_accepts_full_history_but_never_an_orphan_delta() {
+    let upstream = Upstream::with_fault(1024 * 1024, Fault::HttpOnlyCpa);
+    let (_directory, server, _) = server(&upstream, false);
+    configure_cpa(&server, &upstream);
+    let mut client = connect(&server, "11111111-1111-4111-8111-111111111111");
+    let full = small_request("pool/first", None, "window-one");
+    assert!(completed(turn(&mut client, &full)).is_empty());
+    let delta = small_request("pool/first", Some("foreign-id"), "window-one");
+    assert_eq!(
+        turn(&mut client, &delta)["error"]["code"],
+        "previous_response_not_found"
+    );
+    assert!(completed(turn(&mut client, &full)).is_empty());
+    assert_eq!(upstream.traffic.lock().unwrap().http_requests, 2);
+}
+
+#[test]
+fn cpa_rejecting_previous_id_keeps_websocket_without_advertising_continuation() {
+    let upstream = Upstream::with_fault(1024 * 1024, Fault::StatelessCpa);
+    let (_directory, server, _) = server(&upstream, false);
+    configure_cpa(&server, &upstream);
+    let session = "11111111-1111-4111-8111-111111111111";
+    let mut client = connect(&server, session);
+    let mut full = small_request("pool/first", None, "window-one");
+    let prior = completed(turn(&mut client, &full));
+    assert!(!prior.is_empty());
+    let delta = small_request("pool/first", Some(&prior), "window-one");
+    assert_eq!(
+        turn(&mut client, &delta)["error"]["code"],
+        "previous_response_not_found"
+    );
+    client.close();
+    let mut client = connect(&server, session);
+    for text in ["second", "third"] {
+        full["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":text}));
+        let response = turn(&mut client, &full);
+        assert_eq!(
+            response["response"]["output"][0]["content"][0]["text"],
+            "OK"
+        );
+        assert!(completed(response).is_empty());
+    }
+    let traffic = upstream.traffic.lock().unwrap();
+    assert_eq!((traffic.ws_connections, traffic.http_requests), (2, 0));
+    assert_eq!(traffic.generated_hashes.len(), 3);
+}
+
+#[test]
+fn cpa_websocket_continues_across_models_and_tools_only_with_the_same_provider_and_key() {
+    let upstream = Upstream::with_fault(1024 * 1024, Fault::StatefulCpa);
+    let (_directory, server, _) = server(&upstream, false);
+    configure_cpa(&server, &upstream);
+    let config = server.state.backend.configuration.test_config();
+    let mut client = connect(&server, "11111111-1111-4111-8111-111111111111");
+    let tag = "random-label-".repeat(8192);
+    let mut first = small_request("pool/first", None, "window-one");
+    let mut warmup = first.clone();
+    warmup["generate"] = json!(false);
+    assert!(completed(turn(&mut client, &warmup)).is_empty());
+    assert_eq!(upstream.traffic.lock().unwrap().ws_connections, 0);
+    first["input"][0]["content"] = json!(tag);
+    let response = turn(&mut client, &first);
+    assert_eq!(
+        response["response"]["output"][0]["call_id"], "call_fixture",
+        "{response}"
+    );
+    let id = completed(response);
+    assert!(!id.is_empty());
+    let mut second = small_request("pool/second", Some(&id), "window-one");
+    second["input"] =
+        json!([{"type":"function_call_output","call_id":"call_fixture","output":"result"}]);
+    config.lock().unwrap()["providers"][0]["api_key"] = json!("changed");
+    assert_eq!(
+        turn(&mut client, &second)["error"]["failure_reason"],
+        "identity_mismatch"
+    );
+    config.lock().unwrap()["providers"][0]["api_key"] = json!("synthetic-cpa-key");
+    let id = completed(turn(&mut client, &second));
+    let answer = turn(
+        &mut client,
+        &small_request("pool/first", Some(&id), "window-one"),
+    );
+    assert!(answer["response"]["output"][0]["content"][0]["text"] == tag);
+    let traffic = upstream.traffic.lock().unwrap();
+    assert_eq!((traffic.ws_connections, traffic.http_requests), (1, 0));
+    assert!(traffic.application_bytes < tag.len() + 4096);
+}
+
 #[test]
 fn rejected_scope_route_identity_and_foreign_prior_preserve_isolated_valid_sessions() {
     let upstream = Upstream::start(10 * 1024 * 1024);

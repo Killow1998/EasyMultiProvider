@@ -1,5 +1,4 @@
 use super::routed_message;
-use crate::services::error_origin;
 use emp_domain::ResolvedRoute;
 use emp_router::{RouterError, RouterErrorKind};
 use emp_transport::{FailureClass, public_failure_message};
@@ -76,7 +75,7 @@ fn error_detail(error: &RouterError, route: Option<&ResolvedRoute>, output_start
         "status": error.status(),
         "error_class": error_class.as_str(),
     });
-    error_origin::annotate(&mut detail, error_origin::router(error));
+    super::annotate_router_error(&mut detail, error);
     if let Some(reason) = error.failure_reason() {
         let reason = safe_failure_reason(reason);
         if !reason.is_empty() {

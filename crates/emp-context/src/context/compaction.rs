@@ -16,6 +16,17 @@ mod units;
 const MAX_COMPACTION_UNITS: usize = 50_000;
 const DEFAULT_SUMMARY_OUTPUT_TOKENS: u64 = 4096;
 
+#[derive(Default, serde::Serialize)]
+pub struct SummaryStats {
+    pub prefix_hit: bool,
+    pub batch_hits: usize,
+    pub map_calls: usize,
+    pub merge_calls: usize,
+    pub map_ms: u64,
+    pub merge_ms: u64,
+    pub failed_stage: Option<&'static str>,
+}
+
 pub fn compact_with<F>(
     body: &Value,
     model: &Map<String, Value>,
@@ -25,7 +36,14 @@ pub fn compact_with<F>(
 where
     F: FnMut(&Value) -> Result<String, ()>,
 {
-    compact_with_cache(body, model, safe_budget, None, summarize)
+    compact_with_cache(
+        body,
+        model,
+        safe_budget,
+        None,
+        &mut SummaryStats::default(),
+        summarize,
+    )
 }
 
 pub fn compact_with_cache<F>(
@@ -33,6 +51,7 @@ pub fn compact_with_cache<F>(
     model: &Map<String, Value>,
     safe_budget: u64,
     cache: Option<(&SummaryCache, &[&str])>,
+    stats: &mut SummaryStats,
     mut summarize: F,
 ) -> Result<Value, &'static str>
 where
@@ -107,10 +126,22 @@ where
     if units.len() > MAX_COMPACTION_UNITS {
         return Err("compaction_unit_too_large");
     }
-    let prefixes = cache.map(|(cache, scope)| (cache, cache::prefixes(scope, safe_budget, &units)));
+    let configured_output = positive_integer(projected.get("max_output_tokens"))
+        .or_else(|| positive_integer(projected.get("max_tokens")))
+        .or_else(|| positive_integer(model.get("max_output_tokens")))
+        .or_else(|| positive_integer(model.get("output_limit")))
+        .unwrap_or(DEFAULT_SUMMARY_OUTPUT_TOKENS);
+    let output_limit = configured_output.min((safe_budget / 8).max(1));
+    let prefixes = cache.map(|(cache, scope)| {
+        (
+            cache,
+            cache::prefixes(scope, safe_budget, output_limit, &units),
+        )
+    });
     if let Some((cache, keys)) = &prefixes
         && let Some((covered, summary)) = cache.longest_match(keys)
     {
+        stats.prefix_hit = true;
         let remaining = units.split_off(covered);
         let resumed = final_body(&projected, Some(&summary), &remaining, &active, &suffix);
         if fits_budget(&resumed) {
@@ -119,12 +150,6 @@ where
         units = vec![vec![checkpoint(&summary)]];
         units.extend(remaining);
     }
-    let configured_output = positive_integer(projected.get("max_output_tokens"))
-        .or_else(|| positive_integer(projected.get("max_tokens")))
-        .or_else(|| positive_integer(model.get("max_output_tokens")))
-        .or_else(|| positive_integer(model.get("output_limit")))
-        .unwrap_or(DEFAULT_SUMMARY_OUTPUT_TOKENS);
-    let output_limit = configured_output.min((safe_budget / 8).max(1));
     let placeholder = "x".repeat(usize::try_from(output_limit.saturating_mul(2)).unwrap_or(2048));
     let mut tail = IncrementalEstimate::new(
         &input_view_value(&final_body(
@@ -155,6 +180,12 @@ where
         }
     }
     let (mapped, retained) = units.split_at(units.len() - kept);
+    let prefix = prefixes.as_ref().and_then(|(cache, keys)| {
+        let covered = keys.len() - kept;
+        covered
+            .checked_sub(1)
+            .map(|last| (*cache, keys[last], covered))
+    });
     let summary = if mapped.is_empty() {
         None
     } else {
@@ -165,6 +196,8 @@ where
                 .unwrap_or("unknown"),
             safe_budget,
             output_limit,
+            prefix.map(|(cache, key, _)| (cache, key)),
+            stats,
             &mut summarize,
         )?)
     };
@@ -172,9 +205,8 @@ where
     if !fits_budget(&result) {
         return Err("compaction_result_over_budget");
     }
-    if let (Some((cache, keys)), Some(summary)) = (prefixes, summary) {
-        let covered = keys.len() - kept;
-        cache.insert(keys[covered - 1], covered, summary);
+    if let (Some((cache, key, covered)), Some(summary)) = (prefix, summary) {
+        cache.insert(key, Some(covered), &summary);
     }
     Ok(result)
 }

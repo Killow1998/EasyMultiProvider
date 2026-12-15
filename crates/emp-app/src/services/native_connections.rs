@@ -1,38 +1,95 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct RouteKey {
+    pub(crate) provider: String,
     pub(crate) endpoint: String,
     pub(crate) proxy: Option<String>,
     pub(crate) identity: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TransportState {
+    Connected,
+    Interrupted,
+    HttpFallback,
+    HttpRequest,
+}
+
+struct Notice {
+    provider: String,
+    thread: String,
+    status: TransportState,
+    pending: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct NativeConnections {
-    cooldowns: Mutex<BTreeMap<RouteKey, Instant>>,
+    stateless: Mutex<BTreeMap<RouteKey, Instant>>,
+    notices: Mutex<VecDeque<Notice>>,
 }
 
 impl NativeConnections {
-    pub(crate) fn allowed(&self, route: &RouteKey) -> bool {
-        let mut cooldowns = self.cooldowns.lock().expect("native connection cooldowns");
+    pub(crate) fn requires_full_history(&self, route: &RouteKey) -> bool {
+        let mut stateless = self.stateless.lock().expect("continuation capabilities");
         let now = Instant::now();
-        cooldowns.retain(|_, deadline| *deadline > now);
-        !cooldowns.contains_key(route)
+        stateless.retain(|_, deadline| *deadline > now);
+        stateless.contains_key(route)
     }
 
-    pub(crate) fn defer(&self, route: RouteKey) {
-        let mut cooldowns = self.cooldowns.lock().expect("native connection cooldowns");
-        if cooldowns.len() >= 32 {
-            let oldest = cooldowns
-                .iter()
-                .min_by_key(|(_, deadline)| **deadline)
-                .map(|(key, _)| key.clone());
-            if let Some(oldest) = oldest {
-                cooldowns.remove(&oldest);
-            }
+    pub(crate) fn unsupported_continuation(&self, route: RouteKey) {
+        let mut stateless = self.stateless.lock().expect("continuation capabilities");
+        if stateless.len() >= 32
+            && let Some((oldest, _)) = stateless.iter().min_by_key(|(_, deadline)| *deadline)
+        {
+            let key = oldest.clone();
+            stateless.remove(&key);
         }
-        cooldowns.insert(route, Instant::now() + Duration::from_secs(30));
+        stateless.insert(route, Instant::now() + Duration::from_secs(30));
+    }
+
+    pub(crate) fn observe(&self, provider: &str, thread: Option<&str>, status: TransportState) {
+        let Some(thread) = thread else {
+            return;
+        };
+        let mut notices = self.notices.lock().expect("transport notices");
+        let index = notices
+            .iter()
+            .position(|n| n.provider == provider && n.thread == thread);
+        if status == TransportState::Connected {
+            if let Some(index) = index {
+                notices.remove(index);
+            }
+            return;
+        }
+        let status = match status {
+            TransportState::HttpRequest if index.is_none() => return,
+            TransportState::HttpRequest => TransportState::HttpFallback,
+            status => status,
+        };
+        if let Some(index) = index {
+            if notices[index].status == status {
+                return;
+            }
+            notices.remove(index);
+        }
+        if notices.len() == 32 {
+            notices.pop_front();
+        }
+        notices.push_back(Notice {
+            provider: provider.into(),
+            thread: thread.into(),
+            status,
+            pending: true,
+        });
+    }
+
+    pub(crate) fn take_notice(&self) -> Option<TransportState> {
+        let mut notices = self.notices.lock().expect("transport notices");
+        let next = notices.iter_mut().find(|n| n.pending)?;
+        next.pending = false;
+        Some(next.status)
     }
 }

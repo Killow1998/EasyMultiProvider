@@ -4,6 +4,29 @@ use emp_domain::ResolvedRoute;
 use emp_transport::{FailureClass, public_failure_message};
 use serde_json::Value;
 
+pub(super) fn cpa_rejected_continuation(event: &Value) -> bool {
+    let error = match event["type"].as_str() {
+        Some("error") => &event["error"],
+        Some("response.failed") => &event["response"]["error"],
+        _ => return false,
+    };
+    let status = event["status"]
+        .as_u64()
+        .or_else(|| error["status"].as_u64());
+    if !matches!(status, None | Some(400 | 404 | 422)) {
+        return false;
+    }
+    match error["code"].as_str().or_else(|| error["type"].as_str()) {
+        Some(
+            "unsupported_parameter"
+            | "unknown_parameter"
+            | "invalid_request_error"
+            | "unsupported_value",
+        ) => error["param"] == "previous_response_id",
+        _ => false,
+    }
+}
+
 pub(in crate::api::websocket) fn native_stream_error_value(
     status: u16,
     error_class: FailureClass,

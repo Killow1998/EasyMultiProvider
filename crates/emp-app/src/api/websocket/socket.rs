@@ -28,8 +28,17 @@ pub(super) enum DownstreamEvent {
 
 pub(super) struct ClientRequest(pub(super) String, pub(super) Option<RequestBudget>);
 
+impl ClientRequest {
+    pub(super) fn is_interrupt(&self) -> bool {
+        serde_json::from_str::<Value>(&self.0)
+            .ok()
+            .is_some_and(|value| value["type"] == "response.interrupt")
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PendingTurns {
+    pub(super) interrupt: Option<ClientRequest>,
     next: Option<ClientRequest>,
     blocked: Option<ClientRequest>,
 }

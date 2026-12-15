@@ -1,6 +1,7 @@
 use super::{Action, Snapshot, icon};
+use crate::services::observation::diagnostics::Diagnostics;
 use ksni::blocking::TrayMethods;
-use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, mpsc::SyncSender};
 
 pub(super) struct Tray(ksni::blocking::Handle<LinuxTray>);
 
@@ -8,6 +9,7 @@ impl Tray {
     pub(super) fn new(
         snapshot: Snapshot,
         actions: SyncSender<Action>,
+        diagnostics: Option<Arc<Diagnostics>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let rgba = icon::rgba()?;
         let data = rgba
@@ -17,13 +19,14 @@ impl Tray {
         let item = LinuxTray {
             snapshot,
             actions,
+            diagnostics,
             icon: ksni::Icon {
                 width: icon::SIZE as i32,
                 height: icon::SIZE as i32,
                 data,
             },
         };
-        Ok(Self(item.spawn()?))
+        Ok(Self(item.assume_sni_available(true).spawn()?))
     }
 
     pub(super) fn update(&mut self, snapshot: Snapshot) {
@@ -62,6 +65,7 @@ impl Drop for Tray {
 struct LinuxTray {
     snapshot: Snapshot,
     actions: SyncSender<Action>,
+    diagnostics: Option<Arc<Diagnostics>>,
     icon: ksni::Icon,
 }
 
@@ -83,6 +87,27 @@ impl LinuxTray {
 
 impl ksni::Tray for LinuxTray {
     const MENU_ON_ACTIVATE: bool = true;
+
+    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.journal.event(
+                "warning",
+                "desktop_tray_watcher_offline",
+                &serde_json::json!({"pid":std::process::id()}),
+            );
+        }
+        true
+    }
+
+    fn watcher_online(&self) {
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.journal.event(
+                "info",
+                "desktop_tray_watcher_online",
+                &serde_json::json!({"pid":std::process::id()}),
+            );
+        }
+    }
 
     fn id(&self) -> String {
         "easy-multi-provider".to_owned()

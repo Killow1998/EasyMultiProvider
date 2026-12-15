@@ -17,6 +17,10 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
     const description = label ? `aria-label="${esc(label)}" title="${esc(label)}"` : '';
     return `<button type="button" class="secondary" ${glyph ? `data-icon="${glyph}"` : ''} data-ui-action="${name}" data-id="${esc(id)}" ${disabled ? 'disabled' : ''} ${description} ${extra}>${glyph ? '' : label}</button>`;
   }
+  function teamLoginMessage(account, code) {
+    if (code !== 'team_login_expired' && code !== 'team_shared_login_expired') return '';
+    return tr('services.' + code, {name:account.name || account.id});
+  }
   function accountRow(account) {
     const loginAction = account.native ? action('native-login',account.id,'','user',false,`aria-haspopup="dialog" aria-label="${esc(tr('login.change_method'))}" title="${esc(tr('login.change_method'))}"`) : '';
     if(account.native && ['local_key','missing','api_key','unavailable'].includes(account.auth_mode)) {
@@ -30,10 +34,12 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
     let issue = null;
     if (!account.credential_set) {
       issue = {title:tr("services.sign_in_needs_attention"), message:tr(account.team_credentials_removed ? "services.team_credentials_removed" : "services.not_signed_in")};
+    } else if (account.team_login_issue) {
+      issue = {title:tr("services.sign_in_needs_attention"), message:teamLoginMessage(account, account.team_login_issue)};
     } else if (refreshError) {
       issue = {title:tr("services.quota_refresh_failed"), message:refreshError};
     } else if (account.credential_status === 'invalid') {
-      issue = {title:tr("services.sign_in_needs_attention"), message:tr("services.sign_in_expired")};
+      issue = {title:tr("services.sign_in_needs_attention"), message:tr(account.team_shared ? "core.quota_sync_team_subscription" : "services.sign_in_expired")};
     }
     const duplicateText = account.duplicate ? (duplicate ? tr("services.models_managed_by_native") : tr("services.duplicate_account") + ' · ' + account.duplicate_of) : '';
     const detail = [duplicateText,settingsConflict(account)?tr("services.review_model_visibility_and_context_settings"):''].filter(Boolean).map(esc).join(' · ');
@@ -150,5 +156,5 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
       return false;
     } finally { refreshing.delete(id); render(); }
   }
-  return {render, details, detailsDraft:() => detailsDraft, refresh, open, mount, stop, accounts:visibleAccounts};
+  return {render, details, detailsDraft:() => detailsDraft, refresh, open, mount, stop, accounts:visibleAccounts, teamLoginMessage};
 }

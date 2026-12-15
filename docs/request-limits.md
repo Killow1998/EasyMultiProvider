@@ -130,12 +130,13 @@ responses remain 502. Proxy-generated HTTP errors are identified only from
 explicit proxy evidence such as CONNECT/proxy response markers. Ambiguous
 origin responses are kept as upstream 5xx rather than guessed.
 
-Native WebSocket requests apply the same 300-second per-message inactivity
-allowance as Codex, including while waiting for the first response event. A
-request that may already have reached the upstream is failed closed if the
-stream times out, closes, or omits its terminal event; EMP does not replay that
-request over HTTP. Native WebSocket-to-HTTP fallback is reserved for handshake
-failures that occur before the request is sent. Wrapped WebSocket error events
+For Responses over WebSocket, the connection timeout covers setup, not
+conversation uploads or the wait for a model event. Codex controls cancellation
+and retries. EMP observes downstream closure and server drain even during a
+blocked upload. It does not repeat a possibly executed request after a write
+failure or unexpected disconnect. HTTP recovery is possible before dispatch
+or after an explicit native size rejection (1009) before any response to a
+full request. Wrapped WebSocket error events
 preserve explicit upstream statuses such as 429 instead of being recorded as a
 generic 502.
 

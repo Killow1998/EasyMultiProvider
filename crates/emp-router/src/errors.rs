@@ -7,6 +7,96 @@ use emp_transport::{
 };
 use serde_json::Value;
 
+pub(crate) fn check_chat_error(value: &Value) -> Result<(), RouterError> {
+    let error = &value["error"];
+    if !emp_domain::json_truthy(error) {
+        return Ok(());
+    }
+    let reported = [error, value].into_iter().find_map(|source| {
+        ["status", "status_code"].into_iter().find_map(|key| {
+            let status = u16::try_from(source[key].as_u64()?).ok()?;
+            (400..600).contains(&status).then_some(status)
+        })
+    });
+    let code = error["code"].as_str();
+    let kind = error["type"].as_str();
+    let status = reported.or_else(|| {
+        [code, kind]
+            .into_iter()
+            .flatten()
+            .find_map(|field| match field {
+                "model_not_found" => Some(404),
+                "rate_limit_exceeded" | "rate_limit_error" => Some(429),
+                "invalid_request_error"
+                | "invalid_parameter"
+                | "unsupported_parameter"
+                | "unsupported_value"
+                | "context_length_exceeded" => Some(400),
+                _ => None,
+            })
+    });
+    let message = error["message"]
+        .as_str()
+        .or_else(|| error.as_str())
+        .unwrap_or("");
+    let failure = http_failure(HttpFailureInput {
+        status: status.unwrap_or(502),
+        detail: message,
+        upstream_code: code.or(kind),
+        proxy_evidence: false,
+        retry_after_seconds: error["retry_after_seconds"].as_u64(),
+    });
+    let mut fields = serde_json::Map::new();
+    if let Some(status) = reported {
+        fields.insert("upstream_status".into(), status.into());
+    }
+    let mut detail = match reported {
+        Some(status) => format!("Chat Completions reported status {status}"),
+        None => "Chat Completions error (no upstream status reported)".to_owned(),
+    };
+    for (name, field) in [
+        ("upstream_code", code),
+        ("upstream_type", kind),
+        ("param", error["param"].as_str()),
+    ] {
+        if let Some(text) = field.filter(|s| {
+            s.len() <= 96
+                && !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-[]".contains(&b))
+        }) {
+            let text = emp_domain::redaction::redact_sensitive_text(text);
+            detail.push_str(&format!("; {name}: {text}"));
+            fields.insert(name.into(), text.into());
+        }
+    }
+    if !message.is_empty() {
+        detail.push_str(": ");
+        detail.push_str(message);
+    }
+    let class = match failure.error_class {
+        FailureClass::RouterError if (400..500).contains(&failure.status) => {
+            FailureClass::ProtocolRejection
+        }
+        FailureClass::Upstream5xx if status.is_none() => FailureClass::ProtocolError,
+        class => class,
+    };
+    let mut rejection = RouterError::new(
+        RouterErrorKind::Upstream,
+        failure.status,
+        class,
+        if class == FailureClass::ProtocolError {
+            Some("upstream_error".to_owned())
+        } else {
+            failure.failure_reason
+        },
+        failure.retry_after_seconds,
+        crate::upstream_rejection::bounded_detail(&detail),
+    );
+    rejection.upstream_fields = Some(Box::new(fields));
+    Err(rejection)
+}
+
 pub fn normalize_upstream_error_event(event: &mut Value) -> Option<emp_transport::UpstreamFailure> {
     let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
     if !matches!(kind, "" | "error" | "response.failed") {

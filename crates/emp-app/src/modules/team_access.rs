@@ -324,8 +324,9 @@ pub(super) fn public_permissions(config: &Value, accounts: &mut Value) {
             .iter()
             .any(|entry| entry["id"] == id && entry["workspace_shared"] == true)
         {
-            account["team_reset_allowed"] =
-                (config[PERMISSIONS][id]["reset_allowed"] == true).into();
+            let permissions = &config[PERMISSIONS][id];
+            account["team_available"] = (permissions["available"] == true).into();
+            account["team_reset_allowed"] = (permissions["reset_allowed"] == true).into();
             account["team_shared"] = true.into();
         }
     }

@@ -261,6 +261,15 @@ impl ServerHandle {
         };
         let owner = match owner {
             Ok(owner) => Arc::new(owner),
+            #[cfg(target_os = "linux")]
+            Err(AppError::ServiceOwned) if context.open_browser => {
+                diagnostics.journal.abandon_unowned(
+                    "info",
+                    "desktop_instance_busy",
+                    &startup_error_fields(&AppError::ServiceOwned),
+                );
+                return Err(AppError::ServiceOwned);
+            }
             Err(error) => {
                 diagnostics.journal.abandon_unowned(
                     "warning",
@@ -309,10 +318,6 @@ impl ServerHandle {
         let mut usage_spawn_failed = false;
         let started = (|| {
             let (ready, start) = watch::channel(false);
-            let pending = receipt
-                .as_ref()
-                .and_then(|receipt| receipt.plan.module_preparation.as_ref())
-                .map_or_else(Vec::new, |plan| plan.pending_restore.clone());
             let listen = || {
                 handle.listener = Some(listener.start(callbacks, Arc::clone(&handle.state))?);
                 diagnostics.journal.event(
@@ -326,10 +331,15 @@ impl ServerHandle {
                         .inspect_err(|_| usage_spawn_failed = true)?;
                     let _entered = state.backend.transport.runtime.enter();
                     signals = Some(ExitSignals::new(Arc::clone(&state))?);
+                    let pending = receipt
+                        .as_ref()
+                        .and_then(|receipt| receipt.plan.module_preparation.as_ref())
+                        .map_or_else(Vec::new, |plan| plan.pending_restore.clone());
+                    handle.spawn_waiting(&start, "emp-module-migration", move |state| {
+                        state.backend.modules.migrate(&state, &pending)
+                    })?;
                 }
-                handle.spawn_waiting(&start, "emp-module-migration", move |state| {
-                    state.backend.modules.migrate(&state, &pending)
-                })
+                Ok(())
             };
             if !modules.recover_startup(startup, receipt.as_ref(), listen)? {
                 manager.startup_confirmation_timed_out();

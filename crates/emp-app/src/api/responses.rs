@@ -132,6 +132,11 @@ pub(crate) fn execute<'a>(
     let native = route.dialect == emp_domain::Dialect::CodexNative;
     let streaming = body.get("stream").is_some_and(json_truthy);
     if streaming {
+        state.backend.native_websocket_connections.observe(
+            &route.provider_id,
+            incoming.get("thread-id").map(String::as_str),
+            crate::services::native_connections::TransportState::HttpRequest,
+        );
         let downstream = ObservedSse::new(downstream, observation, &incoming);
         return if native {
             serve_native_stream(

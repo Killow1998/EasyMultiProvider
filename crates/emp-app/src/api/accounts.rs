@@ -103,6 +103,13 @@ pub(crate) enum AccountWrite {
 
 impl AccountWrite {
     pub(crate) fn execute(self, state: &ServerState, id: Option<&str>) -> JsonReply {
+        if let Self::RefreshModels(account) | Self::Quota(account, QuotaCommand::Refresh) = &self
+            && let Ok(snapshot) = state.backend.configuration.versioned()
+            && let Some(code) =
+                crate::modules::legacy_policy(state).expired_team_login(&snapshot.config, account)
+        {
+            return JsonReply::error(403, "Shared subscription login expired", Some(code));
+        }
         let payload = match self {
             Self::Import(input) => import_parsed_account(id, state, input)
                 .map(|account| json!({"account":account}))

@@ -157,6 +157,12 @@ Enter the CPA Base URL and service key, select **Responses** or **Chat Completio
 and update the model list. A compatible quota observer adds 5h/7d quota and trends
 for the pool and its accounts. [CPA observer contract](docs/usage-accounting.md#cpa-operator-integration)
 
+With Responses, EMP tries WebSocket on the first real Codex WebSocket request.
+If the pool accepts the previous response ID, later turns and tool results send
+only the new input. If the pool declines the upgrade, EMP uses HTTP. If it
+rejects the previous ID, Codex can resend the full history over WebSocket.
+There is no extra test conversation.
+
 For Claude, open **Add service** and choose **Local subscription** or **CPA**
 in the **Claude Code** section. Both routes require the installed Claude Code CLI.
 
