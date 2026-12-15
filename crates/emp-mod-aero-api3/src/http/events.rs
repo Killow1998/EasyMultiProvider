@@ -87,19 +87,36 @@ impl Frames {
         }
     }
 
-    pub(super) async fn replay(&mut self, response: &Value) {
-        self.created(response).await;
+    pub(super) async fn replay(&mut self, response: &Value, compact: bool) {
+        self.created(response, compact).await;
         for item in crate::engine::items(&response["output"]) {
+            let mut wire;
+            let item = if compact {
+                wire = item.clone();
+                if !wire["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("item_aero_"))
+                {
+                    wire["id"] = item_id();
+                }
+                wire["status"] = json!("completed");
+                &wire
+            } else {
+                item
+            };
             let slot = self.added(item, None).await;
             self.done(slot, item).await;
         }
     }
 
-    async fn created(&mut self, response: &Value) {
+    async fn created(&mut self, response: &Value, compact: bool) {
         let mut initial = response.clone();
         initial["output"] = json!([]);
         initial["usage"] = Value::Null;
         initial["status"] = json!("in_progress");
+        if compact && initial.get("created_at").is_none() {
+            initial["created_at"] = json!(timestamp());
+        }
         self.emit("response.created", json!({"response":initial}))
             .await;
     }
@@ -227,7 +244,7 @@ impl Output {
         if let Some(frames) = &mut self.frames
             && frames.sequence == 0
         {
-            frames.created(&self.response).await;
+            frames.created(&self.response, false).await;
         }
     }
 

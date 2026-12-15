@@ -1,5 +1,8 @@
 use super::*;
-use axum::{body::Body, http::HeaderMap};
+use axum::{
+    body::{Body, Bytes},
+    http::{HeaderMap, Uri},
+};
 use emp_test_support::fixture_dir;
 use rusqlite::Connection;
 use std::{collections::VecDeque, io, path::PathBuf, process::Command, sync::Mutex};
@@ -11,7 +14,7 @@ const SESSION: &str = "session";
 
 struct FakeCore {
     app: Router,
-    calls: mpsc::UnboundedReceiver<(HeaderMap, Value)>,
+    calls: mpsc::UnboundedReceiver<(String, HeaderMap, Value)>,
     state: tempfile::TempDir,
 }
 
@@ -19,14 +22,22 @@ impl FakeCore {
     async fn start(replies: impl IntoIterator<Item = Response>) -> Self {
         let (send, calls) = mpsc::unbounded_channel();
         let replies = Arc::new(Mutex::new(replies.into_iter().collect::<VecDeque<_>>()));
-        let route = post(move |headers: HeaderMap, Json(body): Json<Value>| {
-            send.send((headers, body)).unwrap();
+        let route = post(move |uri: Uri, headers: HeaderMap, body: Bytes| {
+            let body = if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&body).unwrap()
+            };
+            send.send((uri.path().into(), headers, body)).unwrap();
             let response = replies.lock().unwrap().pop_front();
             async { response.unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response()) }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = NonZeroU16::new(listener.local_addr().unwrap().port());
-        let core = Router::new().route(RESPONSES, route);
+        let core = Router::new()
+            .route(RESPONSES, route.clone())
+            .route(COMPACT, route.clone())
+            .route(MATERIALIZE, route);
         tokio::spawn(async move { axum::serve(listener, core).await.unwrap() });
         let state = fixture_dir().unwrap();
         let store = Store::check(state.path()).unwrap();
@@ -35,7 +46,11 @@ impl FakeCore {
     }
 
     async fn send(&self, envelope: Value, expected: StatusCode) -> Value {
-        let response = self.respond(envelope).await;
+        self.send_at(RESPONSES, envelope, expected).await
+    }
+
+    async fn send_at(&self, path: &str, envelope: Value, expected: StatusCode) -> Value {
+        let response = self.respond_at(path, envelope).await;
         let (parts, body) = response.into_parts();
         let payload = to_bytes(body, BODY_LIMIT).await.unwrap();
         let output: Value = serde_json::from_slice(&payload).unwrap();
@@ -44,7 +59,11 @@ impl FakeCore {
     }
 
     async fn respond(&self, envelope: Value) -> Response {
-        let request = axum::http::Request::post(RESPONSES)
+        self.respond_at(RESPONSES, envelope).await
+    }
+
+    async fn respond_at(&self, path: &str, envelope: Value) -> Response {
+        let request = axum::http::Request::post(path)
             .header("authorization", "Bearer module")
             .header("x-emp-operation", "operation")
             .body(Body::from(envelope.to_string()))
@@ -250,7 +269,7 @@ async fn handoffs_hide_internal_tools_and_delegate_with_role_settings() {
         ("exec", "executor", "low", "exit_plan_mode"),
         ("plan", "planner", "high", "enter_plan_mode"),
     ] {
-        let (headers, body) = core.calls.try_recv().unwrap();
+        let (_, headers, body) = core.calls.try_recv().unwrap();
         assert_eq!(body["model"], model);
         assert_eq!(body["reasoning"], json!({"effort":effort}));
         assert!(body.get("include").is_none());
@@ -313,7 +332,7 @@ async fn planner_read_uses_the_latest_discovered_tool_and_restores_the_result_ty
     }));
     core.send(next, StatusCode::OK).await;
     core.calls.try_recv().unwrap();
-    let (_, callback) = core.calls.try_recv().unwrap();
+    let (_, _, callback) = core.calls.try_recv().unwrap();
     let restored = json!({"type":"function_call_output","call_id":"read-42","output":"README"});
     assert!(engine::items(&callback["input"]).contains(&restored));
 }
@@ -327,7 +346,7 @@ async fn continuation_requires_the_latest_id_in_scope_and_replay_does_not_delega
     let next = request(json!({"model":MODEL,"previous_response_id":first["id"],"input":"next"}));
     let next = core.send(next, StatusCode::OK).await;
     core.calls.try_recv().unwrap();
-    let (_, callback) = core.calls.try_recv().unwrap();
+    let (_, _, callback) = core.calls.try_recv().unwrap();
     assert!(callback.get("previous_response_id").is_none());
     assert_eq!(callback["input"][0]["content"][0]["text"], "first");
     assert_eq!(callback["input"][2]["content"][0]["text"], "next");
@@ -398,7 +417,7 @@ async fn python_reads_a_legacy_session_after_rust_continues_it() {
     input["settings"] = json!([{"id":"aero/legacy","name":"Legacy pair","route_names":[],
         "planner":fixture["profile"]["planner"],"executor":fixture["profile"]["executor"]}]);
     let response = core.send(input, StatusCode::OK).await;
-    let (_, executor) = core.calls.try_recv().unwrap();
+    let (_, _, executor) = core.calls.try_recv().unwrap();
     assert_eq!(executor["model"], "executor-fixture");
     assert!(executor.get("reasoning").is_none());
     assert_eq!(executor["input"][0], fixture["state"]["history"][0]);
@@ -433,4 +452,5 @@ for name in ("users", "plan", "compact_request", "compact_response"):
     }
 }
 
+mod compact;
 mod streaming;

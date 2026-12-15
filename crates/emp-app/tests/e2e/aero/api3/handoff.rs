@@ -765,6 +765,111 @@ fn packaged_api2_continues_the_session_after_a_candidate_fails_to_activate() {
     packaged_handoff(true);
 }
 
+fn api3_baseline() -> BuiltModule {
+    let path = PathBuf::from(std::env::var_os("EMP_E2E_AERO_API3_BASELINE_PACKAGE").unwrap());
+    let version = std::env::var("EMP_E2E_AERO_API3_BASELINE_VERSION").unwrap();
+    let module = BuiltModule::from_api3_binary(&path, "aero", &version);
+    assert_eq!(
+        module.digest,
+        std::env::var("EMP_E2E_AERO_API3_BASELINE_SHA256").unwrap()
+    );
+    module
+}
+
+#[test]
+#[ignore = "needs two API3 packages; run cargo xtask module-e2e --aero-api3-baseline PATH"]
+fn packaged_api3_cross_runtime_python_rust_python() {
+    let baseline = api3_baseline();
+    let candidate = super::super::packaged_module(true);
+    api3_round_trip(&[&baseline, &candidate, &baseline]);
+}
+
+#[test]
+#[ignore = "needs two API3 packages; run cargo xtask module-e2e --aero-api3-baseline PATH"]
+fn packaged_api3_cross_runtime_rust_writer_python_reader() {
+    api3_round_trip(&[&super::super::packaged_module(true), &api3_baseline()]);
+}
+
+fn api3_round_trip(generations: &[&BuiltModule]) {
+    let upstream = Upstream::start();
+    let workspace = inference_fixture(&upstream);
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    let log = workspace.root.join("aero/events.jsonl");
+    let mut history = Vec::new();
+    let mut previous = Value::Null;
+    for (index, module) in generations.iter().enumerate() {
+        let artifact = module.stage(&directory);
+        let emp = start_with_modules(
+            &workspace,
+            &json!({"aero":{
+                "enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}
+            }}),
+        );
+        emp.active_processes(module);
+        let post = |body| {
+            let reply = post_inference(&emp, "/v1/responses", "api3-round-trip", &body);
+            assert_eq!(reply.status, 200, "{}", reply.text());
+            reply.json()
+        };
+        if let Some((last, prefix)) = history.split_last() {
+            assert_eq!(last, &previous["output"][0]);
+            assert_eq!(
+                post(json!({"model":"aero/Inference","input":prefix})),
+                previous
+            );
+            upstream.assert_idle();
+        }
+        let user = format!("User turn {index}");
+        let answer = format!("Answer written by generation {index}");
+        upstream.reply_response_script(&[super::super::response(
+            "resp_round_trip",
+            super::super::message("msg_round_trip", &answer),
+            2,
+            3,
+        )]);
+        let mut request = json!({"model":"aero/Inference","input":user});
+        if !previous.is_null() {
+            request["previous_response_id"] = previous["id"].clone();
+        }
+        let next = post(request);
+        assert_ne!(next["id"], previous["id"]);
+        assert_eq!(next["output"][0]["content"][0]["text"], answer);
+        let input = upstream.next_forwarded().body.unwrap()["input"].to_string();
+        for earlier in 0..index {
+            for marker in [
+                format!("User turn {earlier}"),
+                format!("Answer written by generation {earlier}"),
+            ] {
+                assert!(input.contains(&marker), "{input}");
+            }
+        }
+        history.push(json!({"role":"user","content":user}));
+        history.push(next["output"][0].clone());
+        previous = next;
+        emp.stop();
+    }
+    let log = fs::read_to_string(log).unwrap();
+    let events: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let session = events[0]["session"].as_str().unwrap();
+    assert_eq!(session.len(), 12);
+    assert!(events.iter().all(|event| event["session"] == session));
+    let kinds: Vec<_> = events
+        .iter()
+        .map(|event| event["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["model_start", "model_done"]
+            .into_iter()
+            .chain((1..generations.len()).flat_map(|_| ["replay", "model_start", "model_done"]))
+            .collect::<Vec<_>>()
+    );
+}
+
 fn packaged_handoff(fail: bool) {
     let upstream = Upstream::start();
     let workspace = inference_fixture(&upstream);

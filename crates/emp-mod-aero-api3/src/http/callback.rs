@@ -16,7 +16,7 @@ pub struct Callback {
 impl Callback {
     pub fn new(port: NonZeroU16, bearer: &str) -> Self {
         Self {
-            url: format!("http://127.0.0.1:{port}{RESPONSES}"),
+            url: format!("http://127.0.0.1:{port}"),
             bearer: HeaderValue::from_str(&format!("Bearer {bearer}")).expect("Core bearer header"),
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -53,10 +53,6 @@ impl Callback {
         headers.insert("x-emp-operation", operation.clone());
         headers.insert("x-emp-client", HeaderValue::from_static("aero"));
         headers.insert(header::USER_AGENT, HeaderValue::from_static("aero/0.1"));
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
         headers.insert(header::AUTHORIZATION, self.bearer.clone());
         Ok(headers)
     }
@@ -76,22 +72,37 @@ impl RoleCallback {
         body: Value,
         output: &mut Output,
     ) -> Result<Value, Error> {
-        let model_hash = digest(&to_raw_value(&body["model"])?)?;
-        let role_session = digest(&to_raw_value(&(&self.key, role))?)?;
-        let mut response = self
+        self.request(RESPONSES, Some(body), Some(role), Some(output))
+            .await
+    }
+
+    pub async fn request(
+        &self,
+        path: &str,
+        body: Option<Value>,
+        role: Option<Role>,
+        mut events: Option<&mut Output>,
+    ) -> Result<Value, Error> {
+        let mut request = self
             .callback
             .client
-            .post(&self.callback.url)
-            .headers(self.headers.clone())
-            .header(
-                "session-id",
-                latin1(&format!("{}:{}", self.session, &model_hash[..12]))?,
-            )
-            .header("x-emp-aero-role-session", role_session)
-            .body(serde_json::to_vec(&body)?)
-            .send()
-            .await
-            .map_err(upstream_error)?;
+            .post(format!("{}{path}", self.callback.url))
+            .headers(self.headers.clone());
+        if let Some(body) = body {
+            let model_hash = digest(&to_raw_value(&body["model"])?)?;
+            request = request
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    "session-id",
+                    latin1(&format!("{}:{}", self.session, &model_hash[..12]))?,
+                )
+                .body(serde_json::to_vec(&body)?);
+        }
+        if let Some(role) = role {
+            let role_session = digest(&to_raw_value(&(&self.key, role))?)?;
+            request = request.header("x-emp-aero-role-session", role_session);
+        }
+        let mut response = request.send().await.map_err(upstream_error)?;
         if response.status() != StatusCode::OK {
             let status = response.status();
             let mut detail = Vec::new();
@@ -115,7 +126,8 @@ impl RoleCallback {
             return Err(Error::aero(
                 502,
                 &format!(
-                    "EMP returned HTTP {status}: {}",
+                    "EMP returned HTTP {}: {}",
+                    status.as_u16(),
                     String::from_utf8_lossy(&detail)
                 ),
             ));
@@ -129,14 +141,14 @@ impl RoleCallback {
             loop {
                 let Some(chunk) = response.chunk().await.map_err(upstream_error)? else {
                     let tail = parser.finish_frames().map_err(upstream_error)?;
-                    break accept_events(tail.into_iter().map(Ok).collect(), output)
+                    break accept_events(tail.into_iter().map(Ok).collect(), events.as_deref_mut())
                         .await?
                         .ok_or_else(|| {
                             Error::aero(502, "EMP stream ended without a completed response")
                         })?;
                 };
                 if let Some(result) =
-                    accept_events(parser.push_frame_results(&chunk), output).await?
+                    accept_events(parser.push_frame_results(&chunk), events.as_deref_mut()).await?
                 {
                     break result;
                 }
@@ -166,7 +178,7 @@ fn upstream_error(error: impl std::fmt::Display) -> Error {
 
 async fn accept_events(
     frames: Vec<Result<emp_transport::SseFrame, emp_transport::TransportError>>,
-    output: &mut Output,
+    mut output: Option<&mut Output>,
 ) -> Result<Option<Value>, Error> {
     for frame in frames {
         let emp_transport::SseFrame::Json(mut event) = frame.map_err(upstream_error)? else {
@@ -185,7 +197,11 @@ async fn accept_events(
             Some("error" | "response.failed" | "response.incomplete") => {
                 return Err(Error::aero(502, "upstream did not complete"));
             }
-            _ => output.upstream(event).await,
+            _ => {
+                if let Some(output) = output.as_deref_mut() {
+                    output.upstream(event).await;
+                }
+            }
         }
     }
     Ok(None)
