@@ -3,7 +3,7 @@ use emp_test_support::{Deadline, OwnedChild, fixture_dir, http::read_message, te
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{self, BufReader, Write},
+    io::{self, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr},
     path::Path,
     process::{Command, Stdio},
@@ -127,8 +127,7 @@ fn probe_manifest_panel_and_activation() {
         serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
         "aero_runtime_unavailable"
     );
-    assert_eq!(rpc(&peer, "aero.drain", json!(0)).unwrap(), false);
-    drop(stream);
+    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
     assert_eq!(rpc(&peer, "aero.drain", json!(5000)).unwrap(), true);
     finish(peer, child);
 }

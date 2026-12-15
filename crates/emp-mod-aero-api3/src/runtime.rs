@@ -1,12 +1,5 @@
 use crate::{API, INTERNAL_ERROR, INVALID_PARAMS, rpc_error};
-use axum::{
-    Extension, Router,
-    extract::State,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::IntoResponse,
-    routing::post,
-    serve::IncomingStream,
-};
+use axum::serve::IncomingStream;
 use emp_mod_aero_api3::store::Store;
 use emp_modules::{
     handshake::Initialize,
@@ -21,15 +14,11 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use subtle::ConstantTimeEq;
 use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
 };
 use tower::{ServiceExt, service_fn};
-
-pub const RESPONSES: &str = "/v1/responses";
-pub const COMPACT: &str = "/v1/responses/compact";
 
 pub struct Runtime {
     endpoint: Mutex<Endpoint>,
@@ -82,15 +71,14 @@ impl Runtime {
         let (stop, stopped) = oneshot::channel();
         let (count, connections) = watch::channel(0);
         let directory = input.state_dir;
-        let bearer = Arc::<str>::from(format!("Bearer {}", input.module_bearer));
         let task = self.executor.spawn(async move {
             if let Ok(store) = activated.await {
-                let app = Router::new()
-                    .route(RESPONSES, post(unavailable))
-                    .route(COMPACT, post(unavailable))
-                    .method_not_allowed_fallback(|| async { StatusCode::NOT_FOUND })
-                    .with_state(bearer)
-                    .layer(Extension(store));
+                let app = crate::http::router(
+                    store,
+                    input.callback_port,
+                    input.module_bearer,
+                    input.core_bearer,
+                );
                 let connections = service_fn(move |_: IncomingStream<'_, _>| {
                     count.send_modify(|active| *active += 1);
                     let connection = Arc::new(Connection(count.clone()));
@@ -189,29 +177,4 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.0.send_modify(|active| *active -= 1);
     }
-}
-
-async fn unavailable(State(bearer): State<Arc<str>>, headers: HeaderMap) -> impl IntoResponse {
-    let bytes = |name| {
-        headers
-            .get(name)
-            .map(HeaderValue::as_bytes)
-            .unwrap_or_default()
-    };
-    let origin = bytes(header::ORIGIN);
-    let (status, body) = if (!origin.is_empty()
-        && origin.strip_prefix(b"http://") != Some(bytes(header::HOST)))
-        || !bool::from(bearer.as_bytes().ct_eq(bytes(header::AUTHORIZATION)))
-    {
-        (
-            StatusCode::UNAUTHORIZED,
-            r#"{"error":{"message":"local Codex caller authentication is required"}}"#,
-        )
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            r#"{"error":{"code":"aero_runtime_unavailable","message":"The Aero module could not start or connect."}}"#,
-        )
-    };
-    (status, [(header::CONTENT_TYPE, "application/json")], body)
 }

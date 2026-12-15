@@ -1,3 +1,5 @@
+mod engine;
+mod http;
 mod profiles;
 mod runtime;
 
@@ -87,8 +89,8 @@ fn probe(port: NonZeroU16) -> Value {
             contributions: vec![
                 Contribution::InferenceBackend {
                     id: AERO_ID.into(),
-                    responses: runtime::RESPONSES.into(),
-                    compact: runtime::COMPACT.into(),
+                    responses: http::RESPONSES.into(),
+                    compact: http::COMPACT.into(),
                 },
                 Contribution::ClaudeCliCallbacks {},
                 Contribution::Catalog,
