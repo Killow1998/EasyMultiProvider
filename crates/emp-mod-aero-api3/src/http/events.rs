@@ -180,7 +180,7 @@ impl Frames {
             entry.insert(String::new());
             if part["type"] == "output_text" {
                 part["text"] = json!("");
-                part["annotations"] = json!([]);
+                default_annotations(&mut part);
             }
             let mut fields = slot.fields(index);
             fields["part"] = part;
@@ -330,7 +330,11 @@ impl Output {
                         .iter_mut()
                         .filter(|part| part["type"] == "output_text")
                     {
-                        part["annotations"] = json!([]);
+                        if self.frames.is_some() {
+                            default_annotations(part);
+                        } else {
+                            part["annotations"] = json!([]);
+                        }
                     }
                 }
             }
@@ -369,4 +373,10 @@ fn timestamp() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn default_annotations(part: &mut Value) {
+    if let Some(part) = part.as_object_mut() {
+        part.entry("annotations").or_insert_with(|| json!([]));
+    }
 }

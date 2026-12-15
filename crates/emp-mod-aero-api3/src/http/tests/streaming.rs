@@ -187,6 +187,38 @@ async fn sse_relays_live_text_and_media_with_one_sequence_across_roles() {
 }
 
 #[tokio::test]
+async fn sse_keeps_upstream_citations_but_json_clears_them_on_replay_too() {
+    let citation = json!([{"type":"url_citation","url":"https://example.com/",
+        "title":"Example","start_index":0,"end_index":5}]);
+    let mut cited = text("cited");
+    cited["content"][0]["annotations"] = citation.clone();
+    let core = FakeCore::start([reply(json!([cited.clone()]))]).await;
+    let input = request(json!({"model":MODEL,"stream":true,"input":"cite"}));
+    let cites = |part: &Value| part["annotations"] == citation;
+    let events = Stream::open(&core, &input).await.rest().await;
+    assert!(
+        events.iter().any(|event| {
+            event["type"] == "response.content_part.done" && cites(&event["part"])
+        })
+    );
+    let completed = events.last().unwrap();
+    assert_eq!(completed["type"], "response.completed");
+    assert!(cites(&completed["response"]["output"][0]["content"][0]));
+    let replayed = Stream::open(&core, &input).await.rest().await;
+    assert!(cites(
+        &replayed.last().unwrap()["response"]["output"][0]["content"][0]
+    ));
+    assert_eq!(core.calls.len(), 1);
+    let core = FakeCore::start([reply(json!([cited]))]).await;
+    let input = request(json!({"model":MODEL,"input":"cite"}));
+    for _ in 0..2 {
+        let output = core.send(input.clone(), StatusCode::OK).await;
+        assert_eq!(output["output"][0]["content"][0]["annotations"], json!([]));
+    }
+    assert_eq!(core.calls.len(), 1);
+}
+
+#[tokio::test]
 async fn sse_only_exposes_committed_tools_and_replays_if_completion_is_lost() {
     for fail_commit in [true, false] {
         let allowed = tool("exec_command", json!({"cmd":"pwd"}));
