@@ -24,7 +24,7 @@ impl Write for ByteCount {
     }
 }
 
-pub(super) fn json_bytes(value: &Value) -> usize {
+pub(in crate::api::websocket::native_socket) fn json_bytes(value: &Value) -> usize {
     let mut count = ByteCount::default();
     serde_json::to_writer(&mut count, value).expect("JSON value serialization");
     count.0

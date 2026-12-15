@@ -46,13 +46,23 @@ and the decoder resets before the next message.
 The upstream WebSocket owns its response ID and conversation scope. If an
 incremental request cannot reuse that continuation, EMP asks Codex to resend
 full history. An ordinary incremental disconnect leaves that recovery free to
-open a new WebSocket. A failed handshake, a peer size rejection, or a failure
-sending or streaming a full request can defer WebSocket on that route for
-30 seconds. A failed probe does not automatically repeat inference. HTTP/SSE
+open a new WebSocket. A transient write or stream failure does not change
+the transport of the next turn or another conversation. Codex owns reconnect
+attempts. A failed upgrade can use HTTP before dispatch. A native peer's 1009
+before any response to a full request allows HTTP recovery; the downstream
+session remembers the rejected size for that route, not a route-wide timeout.
+An explicit CPA rejection of the continuation parameter temporarily disables
+that parameter, not WebSocket. Losing one ID does not disable continuation.
+EMP does not replay a generation with an uncertain outcome. HTTP/SSE
 fallback returns an empty completion ID over the downstream WebSocket so Codex
 can continue without trying to resume that HTTP response. Between turns, EMP
 answers upstream Ping frames on the same connection and delivers queued
-notifications in order with the next turn.
+notifications in order with the next turn. Private prefill requests keep tool
+pairs intact and never count as generated replies. The native receipt records
+text payload bytes (not TCP/TLS framing) and total JSON encoding and upload
+time in `upload_ms`. `history_compaction` separately records map and merge
+call counts, elapsed milliseconds, cache hits and the failed call stage.
+Those durations include upstream work; they are not upload timers.
 
 ## Protocol negotiation and terminal results
 
@@ -125,7 +135,7 @@ configured gateway model mappings.
 - `crates/emp-transport/src/http_client/tests.rs`: proxy changes and the bounded
   client cache.
 - `crates/emp-app/src/tests/native_api_contract/continuation/transport.rs`:
-  HTTP fallback, WebSocket recovery after cooldown and continuation isolation.
+  HTTP fallback, WebSocket recovery on client retry and continuation isolation.
 
 The 2026-09-14 Python implementation measured warm connection medians of 819 ms
 without pooling and 193 ms with pooling (five samples each). Those historical

@@ -182,7 +182,7 @@ impl Upstream {
                         stats.socket_read_bytes += raw.head.len() + raw.body_prefix.len();
                         stats.ws_connections
                     };
-                    if fault == Fault::ResetConnection {
+                    if fault == Fault::ResetConnection && connection == 1 {
                         stream.shutdown(std::net::Shutdown::Both).unwrap();
                         return;
                     }
@@ -406,6 +406,10 @@ impl Drop for Upstream {
 }
 
 pub(super) fn server(upstream: &Upstream, imported: bool) -> (TempDir, ServerHandle, String) {
+    server_at(upstream.address, imported)
+}
+
+pub(super) fn server_at(address: SocketAddr, imported: bool) -> (TempDir, ServerHandle, String) {
     let directory = emp_test_support::fixture_dir().unwrap();
     let root = crate::tests::credential_root(&directory);
     let config_path = root.join("config.json");
@@ -415,7 +419,7 @@ pub(super) fn server(upstream: &Upstream, imported: bool) -> (TempDir, ServerHan
     std::fs::write(&native, serde_json::to_vec(&auth).unwrap()).unwrap();
     let catalog = root.join("native-catalog.json");
     std::fs::write(&catalog, serde_json::to_vec(&json!({"models":[{"slug":"gpt-fixture","display_name":"Fixture","visibility":"list"}]})).unwrap()).unwrap();
-    let mut config = json!({"codex_base_url":format!("http://{}/v1",upstream.address),"providers":[],"models":[],"accounts":[],"native_catalog_path":catalog});
+    let mut config = json!({"codex_base_url":format!("http://{address}/v1"),"providers":[],"models":[],"accounts":[],"native_catalog_path":catalog});
     let auth_path = if imported {
         config["accounts"] =
             json!([{"id":"fixture","name":"Fixture","prefix":"fixture","enabled":true}]);
