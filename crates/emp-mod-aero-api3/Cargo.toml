@@ -1,0 +1,28 @@
+[package]
+name = "emp-mod-aero-api3"
+version = "0.11.0-beta"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "empmod-aero-api3"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+emp-domain = { path = "../emp-domain" }
+emp-modules = { path = "../emp-modules" }
+emp-transport = { path = "../emp-transport" }
+percent-encoding = "2.3.2"
+serde.workspace = true
+serde_json.workspace = true
+subtle = "2.6.1"
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "sync", "time"] }
+tower = { version = "=0.5.3", default-features = false, features = ["util"] }
+
+[dev-dependencies]
+emp-test-support = { path = "../emp-test-support" }
