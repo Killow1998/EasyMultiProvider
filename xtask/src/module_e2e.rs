@@ -173,7 +173,6 @@ struct AeroAsset {
 }
 
 fn aero_asset(output: &Path, supplied: Option<&str>, api3: bool) -> Result<AeroAsset> {
-    // Sidecars belong to the path the caller named; only the binary itself is resolved.
     let (named, path) = match supplied {
         Some(path) => (PathBuf::from(path), crate::physical(Path::new(path))?),
         None => {
