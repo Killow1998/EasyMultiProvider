@@ -3,11 +3,11 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-type Fingerprint = [u8; 32];
+pub(super) type Fingerprint = [u8; 32];
 
 struct Entry {
     prefix: Fingerprint,
-    units: usize,
+    units: Option<usize>,
     summary: Arc<str>,
 }
 
@@ -16,9 +16,15 @@ pub struct SummaryCache {
     entries: Mutex<VecDeque<Entry>>,
 }
 
-pub(super) fn prefixes(scope: &[&str], safe_budget: u64, units: &[Vec<Value>]) -> Vec<Fingerprint> {
+pub(super) fn prefixes(
+    scope: &[&str],
+    safe_budget: u64,
+    output_limit: u64,
+    units: &[Vec<Value>],
+) -> Vec<Fingerprint> {
     let mut hash = Sha256::new();
     hash.update(safe_budget.to_le_bytes());
+    hash.update(output_limit.to_le_bytes());
     serde_json::to_writer(&mut hash, scope).expect("serialize history scope");
     units
         .iter()
@@ -34,12 +40,24 @@ impl SummaryCache {
         let entries = self.entries.lock().expect("history summaries");
         entries
             .iter()
-            .filter(|entry| prefixes.get(entry.units - 1) == Some(&entry.prefix))
-            .max_by_key(|entry| entry.units)
-            .map(|entry| (entry.units, Arc::clone(&entry.summary)))
+            .filter_map(|entry| {
+                let count = entry.units?;
+                (prefixes.get(count - 1) == Some(&entry.prefix)).then_some((count, entry))
+            })
+            .max_by_key(|(count, _)| *count)
+            .map(|(count, entry)| (count, Arc::clone(&entry.summary)))
     }
 
-    pub(super) fn insert(&self, prefix: Fingerprint, units: usize, summary: String) {
+    pub(super) fn batch(&self, key: Fingerprint) -> Option<Arc<str>> {
+        let entries = self.entries.lock().expect("history summaries");
+        entries
+            .iter()
+            .find(|entry| entry.prefix == key && entry.units.is_none())
+            .map(|entry| Arc::clone(&entry.summary))
+    }
+
+    pub(super) fn insert(&self, prefix: Fingerprint, units: Option<usize>, summary: &str) {
+        const MAX_ENTRIES: usize = 64 + super::summary::MAX_SUMMARY_REQUESTS;
         const MAX_BYTES: usize = 8 * 1024 * 1024;
         if summary.len() > MAX_BYTES {
             return;
@@ -53,7 +71,7 @@ impl SummaryCache {
                 .iter()
                 .map(|entry| entry.summary.len())
                 .sum::<usize>();
-        while entries.len() >= 64 || bytes > MAX_BYTES {
+        while entries.len() >= MAX_ENTRIES || bytes > MAX_BYTES {
             bytes -= entries.pop_front().expect("nonempty cache").summary.len();
         }
         entries.push_back(Entry {

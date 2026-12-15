@@ -211,6 +211,52 @@ fn completed_turns_after_a_checkpoint_can_be_summarized() {
 }
 
 #[test]
+fn interrupted_compaction_reuses_only_successful_batches() {
+    let mut input: Vec<_> = (0..32)
+        .map(|i| message(&format!("item {i}: {}", "x".repeat(420))))
+        .collect();
+    input.push(json!({"role":"user","content":"final turn"}));
+    let body = json!({"model":"fixture","input":input,"_emp_active_input_start":32,"max_output_tokens":32});
+    let cache = SummaryCache::default();
+    let mut successful = Vec::new();
+    for failure in [Some("map"), Some("merge"), None] {
+        let mut stats = SummaryStats::default();
+        let result = compact_with_cache(
+            &body,
+            &Map::new(),
+            1200,
+            Some((&cache, &["thread", "route", "model"])),
+            &mut stats,
+            |request| {
+                assert!(!successful.contains(request));
+                let prompt =
+                    request["input"].as_array().unwrap().last().unwrap()["content"][0]["text"]
+                        .as_str()
+                        .unwrap();
+                if (failure == Some("map") && successful.len() == 2)
+                    || (failure == Some("merge") && prompt == super::summary::REDUCE_PROMPT)
+                {
+                    return Err(());
+                }
+                successful.push(request.clone());
+                Ok(format!("checkpoint {}", successful.len()))
+            },
+        );
+        assert_eq!(stats.failed_stage, failure);
+        if failure.is_some() {
+            assert_eq!(result.unwrap_err(), "summary_call_failed");
+        } else {
+            assert!(stats.batch_hits > 2);
+            assert_eq!(stats.map_calls, 0);
+            assert_eq!(
+                result.unwrap()["input"].as_array().unwrap().last().unwrap()["content"],
+                "final turn"
+            );
+        }
+    }
+}
+
+#[test]
 fn shared_prefix_is_reused_and_extended_without_mixing_branch_history() {
     let cache = SummaryCache::default();
     let compact = |history: &[Value], question: &str, route: &str, answer: &str| {
@@ -224,6 +270,7 @@ fn shared_prefix_is_reused_and_extended_without_mixing_branch_history() {
             &Map::new(),
             1200,
             Some((&cache, &["parent", route])),
+            &mut SummaryStats::default(),
             |body| {
                 calls.push(body.to_string());
                 Ok(answer.to_owned())
