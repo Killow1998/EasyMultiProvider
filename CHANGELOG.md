@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+## 0.16.4 (2026-12-15)
+
+### 中文
+
+#### 模组
+
+- **Aero 上令下效 0.11.0-beta 换成了新的内置实现。** 已有会话和历史可以继续使用。换回旧版 Aero 后，也能接着之前的会话。
+- **两侧选了同一模型、同一推理强度的 Aero 配对，现在直接用该模型回答。** 不再分成规划和执行两步。
+- **新建 Aero 配对时，两侧推理强度默认选 high。** 所选模型不支持 high 时留空。编辑已有配对时保留原来的设置。
+- **首次启用新版 Aero 时，EMP 会移除两侧同模型、同推理强度的旧配对，并在「模组」页按名称提示一次。** 之后新建的这类配对会保留。换回旧版 Aero 也不会恢复已移除的配对。
+
+#### 兼容与升级
+
+- **Aero 0.11.0-beta 需要 EMP 0.16.4 或更新版本。** 旧版 EMP 会继续使用当前的 Aero。
+
+### English
+
+#### Modules
+
+- **Aero Lead & Execute 0.11.0-beta uses a new built-in implementation.** Existing sessions and history keep working, and you can continue them after switching back to the previous Aero version.
+- **Aero pairings that use the same model and reasoning level on both sides now answer with that model directly.** There is no separate planning step.
+- **New Aero pairings preselect the high reasoning level on both sides.** If the selected model doesn’t offer high, the level stays empty. Editing an existing pairing keeps its saved settings.
+- **When you first enable the new Aero, EMP removes older pairings that use the same model and reasoning level on both sides, and lists them by name once on the Modules page.** Pairings of this kind that you create afterwards are kept. Switching back to the previous Aero version doesn’t restore the removed pairings.
+
+#### Compatibility and upgrade
+
+- **Aero 0.11.0-beta requires EMP 0.16.4 or later.** Older EMP versions keep using the current Aero.
+
 ## 0.16.3 (2026-12-15)
 
 ### 中文
