@@ -1,3 +1,5 @@
+mod cpa;
+pub(crate) use cpa::CpaTurn;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -27,6 +29,7 @@ struct Notice {
 
 #[derive(Default)]
 pub(crate) struct NativeConnections {
+    pub(crate) cpa: cpa::Recovery,
     stateless: Mutex<BTreeMap<RouteKey, Instant>>,
     notices: Mutex<VecDeque<Notice>>,
 }

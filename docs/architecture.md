@@ -458,6 +458,16 @@ upstream owner. Scope/route/credential mismatches still reject continuation;
 locally rejecting an incompatible request no longer erases an otherwise valid
 base. Explicit `previous_response_id:null` remains a full request.
 
+OpenAI CPA Responses connections use [per-turn recovery](../crates/emp-app/src/services/native_connections/cpa.rs).
+If a full WebSocket upload finishes but the connection closes before any event,
+EMP reports the interruption. Only a new full request from the client for that
+turn gets one HTTP attempt. A positive upstream retry delay applies to the
+same thread, window, turn, provider, endpoint, deployment, credential and model.
+While it lasts, retries receive the remaining delay without a new upload.
+No pool member is selected or disabled by EMP. The in-memory entries store
+digests and retry advice, not messages or credentials. Missing thread or turn
+identity disables this optimization rather than widening its scope.
+
 Some native backends reject supplied input IDs with the explicit
 `unsupported_parameter` / persisted-item lookup error. Before any response
 creation or generation event, the native WebSocket owner can resend once after

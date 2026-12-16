@@ -77,6 +77,13 @@ impl ErrorPresentation {
         } else {
             candidate.get_mut("error")?
         };
+        if upstream
+            && detail.get("retry_after_seconds").is_none()
+            && let Some(delay) = emp_router::upstream_retry_advice(event)
+                .and_then(|error| error.retry_after_seconds())
+        {
+            detail["retry_after_seconds"] = delay.into();
+        }
         self.detail(detail, status, upstream)?;
         Some(candidate)
     }
@@ -94,6 +101,27 @@ impl ErrorPresentation {
             .or_else(|| detail["error_class"].as_str())
             .unwrap_or("");
         let (source, zh, en) = match origin {
+            "transport"
+                if code == "stream_incomplete"
+                    || detail["failure_reason"] == "stream_incomplete"
+                    || detail["error_class"] == "stream_incomplete" =>
+            {
+                (
+                    self.service,
+                    "响应流提前断开，未收到完整回复",
+                    "stream ended before the response completed",
+                )
+            }
+            "emp"
+                if code == "previous_response_not_found"
+                    && detail["failure_reason"] == "upstream_disconnected" =>
+            {
+                (
+                    "EMP",
+                    "原连接已断开，续接需要重新发送上下文",
+                    "the previous connection closed; resuming requires resending context",
+                )
+            }
             "transport" => ("EMP", "网络连接失败", "network connection failed"),
             "emp"
                 if code == "history_reconstruction_failed"
@@ -161,6 +189,11 @@ impl ErrorPresentation {
                 .as_str()
                 .is_some_and(|s| s.starts_with("portable_checkpoint_"));
         let summary = format!("{label} {}", if self.chinese { zh } else { en });
+        let summary = match detail["retry_after_seconds"].as_u64().filter(|s| *s > 0) {
+            Some(seconds) if self.chinese => format!("{summary}，请在 {seconds} 秒后重试"),
+            Some(seconds) => format!("{summary}; retry in {seconds}s"),
+            None => summary,
+        };
         detail["summary"] = summary.clone().into();
         detail["message"] = format!("{summary}\n{original}").into();
         if history && let Some(thread) = &self.thread {

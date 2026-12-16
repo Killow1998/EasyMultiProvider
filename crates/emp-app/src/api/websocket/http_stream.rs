@@ -282,6 +282,11 @@ pub(super) async fn serve_external(
                 } else {
                     None
                 };
+                state
+                    .backend
+                    .native_websocket_connections
+                    .cpa
+                    .observe_error(&candidate, request_body, request_headers, &event.body);
                 usage.observe(&event.body);
                 block_in_place(|| {
                     crate::services::context::record_event(

@@ -33,7 +33,12 @@ pub(crate) fn complete(
     let router = &router;
     let mut outcome = RequestGuard::prepared(state, route, body, incoming, "responses", hooks)
         .started_at(started);
-    let execution = Execution { state, route, body };
+    let execution = Execution {
+        state,
+        route,
+        body,
+        incoming,
+    };
     let mut cancel = cancel.cloned().map(UpstreamCancel::Callback);
     let (result, candidate) = state.backend.transport.runtime.block_on(execution.run(
         cancel.as_mut(),
@@ -71,11 +76,16 @@ pub(crate) async fn open_stream(
     let cancelled = || cancel.as_ref().is_some_and(CallbackCancel::is_cancelled);
     let router = router(state, &cancelled);
     let router = &router;
-    Execution { state, route, body }
-        .run(monitor, outcome, |candidate| async move {
-            router.open_stream(&candidate, body, incoming, ids).await
-        })
-        .await
+    Execution {
+        state,
+        route,
+        body,
+        incoming,
+    }
+    .run(monitor, outcome, |candidate| async move {
+        router.open_stream(&candidate, body, incoming, ids).await
+    })
+    .await
 }
 
 pub(super) fn router<'state>(
@@ -94,6 +104,7 @@ struct Execution<'a> {
     state: &'a ServerState,
     route: &'a ResolvedRoute,
     body: &'a Value,
+    incoming: &'a BTreeMap<String, String>,
 }
 
 impl Execution<'_> {
@@ -103,7 +114,20 @@ impl Execution<'_> {
         outcome: &mut RequestGuard<'_>,
         mut request: impl FnMut(ResolvedRoute) -> F,
     ) -> Result<(T, ResolvedRoute), ExternalRequestError> {
-        let Self { state, route, body } = *self;
+        let Self {
+            state,
+            route,
+            body,
+            incoming,
+        } = *self;
+        let recovery = &state.backend.native_websocket_connections.cpa;
+        let cpa = super::native_connections::CpaTurn::identify(route, body, incoming);
+        if let Some(turn) = cpa
+            && let Err(error) = recovery.retry_over_http(turn)
+        {
+            outcome.router_error(&error);
+            return Err(ExternalRequestError::Router(error, Box::new(route.clone())));
+        }
         let candidates = emp_router::protocol_candidates(route);
         'candidate: for (index, protocol) in candidates.iter().copied().enumerate() {
             let candidate = route
@@ -127,7 +151,14 @@ impl Execution<'_> {
                         crate::services::context::record(state, &candidate, body, false)
                     });
                 }
-                let retry = retry_delay(&error, attempt, &candidate);
+                let retry = if let Some(turn) = cpa
+                    && error.retry_after_seconds().is_some_and(|delay| delay > 0)
+                {
+                    recovery.defer(turn, &error);
+                    None
+                } else {
+                    retry_delay(&error, attempt, &candidate)
+                };
                 let fallback = retry.is_none()
                     && index + 1 < candidates.len()
                     && error.failure_reason() != Some("model_not_found")

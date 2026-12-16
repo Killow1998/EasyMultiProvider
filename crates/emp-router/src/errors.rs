@@ -97,7 +97,20 @@ pub(crate) fn check_chat_error(value: &Value) -> Result<(), RouterError> {
     Err(rejection)
 }
 
-pub fn normalize_upstream_error_event(event: &mut Value) -> Option<emp_transport::UpstreamFailure> {
+pub fn upstream_retry_advice(event: &Value) -> Option<RouterError> {
+    let failure = event_failure(event)?;
+    let delay = failure.retry_after_seconds.filter(|delay| *delay > 0)?;
+    Some(RouterError::new(
+        RouterErrorKind::Upstream,
+        failure.status,
+        failure.error_class,
+        failure.failure_reason,
+        Some(delay),
+        "The upstream requested a delay.",
+    ))
+}
+
+fn event_failure(event: &Value) -> Option<emp_transport::UpstreamFailure> {
     let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
     if !matches!(kind, "" | "error" | "response.failed") {
         return None;
@@ -115,7 +128,7 @@ pub fn normalize_upstream_error_event(event: &mut Value) -> Option<emp_transport
         .and_then(|value| u16::try_from(value).ok())
         .filter(|status| (400..600).contains(status))
         .unwrap_or(502);
-    let mut failure = http_failure(HttpFailureInput {
+    Some(http_failure(HttpFailureInput {
         status,
         detail: error.get("message").and_then(Value::as_str).unwrap_or(""),
         upstream_code: error
@@ -123,8 +136,25 @@ pub fn normalize_upstream_error_event(event: &mut Value) -> Option<emp_transport
             .or_else(|| error.get("type"))
             .and_then(Value::as_str),
         proxy_evidence: false,
-        retry_after_seconds: error.get("retry_after_seconds").and_then(Value::as_u64),
-    });
+        retry_after_seconds: error
+            .get("retry_after_seconds")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                let headers = error
+                    .get("headers")
+                    .or_else(|| event.get("headers"))?
+                    .as_object()?;
+                let (_, value) = headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))?;
+                crate::parse_retry_after(value.as_str())
+            }),
+    }))
+}
+
+pub fn normalize_upstream_error_event(event: &mut Value) -> Option<emp_transport::UpstreamFailure> {
+    let mut failure = event_failure(event)?;
+    let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
     if !matches!(
         failure.error_class,
         FailureClass::UpstreamCapacity | FailureClass::RequestTooLarge

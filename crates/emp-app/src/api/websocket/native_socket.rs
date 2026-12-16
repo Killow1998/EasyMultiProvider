@@ -142,6 +142,30 @@ impl NativeSession {
         let previous = request_body
             .get("previous_response_id")
             .and_then(Value::as_str);
+        let cpa = crate::services::native_connections::CpaTurn::identify(
+            route,
+            request_body,
+            request_headers,
+        );
+        if let Some(turn) = cpa {
+            match native_connections.cpa.retry_over_http(turn) {
+                Err(error) => {
+                    let event = crate::api::failure_response::websocket_router_error_for_route(
+                        &error, route,
+                    );
+                    websocket
+                        .reject(state, route, request_body, request_headers, hooks, &event)
+                        .await;
+                    return NativeTurnResult::Finished;
+                }
+                Ok(true) if previous.is_none() => {
+                    report(TransportState::HttpFallback);
+                    websocket.observation.native_continuation().http_fallback = true;
+                    return NativeTurnResult::HttpFallback(None);
+                }
+                _ => {}
+            }
+        }
         let (route_key, connected_now) = match self
             .prepare_connection(
                 state,
@@ -369,6 +393,9 @@ impl NativeSession {
                     Some("response.metadata" | "codex.response.metadata" | "codex.rate_limits")
                 );
                 received_upstream_event = true;
+                native_connections
+                    .cpa
+                    .observe_error(route, request_body, request_headers, &event);
                 emp_router::normalize_upstream_error_event(&mut event);
                 connection_expired = event["error"]["code"] == "websocket_connection_limit_reached"
                     || event["response"]["error"]["code"] == "websocket_connection_limit_reached";
@@ -456,6 +483,12 @@ impl NativeSession {
                 self.size_rejection = Some((route_key, prefill::json_bytes(&plan.payload)));
                 Some(Box::new(usage))
             } else {
+                if !received_upstream_event
+                    && previous.is_none()
+                    && let Some(turn) = cpa
+                {
+                    native_connections.cpa.interrupted(turn);
+                }
                 report(TransportState::Interrupted);
                 let reason = ContinuationReason::UpstreamDisconnected;
                 websocket.observation.native_continuation().reason = Some(reason);
