@@ -14,7 +14,20 @@ pub(super) fn entry(
     template: &Value,
     provider: &Value,
     registry: RegistrySource,
+    reference: Option<&Value>,
 ) -> Value {
+    let mut resolved;
+    let model = if let Some(reference) = reference {
+        resolved = model.clone();
+        super::pool::resolve(
+            resolved.as_object_mut().expect("configured model"),
+            reference,
+        );
+        &resolved
+    } else {
+        model
+    };
+    let template = reference.unwrap_or(template);
     let claude_cli = text(provider, "execution_backend") == "claude_cli";
     let mut entry = Map::new();
     entry.insert(
@@ -166,6 +179,9 @@ pub(super) fn entry(
             })
             .cloned()
             .unwrap_or(json!(DEFAULT_EFFECTIVE_CONTEXT_PERCENT));
+    }
+    if let Some(reference) = reference {
+        super::pool::apply(&mut entry, model, reference);
     }
     entry["display_name"] = json!(display_name(&entry, &json!({}), true, ""));
     entry["description"] = json!(description_with_context(&entry, &json!({}), true));

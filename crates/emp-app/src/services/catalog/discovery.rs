@@ -279,7 +279,18 @@ pub(crate) fn saved_models(
     provider_id: &str,
 ) -> Result<Value, DiscoveryError> {
     let provider = configured_provider(state, provider_id)?;
-    let saved = super::provider_models::load(state, &provider);
+    let mut saved = super::provider_models::load(state, &provider);
+    if provider["cpa"] == "codex"
+        && let Some(list) = &mut saved
+    {
+        for model in &mut list.models {
+            if let Some(Value::Object(sources)) = model.get_mut("capability_sources") {
+                for evidence in sources.values_mut() {
+                    evidence["observed_at"] = json!(list.updated_at);
+                }
+            }
+        }
+    }
     Ok(match saved {
         Some(saved) => json!({"models":saved.models,"updated_at":saved.updated_at,"cached":true}),
         None => json!({"models":[],"updated_at":null,"cached":false}),

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod aggregates;
 mod client;
 mod external;
+pub mod pool;
 pub(crate) use aggregates::append as append_aggregates;
 pub use client::{client_catalog, for_client_version};
 
@@ -182,6 +183,7 @@ pub fn build_catalog_with_origins(
         }
     }
     let providers = array(config.get("providers"));
+    let references = pool::references(config, native, account_catalogs);
     let mut external: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let empty = json!({});
     for (index, model) in array(config.get("models")).iter().enumerate() {
@@ -199,7 +201,12 @@ pub fn build_catalog_with_origins(
             .position(|provider| text(provider, "id") == provider_id)
             .unwrap_or(providers.len());
         let provider = providers.get(provider_index).unwrap_or(&empty);
-        let mut entry = external::entry(model, &template, provider, registry);
+        let reference = if provider["cpa"] == "codex" {
+            references.get(text(model, "upstream_id")).copied()
+        } else {
+            None
+        };
+        let mut entry = external::entry(model, &template, provider, registry, reference);
         let family = family_identity(model, text(model, "id"));
         let verified = ["family_id", "upstream_id"]
             .iter()
@@ -413,7 +420,11 @@ fn apply_presentation(config: &Value, entry: &mut Value) {
         .and_then(|values| values.get(text(entry, "_emp_family")))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if integer(entry.get("_emp_source_rank")) < 2
+    let pool = entry["_emp_source_rank"] == 2
+        && array(config.get("providers"))
+            .get(integer(entry.get("_emp_source_order")) as usize)
+            .is_some_and(|provider| provider["cpa"] == "codex");
+    if (integer(entry.get("_emp_source_rank")) < 2 || pool)
         && ultra_reasoning_levels(entry)
             .iter()
             .any(|level| level == effort)

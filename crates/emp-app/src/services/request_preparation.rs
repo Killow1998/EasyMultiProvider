@@ -197,7 +197,12 @@ pub(crate) fn prepare_with_config(
             attachment
         }
     };
-    prepare_external_request(&config, &mut route, request)?;
+    let pool_model = if route.provider.value().get("cpa").and_then(Value::as_str) == Some("codex") {
+        crate::services::catalog::pool_reference(state, &config, &route.upstream_model)
+    } else {
+        None
+    };
+    prepare_external_request(&config, &mut route, request, pool_model.as_ref())?;
     Ok(PreparedRequest {
         config,
         route,
@@ -210,6 +215,7 @@ fn prepare_external_request(
     config: &Value,
     route: &mut ResolvedRoute,
     body: &mut Map<String, Value>,
+    pool_model: Option<&Value>,
 ) -> Result<(), RequestPreparationError> {
     if route.dialect == Dialect::CodexNative {
         return Ok(());
@@ -246,6 +252,9 @@ fn prepare_external_request(
     let preserve_summary = supported && responses_capable && policy != SummaryPolicy::Hide;
 
     let mut request_model = model.clone();
+    if let Some(reference) = pool_model {
+        emp_codex::merged_catalog::pool::resolve(&mut request_model, reference);
+    }
     request_model.insert("_emp_flexible_output_limit".into(), Value::Bool(true));
     request_model.insert(
         "_emp_reasoning_summary_policy".to_owned(),

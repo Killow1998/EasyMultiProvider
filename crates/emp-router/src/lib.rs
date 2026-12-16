@@ -332,6 +332,12 @@ fn project_prepared_external_payload(
             Ok(payload)
         }
     }?;
+    if route.protocol == Protocol::ChatCompletions
+        && provider.get("cpa").and_then(Value::as_str) == Some("codex")
+        && let Some(tier) = body["service_tier"].as_str()
+    {
+        projected["service_tier"] = tier.into();
+    }
     if provider.contains_key("vertex") {
         if route.protocol == Protocol::AnthropicMessages {
             projected

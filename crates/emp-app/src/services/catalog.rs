@@ -154,6 +154,23 @@ pub(crate) fn subscription_options(
     }))
 }
 
+pub(super) fn pool_reference(state: &ServerState, config: &Value, slug: &str) -> Option<Value> {
+    use emp_codex::merged_catalog::pool;
+    if let Some(model) = pool::find(&mut emp_codex::load_native_catalog(config), slug) {
+        return Some(model);
+    }
+    config["accounts"].as_array()?.iter().find_map(|account| {
+        let path = account
+            .get("_emp_catalog_auth_file")
+            .unwrap_or(&account["auth_file"])
+            .as_str()?;
+        let mut cached = emp_codex::cached_subscription_catalog(config.as_object()?, path, || {
+            accounts::catalog_headers(state, config, account)
+        })?;
+        pool::find(&mut cached, slug)
+    })
+}
+
 pub(crate) fn subscription_model(
     state: &ServerState,
     config: &serde_json::Map<String, Value>,

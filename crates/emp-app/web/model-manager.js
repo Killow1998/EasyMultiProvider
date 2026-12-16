@@ -28,13 +28,19 @@ function createProviderModelManager({getState,draftFor,$,tr,esc,api,openModal,no
     view.config=draftFor(()=>render(view));
     const query=view.query.toLowerCase().trim(), all=rows(view), visible=all.filter(model=>((model.display_name||'')+' '+model.upstream_id).toLowerCase().includes(query));
     $('shadow_model_count').textContent=tr("models.visible_matches", {count:all.filter(model=>model.enabled).length, count2:all.length, count3:visible.length});
-    $('shadow_managed_models').innerHTML=visible.map(model=>`<div class="shadow-managed-model ${model.enabled?'':'is-hidden'}" data-managed-model="${esc(model.upstream_id)}" data-visible="${model.enabled}">
-      <div><strong>${esc(model.display_name||model.upstream_id)}</strong><small>${esc(model.upstream_id)}${model.context_window>0?' · '+tr("models.context")+compactContext(model.context_window):''}${capabilitySummary(model)?' · '+capabilitySummary(model):''}</small></div>
-      <div class="shadow-model-actions">${button('toggle',model,model.enabled?'eye':'eye-off',model.enabled?tr("models.hide_model"):tr("models.show_model"),`aria-pressed="${model.enabled}"`)}${button('edit',model,'edit',tr("models.edit_model"))}${button('test',model,'test',tr("models.test_model"))}</div></div>`).join('')||`<p class="muted">${tr("models.no_matching_models_read_the_list_or_add_one")}</p>`;
+    const pool = view.provider.cpa === 'codex' ? view.config.snapshot.codex_pool_models : null;
+    $('shadow_managed_models').innerHTML=visible.map(item=>{
+      const profile = pool && Object.hasOwn(pool, item.upstream_id) ? pool[item.upstream_id] : null;
+      const model = profile ? codexPoolPreview(item, profile) : item;
+      const summary = capabilitySummary(model);
+      return `<div class="shadow-managed-model ${model.enabled?'':'is-hidden'}" data-managed-model="${esc(model.upstream_id)}" data-visible="${model.enabled}">
+      <div><strong>${esc(model.display_name||model.upstream_id)}</strong><small>${esc(model.upstream_id)}${model.context_window>0?' · '+tr("models.context")+compactContext(model.context_window):''}${summary?' · '+summary:''}${profile?.fast ? ' · Fast' : ''}</small></div>
+      <div class="shadow-model-actions">${button('toggle',model,model.enabled?'eye':'eye-off',model.enabled?tr("models.hide_model"):tr("models.show_model"),`aria-pressed="${model.enabled}"`)}${button('edit',model,'edit',tr("models.edit_model"))}${button('test',model,'test',tr("models.test_model"))}</div></div>`;
+    }).join('')||`<p class="muted">${tr("models.no_matching_models_read_the_list_or_add_one")}</p>`;
   }
   async function open(id,query='',navigation={}){
     const provider=getState().providers.find(item=>item.id===id);if(!provider)return;
-    const view={id,query,navigation,models:[],controller:new AbortController()};
+    const view={id,provider,query,navigation,models:[],controller:new AbortController()};
     openModal(tr("models.manage_models")+' · '+(provider.name||id),`<div id="shadow_model_manager">
       ${provider.vertex ? `<p class="muted">${tr(provider.auth_mode==='vertex_api_key'?(provider.vertex.project?'services.vertex_google_catalog_hint':'services.vertex_express_catalog_hint'):'services.vertex_catalog_hint')}</p>` : ''}
       <div class="toolbar"><input type="search" id="shadow_model_search" placeholder="${tr("models.search_model_name_or_id")}" value="${esc(query)}"><button type="button" class="secondary" data-manager-action="refresh" data-icon="refresh">${tr("models.update_model_list")}</button><button type="button" class="secondary" data-manager-action="add" data-icon="plus">${tr("models.add_manually")}</button></div>
