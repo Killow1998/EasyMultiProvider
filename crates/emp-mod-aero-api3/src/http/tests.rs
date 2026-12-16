@@ -453,4 +453,5 @@ for name in ("users", "plan", "compact_request", "compact_response"):
 }
 
 mod compact;
+mod direct;
 mod streaming;

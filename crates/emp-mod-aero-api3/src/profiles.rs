@@ -46,6 +46,10 @@ fn role(choice: &Value) -> Result<Role, ResponseError> {
 }
 
 impl Profile {
+    pub fn direct(&self) -> bool {
+        self.planner.model == self.executor.model && self.planner.effort == self.executor.effort
+    }
+
     pub fn matches(&self, model: &str) -> bool {
         self.routes()
             .any(|route| route == model || encoded(&route) == model)

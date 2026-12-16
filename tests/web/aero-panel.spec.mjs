@@ -31,7 +31,7 @@ async function startAero(protocol, page, empFactory) {
       providers:['first', 'second'].map(id => ({id, name:id + ' API', base_url:'http://127.0.0.1:9/v1',
         protocol:'responses', auth_mode:'api_key', api_key:'fixture-' + id + '-key'})),
       models:modelIds.map(id => ({id, provider:id.split('/')[0], upstream_id:id.split('/')[1],
-        context_window:64000, enabled:true})),
+        context_window:64000, enabled:true, reasoning_levels:id === modelIds[0] ? ['low', 'high'] : ['low']})),
       aero_profiles:[{id:seedId, name:'Seed pair', planner:{model:modelIds[0]}, executor:{model:modelIds[1]}}]
     },
     async prepareModules(directory) {
@@ -176,6 +176,39 @@ for (const protocol of [2, 3]) {
     }
   });
 }
+
+test('API3 defaults only untouched sides of new pairings to high', async ({page, empFactory}) => {
+  test.skip(!packages[3], 'Set the API3 Aero package path from the module packager');
+  const emp = await startAero(3, page, empFactory);
+  const {active_version:version} = (await emp.json('/api/modules')).modules.find(({id}) => id === 'aero');
+  const [major, minor] = version.split('.').map(Number);
+  const defaultEffort = major > 0 || minor >= 11 ? 'high' : '';
+  await aeroEntry(page).click();
+  await addPairing(page).click();
+  for (const role of ['planner', 'executor']) {
+    const route = page.locator('#aero_' + role);
+    const effort = page.locator('#aero_' + role + '_effort');
+    await route.selectOption(modelIds[0]);
+    await expect(effort).toHaveValue(defaultEffort);
+    await route.selectOption(modelIds[1]);
+    await expect(effort).toHaveValue('');
+    await effort.selectOption('low');
+    await route.selectOption(modelIds[0]);
+    await expect(effort).toHaveValue('low');
+  }
+  await page.keyboard.press('Escape');
+  await dialog(page).getByRole('button', {name:'Edit pairing Seed pair'}).click();
+  await expect(page.locator('#aero_planner_effort')).toHaveValue('');
+  await page.locator('#aero_executor').selectOption(modelIds[0]);
+  await expect(page.locator('#aero_executor_effort')).toHaveValue('');
+  await dialog(page).getByRole('button', {name:'Save', exact:true}).click();
+  await expect(dialog(page).getByRole('button', {name:'Edit pairing Seed pair'})).toBeVisible();
+  expect((await emp.storedConfig()).aero_profiles[0]).toMatchObject({
+    planner:{model:modelIds[0]}, executor:{model:modelIds[0]}
+  });
+  expect((await emp.storedConfig()).aero_profiles[0].planner).not.toHaveProperty('effort');
+  expect((await emp.storedConfig()).aero_profiles[0].executor).not.toHaveProperty('effort');
+});
 
 test.describe('S11cdfix Aero configuration ordering and receipts', () => {
   for (const protocol of [2, 3]) {

@@ -312,11 +312,24 @@ fn committed_stream_replays_when_client_loses_completion() {
 #[test]
 #[ignore = "needs packaged API3 Aero"]
 fn legacy_opaque_checkpoint_resumes_and_replays_without_forwarding_ciphertext() {
+    resume_legacy_opaque_checkpoint(false);
+}
+
+#[test]
+#[ignore = "needs packaged API3 Aero"]
+fn legacy_opaque_checkpoint_resumes_with_equal_routes_and_efforts() {
+    resume_legacy_opaque_checkpoint(true);
+}
+
+fn resume_legacy_opaque_checkpoint(equal_efforts: bool) {
     let upstream = Upstream::start();
     let workspace = inference_fixture(&upstream);
     let mut config: Value =
         serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
     config["aero_profiles"][0]["name"] = json!("Legacy pair");
+    if !equal_efforts {
+        config["aero_profiles"][0]["planner"]["effort"] = json!("high");
+    }
     workspace.write_config(config);
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../../../../modules/aero/fixtures/legacy-compacted-session.json"
@@ -339,26 +352,33 @@ fn legacy_opaque_checkpoint_resumes_and_replays_without_forwarding_ciphertext() 
     )
     .unwrap();
     drop(db);
-    upstream.reply_response_script(&[
-        tool_reply(
+    let emp = start_aero(&workspace, true, false);
+    let status = emp.status("aero");
+    let direct =
+        equal_efforts && super::supports_direct(status["active_version"].as_str().unwrap());
+    let mut script = Vec::new();
+    if !direct {
+        script.push(tool_reply(
             "enter_plan_mode",
             "legacy-review",
             json!({"reason":"Legacy final review"}),
-        ),
-        answer("Legacy session continued"),
-    ]);
+        ));
+    }
+    script.push(answer("Legacy session continued"));
+    upstream.reply_response_script(&script);
     let session = fixture["session"].as_str().unwrap();
     let request = &fixture["request"];
-    let emp = start_aero(&workspace, true, false);
     let reply = complete(&emp, RESPONSES, session, request);
     assert_answer(&reply, "Legacy session continued");
-    for _ in 0..2 {
+    for _ in &script {
         let wire = upstream.next_forwarded().body.unwrap().to_string();
         assert!(wire.contains("LEGACY_CHECKPOINT"), "{wire}");
-        assert!(
+        assert_eq!(
             wire.contains(fixture["state"]["plan"].as_str().unwrap()),
+            !direct,
             "{wire}"
         );
+        assert_eq!(wire.contains("<aero_protocol>"), !direct, "{wire}");
         assert!(!wire.contains("native-fixture-opaque"), "{wire}");
     }
     emp.stop();

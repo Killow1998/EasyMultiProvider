@@ -1,4 +1,4 @@
-use super::{Error, RESPONSES, events::Output};
+use super::{Error, events::Output};
 use crate::engine::Role;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use emp_mod_aero_api3::store::digest;
@@ -66,16 +66,6 @@ pub(crate) struct RoleCallback {
 }
 
 impl RoleCallback {
-    pub async fn respond(
-        &self,
-        role: Role,
-        body: Value,
-        output: &mut Output,
-    ) -> Result<Value, Error> {
-        self.request(RESPONSES, Some(body), Some(role), Some(output))
-            .await
-    }
-
     pub async fn request(
         &self,
         path: &str,

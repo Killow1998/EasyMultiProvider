@@ -90,23 +90,29 @@ export function mount(root, context) {
       const preview = () => { element('aero_preview').textContent = 'aero/' + editor.name.trim(); };
       name.oninput = () => { editor.name = name.value; editor.customName = true; preview(); };
       for (const role of roles) {
+        const choice = editor[role];
         const selector = element('aero_' + role), effort = element('aero_' + role + '_effort');
-        const updateEffort = () => {
-          const levels = model(editor[role].model)?.reasoning_levels ?? [];
-          effort.innerHTML = `<option value="">${tr('aero.default_effort')}</option>` + levels.map(value =>
-            `<option value="${escapeHtml(value)}" ${value === editor[role].effort ? 'selected' : ''}>${escapeHtml(value)}</option>`).join('');
+        const updateEffort = (routeChanged = false) => {
+          const levels = model(choice.model)?.reasoning_levels ?? [];
+          if (!editor.existing && !choice.effortEdited) {
+            choice.effort = levels.includes('high') ? 'high' : '';
+          } else if (routeChanged && !levels.includes(choice.effort)) {
+            choice.effort = '';
+          }
+          const options = choice.effort && !levels.includes(choice.effort) ? [...levels, choice.effort] : levels;
+          effort.innerHTML = `<option value="">${tr('aero.default_effort')}</option>` + options.map(value =>
+            `<option value="${escapeHtml(value)}" ${value === choice.effort ? 'selected' : ''}>${escapeHtml(value)}</option>`).join('');
           effort.disabled = !levels.length;
-          editor[role].effort = effort.value;
         };
         selector.onchange = () => {
-          editor[role].model = selector.value;
-          updateEffort();
+          choice.model = selector.value;
+          updateEffort(true);
           if (!editor.customName) {
             name.value = editor.name = roles.map(key => model(editor[key].model)?.display_name || '').join(' → ');
             preview();
           }
         };
-        effort.onchange = () => { editor[role].effort = effort.value; };
+        effort.onchange = () => { choice.effort = effort.value; choice.effortEdited = true; };
         updateEffort();
       }
       preview();

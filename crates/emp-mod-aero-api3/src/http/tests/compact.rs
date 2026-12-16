@@ -160,6 +160,98 @@ async fn empty_summary_does_not_publish_a_checkpoint() {
 }
 
 #[tokio::test]
+async fn direct_resumes_opaque_compaction_with_only_the_saved_summary_and_public_input() {
+    let mut compacted = checkpoint("native-ciphertext");
+    compacted["output"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"compaction","encrypted_content":"second-native-ciphertext"}));
+    let mut core = FakeCore::start([
+        reply(json!([exit_plan()])),
+        reply(json!([tool("lookup", json!({}))])),
+        Json(compacted).into_response(),
+        reply(json!([text("readable checkpoint")])),
+        reply(json!([text("continued")])),
+    ])
+    .await;
+    let first = request(json!({"model":MODEL,"input":"start",
+        "tools":[{"type":"function","name":"lookup"}]}));
+    let first = core.send(first, StatusCode::OK).await;
+    let compact = request(json!({"model":MODEL,"previous_response_id":first["id"],
+        "input":[{"type":"function_call_output","call_id":"lookup","output":"found"}]}));
+    let saved = core.send_at(COMPACT, compact, StatusCode::OK).await;
+    for _ in 0..4 {
+        core.calls.try_recv().unwrap();
+    }
+    let mut input = saved["output"].as_array().unwrap().clone();
+    input.push(json!({"role":"user","content":"continue"}));
+    let mut next = request(json!({"model":MODEL,"input":input}));
+    next["settings"][0]["planner"]["model"] = json!("external/model");
+    next["settings"][0]["executor"] = next["settings"][0]["planner"].clone();
+    core.send(next, StatusCode::OK).await;
+    let (path, headers, forwarded) = core.calls.try_recv().unwrap();
+    assert_eq!(path, RESPONSES);
+    assert!(!headers.contains_key("x-emp-aero-role-session"));
+    assert_eq!(forwarded["model"], "external/model");
+    assert_eq!(
+        forwarded["input"],
+        json!([
+            {"type":"message","role":"developer","content":[{"type":"input_text","text":"readable checkpoint"}]},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
+        ])
+    );
+    assert!(core.calls.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn kept_messages_do_not_hide_the_summary_when_switching_mode_twice() {
+    let mut compacted = checkpoint("native-ciphertext");
+    let kept = json!({"type":"message","role":"user",
+        "content":[{"type":"input_text","text":"kept request"}]});
+    compacted["output"].as_array_mut().unwrap().insert(0, kept);
+    let mut core = FakeCore::start([
+        reply(json!([exit_plan()])),
+        reply(json!([tool("lookup", json!({}))])),
+        Json(compacted).into_response(),
+        reply(json!([text("readable checkpoint")])),
+        reply(json!([text("direct answer")])),
+        reply(json!([text("planner answer")])),
+    ])
+    .await;
+    let first = request(json!({"model":MODEL,"input":"start",
+        "tools":[{"type":"function","name":"lookup"}]}));
+    let first = core.send(first, StatusCode::OK).await;
+    let compact = request(json!({"model":MODEL,"previous_response_id":first["id"],
+        "input":[{"type":"function_call_output","call_id":"lookup","output":"found"}]}));
+    let saved = core.send_at(COMPACT, compact, StatusCode::OK).await;
+    for _ in 0..4 {
+        core.calls.try_recv().unwrap();
+    }
+    let external = |mut envelope: Value, effort: &str| {
+        let profile = &mut envelope["settings"][0];
+        profile["planner"] = json!({"model":"external/model"});
+        profile["executor"] = json!({"model":"external/model","effort":effort});
+        profile["planner"]["effort"] = json!("high");
+        envelope
+    };
+    let mut input = saved["output"].as_array().unwrap().clone();
+    input.push(json!({"role":"user","content":"continue"}));
+    let direct = external(request(json!({"model":MODEL,"input":input})), "high");
+    let direct = core.send(direct, StatusCode::OK).await;
+    core.calls.try_recv().unwrap();
+    let staged =
+        request(json!({"model":MODEL,"previous_response_id":direct["id"],"input":"again"}));
+    core.send(external(staged, "low"), StatusCode::OK).await;
+    let (_, _, forwarded) = core.calls.try_recv().unwrap();
+    let history = forwarded["input"].to_string();
+    assert!(
+        history.contains("kept request") && history.contains("readable checkpoint"),
+        "{history}"
+    );
+    assert!(!history.contains("native-ciphertext"), "{history}");
+}
+
+#[tokio::test]
 async fn materialize_cold_history_and_forward_structured_failure_before_sse() {
     let error = json!({"error":{"code":"history_reconstruction_failed",
         "message":"No transcript","reason":"transcript_missing","origin":"emp"}});
@@ -169,7 +261,9 @@ async fn materialize_cold_history_and_forward_structured_failure_before_sse() {
         (StatusCode::CONFLICT, Json(error.clone())).into_response(),
     ])
     .await;
-    let input = request(json!({"model":MODEL,"input":checkpoint("opaque")["output"]}));
+    let input = super::direct::same_route(request(
+        json!({"model":MODEL,"input":checkpoint("opaque")["output"]}),
+    ));
     core.send(input.clone(), StatusCode::OK).await;
     let (path, headers, body) = core.calls.try_recv().unwrap();
     assert_eq!(path, MATERIALIZE);

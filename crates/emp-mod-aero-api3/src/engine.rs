@@ -2,7 +2,7 @@ mod compact;
 mod tools;
 
 use crate::{
-    http::{Error, callback::RoleCallback, events::Output},
+    http::{Error, RESPONSES, callback::RoleCallback, events::Output},
     profiles::Profile,
 };
 use emp_mod_aero_api3::store::digest;
@@ -47,6 +47,8 @@ pub struct State {
     pub compact_response: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_checkpoint: Option<String>,
 }
 
 pub enum Event {
@@ -74,6 +76,10 @@ fn hosted_search(item: &Value) -> bool {
         item["type"].as_str(),
         Some("tool_search_call" | "tool_search_output")
     ) && item["execution"] == "server"
+}
+
+fn client_call(item: &Value) -> bool {
+    is_tool_call(item) && !hosted_search(item)
 }
 
 pub fn normalize(value: Value) -> Vec<Value> {
@@ -151,6 +157,31 @@ pub fn normalize(value: Value) -> Vec<Value> {
 }
 
 impl State {
+    pub fn prepare_mode(&mut self, direct: bool) {
+        let was_direct = self.direct_checkpoint.is_some()
+            && self.direct_checkpoint.as_ref() == self.latest_checkpoint();
+        if was_direct != direct {
+            self.history = self.readable_public_history();
+            self.role = Role::Planner;
+            self.plan.clear();
+            self.executor_calls = 0;
+            self.review_due.clear();
+            self.pending.clear();
+        }
+    }
+
+    pub fn remember_mode(&mut self, direct: bool) {
+        self.direct_checkpoint = if direct {
+            self.latest_checkpoint().cloned()
+        } else {
+            None
+        };
+    }
+
+    fn latest_checkpoint(&self) -> Option<&String> {
+        self.request.as_ref().or(self.compact_request.as_ref())
+    }
+
     fn append(&mut self, incoming: &[Value], visible: Option<Value>) -> Result<(), Error> {
         if let Some(visible) = visible {
             self.history = normalize(visible);
@@ -218,19 +249,28 @@ impl State {
 
 pub async fn run<Recorded: Future<Output = ()> + Send>(
     state: &mut State,
-    body: Map<String, Value>,
+    mut upstream: Map<String, Value>,
     incoming: &[Value],
     profile: &Profile,
     backend: &RoleCallback,
     events: &mut Output,
-    mut observe: impl FnMut(Value) -> Recorded,
+    observe: impl Fn(Value) -> Recorded,
 ) -> Result<(), Error> {
-    let client_tools = tools::filtered(body.get("tools").map_or(&[], items));
-    let names = tools::names(&client_tools, &[]);
-    if names.contains(tools::EXIT) || names.contains(tools::ENTER) {
-        return Err(Error::aero(400, "handoff tool names are reserved by aero"));
-    }
-    let mut upstream = body;
+    upstream.remove("reasoning");
+    upstream.remove("previous_response_id");
+    upstream.insert("stream".into(), json!(true));
+    upstream.insert("store".into(), json!(false));
+    let direct = profile.direct();
+    let client_tools = if direct {
+        Vec::new()
+    } else {
+        let tools = tools::filtered(upstream.get("tools").map_or(&[], items));
+        let names = tools::names(&tools, &[]);
+        if names.contains(tools::EXIT) || names.contains(tools::ENTER) {
+            return Err(Error::aero(400, "handoff tool names are reserved by aero"));
+        }
+        tools
+    };
     state.append(incoming, upstream.remove("_aero_visible_input"))?;
     if state.finished {
         return Err(Error::aero(
@@ -238,18 +278,30 @@ pub async fn run<Recorded: Future<Output = ()> + Send>(
             "the previous turn is complete; a new user message is required",
         ));
     }
-    for field in [
-        "reasoning",
-        "include",
-        "previous_response_id",
-        "tool_choice",
-        "metadata",
-    ] {
+    if direct {
+        upstream.insert("model".into(), json!(profile.planner.model));
+        upstream.insert("input".into(), json!(state.history));
+        if let Some(effort) = &profile.planner.effort {
+            upstream.insert("reasoning".into(), json!({"effort":effort}));
+        }
+        let (output, normalized, model_usage) =
+            model_turn(upstream, None, false, backend, events, &observe).await?;
+        let final_answer = !normalized.iter().any(client_call);
+        state.finished = final_answer;
+        state.history.extend(normalized);
+        let mut usage = json!({});
+        sum_usage(&mut usage, &model_usage);
+        let (mut visible, calls): (Vec<_>, Vec<_>) =
+            visible_items(&output).partition(|(_, item)| !is_tool_call(item));
+        visible.extend(calls);
+        events.accept(Event::Items(visible, final_answer)).await;
+        events.accept(Event::Completed(usage)).await;
+        return Ok(());
+    }
+    for field in ["include", "tool_choice", "metadata"] {
         upstream.remove(field);
     }
     upstream.insert("parallel_tool_calls".into(), json!(false));
-    upstream.insert("stream".into(), json!(true));
-    upstream.insert("store".into(), json!(false));
     let instructions = upstream.remove("instructions").unwrap_or_default();
     let mut usage = json!({});
     loop {
@@ -290,57 +342,23 @@ pub async fn run<Recorded: Future<Output = ()> + Send>(
         request.insert("input".into(), Value::Array(history));
 
         let active_role = state.role;
-        observe(json!({
-            "kind":"model_start","role":active_role,"model":role.model,"review_due":review
-        }))
-        .await;
-        let started = Instant::now();
-        events.begin_model().await;
-        let mut response = backend
-            .respond(active_role, Value::Object(request), events)
-            .await?;
-        let seconds = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
-        let model = json!(role.model);
-        let mut observed_usage = response["usage"].as_object().cloned().unwrap_or_default();
-        observed_usage.remove("attribution");
-        observe(json!({
-            "kind":"model_done","role":active_role,"model":response.get("model").unwrap_or(&model),
-            "seconds":seconds,"usage":observed_usage
-        }))
-        .await;
-        let output = response["output"].take();
-        let normalized = normalize(output.clone());
-        if normalized.is_empty() {
-            return Err(Error::aero(502, "upstream returned no usable output"));
-        }
+        let (output, normalized, model_usage) = model_turn(
+            request,
+            Some(active_role),
+            review,
+            backend,
+            events,
+            &observe,
+        )
+        .await?;
         let calls: Vec<_> = normalized
             .iter()
             .filter(|item| is_tool_call(item))
             .collect();
-        for call in calls.iter().filter(|call| !hosted_search(call)) {
-            if call["call_id"].as_str().is_none_or(str::is_empty) {
-                return Err(Error::aero(502, "upstream tool call has no call_id"));
-            }
-            let required = match call["type"].as_str() {
-                Some("function_call") => ["name", "arguments"].as_slice(),
-                Some("custom_tool_call") => ["name", "input"].as_slice(),
-                _ => &[],
-            };
-            if let Some(field) = required.iter().find(|&&field| !call[field].is_string()) {
-                return Err(Error::aero(
-                    502,
-                    &format!("upstream tool call has no {field}"),
-                ));
-            }
-        }
-        let visible = items(&output)
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| !is_tool_call(item) && item["type"] != "reasoning")
-            .map(|(index, item)| (Some(index as u64), item.clone()));
+        let visible = visible_items(&output).filter(|(_, item)| !is_tool_call(item));
         state.history.extend(normalized.iter().cloned());
         state.executor_calls += u64::from(!planner);
-        sum_usage(&mut usage, &response["usage"]);
+        sum_usage(&mut usage, &model_usage);
 
         if let Some(handoff) = calls
             .iter()
@@ -407,6 +425,65 @@ pub async fn run<Recorded: Future<Output = ()> + Send>(
     }
     events.accept(Event::Completed(usage)).await;
     Ok(())
+}
+
+fn visible_items(output: &Value) -> impl Iterator<Item = (Option<u64>, Value)> + '_ {
+    items(output)
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item["type"] != "reasoning")
+        .map(|(index, item)| (Some(index as u64), item.clone()))
+}
+
+async fn model_turn<Recorded: Future<Output = ()> + Send>(
+    request: Map<String, Value>,
+    role: Option<Role>,
+    review: bool,
+    backend: &RoleCallback,
+    events: &mut Output,
+    observe: &impl Fn(Value) -> Recorded,
+) -> Result<(Value, Vec<Value>, Value), Error> {
+    let model = request["model"].clone();
+    let role_name = role.map_or_else(|| "direct".into(), |role| role.to_string());
+    observe(json!({
+        "kind":"model_start","role":role_name,"model":model,"review_due":review
+    }))
+    .await;
+    let started = Instant::now();
+    events.begin_model().await;
+    let mut response = backend
+        .request(RESPONSES, Some(Value::Object(request)), role, Some(events))
+        .await?;
+    let seconds = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+    let mut observed_usage = response["usage"].as_object().cloned().unwrap_or_default();
+    observed_usage.remove("attribution");
+    observe(json!({
+        "kind":"model_done","role":role_name,"model":response.get("model").unwrap_or(&model),
+        "seconds":seconds,"usage":observed_usage
+    }))
+    .await;
+    let output = response["output"].take();
+    let normalized = normalize(output.clone());
+    if normalized.is_empty() {
+        return Err(Error::aero(502, "upstream returned no usable output"));
+    }
+    for call in normalized.iter().filter(|item| client_call(item)) {
+        if call["call_id"].as_str().is_none_or(str::is_empty) {
+            return Err(Error::aero(502, "upstream tool call has no call_id"));
+        }
+        let required = match call["type"].as_str() {
+            Some("function_call") => ["name", "arguments"].as_slice(),
+            Some("custom_tool_call") => ["name", "input"].as_slice(),
+            _ => &[],
+        };
+        if let Some(field) = required.iter().find(|&&field| !call[field].is_string()) {
+            return Err(Error::aero(
+                502,
+                &format!("upstream tool call has no {field}"),
+            ));
+        }
+    }
+    Ok((output, normalized, response["usage"].take()))
 }
 
 fn sum_usage(total: &mut Value, usage: &Value) {
