@@ -9,6 +9,7 @@ use emp_modules::{
 };
 use emp_test_support::{Deadline, OwnedChild};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, BufReader, PipeReader, PipeWriter, Write},
@@ -19,25 +20,24 @@ use std::{
 
 #[cfg(unix)]
 use emp_modules::peer::CallError;
+mod gaps;
 #[cfg(unix)]
 mod handoff;
 
-pub(super) fn package() -> PathBuf {
-    std::env::var_os("EMP_E2E_AERO_API3_PACKAGE")
-        .expect("API3 Aero package from module-e2e")
-        .into()
+fn package() -> PathBuf {
+    let path = super::package_path(true);
+    let digest = Sha256::digest(fs::read(&path).unwrap());
+    super::assert_package_digest(true, &format!("{digest:x}"));
+    path
 }
 
 pub(super) fn aero_install(workspace: &Workspace, v3: bool) -> Value {
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
+    let artifact = super::packaged_module(v3).stage(&directory);
     if v3 {
-        let artifact = BuiltModule::from_api3_binary(&package(), "aero", super::version(true))
-            .stage(&directory);
         json!({"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}})
     } else {
-        let package = PathBuf::from(std::env::var_os("EMP_E2E_AERO_PACKAGE").unwrap());
-        let artifact = BuiltModule::from_binary(&package, "aero").stage(&directory);
         json!({"enabled":true,"versions":{},"artifact":artifact})
     }
 }
@@ -270,7 +270,7 @@ fn packaged_api3_cold_start_and_disable() {
     let mut config: Value =
         serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
     config["aero_profiles"] = json!([{"id":"aero/cold","name":"Cold",
-        "planner":{"model":"responses/model"},"executor":{"model":"responses/model"}}]);
+        "planner":{"model":"responses/model","effort":"high"},"executor":{"model":"responses/model"}}]);
     workspace.write_config(config);
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
@@ -422,8 +422,8 @@ fn packaged_settings_and_catalog_agree_with_api2() {
     );
     let classic_source = classic.text();
     for text in [
-        include_str!("../../../../../modules/aero/web/aero-settings.js"),
-        include_str!("../../../../../modules/aero/web/copy-aero.js"),
+        include_str!("../../fixtures/aero/api2/aero-settings.js"),
+        include_str!("../../fixtures/aero/api2/copy-aero.js"),
         "window.createAeroSettings=createAeroSettings;",
     ] {
         assert!(
@@ -439,7 +439,7 @@ fn packaged_settings_and_catalog_agree_with_api2() {
             .unwrap(),
     )
     .unwrap();
-    let (before, after) = include_str!("../../../../../modules/aero/web/aero.css")
+    let (before, after) = include_str!("../../fixtures/aero/api2/aero.css")
         .split_once("/assets/aero.svg")
         .unwrap();
     assert!(stylesheet.starts_with(&format!("{before}data:image/svg+xml,%3Csvg")));
@@ -465,10 +465,13 @@ fn packaged_settings_and_catalog_agree_with_api2() {
         Some("text/javascript; charset=utf-8")
     );
     assert_eq!(esm.header("cache-control"), Some("no-store"));
-    assert_eq!(
-        esm.text(),
-        include_str!("../../../../../modules/aero/web-api3/panel.js").replace("\r\n", "\n")
-    );
+    let version = status["active_version"].as_str().unwrap();
+    let source = if supports_direct(version) {
+        include_str!("../../../../emp-mod-aero-api3/web/panel.js")
+    } else {
+        include_str!("../../fixtures/aero/api3/panel.js")
+    };
+    assert_eq!(esm.text(), source.replace("\r\n", "\n"));
     let foreign = crate::support::http::http(
         new.port,
         "GET",
@@ -584,7 +587,7 @@ fn unusable_state_leaves_core_routes_available(
     let upstream = Upstream::start();
     let workspace = Workspace::with_routes(&upstream);
     let directory = prepare(&workspace);
-    let api3 = BuiltModule::from_api3_binary(&package(), "aero", super::version(true));
+    let api3 = super::packaged_module(true);
     let artifact = api3.stage(&directory);
     fs::write(
         directory.join("modules.json"),
@@ -713,18 +716,29 @@ fn packaged_api3_candidate_is_read_only_and_exits_on_eof() {
     assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
 }
 
-fn rejects_frame(frame: &[u8], eof: bool, error: &str) {
+fn rejects_frame(frame: &[u8], eof: bool, errors: &[&str]) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     let workspace = Workspace::new();
     let (mut child, reader, mut writer) = launch(Command::new(package()));
-    let peer = Peer::connect(
+    let frames = Arc::new(AtomicUsize::new(0));
+    let observed = frames.clone();
+    let peer = Peer::connect_observing_frames(
         Side::Host,
         reader,
         writer.try_clone().unwrap(),
         Handlers::default(),
+        move |_, _| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        },
     )
     .unwrap();
     let deadline = Deadline::after(io_timeout());
     initialize(&peer, &workspace.root.join("aero"), &deadline);
+    let before = frames.load(Ordering::Relaxed);
     peer.handle().close_output();
     writer.write_all(frame).unwrap();
     let writer = (!eof).then_some(writer);
@@ -732,18 +746,28 @@ fn rejects_frame(frame: &[u8], eof: bool, error: &str) {
         .wait_until(deadline)
         .expect("Aero exit after invalid frame");
     assert!(!output.status.success(), "accepted invalid frame {frame:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains(error),
+        errors.iter().any(|error| stderr.contains(error)),
         "{output:?}"
     );
     drop(writer);
     peer.wait().unwrap();
+    assert_eq!(
+        frames.load(Ordering::Relaxed),
+        before,
+        "stdout after malformed frame"
+    );
 }
 
 #[test]
 #[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
 fn packaged_api3_rejects_truncated_body() {
-    rejects_frame(b"Content-Length: 10\r\n\r\n{", true, "truncated frame");
+    rejects_frame(
+        b"Content-Length: 10\r\n\r\n{",
+        true,
+        &["truncated frame", "cannot read peer frame"],
+    );
 }
 
 #[test]
@@ -752,16 +776,16 @@ fn packaged_api3_rejects_oversized_frame_before_reading_body() {
     rejects_frame(
         b"Content-Length: 16777216\r\n\r\n",
         false,
-        "invalid frame length",
+        &["invalid frame length"],
     );
 }
 
 #[test]
 #[ignore = "needs packaged Aero; run cargo xtask module-e2e"]
-fn packaged_api3_preserves_fixed_diagnostics_for_duplicate_json_keys() {
+fn packaged_api3_rejects_duplicate_json_keys() {
     rejects_message(
         r#"{"jsonrpc":"2.0","id":"h:1","id":"h:2","method":"test"}"#,
-        "duplicate JSON key",
+        &["duplicate JSON key", "cannot read peer frame"],
     );
 }
 
@@ -770,13 +794,13 @@ fn packaged_api3_preserves_fixed_diagnostics_for_duplicate_json_keys() {
 fn packaged_api3_preserves_fixed_diagnostics_for_invalid_request_ids() {
     rejects_message(
         r#"{"jsonrpc":"2.0","id":"invalid","method":"test"}"#,
-        "invalid request ID",
+        &["invalid request ID"],
     );
 }
 
-fn rejects_message(body: &str, error: &str) {
+fn rejects_message(body: &str, errors: &[&str]) {
     let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
-    rejects_frame(frame.as_bytes(), false, error);
+    rejects_frame(frame.as_bytes(), false, errors);
 }
 
 fn inference_fixture(upstream: &Upstream) -> Workspace {
@@ -787,6 +811,9 @@ fn inference_fixture(upstream: &Upstream) -> Workspace {
     pair["route_names"] = json!(["aero/Retained"]);
     config["aero_profiles"] = json!([pair]);
     workspace.write_config(config);
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("aero-legacy-pairs.json"), "[]").unwrap();
     workspace
 }
 
@@ -830,6 +857,102 @@ fn ws_event(socket: &mut crate::support::WebSocket, kind: &str, deadline: &Deadl
             "{event}"
         );
     }
+}
+
+fn supports_direct(version: &str) -> bool {
+    emp_updater::release::module_version(version).unwrap() >= (0, 11, 0, false, 0)
+}
+
+#[test]
+#[ignore = "needs packaged API3 Aero"]
+fn packaged_api3_uses_one_model_only_for_equal_routes_and_efforts() {
+    let upstream = Upstream::start();
+    let workspace = inference_fixture(&upstream);
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
+    config["aero_profiles"] = json!([
+        {"id":"aero/equal","name":"Equal","planner":{"model":"responses/model","effort":"high"},
+            "executor":{"model":"responses/model","effort":"high"}},
+        {"id":"aero/distinct","name":"Distinct","planner":{"model":"responses/model","effort":"high"},
+            "executor":{"model":"responses/model","effort":"low"}}
+    ]);
+    workspace.write_config(config);
+    let emp = start_aero(&workspace, true, false);
+    let status = emp.status("aero");
+    let version = status["active_version"]
+        .as_str()
+        .expect("loaded Aero version");
+    for (model, session, websocket, equal) in [
+        ("aero/Equal", "equal-http", false, true),
+        ("aero/Equal", "equal-ws", true, true),
+        ("aero/Distinct", "distinct-http", false, false),
+    ] {
+        let direct = equal && supports_direct(version);
+        let mut replies = Vec::new();
+        if !direct {
+            replies.push(super::response("resp_plan", json!({"type":"function_call",
+                "name":"exit_plan_mode","call_id":"call_plan","arguments":r#"{"plan":"private plan"}"#}), 2, 3));
+            replies.push(super::response(
+                "resp_exec",
+                super::message("msg_exec", "executor report"),
+                2,
+                3,
+            ));
+        }
+        replies.push(super::response(
+            "resp_done",
+            super::message("msg_done", "caller answer"),
+            2,
+            3,
+        ));
+        upstream.reply_response_script(&replies);
+        let mut body = json!({"model":model,"input":"start","instructions":"client instructions"});
+        let response = if websocket {
+            let deadline = Deadline::after(io_timeout());
+            let mut ws = crate::support::WebSocket::connect_with_thread(
+                emp.port,
+                &format!("thread-id: {session}\r\n"),
+            );
+            body["type"] = json!("response.create");
+            ws.send_json(&body, &deadline);
+            ws_event(&mut ws, "response.completed", &deadline)["response"].clone()
+        } else {
+            let reply = post_inference(&emp, "/v1/responses", session, &body);
+            assert_eq!(reply.status, 200, "{}", reply.text());
+            reply.json()
+        };
+        assert_eq!(response["model"], model);
+        assert_eq!(
+            response["usage"]["total_tokens"],
+            if direct { 5 } else { 15 }
+        );
+        assert!(response["output"].to_string().contains("caller answer"));
+        let first = upstream.next_forwarded().body.unwrap();
+        assert_eq!(first["model"], "upstream-model");
+        assert_eq!(first["reasoning"]["effort"], "high");
+        if direct {
+            assert_eq!(first["instructions"], "client instructions");
+            assert!(!first.to_string().contains("exit_plan_mode"));
+        } else {
+            assert!(
+                first["instructions"]
+                    .to_string()
+                    .contains("<aero_protocol>")
+            );
+            let executor = upstream.next_forwarded().body.unwrap();
+            assert_eq!(
+                executor["reasoning"]["effort"],
+                if equal { "high" } else { "low" }
+            );
+            assert!(executor["input"].to_string().contains("private plan"));
+            assert_eq!(
+                upstream.next_forwarded().body.unwrap()["reasoning"]["effort"],
+                "high"
+            );
+        }
+        upstream.assert_idle();
+    }
+    emp.stop();
 }
 
 #[test]
@@ -1176,7 +1299,10 @@ fn packaged_aero_uses_the_last_legacy_owner_for_execution() {
     }));
     let mut pair_one = pair("aero/first", "A%", "first/model");
     pair_one["executor"]["model"] = json!("first/model");
-    config["aero_profiles"] = json!([pair_one, pair("aero/last", "A%25", "responses/model")]);
+    pair_one["planner"]["effort"] = json!("high");
+    let mut pair_two = pair("aero/last", "A%25", "responses/model");
+    pair_two["planner"]["effort"] = json!("high");
+    config["aero_profiles"] = json!([pair_one, pair_two]);
     workspace.write_config(config);
 
     for v3 in [false, true] {

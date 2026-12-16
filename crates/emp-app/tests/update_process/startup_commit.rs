@@ -60,24 +60,15 @@ fn candidate_process() {
 }
 
 fn api2_version(id: &str) -> &'static str {
-    let (source, prefix) = match id {
-        "aero" => (
-            include_str!("../../../../modules/aero/worker.py"),
-            "VERSION = \"",
-        ),
-        "gateway" => (
-            include_str!("../../../emp-mod-gateway/Cargo.toml"),
-            "version = \"",
-        ),
-        "aggregate" => (
-            include_str!("../../../emp-mod-aggregate/Cargo.toml"),
-            "version = \"",
-        ),
+    let source = match id {
+        "aero" => return "0.10.0-beta",
+        "gateway" => include_str!("../../../emp-mod-gateway/Cargo.toml"),
+        "aggregate" => include_str!("../../../emp-mod-aggregate/Cargo.toml"),
         _ => panic!("unexpected API2 fixture candidate {id}"),
     };
     source
         .lines()
-        .find_map(|line| line.strip_prefix(prefix)?.strip_suffix('"'))
+        .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
         .expect("API2 package version")
 }
 

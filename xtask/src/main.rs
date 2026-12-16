@@ -30,7 +30,8 @@ commands:
   package-module ID [--host-api 3] [--output DIR]
                                    build one official module and its checksum
   module-e2e [--skip-aero | --aero-only | --package-aero DIR]
-                                   run real module journeys or package both Aero workers
+             [--aero-api2 PATH] [--aero-api3 PATH] [--aero-test NAME_PREFIX]
+                                   use local Aero executables; filter Aero tests with --aero-only
   cross-check [windows|macos]      clippy the workspace for Windows and macOS from Linux
   loc BASE HEAD [--subtract-merge COMMIT]... [--prefix PATH]...
   core-budget --base REV [--head REV]

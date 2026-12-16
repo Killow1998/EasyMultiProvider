@@ -12,7 +12,7 @@ const pairingName = page => dialog(page).getByLabel('Pairing name', {exact:true}
 const aeroEntry = page => page.locator('#aero_open');
 const addPairing = page => dialog(page).getByRole('button', {name:'Add pairing', exact:true});
 
-async function startAero(protocol, page, empFactory) {
+async function startAero(protocol, page, empFactory, extraPairs = []) {
   const path = resolve(packages[protocol]);
   const bytes = await readFile(path);
   const digest = createHash('sha256').update(bytes).digest('hex');
@@ -31,8 +31,8 @@ async function startAero(protocol, page, empFactory) {
       providers:['first', 'second'].map(id => ({id, name:id + ' API', base_url:'http://127.0.0.1:9/v1',
         protocol:'responses', auth_mode:'api_key', api_key:'fixture-' + id + '-key'})),
       models:modelIds.map(id => ({id, provider:id.split('/')[0], upstream_id:id.split('/')[1],
-        context_window:64000, enabled:true})),
-      aero_profiles:[{id:seedId, name:'Seed pair', planner:{model:modelIds[0]}, executor:{model:modelIds[1]}}]
+        context_window:64000, enabled:true, reasoning_levels:id === modelIds[0] ? ['low', 'high'] : ['low']})),
+      aero_profiles:[{id:seedId, name:'Seed pair', planner:{model:modelIds[0]}, executor:{model:modelIds[1]}}, ...extraPairs]
     },
     async prepareModules(directory) {
       await mkdir(directory, {recursive:true, mode:0o700});
@@ -176,6 +176,78 @@ for (const protocol of [2, 3]) {
     }
   });
 }
+
+test('API3 defaults only untouched sides of new pairings to high', async ({page, empFactory}) => {
+  test.skip(!packages[3], 'Set the API3 Aero package path from the module packager');
+  const emp = await startAero(3, page, empFactory);
+  const {active_version:version} = (await emp.json('/api/modules')).modules.find(({id}) => id === 'aero');
+  const [major, minor] = version.split('.').map(Number);
+  const defaultEffort = major > 0 || minor >= 11 ? 'high' : '';
+  await aeroEntry(page).click();
+  await addPairing(page).click();
+  for (const role of ['planner', 'executor']) {
+    const route = page.locator('#aero_' + role);
+    const effort = page.locator('#aero_' + role + '_effort');
+    await route.selectOption(modelIds[0]);
+    await expect(effort).toHaveValue(defaultEffort);
+    await route.selectOption(modelIds[1]);
+    await expect(effort).toHaveValue('');
+    await effort.selectOption('low');
+    await route.selectOption(modelIds[0]);
+    await expect(effort).toHaveValue('low');
+  }
+  await page.keyboard.press('Escape');
+  await dialog(page).getByRole('button', {name:'Edit pairing Seed pair'}).click();
+  await expect(page.locator('#aero_planner_effort')).toHaveValue('');
+  await page.locator('#aero_executor').selectOption(modelIds[0]);
+  await expect(page.locator('#aero_executor_effort')).toHaveValue('');
+  await dialog(page).getByRole('button', {name:'Save', exact:true}).click();
+  await expect(dialog(page).getByRole('button', {name:'Edit pairing Seed pair'})).toBeVisible();
+  expect((await emp.storedConfig()).aero_profiles[0]).toMatchObject({
+    planner:{model:modelIds[0]}, executor:{model:modelIds[0]}
+  });
+  expect((await emp.storedConfig()).aero_profiles[0].planner).not.toHaveProperty('effort');
+  expect((await emp.storedConfig()).aero_profiles[0].executor).not.toHaveProperty('effort');
+});
+
+test('reports removed pairings once and keeps a new same-model pairing after restart', async ({page, empFactory}) => {
+  test.skip(!packages[3], 'Set the API3 Aero package path from the module packager');
+  const emp = await startAero(3, page, empFactory, [
+    {id:'aero/old', name:'Earlier pair <one>', planner:{model:modelIds[0]}, executor:{model:modelIds[0]}}
+  ]);
+  const {active_version:version} = (await emp.json('/api/modules')).modules.find(({id}) => id === 'aero');
+  const [major, minor] = version.split('.').map(Number);
+  const migrated = major > 0 || minor >= 11;
+  await page.locator('#modules_open').click();
+  const notice = dialog(page).locator('#aero_removed_pairs');
+  if (migrated) {
+    await expect(notice.getByRole('listitem')).toHaveText('Earlier pair <one>');
+    await notice.getByRole('button', {name:'Dismiss'}).click();
+  }
+  await expect(notice).toHaveCount(0);
+  await dialog(page).getByRole('button', {name:'Configure Lead & Execute'}).click();
+  await expect(dialog(page).getByRole('button', {name:'Edit pairing Earlier pair <one>'})).toHaveCount(migrated ? 0 : 1);
+  await dialog(page).getByRole('button', {name:'Edit pairing Seed pair'}).click();
+  await pairingName(page).fill('Retained and edited');
+  await dialog(page).getByRole('button', {name:'Save', exact:true}).click();
+  await expect(dialog(page).getByRole('button', {name:'Edit pairing Retained and edited'})).toBeVisible();
+  await addPairing(page).click();
+  await pairingName(page).fill('New same-model pair');
+  for (const role of ['planner', 'executor']) {
+    await page.locator('#aero_' + role).selectOption(modelIds[0]);
+    await page.locator('#aero_' + role + '_effort').selectOption('high');
+  }
+  await dialog(page).getByRole('button', {name:'Save', exact:true}).click();
+  await expect(dialog(page).getByRole('button', {name:'Edit pairing New same-model pair'})).toBeVisible();
+
+  const next = await emp.restart();
+  await next.login(page);
+  await page.locator('#modules_open').click();
+  await expect(notice).toHaveCount(0);
+  await dialog(page).getByRole('button', {name:'Configure Lead & Execute'}).click();
+  await expect(dialog(page).getByRole('button', {name:'Edit pairing New same-model pair'})).toBeVisible();
+  await expect(dialog(page).getByRole('button', {name:'Edit pairing Retained and edited'})).toBeVisible();
+});
 
 test.describe('S11cdfix Aero configuration ordering and receipts', () => {
   for (const protocol of [2, 3]) {

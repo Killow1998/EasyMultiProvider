@@ -322,6 +322,8 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "serde_json",
+ "serde_path_to_error",
  "sync_wrapper",
  "tokio",
  "tower",
@@ -851,7 +853,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "emp-app"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -911,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "emp-codex"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "base64 0.22.1",
  "emp-context",
@@ -940,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "emp-config"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "base64 0.22.1",
  "emp-domain",
@@ -961,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "emp-context"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "base64 0.22.1",
  "emp-domain",
@@ -973,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "emp-domain"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "regex",
  "serde",
@@ -984,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "emp-files"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "atomic-write-file",
  "emp-test-support",
@@ -992,6 +994,35 @@ dependencies = [
  "serde_json",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "emp-mod-aero-api3"
+version = "0.11.0-beta"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "emp-domain",
+ "emp-files",
+ "emp-modules",
+ "emp-test-support",
+ "emp-transport",
+ "futures-util",
+ "percent-encoding",
+ "reqwest",
+ "rusqlite",
+ "ryu",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shlex",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -1098,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "emp-process"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "rustix",
  "windows-sys 0.61.2",
@@ -1106,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "emp-protocol"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "base64 0.22.1",
  "regex",
@@ -1118,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "emp-router"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "emp-config",
  "emp-domain",
@@ -1139,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "emp-state"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "base64 0.22.1",
  "emp-config",
@@ -1154,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "emp-storage"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "base64 0.22.1",
  "emp-domain",
@@ -1178,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "emp-test-support"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "emp-domain",
  "emp-transport",
@@ -1193,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "emp-transport"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "base64 0.22.1",
  "brotli",
@@ -1220,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "emp-updater"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "emp-domain",
  "emp-files",
@@ -3276,6 +3307,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_repr"
 version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3756,6 +3798,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]
@@ -3989,6 +4032,7 @@ version = "1.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cc1186384beb7dd8eedea376413fd654937285ea6c9cfbb928dc3043ea4b606"
 dependencies = [
+ "getrandom 0.4.3",
  "js-sys",
  "serde_core",
  "wasm-bindgen",
@@ -4450,7 +4494,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.16.3"
+version = "0.16.4"
 dependencies = [
  "base64 0.22.1",
  "emp-files",

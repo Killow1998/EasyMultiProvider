@@ -1,15 +1,7 @@
 //! These text rules catch accidental CI changes. YAML and Actions semantics belong to actionlint.
 //! Shell syntax, heredocs and deliberate indirection are outside this check's scope.
 
-const ALLOWED: &[(&str, &str)] = &[(
-    ".github/workflows/module-e2e.yml",
-    "M04 验收真实 Aero 包；Python 仅用于安装 PyInstaller 和打包，场景由 Rust 执行",
-)];
-
 fn check_python(path: &str, contents: &str, errors: &mut Vec<String>) {
-    if ALLOWED.iter().any(|(file, _reason)| *file == path) {
-        return;
-    }
     for (index, line) in contents.lines().enumerate() {
         let lower = line.to_ascii_lowercase();
         let python = lower

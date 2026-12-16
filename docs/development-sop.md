@@ -85,24 +85,18 @@ rmdir "$fixture_root"
 
 Unix 可执行夹具用 `emp_test_support::write_executable`。子进程必须写完并关闭文件后，测试才能执行它。由测试进程直接写入时，并行测试的 `fork` 可能继承尚未关闭的写描述符，导致执行失败并返回 `ETXTBSY`。
 
-模组真实进程验收固定入口为 `cargo xtask module-e2e`（Unix）：先设置
-`EMP_AERO_PYTHON` 指向装有 PyInstaller 的 Python。命令先构建当前四个
-Rust 模组，复用正式打包逻辑生成过渡清单。然后在临时 HEAD worktree 中
-将四个模组的 patch 版本升一并同步
-Cargo.lock，使用独立 target 构建升版模组，移除 worktree，再通过现有
-`package-module aero` 打包 Aero，设置 `EMP_E2E_MODULE_NEXT_DIR` 和
-`EMP_E2E_AERO_PACKAGE`。Cargo 为测试构建带过渡载荷的 Core，串行运行 ignored 的
-`e2e::modules::`、`e2e::team::`、
-`e2e::aero::` 场景。当前构建和测试共用 Cargo 的 target 与 dev/test profile，
-所有子进程继承 `CARGO_BUILD_JOBS`，日志保留 Core/模组 PID 和 digest；8 GiB
-主机通过 `../.emp-cargo.sh xtask module-e2e` 调用。
-`cargo xtask module-e2e --skip-aero` 包含 [M01 逐模组过渡](official-modules.md#开发验收)，
-会打印显式跳过 M04。默认缺少打包 Python 会直接失败。失败输出含完整命令，
-临时升版源码和产物在结束时清理。
-[Module E2E](../.github/workflows/module-e2e.yml) 在手动触发及模组、宿主、验收入口
-相关 PR 上运行；CI 的 Python 用于 PyInstaller 打包，场景由 Rust 执行。
-M04 检查安装握手、planner/executor 接力与回复流、服务用量、停用和模型目录；
-现有账本公开 Aero 来源及各服务会话，独立配对 ID 和角色字段需要后续正式入口。
+模组真实进程验收固定入口为 `cargo xtask module-e2e`（Aero 对照在 Linux x86_64 上运行，
+旧制品要求 glibc 2.38 或更新版本）。命令用 Cargo 构建当前模组并生成过渡清单和 Aero 制品，
+从固定标签获取旧版 Aero，按仓库固定的 SHA256 校验。可用
+`--aero-api2 PATH` 和 `--aero-api3-baseline PATH` 复用已下载的同一资产；缺失或摘要不符
+会失败。Web CI 用 `--package-aero DIR` 获取两种面板的制品。
+
+`cargo xtask module-e2e --aero-only` 不需要 Git 历史，运行 Aero 的真实进程场景，涵盖
+规划／执行接力、续聊与回退、服务用量、停用和模型目录。全量命令另从 HEAD 建临时
+worktree，升版并构建四个模组，用于逐模组过渡验收。命令结束后清理临时源码和产物，
+测试日志保留 Core 和模组进程号及制品摘要。
+`cargo xtask module-e2e --skip-aero` 显式跳过 Aero，仍执行
+[M01 逐模组过渡](official-modules.md#开发验收)等其他验收。
 
 模块内已有回归可再限定 `--lib` 和测试过滤词。过滤后确认实际运行了目标用例，
 零测试不算通过。如果本轮马上需要测试结果，可直接运行测试，不必机械地先
@@ -119,7 +113,7 @@ EMP HTTP 测试夹具的认证、集成状态、模型缓存和主密钥放在�
 workspace lints 统一禁止无理由的 `allow`、调试宏和未完成实现宏。
 新增约定优先通过架构、类型、workspace lints 或 xtask 检查落实。
 检查失败时按报错修正根因；依赖边变更须先更新结构方案 §3.2 和 xtask 允许清单。
-模组源码修改须同时更新发布版本；Rust 版本在各模组 Cargo.toml，Aero 版本在 worker.py。
+模组源码修改须同时更新发布版本；版本在各模组的 Cargo.toml。
 文档存量措辞的精确允许清单位于 `xtask/src/check/prose.rs`，新增正文描述当前行为。
 Linux Rust CI 执行这些规则；单元测试随已有 workspace 测试运行。
 

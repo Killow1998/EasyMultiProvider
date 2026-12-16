@@ -1,6 +1,0 @@
-__pycache__/
-.venv/
-.ruff_cache/
-artifacts/
-evidence/
-profiles.local.json

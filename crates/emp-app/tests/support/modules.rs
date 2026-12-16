@@ -253,6 +253,19 @@ struct Asset {
 }
 
 impl Asset {
+    fn min_minor(&self) -> u16 {
+        if matches!(self.fault, Fault::RequiresNewerHost) {
+            emp_modules::manifest::HOST_API_V3.minor + 1
+        } else if self.module.id == "aero"
+            && emp_updater::release::module_version(&self.module.version)
+                .is_some_and(|version| version >= (0, 11, 0, false, 0))
+        {
+            emp_modules::handshake::AERO_LEGACY_PAIRS_MINOR
+        } else {
+            0
+        }
+    }
+
     fn bytes(&self) -> &[u8] {
         match self.fault {
             Fault::Executable => b"damaged module executable\n",
@@ -288,19 +301,26 @@ impl Asset {
 }
 
 fn compatibility(tag: &str, assets: &[Asset]) -> Option<Vec<u8>> {
-    let assets: Vec<_> = assets.iter().filter(|asset| asset.module.host_api == 3).map(|asset| {
-        let module = &asset.module;
-        let mut capabilities: BTreeMap<_, _> = emp_modules::handshake::required_capabilities(&module.id)
-            .iter().copied().collect();
-        if matches!(asset.fault, Fault::MissingCapability) {
-            capabilities.remove("lifecycle");
-        }
-        json!({"id":module.id,"module_version":module.version,
-            "host_api":{"major":3,"min_minor":u16::from(matches!(asset.fault, Fault::RequiresNewerHost))},
+    let assets: Vec<_> = assets
+        .iter()
+        .filter(|asset| asset.module.host_api == 3)
+        .map(|asset| {
+            let module = &asset.module;
+            let mut capabilities: BTreeMap<_, _> =
+                emp_modules::handshake::required_capabilities(&module.id)
+                    .iter()
+                    .copied()
+                    .collect();
+            if matches!(asset.fault, Fault::MissingCapability) {
+                capabilities.remove("lifecycle");
+            }
+            json!({"id":module.id,"module_version":module.version,
+            "host_api":{"major":3,"min_minor":asset.min_minor()},
             "capabilities":capabilities,"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
             "name":asset.release_name(),"size":asset.bytes().len(),
             "sha256":asset.digest()})
-    }).collect();
+        })
+        .collect();
     (!assets.is_empty()).then(|| {
         serde_json::to_vec(&json!({
             "schema":1,"release_tag":tag,"assets":assets

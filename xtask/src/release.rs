@@ -3,7 +3,9 @@
 use crate::{Result, VERSION, project_root, sha256_file};
 use emp_modules::{
     Module,
-    handshake::{Capabilities, check_required_capabilities, required_capabilities},
+    handshake::{
+        AERO_LEGACY_PAIRS_MINOR, Capabilities, check_required_capabilities, required_capabilities,
+    },
     legacy_v2::HOST_API,
     manifest::{ApiRequirement, HOST_API_V3, HostApi, ModuleManifest},
 };
@@ -100,21 +102,104 @@ impl FrozenApi2 {
     }
 }
 
+pub(crate) const AERO_HOST_API: ApiRequirement = ApiRequirement {
+    major: 3,
+    min_minor: AERO_LEGACY_PAIRS_MINOR,
+};
+
+pub(crate) struct FrozenAero {
+    pub(crate) version: &'static str,
+    api: u8,
+    name: &'static str,
+    pub(crate) sha256: &'static str,
+}
+
+pub(crate) const AERO_API2: FrozenAero = FrozenAero {
+    version: "0.10.0-beta",
+    api: 2,
+    name: "EMP-mod-aero-linux-x86_64",
+    sha256: "2f77d98947a1378ae2ce132d3b822a4aa029a344c8e10645e30407b8aa3a7190",
+};
+
+pub(crate) const AERO_API3_BASELINE: FrozenAero = FrozenAero {
+    version: "0.10.23-beta",
+    api: 3,
+    name: "EMP-mod-aero-api3-linux-x86_64",
+    sha256: "0cf091241aced527f7ed4709bd463d02be089e7579b903b5429b8b5f6771e136",
+};
+
+impl FrozenAero {
+    pub(crate) fn resolve(&self, output: &Path, supplied: Option<&str>) -> Result<PathBuf> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err("frozen Aero comparisons require Linux x86_64".into());
+        }
+        if let Some(path) = supplied {
+            let path = crate::physical(Path::new(path))?;
+            self.verify(&path)?;
+            return Ok(path);
+        }
+        let staging = crate::temporary_directory("emp-frozen-aero-")?;
+        let candidate = staging.path().join(self.name);
+        let tag = format!("emp-mod-aero-api{}-v{}", self.api, self.version);
+        let url = format!(
+            "https://github.com/Killow1998/EasyMultiProvider/releases/download/{tag}/{}",
+            self.name
+        );
+        crate::run_command(
+            std::process::Command::new("curl")
+                .args([
+                    "--fail",
+                    "--location",
+                    "--silent",
+                    "--show-error",
+                    "--output",
+                ])
+                .arg(&candidate)
+                .arg(url),
+        )?;
+        self.verify(&candidate)?;
+        fs::create_dir_all(output).map_err(|error| format!("{}: {error}", output.display()))?;
+        let path = output.join(self.name);
+        crate::copy(&candidate, &path)?;
+        crate::make_executable(&path)?;
+        crate::package::write_checksum_with_digest(&path, self.sha256)?;
+        crate::physical(&path)
+    }
+
+    fn verify(&self, path: &Path) -> Result {
+        let actual = sha256_file(path)?;
+        if actual != self.sha256 {
+            return Err(format!(
+                "{}: frozen Aero API{} {} SHA256 mismatch: expected {}, got {actual}",
+                path.display(),
+                self.api,
+                self.version,
+                self.sha256
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn api3_version(root: &Path, module: Module) -> Result<String> {
-    let (path, key) = if module == Module::Aero {
-        (root.join("modules/aero/worker_api3.py"), "VERSION")
-    } else {
-        (
-            root.join(format!("crates/emp-mod-{}-api3/Cargo.toml", module.id())),
-            "version",
-        )
-    };
+    use emp_updater::release::module_version;
+
+    let path = root.join(format!("crates/emp-mod-{}-api3/Cargo.toml", module.id()));
     let source =
         fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    crate::check::modules::version(&source, key)
-        .filter(|version| emp_updater::release::module_version(version).is_some())
-        .map(str::to_owned)
-        .ok_or_else(|| format!("{}: invalid API3 module version", path.display()))
+    let version = crate::check::modules::version(&source, "version")
+        .filter(|version| module_version(version).is_some())
+        .ok_or_else(|| format!("{}: invalid API3 module version", path.display()))?;
+    if module == Module::Aero
+        && module_version(version) <= module_version(AERO_API3_BASELINE.version)
+    {
+        return Err(format!(
+            "{}: Aero version must be newer than {}",
+            path.display(),
+            AERO_API3_BASELINE.version
+        ));
+    }
+    Ok(version.to_owned())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -488,6 +573,7 @@ fn validate_assets(tag: &str, artifacts: &Path, release: &ReleaseAssets) -> Resu
             if asset.id != module.id()
                 || asset.module_version != *version
                 || !asset.host_api.accepts(HOST_API_V3)
+                || (*module == Module::Aero && asset.host_api != AERO_HOST_API)
                 || asset.os != *os
                 || asset.arch != *arch
                 || asset.size != asset_size(&path)?
@@ -561,9 +647,13 @@ mod tests {
                 let manifest = ModuleManifest {
                     id: module.id().into(),
                     module_version: version.clone(),
-                    host_api: ApiRequirement {
-                        major: 3,
-                        min_minor: 0,
+                    host_api: if *module == Module::Aero {
+                        AERO_HOST_API
+                    } else {
+                        ApiRequirement {
+                            major: 3,
+                            min_minor: 0,
+                        }
                     },
                     contributions: vec![],
                 };
@@ -734,7 +824,7 @@ mod tests {
         assert_eq!(
             manifest["core_host_apis"],
             serde_json::json!([
-                {"major": 2, "minor": 0}, {"major": 3, "minor": 0}
+                {"major": 2, "minor": 0}, {"major": 3, "minor": 1}
             ])
         );
         let assets = manifest["assets"].as_array().unwrap();
@@ -891,6 +981,56 @@ mod tests {
                 "existing upload list keeps its group access"
             );
         }
+    }
+
+    #[test]
+    fn frozen_aero_rejects_replaced_bytes_even_with_a_matching_sidecar() {
+        let fixture = emp_test_support::fixture_dir().unwrap();
+        let asset = fixture.path().join(AERO_API3_BASELINE.name);
+        fs::write(&asset, b"not the official release").unwrap();
+        crate::package::write_checksum_with_digest(&asset, &sha256_file(&asset).unwrap()).unwrap();
+        let error = AERO_API3_BASELINE.verify(&asset).unwrap_err();
+        assert!(error.contains("SHA256 mismatch"), "{error}");
+        assert!(error.contains(AERO_API3_BASELINE.sha256), "{error}");
+    }
+
+    #[test]
+    fn aero_release_version_comes_from_the_manifest_and_exceeds_the_baseline() {
+        let fixture = emp_test_support::fixture_dir().unwrap();
+        let aero = fixture.path().join("crates/emp-mod-aero-api3");
+        fs::create_dir_all(&aero).unwrap();
+        let manifest = aero.join("Cargo.toml");
+        fs::write(&manifest, "[package]\nversion = \"0.10.23-beta\"\n").unwrap();
+        let error = api3_version(fixture.path(), Module::Aero).unwrap_err();
+        assert!(error.contains("Aero version must be newer"), "{error}");
+
+        fs::write(&manifest, "[package]\nversion = \"0.11.0-beta\"\n").unwrap();
+        assert_eq!(
+            api3_version(fixture.path(), Module::Aero).unwrap(),
+            "0.11.0-beta"
+        );
+    }
+
+    #[test]
+    fn validate_release_rejects_aero_claiming_compatibility_with_an_older_host() {
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let root = directory.path();
+        let release = complete_core_set(root);
+        let path = root.join(MODULE_COMPAT);
+        let mut manifest: serde_json::Value = read_json(&path).unwrap();
+        let asset = manifest["assets"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|asset| asset["id"] == "aero")
+            .unwrap();
+        asset["host_api"]["min_minor"] = 0.into();
+        write_json(&path, &manifest).unwrap();
+        let error = validate_assets("v0.12.2", root, &release).unwrap_err();
+        assert!(
+            error.contains("API3 package probe mismatch: EMP-mod-aero-api3-"),
+            "{error}"
+        );
     }
 
     #[test]
