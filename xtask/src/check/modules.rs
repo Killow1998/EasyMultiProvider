@@ -2,8 +2,6 @@ use super::*;
 use emp_updater::release::module_version;
 use std::collections::BTreeMap;
 
-const AERO_BUILD: &str = include_str!("../../../modules/aero/build.py");
-
 pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
     let merge_target = std::env::var("EMP_MERGE_TARGET")
         .ok()
@@ -160,12 +158,7 @@ fn check_at(root: &Path, base: &str, errors: &mut Vec<String>) -> Result {
     }
     let mut modules = BTreeMap::new();
     for path in inputs {
-        if path.starts_with("modules/aero/") {
-            let entry = version(AERO_BUILD, "API3_ENTRY").expect("Aero API3 entry");
-            modules
-                .entry(("modules/aero".into(), entry, "VERSION"))
-                .or_insert(path);
-        } else if let Some((name, _)) = path
+        if let Some((name, _)) = path
             .strip_prefix("crates/")
             .and_then(|path| path.split_once('/'))
             && name.starts_with("emp-mod-")
@@ -194,20 +187,6 @@ fn check_at(root: &Path, base: &str, errors: &mut Vec<String>) -> Result {
         } else if version(&after, key).is_none() {
             errors.push(format!(
                 "[module-version] {path}: 新模组必须声明发布版本 {key}"
-            ));
-        }
-    }
-    let worker = "modules/aero/worker.py";
-    if root.join(worker).is_file() {
-        let (before, after) = contents(worker)?;
-        let old = version(&before, "VERSION");
-        let new = version(&after, "VERSION");
-        let lower = old
-            .and_then(module_version)
-            .is_some_and(|old| new.and_then(module_version).is_none_or(|new| new < old));
-        if lower || new.and_then(module_version).is_none() {
-            errors.push(format!(
-                "[module-version] {worker}: Aero API2 版本不能缺失或低于基线（基线 {old:?}，当前 {new:?}）"
             ));
         }
     }
@@ -291,12 +270,9 @@ mod tests {
     #[test]
     fn module_version_requires_a_new_version() {
         let rust = "[package]\nversion = \"1.0.0\"";
-        let aero = "VERSION = \"1.0.0\"";
         for (key, before, after, valid) in [
             ("version", rust, "[package]\nversion = \"1.0.1\"", true),
-            ("VERSION", aero, "VERSION = \"1.0.1\"", true),
             ("version", rust, rust, false),
-            ("VERSION", aero, "", false),
         ] {
             let mut errors = Vec::new();
             require_bump("source.rs", "Cargo.toml", key, before, after, &mut errors);
@@ -309,38 +285,32 @@ mod tests {
     }
 
     #[test]
-    fn aero_peer_changes_require_the_api3_version() {
+    fn aero_crate_changes_require_a_new_version() {
         let fixture = emp_test_support::fixture_dir().unwrap();
         let root = fixture.path();
-        let aero = root.join("modules/aero");
-        fs::create_dir_all(&aero).unwrap();
-        let write_version = |entry, version| {
-            fs::write(aero.join(entry), format!("VERSION = \"{version}\"\n")).unwrap();
+        let aero = root.join("crates/emp-mod-aero-api3");
+        fs::create_dir_all(aero.join("src")).unwrap();
+        let write_version = |version| {
+            fs::write(
+                aero.join("Cargo.toml"),
+                format!("[package]\nversion = \"{version}\"\n"),
+            )
+            .unwrap();
         };
-        write_version("worker.py", "0.10.12-beta");
-        write_version("worker_api3.py", "0.10.13-beta");
-        fs::write(aero.join("peer.py"), "import io\n").unwrap();
+        write_version("0.11.0-beta");
+        fs::write(aero.join("src/main.rs"), "fn main() {}\n").unwrap();
         git(root, &["init"]).unwrap();
         commit_fixture(root);
         git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
 
-        fs::write(aero.join("peer.py"), "import socket\n").unwrap();
+        fs::write(aero.join("src/main.rs"), "fn main() { run(); }\n").unwrap();
         let mut errors = Vec::new();
         check_since(root, "origin/main", &mut errors).unwrap();
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].starts_with("[module-version] modules/aero/peer.py:"));
-        assert!(errors[0].contains("modules/aero/worker_api3.py"));
-        write_version("worker_api3.py", "0.10.14-beta");
-        errors.clear();
-        check_since(root, "origin/main", &mut errors).unwrap();
-        assert!(errors.is_empty(), "{errors:?}");
+        assert!(errors[0].starts_with("[module-version] crates/emp-mod-aero-api3/src/main.rs:"));
+        assert!(errors[0].contains("crates/emp-mod-aero-api3/Cargo.toml"));
 
-        write_version("worker.py", "0.10.0-beta");
-        errors.clear();
-        check_since(root, "origin/main", &mut errors).unwrap();
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].starts_with("[module-version] modules/aero/worker.py:"));
-        write_version("worker.py", "0.10.12-beta");
+        write_version("0.11.1-beta");
         errors.clear();
         check_since(root, "origin/main", &mut errors).unwrap();
         assert!(errors.is_empty(), "{errors:?}");

@@ -90,9 +90,6 @@ jobs:
         if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
         run: cargo +1.93.1 xtask package
 
-      - uses: ./.github/actions/aero-packager
-        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') || startsWith(env.RELEASE_TAG, 'emp-mod-aero-api3-v') }}
-
       - name: Build and probe API3 modules
         shell: bash
         run: |

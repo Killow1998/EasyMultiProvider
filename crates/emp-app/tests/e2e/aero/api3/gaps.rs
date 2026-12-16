@@ -332,7 +332,7 @@ fn resume_legacy_opaque_checkpoint(equal_efforts: bool) {
     }
     workspace.write_config(config);
     let fixture: Value = serde_json::from_str(include_str!(
-        "../../../../../../modules/aero/fixtures/legacy-compacted-session.json"
+        "../../../../../emp-mod-aero-api3/tests/fixtures/legacy-compacted-session.json"
     ))
     .unwrap();
     let directory = workspace.root.join("aero");

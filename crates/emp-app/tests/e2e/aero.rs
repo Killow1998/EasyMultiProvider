@@ -56,7 +56,7 @@ fn assert_package_digest(api3: bool, digest: &str) {
 }
 
 #[test]
-#[ignore = "needs packaged Aero; run cargo xtask module-e2e with EMP_AERO_PYTHON"]
+#[ignore = "needs packaged Aero; run cargo xtask module-e2e --aero-only"]
 fn m04_packaged_aero_hands_off_streams_attributes_usage_and_stops() {
     packaged_handoff(false);
 }
@@ -445,6 +445,7 @@ fn packaged_transport_handoff(module: &BuiltModule, api3: bool, transport: Paren
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "needs frozen Aero; run cargo xtask module-e2e --aero-only"]
 fn m01_aero_callback_completes_with_public_slots_full_and_during_drain() {
     callback_completes_with_public_slots_full_and_during_drain(false);
 }
@@ -459,7 +460,6 @@ fn m01_packaged_api3_callback_completes_with_public_slots_full_and_during_drain(
 #[cfg(target_os = "linux")]
 fn callback_completes_with_public_slots_full_and_during_drain(api3: bool) {
     use crate::support::{Response, SseClient};
-    use emp_test_support::write_executable;
     use std::{
         io::{Read, Write},
         net::TcpStream,
@@ -515,33 +515,12 @@ fn callback_completes_with_public_slots_full_and_during_drain(api3: bool) {
         let workers = emp.active_processes(&module);
         (emp, workers, None)
     } else {
-        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../modules/aero/worker.py")
-            .canonicalize()
-            .unwrap();
-        let launcher = workspace.root.join("aero-worker");
-        let pid_file = workspace.root.join("aero-pid");
-        let source = source.to_str().unwrap().replace('\'', "'\\''");
-        write_executable(
-            &launcher,
-            &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nexec python3 -B '{source}'\n",
-                pid_file.display()
-            ),
-        );
-        let module = BuiltModule::from_binary(&launcher, "aero");
+        let module = packaged_module(false);
         let release = ModuleRelease::start(std::slice::from_ref(&module));
         let emp = release.start_emp(&workspace);
         emp.change("aero", "install");
-        assert_eq!(emp.status("aero")["active"], true);
-        let pid: u32 = std::fs::read_to_string(pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
-        assert!(String::from_utf8_lossy(&command).contains("modules/aero/worker.py"));
-        (emp, vec![i32::try_from(pid).unwrap()], Some(release))
+        let workers = emp.active_processes(&module);
+        (emp, workers, Some(release))
     };
     assert_eq!(emp.status("aero")["active"], true);
     let port = emp.port;
