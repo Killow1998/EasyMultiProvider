@@ -1082,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "emp-mod-team"
-version = "0.10.12-beta"
+version = "0.10.13-beta"
 dependencies = [
  "base64 0.22.1",
  "emp-modules",
@@ -1101,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "emp-mod-team-api3"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "axum",
  "emp-files",

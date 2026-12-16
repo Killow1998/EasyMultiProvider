@@ -40,7 +40,7 @@ impl Module {
             Self::Decision => "0.10.11-beta",
             Self::Gateway => "0.10.11-beta",
             Self::Aggregate => "0.10.11-beta",
-            Self::Team => "0.10.12-beta",
+            Self::Team => "0.10.13-beta",
             Self::Aero => "0.10.16-beta",
         }
     }

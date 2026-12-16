@@ -536,10 +536,16 @@ fn api3_desktop_management_preserves_validation_and_commit_order() {
         );
         let path = root.join(format!("accounts/team-{SHARE}/auth.json.enc"));
         let first = fs::read(&path).unwrap();
-        assert_eq!(
-            post(server, "sync", json!({}), 200).await,
-            json!({"synced":0,"unchanged":1,"skipped_native":0})
-        );
+        let shares = workspace.gate("shares");
+        let config = &server.state.backend.configuration;
+        let quota = json!({"plan_type":"plus"});
+        let (reply, ()) = tokio::join!(post(server, "sync", json!({}), 200), async {
+            let snapshot = observed(shares).await;
+            config.test_config().lock().unwrap()["accounts"][0]["quota"] = quota.clone();
+            snapshot.reply.send(Reply::Default).ok().unwrap();
+        });
+        assert_eq!(reply, json!({"synced":0,"unchanged":1,"skipped_native":0}));
+        assert_eq!(config.read().unwrap()["accounts"][0]["quota"], quota);
         assert_eq!(fs::read(&path).unwrap(), first);
         assert_eq!(
             post(server, "logout", json!({}), 200).await["joined"],

@@ -34,6 +34,19 @@ pub(super) enum Period {
     Lifetime,
 }
 
+impl Period {
+    pub(super) fn start(self, end: i64) -> i64 {
+        match self {
+            Period::Today => (end - 1).div_euclid(SECONDS_PER_DAY) * SECONDS_PER_DAY,
+            Period::Hour => end - 3600,
+            Period::Day => end - SECONDS_PER_DAY,
+            Period::Week => end - 7 * SECONDS_PER_DAY,
+            Period::Month => end - 30 * SECONDS_PER_DAY,
+            Period::Lifetime => 0,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct UsageFilter {
     pub(super) period: Period,
@@ -206,16 +219,9 @@ impl Workspace {
 
     pub(super) fn usage(&self, who: &Identity, period: Period) -> Result<Value> {
         let end = now() + 1;
-        let day = (end - 1).div_euclid(SECONDS_PER_DAY) * SECONDS_PER_DAY;
+        let day = Period::Today.start(end);
         let daily = self.budget_mode()? == BudgetKind::DailyUsd;
-        let start = match period {
-            Period::Today => day,
-            Period::Hour => end - 3600,
-            Period::Day => end - SECONDS_PER_DAY,
-            Period::Week => end - 7 * SECONDS_PER_DAY,
-            Period::Month => end - 30 * SECONDS_PER_DAY,
-            Period::Lifetime => 0,
-        };
+        let start = period.start(end);
         let mut models: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         let mut model_query = self.db.prepare(
             "SELECT member,model,SUM(input_tokens),SUM(cached_input_tokens),SUM(output_tokens),

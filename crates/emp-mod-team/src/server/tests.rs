@@ -695,3 +695,82 @@ fn rejection_requires_management_permission_and_a_pending_application() {
         json!({"ok":true})
     );
 }
+
+#[test]
+fn directory_and_profile_share_rolling_windows_and_visibility() {
+    let mut workspace = workspace();
+    let admin = accounts::create(
+        &workspace.db,
+        "admin",
+        PASSWORD,
+        Role::TeamAdmin,
+        true,
+        true,
+    )
+    .unwrap();
+    let member =
+        accounts::create(&workspace.db, "member", PASSWORD, Role::Member, true, true).unwrap();
+    let login = sign_in(&mut workspace, "member", PASSWORD).unwrap();
+    let viewer = workspace.authenticate(login["token"].as_str()).unwrap();
+    let manager = sign_in(&mut workspace, "admin", PASSWORD).unwrap();
+    let token = manager["token"].as_str();
+    let private = workspace.profiles(&viewer).unwrap();
+    assert_eq!(private["members"].as_array().unwrap().len(), 1);
+    assert_eq!(private["members"][0]["member"], member);
+    assert_failure(
+        post(
+            &mut workspace,
+            "profile",
+            login["token"].as_str(),
+            json!({"member":admin,"period":"1d"}),
+        ),
+        403,
+        "workspace_permission_required",
+    );
+    post(
+        &mut workspace,
+        "profile-visibility",
+        token,
+        json!({"visible":true}),
+    )
+    .unwrap();
+    workspace.db.execute("INSERT INTO shares(id,owner,source,version,encrypted) VALUES ('share',?,'fixture',1,X'AB')", [&admin]).unwrap();
+    for hours in [2, 23, 25, 169, 721] {
+        workspace
+            .db
+            .execute(
+                "INSERT INTO usage VALUES(?, 'device', ?, 'share', 'model', ?, 10, 5, 3, 200, 100)",
+                params![admin, hours, now() - hours * 3600],
+            )
+            .unwrap();
+    }
+    let list = workspace.profiles(&viewer).unwrap();
+    let owner = &list["members"][0];
+    assert_eq!(owner["member"], admin);
+    for (period, requests) in [("1d", 2), ("7d", 3), ("30d", 4)] {
+        let profile = post(
+            &mut workspace,
+            "profile",
+            login["token"].as_str(),
+            json!({"member":admin,"period":period}),
+        )
+        .unwrap();
+        let totals = &owner["usage"][period];
+        assert_eq!(totals["requests"], requests);
+        for field in [
+            "requests",
+            "input_tokens",
+            "output_tokens",
+            "estimated_usd_nanos",
+        ] {
+            let sum: i64 = profile["activity"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row[field].as_i64())
+                .sum();
+            assert_eq!(totals[field], sum);
+        }
+        assert_eq!(totals["estimated_usd_nanos"], requests * 200);
+    }
+}

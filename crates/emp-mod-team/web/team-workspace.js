@@ -1,15 +1,4 @@
-registerUiCopy({
-  "modules.team_sign_in_required": ["此设备的团队登录已过期，请重新登录。", "Team sign-in on this device has expired. Sign in again."],
-  "modules.team_sign_in_validity": ["此设备的团队登录有效期为 7 天，到期后需重新登录。", "Team sign-in on this device lasts 7 days. Sign in again when it expires."],
-  "modules.sync_removed": ["{count} 个订阅已停止共享。", "{count} subscriptions are no longer shared."],
-  "modules.sync_expired": ["{count} 个共享登录已过期，请联系订阅持有者更新。", "{count} shared logins have expired. Ask their owners to update them."],
-  "modules.sync_invalid": ["{count} 个共享登录无法读取，请联系订阅持有者。", "{count} shared logins could not be read. Contact their owners."],
-  "modules.sync_conflicts": ["{count} 个订阅因本机账号或版本冲突未更新。", "{count} subscriptions could not be updated because of a local account or version conflict."],
-  "modules.sync_connection": ["无法连接团队服务器。请检查网络后重试。", "Could not reach the team server. Check your connection and try again."],
-  "modules.sync_sign_in": ["团队登录已失效。请重新登录，或联系管理员确认成员资格。", "Sign in to Team Workspace again or ask an administrator to confirm your membership."],
-  "modules.sync_permission": ["管理员尚未授予同步权限。", "A team administrator has not enabled syncing for you."],
-  "modules.sync_snapshot": ["暂时无法读取完整的共享订阅清单。请稍后重试。", "The shared subscription list is temporarily unavailable. Try again later."]
-});
+registerUiCopy(teamCopy);
 
 function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, memberRemoval, getState, onChange, onSync}) {
   let current = {joined:false}, inviteTick, pendingTick, pendingAccount = null;
@@ -66,7 +55,7 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
     .formatToParts(at).find(part => part.type === 'timeZoneName').value.replace('GMT','UTC');
   const periods = ['today','1d','7d','30d','lifetime'];
   const periodLabel = id => id === 'lifetime' ? periodPresetLabel('all') : id === 'today' ? tr('modules.today_utc') : periodPresetLabel(id);
-  const periodBar = period => `<div class="period-presets" role="group" aria-label="${esc(tr('core.period'))}">${periods.map(id =>
+  const periodBar = (period, options = periods) => `<div class="period-presets" role="group" aria-label="${esc(tr('core.period'))}">${options.map(id =>
     `<button class="secondary ${id === period ? 'active' : ''}" type="button" data-team-period="${id}" aria-pressed="${id === period}">${esc(periodLabel(id))}</button>`).join('')}</div>`;
   const pressPeriod = (buttons, period) => buttons.forEach(button => {
     const active = button.dataset.teamPeriod === period;
@@ -75,12 +64,16 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
   });
   const scope = () => current.identity?.member;
   const date = seconds => finite(seconds) == null ? '—' : new Date((seconds - 8 * 3600) * 1000).toISOString().slice(0,10);
-  const compact = row => compactUsage(tokens(row)).html;
+  const compact = row => formatTeamTokens(teamTokenTotal(row)).html;
   const spend = row => finite(row?.spend_nanos) ?? (row?.requests === 0 ? 0 : null);
   const compactSpend = row => esc(money(spend(row)));
   const subscriptionHead = last => `<div class="team-subscription-head"><span>${tr('modules.subscription_column')}</span><span>${tr('modules.subscription_usage')} ${shadowHelp(tr('modules.subscription_usage_help'))}</span><span>${tr(last)}</span></div>`;
   const planTag = plan => plan ? `<span class="team-plan">${esc(subscriptionPlanLabel(plan))}</span>` : '';
-  const profiles = createTeamProfiles({action,openModal,$,esc,tr,scope,number,money,tokens,roleName,roleBadge,date,compact,compactSpend,planTag,failure,subscriptionHead});
+  const profiles = createTeamProfiles({
+    action, tr, scope, periodBar, pressPeriod, money, roleName, roleBadge, date, compact,
+    compactSpend, planTag, failure, subscriptionHead, element: $, escapeHtml: esc,
+    open: (title, html, navigation) => openModal(title,html,'',null,null,navigation)
+  });
   const summaryCell = (label, value) => `<div><dt>${tr(label)}</dt><dd>${value}</dd></div>`;
 
   async function refresh({quiet = false} = {}) {
@@ -749,27 +742,22 @@ function createTeamWorkspace({api, openModal, notice, $, esc, tr, weeklyBudget, 
     }
   }
 
-  function tokens(row) {
-    const input = finite(row?.input_tokens), output = finite(row?.output_tokens);
-    return input == null && output == null ? null : (input ?? 0) + (output ?? 0);
-  }
-
   function tokenDetails(row) {
-    const total = compactUsage(tokens(row));
+    const total = formatTeamTokens(teamTokenTotal(row));
     const cost = ` / ${compactSpend(row)}`;
     if (!row?.models?.length) return total.html + cost;
     const id = esc('team_models_' + row.member);
-    const text = `${number(row.input_tokens)} / ${number(row.output_tokens)}`;
-    return `<button type="button" class="secondary team-token-detail" data-shadow-help="" data-shadow-help-template="${id}" aria-label="${esc(tr('modules.view_model_usage') + ' · ' + total.title)}" aria-haspopup="dialog" aria-expanded="false" aria-controls="shadow_feedback">${esc(total.text)}${cost}</button>
+    const text = `${formatTeamTokens(row.input_tokens).text} / ${formatTeamTokens(row.output_tokens).text}`;
+    return `<button type="button" class="secondary team-token-detail" data-shadow-help="" data-shadow-help-template="${id}" aria-label="${esc(tr('modules.view_model_usage') + ' · ' + total.title)}" aria-haspopup="dialog" aria-expanded="false" aria-controls="shadow_feedback">${total.html}${cost}</button>
       <template id="${id}"><strong>${tr('modules.view_model_usage')}</strong><p>${tr('modules.input_output')} · ${esc(text)}</p>${modelUsage(row)}</template>`;
   }
 
   function modelUsage(row) {
-    const models = [...row.models].sort((left, right) => (tokens(right) ?? 0) - (tokens(left) ?? 0));
+    const models = [...row.models].sort((left, right) => (teamTokenTotal(right) ?? 0) - (teamTokenTotal(left) ?? 0));
     return `<dl class="team-model-usage">
       <dt class="team-model-head">${tr('modules.model')}</dt><dd class="team-model-head">Token</dd><dd class="team-model-head">${tr('modules.spend')}</dd>
-      ${models.map(model => `<dt title="${esc(model.model)}">${esc(model.model)}</dt><dd>${esc(number(tokens(model)))}</dd><dd>${esc(money(spend(model)))}</dd>`).join('')}
-      <dt class="team-breakdown-total">${tr('modules.total')}</dt><dd class="team-breakdown-total">${esc(number(tokens(row)))}</dd><dd class="team-breakdown-total">${esc(money(spend(row)))}</dd>
+      ${models.map(model => `<dt title="${esc(model.model)}">${esc(model.model)}</dt><dd>${compact(model)}</dd><dd>${esc(money(spend(model)))}</dd>`).join('')}
+      <dt class="team-breakdown-total">${tr('modules.total')}</dt><dd class="team-breakdown-total">${compact(row)}</dd><dd class="team-breakdown-total">${esc(money(spend(row)))}</dd>
     </dl>`;
   }
 

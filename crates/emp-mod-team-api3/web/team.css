@@ -175,26 +175,5 @@
 .team-upload p{margin:2px 0 0}
 .team-form-warning{margin:0;color:var(--warning);font-size:13px}
 
-.team-profile-list{display:grid}
-.team-profile-link{display:flex;align-items:center;gap:10px;width:100%;height:auto;margin:0;padding:10px 6px;border:0;border-bottom:1px solid var(--border);border-radius:0;background:transparent;color:var(--text);font-weight:400;text-align:left}
-.team-profile-link:last-child{border-bottom:0}
-.team-profile-link:hover{background:var(--secondary-hover)}
-.team-profile-link .team-role-icon{width:30px;height:30px}
-.team-profile-link .team-role-icon svg{width:16px;height:16px}
-.team-profile-link>span:not(.team-role-icon){display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 8px;flex:1;min-width:0}
-.team-profile-link small{margin-inline-start:auto;color:var(--muted);font-size:12px}
-.team-profile-link::after{content:"›";color:var(--muted);font-size:18px;line-height:1}
-.team-self-tag{padding:1px 7px;border-radius:999px;background:var(--panel-soft);border:1px solid var(--border);color:var(--muted);font-size:11px}
-.team-profile-visibility{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 4px;padding:4px 6px 12px;border-bottom:1px solid var(--border);font-size:13px}
-.team-profile>.team-identity{margin-bottom:14px}
-.team-profile-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:0 0 14px}
-.team-profile-metrics>div{padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--panel-soft)}
-.team-profile-metrics dt{color:var(--muted);font-size:12px}
-.team-profile-metrics dd{margin:4px 0 0;font-size:17px;font-weight:600;font-variant-numeric:tabular-nums}
-.team-token-activity{display:grid;grid-template-columns:repeat(30,minmax(0,1fr));align-items:end;gap:3px;height:64px;margin-block:10px 4px}
-.team-token-activity>div{position:relative;height:100%;border-radius:3px;background:color-mix(in srgb,var(--border) 45%,transparent)}
-.team-token-activity>div:not(.seen){background:repeating-linear-gradient(-45deg,transparent 0 3px,color-mix(in srgb,var(--border) 60%,transparent) 3px 4px)}
-.team-token-activity .seen i{display:block;position:absolute;bottom:0;width:100%;height:var(--bar-height);background:var(--accent);border-radius:3px}
-.team-activity-axis{display:flex;justify-content:space-between}
 .team-handover{display:grid;gap:6px;margin-top:10px}
 .team-pending-actions{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.team-pending-actions>span{color:var(--muted);font-size:12px}.team-pending-actions button{margin:0}
