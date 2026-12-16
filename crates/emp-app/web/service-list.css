@@ -19,7 +19,8 @@
 .service-quota .quota-meter{min-height:48px;grid-template-rows:subgrid;grid-row:span 3}
 .service-brand{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:28px;height:28px;color:var(--text)}
 .service-brand>svg{display:block;width:24px;height:24px;max-width:100%;max-height:100%}
-.service-cpa-badge{position:absolute;bottom:-3px;right:-5px;padding:1px 2px;border:1px solid var(--border-strong);border-radius:3px;background:var(--panel);color:var(--muted);font:700 8px/10px ui-sans-serif,system-ui,sans-serif;letter-spacing:0}
+.service-cpa-badge{position:absolute;z-index:2;bottom:-4px;right:-5px;pointer-events:none;padding:0 2px;border:1px solid var(--border-strong);border-radius:3px;background:var(--panel);color:var(--muted);font:700 8px/10px ui-sans-serif,system-ui,sans-serif;letter-spacing:0}
+.presentation-service-icon>.service-cpa-badge{bottom:-10px;right:auto;left:50%;transform:translateX(-50%)}
 .service-choice-group+.service-choice-group{margin-top:20px}
 .service-choice-group h3{font-size:12px;color:var(--muted);margin:0 0 8px}
 .service-choice{display:grid;grid-template-columns:28px minmax(0,1fr);align-items:center;justify-content:start;gap:12px;height:auto;min-height:64px;margin:0;padding:11px 12px;text-align:left}
