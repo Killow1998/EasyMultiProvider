@@ -319,7 +319,7 @@ fn m01_real_modules_install_update_preserve_on_failure_and_uninstall() {
         exercise(&emp, &candidate.id, &routes);
         for (fault, code) in [
             (Fault::Digest, "checksum_mismatch"),
-            (Fault::Executable, "module_start_failed"),
+            (Fault::Executable, "incompatible_module"),
         ] {
             release.publish(&candidate, fault);
             let downloads = release.downloads();
