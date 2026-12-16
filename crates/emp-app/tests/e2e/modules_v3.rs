@@ -40,9 +40,9 @@ pub(super) fn install_catalog_probe(workspace: &Workspace) {
     let path = workspace.root.join("state/modules/modules.json");
     let mut modules: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let contributor = v3(workspace, "aggregate", "m03-catalog");
-    let aero = v2(workspace, "aero", false);
+    let aero = crate::support::modules::BuiltModule::current("aero");
     modules["aggregate"] = install(None, Some(&contributor));
-    modules["aero"] = install(Some(&aero), None);
+    modules["aero"] = aero.record(&aero.stage(&workspace.root.join("state/modules")));
     save(workspace, &modules);
 }
 

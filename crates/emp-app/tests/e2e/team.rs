@@ -1443,12 +1443,12 @@ fn rejects_both_catalog_collision_types_and_keeps_aero_sources() {
     assert_ne!(etag, baseline.3);
 
     let alias = format!("manager/{SHARED_MODEL}");
-    for collision in [FAMILY, alias.as_str()] {
+    for collision in ["aero/m03-workflow", shared.as_str(), alias.as_str()] {
         write_delta(vec![addition(CONTRIBUTION), addition(collision)]);
         assert_eq!(
             views(),
             baseline,
-            "catalog accepted one or more entries from a conflicting projection"
+            "catalog accepted a projection conflicting with {collision}"
         );
     }
     let completed = fixture.call(1, &shared, "resp_m03_finish", &fixture.subscription);

@@ -23,6 +23,7 @@ fn package_version(id: &str) -> &'static str {
         "gateway" => include_str!("../../../emp-mod-gateway-api3/Cargo.toml"),
         "aggregate" => include_str!("../../../emp-mod-aggregate-api3/Cargo.toml"),
         "team" => include_str!("../../../emp-mod-team-api3/Cargo.toml"),
+        "aero" => include_str!("../../../emp-mod-aero-api3/Cargo.toml"),
         _ => panic!("no packaged API3 crate for {id}"),
     };
     manifest
