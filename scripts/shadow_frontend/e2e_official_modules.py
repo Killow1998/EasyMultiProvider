@@ -26,7 +26,7 @@ from candidate_web import candidate_frontend
 from e2e import Browser
 from e2e_request_modes import websocket_request
 from local_backend import free_port, request, stop, wait_for
-from module_release_fixture import Release, http_server
+from module_release_fixture import http_server, module_server, package
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.codex_feature_acceptance import fixture
@@ -678,6 +678,7 @@ def verify_auto_review_offline(stack, emppy, root, vps, vps_proc, workspace, rel
         {'slug':slug, 'visibility':'list', 'supported_in_api':True, 'context_window':128000}
         for slug in ('codex-auto-review', 'gpt-6.2-sol')
     ]}))
+    upstream.catalog = json.loads(catalog.read_text())
     owner = Emp(stack, emppy, root/'review-emp', {
         'codex_base_url':mock, 'native_catalog_path':str(catalog),
     }, release_url, ca)
@@ -925,14 +926,12 @@ def verify_team_usage(stack, emppy, root, vps, workspace, release, mock, ca, ups
             const input = document.querySelector('#subscription_model_list [data-model="gpt-6.2-sol"]');
             return input?.value === '192000' && !document.querySelector('#subscription_model_list [data-preference-kind]');
         '''))
-        asset = next(name for name in release.assets if name.startswith('EMP-mod-team-'))
         team_row = next(row for row in admin.api('/api/modules')['modules'] if row['id']=='team')
-        host_api = subprocess.run([emppy.with_name('empmod-team')], stdin=subprocess.DEVNULL, check=True,
-                                  capture_output=True, text=True)
-        host_api = json.loads(host_api.stdout)['host_api']
-        tag = f'emp-mod-team-api{host_api}-v0.99.0-beta'
-        unrelated = f'emp-mod-team-api{host_api + 1}-v1.0.0'
-        release.module_releases = dict.fromkeys((tag, unrelated), {asset:release.assets[asset]})
+        record = dict(release.records['team'], module_version='0.99.0-beta')
+        tag = 'emp-mod-team-api3-v0.99.0-beta'
+        unrelated = 'emp-mod-team-api4-v1.0.0'
+        data = emppy.with_name('empmod-team-api3').read_bytes()
+        release.module_releases = {key:package(key, record, data) for key in (tag, unrelated)}
         release.release_notes = {tag:'### 中文\n更新夹具说明 <b>纯文本</b>\n### English\nFixture release notes <b>plain text</b>'}
         release.package_requests = []
         release.paginate_modules = True
@@ -953,7 +952,7 @@ def verify_team_usage(stack, emppy, root, vps, workspace, release, mock, ca, ups
         wait_for(lambda: browser.execute('return document.querySelector(arguments[0])?.classList.contains("has-update");', update_button))
         assert release.package_requests == []
         browser.execute('document.querySelector(arguments[0]).click();', update_button)
-        release.module_releases = {unrelated:{asset:release.assets[asset]}}
+        del release.module_releases[tag]
         browser.execute('document.querySelector("#modal_submit").click();')
         wait_for(lambda: browser.execute('return document.querySelector("#modal_status").textContent.length > 0;'))
         assert release.package_requests == []
@@ -1243,7 +1242,7 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--hold-demo', action='store_true', help='keep the synthetic review server open until interrupted')
-    parser.add_argument('--decision-update',type=Path,help='independent Decision worker with a newer beta version')
+    parser.add_argument('--decision-update',type=Path,help='independent Decision API3 package with its .probe.json sidecar')
     parser.add_argument('--decision-update-next',type=Path,help='third Decision worker for artifact retention')
     enrollment = parser.add_mutually_exclusive_group()
     enrollment.add_argument('--lan', action='store_true', help='exercise discovery on a private IPv4 network')
@@ -1257,7 +1256,6 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     binaries = args.binaries.resolve()
     emppy = binaries / 'EMP'
-    suffix = 'linux-x86_64' if os.uname().machine == 'x86_64' else 'linux-aarch64'
     checks = []
     with contextlib.ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='emp-modules-')))
@@ -1267,10 +1265,7 @@ def main():
             target.mkdir(exist_ok=True)
             download_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='emp-team-downloads-',dir=target)))
             downloads = download_root/'downloads'
-        release = http_server(stack, Release)
-        release.version = subprocess.check_output([str(emppy), '--version'], text=True).strip().split()[-1]
-        release.assets = {f'EMP-mod-{name}-{suffix}': (binaries / f'empmod-{name}').read_bytes() for name in KINDS}
-        release.corrupt = None
+        release = module_server(stack, emppy, KINDS)
         release_url = f'http://127.0.0.1:{release.server_port}'
         upstream = http_server(stack, Upstream)
         upstream.requests, upstream.sequence = [], itertools.count(1)
@@ -1323,7 +1318,7 @@ def main():
 
         clean_modules = admin.api('/api/modules')['modules']
         assert all(not row['active'] and row['installed_version'] is None
-                   and row['version'] != release.version for row in clean_modules)
+                   and row['api3_version'] is None for row in clean_modules)
         admin.api('/api/gateway',expected=404)
         admin.api('/api/decisions/models',{},404)
         admin.api('/v1/decisions',{},404)
@@ -1331,14 +1326,19 @@ def main():
         for kind in KINDS:
             assert request(admin.base + f'/assets/module-{kind}.js')[0] == 404
         assert not any(item['slug']=='auto/probe' for item in admin.api('/v1/models?client_version=0.169.0')['models'])
-        release.corrupt = f'EMP-mod-aggregate-{suffix}'
+        record = release.records['aggregate']
+        tag = f"emp-mod-aggregate-api3-v{record['module_version']}"
+        damaged = b'distinct corrupt release'
+        damaged_record = dict(record, size=len(damaged), sha256=hashlib.sha256(damaged).hexdigest())
+        release.module_releases = {tag:package(tag, damaged_record, damaged)}
+        release.corrupt = record['name']
         assert admin.install('aggregate',409)['error']['code'] == 'checksum_mismatch'
         release.corrupt = None
-        aggregate_asset = f'EMP-mod-aggregate-{suffix}'
-        original = release.assets[aggregate_asset]
-        release.assets[aggregate_asset] = release.assets[f'EMP-mod-decision-{suffix}']
+        wrong = (binaries / 'empmod-decision-api3').read_bytes()
+        wrong_record = dict(record, size=len(wrong), sha256=hashlib.sha256(wrong).hexdigest())
+        release.module_releases = {tag:package(tag, wrong_record, wrong)}
         assert admin.install('aggregate',409)['error']['code'] == 'incompatible_module'
-        release.assets[aggregate_asset] = original
+        del release.module_releases
         local = {'Authorization':'Bearer ' + LOCAL_KEY}
         websocket_request(admin.base, local, {'model':'publisher/probe','input':'local fixture ' * 12})
         checks.append('Clean Core suppresses all four modules and rejects a tampered asset')
@@ -1393,21 +1393,25 @@ def main():
             rows = admin.install(kind)['modules']
             row = next(row for row in rows if row['id']==kind)
             assert row['active'] and not row['restart_required']
-            with urlopen(admin.base + f'/assets/module-{kind}.js') as panel:
+            with urlopen(admin.base + row['ui']['panel']['url']) as panel:
                 assert panel.status == 200 and panel.read()
         assert admin.process.pid == core_pid and admin.process.poll() is None
         for emp in (vps,member):
             emp.install('team')
-        assert all(row['active'] and row['installed_version'] == row['version']
+        assert all(row['active'] and row['installed_version'] == release.records[row['id']]['module_version']
                    for row in admin.api('/api/modules')['modules'] if row['id'] in KINDS)
         if args.decision_update:
             replacement = args.decision_update.resolve()
-            hello = json.loads(subprocess.check_output([replacement], stdin=subprocess.DEVNULL, text=True))
-            version = hello["module_version"]
-            assert hello['module'] == 'decision' and hello['module_version'] != '0.10-beta'
-            asset = f'EMP-mod-decision-{suffix}'
+            def offer_decision(path):
+                probe = json.loads(Path(str(path) + '.probe.json').read_text())
+                assert probe['id'] == 'decision' and probe['host_api']['major'] == 3
+                tag = f"emp-mod-decision-api3-v{probe['module_version']}"
+                release.module_releases = {tag:package(tag, probe, path.read_bytes())}
+                return probe['module_version']
+
+            asset = release.records['decision']['name']
             release.paginate_modules = True
-            release.module_releases = {f"emp-mod-decision-api{hello['host_api']}-v{version}": {asset: replacement.read_bytes()}}
+            version = offer_decision(replacement)
             original_core = hashlib.sha256(emppy.read_bytes()).digest()
             files = admin.root/'state/modules'
             neighbors = {path.name: hashlib.sha256(path.read_bytes()).digest()
@@ -1420,24 +1424,23 @@ def main():
             assert update['latest_version'] == version
             updated = admin.api('/api/modules', {'id':'decision','action':'update','revision':update['revision']})['modules']
             active = next(row for row in updated if row['id'] == 'decision')
-            assert active['installed_version'] == hello['module_version']
-            assert active['active'] and active['active_version'] == hello['module_version'] and not active['restart_required']
-            old_revision = hashlib.sha256(release.assets[asset]).hexdigest()
+            assert active['installed_version'] == version
+            assert active['active'] and active['active_version'] == version and not active['restart_required']
+            old_revision = release.records['decision']['sha256']
             assert request(admin.base + f'/assets/module-decision.js?revision={old_revision}')[0] == 404
             assert admin.process.pid == core_pid
             del release.module_releases
             admin.api('/api/modules', {'id':'decision','action':'update'})
-            assert next(row for row in admin.api('/api/modules')['modules'] if row['id'] == 'decision')['installed_version'] == hello['module_version']
+            assert next(row for row in admin.api('/api/modules')['modules'] if row['id'] == 'decision')['installed_version'] == version
             if args.decision_update_next:
                 third = args.decision_update_next
-                next_hello = json.loads(subprocess.check_output([third], stdin=subprocess.DEVNULL,text=True))
-                original_digest = hashlib.sha256(release.assets[asset]).hexdigest()
+                original_digest = release.records['decision']['sha256']
                 current_digest = hashlib.sha256(replacement.read_bytes()).hexdigest()
                 third_digest = hashlib.sha256(third.read_bytes()).hexdigest()
                 registry = files/'modules.json'
                 registry.rename(files/'saved-fixture.json')
                 registry.mkdir()
-                release.module_releases = {f"emp-mod-decision-api{next_hello['host_api']}-v{next_hello['module_version']}":{asset:third.read_bytes()}}
+                offer_decision(third)
                 admin.api('/api/modules',{'id':'decision','action':'update'},409)
                 assert (files/f'decision-{original_digest}').is_file()
                 assert (files/f'decision-{current_digest}').is_file()
@@ -1618,6 +1621,7 @@ def main():
         assert member.api('/api/migration/export/confirm',{})['confirmation']
         vps.team('member_access',{'id':member_id,'role':'member','publish':False,'sync':True,'enabled':True})
         assert member.api('/api/migration/export/confirm',{},403)['error']['code']=='workspace_migration_permission_required'
+        assert member.team('status')['identity']['member']['role'] == 'member'
         assert not member.api('/api/modules')['migration_allowed']
         checks.append('A seven-digit invitation expires after 202 seconds and requires approval; migration is administrator-only')
         if args.manual_https:
@@ -1676,7 +1680,8 @@ def main():
         collision.install('team')
         collision.restart()
         collision.login(workspace,'researcher')
-        collision.team('sync',expected=409)
+        blocked = collision.team('sync')
+        assert blocked['conflicts'] == 1 and blocked['synced'] == 0
         collision.team('logout')
         confirmation = collision.api('/api/migration/export/confirm',{})['confirmation']
         password = 'fixture-migration-password'
@@ -2013,11 +2018,9 @@ def main():
         assert not any(unquote(row['slug']).startswith('lab-admin/')
                        for row in member.api('/v1/models?client_version=0.170.0')['models'])
         assert request(member.base+'/v1/responses',payload,local)[0] in (400,403,404)
-        assert member.api('/api/team/status')['recovery_required']
-        member.login(workspace,'researcher')
-        assert member.team('sync')['synced'] >= 1
-        websocket_request(member.base,local,payload)
-        checks.append('A damaged workspace ownership file blocks shared routes and Banked Reset until signing in and syncing')
+        assert member.api('/api/team/status', expected=404)['error']['code'] == 'module_disabled'
+        assert team_path.read_text() == 'invalid synthetic membership file'
+        checks.append('A damaged workspace profile prevents Team activation, keeps its bytes intact and blocks shared routes and Banked Reset')
 
         stop(member.process)
         team_path.unlink()
@@ -2027,7 +2030,15 @@ def main():
         member.api('/api/accounts/'+account_id+'/quota-reset',reset_request,403)
         assert request(member.base+'/v1/responses',payload,local)[0] in (400,403,404)
         member.login(workspace,'researcher')
-        assert member.team('sync')['synced'] >= 1
+        account = next(row for row in json.loads(member.config.read_text())['accounts'] if row['id']==account_id)
+        snapshot = Path(account['auth_file'])
+        stored = snapshot.read_bytes()
+        snapshot.write_bytes(b'invalid synthetic credential')
+        blocked = member.team('sync')
+        assert blocked['conflicts'] == 1 and blocked['synced'] == 0
+        assert snapshot.read_bytes() == b'invalid synthetic credential'
+        snapshot.write_bytes(stored)
+        assert member.team('sync')['synced'] == 1
         assert member.team('sync')['synced'] == 0
         assert len([row for row in member.api('/api/config')['accounts'] if row['id']==account_id])==1
         websocket_request(member.base,local,payload)
@@ -2130,6 +2141,7 @@ def main():
         fresh_owner.login(workspace,'lab-admin')
         owner_expiry = expiry + 600
         owner_auth['tokens']['access_token'] = subscription_token('synthetic-subscription','pro',owner_expiry)
+        owner_auth['tokens']['id_token'] = owner_auth['tokens']['access_token']
         fresh_owner.auth.write_text(json.dumps(owner_auth))
         renewed = fresh_owner.team('publish')
         assert renewed == {'id':published['id'],'version':2,'review_required':False}
@@ -2255,7 +2267,10 @@ def main():
         account['name'] = 'lab-admin (Lab)'
         member.config.write_text(json.dumps(configuration))
         member.start()
-        assert member.team('sync')['synced']==0
+        previous = Path(account['auth_file']).read_bytes()
+        renamed = member.team('sync')
+        assert renamed['synced'] == 0, (renamed, account.get('credential_status'))
+        assert Path(account['auth_file']).read_bytes() == previous
         account = next(row for row in json.loads(member.config.read_text())['accounts'] if row['id']==account_id)
         assert account['name']=='lab-admin' and 'lab-admin (Lab)' in account['route_names']
         websocket_request(member.base,local,{'model':'lab-admin (Lab)/gpt-6.1-sol',

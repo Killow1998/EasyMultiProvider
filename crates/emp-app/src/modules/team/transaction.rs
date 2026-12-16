@@ -425,35 +425,6 @@ impl Profile {
                             return Err(Failure(502, "invalid_workspace_share".into()));
                         }
                         let previous = previous.filter(|record| record.expires_at.is_some());
-                        let conflict = subscriptions::check_share(
-                            previous,
-                            workspace,
-                            &share_ref,
-                            Some(version),
-                        )
-                        .err()
-                        .or_else(|| {
-                            updated["accounts"]
-                                .as_array()
-                                .expect("normalized accounts")
-                                .iter()
-                                .any(|account| {
-                                    account["id"].as_str().is_some_and(|account_id| {
-                                        account_id.eq_ignore_ascii_case(&id)
-                                            && (account_id != id
-                                                || account["workspace_shared"] != true
-                                                || previous.is_none())
-                                    })
-                                })
-                                .then(|| Failure(409, "workspace_share_collision".into()))
-                        });
-                        if let Some(error) = conflict {
-                            if !request.classified_sync {
-                                return Err(error);
-                            }
-                            counts.conflicts += 1;
-                            continue;
-                        }
                         let share = SharedService {
                             id: share_ref,
                             version,
@@ -466,6 +437,44 @@ impl Profile {
                             .as_ref()
                             .expect("validated share");
                         let document = auth.auth_document();
+                        let collision = updated["accounts"]
+                            .as_array()
+                            .expect("normalized accounts")
+                            .iter()
+                            .find(|account| {
+                                account["id"]
+                                    .as_str()
+                                    .is_some_and(|account_id| account_id.eq_ignore_ascii_case(&id))
+                            })
+                            .is_some_and(|account| {
+                                if account["id"] != id || account["workspace_shared"] != true {
+                                    return true;
+                                }
+                                if previous.is_some() {
+                                    return false;
+                                }
+                                !request.classified_sync
+                                    || !subscriptions::matches_snapshot(
+                                        state, &updated, account, &id, &document,
+                                    )
+                            });
+                        let conflict = subscriptions::check_share(
+                            previous,
+                            workspace,
+                            &share.id,
+                            Some(version),
+                        )
+                        .err()
+                        .or_else(|| {
+                            collision.then(|| Failure(409, "workspace_share_collision".into()))
+                        });
+                        if let Some(error) = conflict {
+                            if !request.classified_sync {
+                                return Err(error);
+                            }
+                            counts.conflicts += 1;
+                            continue;
+                        }
                         if subscriptions::subscription(&document)
                             .is_none_or(|local| local.expires_at != auth.expires_at)
                         {
