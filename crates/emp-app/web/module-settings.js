@@ -1,5 +1,6 @@
 function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLanguage, onChange, onCommitted, openPanel}) {
   let rows = null, migrationAllowed = false;
+  let aeroRemovedPairs = [];
   let offers = new Map(), updateCheck, checkedAt = 0;
   let statusRequest = 0, appliedStatus = 0;
   const rowFor = id => rows?.find(row => row.id === id);
@@ -97,13 +98,15 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
     for (const row of repaired) offers.delete(row.id);
     const statusChanged = $('emp_modules') && data.modules.some(row =>
       waitingForMigration(row) !== waitingForMigration(rowFor(row.id)) || missingFiles(row) !== missingFiles(rowFor(row.id)));
+    const noticeChanged = $('emp_modules') && Boolean(data.aero_removed_pairs?.length) !== Boolean(aeroRemovedPairs.length);
     if (rows && data.modules.some(row => row.installed_version && !rowFor(row.id)?.installed_version)) checkedAt = 0;
     rows = data.modules;
+    aeroRemovedPairs = data.aero_removed_pairs ?? [];
     migrationAllowed = data.migration_allowed !== false;
     updateControls();
     onChange(rows);
     renderUpdateHints();
-    if (statusChanged) void open();
+    if (statusChanged || noticeChanged) void open();
   }
 
   function committed(row, action) {
@@ -164,7 +167,12 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
 
   async function open() {
     if (!rows) await refresh();
-    openModal(tr('modules.modules'), `<div class="settings-list" id="emp_modules">${rows.map(row => {
+    const aeroNotice = aeroRemovedPairs.length ? `<section id="aero_removed_pairs" role="status">
+      <p>${esc(tr('modules.aero_removed_pairs'))}</p>
+      <ul>${aeroRemovedPairs.map(name => `<li>${esc(name)}</li>`).join('')}</ul>
+      <button type="button" class="secondary" id="aero_removed_pairs_dismiss">${esc(tr('modules.aero_dismiss_removed_pairs'))}</button>
+    </section>` : '';
+    openModal(tr('modules.modules'), `${aeroNotice}<div class="settings-list" id="emp_modules">${rows.map(row => {
       const installed = Boolean(row.installed_version);
       const waiting = waitingForMigration(row);
       const repair = installed && row.enabled && row.error && !waiting;
@@ -196,6 +204,18 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
         </div></div>`;
     }).join('')}</div>`, '', null, null, {reopen:open});
     const form = $('emp_modules');
+    const dismiss = $('aero_removed_pairs_dismiss');
+    if (dismiss) dismiss.onclick = async () => {
+      dismiss.disabled = true;
+      try {
+        await api('/api/modules/aero-pair-notice', {method:'POST', body:'{}'});
+        await refresh();
+      } catch (error) {
+        if (form.isConnected) notice(error.message, true);
+      } finally {
+        dismiss.disabled = false;
+      }
+    };
     renderUpdateHints();
     void checkHint();
     if (rows.some(row => row.draining)) {

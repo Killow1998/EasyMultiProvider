@@ -127,6 +127,8 @@ registerUiCopy({
   "modules.update_rolled_back": ["本次更新未能启动，已恢复上一个版本。", "The update could not start. The previous version was restored."],
   "modules.uninstall": ["移除", "Remove"],
   "modules.disable_to_remove": ["先停用模组，再移除。", "Disable this module before removing it."],
+  "modules.aero_removed_pairs": ["Aero 已移除以下旧配对，因为两侧使用的是同一个模型路由和推理档位。你仍可在 Aero 中重新添加。", "Aero removed these old pairings because both sides used the same model route and reasoning level. You can add them again in Aero."],
+  "modules.aero_dismiss_removed_pairs": ["关闭提示", "Dismiss"],
   "modules.configure": ["设置{name}", "Configure {name}"],
   "modules.uninstall_keeps_data": ["删除模组程序，保留设置和历史记录。", "Remove the module program and keep its settings and history."],
   "modules.uninstall_team_removes_credentials": ["卸载后会退出团队登录，并删除本机已同步的凭据。", "Uninstalling signs out of the workspace and removes its synced credentials from this device."],

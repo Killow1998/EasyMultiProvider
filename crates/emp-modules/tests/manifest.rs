@@ -80,7 +80,15 @@ fn host_api_requires_the_same_major_and_sufficient_minor() {
         major: 3,
         min_minor: 1,
     };
-    assert!(!requirement.accepts(HOST_API_V3));
+    assert!(!requirement.accepts(HostApi { major: 3, minor: 0 }));
+    assert!(requirement.accepts(HOST_API_V3));
+    assert!(
+        ApiRequirement {
+            major: 3,
+            min_minor: 0
+        }
+        .accepts(HOST_API_V3)
+    );
     assert!(!requirement.accepts(HostApi { major: 4, minor: 1 }));
     assert!(requirement.accepts(HostApi { major: 3, minor: 1 }));
     assert!(requirement.accepts(HostApi { major: 3, minor: 2 }));

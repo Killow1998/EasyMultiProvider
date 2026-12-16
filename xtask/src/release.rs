@@ -734,7 +734,7 @@ mod tests {
         assert_eq!(
             manifest["core_host_apis"],
             serde_json::json!([
-                {"major": 2, "minor": 0}, {"major": 3, "minor": 0}
+                {"major": 2, "minor": 0}, {"major": 3, "minor": 1}
             ])
         );
         let assets = manifest["assets"].as_array().unwrap();

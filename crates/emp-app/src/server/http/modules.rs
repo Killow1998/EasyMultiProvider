@@ -12,6 +12,7 @@ use crate::{
     server::run_blocking,
     services::{
         configuration::{ChangeError, CommittedChange, after_commit, settings},
+        management_events::Change,
         modules::Action,
     },
 };
@@ -86,6 +87,22 @@ pub(in crate::server) fn routes() -> Router<Arc<ServerState>> {
         .route(
             "/api/modules/settings",
             write_route(MethodFilter::POST, save_settings),
+        )
+        .route(
+            "/api/modules/aero-pair-notice",
+            write_route(MethodFilter::POST, |_: Value, state, _| {
+                match state
+                    .backend
+                    .modules
+                    .aero_pair_notice(&state.backend.configuration, true)
+                {
+                    Ok(_) => {
+                        state.backend.management_events.publish(Change::Modules);
+                        JsonReply::ok_json(&json!({"status":"ok"}))
+                    }
+                    Err(_) => EntryError::internal().reply(),
+                }
+            }),
         );
     for module in Module::ALL {
         router = router.route(
@@ -99,6 +116,8 @@ pub(in crate::server) fn routes() -> Router<Arc<ServerState>> {
 fn module_status(state: &ServerState) -> JsonReply {
     JsonReply::ok_json(&json!({
         "modules":state.backend.modules.status(),
+        "aero_removed_pairs":state.backend.modules
+            .aero_pair_notice(&state.backend.configuration, false).unwrap_or_default(),
         "migration_allowed":!crate::modules::legacy_policy(state).migration_restricted(),
     }))
     .with_header("Cache-Control", "no-store")

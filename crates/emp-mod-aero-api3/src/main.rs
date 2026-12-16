@@ -5,8 +5,8 @@ mod runtime;
 
 use emp_modules::{
     handshake::{
-        AERO_ACTIVATE, AERO_DRAIN, AERO_ID, DIAGNOSTICS, INITIALIZE, Initialize, Initialized,
-        LIFECYCLE, STATE_CHECK,
+        AERO_ACTIVATE, AERO_DRAIN, AERO_ID, AERO_LEGACY_PAIRS, AERO_LEGACY_PAIRS_MINOR,
+        AeroActivated, DIAGNOSTICS, INITIALIZE, Initialize, Initialized, LIFECYCLE, STATE_CHECK,
     },
     manifest::{
         ApiRequirement, Contribution, HookPhase, ModuleManifest, PanelRead, READ_PANEL,
@@ -29,7 +29,7 @@ const INVALID_PARAMS: i32 = ErrorCode::InvalidParams as i32;
 const INTERNAL_ERROR: i32 = ErrorCode::InternalError as i32;
 const API: ApiRequirement = ApiRequirement {
     major: 3,
-    min_minor: 0,
+    min_minor: AERO_LEGACY_PAIRS_MINOR,
 };
 
 fn main() -> io::Result<()> {
@@ -44,11 +44,16 @@ fn main() -> io::Result<()> {
     );
     let activating = runtime.clone();
     register(&mut handlers, AERO_ACTIVATE, move |directory, cancelled| {
-        activating.activate(directory, cancelled)
+        activating
+            .activate(directory, cancelled)
+            .map(|()| AeroActivated::MigrateLegacyPairs)
     });
     let draining = runtime.clone();
     register(&mut handlers, AERO_DRAIN, move |timeout_ms: u64, _| {
         Ok(draining.drain(timeout_ms))
+    });
+    register(&mut handlers, AERO_LEGACY_PAIRS, |profiles, _| {
+        Ok(profiles::legacy_pairs(profiles))
     });
     register(
         &mut handlers,

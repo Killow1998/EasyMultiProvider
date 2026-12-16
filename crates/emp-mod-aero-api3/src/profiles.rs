@@ -1,6 +1,7 @@
 use crate::{INTERNAL_ERROR, rpc_error};
 use emp_domain::model_values::is_concrete_reasoning_effort;
 use emp_modules::{
+    handshake::LegacyAeroPair,
     manifest::{
         catalog::ManagedRoute,
         settings::{NormalizeSettings, NormalizedSettings},
@@ -58,6 +59,14 @@ impl Profile {
     fn routes(&self) -> impl Iterator<Item = String> + '_ {
         std::iter::once(format!("aero/{}", self.name)).chain(self.route_names.iter().cloned())
     }
+}
+
+pub(crate) fn legacy_pairs(profiles: Vec<Profile>) -> Vec<LegacyAeroPair> {
+    profiles
+        .into_iter()
+        .filter(Profile::direct)
+        .map(|Profile { id, name, .. }| LegacyAeroPair { id, name })
+        .collect()
 }
 
 fn encoded(route: &str) -> String {
