@@ -29,7 +29,7 @@ cargo xtask module-e2e --aero-only
 
 ## 团队空间
 
-团队空间的 API2 和 API3 桌面客户端共用 API2 模组提供的 VPS 服务。VPS 只需要团队模组和提供 HTTPS 的反向代理。成员用量排行需要桌面团队模组（API2 `0.10.13-beta` 或 API3 `0.11.1`）及 VPS 团队服务（`0.10.13-beta`）一起更新。旧 VPS 仍可查看原来的 30 个 PST 自然日，不能提供滚动 24 小时。
+团队空间的 API2 和 API3 桌面客户端共用 API2 模组提供的 VPS 服务。VPS 只需要团队模组和提供 HTTPS 的反向代理。成员用量排行需要桌面团队模组（API2 `0.10.13-beta` 或 API3 `0.11.1`）及 VPS 团队服务（`0.10.13-beta`）一起更新。旧 VPS 仍可查看原来的 30 个 PST 自然日，不能提供滚动 24 小时。VPS 请下载[独立团队服务端](https://github.com/Killow1998/EasyMultiProvider/releases/tag/emp-mod-team-api2-v0.10.13-beta)，Core 发布页中的同名文件是为旧版保留的兼容包。
 
 首次启动时通过 VPS 的服务环境配置以下变量。生产环境可用权限为 `0600` 的 systemd 环境文件保存。
 

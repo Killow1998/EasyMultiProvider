@@ -5,7 +5,7 @@ on:
     inputs:
       release_tag:
         description: >-
-          Optional Core or API3 module release tag (for example v0.15.9
+          Optional Core, Team server or API3 module release tag (for example v0.15.9
           or emp-mod-team-api3-v0.11.0)
         required: false
         default: ""
@@ -14,6 +14,7 @@ on:
     tags:
       - "v*"
       - "emp-mod-*-api3-v*"
+      - "emp-mod-team-api2-v*"
 
 permissions:
   contents: read
@@ -90,7 +91,12 @@ jobs:
         if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
         run: cargo +1.93.1 xtask package
 
+      - name: Build and probe the standalone Team server
+        if: startsWith(env.RELEASE_TAG, 'emp-mod-team-api2-v')
+        run: cargo +1.93.1 xtask package-module team --output artifacts
+
       - name: Build and probe API3 modules
+        if: "!startsWith(env.RELEASE_TAG, 'emp-mod-team-api2-v')"
         shell: bash
         run: |
           modules=(decision gateway aggregate team aero)
