@@ -422,8 +422,8 @@ fn packaged_settings_and_catalog_agree_with_api2() {
     );
     let classic_source = classic.text();
     for text in [
-        include_str!("../../../../../modules/aero/web/aero-settings.js"),
-        include_str!("../../../../../modules/aero/web/copy-aero.js"),
+        include_str!("../../fixtures/aero/api2/aero-settings.js"),
+        include_str!("../../fixtures/aero/api2/copy-aero.js"),
         "window.createAeroSettings=createAeroSettings;",
     ] {
         assert!(
@@ -439,7 +439,7 @@ fn packaged_settings_and_catalog_agree_with_api2() {
             .unwrap(),
     )
     .unwrap();
-    let (before, after) = include_str!("../../../../../modules/aero/web/aero.css")
+    let (before, after) = include_str!("../../fixtures/aero/api2/aero.css")
         .split_once("/assets/aero.svg")
         .unwrap();
     assert!(stylesheet.starts_with(&format!("{before}data:image/svg+xml,%3Csvg")));
@@ -469,7 +469,7 @@ fn packaged_settings_and_catalog_agree_with_api2() {
     let source = if supports_direct(version) {
         include_str!("../../../../emp-mod-aero-api3/web/panel.js")
     } else {
-        include_str!("../../../../../modules/aero/web-api3/panel.js")
+        include_str!("../../fixtures/aero/api3/panel.js")
     };
     assert_eq!(esm.text(), source.replace("\r\n", "\n"));
     let foreign = crate::support::http::http(

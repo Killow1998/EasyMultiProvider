@@ -1,11 +1,10 @@
 use super::*;
 use emp_test_support::{fixture_dir, test_timeout};
 use serde_json::{Value, json, value::RawValue};
-use std::{future::Future, process::Command, task::Context, time::Duration};
+use std::{future::Future, task::Context, time::Duration};
 
 #[test]
 fn python_keys_use_default_separators_and_caller_scope() {
-    // python3 -I -c 'import hashlib,json; a=[["session","aero/model"],["会话","aero/方案"],[" \tlegacy\n","aero/ plan "],["caller","session","aero/model"]]; print(*(hashlib.sha256(json.dumps(v,sort_keys=True,ensure_ascii=False).encode()).hexdigest() for v in a)); print(hashlib.sha256(json.dumps(a[0],separators=(",",":")).encode()).hexdigest())'
     for (caller, session, model, expected) in [
         (
             "local",
@@ -42,7 +41,6 @@ fn python_keys_use_default_separators_and_caller_scope() {
 
 #[test]
 fn python_json_sorts_nested_keys_and_formats_unicode_controls_and_numbers() {
-    // python3 -I -c 'import hashlib,json,sys; s=json.dumps(json.loads(sys.argv[1]),sort_keys=True,ensure_ascii=False); print(repr(s)); print(hashlib.sha256(s.encode()).hexdigest())' '<input below>'
     for (input, expected) in [
         (
             r#"{"中":{"z":1,"a":"\u2028\u2029\u007f\b\f\n\r\t\u0000\u000b\\\"/😀"},"a":[null,true,false]}"#,
@@ -67,9 +65,10 @@ fn python_json_sorts_nested_keys_and_formats_unicode_controls_and_numbers() {
 async fn legacy_python_state_survives_rust_writeback() {
     let root = fixture_dir().unwrap();
     let path = root.path().join(DATABASE);
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../modules/aero/fixtures/legacy-compacted-session.json");
-    let data: Value = serde_json::from_slice(&fs::read(&fixture).unwrap()).unwrap();
+    let data: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/legacy-compacted-session.json"
+    ))
+    .unwrap();
     let key = session_key(
         "local",
         data["session"].as_str().unwrap(),
@@ -77,46 +76,25 @@ async fn legacy_python_state_survives_rust_writeback() {
     );
     assert_eq!(key, data["key"]);
 
-    let script = r#"
-import json, sqlite3, sys
-with open(sys.argv[1], encoding="utf-8") as source:
-    fixture = json.load(source)
-conn = sqlite3.connect(sys.argv[2])
-if sys.argv[3] == "seed":
-    conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, state TEXT NOT NULL)")
-    conn.execute("INSERT INTO sessions VALUES (?, ?)", (fixture["key"], json.dumps(fixture["state"], ensure_ascii=False)))
-    conn.commit()
-else:
-    key, state = conn.execute("SELECT id, state FROM sessions").fetchone()
-    assert key == fixture["key"]
-    assert json.loads(state) == fixture["state"]
-    assert state == json.dumps(fixture["state"], ensure_ascii=False) + "\n"
-conn.close()
-"#;
-    let python = |mode| {
-        Command::new("python3")
-            .args(["-I", "-c", script])
-            .arg(&fixture)
-            .arg(&path)
-            .arg(mode)
-            .output()
-    };
-    match python("seed") {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            eprintln!("skipping Python SQLite round trip: python3 not found");
-            return;
-        }
-        result => {
-            let output = result.unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
+    let legacy_state = data["state"].to_string();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, state TEXT NOT NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO sessions VALUES (?1, ?2)",
+        [&key, &legacy_state],
+    )
+    .unwrap();
+    drop(conn);
+
     let store = Store::check(root.path()).unwrap();
-    let session = store.session(key, &CancellationToken::new()).await.unwrap();
+    let session = store
+        .session(key.clone(), &CancellationToken::new())
+        .await
+        .unwrap();
     let state = session.load().await.unwrap().unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&state).unwrap(),
@@ -124,12 +102,14 @@ conn.close()
     );
     session.commit(format!("{state}\n"), ()).await.unwrap();
     drop(store);
-    let output = python("read").unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let conn = Connection::open(&path).unwrap();
+    let (stored_key, stored_state): (String, String) = conn
+        .query_row("SELECT id, state FROM sessions", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(stored_key, key);
+    assert_eq!(stored_state, format!("{legacy_state}\n"));
 }
 
 #[test]

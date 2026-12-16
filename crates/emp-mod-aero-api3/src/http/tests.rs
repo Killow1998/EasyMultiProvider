@@ -5,7 +5,7 @@ use axum::{
 };
 use emp_test_support::fixture_dir;
 use rusqlite::Connection;
-use std::{collections::VecDeque, io, path::PathBuf, process::Command, sync::Mutex};
+use std::{collections::VecDeque, path::PathBuf, sync::Mutex};
 use tokio::sync::mpsc;
 use tower::ServiceExt;
 
@@ -396,8 +396,8 @@ async fn executor_failure_does_not_commit_or_fall_back_to_planner() {
 }
 
 #[tokio::test]
-async fn python_reads_a_legacy_session_after_rust_continues_it() {
-    let fixture = include_str!("../../../../modules/aero/fixtures/legacy-compacted-session.json");
+async fn continuing_a_legacy_session_preserves_persisted_history_and_checkpoints() {
+    let fixture = include_str!("../../tests/fixtures/legacy-compacted-session.json");
     let fixture: Value = serde_json::from_str(fixture).unwrap();
     let mut core = FakeCore::start([
         reply(json!([text("executor report")])),
@@ -421,34 +421,29 @@ async fn python_reads_a_legacy_session_after_rust_continues_it() {
     assert_eq!(executor["model"], "executor-fixture");
     assert!(executor.get("reasoning").is_none());
     assert_eq!(executor["input"][0], fixture["state"]["history"][0]);
-    let script = r#"
-import json, sqlite3, sys
-key, before, response = (json.loads(arg) for arg in sys.argv[2:])
-with sqlite3.connect(sys.argv[1]) as db:
-    [(actual, encoded)] = db.execute("SELECT id, state FROM sessions")
-state = json.loads(encoded)
-assert actual == key and state["response"] == response
-assert state["role"] == "planner" and state["finished"] is True
-assert state["executor_calls"] == 2 and state["review_due"] == "" and state["pending"] == {}
-assert state["history"][:1] == before["history"] and state["public"][:1] == before["public"]
-assert isinstance(state["request"], str)
-for name in ("users", "plan", "compact_request", "compact_response"):
-    assert state[name] == before[name], name
-"#;
-    let result = Command::new("python3")
-        .args(["-I", "-c", script])
-        .arg(core.database())
-        .args([fixture["key"].to_string(), state, response.to_string()])
-        .output();
-    match result {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            eprintln!("skipping Python state read: python3 not found")
-        }
-        result => {
-            let output = result.unwrap();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success(), "{stderr}");
-        }
+    let db = Connection::open(core.database()).unwrap();
+    let mut statement = db.prepare("SELECT id, state FROM sessions").unwrap();
+    let mut rows = statement.query([]).unwrap();
+    let row = rows.next().unwrap().unwrap();
+    assert_eq!(row.get::<_, String>(0).unwrap(), key);
+    let stored: Value = serde_json::from_str(&row.get::<_, String>(1).unwrap()).unwrap();
+    assert!(rows.next().unwrap().is_none());
+    assert_eq!(stored["response"], response);
+    assert_eq!(stored["role"], "planner");
+    assert_eq!(stored["finished"], true);
+    assert_eq!(stored["executor_calls"], 2);
+    assert_eq!(stored["review_due"], "");
+    assert_eq!(stored["pending"], json!({}));
+    assert!(stored["request"].is_string());
+    let before = &fixture["state"];
+    for field in ["history", "public"] {
+        assert_eq!(
+            &stored[field].as_array().unwrap()[..1],
+            before[field].as_array().unwrap()
+        );
+    }
+    for field in ["users", "plan", "compact_request", "compact_response"] {
+        assert_eq!(stored[field], before[field], "{field}");
     }
 }
 

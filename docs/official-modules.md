@@ -10,19 +10,22 @@ EMP 从官方 GitHub Release 读取对应平台的包。独立模组发布标签
 
 ## Aero 上令下效
 
-Aero `0.10.0-beta` 独立安装。启用后，首页服务工具栏显示「上令下效」。选定规划和执行所用模型，Codex 选择器会显示对应的 `aero/配对名称`。Core 管理权限、实际调用和用量。Aero 保留配对与会话侧车库，由 Codex 处理工具与用户批准。
+Aero 换成了新的内置实现，仍可在模组页单独安装。启用后，首页服务工具栏显示「上令下效」。选定规划和执行所用模型，Codex 选择器会显示对应的 `aero/配对名称`。Core 管理权限、实际调用和用量。Aero 保留配对与会话侧车库，由 Codex 处理工具与用户批准。
 
 Codex 优先通过 WebSocket 调用 Aero，HTTP + SSE 也可使用。Core 将 Worker 的流式事件转发给客户端。Aero 用同一调用方、会话和配对最后已完成的响应接收增量输入。请求取消时丢弃本轮未完成的状态；失效的响应 ID 可用完整输入重新续聊。
 
 从 Aero 实验版切换时，把原配置中的 `aero_profiles` 和配置目录下的 `aero/sessions.sqlite3` 一起保留。沿用原配对名称和 Codex 会话，便于匹配已经保存的编排状态。
 
-Aero 采用平台独立的单文件资产。开发时在安装了 PyInstaller 的 Python 环境中运行：
+开发和发布使用 Cargo 构建各平台的单文件资产，版本来自
+[`emp-mod-aero-api3/Cargo.toml`](../crates/emp-mod-aero-api3/Cargo.toml)。
 
 ```sh
-EMP_AERO_PYTHON=/path/to/python cargo xtask package-module aero --output /tmp/emp-aero
-python3 -B modules/aero/verify_worker.py --binary /tmp/emp-aero/EMP-mod-aero-linux-x86_64
-python3 -B modules/aero/verify_core.py --core target/debug/EMP --module /tmp/emp-aero/EMP-mod-aero-linux-x86_64
+cargo xtask package-module aero --host-api 3 --output /tmp/emp-aero
+cargo xtask module-e2e --aero-only
 ```
+
+打包产生二进制、SHA256 和探针报告；发布以探针报告汇总兼容清单。测试使用冻结的
+旧发布制品验证续接，不从旧源码重新打包。
 
 ## 团队空间
 
@@ -166,5 +169,5 @@ Core 同标签发行包的四个 API2 资产使用 [`packaging/api2-freeze.json`
 ### Aero 上令下效
 
 - Core 用 `/v1/models` 发布配对，通过 `POST /v1/responses`、`POST /v1/responses/compact` 和 `GET /v1/responses` 的 WebSocket 处理请求，继承代理鉴权。私有 HTTP 转发使用 Core 生成的 Bearer 密钥，回调使用绑定当前调用的委托凭据。参见 [HTTP 转发](../crates/emp-app/src/modules/legacy_v2/aero/http.rs#L167)、[WebSocket 转发](../crates/emp-app/src/modules/legacy_v2/aero/websocket.rs)和[回调鉴权](../crates/emp-app/src/server/http/proxy.rs#L33)。
-- Core 解释 `aero_profiles` 的配对名称、别名和规划／执行模型。模组在配置目录的 `aero/sessions.sqlite3` 保存会话。参见 [配对校验](../crates/emp-app/src/modules/legacy_v2/aero/catalog.rs#L109)、[启动参数](../crates/emp-app/src/modules/legacy_v2/aero/mod.rs#L230)和[会话库](../modules/aero/gateway.py#L184)。
+- Core 解释 `aero_profiles` 的配对名称、别名和规划／执行模型。模组在配置目录的 `aero/sessions.sqlite3` 保存会话。参见 [配对校验](../crates/emp-app/src/modules/legacy_v2/aero/catalog.rs#L109)、[启动参数](../crates/emp-app/src/modules/legacy_v2/aero/mod.rs#L230)和[会话库](../crates/emp-mod-aero-api3/src/store.rs)。
 - 单独安装启用后启动 worker，首个配对请求启动私有端点。停用移出配对目录并排空在途请求，繁忙时更新或卸载会返回 `module_busy`。更新和卸载保留配对配置与会话库。参见 [目录过滤](../crates/emp-app/src/services/catalog.rs#L68)、[端点启动](../crates/emp-app/src/modules/legacy_v2/aero/mod.rs#L187)和[排空与切换](../crates/emp-app/src/services/modules.rs#L431)。

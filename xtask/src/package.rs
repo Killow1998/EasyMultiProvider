@@ -8,8 +8,8 @@ use emp_modules::{
 use emp_modules::{
     handshake::{Capabilities, INITIALIZE, Initialize, Initialized},
     manifest::{
-        ApiRequirement, Contribution, HOST_API_V3, HookPhase, ModuleManifest, PanelRead,
-        READ_PANEL, SettingsSection,
+        Contribution, HOST_API_V3, HookPhase, ModuleManifest, PanelRead, READ_PANEL,
+        SettingsSection,
         panel::{Panel, PanelFormat, PanelKind, PanelRequest, PanelUses, ToolbarSlot},
     },
     peer::{Handlers, Peer, Side},
@@ -238,8 +238,8 @@ pub fn run_module(args: &[String]) -> Result {
         .find(|module| module.id() == id)
         .ok_or_else(usage)?;
     let root = project_root();
-    let asset = if module == Module::Aero {
-        build_aero(&output, api3)?
+    let asset = if !api3 && module == Module::Aero {
+        crate::release::AERO_API2.resolve(&output, None)?
     } else {
         fs::create_dir_all(&output)
             .map_err(|error| format!("create {}: {error}", output.display()))?;
@@ -250,101 +250,40 @@ pub fn run_module(args: &[String]) -> Result {
         };
         build_modules(&root, &output, &[module], build)?.remove(0)
     };
-    if api3 {
+    if api3 || module == Module::Aero {
         let asset = crate::physical(&asset)?;
+        let version = if api3 {
+            crate::release::api3_version(&root, module)?
+        } else {
+            crate::release::AERO_API2.version.into()
+        };
         println!(
             "{}",
             serde_json::json!({
                 "asset": asset,
                 "checksum": asset.with_added_extension("sha256"),
-                "version": crate::release::api3_version(&root, module)?,
+                "version": version,
             }),
         );
-    } else if module != Module::Aero {
+    } else {
         let checksum = write_checksum(&asset)?;
         println!("{}\n{}", asset.display(), checksum.display());
     }
     Ok(())
 }
 
-pub(crate) fn build_aero(output: &Path, api3: bool) -> Result<PathBuf> {
-    if !api3 {
-        return build_aero_binary(output, false);
-    }
-    package_api3(
-        output,
-        Module::Aero,
-        |stage| build_aero_binary(stage, true),
-        |binary| probe_aero_api3(Command::new(crate::physical(binary)?), binary),
-    )
-}
-
-fn build_aero_binary(output: &Path, api3: bool) -> Result<PathBuf> {
-    let python = std::env::var_os("EMP_AERO_PYTHON")
-        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
-    let root = project_root();
-    let aero = root.join("modules/aero");
-    let mut build = Command::new(&python);
-    build.arg("-B").arg(aero.join("build.py")).arg("--output");
-    if api3 {
-        run_command(
-            Command::new(&python)
-                .arg("-B")
-                .arg(root.join("xtask/aero/peer_fixture.py"))
-                .env("PYTHONPATH", &aero)
-                .env_remove("PYTHONOPTIMIZE"),
-        )?;
-        run_command(
-            build
-                .arg(output)
-                .args(["--host-api", "3"])
-                .stdout(Stdio::from(io::stderr())),
-        )?;
-        return Ok(output.join(Module::Aero.asset()));
-    }
-    let staging = crate::temporary_directory("emp-aero-api2-package-")?;
-    let built = build
-        .arg(staging.path())
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|error| format!("could not run {python:?}: {error}"))?;
-    if !built.status.success() {
-        return Err(format!("{python:?} failed with {}", built.status));
-    }
-    let mut report: serde_json::Value = serde_json::from_slice(&built.stdout)
-        .map_err(|error| format!("Aero build report: {error}"))?;
-    let candidate = PathBuf::from(
-        report["asset"]
-            .as_str()
-            .ok_or("Aero build report has no asset path")?,
-    );
-    let asset = output.join(
-        candidate
-            .file_name()
-            .ok_or("Aero build report asset has no file name")?,
-    );
-    run_command(
-        Command::new(&python)
-            .arg("-B")
-            .arg(aero.join("verify_worker.py"))
-            .arg("--binary")
-            .arg(&candidate)
-            .env_remove("PYTHONOPTIMIZE")
-            .stdout(Stdio::from(io::stderr())),
-    )?;
-    fs::create_dir_all(output).map_err(|error| format!("{}: {error}", output.display()))?;
-    copy(&candidate, &asset)?;
-    let checksum = asset.with_added_extension("sha256");
-    copy(&candidate.with_added_extension("sha256"), &checksum)?;
-    report["asset"] = serde_json::json!(crate::physical(&asset)?);
-    report["checksum"] = serde_json::json!(crate::physical(&checksum)?);
-    println!("{report}");
-    Ok(asset)
+pub(crate) fn build_aero_api3(output: &Path) -> Result<PathBuf> {
+    Ok(build_modules(&project_root(), output, &[Module::Aero], ModuleBuild::Api3)?.remove(0))
 }
 
 type PackageProbe = (ModuleManifest, Capabilities);
 
-fn probe_aero_api3(command: Command, executable: &Path) -> Result<PackageProbe> {
+fn probe_aero_api3(
+    command: Command,
+    executable: &Path,
+    version: &str,
+    source: Vec<u8>,
+) -> Result<PackageProbe> {
     probe_api3(command, executable, true, |manifest| {
         let entry = "panel.js";
         let expected = [
@@ -380,14 +319,9 @@ fn probe_aero_api3(command: Command, executable: &Path) -> Result<PackageProbe> 
                 ],
             }),
         ];
-        let version = crate::release::api3_version(&project_root(), Module::Aero)?;
         if manifest.id != Module::Aero.id()
             || manifest.module_version != version
-            || manifest.host_api
-                != (ApiRequirement {
-                    major: 3,
-                    min_minor: 0,
-                })
+            || manifest.host_api != crate::release::AERO_HOST_API
             || manifest.contributions.len() != expected.len()
             || !expected
                 .iter()
@@ -396,12 +330,7 @@ fn probe_aero_api3(command: Command, executable: &Path) -> Result<PackageProbe> 
         {
             return Err("invalid Aero API3 package manifest".into());
         }
-        Ok(Some((
-            entry.into(),
-            include_str!("../../modules/aero/web-api3/panel.js")
-                .replace("\r\n", "\n")
-                .into_bytes(),
-        )))
+        Ok(Some((entry.into(), source)))
     })
 }
 
@@ -459,6 +388,11 @@ fn probe_rust_api3(
     command: Command,
     binary: &Path,
 ) -> Result<PackageProbe> {
+    if module == Module::Aero {
+        let source =
+            fs::read(crate_root.join("web/panel.js")).map_err(|error| error.to_string())?;
+        return probe_aero_api3(command, binary, version, source);
+    }
     if module == Module::Team {
         return probe_api3(command, binary, true, |manifest| {
             if manifest.id != module.id()
@@ -547,10 +481,7 @@ impl Drop for ProbeProcess<'_> {
     }
 }
 
-pub(crate) fn probe_aero_version(binary: &Path, api3: bool) -> Result<String> {
-    if !api3 {
-        return probe_api2(binary, Module::Aero).map(|(_, version)| version);
-    }
+pub(crate) fn probe_aero_api3_version(binary: &Path) -> Result<String> {
     let (manifest, _) = probe_api3(Command::new(binary), binary, true, |manifest| {
         if manifest.id != Module::Aero.id() || manifest.validate(HOST_API_V3).is_err() {
             return Err("expected Aero API3 manifest".into());
@@ -1551,7 +1482,7 @@ fn write_checksum(path: &Path) -> Result<PathBuf> {
     write_checksum_with_digest(path, &crate::sha256_file(path)?)
 }
 
-fn write_checksum_with_digest(path: &Path, digest: &str) -> Result<PathBuf> {
+pub(crate) fn write_checksum_with_digest(path: &Path, digest: &str) -> Result<PathBuf> {
     let name = path
         .file_name()
         .ok_or("artifact has no file name")?
@@ -1613,6 +1544,7 @@ fn publish_api3(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emp_modules::manifest::ApiRequirement;
 
     #[cfg(unix)]
     fn decision_probe_fixture() -> (tempfile::TempDir, emp_modules::manifest::ModuleManifest) {
@@ -1769,9 +1701,10 @@ mod tests {
     #[test]
     fn aero_packaging_requires_both_contracts_at_version_one() {
         let version = crate::release::api3_version(&project_root(), Module::Aero).unwrap();
+        let root = project_root().join("crates/emp-mod-aero-api3");
         let mut manifest = serde_json::json!({
             "id":"aero", "module_version":version,
-            "host_api":{"major":3,"min_minor":0},
+            "host_api":{"major":3,"min_minor":1},
             "contributions":[
                 {"type":"inference_backend","id":"aero","responses":"/v1/responses","compact":"/v1/responses/compact"},
                 {"type":"claude_cli_callbacks"},
@@ -1783,13 +1716,19 @@ mod tests {
                     "requests":[{"kind":"settings.read"},{"kind":"settings.write"},{"kind":"notification.show"}]}
             ]
         });
-        let panel = include_str!("../../modules/aero/web-api3/panel.js").replace("\r\n", "\n");
+        let panel = fs::read_to_string(root.join("web/panel.js")).unwrap();
         let run = |manifest: &serde_json::Value| {
             let worker = package_probe_worker(
                 &serde_json::json!({"manifest": manifest, "data_port": null}),
                 &panel,
             );
-            probe_aero_api3(worker, Path::new("Aero package fixture"))
+            probe_rust_api3(
+                Module::Aero,
+                &root,
+                &version,
+                worker,
+                Path::new("Aero package fixture"),
+            )
         };
         let capabilities = serde_json::json!({
             "aero_catalog":1, "aero_history":1, "lifecycle":1, "diagnostics":1
@@ -1813,6 +1752,12 @@ mod tests {
         manifest["capabilities"] = capabilities.clone();
         let (_, probed) = run(&manifest).unwrap();
         assert_eq!(serde_json::to_value(probed).unwrap(), capabilities);
+        manifest["host_api"]["min_minor"] = 0.into();
+        let error = run(&manifest).unwrap_err();
+        assert!(
+            error.contains("invalid Aero API3 package manifest"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1976,7 +1921,7 @@ mod tests {
 
         fn fixture_command(mode: &str) -> Command {
             let mut command = Command::new("/bin/sh");
-            let redirect = if matches!(mode, "descendant" | "interrupt-child") {
+            let redirect = if mode == "descendant" {
                 "exec 0<&2 3>&1 1>/dev/null; exec \"$@\""
             } else {
                 "exec 3>&1 1>/dev/null; exec \"$@\""

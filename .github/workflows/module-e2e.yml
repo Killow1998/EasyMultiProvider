@@ -14,7 +14,6 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
-      - ".github/actions/aero-packager/**"
       - ".github/workflows/module-e2e.yml"
 
 permissions:
@@ -26,7 +25,7 @@ concurrency:
 
 jobs:
   modules:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: 1
@@ -41,11 +40,18 @@ jobs:
         with:
           shared-key: module-e2e-1.93.1
           cache-bin: false
-      - uses: ./.github/actions/aero-packager
       - name: Use a real temporary directory
         shell: bash
         run: |
           path="$(cd "$RUNNER_TEMP" && pwd -P)/emp-modules"
           mkdir -p "$path"
           printf 'TMPDIR=%s\nTMP=%s\nTEMP=%s\n' "$path" "$path" "$path" >> "$GITHUB_ENV"
-      - run: cargo xtask module-e2e
+      - name: Test against the frozen Aero baseline
+        shell: bash
+        run: |
+          asset="$RUNNER_TEMP/EMP-mod-aero-api3-linux-x86_64"
+          curl --fail --location --output "$asset" \
+            "https://github.com/Killow1998/EasyMultiProvider/releases/download/emp-mod-aero-api3-v0.10.23-beta/${asset##*/}"
+          printf '%s  %s\n' 0cf091241aced527f7ed4709bd463d02be089e7579b903b5429b8b5f6771e136 "$asset" | sha256sum --check
+          chmod +x "$asset"
+          cargo xtask module-e2e --aero-api3-baseline "$asset"
