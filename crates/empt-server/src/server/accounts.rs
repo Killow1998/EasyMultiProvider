@@ -1,7 +1,7 @@
 use super::*;
 
 const LOGIN_WINDOW: i64 = 300;
-const SESSION_TTL: i64 = 7 * 86400;
+pub(super) const SESSION_TTL: i64 = 30 * 86400;
 const REJECTION_TTL: i64 = 86400;
 
 #[derive(Deserialize)]

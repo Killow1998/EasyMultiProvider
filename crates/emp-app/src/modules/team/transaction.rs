@@ -190,6 +190,7 @@ impl Profile {
             ));
         }
         next.sign_in_required = old.sign_in_required;
+        next.deferred_native.clone_from(&old.deferred_native);
         next.sequence = old.sequence;
         next.invalidated_revision
             .clone_from(&old.invalidated_revision);
@@ -243,9 +244,7 @@ impl Profile {
             store.device = device.into();
         }
         let receipt = joined_status(&session.base, session.identity.clone());
-        store.recovery_required = false;
-        store.sign_in_required = false;
-        store.session = Some(session);
+        store.start_login(session);
         store.sequence += 1;
         store.invalidated_revision = None;
         self.commit_session(state, store)?;
@@ -277,11 +276,12 @@ impl Profile {
         if logout {
             store.check_revision(&request.expected_revision)?;
             self.purge_local(&state.backend.configuration, None)?;
-        } else if store.session.take().is_some() {
-            store.sign_in_required = true;
+        } else if store.session.is_some() {
+            store.expire_login(state);
             store.sequence += 1;
             store.invalidated_revision = Some(request.expected_revision);
             self.commit_session(state, store)?;
+            self.notify_expiry(state);
         } else {
             return Ok(Value::Null);
         }

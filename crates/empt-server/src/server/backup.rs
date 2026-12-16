@@ -64,10 +64,10 @@ pub(super) fn restore(state: &Path, path: &Path, password: &str) -> Result<()> {
     let mut buffer = Vec::new();
     fs::File::open(path)
         .map_err(io_error)?
-        .take(emp_modules::team::MAX_BACKUP_WIRE_BYTES as u64 + 1)
+        .take(emp_modules::team_host::MAX_BACKUP_WIRE_BYTES as u64 + 1)
         .read_to_end(&mut buffer)
         .map_err(io_error)?;
-    if buffer.len() > emp_modules::team::MAX_BACKUP_WIRE_BYTES {
+    if buffer.len() > emp_modules::team_host::MAX_BACKUP_WIRE_BYTES {
         return Err(Failure(413, "workspace_backup_too_large"));
     }
     let backup: Backup = parse(&buffer)?;

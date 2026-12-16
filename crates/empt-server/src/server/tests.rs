@@ -26,6 +26,7 @@ fn post(
         &format!("/workspace/v1/{action}"),
         token,
         &serde_json::to_vec(&body).unwrap(),
+        false,
     )
 }
 
@@ -45,6 +46,102 @@ fn enrollment_code(workspace: &mut Workspace, token: &str) -> Value {
 fn assert_failure(result: Result<Value>, status: u16, code: &str) {
     let Failure(actual_status, actual_code) = result.unwrap_err();
     assert_eq!((actual_status, actual_code), (status, code));
+}
+
+#[test]
+fn only_active_devices_extend_an_unexpired_team_login() {
+    let mut space = workspace();
+    accounts::create(&space.db, "admin", PASSWORD, Role::TeamAdmin, true, true).unwrap();
+    let login = sign_in(&mut space, "admin", PASSWORD).unwrap();
+    let token = login["token"].as_str();
+    let other = post(
+        &mut space,
+        "login",
+        None,
+        json!({
+            "name":"admin","password":PASSWORD,"device":"a".repeat(32)
+        }),
+    )
+    .unwrap();
+    let expiry = |space: &Workspace, device: &str| {
+        space
+            .db
+            .query_row(
+                "SELECT expires FROM sessions WHERE device=?",
+                [device],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let at = now();
+    assert!(expiry(&space, DEVICE) >= at + accounts::SESSION_TTL - 60);
+    space.db.pragma_update(None, "user_version", 0).unwrap();
+    space
+        .db
+        .execute("UPDATE sessions SET expires=?", [at])
+        .unwrap();
+    space
+        .db
+        .execute(
+            "UPDATE sessions SET expires=? WHERE device=?",
+            params![at + 7 * 86400, DEVICE],
+        )
+        .unwrap();
+    initialize_schema(&space.db).unwrap();
+    initialize_schema(&space.db).unwrap();
+    assert_eq!(expiry(&space, DEVICE), at + 30 * 86400);
+    assert_eq!(expiry(&space, &"a".repeat(32)), at);
+    let near_expiry = at + 86400;
+    space
+        .db
+        .execute("UPDATE sessions SET expires=?", [near_expiry])
+        .unwrap();
+    for op in [
+        "status",
+        "members",
+        "heartbeat",
+        "budget-status",
+        "overview",
+        "usage",
+    ] {
+        space
+            .request(
+                &Method::Get,
+                &format!("/workspace/v1/{op}"),
+                token,
+                b"",
+                false,
+            )
+            .unwrap();
+    }
+    assert_eq!(expiry(&space, DEVICE), near_expiry);
+    space
+        .request(
+            &Method::Get,
+            "/workspace/v1/budget-status",
+            token,
+            b"",
+            true,
+        )
+        .unwrap();
+    assert!(expiry(&space, DEVICE) >= at + 30 * 86400);
+    assert_eq!(expiry(&space, &"a".repeat(32)), near_expiry);
+    space
+        .db
+        .execute("UPDATE sessions SET expires=?", [at])
+        .unwrap();
+    assert_failure(
+        space.request(
+            &Method::Get,
+            "/workspace/v1/status",
+            other["token"].as_str(),
+            b"",
+            true,
+        ),
+        401,
+        "workspace_authentication_required",
+    );
+    assert_eq!(expiry(&space, &"a".repeat(32)), at);
 }
 
 #[test]
@@ -89,7 +186,7 @@ fn removal_archives_members_and_releases_the_login_for_a_new_application() {
         json!({"ok":true})
     );
     assert_failure(
-        workspace.request(&Method::Get, "/workspace/v1/status", token, b""),
+        workspace.request(&Method::Get, "/workspace/v1/status", token, b"", false),
         401,
         "workspace_authentication_required",
     );
@@ -116,7 +213,7 @@ fn removal_archives_members_and_releases_the_login_for_a_new_application() {
     )
     .unwrap();
     let roster = workspace
-        .request(&Method::Get, "/workspace/v1/members", admin, b"")
+        .request(&Method::Get, "/workspace/v1/members", admin, b"", false)
         .unwrap();
     let pending = roster["members"]
         .as_array()
@@ -222,7 +319,13 @@ fn refreshing_a_subscription_carries_only_current_approval_for_the_same_account(
     };
     let sync = |workspace: &mut Workspace| {
         workspace
-            .request(&Method::Get, "/workspace/v1/shares", Some(reader), b"")
+            .request(
+                &Method::Get,
+                "/workspace/v1/shares",
+                Some(reader),
+                b"",
+                false,
+            )
             .unwrap()["shares"]
             .as_array()
             .unwrap()
@@ -367,12 +470,12 @@ fn removing_a_shared_subscription_discards_credentials_and_accepts_late_usage() 
         )
         .unwrap();
     let status = workspace
-        .request(&Method::Get, "/workspace/v1/status", reader, b"")
+        .request(&Method::Get, "/workspace/v1/status", reader, b"", false)
         .unwrap();
     assert_eq!(status["native_usage"][0]["share"], id);
     assert!(
         workspace
-            .request(&Method::Get, "/workspace/v1/shares", reader, b"")
+            .request(&Method::Get, "/workspace/v1/shares", reader, b"", false)
             .unwrap()["shares"]
             .as_array()
             .unwrap()
@@ -419,6 +522,7 @@ fn removing_a_shared_subscription_discards_credentials_and_accepts_late_usage() 
                 &format!("/workspace/v1/{endpoint}"),
                 token,
                 b"",
+                false,
             )
             .unwrap();
         assert_eq!(result[field], json!([]), "{result}");
@@ -480,7 +584,13 @@ fn rejecting_enrollment_releases_name_and_preserves_audit() {
         "workspace_join_pending",
     );
     let roster = workspace
-        .request(&Method::Get, "/workspace/v1/members", Some(token), b"")
+        .request(
+            &Method::Get,
+            "/workspace/v1/members",
+            Some(token),
+            b"",
+            false,
+        )
         .unwrap();
     let applicant = roster["members"]
         .as_array()
@@ -520,7 +630,13 @@ fn rejecting_enrollment_releases_name_and_preserves_audit() {
         );
     }
     let roster = workspace
-        .request(&Method::Get, "/workspace/v1/members", Some(token), b"")
+        .request(
+            &Method::Get,
+            "/workspace/v1/members",
+            Some(token),
+            b"",
+            false,
+        )
         .unwrap();
     assert_eq!(roster["members"].as_array().unwrap().len(), 1);
     let audit = post(&mut workspace, "audit", Some(token), json!({})).unwrap();
@@ -559,7 +675,13 @@ fn rejecting_enrollment_releases_name_and_preserves_audit() {
         json!({"pending":true})
     );
     let roster = workspace
-        .request(&Method::Get, "/workspace/v1/members", Some(token), b"")
+        .request(
+            &Method::Get,
+            "/workspace/v1/members",
+            Some(token),
+            b"",
+            false,
+        )
         .unwrap();
     let applicant = roster["members"]
         .as_array()
@@ -666,7 +788,13 @@ fn rejection_requires_management_permission_and_a_pending_application() {
     )
     .unwrap();
     let roster = workspace
-        .request(&Method::Get, "/workspace/v1/members", Some(vps_token), b"")
+        .request(
+            &Method::Get,
+            "/workspace/v1/members",
+            Some(vps_token),
+            b"",
+            false,
+        )
         .unwrap();
     let applicant = roster["members"]
         .as_array()

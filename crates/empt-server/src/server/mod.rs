@@ -205,6 +205,15 @@ fn derive(secret: &str, salt: &[u8]) -> [u8; 32] {
 
 fn initialize_schema(db: &Connection) -> Result<()> {
     db.execute_batch(SCHEMA)?;
+    if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 0 {
+        let tx = db.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE sessions SET expires=expires+? WHERE expires>?",
+            params![accounts::SESSION_TTL - 7 * 86400, now()],
+        )?;
+        tx.pragma_update(None, "user_version", 1)?;
+        tx.commit()?;
+    }
     let migrated: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('shares') WHERE name='removed_at')",
         [],
@@ -273,6 +282,7 @@ impl Workspace {
         path: &str,
         token: Option<&str>,
         body: &[u8],
+        activity: bool,
     ) -> Result<Value> {
         if method == &Method::Get && path == "/healthz" {
             return Ok(json!({"ok":true,"mode":"workspace"}));
@@ -285,6 +295,24 @@ impl Workspace {
             return self.join(parse(body)?, now());
         }
         let identity = self.authenticate(token)?;
+        let active = activity
+            || match method {
+                Method::Post => !matches!(operation, "logout" | "usage" | "report"),
+                Method::Get => matches!(
+                    operation,
+                    "shares" | "profiles" | "subscriptions" | "shared-services" | "backup"
+                ),
+                _ => false,
+            };
+        if active {
+            self.db.execute(
+                "UPDATE sessions SET expires=?1 WHERE token=?2 AND expires<?1",
+                params![
+                    now() + accounts::SESSION_TTL,
+                    digest(token.expect("authenticated token"))
+                ],
+            )?;
+        }
         match (method, operation) {
             (Method::Get, "join-code") => self.join_code(&identity, now(), false),
             (Method::Post, "join-code") => self.join_code(&identity, now(), true),
@@ -347,10 +375,10 @@ pub(super) fn run(args: &[String]) -> std::result::Result<(), String> {
             .map_err(|error| error.1.into());
     }
     let [command, state_arg, state, listen_arg, address] = args else {
-        return Err("usage: empmod-team serve --state DIR --listen 127.0.0.1:PORT".into());
+        return Err("usage: empt-server serve --state DIR --listen 127.0.0.1:PORT".into());
     };
     if command != "serve" || state_arg != "--state" || listen_arg != "--listen" {
-        return Err("usage: empmod-team serve --state DIR --listen 127.0.0.1:PORT".into());
+        return Err("usage: empt-server serve --state DIR --listen 127.0.0.1:PORT".into());
     }
     let address: SocketAddr = address.parse().map_err(|_| "Invalid loopback address")?;
     if !address.ip().is_loopback() {
@@ -427,5 +455,8 @@ fn serve(workspace: &mut Workspace, request: &mut Request) -> Result<Value> {
             return Err(Failure(413, "workspace_request_too_large"));
         }
     }
-    workspace.request(&method, &path, token.as_deref(), &body)
+    let activity = request.headers().iter().any(|header| {
+        header.field.equiv(emp_modules::team_host::ACTIVITY_HEADER) && header.value.as_str() == "1"
+    });
+    workspace.request(&method, &path, token.as_deref(), &body, activity)
 }

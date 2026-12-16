@@ -64,6 +64,7 @@ use background_fixture::TeamFixtureFlag;
 pub(super) struct TeamState {
     pub(super) profile: Arc<Profile>,
     transition: Arc<super::policy::TeamTransition>,
+    pub(super) activity: emp_modules::team_host::SessionActivity,
     background_paused: TeamFixtureFlag,
     discovery: discovery::Discovery,
     budget_notices: budget_notices::Notices,
@@ -104,6 +105,7 @@ impl TeamState {
         Self {
             profile,
             transition,
+            activity: Default::default(),
             background_paused: Default::default(),
             discovery: Default::default(),
             budget_notices,
@@ -292,8 +294,9 @@ impl TeamState {
         deadline: Option<std::time::Instant>,
     ) -> Result<bool> {
         let ledger = &state.backend.usage.ledger;
+        let scopes = self.profile.snapshot()?.report_scopes(scope.to_owned())?;
         let events = ledger
-            .team_events(scope)
+            .pending_team_events(&scopes, None)
             .map_err(|_| Failure::unavailable())?;
         if events.is_empty() {
             return Ok(false);
@@ -328,7 +331,7 @@ impl TeamState {
         self.observe_budget(state, session, receipt.budget, (worker, deadline));
         let ids: Vec<_> = events.iter().map(|(id, _)| id.as_str()).collect();
         ledger
-            .ack_team_events(scope, &ids)
+            .ack_team_events(&scopes, &ids)
             .map_err(|_| Failure::unavailable())?;
         Ok(true)
     }

@@ -74,7 +74,10 @@ impl TeamServer {
 
     pub fn restart(&mut self) {
         assert!(self.child.is_none(), "Team server is already running");
-        let binary = BuiltModule::team_package_path(2);
+        let binary = std::path::PathBuf::from(
+            std::env::var_os("EMP_E2E_TEAM_PACKAGES").expect("Team packages from module-e2e"),
+        )
+        .join("empt-server");
         let mut command = Command::new(&binary);
         command
             .arg("serve")

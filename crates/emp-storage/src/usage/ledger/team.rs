@@ -1,5 +1,6 @@
 use super::*;
 use emp_domain::MAX_USAGE_MODEL_BYTES;
+use rusqlite::OptionalExtension;
 
 fn report_model(model: &str) -> &str {
     &model[..model.floor_char_boundary(MAX_USAGE_MODEL_BYTES)]
@@ -56,12 +57,37 @@ impl UsageLedger {
     }
 
     pub fn team_events(&self, scope: &str) -> Result<Vec<(String, Value)>> {
+        self.pending_team_events(&[scope.to_owned()], None)
+    }
+
+    pub fn team_tail(&self, scopes: &[String]) -> Result<Option<String>> {
+        let _guard = self.lock.lock().map_err(|_| UsageError)?;
+        let db = self.connect()?;
+        Ok(db
+            .query_row(
+                "SELECT event_id FROM team_outbox WHERE scope IN (SELECT value FROM json_each(?))
+             ORDER BY rowid DESC LIMIT 1",
+                [json!(scopes).to_string()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn pending_team_events(
+        &self,
+        scopes: &[String],
+        through: Option<&str>,
+    ) -> Result<Vec<(String, Value)>> {
         let _guard = self.lock.lock().map_err(|_| UsageError)?;
         let db = self.connect()?;
         let mut statement = db.prepare(
-            "SELECT event_id,payload FROM team_outbox WHERE scope=? ORDER BY rowid LIMIT 100",
+            "WITH authorized AS (SELECT value FROM json_each(?1))
+             SELECT event_id,payload FROM team_outbox WHERE scope IN authorized
+             AND (?2 IS NULL OR rowid <= (
+                 SELECT rowid FROM team_outbox WHERE scope IN authorized AND event_id=?2
+             )) ORDER BY rowid LIMIT 100",
         )?;
-        let events = statement.query_map([scope], |row| {
+        let events = statement.query_map(params![json!(scopes).to_string(), through], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         events
@@ -78,18 +104,13 @@ impl UsageLedger {
             .collect()
     }
 
-    pub fn ack_team_events(&self, scope: &str, ids: &[&str]) -> Result<()> {
+    pub fn ack_team_events(&self, scopes: &[String], ids: &[&str]) -> Result<()> {
         let _guard = self.lock.lock().map_err(|_| UsageError)?;
-        let mut db = self.connect()?;
-        let transaction = db.transaction()?;
-        {
-            let mut delete =
-                transaction.prepare("DELETE FROM team_outbox WHERE scope=? AND event_id=?")?;
-            for id in ids {
-                delete.execute(params![scope, id])?;
-            }
-        }
-        transaction.commit()?;
+        self.connect()?.execute(
+            "DELETE FROM team_outbox WHERE scope IN (SELECT value FROM json_each(?))
+             AND event_id IN (SELECT value FROM json_each(?))",
+            params![json!(scopes).to_string(), json!(ids).to_string()],
+        )?;
         Ok(())
     }
 }

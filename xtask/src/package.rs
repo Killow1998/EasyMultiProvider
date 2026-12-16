@@ -217,6 +217,49 @@ fn build(root: &Path, skip_service_smoke: bool) -> Result<Vec<PathBuf>> {
     Ok(outputs)
 }
 
+pub fn run_server(args: &[String]) -> Result {
+    let root = project_root();
+    let output = match args {
+        [] => root.join("artifacts"),
+        [flag, path] if flag == "--output" => PathBuf::from(path),
+        _ => return Err("usage: cargo xtask package-server [--output DIR]".into()),
+    };
+    let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cargo
+        .current_dir(&root)
+        .args(["build", "--locked", "--release", "-p", "empt-server"]);
+    append_package_path_remaps(&mut cargo, &root, None)?;
+    run_command(&mut cargo)?;
+    let binary =
+        release_directory(&root).join(format!("empt-server{}", std::env::consts::EXE_SUFFIX));
+    let asset = output.join(crate::release::server_asset(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    ));
+    fs::create_dir_all(&output).map_err(|error| error.to_string())?;
+    copy(&binary, &asset)?;
+    make_executable(&asset)?;
+    let probe = Command::new(&asset)
+        .arg("--version")
+        .output()
+        .map_err(|error| error.to_string())?;
+    let version = crate::release::server_version(&root)?;
+    if !probe.status.success()
+        || String::from_utf8_lossy(&probe.stdout).trim() != format!("empt-server {version}")
+    {
+        return Err(format!("{}: unexpected server version", asset.display()));
+    }
+    let checksum = write_checksum(&asset)?;
+    println!("{}\n{}", asset.display(), checksum.display());
+    Ok(())
+}
+
+fn release_directory(root: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| root.join("target"), |path| root.join(path))
+        .join("release")
+}
+
 pub fn run_module(args: &[String]) -> Result {
     let usage = || {
         "usage: cargo xtask package-module <decision|gateway|aggregate|team|aero> [--host-api 3] [--output DIR]"
@@ -678,9 +721,7 @@ fn build_modules(
         command.stdout(Stdio::from(io::stderr()));
     }
     run_command(&mut command)?;
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map_or_else(|| root.join("target"), |path| root.join(path))
-        .join("release");
+    let target = release_directory(root);
     modules
         .iter()
         .map(|module| {

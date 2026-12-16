@@ -175,6 +175,11 @@ fn check_access(
         Err(error(ErrorCode::InternalError, "workspace_timeout"))
     } else {
         workspace::profile(&stream).map(|profile| {
+            if let Some(session) = &profile.session
+                && input.is_model_use()
+            {
+                workspace.activity.mark(&session.token);
+            }
             rules::access(&profile, &input, |check, session| match check {
                 rules::RemoteCheck::Reset(record) => {
                     workspace.reset(&stream, session, record, &cancel)

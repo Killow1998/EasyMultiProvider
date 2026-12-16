@@ -40,7 +40,7 @@ impl Module {
             Self::Decision => "0.10.11-beta",
             Self::Gateway => "0.10.11-beta",
             Self::Aggregate => "0.10.11-beta",
-            Self::Team => "0.10.13-beta",
+            Self::Team => "0.10.14-beta",
             Self::Aero => "0.10.16-beta",
         }
     }
@@ -170,4 +170,3 @@ pub mod decision;
 pub mod gateway;
 pub mod host;
 pub mod team;
-pub mod workspace;

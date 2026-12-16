@@ -1,5 +1,5 @@
 use super::*;
-use emp_modules::team::{BudgetKind, BudgetStatus, BudgetStatuses};
+use emp_modules::team_host::{BudgetKind, BudgetStatus, BudgetStatuses};
 use emp_modules::workspace::{MAX_USAGE_MODEL_BYTES, UsageEvent};
 use std::collections::BTreeMap;
 

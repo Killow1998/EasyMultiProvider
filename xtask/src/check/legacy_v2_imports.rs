@@ -22,8 +22,10 @@ const API3: &[&str] = &[
     "reply_object",
     "team_hooks",
     "team_host",
+    "workspace",
 ];
-const SDK_EXPORTS: &str = "Command , GatewayIdentity , Module , aggregate , decision , gateway , team , worker , workspace ,";
+const SDK_EXPORTS: &str =
+    "Command , GatewayIdentity , Module , aggregate , decision , gateway , team , worker";
 const MODULE_FILES: &[&str] = &[
     "crates/emp-app/src/app.rs",
     "crates/emp-app/src/modules/aggregate.rs",
@@ -57,16 +59,6 @@ const LEGACY_FILES: &[&str] = &[
     "crates/emp-mod-gateway/src/main.rs",
     "crates/emp-mod-team/src/lib.rs",
     "crates/emp-mod-team/src/main.rs",
-    "crates/emp-mod-team/src/server/accounts.rs",
-    "crates/emp-mod-team/src/server/audit.rs",
-    "crates/emp-mod-team/src/server/backup.rs",
-    "crates/emp-mod-team/src/server/enrollment.rs",
-    "crates/emp-mod-team/src/server/mod.rs",
-    "crates/emp-mod-team/src/server/profiles.rs",
-    "crates/emp-mod-team/src/server/shares.rs",
-    "crates/emp-mod-team/src/server/tests.rs",
-    "crates/emp-mod-team/src/server/usage.rs",
-    "crates/emp-mod-team/src/server/weekly_budget.rs",
     "xtask/src/package.rs",
     "xtask/src/release.rs",
     "xtask/src/smoke.rs",

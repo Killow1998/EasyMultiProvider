@@ -9,7 +9,7 @@ use crate::services::catalog::{CatalogOutcome, CatalogSources};
 use crate::services::request_preparation::RequestPreparationError;
 use crate::{app::ServerState, server::http::error::HttpReply, services::modules::Action};
 use emp_codex::merged_catalog::CatalogOrigin;
-use emp_domain::{Dialect, ResolvedRoute, RouteResolutionError};
+use emp_domain::{Dialect, ResolvedRoute, RouteResolutionError, RouteSource};
 use emp_modules::{
     Module,
     manifest::HookPhase::ProjectCatalog,
@@ -163,6 +163,17 @@ impl<'state> LegacyPolicy<'state> {
         facts: AccessFacts,
         mut context: AccessContext<'_, '_>,
     ) -> Result<Option<Option<UsageAttachment>>, NativeHttpError> {
+        let deferred = if facts.is_model_use()
+            && facts.route_source == RouteSource::ImplicitNative
+            && !facts.credential_source.shared
+            && let Some(identity) = facts.credential_source.identity.as_deref()
+            && let owner = context.budget_owner(self.0)
+            && (owner.api3 || owner.legacy.is_some())
+        {
+            self.0.backend.team.profile().deferred_usage(identity)
+        } else {
+            None
+        };
         let cancel = context.cancel.take();
         let DisconnectRace::Ready(decision) =
             UpstreamCancel::race(cancel, team_hooks::access_decision(self.0, facts, &context))
@@ -171,13 +182,15 @@ impl<'state> LegacyPolicy<'state> {
             return Err(NativeHttpError::router(499, "client disconnected"));
         };
         match decision? {
-            Some(AccessDecision::Allow { usage_attachment }) => Ok(Some(usage_attachment)),
+            Some(AccessDecision::Allow { usage_attachment }) => {
+                Ok(Some(usage_attachment.or(deferred)))
+            }
             Some(AccessDecision::Deny { error }) => {
                 let mut reply = NativeHttpError::router(error.status, error.message);
                 reply.body["error"]["code"] = error.code.into();
                 Err(reply)
             }
-            None => Ok(None),
+            None => Ok(deferred.map(Some)),
         }
     }
 

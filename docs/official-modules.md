@@ -29,7 +29,9 @@ cargo xtask module-e2e --aero-only
 
 ## 团队空间
 
-团队空间的 API2 和 API3 桌面客户端共用 API2 模组提供的 VPS 服务。VPS 只需要团队模组和提供 HTTPS 的反向代理。成员用量排行需要桌面团队模组（API2 `0.10.13-beta` 或 API3 `0.11.1`）及 VPS 团队服务（`0.10.13-beta`）一起更新。旧 VPS 仍可查看原来的 30 个 PST 自然日，不能提供滚动 24 小时。VPS 请下载[独立团队服务端](https://github.com/Killow1998/EasyMultiProvider/releases/tag/emp-mod-team-api2-v0.10.13-beta)，Core 发布页中的同名文件是为旧版保留的兼容包。
+VPS 使用独立的 `empt-server`，无需安装 EMP Core、桌面模组或 Codex。桌面团队模组仍通过 `/workspace/v1` 连接同一个 HTTPS 地址。服务端和桌面模组分别更新。
+
+从旧版 `empmod-team` 迁移时，先备份工作空间，再停止旧服务。下载 `empt-server-v<版本>` 发布页中对应平台的程序和 `.sha256`，核对摘要后将程序安装为 `empt-server`。只替换启动命令中的程序路径，沿用原服务用户、环境变量、`--state`、`--listen` 和 HTTPS 反向代理。使用原数据库时不需要恢复备份或重建成员。启动后可在 VPS 本机访问 `/healthz` 核对 `mode` 为 `workspace`。
 
 首次启动时通过 VPS 的服务环境配置以下变量。生产环境可用权限为 `0600` 的 systemd 环境文件保存。
 
@@ -45,14 +47,14 @@ cargo xtask module-e2e --aero-only
 在目标 VPS 上设置与原空间相同的 `EMP_TEAM_SPACE_PASSWORD`，恢复到空目录后再启动服务和 HTTPS 反向代理。
 
 ```sh
-empmod-team restore --state /var/lib/emp-team --from /path/to/EMP-team.empteam
-empmod-team serve --state /var/lib/emp-team --listen 127.0.0.1:4310
+empt-server restore --state /var/lib/emp-team --from /path/to/EMP-team.empteam
+empt-server serve --state /var/lib/emp-team --listen 127.0.0.1:4310
 ```
 
 恢复后，成员在 EMP 中使用原账号重新登录。沿用原 HTTPS 域名即可继续使用同一空间。
 
 ```sh
-./EMP-mod-team-linux-x86_64 serve --state /var/lib/emp-workspace --listen 127.0.0.1:4310
+empt-server serve --state /var/lib/emp-workspace --listen 127.0.0.1:4310
 ```
 
 将工作空间的 HTTPS 域名反向代理到 `127.0.0.1:4310`。团队服务只监听环回地址，无需在 VPS 上安装 Codex。管理员在自己的 EMP 中登录该域名后管理空间。
@@ -67,7 +69,11 @@ empmod-team serve --state /var/lib/emp-team --listen 127.0.0.1:4310
 
 团队首页直接显示身份、团队名称、成立和加入日期。成员可查看今日 USD 用量和上限，管理员和 VPS 维护者可查看团队人数与团队用量。点用量卡片右侧箭头展开明细，可切换今天（UTC）、近 1 天、7 天、30 天或全部。成员可直接查看共享订阅或同步。管理员从「管理」进入「成员管理」或「订阅管理」。
 
-成员、团队管理员和 VPS 维护者均可从自己的 EMP 登录工作空间。要登录另一台设备，点击团队主页的「复制登录」，粘贴到新设备团队登录页的「账号」栏，再输入密码。复制内容只包含团队名称、VPS 地址和账号。工作空间的管理、同步和用量数据都以该 VPS 为准，各设备用量按成员合并。本机团队登录有效期为七天，过期后需重新登录。
+成员、团队管理员和 VPS 维护者均可从自己的 EMP 登录工作空间。要登录另一台设备，点击团队主页的「复制登录」，粘贴到新设备团队登录页的「账号」栏，再输入密码。复制内容只包含团队名称、VPS 地址和账号。工作空间的管理、同步和用量数据都以该 VPS 为准，各设备用量按成员合并。
+
+登录续期需要 VPS 独立服务 `empt-server 0.1.0` 和桌面团队模组（API3 `0.11.2` 或 API2 `0.10.14-beta`）或更高版本。每台设备单独计算登录期限。使用 Native、调用共享订阅或打开团队空间，VPS 收到活动后往后顺延 30 天。仅在后台运行 EMP、定时查预算和发送心跳不会续期。升级 VPS 时，仍有效的旧登录按原登录时间延长至 30 天，已经过期的登录需要重新登录。
+
+过期后，个人 Native 仍可独立使用。过期用量补报还需要同步更新 EMP Core。仅对过期前已获共享授权的本机 Native，EMP 在本机暂存用量。原成员在同一设备重新登录同一工作空间，并且同一账号的共享授权仍有效时，才按原调用时间补报。其他个人账号的用量不上传。主动退出后，新调用不计入团队。
 
 「退出登录」清除本机团队登录和已同步凭据。VPS 收到请求后撤销这台设备的会话。管理员可从成员列表的「移出」结束该成员所有设备的团队会话、停止其订阅共享，并保留团队用量和审计记录。若要重新加入，该账号需用团队码重新申请。团队管理员可从「成员管理」移交权限，选择一位已启用的成员接任。交接后，原管理员的其他设备继续登录并变为普通成员。
 
@@ -97,7 +103,7 @@ Banked Reset 的次数和到期信息可在同步后的订阅详情查看。个�
 
 Team 的 Rust 黑盒入口是 [`tests/e2e/team.rs`](../crates/emp-app/tests/e2e/team.rs)，专用夹具在 [`tests/support/team.rs`](../crates/emp-app/tests/support/team.rs)。`m03_` 用例默认忽略，通过 `EMP_E2E_TEAM_PACKAGES` 读取真实 Team API2 和 API3 制品。API2 单协议热更新还需要 `EMP_E2E_MODULE_NEXT_DIR` 指向版本更高的 Team 构建目录，沿用 M01 的本地 Release 夹具。
 
-夹具运行两个独立 EMP 和一个真实 Team 服务端。`empmod-team` 无参数时提供桌面模组协议；服务端使用 `empmod-team serve --state DIR --listen 127.0.0.1:PORT`，随机端口大于 4300，SQLite 保存在临时目录的 `workspace.sqlite3`。初始化环境变量为 `EMP_TEAM_SPACE_PASSWORD`、`EMP_TEAM_ADMIN`、`EMP_TEAM_ADMIN_PASSWORD`、`EMP_TEAM_NAME`，夹具只使用合成凭据。桌面端经 `/api/team/*` 调用模组生成的 `/workspace/v1/*` 接口；服务端分别由 enrollment、profiles、accounts、usage、backup 处理加入、资料、身份、账本和备份，共享订阅通过正式发布、审核、同步入口进入本地账号配置。
+夹具运行两个独立 EMP 和一个真实 Team 服务端。服务端使用 `empt-server serve --state DIR --listen 127.0.0.1:PORT`，随机端口大于 4300，SQLite 保存在临时目录的 `workspace.sqlite3`。初始化环境变量为 `EMP_TEAM_SPACE_PASSWORD`、`EMP_TEAM_ADMIN`、`EMP_TEAM_ADMIN_PASSWORD`、`EMP_TEAM_NAME`，夹具只使用合成凭据。桌面端经 `/api/team/*` 调用模组生成的 `/workspace/v1/*` 接口；服务端分别由 enrollment、profiles、accounts、usage、backup 处理加入、资料、身份、账本和备份，共享订阅通过正式发布、审核、同步入口进入本地账号配置。
 
 | 测试名（均以 `m03_` 开头） | 场景与失败条件 |
 |---|---|
@@ -113,7 +119,7 @@ Team 的 Rust 黑盒入口是 [`tests/e2e/team.rs`](../crates/emp-app/tests/e2e/
 更新下载发生在 Team 更新锁之后，状态 API 只提供激活版本快照。验证更新在锁上等待在途上报，以及旧进程退出与新版激活的严格顺序，需要能在黑盒测试中观察对应的生命周期事件。上报任务由 Core 执行，桌面模组提供策略。
 
 ```sh
-cargo build --locked -p emp-app -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team
+cargo build --locked -p emp-app -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team -p empt-server
 python3 -B scripts/shadow_frontend/e2e_official_modules.py \
   --binaries target/debug --codex "$(command -v codex)" --output /tmp/emp-module-evidence
 ```
@@ -163,8 +169,8 @@ Core 同标签发行包的四个 API2 资产使用 [`packaging/api2-freeze.json`
 
 ### 团队空间
 
-- 桌面端 `GET /api/team/status`、`GET /api/team/notices` 和 `POST /api/team/*` 要求同源管理会话。VPS 的 `/workspace/v1/*` 除登录与加入入口外核验团队 Bearer 会话，再按操作检查角色和权限。参见 [桌面路由](../crates/emp-app/src/server/http/team.rs#L22)、[管理鉴权](../crates/emp-app/src/server/http/management.rs#L139)和[VPS 分派](../crates/emp-mod-team/src/server/mod.rs#L270)。
-- Core 解释 `accounts[].workspace_shared`，并用账号和密钥存储路径管理同步凭据。桌面状态包括加密的 `state/team-profile.json`、`state/team-device-id`、`state/team-budget-notices.json` 和用量账本的待上报队列。VPS 使用 `workspace.sqlite3`。参见 [桌面状态](../crates/emp-app/src/modules/team.rs#L100)、[共享配置提交](../crates/emp-app/src/modules/team.rs#L235)、[待上报队列](../crates/emp-storage/src/usage/ledger/team.rs#L34)和[VPS 存储](../crates/emp-mod-team/src/server/mod.rs#L231)。
+- 桌面端 `GET /api/team/status`、`GET /api/team/notices` 和 `POST /api/team/*` 要求同源管理会话。VPS 的 `/workspace/v1/*` 除登录与加入入口外核验团队 Bearer 会话，再按操作检查角色和权限。参见 [桌面路由](../crates/emp-app/src/server/http/team.rs#L22)、[管理鉴权](../crates/emp-app/src/server/http/management.rs#L139)和[VPS 分派](../crates/empt-server/src/server/mod.rs#L279)。
+- Core 解释 `accounts[].workspace_shared`，并用账号和密钥存储路径管理同步凭据。桌面状态包括加密的 `state/team-profile.json`、`state/team-device-id`、`state/team-budget-notices.json` 和用量账本的待上报队列。VPS 使用 `workspace.sqlite3`。参见 [桌面状态](../crates/emp-app/src/modules/team.rs#L100)、[共享配置提交](../crates/emp-app/src/modules/team.rs#L235)、[待上报队列](../crates/emp-storage/src/usage/ledger/team.rs#L34)和[VPS 存储](../crates/empt-server/src/server/mod.rs#L237)。
 - 单独安装启用后，Core 运行用量补报与预算轮询。停用关闭入口并停止后台同步，更新与在途后台工作串行。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)、[切换锁](../crates/emp-app/src/modules/legacy_v2/team/mod.rs#L121)和[后台循环](../crates/emp-app/src/modules/legacy_v2/team/mod.rs#L191)。
 - Team 卸载钩子调用 `purge_local`，清除本机团队登录、共享配置和 Team 持有的同步凭据，保留设备 ID、个人凭据和账本。**退役或切换 Team 实例时不得走 Uninstall**。参见 [卸载钩子](../crates/emp-app/src/server/http/modules.rs#L162)和[本机清理](../crates/emp-app/src/modules/team.rs#L258)。
 

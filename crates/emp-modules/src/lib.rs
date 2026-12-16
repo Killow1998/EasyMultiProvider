@@ -8,10 +8,9 @@ pub mod peer;
 mod strict_json;
 pub mod team_hooks;
 pub mod team_host;
+pub mod workspace;
 
-pub use legacy_v2::{
-    Command, GatewayIdentity, Module, aggregate, decision, gateway, team, worker, workspace,
-};
+pub use legacy_v2::{Command, GatewayIdentity, Module, aggregate, decision, gateway, team, worker};
 
 pub fn reply_object(
     value: serde_json::Value,

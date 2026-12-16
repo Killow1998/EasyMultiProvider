@@ -36,7 +36,7 @@ npm test -- modules.spec.mjs
 
 U06 从 `EMP_BIN` 同目录读取 API2 模组和 API3 Team 的 `empmod-*` 可执行文件，缺失或不可执行时直接失败并给出上面的模组构建命令；不自动构建或下载。API2 模组版本和宿主 API 由真实二进制握手读取，Core 版本由 `EMP --version` 读取。`modules-fixture.mjs` 提供与 Rust `ModuleRelease` 相同的资产命名、大小、SHA-256 digest、下载地址和分页 Release 元数据：第一页为当前 Core tag，第二页为独立模组 tag。API2 经正式 UI 安装，API3 Team 由夹具预置真实制品及隔离 registry
 
-Team 运行真实 `empmod-team serve --state DIR --listen 127.0.0.1:PORT`，状态目录和 HOME 隔离。夹具只通过真实 Team HTTP 接口建立团队管理员账号和邀请码；浏览器负责登录、成员申请、批准、上传、审核及同步。环回 relay 将团队请求交给真实 Team 服务，将模型目录和推理请求交给本地假上游。浏览器的非环回请求及 `/api/team/discover` 被中止，测试使用手动填写的环回地址；邀请码在 Team 服务端直接签发，避免启动局域网发现广播。EMP、Release、上游、relay 和 Team 监听端口均随机且高于 4300
+Team 运行真实 `empt-server serve --state DIR --listen 127.0.0.1:PORT`，状态目录和 HOME 隔离。夹具只通过真实 Team HTTP 接口建立团队管理员账号和邀请码；浏览器负责登录、成员申请、批准、上传、审核及同步。环回 relay 将团队请求交给真实 Team 服务，将模型目录和推理请求交给本地假上游。浏览器的非环回请求及 `/api/team/discover` 被中止，测试使用手动填写的环回地址；邀请码在 Team 服务端直接签发，避免启动局域网发现广播。EMP、Release、上游、relay 和 Team 监听端口均随机且高于 4300
 
 U06 用 `/api/modules` 与操作系统进程表同时确认安装、版本、digest、启停及退出；测试收尾停止自己的 EMP 进程组、清理隔离目录下的残余模组进程并确认退出，Team 子进程等待回收后清理目录。该进程夹具沿用现有 POSIX 运行前提，CI 使用 Linux，并需提供 `ps`
 

@@ -22,6 +22,7 @@ const PRODUCTION_ROOTS: &[(&str, usize)] = &[
         1,
     ),
     ("crates/emp-codex/src/runtime_inventory/version.rs", 2),
+    ("crates/empt-server/src/server/backup.rs", 1),
     ("xtask/src/main.rs", 1),
 ];
 

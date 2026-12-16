@@ -1,5 +1,5 @@
 use super::*;
-use emp_modules::team::{BudgetKind, BudgetStatus};
+use emp_modules::team_host::{BudgetKind, BudgetStatus};
 use jiff::{Timestamp, ToSpan, tz::TimeZone};
 
 #[derive(Deserialize)]

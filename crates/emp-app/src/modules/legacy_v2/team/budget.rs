@@ -143,6 +143,7 @@ impl LegacyPolicy<'_> {
         let snapshot = team.profile.store.lock().ok().and_then(|store| {
             let store = store.as_ref()?;
             let session = store.session.as_ref()?;
+            team.activity.mark(&session.token);
             let share = identity
                 .as_deref()
                 .and_then(|identity| Some(store.native_usage_grant(identity)?.1.to_owned()));

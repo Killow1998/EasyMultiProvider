@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test as base, expect, fakeUpstream, freePort, isolatedEnvironment, listen } from './fixtures.mjs';
 
-const buildModules = 'cargo build --locked -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team -p emp-mod-team-api3 -p emp-mod-decision-api3 -p emp-mod-gateway-api3 -p emp-mod-aggregate-api3 --bins';
+const buildModules = 'cargo build --locked -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p empt-server -p emp-mod-team -p emp-mod-team-api3 -p emp-mod-decision-api3 -p emp-mod-gateway-api3 -p emp-mod-aggregate-api3 --bins';
 
 export function moduleProcesses(emp, id = '') {
   const prefix = join(emp.root, 'state', 'modules', id ? id + '-' : '');
@@ -210,13 +210,13 @@ export const test = base.extend({
   otherTeamServer: teamServerFixture,
 });
 
-async function teamServerFixture({moduleRelease, upstream}, use, testInfo) {
+async function teamServerFixture({binary, upstream}, use, testInfo) {
     const root = await mkdtemp(join(tmpdir(), 'emp-web-team-'));
     const environment = isolatedEnvironment(root);
     await mkdir(environment.HOME, { mode: 0o700 });
     const port = await freePort();
     const password = 'u06-team-password';
-    const child = spawn(moduleRelease.modules.get('team').path,
+    const child = spawn(join(dirname(binary.path), 'empt-server'),
       ['serve', '--state', root, '--listen', `127.0.0.1:${port}`], {
         cwd: root, env: { ...environment, EMP_TEAM_SPACE_PASSWORD: password, EMP_TEAM_ADMIN: 'deployment',
           EMP_TEAM_ADMIN_PASSWORD: password, EMP_TEAM_NAME: 'U06 workspace' },

@@ -63,6 +63,12 @@ pub fn run(args: &[String]) -> Result {
     let next_target = candidate.path().join("target");
     let current = build_modules(&root, None)?;
     let team_packages = temporary.path().join("team");
+    fs::create_dir_all(&team_packages).map_err(|error| error.to_string())?;
+    fs::copy(
+        current.join("empt-server"),
+        team_packages.join("empt-server"),
+    )
+    .map_err(|error| format!("stage Team server: {error}"))?;
     for (protocol, suffix) in [(2, ""), (3, "-api3")] {
         crate::package::write_team_package(
             &current.join(format!(
@@ -297,6 +303,7 @@ fn build_modules(root: &Path, target: Option<&Path>) -> Result<PathBuf> {
     if let Some(target) = target {
         command.env("CARGO_TARGET_DIR", target);
     } else {
+        command.args(["-p", "empt-server"]);
         for id in MODULES {
             command.arg("-p").arg(format!("emp-mod-{id}-api3"));
         }

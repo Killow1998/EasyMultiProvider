@@ -650,13 +650,13 @@ fn candidate(state: &ServerState, _context: &AccessContext<'_, '_>) {
             (sdk, "use super::{*, peer};"),
             (
                 root,
-                "pub mod compat { pub use crate::legacy_v2 as workspace; }",
+                "pub mod compat { pub use crate::legacy_v2 as gateway; }",
             ),
-            (root, "pub use crate::manifest as workspace;"),
+            (root, "pub use crate::manifest as gateway;"),
             (root, "pub use crate::legacy_v2::worker as other;"),
             (root, "pub struct GatewayIdentity;"),
-            (root, "unsafe extern \"C\" { pub fn workspace(); }"),
-            (root, "unsafe extern \"C\" { pub static workspace: u32; }"),
+            (root, "unsafe extern \"C\" { pub fn gateway(); }"),
+            (root, "unsafe extern \"C\" { pub static gateway: u32; }"),
         ] {
             let mut errors = Vec::new();
             legacy_v2_imports::check(path, source, &mut errors).unwrap();

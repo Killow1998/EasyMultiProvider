@@ -145,13 +145,11 @@ impl TeamState {
                     .and_then(|value| value.as_str().map(str::to_owned))
                     .ok_or_else(Failure::unavailable)?;
                 plan_identity(worker, None, &identity)?;
-                store.session = Some(Session {
+                store.start_login(Session {
                     base,
                     token,
                     identity,
                 });
-                store.recovery_required = false;
-                store.sign_in_required = false;
                 self.save_store(state, store)?;
                 self.transition.events.notify_one();
                 let _ = after_commit(state, CommittedChange::Team);
@@ -164,6 +162,7 @@ impl TeamState {
         let token = Some(session.token.as_str());
         match command {
             Command::Status => {
+                self.activity.mark(&session.token);
                 self.refresh_status((state, worker), store)?;
                 self.local_status()
             }

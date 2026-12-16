@@ -14,7 +14,7 @@ on:
     tags:
       - "v*"
       - "emp-mod-*-api3-v*"
-      - "emp-mod-team-api2-v*"
+      - "empt-server-v*"
 
 permissions:
   contents: read
@@ -24,6 +24,7 @@ concurrency:
   cancel-in-progress: ${{ inputs.release_tag == '' && github.ref_type != 'tag' }}
 
 env:
+  BUILD_CORE: ${{ !inputs.release_tag && github.ref_type != 'tag' || startsWith(inputs.release_tag || github.ref_name, 'v') }}
   RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
 jobs:
@@ -88,15 +89,15 @@ jobs:
           printf 'TMPDIR=%s\nTMP=%s\nTEMP=%s\n' "$package_temp" "$package_temp" "$package_temp" >> "$GITHUB_ENV"
 
       - name: Build and smoke-test native package
-        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
+        if: ${{ env.BUILD_CORE == 'true' }}
         run: cargo +1.93.1 xtask package
 
       - name: Build and probe the standalone Team server
-        if: startsWith(env.RELEASE_TAG, 'emp-mod-team-api2-v')
-        run: cargo +1.93.1 xtask package-module team --output artifacts
+        if: startsWith(env.RELEASE_TAG, 'empt-server-v')
+        run: cargo +1.93.1 xtask package-server --output artifacts
 
       - name: Build and probe API3 modules
-        if: "!startsWith(env.RELEASE_TAG, 'emp-mod-team-api2-v')"
+        if: "!startsWith(env.RELEASE_TAG, 'empt-server-v')"
         shell: bash
         run: |
           modules=(decision gateway aggregate team aero)
@@ -112,19 +113,19 @@ jobs:
           done
 
       - name: Verify native TLS validation and trusted roots
-        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
+        if: ${{ env.BUILD_CORE == 'true' }}
         run: cargo +1.93.1 xtask ci native-tls
 
       - name: Verify native memory statistics and request admission
-        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
+        if: ${{ env.BUILD_CORE == 'true' }}
         run: cargo +1.93.1 xtask ci native-memory
 
       - name: Verify large HTTP request admission against the native memory probe
-        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
+        if: ${{ env.BUILD_CORE == 'true' }}
         run: cargo +1.93.1 xtask ci large-http-admission
 
       - name: Verify v0.14.3 upgrade and rollback
-        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
+        if: ${{ env.BUILD_CORE == 'true' }}
         shell: bash
         env:
           LEGACY_ASSET: ${{ matrix.legacy_asset }}
@@ -137,7 +138,7 @@ jobs:
             --legacy-sha256 "$LEGACY_SHA256"
 
       - name: Select classic console for Windows close-event tests
-        if: runner.os == 'Windows' && !startsWith(env.RELEASE_TAG, 'emp-mod-')
+        if: runner.os == 'Windows' && env.BUILD_CORE == 'true'
         shell: pwsh
         run: |
           # This disposable runner must expose a real console window: closing
@@ -149,23 +150,23 @@ jobs:
           }
 
       - name: Verify startup recovery and native restoration on exit
-        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
+        if: ${{ env.BUILD_CORE == 'true' }}
         run: cargo +1.93.1 xtask ci startup-recovery-and-exit
 
       - name: Verify tray actions preserve admitted requests and publish state
-        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
+        if: ${{ env.BUILD_CORE == 'true' }}
         run: cargo +1.93.1 xtask ci tray-actions
 
       - name: Verify request cancellation and socket teardown
-        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
+        if: ${{ env.BUILD_CORE == 'true' }}
         run: cargo +1.93.1 xtask ci disconnect
 
       - name: Verify WebSocket async I/O on native sockets (partial frames, resets, write deadlines)
-        if: ${{ !startsWith(env.RELEASE_TAG, 'emp-mod-') }}
+        if: ${{ env.BUILD_CORE == 'true' }}
         run: cargo +1.93.1 xtask ci websocket-native-io
 
       - name: Verify Windows process handoff and private state
-        if: runner.os == 'Windows' && !startsWith(env.RELEASE_TAG, 'emp-mod-')
+        if: runner.os == 'Windows' && env.BUILD_CORE == 'true'
         shell: pwsh
         run: cargo +1.93.1 xtask ci windows-process-handoff
 
@@ -268,7 +269,10 @@ jobs:
               --repo "$GITHUB_REPOSITORY" --yes
           fi
           release_flags=(--latest)
-          if [[ "$RELEASE_TAG" == emp-mod-* ]]; then
+          if [[ "$RELEASE_TAG" == empt-server-v* ]]; then
+            release_flags=(--latest=false)
+            echo "Standalone EMPT workspace server. [Setup and upgrade](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/docs/official-modules.md#团队空间)" > release-notes.md
+          elif [[ "$RELEASE_TAG" == emp-mod-* ]]; then
             release_flags=(--latest=false)
             touch release-notes.md
           else

@@ -28,6 +28,7 @@ const _: () = assert!(IO_TIMEOUT.as_secs() < emp_modules::manifest::CHECK_ACCESS
 const HOST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct Client {
+    pub(super) activity: emp_modules::team_host::SessionActivity,
     transport: HttpClient,
     pub(super) runtime: tokio::runtime::Runtime,
     reports: Reports,
@@ -219,6 +220,7 @@ struct ReportReceipt {
 impl Client {
     pub(super) fn new() -> io::Result<Self> {
         Ok(Self {
+            activity: Default::default(),
             transport: HttpClient::new(HttpClientPolicy::new(
                 ProxyPolicy::dynamic_environment(),
                 TimeoutPolicy::default(),
@@ -504,6 +506,7 @@ impl Client {
         if result.as_ref().is_err_and(|(status, code)| {
             *status == 401 && code == "workspace_authentication_required"
         }) {
+            self.activity.acknowledge(&session.token);
             host::<Value>(
                 peer,
                 STATE_CLEAR,
@@ -532,6 +535,7 @@ impl Client {
         if let Some(token) = token {
             headers.insert("Authorization".into(), format!("Bearer {token}"));
         }
+        let activity = token.filter(|token| self.activity.attach(token, &mut headers));
         let method = match (&endpoint.method, &body) {
             (Method::Get, None) => HttpMethod::Get,
             (Method::Post, Some(_)) => {
@@ -581,7 +585,12 @@ impl Client {
                     .unwrap_or("workspace_rejected_request"),
             ));
         }
-        serde_json::from_slice(&bytes).map_err(|_| failure(502, "invalid_workspace_reply"))
+        let reply =
+            serde_json::from_slice(&bytes).map_err(|_| failure(502, "invalid_workspace_reply"))?;
+        if let Some(token) = activity {
+            self.activity.acknowledge(token);
+        }
+        Ok(reply)
     }
 }
 

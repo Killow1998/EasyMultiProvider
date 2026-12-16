@@ -1,6 +1,7 @@
 pub(super) mod access;
 pub(super) mod subscriptions;
 mod transaction;
+mod usage;
 
 use crate::services::{
     configuration::{ConfigurationEdit, ConfigurationState},
@@ -48,6 +49,8 @@ pub(super) struct Store {
     pub(super) imported: BTreeMap<String, Imported>,
     #[serde(default)]
     pub(super) sign_in_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deferred_native: Option<usage::DeferredNative>,
     #[serde(skip)]
     pub(super) recovery_required: bool,
     #[serde(skip)]
@@ -225,10 +228,6 @@ impl Profile {
 
     fn device_path(&self) -> PathBuf {
         self.path.with_file_name("team-device-id")
-    }
-
-    pub(super) fn usage_path(&self) -> PathBuf {
-        self.path.with_file_name("usage.sqlite3")
     }
 
     pub(super) fn budget_notices_path(&self) -> PathBuf {

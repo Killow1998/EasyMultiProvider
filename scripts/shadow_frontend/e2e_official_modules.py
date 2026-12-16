@@ -792,10 +792,20 @@ def verify_team_usage(stack, emppy, root, vps, workspace, release, mock, ca, ups
             body = reply.read()
             assert reply.status == 200 and b'response.completed' in body, (reply.status, body)
     assert not owner_device.api('/api/config')['accounts']
+    session = (owner_identity['id'], (owner_device.root/'state/team-device-id').read_text())
+    def set_expiry(timestamp):
+        with sqlite3.connect(root/'vps/workspace.sqlite3') as db:
+            assert db.execute('UPDATE sessions SET expires=? WHERE member=? AND device=?',
+                              (timestamp, *session)).rowcount == 1
+    def login_expiry():
+        with sqlite3.connect(root/'vps/workspace.sqlite3') as db:
+            return db.execute('SELECT expires FROM sessions WHERE member=? AND device=?', session).fetchone()[0]
+    set_expiry(int(time.time()) + 3600)
     websocket_request(owner_device.base, owner_headers,
                       {'model':'gpt-6.2-sol','input':'Native publisher usage ' * 8})
     assert upstream.requests[-1]['body']['model'] == 'gpt-6.2-sol'
     wait_for(lambda: owner_usage()['requests'] == 1, 25)
+    assert login_expiry() > time.time() + 29 * 86400
     owner_device.team('logout')
     assert not owner_device.api('/api/team/status')['joined']
     native_sse(owner_headers)
@@ -821,7 +831,13 @@ def verify_team_usage(stack, emppy, root, vps, workspace, release, mock, ca, ups
     owner_device.auth.write_text(json.dumps(other_auth))
     other_headers = {'Authorization':'Bearer '+other_auth['tokens']['access_token'],
                      'chatgpt-account-id':'personal-account'}
+    original_expiry = int(time.time()) + 3600
+    set_expiry(original_expiry)
+    owner_device.team('overview')
+    assert login_expiry() == original_expiry
     assert_local_only({**other_headers, 'chatgpt-account-id':'shared-account'})
+    owner_device.team('overview')
+    assert login_expiry() > time.time() + 29 * 86400
     forwarded = {key.lower(): value for key, value in upstream.requests[-1]['headers'].items()}
     assert forwarded['authorization'] == other_headers['Authorization']
     assert forwarded['chatgpt-account-id'] == 'personal-account'
@@ -830,6 +846,35 @@ def verify_team_usage(stack, emppy, root, vps, workspace, release, mock, ca, ups
     owner_device.team('status')
     assert_local_only(owner_headers)
     admin.team('review_service', review)
+    owner_device.team('status')
+    set_expiry(0)
+    owner_device.team('status', expected=401)
+    owner_device.restart()
+    assert owner_device.api('/api/team/status')['sign_in_required']
+    def held_usage():
+        with sqlite3.connect(owner_device.root/'state/usage.sqlite3') as db:
+            return db.execute("SELECT count(*) FROM team_outbox WHERE scope LIKE 'held:%'").fetchone()[0]
+    owner_device.auth.write_text(json.dumps(other_auth))
+    native_sse(other_headers)
+    assert held_usage() == 0
+    owner_device.auth.write_text(json.dumps(owner_auth))
+    native_sse(owner_headers)
+    wait_for(lambda: held_usage() == 1, 5)
+    owner_device.login(workspace, 'member')
+    owner_device.team('usage')
+    assert held_usage() == 1
+    owner_device.team('logout')
+    native_sse(owner_headers)
+    assert held_usage() == 1
+    admin.team('review_service', {**review, 'shared':False})
+    owner_device.login(workspace, 'owner')
+    owner_device.team('usage')
+    assert held_usage() == 1 and owner_usage()['requests'] == 2
+    owner_device.team('logout')
+    admin.team('review_service', review)
+    owner_device.login(workspace, 'owner')
+    wait_for(lambda: owner_usage()['requests'] == 3 and not held_usage(), 25)
+    assert owner_usage()['estimated_usd_nanos'] == 150_000
     (member.root/'state/api_prices.json').write_text(prices)
     stop(member.process)
     config = json.loads(member.config.read_text())
@@ -1233,7 +1278,7 @@ def main():
         upstream.respond, upstream.response_events = lambda _: fixture.message(), fixture.response_events
         mock = f'http://127.0.0.1:{upstream.server_port}/v1'
         workspace_port = free_port()
-        vps_proc, vps_url = start_vps(stack,binaries/'empmod-team',root/'vps',workspace_port)
+        vps_proc, vps_url = start_vps(stack,binaries/'empt-server',root/'vps',workspace_port)
         workspace, ca, overrides = https_workspace(stack, root, workspace_port) if args.lan or args.manual_https else (vps_url, None, None)
         vps = Emp(stack, emppy, root/'deployment-emp', {'codex_base_url':mock}, release_url, ca)
         if args.auto_review_offline_only:
@@ -1698,7 +1743,7 @@ def main():
         assert len(upstream.requests)==before
         with sqlite3.connect(member_ledger) as db:
             db.execute('insert or ignore into team_outbox values (?,?,?)',pending)
-        vps_proc,vps_url = start_vps(stack,binaries/'empmod-team',root/'vps',workspace_port)
+        vps_proc,vps_url = start_vps(stack,binaries/'empt-server',root/'vps',workspace_port)
         personal = wait_for(lambda: (usage if (usage := member.team('usage'))['rows'][0]['requests'] else None))
         assert [(row['name'],row['requests'],row['budget_nanos']) for row in personal['rows']]==[
             (application['nickname'],1,1_000_000_000)], personal
@@ -2232,7 +2277,7 @@ def main():
         assert all(not path.exists() for path in imported)
         assert Path(personal_auth).read_bytes()==personal_saved and member.auth.read_bytes()==original_auth
         checks.append('Signing out and uninstalling each delete team credential files and preserve personal credentials, even when the ownership file is missing during uninstall')
-        verify_workspace_backup(stack,root,binaries/'empmod-team',vps,admin,join_browser if not args.no_browser else None,downloads)
+        verify_workspace_backup(stack,root,binaries/'empt-server',vps,admin,join_browser if not args.no_browser else None,downloads)
         checks.append('Only the VPS maintainer can download the encrypted backup; a fresh VPS preserves identity, ledger and subscriptions and rejects a wrong password or existing destination')
         successor = next(row for row in vps.team('list_members')['members'] if row['name']=='mei')
         prior = admin.team('status')['identity']['member']['id']

@@ -144,6 +144,8 @@ pub(super) fn send(
     if let Some(token) = token {
         headers.insert("Authorization".into(), format!("Bearer {token}"));
     }
+    let activity = &state.backend.team.legacy_team_state.activity;
+    let active = token.filter(|token| activity.attach(token, &mut headers));
     let (method, body) = match (&endpoint.method, body) {
         (Method::Get, None) => (HttpMethod::Get, None),
         (Method::Post, Some(body)) => {
@@ -192,6 +194,7 @@ pub(super) fn send(
             && code == "workspace_authentication_required"
             && let Some(token) = token
         {
+            activity.acknowledge(token);
             let profile = &state.backend.team.legacy_team_state.profile;
             let mut locked = profile.store.lock().map_err(|_| Failure::unavailable())?;
             if let Some(store) = locked.as_mut()
@@ -200,16 +203,19 @@ pub(super) fn send(
                     .as_ref()
                     .is_some_and(|session| session.token == token)
             {
-                store.session = None;
-                store.sign_in_required = true;
+                store.expire_login(state);
                 profile
                     .write(&state.backend.configuration.vault, store)
                     .map_err(|_| Failure::unavailable())?;
                 drop(locked);
+                profile.notify_expiry(state);
                 let _ = after_commit(state, CommittedChange::Team);
             }
         }
         return Err(Failure(status, code.into()));
+    }
+    if let Some(token) = active {
+        activity.acknowledge(token);
     }
     Ok(body)
 }

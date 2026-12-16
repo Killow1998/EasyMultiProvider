@@ -1082,26 +1082,17 @@ dependencies = [
 
 [[package]]
 name = "emp-mod-team"
-version = "0.10.13-beta"
+version = "0.10.14-beta"
 dependencies = [
- "base64 0.22.1",
  "emp-modules",
- "emp-state",
- "getrandom 0.2.17",
- "jiff",
- "rusqlite",
- "scrypt",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tiny_http",
  "url",
 ]
 
 [[package]]
 name = "emp-mod-team-api3"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "axum",
  "emp-files",
@@ -1266,6 +1257,24 @@ dependencies = [
  "tar",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "empt-server"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "emp-modules",
+ "emp-state",
+ "getrandom 0.2.17",
+ "jiff",
+ "rusqlite",
+ "scrypt",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tiny_http",
 ]
 
 [[package]]

@@ -159,9 +159,11 @@ each with a `.sha256` sidecar, plus `EMP-module-compat-v1.json`.
 A Core release tag must be `v` plus the Cargo workspace version. A standalone
 API3 module tag is `emp-mod-<id>-api3-v<module_version>`; it validates and
 publishes 11 assets: the five platform binaries for that module, their sidecars
-and the compatibility manifest. For the VPS service, tag
-`emp-mod-team-api2-v<module_version>` to build the current Team server and
-publish its five binaries and five checksum files. The API2 assets in the Core
+and the compatibility manifest. Build the independent workspace server with
+`cargo xtask package-server`. The tag `empt-server-v<version>` must match
+`crates/empt-server/Cargo.toml`. It publishes the five server binaries and their
+checksums without changing the latest EMP Core release. Server packages do not
+participate in desktop module installation or updates. The API2 assets in the Core
 release remain frozen for older installations. The workflow
 rejects missing or unexpected artifacts, bad checksums, and an existing tag
 that targets another commit. macOS downloads remain unsigned until Developer
