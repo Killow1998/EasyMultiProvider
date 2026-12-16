@@ -6,7 +6,7 @@ use crate::modules::{
     team_client,
 };
 use emp_modules::{
-    handshake::{ACTIVATE_STATE, AERO_ACTIVATE, AERO_DRAIN, AERO_ID},
+    handshake::{ACTIVATE_STATE, AERO_ACTIVATE, AERO_DRAIN, AERO_ID, AeroActivated},
     peer::{CallError, ErrorCode, ProcessDiagnostics},
     team_host::WRITER_PROBE,
 };
@@ -275,6 +275,7 @@ impl PreparedV3<'_> {
         probe: &Probe<'_>,
         rolled_back_from: Option<String>,
         checked: bool,
+        aero_snapshot: Option<Arc<serde_json::Value>>,
     ) -> Result<(), StartError> {
         let registry = &probe.modules.registry;
         let id = probe.module.id();
@@ -291,13 +292,13 @@ impl PreparedV3<'_> {
             .activate_state_dir(&self.state_dir)
             .map_err(StartError::Storage)?;
         let active = self.active.take().unwrap();
-        if id == AERO_ID || active.needs_state_dir {
+        let migrate_aero_pairs = if id == AERO_ID || active.needs_state_dir {
             let method = if id == AERO_ID {
                 AERO_ACTIVATE
             } else {
                 ACTIVATE_STATE
             };
-            active
+            let reply = active
                 .connection
                 .call(method, serde_json::json!(self.state_dir), deadline)
                 .map_err(|error| match error {
@@ -309,24 +310,41 @@ impl PreparedV3<'_> {
                     }
                     _ => incompatible(error),
                 })?;
-        }
+            id == AERO_ID
+                && matches!(
+                    serde_json::from_value(reply)
+                        .map_err(|_| StartError::Candidate("incompatible_module"))?,
+                    Some(AeroActivated::MigrateLegacyPairs)
+                )
+        } else {
+            false
+        };
         if id == host::TEAM && !checked {
             self.activate_team(probe, &active)?;
         }
         let process = &mut self.process;
         let artifact = self.artifact.clone();
-        let active = probe
-            .owner
-            .publish_v3(active, rolled_back_from, |active| {
-                let process = process.take().unwrap();
-                process.authorize_callbacks();
-                diagnostics.phase("active");
-                active.attach(artifact, process);
-            })
-            .map_err(|error| match error {
-                "module_stopped" => StartError::Candidate(error),
-                _ => StartError::Host(io::Error::other(error)),
-            })?;
+        let connection = active.connection.clone();
+        let publish = |commit: &mut dyn FnMut()| {
+            probe
+                .owner
+                .publish_v3(active, rolled_back_from, |active| {
+                    commit();
+                    let process = process.take().unwrap();
+                    process.authorize_callbacks();
+                    diagnostics.phase("active");
+                    active.attach(artifact, process);
+                })
+                .map_err(|error| match error {
+                    "module_stopped" => StartError::Candidate(error),
+                    _ => StartError::Host(io::Error::other(error)),
+                })
+        };
+        let active = if migrate_aero_pairs {
+            probe.migrate_aero_pairs(aero_snapshot, &connection, publish)?
+        } else {
+            publish(&mut || {})?
+        };
         let registry = Arc::downgrade(registry);
         let mut disconnected = active.disconnected.clone();
         let generation = active.generation;

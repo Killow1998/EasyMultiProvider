@@ -179,7 +179,7 @@ function redact(text) {
   return text.replace(/((?:bootstrap|recovery|session|token)[="':\s]+)[^&\s",}]+/gi, '$1[redacted]');
 }
 
-async function startEmp(binary, root, options) {
+async function startEmp(binary, root, options, restart) {
   const environment = isolatedEnvironment(root);
   if (options.release) {
     environment.EMP_UPDATE_TEST_REPOSITORY_URL = options.release.repositoryURL;
@@ -189,19 +189,21 @@ async function startEmp(binary, root, options) {
     'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'APPDATA',
     'LOCALAPPDATA', 'TMPDIR', 'TMP', 'TEMP'].includes(key))
     .map(([, path]) => mkdir(path, { recursive: true, mode: 0o700 })));
-  if (options.nativeAuth) await writeFile(join(environment.CODEX_HOME, 'auth.json'), JSON.stringify(options.nativeAuth), { mode: 0o600 });
-  if (options.nativeConfig !== undefined) await writeFile(join(environment.CODEX_HOME, 'config.toml'), options.nativeConfig, { mode: 0o600 });
-  if (options.invalidMasterKey) {
+  if (!restart && options.nativeAuth) await writeFile(join(environment.CODEX_HOME, 'auth.json'), JSON.stringify(options.nativeAuth), { mode: 0o600 });
+  if (!restart && options.nativeConfig !== undefined) await writeFile(join(environment.CODEX_HOME, 'config.toml'), options.nativeConfig, { mode: 0o600 });
+  if (!restart && options.invalidMasterKey) {
     await mkdir(join(root, 'state'), { mode: 0o700 });
     await writeFile(join(root, 'state/master.key'), 'invalid-fixture-key', { mode: 0o600 });
   }
   const catalogPath = join(root, 'native-models.json');
-  await writeFile(catalogPath, JSON.stringify({ models: options.catalog || [] }));
   const configPath = join(root, 'config.json');
-  await writeFile(configPath, JSON.stringify({ auto_enable_on_start: false, language: 'en',
-    native_catalog_path: catalogPath, codex_base_url: 'http://127.0.0.1:9/v1',
-    ...options.config }), { mode: 0o600 });
-  await options.prepareModules?.(join(root, "state/modules"));
+  if (!restart) {
+    await writeFile(catalogPath, JSON.stringify({ models: options.catalog || [] }));
+    await writeFile(configPath, JSON.stringify({ auto_enable_on_start: false, language: 'en',
+      native_catalog_path: catalogPath, codex_base_url: 'http://127.0.0.1:9/v1',
+      ...options.config }), { mode: 0o600 });
+    await options.prepareModules?.(join(root, "state/modules"));
+  }
   const port = await freePort();
   const child = spawn(binary, ['serve', '--config', configPath, '--host', '127.0.0.1', '--port', String(port)], {
     cwd: root, env: environment, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
@@ -332,9 +334,16 @@ export const test = base.extend({
       await use(async (options = {}) => {
         const root = await mkdtemp(join(tmpdir(), 'emp-web-'));
         roots.push(root);
-        const app = await startEmp(binary.path, root, options);
-        instances.push(app);
-        return app;
+        const start = async restart => {
+          const app = await startEmp(binary.path, root, options, restart);
+          instances.push(app);
+          app.restart = async () => {
+            await app.stop();
+            return start(true);
+          };
+          return app;
+        };
+        return start(false);
       });
     } finally {
       try {

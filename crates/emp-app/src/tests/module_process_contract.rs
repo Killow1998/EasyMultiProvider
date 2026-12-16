@@ -234,7 +234,7 @@ fn module_fixture() {
             manifest.module_version.clear();
         }
         if mode == "incompatible" {
-            manifest.host_api.min_minor = 1;
+            manifest.host_api.min_minor = HOST_API_V3.minor + 1;
         }
         if mode == "array-reply" {
             return Ok(json!([manifest, 12345]));
@@ -718,7 +718,7 @@ async fn rejected_manifests_report_all_validation_errors_and_reap_the_child() {
             vec![ManifestError::IncompatibleHostApi {
                 required: ApiRequirement {
                     major: 3,
-                    min_minor: 1,
+                    min_minor: HOST_API_V3.minor + 1,
                 },
                 host: HOST_API_V3,
             }],

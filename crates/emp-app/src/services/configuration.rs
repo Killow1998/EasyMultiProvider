@@ -219,6 +219,26 @@ impl<'a> ConfigurationEdit<'a> {
         Ok(result)
     }
 
+    pub(super) fn commit_activation<T, E: From<ConfigError> + From<emp_state::FilesystemError>>(
+        &mut self,
+        candidate: Option<&Value>,
+        stage: impl FnOnce(&mut FileTransaction) -> Result<(), E>,
+        activate: impl FnOnce(&mut dyn FnMut()) -> Result<T, E>,
+    ) -> Result<T, E> {
+        with_file_transaction(|files| {
+            let mut saved = candidate
+                .map(|value| self.persist(value, files))
+                .transpose()?;
+            stage(files)?;
+            activate(&mut || {
+                files.commit();
+                if let Some(saved) = saved.take() {
+                    self.current.0.publish(saved);
+                }
+            })
+        })
+    }
+
     /// Account operations may already have staged credential files while
     /// holding their refresh lock. Finish those files and config atomically.
     pub(super) fn commit_files(

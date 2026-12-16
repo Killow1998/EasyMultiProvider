@@ -1,3 +1,4 @@
+mod aero_migration;
 mod packages;
 mod v3;
 
@@ -1099,6 +1100,11 @@ impl<'a> Probe<'a> {
                         continue;
                     }
                 };
+                let aero_snapshot = if self.module == Module::Aero && enabled.is_some() {
+                    self.aero_migration_snapshot()
+                } else {
+                    None
+                };
                 let deployment = host
                     .prepare(modules, self.module, artifact, path, offered.is_none())
                     .and_then(|candidate| {
@@ -1131,7 +1137,7 @@ impl<'a> Probe<'a> {
                                     if !deferred {
                                         probe.check_private_state(false)?;
                                     }
-                                    candidate.publish(probe, rollback, deferred)
+                                    candidate.publish(probe, rollback, deferred, aero_snapshot)
                                 } else {
                                     probe.owner.select_protocol(Protocol::V3);
                                     Ok(())

@@ -32,7 +32,7 @@ impl SettingsSection {
     }
 }
 
-pub const HOST_API_V3: HostApi = HostApi { major: 3, minor: 0 };
+pub const HOST_API_V3: HostApi = HostApi { major: 3, minor: 1 };
 pub const READ_PANEL: &str = "module.panel.read";
 
 #[derive(Deserialize, Serialize)]

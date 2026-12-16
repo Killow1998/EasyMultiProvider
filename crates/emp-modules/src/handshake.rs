@@ -8,6 +8,8 @@ pub const ACTIVATE_STATE: &str = "module.activate_state";
 pub const AERO_ID: &str = "aero";
 pub const AERO_DRAIN: &str = "aero.drain";
 pub const AERO_ACTIVATE: &str = "aero.activate";
+pub const AERO_LEGACY_PAIRS: &str = "aero.legacy_pairs";
+pub const AERO_LEGACY_PAIRS_MINOR: u16 = 1;
 pub const ROUTE_ID_HEADER: &str = "x-emp-route-id";
 pub const OPERATION_HEADER: &str = "x-emp-operation";
 pub const LIFECYCLE: &str = "lifecycle";
@@ -15,6 +17,18 @@ pub const TEAM_OPERATIONS: &str = "team_operations";
 pub const TEAM_NOTICE: &str = "team_notice";
 pub const DIAGNOSTICS: &str = "diagnostics";
 pub const STATE_CHECK: &str = "state_check";
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AeroActivated {
+    MigrateLegacyPairs,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct LegacyAeroPair {
+    pub id: String,
+    pub name: String,
+}
 
 pub type Capabilities = BTreeMap<String, u16>;
 

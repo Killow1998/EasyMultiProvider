@@ -270,7 +270,7 @@ fn packaged_api3_cold_start_and_disable() {
     let mut config: Value =
         serde_json::from_slice(&fs::read(&workspace.config_path).unwrap()).unwrap();
     config["aero_profiles"] = json!([{"id":"aero/cold","name":"Cold",
-        "planner":{"model":"responses/model"},"executor":{"model":"responses/model"}}]);
+        "planner":{"model":"responses/model","effort":"high"},"executor":{"model":"responses/model"}}]);
     workspace.write_config(config);
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
@@ -811,6 +811,9 @@ fn inference_fixture(upstream: &Upstream) -> Workspace {
     pair["route_names"] = json!(["aero/Retained"]);
     config["aero_profiles"] = json!([pair]);
     workspace.write_config(config);
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("aero-legacy-pairs.json"), "[]").unwrap();
     workspace
 }
 
@@ -1296,7 +1299,10 @@ fn packaged_aero_uses_the_last_legacy_owner_for_execution() {
     }));
     let mut pair_one = pair("aero/first", "A%", "first/model");
     pair_one["executor"]["model"] = json!("first/model");
-    config["aero_profiles"] = json!([pair_one, pair("aero/last", "A%25", "responses/model")]);
+    pair_one["planner"]["effort"] = json!("high");
+    let mut pair_two = pair("aero/last", "A%25", "responses/model");
+    pair_two["planner"]["effort"] = json!("high");
+    config["aero_profiles"] = json!([pair_one, pair_two]);
     workspace.write_config(config);
 
     for v3 in [false, true] {
