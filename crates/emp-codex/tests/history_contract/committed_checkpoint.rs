@@ -1,6 +1,13 @@
 use super::support::*;
 use super::*;
-use std::collections::BTreeMap;
+fn checkpoint_text(reader: &CodexHomeHistoryReader) -> String {
+    let checkpoint =
+        json!({"type":"compaction","encrypted_content":"fixture-committed-checkpoint"});
+    let snapshot = reader
+        .read_compaction_history(&anchor(), checkpoint.as_object().unwrap())
+        .unwrap();
+    visible_text(&snapshot)
+}
 
 fn failed_turn_checkpoint() -> Vec<Value> {
     vec![
@@ -24,7 +31,7 @@ fn failed_turn_checkpoint() -> Vec<Value> {
 }
 
 #[test]
-fn model_switch_recovers_exact_committed_checkpoint_from_a_failed_turn() {
+fn archive_reader_recovers_exact_committed_checkpoint_from_a_failed_turn() {
     for compressed in [false, true] {
         let directory = fixture_dir().unwrap();
         let records = failed_turn_checkpoint();
@@ -42,19 +49,9 @@ fn model_switch_recovers_exact_committed_checkpoint_from_a_failed_turn() {
         // checkpoint supplied by the switching client authorizes its prefix.
         let resumed = reader.read_visible_history(&anchor()).unwrap();
         assert!(!visible_text(&resumed).contains("visible work before"));
-        let request = json!({"model":"fixture/claude-opus","input":[
-            {"type":"compaction","encrypted_content":"fixture-committed-checkpoint"},
-            {"type":"message","role":"user","content":"later turn is already in the request tail"}
-        ],"client_metadata":{"x-codex-turn-metadata":json!({"thread_id":THREAD,"turn_id":TURN}).to_string()}});
-        let prepared = emp_context::prepare_owned(request, &BTreeMap::new(), false, &reader)
-            .expect("the committed checkpoint survives its owner's later failure");
-        let text = prepared.to_string();
+        let text = checkpoint_text(&reader);
         assert!(text.contains("visible work before the committed checkpoint"));
-        assert_eq!(
-            text.matches("later turn is already in the request tail")
-                .count(),
-            1
-        );
+        assert!(!text.contains("later turn is already"));
         assert!(!text.contains("failed suffix"));
         assert!(!text.contains("private reasoning"));
         assert!(!text.contains("encrypted_content"));
@@ -113,12 +110,7 @@ fn committed_checkpoint_recovery_does_not_reuse_an_older_summary() {
     );
     let directory = build_home(&records);
     let reader = CodexHomeHistoryReader::new(directory.path());
-    let request = json!({"input":[
-        {"type":"compaction","encrypted_content":"fixture-committed-checkpoint"},
-        {"role":"user","content":"continue after checkpoint"}
-    ],"client_metadata":{"x-codex-turn-metadata":json!({"thread_id":THREAD,"turn_id":TURN}).to_string()}});
-    let prepared = emp_context::prepare_owned(request, &BTreeMap::new(), false, &reader).unwrap();
-    let text = prepared.to_string();
+    let text = checkpoint_text(&reader);
     assert!(text.contains("earlier successful summary"), "{text}");
     assert!(
         text.contains("visible work before the committed checkpoint"),
@@ -171,12 +163,7 @@ fn committed_child_checkpoint_recovery_preserves_inherited_history() {
     let path = write_rollout(directory.path(), &records);
     state_database(directory.path(), &path);
     let reader = CodexHomeHistoryReader::new(directory.path());
-    let request = json!({"input":[
-        {"type":"compaction","encrypted_content":"fixture-committed-checkpoint"},
-        {"role":"user","content":"continue child"}
-    ],"client_metadata":{"x-codex-turn-metadata":json!({"thread_id":THREAD,"turn_id":TURN}).to_string()}});
-    let prepared = emp_context::prepare_owned(request, &BTreeMap::new(), false, &reader).unwrap();
-    let text = prepared.to_string();
+    let text = checkpoint_text(&reader);
     assert!(text.contains("inherited work before the fork"), "{text}");
     assert!(
         text.contains("visible work before the committed checkpoint"),
@@ -215,17 +202,12 @@ fn inherited_committed_checkpoint_recovery_stops_at_the_fork() {
     );
     state_database(directory.path(), &path);
     let reader = CodexHomeHistoryReader::new(directory.path());
-    let request = json!({"input":[
-        {"type":"compaction","encrypted_content":"fixture-committed-checkpoint"},
-        {"role":"user","content":"child's visible tail"}
-    ],"client_metadata":{"x-codex-turn-metadata":json!({"thread_id":THREAD,"turn_id":TURN}).to_string()}});
-    let prepared = emp_context::prepare_owned(request, &BTreeMap::new(), false, &reader).unwrap();
-    let text = prepared.to_string();
+    let text = checkpoint_text(&reader);
     assert!(
         text.contains("visible work before the committed checkpoint"),
         "{text}"
     );
-    assert_eq!(text.matches("child's visible tail").count(), 1, "{text}");
+    assert!(!text.contains("child's visible tail"));
     assert!(!text.contains("failed suffix"), "{text}");
     let unavailable = json!({"type":"compaction","encrypted_content":"post-fork-checkpoint"});
     assert_eq!(

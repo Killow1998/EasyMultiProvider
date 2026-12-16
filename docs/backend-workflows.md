@@ -99,22 +99,21 @@ the HTTP handler owns authentication and read-only forwarding.
 
 ## History and destination context contracts
 
-Codex owns durable threads and history. Request routing reads visible history
-only when needed and never writes Codex databases or rollouts; explicit local
-history repair is a separate operation. `previous_response_id` is transport
-continuity, not permission to reconstruct history. Explicit thread identity is
-distinct from the `session-id` cache-affinity key, and WebSocket turn metadata
-comes from the current request rather than stale handshake metadata.
-Without explicit thread identity, EMP uses `session-id` to locate history only
-when the `version` header identifies a stable Codex 0.x release at or below
-`0.154.0`. If the version is missing, unrecognized, a prerelease, or above the
-cutoff, `session-id` alone leaves the history thread unidentified.
+Codex supplies the working window. Normal requests, WebSocket turns and
+module history projections use that input, not an expansion from a rollout.
+Reading stored history and repairing local sessions are separate operations.
+`previous_response_id` provides transport continuity. The summary cache
+uses thread identity from the current request, not stale handshake metadata.
+For stable Codex 0.x through 0.154.0, `session-id` can identify the thread
+when explicit identity is absent. Otherwise it is only a cache-affinity key.
 
 Destination compaction preserves the active request and complete tool pairs,
 retains the newest complete history units and summarizes only older visible
-context through the selected destination. An oversized atomic unit fails
-explicitly instead of being clipped. Summary calls do not recursively prepare
-history or execute tools. The final translated payload, including tool schemas
+context through the selected destination. Historical tool images remain image
+parts instead of being embedded in JSON text. Only the data-only representation
+of an oversized historical tool exchange can be split across summary requests.
+Active turns and retained exchanges are never split or clipped. Summary calls
+do not recursively prepare history or execute tools. See [checkpoint reuse](sidechat-history.md). The final translated payload, including tool schemas
 and output reserve, must pass Context Guard before normal generation. Context
 calibration belongs to the endpoint/deployment/model/protocol identity. Only
 explicit context failures lower its bound; network, authentication and rate-limit

@@ -103,7 +103,7 @@ fn external_to_native_http_switch_preserves_visible_tool_history_and_headers() {
 }
 
 #[test]
-fn short_to_long_native_history_fork_uses_exact_checkpoint_and_never_reads_later_parent_tail() {
+fn sidechat_keeps_current_tool_pairs_without_reading_parent_history() {
     for (protocol, model, path, reply) in [
         (
             "responses",
@@ -146,50 +146,6 @@ fn assert_sidechat_replay(protocol: &str, model: &str, expected_path: &str, repl
     let config_path = root.join("config.json");
     let thread_id = "01a00000-0000-7000-8000-000000000001";
     let child_id = "01a00000-0000-7000-8000-000000000002";
-    let rollout_path = codex_home.join("parent.jsonl");
-    let records = [
-        json!({"type":"session_meta","payload":{"id":thread_id,"history_mode":"legacy"}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"before"}}),
-        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"prefix-call","output":"stored tool output"}}),
-        json!({"type":"response_item","payload":{"type":"message","role":"user","content":"parent reference"}}),
-        json!({"type":"response_item","payload":{"type":"tool_search_call","execution":"server","arguments":{"query":"weather"}}}),
-        json!({"type":"response_item","payload":{"type":"tool_search_output","execution":"server","status":"completed",
-            "tools":[{"type":"function","name":"lookup_fixture","parameters":{"type":"object","properties":{}}}]}}),
-        json!({"type":"response_item","payload":{"type":"function_call","name":"read_fixture","arguments":"{}","call_id":"saved-call"}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"before"}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"compact"}}),
-        json!({"type":"compacted","payload":{"message":"","replacement_history":[
-            {"type":"compaction","encrypted_content":"inherited-checkpoint"},
-            {"type":"function_call","name":"read_fixture","arguments":"{}","call_id":"saved-call"}]}}),
-        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"compact"}}),
-        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"later"}}),
-        json!({"type":"response_item","payload":{"type":"message","role":"user","content":"DO NOT LEAK LATER PARENT"}}),
-        json!({"type":"compacted","payload":{"message":"","replacement_history":[{"type":"compaction","encrypted_content":"newer-checkpoint"}]}}),
-    ];
-    std::fs::write(
-        &rollout_path,
-        records
-            .iter()
-            .map(|record| format!("{record}\n"))
-            .collect::<String>(),
-    )
-    .expect("write parent rollout");
-    let database = rusqlite::Connection::open(codex_home.join("state_5.sqlite"))
-        .expect("open Codex state database");
-    database
-        .execute(
-            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, history_mode TEXT, model TEXT)",
-            [],
-        )
-        .expect("create threads table");
-    database
-        .execute(
-            "INSERT INTO threads VALUES (?1, ?2, 'legacy', 'gpt-native')",
-            rusqlite::params![thread_id, rollout_path.to_str().unwrap()],
-        )
-        .expect("register parent rollout");
-    drop(database);
-
     std::fs::write(
         &config_path,
         serde_json::to_vec_pretty(&json!({
@@ -221,8 +177,14 @@ fn assert_sidechat_replay(protocol: &str, model: &str, expected_path: &str, repl
     let body = json!({
         "model":"long/model",
         "input":[
+            {"type":"message","role":"user","content":"parent reference"},
+            {"type":"tool_search_call","execution":"server","arguments":{"query":"weather"}},
+            {"type":"tool_search_output","execution":"server","status":"completed",
+                "tools":[{"type":"function","name":"lookup_fixture","parameters":{"type":"object","properties":{}}}]},
             {"type":"function_call","call_id":"prefix-call","name":"read_prefix","arguments":"{}"},
             {"type":"compaction","encrypted_content":"inherited-checkpoint"},
+            {"type":"function_call_output","call_id":"prefix-call","output":"retained tool output"},
+            {"type":"function_call","call_id":"saved-call","name":"read_fixture","arguments":"{}"},
             {"type":"function_call_output","call_id":"saved-call","output":"actual tool output"},
             {"type":"message","role":"user","content":"Side conversation boundary: reference only"},
             {"type":"message","role":"user","content":"side question"}
@@ -257,7 +219,7 @@ fn assert_sidechat_replay(protocol: &str, model: &str, expected_path: &str, repl
     }
     assert!(
         observed.to_string().contains("lookup_fixture"),
-        "{protocol}: {observed}"
+        "{protocol}"
     );
     let transcript = observed
         .get("input")
@@ -298,7 +260,7 @@ fn assert_sidechat_replay(protocol: &str, model: &str, expected_path: &str, repl
         json!(exchange),
         json!([
             ["prefix-call", "read_prefix"],
-            ["prefix-call", "stored tool output"],
+            ["prefix-call", "retained tool output"],
             ["saved-call", "read_fixture"],
             ["saved-call", "actual tool output"]
         ]),
@@ -307,9 +269,7 @@ fn assert_sidechat_replay(protocol: &str, model: &str, expected_path: &str, repl
     assert!(rendered.contains("parent reference"), "{rendered}");
     assert!(rendered.contains("Side conversation boundary: reference only"));
     assert!(rendered.contains("side question"));
-    assert!(!rendered.contains("DO NOT LEAK LATER PARENT"), "{rendered}");
     assert!(!rendered.contains("inherited-checkpoint"), "{rendered}");
-    assert!(!rendered.contains("newer-checkpoint"), "{rendered}");
     assert_eq!(observed["model"], model);
     server
         .shutdown()

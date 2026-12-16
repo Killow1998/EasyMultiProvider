@@ -82,6 +82,9 @@ impl HistoryDiagnostic {
             "compaction_identity_ambiguous" => {
                 "More than one local checkpoint matches this request. EMP cannot safely choose a history boundary."
             }
+            "opaque_replacement_unavailable" => {
+                "This service cannot read the encrypted checkpoint and the request has no visible context. Continue on the original service or provide a visible summary."
+            }
             "compaction_summary_missing" => {
                 "The visible history has no recoverable compaction boundary or summary. Continue in the original task or provide its visible context in a new task."
             }

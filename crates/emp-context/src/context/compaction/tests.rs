@@ -1,4 +1,4 @@
-use super::summary::{MAP_PROMPT, MAX_SUMMARY_REQUESTS, message, summary_body, summary_item};
+use super::summary::{MAP_PROMPT, MAX_SUMMARY_REQUESTS, summary_body, summary_item};
 use super::*;
 use crate::context::assess;
 use serde_json::json;
@@ -73,7 +73,7 @@ fn incremental_estimate_matches_materialized_request_estimates() {
         &input_view_value(&final_body(&root, Some("xx"), &[], &active, &[])),
         2,
     );
-    let mut summary = IncrementalEstimate::new(&summary_body("m", &[], MAP_PROMPT, 7), 1);
+    let mut summary = IncrementalEstimate::new(&summary_body("m", vec![], MAP_PROMPT, 7), 1);
     let mut retained = Vec::new();
     for item in items {
         let cost = [json_cost(&item, 2).unwrap()];
@@ -89,7 +89,12 @@ fn incremental_estimate_matches_materialized_request_estimates() {
         assert_eq!(estimate.tokens_with(&cost), direct);
         assert_eq!(
             summary.tokens_with(&summary_cost),
-            estimate_json_tokens(&summary_body("m", &retained, MAP_PROMPT, 7))
+            estimate_json_tokens(&summary_body(
+                "m",
+                flatten(&retained).into_iter().map(summary_item).collect(),
+                MAP_PROMPT,
+                7
+            ))
         );
         estimate.extend(&cost);
         summary.extend(&summary_cost);
@@ -245,6 +250,7 @@ fn interrupted_compaction_reuses_only_successful_batches() {
         assert_eq!(stats.failed_stage, failure);
         if failure.is_some() {
             assert_eq!(result.unwrap_err(), "summary_call_failed");
+            assert_eq!(cache.encode_checkpoints(), b"[]");
         } else {
             assert!(stats.batch_hits > 2);
             assert_eq!(stats.map_calls, 0);
@@ -340,6 +346,45 @@ fn explicit_active_start_cannot_split_a_tool_exchange_during_compaction() {
     let input = result["input"].as_array().unwrap();
     assert_eq!(input[1..], body["input"].as_array().unwrap()[1..]);
     assert!(input[0].to_string().contains("older context"));
+}
+
+#[test]
+fn historical_tool_media_and_large_text_survive_summary_packing() {
+    let url = format!("data:image/png;base64,{}", "abcd".repeat(6000));
+    let text = "答🌎".repeat(4800);
+    let call = json!({"type":"function_call","call_id":"one","name":"read","arguments":"{}"});
+    let output = json!({"type":"function_call_output","call_id":"one","output":[
+        {"type":"input_text","text":text},
+        {"type":"input_image","image_url":url}
+    ]});
+    let active = message("continue");
+    let body = json!({"model":"m","input":[call,output,active],"_emp_active_input_start":2});
+    let mut images = Vec::new();
+    let mut records = String::new();
+    let result = compact_with(&body, &Map::new(), 6200, |request| {
+        assert!(
+            estimate_json_tokens(request).unwrap() + request["max_output_tokens"].as_u64().unwrap()
+                <= 6200
+        );
+        for item in request["input"].as_array().unwrap() {
+            for part in item["content"].as_array().unwrap() {
+                if let Some(url) = part["image_url"].as_str() {
+                    images.push(url.to_owned());
+                }
+                if let Some(record) = part["text"].as_str() {
+                    assert!(!record.contains("base64,"));
+                    if let Some((_, fragment)) = record.split_once(":\n") {
+                        records.push_str(fragment);
+                    }
+                }
+            }
+        }
+        Ok("summary".to_owned())
+    })
+    .unwrap();
+    assert!(records.contains(&text));
+    assert_eq!(images, [url]);
+    assert_eq!(result["input"].as_array().unwrap().last(), Some(&active));
 }
 
 #[test]

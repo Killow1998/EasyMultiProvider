@@ -1,8 +1,6 @@
 use crate::app::ServerState;
 use crate::server::disconnect::{UpstreamCancel, WebSocketDisconnect};
-use crate::services::history::{
-    DestinationPrepareError, prepare_destination_context, prepare_history,
-};
+use crate::services::history::{DestinationPrepareError, prepare_destination_context};
 use crate::services::observation::request::{Phase, RequestObservation};
 use crate::services::request_preparation::{
     PreparedRequest, RequestOperation, RequestPreparationError, prepare_request,
@@ -80,7 +78,7 @@ impl<'a> ContextPreparation<'a> {
         observation: &mut RequestObservation,
         disconnect: Option<&WebSocketDisconnect>,
     ) -> Result<Value, PrepareFailure<'a>> {
-        let mut body = websocket_object(block_in_place(|| self.history(body))?)?;
+        let mut body = websocket_object(self.history(body)?)?;
         observation.phase(Phase::PrepareDestination);
         if self.route.can_try_cpa_websocket() {
             if body["previous_response_id"].is_string() {
@@ -103,7 +101,12 @@ impl<'a> ContextPreparation<'a> {
     }
 
     fn history(&self, body: Value) -> Result<Value, PrepareFailure<'a>> {
-        prepare_history(self.state, self.route, body, self.headers).map_err(PrepareFailure::History)
+        emp_context::prepare_window(
+            body,
+            self.headers,
+            self.route.dialect == emp_domain::Dialect::CodexNative,
+        )
+        .map_err(PrepareFailure::History)
     }
 
     fn destination(

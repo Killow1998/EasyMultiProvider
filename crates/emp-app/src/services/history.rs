@@ -3,29 +3,17 @@ use crate::services::compaction::compaction_summary_body;
 use crate::services::compaction::has_trailing_compaction_trigger;
 use crate::services::compaction::summary_output;
 use crate::util::projection_ids;
-use emp_context::HistoryError;
 use emp_domain::ResolvedRoute;
 use emp_router::RouterError;
 use emp_router::project_external_payload;
 use emp_router::protocol_candidates;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-pub(crate) fn prepare_history(
-    state: &ServerState,
-    route: &ResolvedRoute,
-    body: Value,
-    incoming: &BTreeMap<String, String>,
-) -> Result<Value, HistoryError> {
-    let reader = emp_codex::history::CodexHomeHistoryReader::new(&state.backend.codex.home);
-    emp_context::prepare_owned(
-        body,
-        incoming,
-        route.dialect == emp_domain::Dialect::CodexNative,
-        &reader,
-    )
-}
+mod checkpoints;
+pub(crate) use checkpoints::Checkpoints;
 
 pub(crate) enum DestinationPrepareError {
     Collaboration {
@@ -132,16 +120,25 @@ pub(crate) fn prepare_destination_context(
     };
     let mut summary_failure = None;
     let mut summary_activity = None;
-    let lineage = body
+    let thread_id = body
         .as_object()
         .and_then(|root| emp_context::request_history_anchor(root, incoming).ok())
-        .and_then(|anchor| anchor.forked_from_thread_id.or(anchor.thread_id));
-    let scope = lineage.as_deref().map(|thread| {
+        .and_then(|anchor| anchor.thread_id);
+    let vault = &state.backend.configuration.vault;
+    let provider = candidate.provider.value();
+    let mut identity = Sha256::new();
+    for field in ["auth_mode", "api_key", "vertex"] {
+        serde_json::to_writer(&mut identity, &provider.get(field))
+            .expect("serialize service identity");
+    }
+    let identity = format!("{:x}", identity.finalize());
+    let scope = thread_id.as_deref().map(|thread| {
         [
             thread,
             candidate.provider_id.as_str(),
             candidate.endpoint_fingerprint.as_str(),
             candidate.deployment_identity.as_str(),
+            identity.as_str(),
             candidate.upstream_model.as_str(),
             candidate.protocol.as_config_str(),
         ]
@@ -151,9 +148,12 @@ pub(crate) fn prepare_destination_context(
         &body,
         candidate.model.value(),
         safe_budget,
-        scope
-            .as_ref()
-            .map(|scope| (&state.backend.history_summaries, scope.as_slice())),
+        scope.as_ref().map(|scope| {
+            (
+                state.backend.history_summaries.load(vault),
+                scope.as_slice(),
+            )
+        }),
         &mut stats,
         |summary_body| {
             let (ids, request_id) = match (projection_ids(), crate::util::random_hex(8)) {
@@ -214,9 +214,16 @@ pub(crate) fn prepare_destination_context(
             }
         },
     );
+    let saved = (scope.is_some() && compacted.is_ok() && stats.map_calls + stats.merge_calls > 0)
+        .then(|| state.backend.history_summaries.save(vault));
     state.backend.diagnostics.journal.event(
-        "info", "history_compaction",
-        &serde_json::json!({"request_id": crate::services::observation::request::request_id(incoming),"summary": stats}),
+        "info",
+        "history_compaction",
+        &serde_json::json!({
+            "request_id": crate::services::observation::request::request_id(incoming),
+            "summary": stats, "checkpoint_saved": saved, "reason": compacted.as_ref().err(),
+            "input_estimate": assessment.input_estimate, "safe_input_limit": safe_budget,
+        }),
     );
     let compacted = compacted.map_err(|reason| {
         if reason == "compaction_unit_too_large" {
