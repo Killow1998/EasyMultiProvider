@@ -13,7 +13,6 @@ use super::{
 use crate::server::raw_tcp::wire_timeout;
 use crate::{
     lifecycle::ServerHandle as RunningServer,
-    modules::identity::Caller,
     server::{
         ServerHandle,
         tests::{LOOPBACK, admission},
@@ -433,9 +432,9 @@ impl Fixture {
     }
 
     #[cfg(unix)]
-    fn with_legacy_planners(ids: &[&str]) -> Self {
+    fn with_planners(ids: &[&str]) -> Self {
         let directory = emp_test_support::fixture_dir().unwrap();
-        crate::tests::install_legacy_planners(directory.path(), ids);
+        crate::tests::install_planners(directory.path(), ids);
         Self::with_directory(directory)
     }
 
@@ -558,7 +557,7 @@ fn issue_gateway_fixture(state: &crate::app::ServerState, name: &str) -> Value {
 #[cfg(unix)]
 #[test]
 fn update_module_and_gateway_reads_keep_json_and_auth() {
-    let fixture = Fixture::with_legacy_planners(&["gateway", "decision"]);
+    let fixture = Fixture::with_planners(&["gateway", "decision"]);
     let device = issue_gateway_fixture(&fixture.server.state, "Parity device");
     let routes = [
         ("/api/updates", 1),
@@ -701,51 +700,34 @@ fn gateway_and_decision_module_gates_precede_management_authentication() {
     });
 }
 
+/// Records an artifact installed by a Core that predates the current module host; it is
+/// kept on disk but never started.
 #[cfg(unix)]
-fn install_panel_fixture(
+pub(crate) fn install_legacy_artifact(
     directory: &std::path::Path,
     module: emp_modules::Module,
-    panel: &str,
+    script: &str,
 ) -> String {
-    install_worker_fixture(directory, module, panel, "while read -r line; do :; done")
-}
-
-#[cfg(unix)]
-pub(crate) fn install_worker_fixture(
-    directory: &std::path::Path,
-    module: emp_modules::Module,
-    panel: &str,
-    handler: &str,
-) -> String {
-    use emp_modules::legacy_v2::{HOST_API, Hello, PROTOCOL, Reply};
     use sha2::{Digest, Sha256};
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
     let modules = directory.join("state/modules");
     fs::create_dir_all(&modules).unwrap();
-    let hello = serde_json::to_string(&Hello {
-        module,
-        version: crate::VERSION.into(),
-        module_version: Some(module.version().into()),
-        protocol: PROTOCOL,
-        host_api: Some(HOST_API),
-    })
-    .unwrap();
-    let reply = serde_json::to_string(&Reply {
-        value: json!(panel),
-        error: None,
-    })
-    .unwrap();
-    let worker = format!(
-        "#!/bin/sh\nprintf '%s\\n' '{hello}'\nread -r line\nprintf '%s\\n' '{reply}'\n{handler}\n"
-    );
+    let worker = format!("#!/bin/sh\n{script}\n");
     let revision = format!("{:x}", Sha256::digest(&worker));
-    let executable = modules.join(format!("{}-{revision}", module.id()));
-    fs::write(&executable, worker).unwrap();
-    fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(modules.join("modules.json"), json!({
-        (module.id()):{"enabled":true,"versions":{},"artifact":{"digest":revision,"version":module.version()}}
-    }).to_string()).unwrap();
+    emp_test_support::write_executable(
+        &modules.join(format!("{}-{revision}", module.id())),
+        &worker,
+    );
+    let installs = modules.join("modules.json");
+    let mut records = match fs::read(&installs) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => panic!("{installs:?}: {error}"),
+    };
+    records[module.id()] = json!({"enabled":true,"versions":{},
+        "artifact":{"digest":revision,"version":"2.0.0"}});
+    fs::write(installs, records.to_string()).unwrap();
     revision
 }
 
@@ -1047,12 +1029,22 @@ fn page_and_asset_misses_keep_status_and_origin_order() {
 #[test]
 fn module_panel_checks_origin_and_revision() {
     let directory = emp_test_support::fixture_dir().unwrap();
-    let panel = "export const panel = \"fixture\";\n";
-    let revision = install_panel_fixture(directory.path(), emp_modules::Module::Gateway, panel);
+    let panel = include_str!("../../../../emp-mod-gateway-api3/web/panel.js");
+    crate::tests::install_planners(directory.path(), &["gateway"]);
     Fixture::with_directory(directory).run_wire(async |fixture, address| {
         let port = fixture.port();
         let same_origin = format!("Origin: http://localhost:{port}");
-        let path = format!("/assets/module-gateway.js?revision={revision}");
+        let session = fixture.session();
+        let status = request(port, "GET", "/api/modules", &[&session], b"");
+        let status = json_body(&assert_wire(address, &status, false, 200).await);
+        let gateway = status["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "gateway")
+            .unwrap();
+        let path = gateway["ui"]["panel"]["url"].as_str().unwrap().to_owned();
+        let stale_path = format!("{path}-old");
         let reply = assert_wire(
             address,
             &request(port, "GET", &path, &[&same_origin], b""),
@@ -1067,13 +1059,7 @@ fn module_panel_checks_origin_and_revision() {
         );
         let stale = assert_wire(
             address,
-            &request(
-                port,
-                "GET",
-                "/assets/module-gateway.js?revision=old",
-                &[],
-                b"",
-            ),
+            &request(port, "GET", &stale_path, &[], b""),
             false,
             404,
         )
@@ -1113,7 +1099,7 @@ fn module_panel_checks_origin_and_revision() {
 #[test]
 fn team_uninstall_impact_is_available_after_disabling_the_worker() {
     let directory = emp_test_support::fixture_dir().unwrap();
-    install_panel_fixture(directory.path(), emp_modules::Module::Team, "fixture panel");
+    install_legacy_artifact(directory.path(), emp_modules::Module::Team, "exit 0");
     Fixture::with_directory(directory).run_wire(async |fixture, address| {
         let port = fixture.port();
         let session = fixture.session();
@@ -1137,129 +1123,6 @@ fn team_uninstall_impact_is_available_after_disabling_the_worker() {
         );
         let gateway = modules.iter().find(|row| row["id"] == "gateway").unwrap();
         assert_eq!(gateway["ui"]["uninstall_impact"], "keeps_data");
-    });
-}
-
-#[cfg(unix)]
-#[test]
-fn team_reads_preserve_identity_and_auth() {
-    use emp_modules::Module;
-
-    let directory = emp_test_support::fixture_dir().unwrap();
-    install_panel_fixture(directory.path(), Module::Team, "export const panel = {};");
-    let state_root = directory.path().join("state");
-    let workspace_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let member_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let vault = emp_state::VaultStore::from_sources(None, &state_root.join("master.key")).unwrap();
-    vault
-        .write_encrypted_json(
-            &state_root.join("team-profile.json"),
-            &json!({
-                "session": {
-                    "base": "https://team.invalid",
-                    "token": "fixture-team-session",
-                    "identity": {
-                "workspace": {"id":workspace_id},
-                "member": {"id":member_id,"publish":true},
-                        "native_usage": {"private":true},
-                    },
-                },
-                "imported": {},
-            }),
-        )
-        .unwrap();
-    std::fs::write(state_root.join("team-budget-notices.json"), json!([
-        {"workspace":workspace_id,"member":member_id,"day":1,"at":2,"reached":true,"used":10,"limit":10},
-        {"workspace":workspace_id,"member":"cccccccccccccccccccccccccccccccc","day":1,"at":2,"reached":true,"used":20,"limit":20},
-    ]).to_string()).unwrap();
-
-    Fixture::with_directory(directory).run_wire(async |fixture, address| {
-        let port = fixture.port();
-        let session = fixture.session();
-        let foreign_origin = "Origin: https://foreign.invalid";
-        for (path, cache_headers) in [
-            ("/api/team/status", 2),
-            ("/api/team/notices", 2),
-            ("/api/team/publish_source", 2),
-        ] {
-            let post = path.ends_with("/publish_source");
-            let signed = [&*session, "Accept: text/event-stream"];
-            let valid = |target: &str, headers: &[&str]| {
-                if post {
-                    json_request(port, target, headers, b"{}")
-                } else {
-                    request(port, "GET", target, headers, b"")
-                }
-            };
-            let reply = exchange_wire(address, &valid(path, &signed), !post).await;
-            let extra = (cache_headers == 2).then_some("Cache-Control: no-store");
-            let body = wire_contract::assert_json_read(path, &reply, extra);
-            match path {
-                "/api/team/status" => {
-                    assert_eq!(body["joined"], true);
-                    assert_eq!(body["identity"]["member"]["id"], member_id);
-                    assert!(body["identity"].get("native_usage").is_none());
-                    assert!(!body.to_string().contains("fixture-team-session"));
-                }
-                "/api/team/notices" => {
-                    assert_eq!(body.as_array().unwrap().len(), 1);
-                    assert_eq!(body[0]["used"], 10);
-                }
-                _ => assert_eq!(body, json!({})),
-            }
-            for (headers, status) in [
-                ([].as_slice(), 401),
-                ([&*session, &*session].as_slice(), 401),
-                (
-                    [&*session, foreign_origin].as_slice(),
-                    if post { 401 } else { 403 },
-                ),
-            ] {
-                assert_entry_error(address, &valid(path, headers), status).await;
-            }
-            let missing = format!("{path}/missing");
-            let wire = valid(&missing, &[&session]);
-            if post {
-                let reply = exchange_wire(address, &wire, false).await;
-                let body = br#"{"error":{"code":"invalid_workspace_request","message":"Workspace request could not be completed","origin":"emp"}}"#;
-                let head = format!(
-                    wire_contract::json_head!("400 Bad Request", "{}", "Cache-Control: no-store"),
-                    body.len()
-                );
-                wire_contract::assert_reply(&missing, &reply, &head, body);
-            } else {
-                assert_entry_error(address, &wire, 404).await;
-            }
-            assert_entry_error(address, &request(port, "HEAD", path, &[&session], b""), 404).await;
-        }
-        let path = "/api/team/publish_source";
-        let wire = json_request(port, path, &[&session], b"[]");
-        let reply = exchange_wire(address, &wire, false).await;
-        wire_contract::assert_json_reply(
-            path,
-            &reply,
-            "400 Bad Request",
-            &json!({"error":{"message":"request body must be a JSON object","origin":"emp"}}),
-        );
-        assert_entry_error(address, &json_request(port, path, &[], b"[]"), 401).await;
-
-        fixture
-            .server
-            .state
-            .backend
-            .modules
-            .mark_unavailable(Module::Team, "fixture-disabled");
-        for request in [
-            request(port, "GET", "/api/team/status", &[&session], b""),
-            request(port, "GET", "/api/team/notices", &[&session], b""),
-            json_request(port, path, &[], b"[]"),
-        ] {
-            let reply = assert_wire(address, &request, false, 404).await;
-            wire_contract::assert_json_reply(
-                "disabled team module", &reply, "404 Not Found",
-                &json!({"error":{"code":"module_disabled","message":"This EMP module is not active","origin":"emp"}}),
-            );
-        }
     });
 }
 
@@ -1861,82 +1724,10 @@ fn identity_rejections_stop_before_fake_upstream_and_body() {
     });
 }
 
-#[test]
-fn proxy_identity_rebuilds_headers_and_requires_live_delegation() {
-    Fixture::new().run(async |fixture, address| {
-        let port = fixture.port();
-        let spoof = [
-            "X-EMP-Caller-Id: forged",
-            "x-emp-caller-name: forged",
-            "X-EMP-Peer-IP: 192.0.2.1",
-            "X-EMP-Caller-Extra: forged",
-        ];
-        let ws = [spoof.as_slice(), &["Upgrade: websocket"]].concat();
-        let unauthorized = |reply: &[u8], presented| {
-            if presented {
-                wire_contract::assert_presented_entry_error(
-                    "presented proxy caller", reply, "401 Unauthorized",
-                    &json!({"error":{
-                        "message":"EMP 请求处理出错\nproxy caller authentication is required",
-                        "origin":"emp","summary":"EMP 请求处理出错",
-                    }}),
-                );
-            } else {
-                wire_contract::assert_json_reply(
-                    "proxy caller", reply, "401 Unauthorized",
-                    &json!({"error":{"message":"proxy caller authentication is required","origin":"emp"}}),
-                );
-            }
-        };
-        for (wire, presented) in [
-            (json_request(port, "/v1/responses", &spoof, b"{}"), true),
-            (json_request(port, "/v1/images/generations", &spoof, b"{}"), false),
-            (json_request(port, "/v1/alpha/search", &spoof, b"{}"), false),
-            (request(port, "GET", "/v1/responses", &ws, b""), false),
-        ] {
-            unauthorized(&exchange_wire(address, &wire, false).await, presented);
-        }
-        assert_eq!(fixture.upstream.load(Ordering::Relaxed), 0);
-
-        let admission = &fixture.server.state.lifecycle.admission;
-        let parent = admission.acquire_request().unwrap();
-        let delegation = crate::modules::aero_callback(&fixture.server.state)
-            .delegate_for_test(
-                Caller {
-                    id: "trusted".into(),
-                    name: "Trusted Caller".into(),
-                    used_device_key: false,
-                },
-                Some("Bearer restored".into()),
-                None,
-                || crate::modules::CallParent::Connection(parent.slot().clone()),
-            )
-            .unwrap();
-        drop(parent);
-        let auth = format!("Authorization: Bearer {}", delegation.key);
-        let headers = [spoof.as_slice(), &[auth.as_str()]].concat();
-        let wire = json_request(port, "/v1/responses", &headers, br#"{"new_field":1}"#);
-        let reply = exchange_wire(address, &wire, false).await;
-        assert_status(&reply, 200);
-        let body = json_body(&reply);
-        assert_eq!(body["id"], "trusted");
-        assert_eq!(body["headers"]["x-emp-caller-id"], "trusted");
-        assert_eq!(body["headers"]["x-emp-caller-name"], "Trusted Caller");
-        assert_eq!(body["headers"]["x-emp-peer-ip"], "127.0.0.1");
-        assert!(body["headers"].get("x-emp-caller-extra").is_none());
-        assert_eq!(body["headers"]["authorization"], "Bearer restored");
-        assert_eq!(body["body"]["new_field"], 1);
-
-        drop(delegation);
-        unauthorized(&exchange_wire(address, &wire, false).await, true);
-        assert_eq!(fixture.upstream.load(Ordering::Relaxed), 1);
-    });
-}
-
 #[cfg(unix)]
 #[test]
 fn public_origins_and_models_keep_their_route_policies() {
-    Fixture::with_legacy_planners(&["gateway"]).run(async |fixture, address| {
+    Fixture::with_planners(&["gateway"]).run(async |fixture, address| {
         for (method, path, message) in [
             ("HEAD", "/", "cross-origin Web UI request rejected"),
             (
@@ -2023,7 +1814,7 @@ fn public_origins_and_models_keep_their_route_policies() {
 #[cfg(unix)]
 #[test]
 fn route_access_precedes_identity_and_preserves_management_exceptions() {
-    Fixture::with_legacy_planners(&["decision"]).run(async |fixture, address| {
+    Fixture::with_planners(&["decision"]).run(async |fixture, address| {
         let decisions = request(
             fixture.port(),
             "POST",
@@ -2674,15 +2465,18 @@ fn body_total_timeout_includes_upload_grace_without_resetting_on_progress() {
 #[test]
 fn module_status_stream_invalidates_on_rollback_publication_and_revocation() {
     use self::management_streams::{Stream, account_snapshot};
-    use emp_modules::Module;
     let directory = emp_test_support::fixture_dir().unwrap();
-    let digest = install_panel_fixture(directory.path(), Module::Gateway, "const fixture = true;");
+    crate::tests::install_planners(directory.path(), &["gateway"]);
+    let installs = directory.path().join("state/modules/modules.json");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&installs).unwrap()).unwrap();
+    let digest = saved["gateway"]["by_host_api"]["3"]["artifact"]["digest"].clone();
     std::fs::write(
-        directory.path().join("state/modules/modules.json"),
+        installs,
         json!({
-            "gateway":{"enabled":false,"versions":{},
+            "gateway":{"enabled":false,"versions":{},"by_host_api":{"3":{
                 "artifact":{"digest":"f".repeat(64),"version":"9.0.0"},
-                "previous":{"digest":digest,"version":Module::Gateway.version()}}
+                "previous":{"digest":digest,"version":"3.0.0"}}}}
         })
         .to_string(),
     )

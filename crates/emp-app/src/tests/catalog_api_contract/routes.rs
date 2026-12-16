@@ -24,7 +24,7 @@ fn catalog_reads_preserve_visibility_etag_and_auth() {
     let upstream = CatalogUpstream::start(200);
     let directory = emp_test_support::fixture_dir().unwrap();
     #[cfg(unix)]
-    crate::tests::install_legacy_planners(directory.path(), &["gateway"]);
+    crate::tests::install_planners(directory.path(), &["gateway"]);
     let (_directory, server) = catalog_server_in(directory, &upstream);
     with_server(server, async |server, endpoint| {
         let port = endpoint.port();
@@ -178,11 +178,12 @@ fn catalog_reads_preserve_visibility_etag_and_auth() {
         );
         #[cfg(unix)]
         assert_eq!(assert_wire(endpoint, &gateway, false, 200).await, reply);
-        server
-            .state
-            .backend
-            .modules
-            .mark_unavailable(emp_modules::Module::Gateway, "test");
+        let modules = server.state.backend.modules.clone();
+        tokio::task::spawn_blocking(move || {
+            modules.mark_unavailable(emp_modules::Module::Gateway, "test")
+        })
+        .await
+        .unwrap();
         let rejected = exchange_wire(endpoint, &gateway, false).await;
         assert_json_reply(
             rich_path,

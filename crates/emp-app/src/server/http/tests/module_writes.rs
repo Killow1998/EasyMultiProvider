@@ -84,8 +84,7 @@ fn normalize_clients(reply: Vec<u8>) -> Vec<u8> {
 
 fn fixture_with_decision() -> Fixture {
     let directory = emp_test_support::fixture_dir().unwrap();
-    install_panel_fixture(directory.path(), Module::Decision, "fixture panel");
-    crate::tests::install_legacy_planners(directory.path(), &["gateway"]);
+    crate::tests::install_planners(directory.path(), &["decision", "gateway"]);
     Fixture::with_directory(directory)
 }
 
@@ -379,14 +378,12 @@ fn module_and_gateway_writes_preserve_drain_order() {
             assert!(persisted_clients(fixture) == json!([]));
         }
 
-        {
-            fixture
-                .server
-                .state
-                .backend
-                .modules
-                .mark_unavailable(Module::Gateway, "fixture_disabled");
-        }
+        let modules = fixture.server.state.backend.modules.clone();
+        tokio::task::spawn_blocking(move || {
+            modules.mark_unavailable(Module::Gateway, "fixture_disabled")
+        })
+        .await
+        .unwrap();
         for route in [ISSUE, REVOKE] {
             let rejection = fixture
                 .request_checked(
@@ -402,7 +399,7 @@ fn module_and_gateway_writes_preserve_drain_order() {
 
 #[test]
 fn submitted_gateway_issue_saves_once_after_disconnect_and_holds_drain() {
-    Fixture::with_legacy_planners(&["gateway"]).run_wire(async |fixture, _| {
+    Fixture::with_planners(&["gateway"]).run_wire(async |fixture, _| {
         {
             let state = &fixture.server.state;
             let (ready, release) = state

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     app::ServerState,
-    modules::{legacy_url, team_client::TeamAdmission},
+    modules::team_client::{self, TeamAdmission},
     server::{
         connection::{ConnectionContext, wait_for_team_disconnect},
         run_blocking_with_business,
@@ -24,12 +24,8 @@ use serde_json::Value;
 use std::sync::Arc;
 
 const READS: [(&str, ManagementRead); 2] = [
-    ("/api/team/status", |state| {
-        legacy_url(state).team_read(false)
-    }),
-    ("/api/team/notices", |state| {
-        legacy_url(state).team_read(true)
-    }),
+    ("/api/team/status", |state| team_client::read(state, false)),
+    ("/api/team/notices", |state| team_client::read(state, true)),
 ];
 const WRITE_PREFIX: &str = "/api/team/";
 const PUBLISH_SOURCE: &str = "/api/team/publish_source";
@@ -63,7 +59,7 @@ async fn team_write(
                 business: business.take(),
                 _update_permit: update_permit,
             });
-            let reply = legacy_url(&state).team_write(&write.path, write.body, disconnected, &admission);
+            let reply = team_client::write(&state, &write.path, write.body, disconnected, &admission);
             if let Ok(admission) = Arc::try_unwrap(admission) {
                 *business = admission.business;
             }

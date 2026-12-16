@@ -331,12 +331,15 @@ impl FakeReleaseMode {
     }
 }
 
-const PREPARED_WORKER: &[u8] = br#"#!/bin/sh
-printf '%s\n' '{"module":"decision","version":"fixture","module_version":"1.0.0","protocol":1,"host_api":2}'
-read -r line
-printf '%s\n' '{"value":"fixture panel","error":null}'
-while read -r line; do :; done
-"#;
+/// An API3 Decision package that re-enters this test binary as the module process.
+fn prepared_worker() -> Vec<u8> {
+    let executable = std::env::current_exe().unwrap();
+    let executable = shlex::try_quote(executable.to_str().unwrap()).unwrap();
+    format!(
+        "#!/bin/sh\nEMP_TEST_CONFIRM_MODULE=decision exec {executable} --exact startup_commit::candidate_process --nocapture 3>&1 1>&2\n"
+    )
+    .into_bytes()
+}
 
 fn release_server_with_mode(
     package: Vec<u8>,
@@ -355,22 +358,46 @@ fn release_server_with_mode(
     let version = candidate_version();
     let asset_url = format!("{base}/releases/download/v{version}/{name}");
     let manifest_name = emp_updater::release::MODULE_COMPAT;
-    let manifest = serde_json::json!({
-        "schema":1, "release_tag":format!("v{version}"), "assets":[],
-        "core_host_apis":[{"major":2,"minor":0},{"major":3,"minor":0}]
-    })
-    .to_string();
-    let module = format!("EMP-mod-decision-linux-{}", std::env::consts::ARCH);
-    let module_worker: &[u8] = if matches!(
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let module = emp_updater::release::api3_asset("decision", os, arch);
+    let module_worker = if matches!(
         mode,
         FakeReleaseMode::PreparedModule
             | FakeReleaseMode::TemporaryPreparationErrors
             | FakeReleaseMode::ShortManifest
     ) {
-        PREPARED_WORKER
+        prepared_worker()
     } else {
-        b"#!/bin/sh\nprintf 'invalid handshake\\n'\n"
+        b"#!/bin/sh\nprintf 'invalid handshake\\n'\n".to_vec()
     };
+    let publishes_module = matches!(
+        mode,
+        FakeReleaseMode::IncompatibleModule
+            | FakeReleaseMode::PreparedModule
+            | FakeReleaseMode::TemporaryPreparationErrors
+            | FakeReleaseMode::ShortManifest
+    );
+    let capabilities: std::collections::BTreeMap<_, _> =
+        emp_modules::handshake::required_capabilities("decision")
+            .iter()
+            .copied()
+            .collect();
+    let records: Vec<_> = publishes_module
+        .then(|| {
+            serde_json::json!({
+                "id":"decision", "module_version":emp_mod_decision_api3::VERSION,
+                "host_api":{"major":3,"min_minor":0}, "capabilities":capabilities,
+                "os":os, "arch":arch, "name":module, "size":module_worker.len(),
+                "sha256":format!("{:x}", Sha256::digest(&module_worker)),
+            })
+        })
+        .into_iter()
+        .collect();
+    let manifest = serde_json::json!({
+        "schema":1, "release_tag":format!("v{version}"), "assets":records,
+        "core_host_apis":[{"major":3,"minor":0}]
+    })
+    .to_string();
     let fixture_asset = |name: &str, bytes: &[u8]| {
         serde_json::json!({
             "name":name, "digest":format!("sha256:{:x}", Sha256::digest(bytes)), "size":bytes.len(),
@@ -381,14 +408,8 @@ fn release_server_with_mode(
         serde_json::json!({"name":name,"digest":format!("sha256:{digest}"),"size":package.len(),"browser_download_url":asset_url}),
         fixture_asset(manifest_name, manifest.as_bytes()),
     ];
-    if matches!(
-        mode,
-        FakeReleaseMode::IncompatibleModule
-            | FakeReleaseMode::PreparedModule
-            | FakeReleaseMode::TemporaryPreparationErrors
-            | FakeReleaseMode::ShortManifest
-    ) {
-        assets.push(fixture_asset(&module, module_worker));
+    if publishes_module {
+        assets.push(fixture_asset(&module, &module_worker));
     }
     let metadata = serde_json::json!({
         "tag_name":format!("v{version}"), "draft":false, "prerelease":false, "assets":assets
@@ -511,7 +532,7 @@ fn release_server_with_mode(
                 }
             } else if path == format!("/releases/download/v{version}/{module}") {
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", module_worker.len()).unwrap();
-                stream.write_all(module_worker).unwrap();
+                stream.write_all(&module_worker).unwrap();
             } else if path == format!("/releases/download/v{version}/{name}") {
                 observed_core.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 write!(stream, "HTTP/1.1 302 Found\r\nLocation: {artifact_redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
@@ -1391,7 +1412,7 @@ fn required_module_missing_makes_no_core_package_request() {
 fn required_module_incompatible_makes_no_core_package_request() {
     assert_required_module_failure(
         FakeReleaseMode::IncompatibleModule,
-        "decision: invalid_module_handshake",
+        "decision: incompatible_module",
     );
 }
 
@@ -1564,7 +1585,7 @@ fn core_preflight_finishes_digest_review_before_worker_start() {
         503,
         "module change during worker handoff"
     );
-    let digest = format!("{:x}", Sha256::digest(PREPARED_WORKER));
+    let digest = format!("{:x}", Sha256::digest(prepared_worker()));
     let artifact = record.with_file_name(format!("decision-{digest}"));
     std::fs::write(artifact, b"changed after worker start").unwrap();
     stream.write_all(b"R").unwrap();
@@ -1632,10 +1653,10 @@ fn worker_ready_failure_reopens_gate_and_reports_error() {
         test_timeout(Duration::from_secs(10)),
     );
     wait_for_error(emp.port, &emp.session, "worker_failed", &deadline);
-    let digest = format!("{:x}", Sha256::digest(PREPARED_WORKER));
+    let digest = format!("{:x}", Sha256::digest(prepared_worker()));
     let candidate = modules.join(format!("decision-{digest}"));
     assert_eq!(std::fs::read(&record).unwrap(), original);
-    assert_eq!(std::fs::read(&candidate).unwrap(), PREPARED_WORKER);
+    assert_eq!(std::fs::read(&candidate).unwrap(), prepared_worker());
     for action in ["disable", "uninstall"] {
         let body = serde_json::json!({"id":"decision","action":action}).to_string();
         let result = request(

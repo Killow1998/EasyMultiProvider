@@ -2,7 +2,7 @@ const teamCopy = {
   "modules.profile_activity": ["Token 活动", "Token activity"],
   "modules.profile_legacy": ["当前服务器只提供近 30 个 PST 自然日的活动。更新团队服务器后，可按时段比较用量。", "This server shows 30 PST calendar days. Update the workspace server to compare rolling periods."],
   "modules.team_sign_in_required": ["此设备的团队登录已过期，请重新登录。", "Team sign-in on this device has expired. Sign in again."],
-  "modules.team_sign_in_validity": ["此设备的团队登录有效期为 7 天，到期后需重新登录。", "Team sign-in on this device lasts 7 days. Sign in again when it expires."],
+  "modules.team_sign_in_validity": ["在这台设备上使用 Native、调用团队订阅或打开团队空间即可续期。连续 30 天未使用才需重新登录。", "Using Native or a team subscription, or opening Team Workspace, keeps this device signed in. Sign in again after 30 days of inactivity."],
   "modules.sync_removed": ["{count} 个订阅已停止共享。", "{count} subscriptions are no longer shared."],
   "modules.sync_expired": ["{count} 个共享登录已过期，请联系订阅持有者更新。", "{count} shared logins have expired. Ask their owners to update them."],
   "modules.sync_invalid": ["{count} 个共享登录无法读取，请联系订阅持有者。", "{count} shared logins could not be read. Contact their owners."],

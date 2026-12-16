@@ -36,6 +36,27 @@ pub(super) fn prefixes(
 }
 
 impl SummaryCache {
+    pub fn encode_checkpoints(&self) -> Vec<u8> {
+        let entries = self.entries.lock().expect("history summaries");
+        let checkpoints = entries
+            .iter()
+            .filter_map(|entry| Some((entry.prefix, entry.units?, entry.summary.as_ref())))
+            .collect::<Vec<_>>();
+        serde_json::to_vec(&checkpoints).expect("serialize history checkpoints")
+    }
+
+    pub fn from_checkpoints(bytes: &[u8]) -> Self {
+        let cache = Self::default();
+        if let Ok(entries) = serde_json::from_slice::<Vec<(Fingerprint, usize, String)>>(bytes) {
+            for (prefix, count, summary) in entries {
+                if count > 0 && !summary.is_empty() {
+                    cache.insert(prefix, Some(count), &summary);
+                }
+            }
+        }
+        cache
+    }
+
     pub(super) fn longest_match(&self, prefixes: &[Fingerprint]) -> Option<(usize, Arc<str>)> {
         let entries = self.entries.lock().expect("history summaries");
         entries

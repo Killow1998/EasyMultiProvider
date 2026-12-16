@@ -473,9 +473,6 @@ impl ServerHandle {
                 crate::services::catalog::run_refresh_worker(&state);
             })?;
         }
-        self.spawn_waiting(start, "emp-team-usage", |state| {
-            crate::modules::legacy_policy(&state).run_team();
-        })?;
         self.spawn_waiting(start, "emp-quota-sampler", |state| {
             crate::services::quota::run_sampler(&state);
         })?;

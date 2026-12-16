@@ -17,6 +17,21 @@ use std::time::Duration;
 
 pub const IDS: [&str; 3] = ["decision", "gateway", "aggregate"];
 
+fn package_version(id: &str) -> &'static str {
+    let manifest = match id {
+        "decision" => include_str!("../../../emp-mod-decision-api3/Cargo.toml"),
+        "gateway" => include_str!("../../../emp-mod-gateway-api3/Cargo.toml"),
+        "aggregate" => include_str!("../../../emp-mod-aggregate-api3/Cargo.toml"),
+        "team" => include_str!("../../../emp-mod-team-api3/Cargo.toml"),
+        "aero" => include_str!("../../../emp-mod-aero-api3/Cargo.toml"),
+        _ => panic!("no packaged API3 crate for {id}"),
+    };
+    manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
+        .expect("API3 package version")
+}
+
 #[derive(Clone)]
 pub struct BuiltModule {
     pub id: String,
@@ -28,57 +43,36 @@ pub struct BuiltModule {
 
 impl BuiltModule {
     pub fn current(id: &str) -> Self {
-        Self::read(
-            Path::new(env!("CARGO_BIN_EXE_EMP"))
-                .parent()
-                .expect("EMP build directory"),
+        Self::api3(
+            &Path::new(env!("CARGO_BIN_EXE_EMP"))
+                .with_file_name(format!("empmod-{id}-api3{}", std::env::consts::EXE_SUFFIX)),
             id,
+            package_version(id),
         )
     }
 
+    /// The same module built by `cargo xtask module-e2e` with its patch version raised by one.
     pub fn next(id: &str) -> Self {
         let directory = std::env::var_os("EMP_E2E_MODULE_NEXT_DIR").expect(
-            "M01 requires higher-version real module binaries: build emp-mod-decision, \
-             emp-mod-gateway and emp-mod-aggregate in a separate versioned workspace, \
-             then set EMP_E2E_MODULE_NEXT_DIR to its target/debug (or release) directory",
+            "M01 requires higher-version real module binaries: run cargo xtask module-e2e, \
+             which builds them in a separate versioned target directory",
         );
-        Self::read(Path::new(&directory), id)
-    }
-
-    pub fn decision_api3() -> Self {
+        let current = package_version(id);
+        let (numbers, suffix) = current.split_at(current.find(['-', '+']).unwrap_or(current.len()));
+        let (head, patch) = numbers.rsplit_once('.').expect("module semver");
+        let patch = patch.parse::<u64>().expect("module patch version") + 1;
         Self::api3(
-            "decision",
-            include_str!("../../../emp-mod-decision-api3/Cargo.toml"),
+            &Path::new(&directory)
+                .join(format!("empmod-{id}-api3{}", std::env::consts::EXE_SUFFIX)),
+            id,
+            &format!("{head}.{patch}{suffix}"),
         )
     }
 
-    pub fn gateway_api3() -> Self {
-        Self::api3(
-            "gateway",
-            include_str!("../../../emp-mod-gateway-api3/Cargo.toml"),
-        )
-    }
-
-    pub fn aggregate_api3() -> Self {
-        Self::api3(
-            "aggregate",
-            include_str!("../../../emp-mod-aggregate-api3/Cargo.toml"),
-        )
-    }
-
-    pub fn team_package(host_api: u64) -> Self {
-        let package = Self::team_package_path(host_api);
-        let module = if host_api == 3 {
-            Self::api3_package(
-                &package,
-                "team",
-                include_str!("../../../emp-mod-team-api3/Cargo.toml"),
-            )
-        } else {
-            Self::from_binary(&package, "team")
-        };
-        assert_eq!(module.host_api, host_api, "Team package host API");
-        let checksum = package.with_file_name(format!("{}.sha256", module.asset_name()));
+    pub fn team_package() -> Self {
+        let package = Self::team_package_path();
+        let module = Self::api3(&package, "team", package_version("team"));
+        let checksum = package.with_added_extension("sha256");
         let expected = std::fs::read_to_string(checksum).expect("Team package checksum");
         assert_eq!(
             expected.split_whitespace().next(),
@@ -87,42 +81,53 @@ impl BuiltModule {
         module
     }
 
-    pub fn team_package_path(host_api: u64) -> PathBuf {
+    pub fn team_package_path() -> PathBuf {
         let packages =
             std::env::var_os("EMP_E2E_TEAM_PACKAGES").expect("Team packages from module-e2e");
-        Path::new(&packages)
-            .join(host_api.to_string())
-            .join(format!(
-                "EMP-mod-team-{}-{}{}",
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                std::env::consts::EXE_SUFFIX,
-            ))
+        Path::new(&packages).join("3").join(api3_asset(
+            "team",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        ))
     }
 
-    fn api3(id: &str, manifest: &str) -> Self {
-        let binary = Path::new(env!("CARGO_BIN_EXE_EMP"))
-            .with_file_name(format!("empmod-{id}-api3{}", std::env::consts::EXE_SUFFIX));
-        Self::api3_package(&binary, id, manifest)
+    pub fn api3(binary: &Path, id: &str, version: &str) -> Self {
+        Self::package(binary, id, version, 3)
     }
 
-    fn api3_package(binary: &Path, id: &str, manifest: &str) -> Self {
-        let version = manifest
-            .lines()
-            .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
-            .expect("API3 package version");
-        Self::from_api3_binary(binary, id, version)
+    /// An artifact recorded by a Core that predates the current module host. It is staged
+    /// and published as bytes only; the current Core never starts it.
+    pub fn legacy(binary: &Path, id: &str, version: &str) -> Self {
+        Self::package(binary, id, version, 2)
     }
 
-    pub fn from_api3_binary(binary: &Path, id: &str, version: &str) -> Self {
+    /// [`Self::legacy`] for an artifact whose bytes are not on disk yet.
+    pub fn legacy_bytes(id: &str, version: &str, bytes: Vec<u8>) -> Self {
+        Self::from_bytes(id, version, 2, bytes)
+    }
+
+    fn package(binary: &Path, id: &str, version: &str, host_api: u64) -> Self {
         let bytes = std::fs::read(binary)
             .unwrap_or_else(|error| panic!("build {} with module-e2e: {error}", binary.display()));
+        Self::from_bytes(id, version, host_api, bytes)
+    }
+
+    fn from_bytes(id: &str, version: &str, host_api: u64, bytes: Vec<u8>) -> Self {
         Self {
             id: id.into(),
             version: version.into(),
             digest: format!("{:x}", Sha256::digest(&bytes)),
-            host_api: 3,
+            host_api,
             bytes: Arc::new(bytes),
+        }
+    }
+
+    /// The install record a Core writes for this artifact.
+    pub fn record(&self, artifact: &Value) -> Value {
+        if self.host_api == 3 {
+            json!({"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}})
+        } else {
+            json!({"enabled":true,"versions":{},"artifact":artifact})
         }
     }
 
@@ -183,44 +188,6 @@ impl BuiltModule {
         let starts = path.with_extension("starts");
         std::fs::write(&starts, "").expect("initialize module start log");
         (json!({"digest":self.digest,"version":self.version}), starts)
-    }
-
-    fn read(directory: &Path, id: &str) -> Self {
-        let binary = directory.join(format!("empmod-{id}{}", std::env::consts::EXE_SUFFIX));
-        Self::from_binary(&binary, id)
-    }
-
-    pub fn from_binary(binary: &Path, id: &str) -> Self {
-        let bytes = std::fs::read(binary).unwrap_or_else(|error| {
-            panic!(
-                "missing real module binary {}: {error}; first run cargo build --locked \
-                 -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate --bins \
-                 using the same target directory and profile as EMP",
-                binary.display()
-            )
-        });
-        let output = OwnedChild::output(Command::new(binary), Deadline::after(io_timeout()))
-            .unwrap_or_else(|error| panic!("{}: {error}", binary.display()));
-        assert!(
-            output.status.success(),
-            "{}: {:?}",
-            binary.display(),
-            output
-        );
-        let hello: Value = serde_json::from_slice(&output.stdout).expect("real module handshake");
-        assert_eq!(hello["module"], id, "{}: {hello}", binary.display());
-        assert_eq!(hello["protocol"], 1, "{hello}");
-        Self {
-            id: id.into(),
-            version: hello["module_version"]
-                .as_str()
-                .filter(|version| !version.is_empty())
-                .expect("module handshake version")
-                .into(),
-            host_api: hello["host_api"].as_u64().expect("module host API"),
-            digest: format!("{:x}", Sha256::digest(&bytes)),
-            bytes: Arc::new(bytes),
-        }
     }
 
     fn asset_name(&self) -> String {
@@ -553,7 +520,7 @@ impl ModuleRelease {
         let path = format!("/releases/download/{tag}/{name}");
         let manifest = json!({
             "schema":1, "release_tag":tag, "assets":[],
-            "core_host_apis":[{"major":2,"minor":0},{"major":3,"minor":0}]
+            "core_host_apis":[{"major":3,"minor":0}]
         })
         .to_string()
         .into_bytes();

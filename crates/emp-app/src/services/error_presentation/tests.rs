@@ -19,6 +19,13 @@ fn summaries_preserve_retry_codes_details_and_successful_wire() {
                 "EMP network connection failed",
             ),
             (
+                "transport",
+                "stream_incomplete",
+                502,
+                "Codex 响应流提前断开，未收到完整回复",
+                "Codex stream ended before the response completed",
+            ),
+            (
                 "upstream",
                 "rate_limit_exceeded",
                 429,

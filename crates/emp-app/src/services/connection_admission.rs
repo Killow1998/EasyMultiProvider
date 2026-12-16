@@ -387,15 +387,6 @@ pub(crate) struct ConnectionSlot {
 }
 
 impl ConnectionSlot {
-    pub(crate) fn with_admission<T>(&self, handoff: impl FnOnce() -> T) -> T {
-        let _state = self
-            .pool
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        handoff()
-    }
-
     pub(crate) fn admit_callback(self: &Arc<Self>) -> BusinessToken {
         self.pool
             .state

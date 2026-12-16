@@ -158,17 +158,7 @@ impl InferenceRoute {
             observation.phase(Phase::ResolveRoute);
             let compact = matches!(self, Self::Compact);
             if let Some(result) =
-                backend::relay_http(state, sink, request, &body, observation, compact).or_else(
-                    || {
-                        crate::modules::aero_callback(state).relay_http(
-                            sink,
-                            request,
-                            &body,
-                            observation,
-                            compact,
-                        )
-                    },
-                )
+                backend::relay_http(state, sink, request, &body, observation, compact)
             {
                 return result;
             }
@@ -214,20 +204,14 @@ pub(in crate::server) fn callback_routes() -> Router<Arc<ServerState>> {
     )
 }
 
-async fn materialize(
-    State(state): State<Arc<ServerState>>,
-    Extension(call): Extension<AdmittedCallback>,
-) -> Response {
+async fn materialize(Extension(call): Extension<AdmittedCallback>) -> Response {
     run_blocking(move || {
         let _work = call.work;
         let (history, cancellation) = call.history.expect("admitted history capability");
         if cancellation.is_cancelled() {
             return no_response();
         }
-        let cancelled = || cancellation.is_cancelled();
-        let reader = emp_codex::history::CodexHomeHistoryReader::new(&state.backend.codex.home)
-            .with_cancellation(&cancelled);
-        let prepared = emp_context::prepare(&history.body, &history.headers, false, &reader);
+        let prepared = emp_context::prepare_window(history.body.clone(), &history.headers, false);
         if cancellation.is_cancelled() {
             return no_response();
         }

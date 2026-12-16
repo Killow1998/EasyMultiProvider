@@ -106,7 +106,7 @@ impl AccountWrite {
         if let Self::RefreshModels(account) | Self::Quota(account, QuotaCommand::Refresh) = &self
             && let Ok(snapshot) = state.backend.configuration.versioned()
             && let Some(code) =
-                crate::modules::legacy_policy(state).expired_team_login(&snapshot.config, account)
+                crate::modules::module_policy(state).expired_team_login(&snapshot.config, account)
         {
             return JsonReply::error(403, "Shared subscription login expired", Some(code));
         }
@@ -123,7 +123,7 @@ impl AccountWrite {
                     if !current.matches(&body) {
                         return Err(ChangeError::Conflict(settings::REVISION_CONFLICT.into()));
                     }
-                    Ok((body, None))
+                    Ok(body)
                 }) {
                     Ok(saved) => super::catalog::configuration_reply(state, saved),
                     Err(ChangeError::Invalid(message)) => JsonReply::error(400, &message, None),

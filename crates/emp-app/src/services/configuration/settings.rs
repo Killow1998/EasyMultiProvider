@@ -1,9 +1,6 @@
 use super::{ChangeError, CommittedChange, ConfigurationEdit, after_commit};
 use crate::services::catalog::validate_update;
-use crate::{
-    app::ServerState,
-    modules::{planner, registry::Protocol},
-};
+use crate::{app::ServerState, modules::planner};
 use emp_modules::{
     handshake::AERO_ID,
     manifest::settings::{NORMALIZE, NormalizeSettings, NormalizedSettings},
@@ -20,7 +17,7 @@ pub(crate) fn update(
     request_id: Option<&str>,
     state: &ServerState,
     revision_required: bool,
-    incoming: impl FnOnce(&ConfigurationSnapshot) -> Result<(Value, Option<u64>), ChangeError>,
+    incoming: impl FnOnce(&ConfigurationSnapshot) -> Result<Value, ChangeError>,
 ) -> Result<ConfigurationSnapshot, ChangeError> {
     crate::services::observation::operation::observe(
         &state.backend.diagnostics,
@@ -41,8 +38,7 @@ pub(crate) fn update(
             let mut operation = Some(lock_operation()?);
             let current = edit()?;
             let active = registry.get(AERO_ID);
-            let (mut ordinary, legacy_aero_generation) = incoming(&current.current.0)?;
-            let active = active.filter(|_| legacy_aero_generation.is_none());
+            let mut ordinary = incoming(&current.current.0)?;
             let normalize = active.as_ref().and_then(|module| {
                 let section = module.settings?;
                 let proposed = ordinary.as_object_mut()?.remove(section.key())?;
@@ -61,13 +57,10 @@ pub(crate) fn update(
             canonicalize_private_paths(&mut updated, &configuration.config_path)
                 .map_err(ChangeError::invalid)?;
 
-            let policy = crate::modules::legacy_policy(state);
+            let policy = crate::modules::module_policy(state);
             let before = current.published().clone();
             let normalizing = normalize.is_some();
-            let generation = normalize
-                .as_ref()
-                .map(|(module, _, _)| (module.generation, Protocol::V3))
-                .or(legacy_aero_generation.map(|generation| (generation, Protocol::V2)));
+            let generation = normalize.as_ref().map(|(module, _, _)| module.generation);
             let validate = || {
                 if let Some((module, key, params)) = normalize {
                     let NormalizedSettings { value } =

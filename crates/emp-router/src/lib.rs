@@ -95,6 +95,17 @@ impl RouterError {
         self.failure_reason.as_deref()
     }
 
+    pub fn deferred(&self, remaining: u64) -> Self {
+        Self::new(
+            self.kind,
+            self.status,
+            self.error_class,
+            self.failure_reason.clone(),
+            Some(remaining),
+            "The upstream requested a delay. EMP did not resend this request.",
+        )
+    }
+
     pub const fn retry_after_seconds(&self) -> Option<u64> {
         self.retry_after_seconds
     }
@@ -353,8 +364,8 @@ fn project_prepared_external_payload(
 }
 
 mod errors;
-pub use errors::normalize_upstream_error_event;
 pub use errors::upstream_error;
+pub use errors::{normalize_upstream_error_event, upstream_retry_advice};
 mod external_route;
 mod external_stream;
 mod request_encoding;

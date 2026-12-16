@@ -1,6 +1,7 @@
 pub(super) mod access;
 pub(super) mod subscriptions;
 mod transaction;
+mod usage;
 
 use crate::services::{
     configuration::{ConfigurationEdit, ConfigurationState},
@@ -8,7 +9,7 @@ use crate::services::{
 };
 use emp_state::{ConfigError, FileTransaction, FilesystemError, VaultStore};
 use emp_state::{config::is_team_service_id, filesystem::open_regular};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -48,6 +49,8 @@ pub(super) struct Store {
     pub(super) imported: BTreeMap<String, Imported>,
     #[serde(default)]
     pub(super) sign_in_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deferred_native: Option<usage::DeferredNative>,
     #[serde(skip)]
     pub(super) recovery_required: bool,
     #[serde(skip)]
@@ -225,10 +228,6 @@ impl Profile {
 
     fn device_path(&self) -> PathBuf {
         self.path.with_file_name("team-device-id")
-    }
-
-    pub(super) fn usage_path(&self) -> PathBuf {
-        self.path.with_file_name("usage.sqlite3")
     }
 
     pub(super) fn budget_notices_path(&self) -> PathBuf {
@@ -551,26 +550,6 @@ fn read_device_id(profile: &Path) -> io::Result<Option<String>> {
 
 pub(super) fn valid_identifier(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-pub(super) fn read_budget_notices<T: DeserializeOwned>(path: &Path) -> io::Result<Vec<T>> {
-    let Some((file, _)) = open_regular(path)? else {
-        return Ok(Vec::new());
-    };
-    serde_json::from_reader(io::BufReader::new(file)).map_err(|error| {
-        io::Error::new(
-            error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData),
-            error,
-        )
-    })
-}
-
-pub(super) fn write_budget_notices<T: Serialize>(
-    path: &Path,
-    history: &[T],
-) -> std::result::Result<(), FilesystemError> {
-    let raw = serde_json::to_vec(history).expect("budget notices serialize");
-    emp_state::filesystem::atomic_write_private_state(path, &raw)
 }
 
 #[derive(Default)]

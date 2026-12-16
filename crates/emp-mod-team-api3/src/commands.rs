@@ -132,6 +132,9 @@ impl Client {
             return Ok(result);
         }
         let session = session(&view)?;
+        if command == "status" {
+            self.activity.mark(&session.token);
+        }
         let request =
             |operation, body| self.authenticated::<Value>(peer, &session, operation, body, &cancel);
         match command {

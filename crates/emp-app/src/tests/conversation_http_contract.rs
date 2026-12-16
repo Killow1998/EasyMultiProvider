@@ -283,7 +283,7 @@ fn external_compaction_rejects_a_truncated_summary_with_the_output_limit_reason(
 }
 
 #[test]
-fn native_checkpoint_switch_to_external_rebuilds_visible_codex_history() {
+fn native_checkpoint_switch_only_forwards_the_supplied_window() {
     let upstream = OneShotUpstream::start(json!({
         "id": "chat_upstream", "model": "upstream-model",
         "object": "chat.completion",
@@ -344,6 +344,7 @@ fn native_checkpoint_switch_to_external_rebuilds_visible_codex_history() {
         "model":"demo/model",
         "stream":false,
         "input":[
+            {"type":"message","role":"user","content":"current constraint"},
             {"type":"compaction","encrypted_content":"native-opaque"},
             {"type":"message","role":"user","content":[{"type":"input_text","text":"continue now"}]}
         ]
@@ -363,8 +364,9 @@ fn native_checkpoint_switch_to_external_rebuilds_visible_codex_history() {
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     let (_, _, upstream_body) = upstream.observed();
     let projected = upstream_body.to_string();
-    assert!(projected.contains("keep this constraint"));
-    assert!(projected.contains("completed old work"));
+    assert!(projected.contains("current constraint"));
+    assert!(!projected.contains("keep this constraint"));
+    assert!(!projected.contains("completed old work"));
     assert!(projected.contains("continue now"));
     assert!(!projected.contains("native-opaque"));
     server.shutdown().expect("shutdown");
@@ -377,6 +379,7 @@ fn long_to_short_external_switch_compacts_before_the_destination_request() {
     let (sender, observed) = mpsc::sync_channel(1);
     let worker = thread::spawn(move || {
         let mut requests = Vec::new();
+        let mut turns = 0;
         loop {
             let (mut stream, _) = listener.accept().expect("accept compaction request");
             let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
@@ -400,28 +403,36 @@ fn long_to_short_external_switch_compacts_before_the_destination_request() {
                 ).as_bytes()).unwrap();
             stream.write_all(&response_body).unwrap();
             if !summary {
-                sender.send(requests).unwrap();
-                break;
+                sender.send(std::mem::take(&mut requests)).unwrap();
+                turns += 1;
+                if turns == 4 {
+                    break;
+                }
             }
         }
     });
     let directory = emp_test_support::fixture_dir().unwrap();
     let root = canonical_root(&directory);
     let config = root.join("config.json");
-    std::fs::write(&config, serde_json::to_vec_pretty(&json!({
-            "providers":[{"id":"short","name":"Short","base_url":format!("http://{address}/v1"),"protocol":"chat_completions","auth_mode":"api_key","api_key":"key"}],
+    let write_config = |key: &str| {
+        std::fs::write(&config, serde_json::to_vec_pretty(&json!({
+            "providers":[{"id":"short","name":"Short","base_url":format!("http://{address}/v1"),"protocol":"chat_completions","auth_mode":"api_key","api_key":key}],
             "models":[{"id":"short/model","provider":"short","upstream_id":"short-model","enabled":true,
                 "context_window":1200,"output_limit":64,
                 "capability_sources":{"context_window":{"source":"manual","confidence":1.0}}}]
-        })).unwrap()).unwrap();
-    let server = ServerHandle::start_with_config_options(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        0,
-        &config,
-        "codex",
-        root.join("auth.json"),
-    )
-    .unwrap();
+        })).unwrap()).unwrap()
+    };
+    write_config("key");
+    let start = || {
+        ServerHandle::start_with_config_options(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            &config,
+            "codex",
+            root.join("auth.json"),
+        )
+        .unwrap()
+    };
     let body = serde_json::to_vec(&json!({
             "model":"short/model","stream":false,"max_output_tokens":64,
             "input":[
@@ -432,9 +443,24 @@ fn long_to_short_external_switch_compacts_before_the_destination_request() {
                 {"type":"message","role":"user","content":[{"type":"input_text","text":"active request"}]}
             ]
         })).unwrap();
-    let response = post(&server, "/v1/responses", &body, &[&session_header(&server)]);
+    let send = |server: &ServerHandle, id: &str| {
+        post(
+            server,
+            "/v1/responses",
+            &body,
+            &[&session_header(server), &format!("thread-id: {id}")],
+        )
+    };
+    let thread = "01a00000-0000-7000-8000-000000000011";
+    let server = start();
+    let response = send(&server, thread);
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-    let requests = observed.recv_timeout(Duration::from_secs(5)).unwrap();
+    let receive = || {
+        observed
+            .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
+            .unwrap()
+    };
+    let requests = receive();
     assert!(
         requests.len() >= 2,
         "summary request plus destination request"
@@ -465,6 +491,25 @@ fn long_to_short_external_switch_compacts_before_the_destination_request() {
             .iter()
             .all(|record| record["attempts"] == 1 && record["state"] == "completed")
     );
+    server.shutdown().unwrap();
+
+    let vault = emp_state::VaultStore::from_sources(None, &root.join("state/master.key")).unwrap();
+    let saved = vault
+        .read_encrypted_json(&root.join("state/history-checkpoints.enc"))
+        .unwrap();
+    assert_eq!(saved.as_array().unwrap().len(), 1);
+    let server = start();
+    assert!(send(&server, thread).starts_with("HTTP/1.1 200 OK"));
+    let resumed = receive();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].to_string(), final_request);
+    assert!(send(&server, "01a00000-0000-7000-8000-000000000012").starts_with("HTTP/1.1 200 OK"));
+    assert!(receive().len() > 1);
+    server.shutdown().unwrap();
+    write_config("different-service-credential");
+    let server = start();
+    assert!(send(&server, thread).starts_with("HTTP/1.1 200 OK"));
+    assert!(receive().len() > 1);
     server.shutdown().unwrap();
     worker.join().unwrap();
 }

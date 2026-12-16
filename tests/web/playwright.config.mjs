@@ -3,11 +3,9 @@ import { statSync } from 'node:fs';
 
 const requireModules = process.env.EMP_WEB_REQUIRE_MODULES === '1';
 if (requireModules) {
-  for (const name of ['EMP_E2E_AERO_PACKAGE', 'EMP_E2E_AERO_API3_PACKAGE']) {
-    const path = process.env[name];
-    if (!path || !statSync(path, {throwIfNoEntry:false})?.isFile()) {
-      throw new Error(`Required Aero package missing: ${name}=${path ?? ''}`);
-    }
+  const path = process.env.EMP_E2E_AERO_API3_PACKAGE;
+  if (!path || !statSync(path, {throwIfNoEntry:false})?.isFile()) {
+    throw new Error(`Required Aero package missing: EMP_E2E_AERO_API3_PACKAGE=${path ?? ''}`);
   }
 }
 

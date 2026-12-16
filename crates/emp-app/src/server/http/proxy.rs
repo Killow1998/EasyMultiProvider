@@ -6,9 +6,9 @@ use crate::{
         request::{Request, RequestMethod, RequestSource},
     },
     modules::{
-        aero_callback, decision, gateway, gateway_http,
+        decision, gateway, gateway_http,
         identity::{Caller, CallerDelegation},
-        legacy_url,
+        team_client,
     },
     server::run_blocking,
     services::{connection_admission::BusinessToken, updates::RequestPermit},
@@ -44,14 +44,10 @@ pub(crate) struct AdmittedCallback {
 
 pub(crate) enum ConnectionIntake {
     Public(BusinessToken),
-    CallbackHead(tokio::sync::OwnedSemaphorePermit),
 }
 
 impl ConnectionIntake {
-    pub(crate) fn accept(state: &ServerState, peer: IpAddr) -> Option<Self> {
-        if let Some(header) = aero_callback(state).callback_head(peer) {
-            return Some(Self::CallbackHead(header));
-        }
+    pub(crate) fn accept(state: &ServerState) -> Option<Self> {
         state
             .lifecycle
             .admission
@@ -59,37 +55,9 @@ impl ConnectionIntake {
             .map(Self::Public)
     }
 
-    pub(crate) fn admit(
-        self,
-        request: Option<Request<'_>>,
-        state: &ServerState,
-        peer: Option<IpAddr>,
-    ) -> Option<(BusinessToken, Option<AdmittedCallback>)> {
-        let callback = request.and_then(|request| aero_callback(state).admit(request, peer));
-        if let Some((identity, Some(lease))) = callback {
-            drop(self);
-            return Some((
-                lease.business,
-                Some(AdmittedCallback {
-                    identity,
-                    work: Some(lease.work),
-                    history: None,
-                }),
-            ));
-        }
-
+    pub(crate) fn admit(self) -> (BusinessToken, Option<AdmittedCallback>) {
         match self {
-            Self::Public(permit) => Some((permit, None)),
-            Self::CallbackHead(header) => {
-                drop(header);
-                let permit = state.lifecycle.admission.acquire_request()?;
-                let identity = callback.map(|(identity, _)| AdmittedCallback {
-                    identity,
-                    work: None,
-                    history: None,
-                });
-                Some((permit, identity))
-            }
+            Self::Public(permit) => (permit, None),
         }
     }
 }
@@ -185,7 +153,7 @@ pub(crate) fn request_source(
     peer: Option<IpAddr>,
     admitted: Option<CallerDelegation>,
 ) -> RequestSource {
-    let delegation = admitted.or_else(|| aero_callback(state).identify(request, peer));
+    let delegation = admitted;
     let caller = delegation
         .as_ref()
         .map(|delegate| delegate.caller.clone())
@@ -259,13 +227,12 @@ impl RequestAccess {
         state: &ServerState,
         work: Option<&Arc<RequestPermit>>,
     ) -> Result<Self, EntryError> {
-        let legacy = legacy_url(state);
         if decision::owns_path(request.raw_path()) {
             decision::require_active(state, request.raw_path())?;
         } else if gateway_http::GatewayRead::for_path(request.raw_path()).is_some() {
             gateway_http::require_active(state)?;
-        } else if let Some(module) = legacy.required_module(request.raw_path()) {
-            legacy.require_active(module)?;
+        } else if team_client::owns_path(request.raw_path()) {
+            team_client::require_active(state)?;
         }
         Self::permit(request, state, work)
     }
@@ -315,9 +282,7 @@ impl FromRequestParts<Arc<ServerState>> for RequestAccess {
             .and_then(|call| call.work.as_ref());
         if !decision::owns_path(request.raw_path())
             && gateway_http::GatewayRead::for_path(request.raw_path()).is_none()
-            && legacy_url(state)
-                .required_module(request.raw_path())
-                .is_none()
+            && !team_client::owns_path(request.raw_path())
         {
             return Self::permit(request, state, work);
         }

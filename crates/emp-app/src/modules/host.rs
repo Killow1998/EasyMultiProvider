@@ -12,7 +12,6 @@ use emp_modules::{
         USAGE_PENDING, USAGE_READY, USAGE_TAIL,
     },
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -192,7 +191,7 @@ impl TeamHost {
                         .expect("Team notice IDs")
                         .insert(notice.id);
                     if displayed {
-                        super::legacy_policy(&state)
+                        super::module_policy(&state)
                             .display_budget_notice(notice.title, notice.message);
                     }
                     displayed
@@ -203,40 +202,22 @@ impl TeamHost {
             }
             USAGE_TAIL => {
                 let request: PendingUsage = decode(params)?;
-                let scope = self.authorized_scope(profile, &request.scope_ref)?;
-                ledger
-                    .team_events(&scope)
-                    .map_err(|_| Failure::unavailable())?;
-                let tail = readonly_outbox(profile)?.query_row(
-                    "SELECT event_id FROM team_outbox WHERE scope=? ORDER BY rowid DESC LIMIT 1",
-                    [&scope],
-                    |row| row.get::<_, String>(0),
-                ).optional().map_err(|_| Failure::unavailable())?;
-                encode(tail)
+                let scopes = self.authorized_scopes(profile, &request.scope_ref)?;
+                encode(
+                    ledger
+                        .team_tail(&scopes)
+                        .map_err(|_| Failure::unavailable())?,
+                )
             }
             STATE_SAVE => Value::String(profile.save(&state, decode(params)?, lease.is_some())?),
             CREDENTIALS_APPLY => encode(profile.apply(&state, decode(params)?, lease.is_some())?),
             CREDENTIALS_EXPORT => encode(subscriptions::export(&state, &active, decode(params)?)?),
             USAGE_PENDING => {
                 let request: PendingUsage = decode(params)?;
-                let scope = self.authorized_scope(profile, &request.scope_ref)?;
-                let mut events = ledger
-                    .team_events(&scope)
+                let scopes = self.authorized_scopes(profile, &request.scope_ref)?;
+                let events = ledger
+                    .pending_team_events(&scopes, request.through.as_deref())
                     .map_err(|_| Failure::unavailable())?;
-                if let Some(through) = request.through {
-                    if let Some(index) = events.iter().position(|(id, _)| *id == through) {
-                        events.truncate(index + 1);
-                    } else if !readonly_outbox(profile)?
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM team_outbox WHERE scope=? AND event_id=?)",
-                            [&scope, &through],
-                            |row| row.get::<_, bool>(0),
-                        )
-                        .map_err(|_| Failure::unavailable())?
-                    {
-                        events.clear();
-                    }
-                }
                 encode(PendingBatch {
                     events: events.into_iter().map(|(_, payload)| payload).collect(),
                 })
@@ -249,7 +230,7 @@ impl TeamHost {
                     .map(String::as_str)
                     .collect::<Vec<_>>();
                 ledger
-                    .ack_team_events(&self.authorized_scope(profile, &request.scope_ref)?, &ids)
+                    .ack_team_events(&self.authorized_scopes(profile, &request.scope_ref)?, &ids)
                     .map_err(|_| Failure::unavailable())?;
                 Value::Null
             }
@@ -264,16 +245,12 @@ impl TeamHost {
         format!("{:x}", digest.finalize())
     }
 
-    fn authorized_scope(&self, profile: &Profile, scope_ref: &str) -> Result<String> {
-        profile
-            .snapshot()?
+    fn authorized_scopes(&self, profile: &Profile, scope_ref: &str) -> Result<Vec<String>> {
+        let store = profile.snapshot()?;
+        let scope = store
             .scope()
             .filter(|scope| self.scope_reference(scope) == scope_ref)
-            .ok_or_else(|| Failure(403, "workspace_usage_scope_forbidden".into()))
+            .ok_or_else(|| Failure(403, "workspace_usage_scope_forbidden".into()))?;
+        store.report_scopes(scope)
     }
-}
-
-fn readonly_outbox(profile: &Profile) -> Result<Connection> {
-    Connection::open_with_flags(profile.usage_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| Failure::unavailable())
 }

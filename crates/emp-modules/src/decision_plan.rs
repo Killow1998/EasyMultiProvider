@@ -9,6 +9,14 @@ pub enum Protocol {
 }
 
 impl Protocol {
+    pub const fn endpoint_path(self) -> &'static str {
+        match self {
+            Self::OpenAi => "decisions",
+            Self::OpenRouter => "../alpha/decisions",
+            Self::SystemOne => "systemone",
+        }
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "openai" => Some(Self::OpenAi),

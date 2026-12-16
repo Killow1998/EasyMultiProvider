@@ -91,13 +91,11 @@ impl<'a> RequestGuard<'a> {
         &mut self,
         route: &ResolvedRoute,
         headers: &BTreeMap<String, String>,
-        identity: Option<&str>,
+        _identity: Option<&str>,
     ) {
+        let _ = route;
         self.owner(&account_owner(headers));
-        let scope = crate::modules::legacy_policy(self.state)
-            .usage_scope(route, self.hooks(), identity)
-            .unwrap_or(Value::Null);
-        self.pending_mut().event["team_usage"] = scope;
+        self.pending_mut().event["team_usage"] = Value::Null;
     }
 
     pub(crate) fn new(
@@ -238,7 +236,7 @@ impl<'a> RequestGuard<'a> {
             }
         ));
         let completion = hooks.cloned().unwrap_or_else(|| {
-            crate::modules::legacy_policy(state).call_hooks(event["request_id"].as_str(), None)
+            crate::modules::module_policy(state).call_hooks(event["request_id"].as_str(), None)
         });
         event["selected_name"] = route
             .model

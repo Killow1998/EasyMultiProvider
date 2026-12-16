@@ -222,7 +222,7 @@ impl QuotaSnapshot {
             .configuration
             .versioned()
             .map_err(|()| QuotaError::new("Codex account quota check failed", "quota_error"))?;
-        crate::modules::legacy_policy(state).quota_snapshot(
+        crate::modules::module_policy(state).quota_snapshot(
             || Ok(Self::Configuration(snapshot.clone())),
             || {
                 let (account, snapshot) =
@@ -391,7 +391,7 @@ fn refresh_imported_account(
     account_id: &str,
     window: RefreshWindow<'_>,
 ) -> Result<QuotaSnapshot, QuotaError> {
-    crate::modules::legacy_policy(state)
+    crate::modules::module_policy(state)
         .refresh_access(account_id)
         .map_err(quota_auth_required)?;
     let cancellation = quota_refresh_cancellation(state, account_id)
@@ -484,13 +484,13 @@ fn with_refresh_target<T>(
     account_id: &str,
     refresh: impl FnOnce(Option<&str>, Result<(), QuotaError>) -> T,
 ) -> Option<T> {
-    let team = crate::modules::legacy_policy(state);
+    let team = crate::modules::module_policy(state);
     let mut refresh = Some(refresh);
     loop {
         let target = team.refresh_target(account_id)?;
         state.lifecycle.test_hooks.quota_target_checked();
         if let Some(result) = with_refresh_target_locks(state, account_id, target, |target| {
-            target.unchanged(state, account_id).then(|| {
+            target.unchanged(state).then(|| {
                 refresh.take().expect("refresh target checked")(
                     target.replacement.as_deref(),
                     target.authorized.map_err(quota_auth_required),
@@ -767,13 +767,13 @@ pub(super) async fn refresh_for_retry(
     let hooks = context.captured_hooks(&state);
     let generation = hooks.projection_generation();
     let generation_changed = move |state: &ServerState| {
-        crate::modules::legacy_policy(state).projection_generation() != generation
+        crate::modules::module_policy(state).projection_generation() != generation
     };
     loop {
         if generation_changed(&state) {
             return Err(unavailable());
         }
-        let team = crate::modules::legacy_policy(&state);
+        let team = crate::modules::module_policy(&state);
         let target = team
             .refresh_target_until(account_id, context.reborrow().with_hooks(&hooks))
             .await?;
@@ -786,7 +786,7 @@ pub(super) async fn refresh_for_retry(
                 if generation_changed(&state) {
                     return Err(unavailable());
                 }
-                if !target.unchanged(&state, &account_id) {
+                if !target.unchanged(&state) {
                     return Ok(None);
                 }
                 target.authorized?;

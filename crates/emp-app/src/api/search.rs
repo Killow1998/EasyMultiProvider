@@ -2,7 +2,7 @@ use crate::VERSION;
 use crate::api::failure_response::request_router_error_response;
 use crate::app::ServerState;
 use crate::http::request::Request;
-use crate::modules::{AccessContext, legacy_policy};
+use crate::modules::{AccessContext, module_policy};
 use crate::server::disconnect::UpstreamCancel;
 use crate::server::http::error::HttpReply;
 use crate::services::accounts::native_auth_document;
@@ -37,7 +37,7 @@ pub(crate) fn execute(
         ("Accept".to_owned(), "application/json".to_owned()),
         ("User-Agent".to_owned(), format!("EMP/{VERSION}")),
     ]);
-    let policy = legacy_policy(state);
+    let policy = module_policy(state);
     let incoming = request.incoming();
     let hooks = policy.call_hooks_for(&incoming);
     let mut context = AccessContext::new(&incoming, cancel.as_mut()).with_hooks(&hooks);

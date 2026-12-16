@@ -76,6 +76,19 @@ pub struct AccessFacts {
     pub english: bool,
 }
 
+impl AccessFacts {
+    pub fn is_model_use(&self) -> bool {
+        use AccessOperation::*;
+        matches!(
+            self.operation,
+            Responses | Compact | Websocket | Images | Search | Realtime
+        ) && (matches!(
+            self.route_source,
+            RouteSource::ImplicitNative | RouteSource::SubscriptionAccount
+        ) || self.credential_source.shared)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccessDecision {

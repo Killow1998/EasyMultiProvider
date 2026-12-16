@@ -13,7 +13,6 @@ const ALLOWED: &[(&str, usize)] = &[
     ("docs/performance-profiling.md", 2),
     ("docs/request-limits.md", 1),
     ("docs/self-update.md", 1),
-    ("docs/sidechat-history.md", 1),
     ("docs/usage-accounting.md", 1),
 ];
 

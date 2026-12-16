@@ -159,23 +159,23 @@ each with a `.sha256` sidecar, plus `EMP-module-compat-v1.json`.
 A Core release tag must be `v` plus the Cargo workspace version. A standalone
 API3 module tag is `emp-mod-<id>-api3-v<module_version>`; it validates and
 publishes 11 assets: the five platform binaries for that module, their sidecars
-and the compatibility manifest. For the VPS service, tag
-`emp-mod-team-api2-v<module_version>` to build the current Team server and
-publish its five binaries and five checksum files. The API2 assets in the Core
+and the compatibility manifest. Build the independent workspace server with
+`cargo xtask package-server`. The tag `empt-server-v<version>` must match
+`crates/empt-server/Cargo.toml`. It publishes the five server binaries and their
+checksums without changing the latest EMP Core release. Server packages do not
+participate in desktop module installation or updates. The API2 assets in the Core
 release remain frozen for older installations. The workflow
 rejects missing or unexpected artifacts, bad checksums, and an existing tag
 that targets another commit. macOS downloads remain unsigned until Developer
 ID signing and notarization are configured.
 
-The `module-version` rule in `cargo xtask check` reads the published API2
-versions from local Git tags. It uses the highest `emp-mod-team-api2-v*` tag
-for Team and the versions in the latest Core release tag's `Cargo.toml`
-files for Decision, Gateway, and Aggregate. Each module must meet its
-published version. Reusing that version requires its crate directory to
-match the corresponding tag. Changes to shared dependencies such as
-`emp-modules` can keep the API2 versions. The rule reports a skip when the
-release tags are unavailable.
+Current Core hosts API3 only. Legacy updaters may still fetch the frozen
+API2 binaries from the Core release. Build those binaries from the exact Git
+revision in `packaging/api2-freeze.json`; the release gate checks their hashes.
+The new Core keeps enabled settings but pauses any API2-only installation
+until it can download a compatible API3 module.
 
-API3 source changes still require a version increase against the merge
-base of the configured target. Shared Aero packaging inputs such as
-`peer.py` also require an Aero API3 version increase.
+The `module-version` rule in `cargo xtask check` compares each changed API3
+crate to the merge base of the configured target. Increase that module's
+version when changing its source. Documentation-only and lint-only changes
+are excluded.

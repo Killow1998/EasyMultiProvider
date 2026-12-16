@@ -1,6 +1,5 @@
 use super::{
     identity::Caller,
-    legacy_v2::V2Handle,
     planner::{self, Planner},
 };
 use crate::{app::ServerState, http::auth::constant_time_eq, services::modules::Modules};
@@ -419,9 +418,7 @@ fn device_ids(clients: &[Client]) -> Vec<String> {
 
 fn call<T: DeserializeOwned>(planner: &Planner, request: Request) -> io::Result<T> {
     planner
-        .call(PLAN, request, |worker, request| {
-            Ok(V2Handle::plan_gateway(worker, request))
-        })
+        .call(PLAN, request)
         .and_then(|reply: Reply<T>| reply)
         .map_err(|error| {
             let message = match error.as_str() {
@@ -491,7 +488,7 @@ mod tests {
         use serde_json::json;
 
         let dir = emp_test_support::fixture_dir().unwrap();
-        crate::tests::install_legacy_planners(dir.path(), &["gateway"]);
+        crate::tests::install_planners(dir.path(), &["gateway"]);
         let state = dir.path().join("state");
         create_private_directory(&state).unwrap();
         let path = state.join("gateway-clients.json");

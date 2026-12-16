@@ -368,7 +368,7 @@ fn native_responses_endpoint_forwards_zstd_owner_credentials_and_codex_metadata(
 fn gateway_requests_use_native_api_keys_and_subscription_credentials_separately() {
     let upstream = NativeUpstream::start(2);
     let root = emp_test_support::fixture_dir().unwrap();
-    crate::tests::install_legacy_planners(root.path(), &["gateway"]);
+    crate::tests::install_planners(root.path(), &["gateway"]);
     let catalog = root.path().join("models_cache.json");
     std::fs::write(
         &catalog,

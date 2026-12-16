@@ -12,7 +12,7 @@ pub(super) fn switch(state: &ServerState, source: Source) -> Result<Value, &'sta
         Source::LocalKey { keep_account } => return use_local_key(state, keep_account),
         Source::ApiKey(key) => json!({"auth_mode":"apikey","OPENAI_API_KEY":key}),
         Source::Account(id) => {
-            if crate::modules::legacy_policy(state).shared_subscription(&id) {
+            if crate::modules::module_policy(state).shared_subscription(&id) {
                 return Err("login_account_required");
             }
             let config = state

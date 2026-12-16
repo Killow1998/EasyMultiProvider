@@ -7,15 +7,12 @@ members = [
     "crates/emp-domain",
     "crates/emp-files",
     "crates/emp-context",
-    "crates/emp-mod-aggregate",
     "crates/emp-mod-aggregate-api3",
     "crates/emp-mod-aero-api3",
-    "crates/emp-mod-decision",
     "crates/emp-mod-decision-api3",
-    "crates/emp-mod-gateway",
     "crates/emp-mod-gateway-api3",
-    "crates/emp-mod-team",
     "crates/emp-mod-team-api3",
+    "crates/empt-server",
     "crates/emp-modules",
     "crates/emp-process",
     "crates/emp-protocol",
@@ -29,7 +26,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.16.5"
+version = "0.16.6"
 edition = "2024"
 license = "MIT"
 

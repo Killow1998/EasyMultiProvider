@@ -421,6 +421,57 @@ fn cpa_rejecting_previous_id_keeps_websocket_without_advertising_continuation() 
 }
 
 #[test]
+fn cpa_disconnect_then_busy_does_not_reupload_or_block_other_turns() {
+    let upstream = Upstream::with_fault(2 * 1024 * 1024, Fault::BusyCpa);
+    let (_directory, server, _) = server(&upstream, false);
+    configure_cpa(&server, &upstream);
+    let thread = "11111111-1111-4111-8111-111111111111";
+    let mut request = small_request("pool/first", None, "window-one");
+    request["input"][0]["content"] = json!("a".repeat(1024 * 1024));
+    let first = turn(&mut connect(&server, thread), &request);
+    assert_eq!(
+        first["response"]["error"]["failure_reason"], "stream_incomplete",
+        "{first}"
+    );
+    let busy = turn(&mut connect(&server, thread), &request);
+    assert_eq!(
+        busy["error"]["failure_reason"], "upstream_capacity",
+        "{busy}"
+    );
+    assert_eq!(busy["error"]["retry_after_seconds"], 335);
+    let before = upstream.traffic.lock().unwrap().socket_read_bytes;
+    for _ in 0..3 {
+        let retry = turn(&mut connect(&server, thread), &request);
+        assert_eq!(retry["status"], 503, "{retry}");
+        assert!(retry["error"]["retry_after_seconds"].as_u64().unwrap() > 0);
+    }
+    {
+        let traffic = upstream.traffic.lock().unwrap();
+        assert_eq!((traffic.ws_connections, traffic.http_requests), (1, 1));
+        assert_eq!(traffic.socket_read_bytes, before);
+    }
+    let second = small_request("pool/second", None, "window-one");
+    let limited = turn(&mut connect(&server, thread), &second);
+    assert_eq!(limited["status"], 429, "{limited}");
+    assert_eq!(limited["error"]["retry_after_seconds"], 60);
+    let retry = turn(&mut connect(&server, thread), &second);
+    assert_eq!(retry["status"], 429);
+    assert!(retry["error"]["retry_after_seconds"].as_u64().unwrap() > 0);
+    assert_eq!(upstream.traffic.lock().unwrap().ws_connections, 2);
+    let other = "22222222-2222-4222-8222-222222222222";
+    completed(turn(&mut connect(&server, other), &request));
+    request["client_metadata"]["x-codex-turn-metadata"] = json!(
+        json!({
+            "turn_id": "44444444-4444-4444-8444-444444444444",
+            "window_id":"window-one"
+        })
+        .to_string()
+    );
+    completed(turn(&mut connect(&server, thread), &request));
+    assert_eq!(upstream.traffic.lock().unwrap().ws_connections, 4);
+}
+
+#[test]
 fn cpa_websocket_continues_across_models_and_tools_only_with_the_same_provider_and_key() {
     let upstream = Upstream::with_fault(1024 * 1024, Fault::StatefulCpa);
     let (_directory, server, _) = server(&upstream, false);

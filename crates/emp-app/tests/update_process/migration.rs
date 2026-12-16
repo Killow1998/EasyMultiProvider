@@ -48,14 +48,14 @@ fn api3_fixture() {
         }}))
     });
     handlers.register(gateway_plan::PLAN, |params, _, _| {
-        let reply = emp_mod_gateway::plan(serde_json::from_value(params).unwrap());
+        let reply = emp_mod_gateway_api3::plan(serde_json::from_value(params).unwrap());
         Ok(json!(reply))
     });
     handlers.register(aggregate_plan::PLAN, |params, _, _| {
         let request: aggregate_plan::Request = serde_json::from_value(params).unwrap();
         let (indexed, ids) = request.into_indexed();
-        let reply =
-            emp_mod_aggregate::binding_plan(indexed).map(|plan| plan.resolve_ids(&ids).unwrap());
+        let reply = emp_mod_aggregate_api3::binding_plan(indexed)
+            .map(|plan| plan.resolve_ids(&ids).unwrap());
         Ok(json!(reply))
     });
     let output = fs::OpenOptions::new()
@@ -89,7 +89,7 @@ fn package_with(root: &Path, id: &str, version: &str, bad: bool, env: &str) -> B
     };
     let path = root.join(format!("{id}-{version}"));
     emp_test_support::write_executable(&path, &format!("#!/bin/sh\n{work}\n"));
-    BuiltModule::from_api3_binary(&path, id, version)
+    BuiltModule::api3(&path, id, version)
 }
 
 pub(super) fn seed(workspace: Workspace, aggregate: bool) -> (UpdateFixture, Value) {
@@ -134,6 +134,13 @@ pub(super) fn status_row(port: u16, session: &str, id: &str) -> Value {
         .find(|row| row["id"] == id)
         .unwrap()
         .clone()
+}
+
+/// An API2-only record never serves; it waits for its API3 revision.
+fn assert_waiting(port: u16, session: &str, id: &str) {
+    let row = status_row(port, session, id);
+    assert_eq!(row["active"], false, "{row}");
+    assert!(row["active_revision"].is_null(), "{row}");
 }
 
 fn wait_for_artifact(fixture: &UpdateFixture, artifact: &BuiltModule, deadline: &Deadline) {
@@ -186,9 +193,9 @@ fn gated_gateway(artifact: &BuiltModule, deadline: Deadline) -> (ModuleRelease, 
 }
 
 #[test]
-fn migration_keeps_gateway_device_and_pid_during_download_and_after_cutover() {
+fn migration_serves_the_gateway_device_after_cutover_without_restarting_core() {
     let upstream = Upstream::start();
-    let (fixture, before) = seed(Workspace::with_routes(&upstream), false);
+    let (fixture, _) = seed(Workspace::with_routes(&upstream), false);
     let gateway = package(&fixture.workspace.root, "gateway", "3.1.0", false);
     let deadline = deadline();
     let (release, gate) = gated_gateway(&gateway, deadline);
@@ -204,11 +211,9 @@ fn migration_keeps_gateway_device_and_pid_during_download_and_after_cutover() {
         assert_eq!(response.json()["id"], response_id);
         assert_eq!(upstream.next_request().path, "/v1/responses");
     };
-    assert_eq!(
-        status_row(core.port, &core.session, "gateway")["active_revision"],
-        before["gateway"]["artifact"]["digest"]
-    );
-    device_request("resp_api2");
+    let waiting = status_row(core.port, &core.session, "gateway");
+    assert_eq!(waiting["error"], "module_migration_pending", "{waiting}");
+    assert!(waiting["active_revision"].is_null(), "{waiting}");
     gate.resume.send(()).unwrap();
     wait_for_artifact(&fixture, &gateway, &deadline);
     device_request("resp_api3");
@@ -317,10 +322,7 @@ fn migration_rejection_survives_restart_and_does_not_block_other_modules_or_new_
     let release = ModuleRelease::start(&[bad.clone(), aggregate.clone()]);
     let core = cold(&fixture, &release);
     wait_for_artifact(&fixture, &aggregate, &deadline());
-    assert_eq!(
-        status_row(core.port, &core.session, "gateway")["active_revision"],
-        saved["gateway"]["artifact"]["digest"]
-    );
+    assert_waiting(core.port, &core.session, "gateway");
     let rejection: Value =
         serde_json::from_slice(&fs::read(fixture.modules.join("rejected-api3.json")).unwrap())
             .unwrap();
@@ -357,7 +359,7 @@ fn migration_rejection_survives_restart_and_does_not_block_other_modules_or_new_
 
 #[test]
 fn host_resource_failures_during_initialize_are_retried_after_restart() {
-    let (fixture, saved) = seed(empty_workspace(), true);
+    let (fixture, _) = seed(empty_workspace(), true);
     let ready = fixture.workspace.root.join("gateway-host-ready");
     let env = format!(
         "EMP_TEST_MIGRATION_HOST_READY={}",
@@ -368,10 +370,7 @@ fn host_resource_failures_during_initialize_are_retried_after_restart() {
     let release = ModuleRelease::start(&[gateway.clone(), aggregate.clone()]);
     let core = cold(&fixture, &release);
     wait_for_artifact(&fixture, &aggregate, &deadline());
-    assert_eq!(
-        status_row(core.port, &core.session, "gateway")["active_revision"],
-        saved["gateway"]["artifact"]["digest"]
-    );
+    assert_waiting(core.port, &core.session, "gateway");
     core.stop();
     let rejections = fs::read(fixture.modules.join("rejected-api3.json"))
         .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap())
@@ -551,7 +550,7 @@ fn cancel_held_migration_during_core_update(hold_package: bool) {
 }
 
 fn migration_during_core_preflight(fail_ready: bool) {
-    let (fixture, saved) = seed(empty_workspace(), true);
+    let (fixture, _) = seed(empty_workspace(), true);
     let gateway = package(&fixture.workspace.root, "gateway", "3.1.0", false);
     let aggregate = package(&fixture.workspace.root, "aggregate", "3.1.0", false);
     let (reached, next_module) = mpsc::channel();
@@ -575,11 +574,8 @@ fn migration_during_core_preflight(fail_ready: bool) {
     let core_hold = core_hold.recv_timeout(deadline.remaining()).unwrap();
     gateway_hold.resume();
     next_module.recv_timeout(deadline.remaining()).unwrap();
-    assert_eq!(
-        status_row(old.port, &old.session, "gateway")["active_revision"],
-        saved["gateway"]["artifact"]["digest"],
-        "Gateway must preserve the install table observed by the Core update preflight"
-    );
+    // Gateway must keep the install table observed by the Core update preflight.
+    assert_waiting(old.port, &old.session, "gateway");
     assert!(
         fixture
             .modules
@@ -657,7 +653,7 @@ fn migration_publishes_the_generated_catalog_after_aggregate_recovers() {
 
 #[test]
 fn migration_can_use_a_cached_revision_after_restoring_execute_permission() {
-    let (fixture, saved) = seed(empty_workspace(), true);
+    let (fixture, _) = seed(empty_workspace(), true);
     let gateway = package(&fixture.workspace.root, "gateway", "3.1.0", false);
     let aggregate = package(&fixture.workspace.root, "aggregate", "3.1.0", false);
     let cache = fixture.modules.join(format!("gateway-{}", gateway.digest));
@@ -666,10 +662,7 @@ fn migration_can_use_a_cached_revision_after_restoring_execute_permission() {
     let release = ModuleRelease::start(&[gateway.clone(), aggregate.clone()]);
     let core = cold(&fixture, &release);
     wait_for_artifact(&fixture, &aggregate, &deadline());
-    assert_eq!(
-        status_row(core.port, &core.session, "gateway")["active_revision"],
-        saved["gateway"]["artifact"]["digest"]
-    );
+    assert_waiting(core.port, &core.session, "gateway");
     core.stop();
 
     fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();

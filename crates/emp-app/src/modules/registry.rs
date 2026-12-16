@@ -1,5 +1,4 @@
 use super::{
-    ActiveWorker,
     callbacks::CallbackHost,
     panel_ui,
     process::{DataEndpoint, ModuleProcess, ValidatedManifest},
@@ -167,19 +166,14 @@ impl Default for ModuleRegistry {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Protocol {
-    V2,
-    V3,
-}
-
 #[derive(Default)]
 struct ModuleSlot {
     catalog_generation: Arc<AtomicU64>,
     management_events: Arc<ManagementEvents>,
     generation: u64,
-    protocol: Option<Protocol>,
-    runtime: Option<Runtime>,
+    /// The slot has served (or been switched to) an API3 artifact since startup.
+    api3: bool,
+    runtime: Option<Arc<ActiveModule>>,
     error: Option<&'static str>,
     rolled_back_from: Option<String>,
     retired_team: Option<RetiredTeam>,
@@ -205,15 +199,12 @@ impl ModuleSlot {
     }
 
     fn v3(&self) -> Option<&Arc<ActiveModule>> {
-        match &self.runtime {
-            Some(Runtime::V3(module)) => Some(module),
-            _ => None,
-        }
+        self.runtime.as_ref()
     }
 
     fn selection(&self) -> Selection {
         Selection {
-            protocol: self.protocol,
+            api3: self.api3,
             runtime: self.runtime.clone(),
         }
     }
@@ -221,27 +212,14 @@ impl ModuleSlot {
     fn draining(&self) -> bool {
         self.runtime
             .as_ref()
-            .is_some_and(|runtime| runtime.admission().draining())
+            .is_some_and(|runtime| runtime.admission.draining())
     }
 
-    fn projects_catalog(&self, module: Module) -> bool {
-        match &self.runtime {
-            Some(Runtime::V2(_)) => matches!(module, Module::Aero | Module::Team),
-            Some(Runtime::V3(active)) => {
-                active.hooks.contains(&HookPhase::ProjectAccounts)
-                    || active.hooks.contains(&HookPhase::ProjectCatalog)
-            }
-            None => false,
-        }
-    }
-
-    fn refresh(&mut self, module: Module) {
-        if let Some(Runtime::V2(worker)) = &self.runtime
-            && !worker.admission.draining()
-            && !worker.is_running()
-        {
-            self.transition(module.id(), None, Some("module_stopped"), None);
-        }
+    fn projects_catalog(&self) -> bool {
+        self.runtime.as_ref().is_some_and(|active| {
+            active.hooks.contains(&HookPhase::ProjectAccounts)
+                || active.hooks.contains(&HookPhase::ProjectCatalog)
+        })
     }
 
     fn publish_v3(
@@ -253,7 +231,7 @@ impl ModuleSlot {
         if self
             .runtime
             .as_ref()
-            .is_some_and(|runtime| !runtime.admission().draining())
+            .is_some_and(|runtime| !runtime.admission.draining())
         {
             return Err("module_busy");
         }
@@ -267,59 +245,36 @@ impl ModuleSlot {
         if active.id.as_ref() == super::host::TEAM {
             active.team_client.bind(&active);
         }
-        self.transition(
-            &active.id,
-            Some(Runtime::V3(active.clone())),
-            None,
-            rolled_back_from,
-        );
+        self.transition(&active.id, Some(active.clone()), None, rolled_back_from);
         Ok(active)
     }
 
     fn transition(
         &mut self,
         id: &str,
-        next: Option<Runtime>,
+        next: Option<Arc<ActiveModule>>,
         error: Option<&'static str>,
         rolled_back_from: Option<String>,
-    ) -> Option<Runtime> {
-        if let Some(runtime) = &next {
-            match runtime {
-                Runtime::V2(_) => self.protocol = Some(Protocol::V2),
-                Runtime::V3(_) => self.protocol = Some(Protocol::V3),
-            }
+    ) -> Option<Arc<ActiveModule>> {
+        if next.is_some() {
+            self.api3 = true;
             self.retired_team = None;
         }
-        let reused = matches!((&self.runtime, &next),
-            (Some(Runtime::V2(current)), Some(Runtime::V2(candidate))) if Arc::ptr_eq(current, candidate));
-        let rollback_changed = self.rolled_back_from != rolled_back_from;
         self.error = error;
         self.rolled_back_from = rolled_back_from;
         let retired = std::mem::replace(&mut self.runtime, next);
         if retired.is_some() || self.runtime.is_some() {
-            let generation = self.catalog_generation.fetch_add(1, Ordering::Release) + 1;
-            if !reused {
-                self.generation = generation;
-            }
-            if !reused || rollback_changed {
-                self.management_events.publish(Change::Modules);
-            }
+            self.generation = self.catalog_generation.fetch_add(1, Ordering::Release) + 1;
+            self.management_events.publish(Change::Modules);
         }
         if id == super::host::TEAM
-            && let Some(runtime) = &retired
+            && let Some(active) = &retired
         {
-            if let Runtime::V3(active) = runtime {
-                active.team_client.revoke(|_| {});
-            }
+            active.team_client.revoke(|_| {});
             if self.runtime.is_none() {
                 self.retired_team = Some(RetiredTeam {
-                    admission: runtime.admission().clone(),
-                    operations: match runtime {
-                        Runtime::V3(active) => {
-                            Some((active.generation, active.team_client.clone()))
-                        }
-                        Runtime::V2(_) => None,
-                    },
+                    admission: active.admission.clone(),
+                    operations: Some((active.generation, active.team_client.clone())),
                 });
             }
         }
@@ -328,76 +283,17 @@ impl ModuleSlot {
 }
 
 pub(crate) struct Selection {
-    pub(crate) protocol: Option<Protocol>,
-    pub(crate) runtime: Option<Runtime>,
+    pub(crate) api3: bool,
+    pub(crate) runtime: Option<Arc<ActiveModule>>,
 }
 
 pub(crate) struct Status {
     pub(crate) active: bool,
-    pub(crate) protocol: Option<Protocol>,
     pub(crate) ui: Value,
     pub(crate) artifact: Option<Artifact>,
     pub(crate) error: Option<&'static str>,
     pub(crate) rolled_back_from: Option<String>,
     pub(crate) draining: bool,
-}
-
-#[derive(Clone)]
-pub(crate) enum Runtime {
-    V2(Arc<ActiveWorker>),
-    V3(Arc<ActiveModule>),
-}
-
-impl Runtime {
-    pub(crate) fn admission(&self) -> &Arc<Admission> {
-        match self {
-            Self::V2(worker) => &worker.admission,
-            Self::V3(active) => &active.admission,
-        }
-    }
-
-    pub(crate) fn v2(&self) -> Option<&Arc<ActiveWorker>> {
-        match self {
-            Self::V2(worker) => Some(worker),
-            Self::V3(_) => None,
-        }
-    }
-
-    fn panel(&self, module: Module, generation: u64) -> Option<Value> {
-        let digest = &self.artifact()?.digest;
-        let asset = format!("/assets/module-{}.js", module.id());
-        Some(match self {
-            Self::V2(_) => {
-                json!({"format":"api2","id":"settings","digest":digest,"revision":digest,
-                "generation":generation,"url":format!("{asset}?revision={digest}"),"settings":true,
-                "catalog_edit": module == Module::Aero})
-            }
-            Self::V3(active) => {
-                let panel = active.panels.values().next()?;
-                let revision = url::form_urlencoded::byte_serialize(panel.revision.as_bytes())
-                    .collect::<String>();
-                let url = format!(
-                    "{asset}?digest={digest}&panel={}&revision={revision}",
-                    panel.id
-                );
-                json!({"format":panel.format,"id":panel.id,"digest":digest,"revision":panel.revision,
-                    "generation":active.generation,"url":url,
-                    "settings":panel.uses.settings,"toolbar":panel.uses.toolbar,"catalog_edit":panel.uses.catalog_edit,
-                    "background":panel.uses.background,
-                    "requests":panel.requests.iter().map(|request| request.descriptor()).collect::<Vec<_>>()})
-            }
-        })
-    }
-
-    pub(crate) fn artifact(&self) -> Option<&Artifact> {
-        match self {
-            Self::V2(worker) => Some(worker.artifact()),
-            Self::V3(module) => module
-                .installed
-                .as_ref()
-                .map(|installed| &installed.artifact),
-        }
-    }
 }
 
 pub struct ActiveModule {
@@ -440,6 +336,29 @@ pub(crate) fn shortest_credential_header(auth: RouteAuth, local_proxy_key_len: u
 }
 
 impl ActiveModule {
+    fn panel(&self, module: Module) -> Option<Value> {
+        let digest = &self.artifact()?.digest;
+        let asset = format!("/assets/module-{}.js", module.id());
+        let panel = self.panels.values().next()?;
+        let revision =
+            url::form_urlencoded::byte_serialize(panel.revision.as_bytes()).collect::<String>();
+        let url = format!(
+            "{asset}?digest={digest}&panel={}&revision={revision}",
+            panel.id
+        );
+        Some(
+            json!({"format":panel.format,"id":panel.id,"digest":digest,"revision":panel.revision,
+            "generation":self.generation,"url":url,
+            "settings":panel.uses.settings,"toolbar":panel.uses.toolbar,"catalog_edit":panel.uses.catalog_edit,
+            "background":panel.uses.background,
+            "requests":panel.requests.iter().map(|request| request.descriptor()).collect::<Vec<_>>()}),
+        )
+    }
+
+    pub(crate) fn artifact(&self) -> Option<&Artifact> {
+        self.installed.as_ref().map(|installed| &installed.artifact)
+    }
+
     pub(crate) fn from_manifest(
         manifest: ValidatedManifest,
         generation: u64,
@@ -594,17 +513,13 @@ impl<'a> Claim<'a> {
             .expect("module runtime")
     }
 
-    pub(crate) fn select_protocol(&self, protocol: Protocol) {
-        self.writable_slot().protocol = Some(protocol);
+    pub(crate) fn select_api3(&self) {
+        self.writable_slot().api3 = true;
     }
 
-    pub(crate) fn configure_v2(
-        &self,
-        next: Option<Arc<ActiveWorker>>,
-        rolled_back_from: Option<String>,
-    ) {
-        self.writable_slot()
-            .transition(&self.id, next.map(Runtime::V2), None, rolled_back_from);
+    /// Stops serving the module without recording an error (disable or uninstall).
+    pub(crate) fn stop_serving(&self) {
+        self.writable_slot().transition(&self.id, None, None, None);
     }
 
     pub(crate) fn pause(&self) -> Option<Drain<'a>> {
@@ -612,11 +527,9 @@ impl<'a> Claim<'a> {
         let gate = slot
             .runtime
             .as_ref()
-            .map(Runtime::admission)
+            .map(|active| &active.admission)
             .or(slot.retired_team.as_ref().map(|team| &team.admission))?;
-        let catalog = slot
-            .projects_catalog(self.module.unwrap())
-            .then_some(self.registry);
+        let catalog = slot.projects_catalog().then_some(self.registry);
         let drain = gate.pause(catalog);
         if self.module == Some(Module::Team)
             && let Some(team) = slot.v3()
@@ -642,12 +555,7 @@ impl<'a> Claim<'a> {
             }
             let saved = registry.installs();
             let mut slot = self.writable_slot();
-            if saved
-                .get(&module)
-                .map_or(slot.protocol == Some(Protocol::V2), |install| {
-                    !install.has_v3()
-                })
-            {
+            if saved.get(&module).is_some_and(|install| !install.has_v3()) {
                 return Err("module_busy");
             }
             slot.publish_v3(active, rolled_back_from, prepare)
@@ -693,16 +601,10 @@ impl ModuleRegistry {
 
     pub(crate) fn with_aero_generation<T>(
         &self,
-        (generation, protocol): (u64, Protocol),
+        generation: u64,
         commit: impl FnOnce() -> T,
     ) -> Option<T> {
         let slot = self.official(Module::Aero).lock().ok()?;
-        if protocol == Protocol::V2 {
-            return (slot.generation == generation
-                && !slot.draining()
-                && matches!(&slot.runtime, Some(Runtime::V2(worker)) if worker.is_running()))
-            .then(commit);
-        }
         let active = slot
             .dispatching()
             .filter(|active| active.generation == generation)?;
@@ -722,19 +624,20 @@ impl ModuleRegistry {
         let saved = self.installs();
         let _slots = self.slots.lock().expect("module registry");
         let running = Module::ALL.map(|module| {
-            let mut slot = self.probes.read_slot(self.official(module), module.id());
-            slot.refresh(module);
+            let slot = self.probes.read_slot(self.official(module), module.id());
             Status {
                 active: slot.runtime.is_some(),
-                protocol: slot.protocol,
                 ui: panel_ui::entry(
                     module.id(),
                     slot.runtime
                         .as_ref()
-                        .and_then(|runtime| runtime.panel(module, slot.generation)),
-                    super::legacy_v2::panel_factory(module),
+                        .and_then(|active| active.panel(module)),
                 ),
-                artifact: slot.runtime.as_ref().and_then(Runtime::artifact).cloned(),
+                artifact: slot
+                    .runtime
+                    .as_ref()
+                    .and_then(|active| active.artifact())
+                    .cloned(),
                 error: slot.error,
                 rolled_back_from: slot.rolled_back_from.clone(),
                 draining: slot.draining(),
@@ -744,12 +647,17 @@ impl ModuleRegistry {
     }
 
     pub(crate) fn running(&self, module: Module) -> Selection {
-        let mut slot = self.official(module).lock().expect("module runtime");
-        slot.refresh(module);
-        slot.selection()
+        self.official(module)
+            .lock()
+            .expect("module runtime")
+            .selection()
     }
 
-    pub(crate) fn clear(&self, module: Module, error: Option<&'static str>) -> Option<Runtime> {
+    pub(crate) fn clear(
+        &self,
+        module: Module,
+        error: Option<&'static str>,
+    ) -> Option<Arc<ActiveModule>> {
         let _slots = self.slots.lock().expect("module registry");
         self.official(module)
             .lock()
@@ -798,22 +706,14 @@ impl ModuleRegistry {
     }
 
     pub(crate) fn catalog_projection_current(&self, generation: u64) -> bool {
-        !self.official.iter().any(|(&module, slot)| {
+        !self.official.values().any(|slot| {
             let slot = slot.lock().expect("module runtime");
-            slot.projects_catalog(module) && slot.draining()
+            slot.projects_catalog() && slot.draining()
         }) && generation == self.catalog_generation()
     }
 
     pub(crate) fn invalidate_catalog(&self) {
         self.catalog_generation.fetch_add(1, Ordering::Release);
-    }
-
-    pub(super) fn aero_uses_api2(&self) -> bool {
-        self.running(Module::Aero)
-            .runtime
-            .as_ref()
-            .and_then(Runtime::v2)
-            .is_some_and(|worker| !worker.admission.draining())
     }
 
     pub(crate) fn has_inference_backends(&self) -> bool {
@@ -836,9 +736,8 @@ impl ModuleRegistry {
         let modules = slots
             .iter()
             .filter_map(|(id, slot)| {
-                let mut slot = slot.lock().expect("module runtime");
+                let slot = slot.lock().expect("module runtime");
                 if id.as_ref() == super::host::TEAM {
-                    slot.refresh(Module::Team);
                     team = Some(slot.selection());
                 }
                 let module = slot

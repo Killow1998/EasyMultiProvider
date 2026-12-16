@@ -253,6 +253,11 @@ pub(super) fn serve_external_stream<'a>(
             if event["type"] == "response.completed" {
                 learned = LearnedProtocol::from_route(route, candidate.protocol, observed_at_now());
             }
+            state
+                .backend
+                .native_websocket_connections
+                .cpa
+                .observe_error(&candidate, body, incoming, event);
             usage.observe(event);
             context::record_event(state, &candidate, body, event);
         },

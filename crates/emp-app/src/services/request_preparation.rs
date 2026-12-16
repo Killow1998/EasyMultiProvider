@@ -86,8 +86,8 @@ pub(crate) fn prepare_with_config(
         None
     };
     let model = request["model"].as_str().expect("validated model");
-    let modules = crate::modules::legacy_policy(state);
-    let mut hooks = context.captured_hooks(state);
+    let modules = crate::modules::module_policy(state);
+    let hooks = context.captured_hooks(state);
     let catalog = model
         .starts_with("auto/")
         .then(|| state.catalog.backend_routes())
@@ -162,41 +162,30 @@ pub(crate) fn prepare_with_config(
         )));
     }
     let tier = request.get("service_tier").and_then(Value::as_str);
-    let access = modules.check_route(
-        &route,
-        tier,
-        !matches!(operation, RequestOperation::Images),
-        &budget_owner,
-    );
+    let access = modules.check_route(&route, tier, &budget_owner);
     let personal = || {
         auto_review::review_route(state, &config, model, |candidate| {
-            matches!(
-                modules.route_needs_budget(candidate, &budget_owner),
-                Ok(false)
-            ) && modules
-                .check_route(candidate, tier, false, &budget_owner)
-                .is_ok()
+            !modules.route_needs_budget(candidate, &budget_owner)
+                && modules.check_route(candidate, tier, &budget_owner).is_ok()
         })
         .and_then(Result::ok)
     };
-    hooks.native_usage = match access {
+    match access {
         Err(denial) if legacy_review => {
             route = personal().ok_or(RequestPreparationError::TeamAccess(denial))?;
-            None
         }
         Err(denial) => return Err(RequestPreparationError::TeamAccess(denial)),
-        Ok(attachment) => {
+        Ok(()) => {
             if legacy_review
                 && context.team_owns_budget(state)
-                && matches!(modules.route_needs_budget(&route, &budget_owner), Ok(true))
+                && modules.route_needs_budget(&route, &budget_owner)
                 && let Some(personal) = personal()
                 && !modules.review_budget_available(&route, tier, context)
             {
                 route = personal;
             }
-            attachment
         }
-    };
+    }
     let pool_model = if route.provider.value().get("cpa").and_then(Value::as_str) == Some("codex") {
         crate::services::catalog::pool_reference(state, &config, &route.upstream_model)
     } else {

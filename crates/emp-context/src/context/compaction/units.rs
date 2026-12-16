@@ -113,21 +113,3 @@ pub(super) fn tool_role(item: &Value) -> Option<&'static str> {
         _ => None,
     }
 }
-
-pub(super) fn visible_candidate(item: &Value) -> bool {
-    if item.get("visible") == Some(&Value::Bool(false))
-        || item.get("hidden") == Some(&Value::Bool(true))
-    {
-        return false;
-    }
-    let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
-    !matches!(
-        kind,
-        "analysis"
-            | "chain_of_thought"
-            | "hidden_cot"
-            | "hidden_reasoning"
-            | "reasoning"
-            | "thinking"
-    )
-}

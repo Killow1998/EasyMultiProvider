@@ -1,0 +1,23 @@
+[package]
+name = "empt-server"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.22"
+emp-modules = { path = "../emp-modules" }
+emp-state = { path = "../emp-state" }
+getrandom = "0.2.17"
+jiff = { version = "0.2.43", features = ["tzdb-bundle-always"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+scrypt = "0.12.0"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10.9"
+tempfile = "3"
+tiny_http = "0.12"

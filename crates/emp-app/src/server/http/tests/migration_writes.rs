@@ -1,4 +1,4 @@
-use super::{team_writes, *};
+use super::*;
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
@@ -541,8 +541,8 @@ async fn malformed(fixture: &Fixture, operation: &str, authenticated: bool, stat
 }
 
 #[test]
-fn migration_writes_match_wire_and_check_drain_session_and_team_before_body() {
-    team_writes::run_team(async |fixture, upstream, base| {
+fn migration_writes_check_drain_and_session_before_body() {
+    with_fixture(Fixture::new, async |fixture| {
         for operation in OPERATIONS {
             let unauthenticated = malformed(fixture, operation, false, 401).await;
             assert_eq!(
@@ -555,44 +555,6 @@ fn migration_writes_match_wire_and_check_drain_session_and_team_before_body() {
                     .as_str()
                     .unwrap()
                     .starts_with("request body must be valid JSON:")
-            );
-        }
-        team_writes::login(fixture, upstream, base).await;
-        let unauthenticated = malformed(fixture, "lan/status", false, 401).await;
-        assert_eq!(
-            unauthenticated["error"]["message"],
-            "management session is required"
-        );
-
-        let mut downgraded = team_writes::identity("Refreshed team");
-        downgraded["member"]["role"] = json!("member");
-        let mut client = TcpStream::connect(fixture.server.local_addr())
-            .await
-            .unwrap();
-        let wire = wire(fixture, "lan/status", true, b"[");
-        client.write_all(&wire[..wire.len() - 1]).await.unwrap();
-        team_writes::respond(upstream, "status", None, 200, &downgraded).await;
-        let mut reply = Vec::new();
-        timeout(
-            test_timeout(Duration::from_secs(5)).duration(),
-            client.read_to_end(&mut reply),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_status(&reply, 403);
-        assert_eq!(
-            json_body(&reply)["error"]["code"],
-            "workspace_migration_permission_required"
-        );
-        let profile = team_writes::read_team_profile(fixture);
-        assert!(profile["session"]["identity"] == downgraded);
-
-        for operation in OPERATIONS {
-            let denied = malformed(fixture, operation, true, 403).await;
-            assert_eq!(
-                denied["error"]["code"],
-                "workspace_migration_permission_required"
             );
         }
         assert!(

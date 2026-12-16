@@ -6,6 +6,7 @@ mod parent;
 
 use crate::package::{KillOnDrop, Os, Target, http, reserve_loopback_port};
 use crate::{PRODUCT_NAME, Result, copy, physical, project_root, sha256_file, temporary_directory};
+use emp_modules::Module;
 use emp_updater::extract::extract_candidate;
 use emp_updater::worker::{MACOS_BUNDLE_BINARY, MACOS_LEGACY_BINARY, installation_target};
 use std::collections::BTreeMap;
@@ -186,9 +187,24 @@ fn update_in(
     let modules = root.join("state/modules");
     fs::create_dir_all(&modules).map_err(error)?;
     let mut installs = serde_json::Map::new();
-    for module in emp_modules::Module::STANDARD {
-        let asset = package.with_file_name(module.asset());
-        let (_, version) = crate::package::probe_api2(&asset, module)?;
+    for module in [
+        Module::Decision,
+        Module::Gateway,
+        Module::Aggregate,
+        Module::Team,
+    ] {
+        let asset = package.with_file_name(emp_updater::release::api3_asset(
+            module.id(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        ));
+        if !asset.is_file() {
+            return Err(format!(
+                "build the module packages first: cargo xtask package-module {} --host-api 3 --output artifacts",
+                module.id()
+            ));
+        }
+        let version = crate::release::api3_version(&project_root(), module)?;
         let digest = sha256_file(&asset)?;
         let destination = modules.join(format!(
             "{}-{digest}{}",
@@ -200,7 +216,8 @@ fn update_in(
         installs.insert(
             module.id().into(),
             serde_json::json!({
-                "enabled": true, "versions": {}, "artifact": {"digest":digest, "version":version},
+                "enabled": true, "versions": {},
+                "by_host_api": {"3": {"artifact": {"digest":digest, "version":version}}},
             }),
         );
     }
@@ -307,7 +324,8 @@ fn update_in(
                     && installs.iter().all(|(id, install)| {
                         active.clone().any(|row| {
                             row["id"] == id.as_str()
-                                && row["active_revision"] == install["artifact"]["digest"]
+                                && row["active_revision"]
+                                    == install["by_host_api"]["3"]["artifact"]["digest"]
                         })
                     })
             })
@@ -427,16 +445,8 @@ fn module_preflight_smoke(installed: &Path, package: &Path, name: &str, version:
         .with_module_preparation(|updater, version| {
             let target = updater.core_release(version)?;
             let manifest = target.compatibility::<Value, Value>()?;
-            let asset = emp_modules::Module::Decision.asset();
             let failure = updater
-                .core_module(
-                    &target,
-                    &manifest,
-                    "decision",
-                    Some(&asset),
-                    |_| false,
-                    |_, _| Ok(()),
-                )
+                .core_module(&target, &manifest, "decision", |_| false, |_| Ok(()))
                 .err()
                 .ok_or(UpdateError("unexpected_module_candidate"))?;
             Err(updater.module_preparation_error(&format!("decision: {failure}")))

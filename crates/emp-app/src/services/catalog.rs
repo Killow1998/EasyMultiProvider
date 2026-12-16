@@ -99,7 +99,7 @@ pub(crate) fn server_catalog_with_routes(
     state: &ServerState,
     config: &Value,
 ) -> (Value, crate::modules::catalog_hook::CatalogDelta) {
-    crate::modules::legacy_policy(state).execution_catalog(
+    crate::modules::module_policy(state).execution_catalog(
         config,
         state.lifecycle.test_hooks.catalog_now(),
         None,
@@ -111,7 +111,7 @@ pub(crate) fn public_configuration(state: &ServerState, config: &Value) -> Value
     let mut effective = config.clone();
     let mut sources = CatalogSources::load(state, &mut effective, None, None);
     let mut public = sources.public_configuration(state, &effective);
-    let policy = crate::modules::legacy_policy(state);
+    let policy = crate::modules::module_policy(state);
     policy.augment_public(config, &effective, &mut public, &mut sources);
     public
 }
@@ -121,7 +121,7 @@ pub(crate) fn subscription_options(
     config: &Value,
     id: &str,
 ) -> Result<Vec<Value>, &'static str> {
-    let projection = crate::modules::legacy_policy(state).account_projection(config);
+    let projection = crate::modules::module_policy(state).account_projection(config);
     let config = projection
         .as_ref()
         .map_or(config, |projection| &projection.effective);

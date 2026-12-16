@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub(crate) fn account_allows_refresh(state: &ServerState, account_id: &str) -> bool {
-    !crate::modules::legacy_policy(state).shared_subscription(account_id)
+    !crate::modules::module_policy(state).shared_subscription(account_id)
         && state.backend.configuration.read().is_ok_and(|config| {
             config["accounts"].as_array().is_some_and(|accounts| {
                 accounts.iter().any(|account| {
@@ -79,7 +79,7 @@ pub(crate) fn native_account_snapshot(state: &ServerState, config: &Value) -> Va
 }
 
 pub(crate) fn project_public_accounts(state: &ServerState, config: &mut Value) -> Vec<Value> {
-    let team = crate::modules::legacy_policy(state);
+    let team = crate::modules::module_policy(state);
     team.project_credentials(config, &crate::modules::AccessContext::default());
     let duplicates = duplicate_accounts(
         config,

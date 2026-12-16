@@ -7,7 +7,7 @@ use crate::{
     },
 };
 use emp_modules::team_host::{
-    ClearSession, CommitReceipt, LoginState, ProfileUpdate, SaveState, SharedCredentialChange,
+    ClearSession, CommitReceipt, LoginState, SaveState, SharedCredentialChange,
     SharedCredentialsChange, SharedService, SyncCounts, VersionedProfile, joined_status,
 };
 use serde::Serialize;
@@ -190,6 +190,7 @@ impl Profile {
             ));
         }
         next.sign_in_required = old.sign_in_required;
+        next.deferred_native.clone_from(&old.deferred_native);
         next.sequence = old.sequence;
         next.invalidated_revision
             .clone_from(&old.invalidated_revision);
@@ -243,9 +244,7 @@ impl Profile {
             store.device = device.into();
         }
         let receipt = joined_status(&session.base, session.identity.clone());
-        store.recovery_required = false;
-        store.sign_in_required = false;
-        store.session = Some(session);
+        store.start_login(session);
         store.sequence += 1;
         store.invalidated_revision = None;
         self.commit_session(state, store)?;
@@ -277,11 +276,12 @@ impl Profile {
         if logout {
             store.check_revision(&request.expected_revision)?;
             self.purge_local(&state.backend.configuration, None)?;
-        } else if store.session.take().is_some() {
-            store.sign_in_required = true;
+        } else if store.session.is_some() {
+            store.expire_login(state);
             store.sequence += 1;
             store.invalidated_revision = Some(request.expected_revision);
             self.commit_session(state, store)?;
+            self.notify_expiry(state);
         } else {
             return Ok(Value::Null);
         }
@@ -311,39 +311,7 @@ impl Profile {
         request: SharedCredentialsChange,
         defer_publication: bool,
     ) -> Result<CommitReceipt> {
-        self.commit_changes(state, request, defer_publication, false)
-    }
-
-    pub(in crate::modules) fn apply_legacy(
-        &self,
-        state: &ServerState,
-        old: &Store,
-        session: Session,
-        changes: Vec<SharedCredentialChange>,
-        synchronize: bool,
-    ) -> Result<CommitReceipt> {
-        let expected_config = service_revision(
-            &*state
-                .backend
-                .configuration
-                .read()
-                .map_err(|_| Failure::unavailable())?,
-        );
-        self.commit_changes(
-            state,
-            SharedCredentialsChange {
-                expected_config,
-                expected_profile: old.revision(),
-                profile_update: ProfileUpdate {
-                    session: json!(session),
-                },
-                changes,
-                synchronize,
-                classified_sync: true,
-            },
-            false,
-            true,
-        )
+        self.commit_changes(state, request, defer_publication)
     }
 
     fn commit_changes(
@@ -351,7 +319,6 @@ impl Profile {
         state: &ServerState,
         request: SharedCredentialsChange,
         defer_publication: bool,
-        legacy_client: bool,
     ) -> Result<CommitReceipt> {
         let settings = &state.backend.configuration;
         let next_session: Option<Session> = serde_json::from_value(request.profile_update.session)
@@ -392,9 +359,7 @@ impl Profile {
                 .imported
                 .iter()
                 .filter(|(_, record)| {
-                    cleanup_legacy
-                        && record.expires_at.is_none()
-                        && (record.workspace == workspace || legacy_client)
+                    cleanup_legacy && record.expires_at.is_none() && record.workspace == workspace
                 })
                 .map(|(id, record)| (id.clone(), record.clone()))
                 .collect();
@@ -460,35 +425,6 @@ impl Profile {
                             return Err(Failure(502, "invalid_workspace_share".into()));
                         }
                         let previous = previous.filter(|record| record.expires_at.is_some());
-                        let conflict = subscriptions::check_share(
-                            previous,
-                            workspace,
-                            &share_ref,
-                            Some(version),
-                        )
-                        .err()
-                        .or_else(|| {
-                            updated["accounts"]
-                                .as_array()
-                                .expect("normalized accounts")
-                                .iter()
-                                .any(|account| {
-                                    account["id"].as_str().is_some_and(|account_id| {
-                                        account_id.eq_ignore_ascii_case(&id)
-                                            && (account_id != id
-                                                || account["workspace_shared"] != true
-                                                || (previous.is_none() && !legacy_client))
-                                    })
-                                })
-                                .then(|| Failure(409, "workspace_share_collision".into()))
-                        });
-                        if let Some(error) = conflict {
-                            if !request.classified_sync {
-                                return Err(error);
-                            }
-                            counts.conflicts += 1;
-                            continue;
-                        }
                         let share = SharedService {
                             id: share_ref,
                             version,
@@ -501,6 +437,44 @@ impl Profile {
                             .as_ref()
                             .expect("validated share");
                         let document = auth.auth_document();
+                        let collision = updated["accounts"]
+                            .as_array()
+                            .expect("normalized accounts")
+                            .iter()
+                            .find(|account| {
+                                account["id"]
+                                    .as_str()
+                                    .is_some_and(|account_id| account_id.eq_ignore_ascii_case(&id))
+                            })
+                            .is_some_and(|account| {
+                                if account["id"] != id || account["workspace_shared"] != true {
+                                    return true;
+                                }
+                                if previous.is_some() {
+                                    return false;
+                                }
+                                !request.classified_sync
+                                    || !subscriptions::matches_snapshot(
+                                        state, &updated, account, &id, &document,
+                                    )
+                            });
+                        let conflict = subscriptions::check_share(
+                            previous,
+                            workspace,
+                            &share.id,
+                            Some(version),
+                        )
+                        .err()
+                        .or_else(|| {
+                            collision.then(|| Failure(409, "workspace_share_collision".into()))
+                        });
+                        if let Some(error) = conflict {
+                            if !request.classified_sync {
+                                return Err(error);
+                            }
+                            counts.conflicts += 1;
+                            continue;
+                        }
                         if subscriptions::subscription(&document)
                             .is_none_or(|local| local.expires_at != auth.expires_at)
                         {
@@ -651,10 +625,6 @@ impl Profile {
             catalog_published: if defer_publication {
                 catalog::request_publication(state);
                 false
-            } else if changed && legacy_client {
-                after_commit(state, CommittedChange::Team)
-                    .map_err(|_| Failure::unavailable())?
-                    .is_some()
             } else if changed {
                 after_commit(state, CommittedChange::Team).is_ok_and(|path| path.is_some())
             } else {

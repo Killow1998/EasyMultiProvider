@@ -1,6 +1,3 @@
-//! Materialize only the visible prefix hidden by one native compaction item;
-//! never write a parallel transcript or copy hidden reasoning.
-
 use serde_json::{Map, Value};
 use std::fmt;
 
@@ -136,4 +133,4 @@ mod tool_pairs;
 mod wire;
 
 pub use anchor::request_history_anchor;
-pub use preparation::{build_compaction_replacement, prepare, prepare_owned};
+pub use preparation::prepare_window;

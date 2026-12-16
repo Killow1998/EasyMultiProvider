@@ -147,7 +147,6 @@ fn project_catalog_drives_management_publication_and_etag_preserving_aero_source
                 json!({(SHARED):{"workspace":WORKSPACE,"share":SHARE,"version":1,
             "available":false,"expires_at":253402300799i64}}),
             );
-            install_aero_fixture(root);
             std::fs::write(
                 root.join("codex/models.json"),
                 json!({"models":[{"slug":"gpt-6.1-sol"},{"slug":"legacy-role","visibility":"hide"}]}).to_string(),
@@ -156,6 +155,7 @@ fn project_catalog_drives_management_publication_and_etag_preserving_aero_source
             "planner":{"model":MODEL},"executor":{"model":"legacy-role"}}]);
         },
     );
+    let aero = aero_contract(&server, root.path());
     let session = session_header(&server);
     let before = client(&server, "0.168.0");
     assert!(!contains(&before.0["models"], "slug", "shared/demo"));
@@ -167,6 +167,9 @@ fn project_catalog_drives_management_publication_and_etag_preserving_aero_source
         "aero/workflow"
     ));
     let module = catalog_contract(&server, root.path(), json!("catalog_state"), |request| {
+        if request["method"] != HookPhase::ProjectCatalog.method() {
+            return Ok(Value::Null);
+        }
         let entries = request["params"]["input"]["entries"].as_array().unwrap();
         assert!(
             entries
@@ -175,7 +178,6 @@ fn project_catalog_drives_management_publication_and_etag_preserving_aero_source
         assert!(
             entries.contains(&json!({"id":MODEL,"source":{"provider":"provider"},"owner":null}))
         );
-        assert!(entries.contains(&json!({"id":FAMILY,"source":"aero","owner":null})));
         Ok(claim(
             json!({"hide":[SHARED_MODEL],"add":[addition(CONTRIBUTED, "team")]}),
         ))
@@ -220,7 +222,7 @@ fn project_catalog_drives_management_publication_and_etag_preserving_aero_source
     let published: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(published, older);
     server.shutdown().unwrap();
-    drop(module);
+    drop((module, aero));
 }
 
 #[test]
@@ -388,7 +390,7 @@ fn assert_failed_team_catalog_projection(project_available: bool) {
     );
     if project_available {
         let config = server.state.backend.configuration.snapshot().unwrap();
-        let projected = crate::modules::legacy_policy(&server.state)
+        let projected = crate::modules::module_policy(&server.state)
             .account_projection(&config)
             .unwrap();
         assert_eq!(
@@ -674,68 +676,6 @@ fn catalog_projection_cannot_claim_an_aero_workflows_historical_alias() {
     drop(team);
 }
 
-#[cfg(unix)]
-#[test]
-fn executable_and_ordinary_projections_cannot_claim_an_api2_aero_history_name() {
-    let (root, server) = image_server_with(
-        "http://127.0.0.1:1",
-        "missing-test-codex",
-        |root, config| {
-            configure(config);
-            install_aero_fixture(root);
-            config["aero_profiles"] = json!([{"id":FAMILY,"name":"current",
-                "route_names":["aero/previous"], "planner":{"model":MODEL},"executor":{"model":MODEL}}]);
-        },
-    );
-    let claimed = Arc::new(std::sync::Mutex::new(("aero/previous", false, false)));
-    let requested = claimed.clone();
-    let team = catalog_contract(&server, root.path(), json!("host_reply"), move |_| {
-        let (id, executable, alias) = *requested.lock().unwrap();
-        let mut entry = addition(if alias { "team/aliased" } else { id }, "team");
-        if alias {
-            entry["aliases"] = json!([id]);
-        }
-        if executable {
-            entry["family_id"] = json!("team/fixture");
-            entry["backend_route_id"] = json!("team/route");
-            entry["source_ids"] = json!([MODEL]);
-        }
-        Ok(claim(
-            json!({"hide":[],"add":[addition(CONTRIBUTED, "team"),entry]}),
-        ))
-    });
-    for id in ["aero/previous", FAMILY] {
-        for executable in [false, true] {
-            *claimed.lock().unwrap() = (id, executable, false);
-            let models = plain_catalog(&server);
-            assert_eq!(
-                contains(&models["data"], "id", CONTRIBUTED),
-                executable,
-                "{id}: {models}"
-            );
-            assert!(contains(&models["data"], "id", "aero/current"), "{models}");
-            assert!(!contains(&models["data"], "id", id), "{id}: {models}");
-        }
-    }
-    for executable in [false, true] {
-        *claimed.lock().unwrap() = (FAMILY, executable, true);
-        let config = server.state.backend.configuration.snapshot().unwrap();
-        let (catalog, routes) =
-            crate::services::catalog::server_catalog_with_routes(&server.state, &config);
-        assert_eq!(
-            contains(&catalog["models"], "slug", "team/aliased"),
-            executable
-        );
-        assert_eq!(
-            contains(&catalog["models"], "slug", CONTRIBUTED),
-            executable
-        );
-        assert_eq!(routes.resolve(FAMILY), Some(FAMILY));
-    }
-    server.shutdown().unwrap();
-    drop(team);
-}
-
 #[test]
 fn executable_projection_publishes_one_model_per_raw_id() {
     let (root, server) =
@@ -915,18 +855,53 @@ fn reserved_aero_names(ordinary_current: bool) {
 }
 
 #[cfg(unix)]
-#[test]
-fn team_catalog_rebuilds_aggregate_and_aero_sources() {
-    let legacy = (0..=2)
-        .flat_map(|revoked| projected_routes_case(false, revoked..=revoked))
-        .collect::<Vec<_>>();
-    let current = projected_routes_case(true, 0..=2);
-    assert!(current.windows(2).all(|pair| pair[0] != pair[1]));
-    assert_eq!(current, legacy);
+fn aero_contract(server: &ServerHandle, root: &Path) -> ModuleProcess {
+    install_contract(
+        server,
+        root,
+        "aero",
+        1,
+        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"},
+            {"type":"settings_section","section":"aero_profiles"}]),
+        json!({(HookPhase::ProjectCatalog.method()):"host_reply"}),
+        move |request| {
+            if request["method"] != HookPhase::ProjectCatalog.method() {
+                return Ok(Value::Null);
+            }
+            let input = &request["params"]["input"];
+            let sources = input["sources"].as_array().unwrap();
+            let additions = input["own_settings"].as_array().unwrap().iter().map(|profile| {
+                // Mirrors emp_mod_aero_api3::profiles::project: a pair is listed once both
+                // sources exist; a source without a window does not bound it.
+                let roles = [&profile["planner"]["model"], &profile["executor"]["model"]];
+                let found = roles.map(|id| sources.iter().find(|model| model["id"] == *id));
+                let window = found.iter().all(Option::is_some).then(|| {
+                    found.iter().flatten()
+                        .filter_map(|model| model["context_window"].as_u64())
+                        .min().unwrap_or(128000)
+                });
+                json!({
+                    "id":format!("aero/{}",profile["name"].as_str().unwrap()),
+                    "owner":"aero","family_id":profile["id"],"source_ids":roles,
+                    "backend_route_id":profile["id"],
+                    "model":window.map(|window| json!({"visibility":"list","context_window":window})),
+                    "management":window.map(|window| json!({"display_name":"Aero fixture","context_window":window})),
+                })
+            }).collect::<Vec<_>>();
+            Ok(claim(json!({"hide":[],"add":additions})))
+        },
+    )
 }
 
 #[cfg(unix)]
-fn projected_routes_case(api3: bool, stages: std::ops::RangeInclusive<usize>) -> Vec<String> {
+#[test]
+fn team_catalog_rebuilds_aggregate_and_aero_sources() {
+    let stages = projected_routes_case();
+    assert!(stages.windows(2).all(|pair| pair[0] != pair[1]));
+}
+
+#[cfg(unix)]
+fn projected_routes_case() -> Vec<String> {
     use emp_modules::aggregate_plan::PLAN;
     const SECOND: &str = "team-2234567890abcdef1234567890abcdef";
     const SECOND_MODEL: &str = "second/demo";
@@ -934,8 +909,7 @@ fn projected_routes_case(api3: bool, stages: std::ops::RangeInclusive<usize>) ->
     const AERO: &str = "aero/projected";
     const AGGREGATE_PAIR: &str = "aero/aggregate";
     let shared = [SHARED_MODEL, SECOND_MODEL];
-    let revoked = *stages.start();
-    let revocations = Arc::new(std::sync::atomic::AtomicUsize::new(revoked));
+    let revocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hook_revocations = revocations.clone();
     let (root, server) = image_server_with(
         "http://127.0.0.1:1",
@@ -965,18 +939,18 @@ fn projected_routes_case(api3: bool, stages: std::ops::RangeInclusive<usize>) ->
                 json!([]),
                 json!({
                     (SHARED):{"workspace":WORKSPACE,"share":SHARE,"version":1,
-                        "available":api3 || revoked == 0,"expires_at":253402300799i64},
+                        "available":true,"expires_at":253402300799i64},
                     (SECOND):{"workspace":WORKSPACE,"share":"2234567890abcdef1234567890abcdef","version":1,
-                        "available":api3 || revoked < 2,"expires_at":253402300799i64},
+                        "available":true,"expires_at":253402300799i64},
                 }),
             );
-            if !api3 {
-                install_team_catalog_fixture(root);
-            }
         },
     );
-    let team = api3.then(|| install_contract(
-        &server, root.path(), "team", 1,
+    let team = install_contract(
+        &server,
+        root.path(),
+        "team",
+        1,
         json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"},
             {"type":"hook","phase":"check_access"},{"type":"hook","phase":"project_accounts"}]),
         json!({(HookPhase::ProjectCatalog.method()):"host_reply",
@@ -988,13 +962,18 @@ fn projected_routes_case(api3: bool, stages: std::ops::RangeInclusive<usize>) ->
                 return Ok(claim(json!({"hide":shared[..revoked],"add":[]})));
             }
             let source = request["params"]["input"]["selected_account"].as_str();
-            Ok(if [SHARED, SECOND][..revoked].iter().any(|id| Some(*id) == source) {
-                deny()
-            } else {
-                allow()
-            })
+            Ok(
+                if [SHARED, SECOND][..revoked]
+                    .iter()
+                    .any(|id| Some(*id) == source)
+                {
+                    deny()
+                } else {
+                    allow()
+                },
+            )
         },
-    ));
+    );
     let (candidates_seen, candidates) = mpsc::channel();
     let aggregate = install_contract(
         &server,
@@ -1021,36 +1000,7 @@ fn projected_routes_case(api3: bool, stages: std::ops::RangeInclusive<usize>) ->
             })
         },
     );
-    let aero = install_contract(
-        &server,
-        root.path(),
-        "aero",
-        1,
-        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"},
-            {"type":"settings_section","section":"aero_profiles"}]),
-        json!({(HookPhase::ProjectCatalog.method()):"host_reply"}),
-        move |request| {
-            if request["method"] != HookPhase::ProjectCatalog.method() {
-                return Ok(Value::Null);
-            }
-            let input = &request["params"]["input"];
-            let sources = input["sources"].as_array().unwrap();
-            let additions = input["own_settings"].as_array().unwrap().iter().map(|profile| {
-                let roles = [&profile["planner"]["model"], &profile["executor"]["model"]];
-                let window = roles.map(|id| sources.iter().find(|model| model["id"] == *id)
-                    .and_then(|model| model["context_window"].as_u64()));
-                let window = window[0].zip(window[1]).map(|(planner, executor)| planner.min(executor));
-                json!({
-                    "id":format!("aero/{}",profile["name"].as_str().unwrap()),
-                    "owner":"aero","family_id":profile["id"],"source_ids":roles,
-                    "backend_route_id":profile["id"],
-                    "model":window.map(|window| json!({"visibility":"list","context_window":window})),
-                    "management":window.map(|window| json!({"display_name":"Aero fixture","context_window":window})),
-                })
-            }).collect::<Vec<_>>();
-            Ok(claim(json!({"hide":[],"add":additions})))
-        },
-    );
+    let aero = aero_contract(&server, root.path());
 
     let session = session_header(&server);
     let catalog = |catalog: &Value, id: &str, key: &str, field: &str| {
@@ -1063,7 +1013,7 @@ fn projected_routes_case(api3: bool, stages: std::ops::RangeInclusive<usize>) ->
             .unwrap_or_default()
     };
     let mut etags = Vec::new();
-    for revoked in stages {
+    for revoked in 0..=2 {
         if let Some(previous) = server.state.catalog.backend_routes() {
             revocations.store(revoked, Ordering::Release);
             crate::services::catalog::request_publication(&server.state);
@@ -1085,7 +1035,7 @@ fn projected_routes_case(api3: bool, stages: std::ops::RangeInclusive<usize>) ->
                 1 => json!(96000),
                 _ => Value::Null,
             },
-            "API3 Team: {api3}, revoked: {revoked}"
+            "revoked: {revoked}"
         );
         assert_eq!(
             catalog(&rich, AGGREGATE_PAIR, "slug", "models")["context_window"],
@@ -1125,7 +1075,7 @@ fn projected_routes_case(api3: bool, stages: std::ops::RangeInclusive<usize>) ->
             std::collections::BTreeMap::from([("session-id".into(), "projected-aggregate".into())]);
         let mut context = crate::modules::AccessContext::default();
         context.incoming = Some(&headers);
-        let route = crate::modules::legacy_policy(&server.state)
+        let route = crate::modules::module_policy(&server.state)
             .select_source(&config, body.as_object().unwrap(), context, None, None)
             .unwrap();
         let planned = candidates
@@ -1137,7 +1087,6 @@ fn projected_routes_case(api3: bool, stages: std::ops::RangeInclusive<usize>) ->
                 .map(|item| item["id"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             shared[revoked..],
-            "API3 Team: {api3}"
         );
         if revoked < 2 {
             assert_eq!(route.unwrap().provider_id, [SHARED, SECOND][revoked]);
@@ -1308,177 +1257,6 @@ fn projection_timeout_keeps_the_published_catalog_until_the_worker_retries() {
     ));
     server.shutdown().unwrap();
     drop((team, aero));
-}
-
-#[cfg(unix)]
-#[test]
-fn aggregate_catalog_reread_uses_the_captured_team_and_parent_deadline() {
-    use emp_modules::aggregate_plan::PLAN;
-    let group = "auto/fixture";
-    let (root, server) = image_server_with(
-        "http://127.0.0.1:1",
-        "missing-test-codex",
-        |root, config| {
-            configure(config);
-            install_team_catalog_fixture(root);
-            config["model_groups"] = json!([{"id":group,"name":"Fixture","policy":"priority","sources":[MODEL,"gpt-6.1-sol"]}]);
-        },
-    );
-    let aggregate = install_contract(
-        &server,
-        root.path(),
-        "aggregate",
-        1,
-        json!([{"type":"aggregate_plan"}]),
-        json!({(PLAN):"host_reply"}),
-        |request| {
-            Ok(json!({"Ok":{
-                "candidate_ids":[request["params"]["candidates"][0]["id"]],"rotate":false
-            }}))
-        },
-    );
-    let (projecting, projections) = mpsc::channel();
-    let catalog = install_contract(
-        &server,
-        root.path(),
-        "catalog-fixture",
-        1,
-        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
-        json!({(HookPhase::ProjectCatalog.method()):"block"}),
-        move |request| {
-            if request["method"] == HookPhase::ProjectCatalog.method() {
-                projecting
-                    .send(request["params"]["operation_id"].clone())
-                    .unwrap();
-            }
-            Ok(Value::Null)
-        },
-    );
-    let state = &server.state;
-    let policy = crate::modules::legacy_policy(state);
-    assert!(policy.team_active());
-    let hooks = policy.call_hooks(Some("captured-aggregate-catalog"), None);
-    let retired = stage_api3_team_fixture(&server);
-    let (new_call, calls) = mpsc::channel();
-    let team = install_hooks(
-        &server,
-        root.path(),
-        "team",
-        json!("block"),
-        allow(),
-        move |request| {
-            new_call.send(request).unwrap();
-            Ok(Value::Null)
-        },
-    );
-    retired.finish();
-    let config = state.backend.configuration.snapshot().unwrap();
-    let body = json!({"model":group,"input":"fixture"});
-    let headers = BTreeMap::from([("session-id".into(), "captured-aggregate-catalog".into())]);
-    let deadline = std::time::Instant::now() + HookPhase::ProjectAccounts.local_budget() / 5;
-    let route = policy
-        .select_source(
-            &config,
-            body.as_object().unwrap(),
-            crate::modules::AccessContext::new(&headers, None)
-                .with_hooks(&hooks)
-                .with_deadline(Some(deadline)),
-            None,
-            None,
-        )
-        .unwrap()
-        .unwrap();
-    assert_eq!(route.provider_id, "provider");
-    let finished = std::time::Instant::now();
-    let late_by = finished.saturating_duration_since(deadline);
-    assert!(
-        late_by.as_millis() < SCHEDULING_MARGIN_MS,
-        "{late_by:?} past the parent deadline"
-    );
-    assert_eq!(
-        projections
-            .recv_timeout(test_timeout(Duration::from_secs(5)).duration())
-            .unwrap(),
-        "captured-aggregate-catalog"
-    );
-    assert!(calls.try_recv().is_err());
-    catalog
-        .connection()
-        .call(
-            "module.release",
-            Value::Null,
-            test_timeout(Duration::from_secs(5)).duration(),
-        )
-        .unwrap();
-    server.shutdown().unwrap();
-    drop((aggregate, catalog, team));
-}
-
-#[cfg(unix)]
-#[test]
-fn api2_team_login_returns_the_committed_session_during_a_catalog_timeout() {
-    use std::io::Write as _;
-    let identity = json!({"workspace":{"id":WORKSPACE,"name":"Fixture"},
-        "member":{"id":MEMBER,"role":"team_admin","sync":true,"publish":true}});
-    let reply = {
-        let mut reply = identity.clone();
-        reply["token"] = json!("fixture-session");
-        reply.to_string()
-    };
-    let upstream = OneShotUpstream::serve(1, move |stream| {
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
-    });
-    let base = upstream.base_url().trim_end_matches("/v1").to_owned();
-    let (root, server) = image_server_with(
-        "http://127.0.0.1:1",
-        "missing-test-codex",
-        |root, _| {
-            install_team_login_fixture(
-                root,
-                &format!(
-                    r#"while read -r line; do
-case "$line" in
-    *'"action":"endpoint"'*) printf '%s\n' '{{"value":{{"url":"{base}/login","method":"post"}}}}' ;;
-    *'"action":"identity"'*) printf '%s\n' '{{"value":{{"migration_allowed":true,"sync_allowed":true}}}}' ;;
-    *) printf '%s\n' '{{"value":[]}}' ;;
-esac
-done"#
-                ),
-            );
-        },
-    );
-    crate::modules::legacy_policy(&server.state).isolate_team_for_test();
-    let contributor = install_contract(
-        &server,
-        root.path(),
-        "catalog-fixture",
-        1,
-        json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
-        json!({(HookPhase::ProjectCatalog.method()):"block"}),
-        |_| Ok(Value::Null),
-    );
-    let path = crate::services::catalog::generated_catalog_path(&server.state);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, br#"{"unpublished":true}"#).unwrap();
-    let body = json!({"base":base,"name":"Fixture","password":"fixture-password"}).to_string();
-    let wire = post(
-        &server,
-        "/api/team/login",
-        body.as_bytes(),
-        &[&session_header(&server)],
-    );
-    assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
-    assert_eq!(parsed_body(&wire)["identity"], identity);
-    let profile = crate::modules::legacy_policy(&server.state)
-        .reopen_team_status_for_test(
-            root.path().join("state/team-profile.json"),
-            &server.state.backend.configuration.snapshot().unwrap(),
-        )
-        .unwrap();
-    assert_eq!(profile["joined"], true);
-    assert_eq!(std::fs::read(path).unwrap(), br#"{"unpublished":true}"#);
-    server.shutdown().unwrap();
-    drop(contributor);
 }
 
 #[test]
@@ -1835,7 +1613,7 @@ fn catalog_deadline_includes_the_share_bound_to_a_personal_account() {
         },
     );
     let config = server.state.backend.configuration.snapshot().unwrap();
-    let (_, catalog) = crate::modules::legacy_policy(&server.state).execution_catalog(
+    let (_, catalog) = crate::modules::module_policy(&server.state).execution_catalog(
         &config,
         4_102_444_700.0,
         None,

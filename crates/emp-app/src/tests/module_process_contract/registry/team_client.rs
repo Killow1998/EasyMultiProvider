@@ -195,23 +195,9 @@ fn install_candidate_with_env(root: &Path, dual: bool, mode: &str, env: &str) {
     let settings = directory.join("modules.json");
     let mut installs = if dual {
         let marker = root.join("api2-started");
-        let api2 = super::install_worker_fixture(
-            root,
-            super::TEAM_MODULE,
-            "panel",
-            "while read -r line; do :; done",
-        );
-        let script = fs::read_to_string(directory.join(format!("team-{api2}"))).unwrap();
-        let script = script.replacen(
-            "#!/bin/sh\n",
-            &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
-            1,
-        );
-        let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
-        emp_test_support::write_executable(&directory.join(format!("team-{digest}")), &script);
-        let mut installs: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
-        installs["team"]["artifact"]["digest"] = json!(digest);
-        installs
+        let touch = format!("touch '{}'", marker.display());
+        super::install_legacy_artifact(root, super::TEAM_MODULE, &touch);
+        serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap()
     } else {
         json!({"team":{"enabled":true,"versions":{}}})
     };
@@ -1624,7 +1610,7 @@ fn api3_disable_drains_the_active_writer_then_enable_starts_a_new_process() {
         };
         let reports_at_disable = report_count();
         queue(server, SCOPE, "queued-while-disabled");
-        let policy = crate::modules::legacy_policy(&server.state);
+        let policy = crate::modules::module_policy(&server.state);
         assert!(policy.refresh_access(&format!("team-{SHARE}")).is_err());
         assert!(policy.refresh_access("personal").is_ok());
         assert_eq!(report_count(), reports_at_disable);
@@ -1643,17 +1629,11 @@ fn api3_disable_drains_the_active_writer_then_enable_starts_a_new_process() {
 }
 
 #[test]
-fn api3_dual_record_cold_start_never_launches_the_api2_worker() {
+fn dual_record_cold_start_never_launches_the_api2_artifact() {
     fixture(false, true, async |server, root, _, _| {
-        assert!(
-            crate::modules::legacy_runtime("team")
-                .hold_for_test(&server.state.backend.modules)
-                .is_none()
-        );
         assert_eq!(status(server, 200).await["joined"], false);
         assert!(!root.join("api2-started").exists());
-        assert!(server.has_worker("emp-team-usage"));
-        assert!(!server.state.backend.modules.team_legacy_background());
+        assert!(server.state.backend.modules.registry.get("team").is_some());
     });
 }
 
@@ -1729,16 +1709,18 @@ fn api3_disable_restores_the_same_writer_on_save_or_drain_failure() {
 }
 
 #[test]
-fn api3_hook_only_candidate_falls_back_to_api2_at_cold_start() {
+fn hook_only_candidate_never_starts_the_recorded_api2_artifact() {
     fixture_candidate(
         false,
         true,
         "team-hooks-only",
         Arc::default(),
         async |server, root, _, _| {
-            assert_eq!(status(server, 200).await["joined"], false);
-            assert!(root.join("api2-started").exists());
-            assert!(server.has_worker("emp-team-usage"));
+            assert_eq!(
+                status(server, 404).await["error"]["code"],
+                "module_disabled"
+            );
+            assert!(!root.join("api2-started").exists());
             assert!(server.state.backend.modules.registry.get("team").is_none());
         },
     );
@@ -1812,11 +1794,13 @@ fn cold_start_rejects_incompatible_team_contract_and_uses_recorded_fallback() {
                             .unwrap(),
                         "{defect}"
                     );
+                    assert_eq!(status(server, 200).await["joined"], false);
                 } else {
-                    assert!(root.join("api2-started").exists(), "{defect}");
+                    assert!(!root.join("api2-started").exists(), "{defect}");
                     assert!(server.state.backend.modules.registry.get("team").is_none());
+                    let disabled = status(server, 404).await;
+                    assert_eq!(disabled["error"]["code"], "module_disabled", "{defect}");
                 }
-                assert_eq!(status(server, 200).await["joined"], false);
             },
         );
     }
@@ -1858,7 +1842,7 @@ fn api3_late_login_cannot_overwrite_another_login_commit() {
         let (reply, ()) = tokio::join!(post(server, "login", body, 409), async {
             let late = observed(pending).await;
             let view = host_call(server, &active(server), STATE_READ, Value::Null).unwrap();
-            crate::modules::legacy_policy(&server.state).commit_team_login_for_test(LoginState {
+            crate::modules::module_policy(&server.state).commit_team_login_for_test(LoginState {
                 authorized_operation: String::new(),
                 expected_revision: view["revision"].as_str().unwrap().into(),
                 session: json!({"base":base,"token":"winner","identity":identity()}),
@@ -2459,7 +2443,7 @@ fn api3_publish_without_account_uses_the_retained_subscription_and_still_require
 }
 
 #[test]
-fn api3_team_write_errors_match_api2() {
+fn api3_team_write_errors_follow_the_shared_contract() {
     fixture(false, false, async |server, _, workspace, base| {
         let signed_out = post(server, "missing", json!({}), 401).await;
         assert_eq!(signed_out["error"]["code"], "workspace_login_required");
@@ -2928,7 +2912,7 @@ fn admitted_check_access_claims_its_parent_lease_during_drain() {
         let worker = active(server);
         let (claiming, release) = worker.team_client.probes.pause_claim();
         let state = &server.state;
-        let policy = crate::modules::legacy_policy(state);
+        let policy = crate::modules::module_policy(state);
         let hooks = policy.call_hooks(None, None);
         let context = crate::modules::AccessContext::default().with_hooks(&hooks);
         let check = policy.check_access(shared_access_facts(), context);
@@ -2961,7 +2945,7 @@ fn disconnected_access_acks_only_its_dispatched_batch_and_allows_drain() {
         let mut cancel = UpstreamCancel::HttpPeer(DisconnectMonitor::start(&socket).unwrap());
         let headers = Default::default();
         let state = &server.state;
-        let policy = crate::modules::legacy_policy(state);
+        let policy = crate::modules::module_policy(state);
         let hooks = policy.call_hooks(None, None);
         let context =
             crate::modules::AccessContext::new(&headers, Some(&mut cancel)).with_hooks(&hooks);
@@ -3011,7 +2995,7 @@ fn cancelled_access_keeps_its_inherited_lease_through_usage_ack() {
         let event = queue(server, SCOPE, "cancelled-access");
         let report = workspace.gate("report");
         let state = &server.state;
-        let policy = crate::modules::legacy_policy(state);
+        let policy = crate::modules::module_policy(state);
         let hooks = policy.call_hooks(None, None);
         let context = crate::modules::AccessContext::default().with_hooks(&hooks);
         let check = policy.check_access(shared_access_facts(), context);
@@ -3058,7 +3042,7 @@ fn admitted_team_hook_can_read_its_profile_after_drain_starts() {
         let (projected, projection_ready) = oneshot::channel();
         let state = server.state.clone();
         let hook = tokio::task::spawn_blocking(move || {
-            let hooks = crate::modules::legacy_policy(&state).call_hooks(None, None);
+            let hooks = crate::modules::module_policy(&state).call_hooks(None, None);
             let claim = state.backend.modules.registry.claim("team").unwrap();
             let mut drain = None;
             let projection = hooks
@@ -3083,66 +3067,6 @@ fn admitted_team_hook_can_read_its_profile_after_drain_starts() {
         observed(projection_ready).await;
         report.reply.send(Reply::Default).ok().unwrap();
         hook.await.unwrap();
-    });
-}
-
-#[test]
-fn api2_fallback_reads_notices_written_by_the_old_api3_generation() {
-    fixture(true, true, async |server, root, workspace, _| {
-        exhaust_budget(workspace);
-        assert_eq!(
-            check_access(server, true).await["error"]["code"],
-            "workspace_budget_reached"
-        );
-        let api3 = get(server, "notices", 200).await;
-        assert_eq!(api3.as_array().unwrap().len(), 1);
-        change_module(server, "team", "disable", 200).await;
-        let modules = root.join("state/modules");
-        let saved: Value =
-            serde_json::from_slice(&fs::read(modules.join("modules.json")).unwrap()).unwrap();
-        let digest = saved["team"]["by_host_api"]["3"]["artifact"]["digest"]
-            .as_str()
-            .unwrap();
-        fs::rename(
-            modules.join(format!("team-{digest}")),
-            modules.join("disabled-api3"),
-        )
-        .unwrap();
-        change_module(server, "team", "enable", 200).await;
-        assert_eq!(get(server, "notices", 200).await[0]["id"], api3[0]["id"]);
-    });
-}
-
-#[test]
-fn api2_fallback_keeps_the_notice_history_when_reloading_it_fails() {
-    fixture(true, true, async |server, root, workspace, _| {
-        exhaust_budget(workspace);
-        check_access(server, true).await;
-        let api3 = get(server, "notices", 200).await;
-        change_module(server, "team", "disable", 200).await;
-        let modules = root.join("state/modules");
-        let saved: Value =
-            serde_json::from_slice(&fs::read(modules.join("modules.json")).unwrap()).unwrap();
-        let digest = saved["team"]["by_host_api"]["3"]["artifact"]["digest"]
-            .as_str()
-            .unwrap();
-        fs::rename(
-            modules.join(format!("team-{digest}")),
-            modules.join("disabled-api3"),
-        )
-        .unwrap();
-        let notices = root.join("state/team-budget-notices.json");
-        let written = fs::read(&notices).unwrap();
-        let parked = root.join("state/parked-notices.json");
-        fs::rename(&notices, &parked).unwrap();
-        fs::create_dir(&notices).unwrap();
-        let refused = change_module(server, "team", "enable", 409).await;
-        assert_eq!(refused["error"]["code"], "module_start_failed");
-        fs::remove_dir(&notices).unwrap();
-        fs::rename(&parked, &notices).unwrap();
-        change_module(server, "team", "enable", 200).await;
-        assert_eq!(fs::read(&notices).unwrap(), written);
-        assert_eq!(get(server, "notices", 200).await, api3);
     });
 }
 
@@ -3204,168 +3128,6 @@ fn api3_started_management_keeps_its_generation_until_commit() {
         assert_ne!(active(server).generation, old.generation);
         assert_eq!(status(server, 200).await["joined"], true);
     });
-}
-
-#[test]
-fn cold_start_save_failure_keeps_both_team_reporters_parked() {
-    use crate::services::usage::UsageState;
-
-    for api3 in [false, true] {
-        fixture_with_install(
-            true,
-            Arc::default(),
-            |root, base| {
-                if api3 {
-                    install_candidate_with_env(
-                        root,
-                        false,
-                        "team-host",
-                        &format!("EMP_TEST_USAGE_VPS={}", base.trim_start_matches("http://")),
-                    );
-                } else {
-                    install_reporting_api2(root, base);
-                }
-                super::obstruct_install_save(root);
-                UsageState::new(&root.join("state"), Arc::default()).ledger.record_completion(
-                &json!({"route":"responses","attempts":1,"request_id":"cold","observation_id":"cold",
-                    "upstream_model":"demo/model","team_usage":{"scope":SCOPE,"share":SHARE}}),
-                2.0, 1.0, 2.0,
-            ).unwrap();
-            },
-            async |server, _, workspace, _| {
-                let modules = &server.state.backend.modules;
-                assert_eq!(
-                    modules.registry_error(),
-                    Some("module_directory_unavailable")
-                );
-                assert!(
-                    modules
-                        .registry
-                        .running(super::TEAM_MODULE)
-                        .runtime
-                        .is_some()
-                );
-                assert!(!modules.team_legacy_background());
-                let (processed, pass) = oneshot::channel();
-                *server
-                    .state
-                    .lifecycle
-                    .test_hooks
-                    .team_background
-                    .lock()
-                    .unwrap() = Some(processed);
-                crate::modules::legacy_policy(&server.state)
-                    .completion_recorded(&json!({"team_usage":{}}));
-                assert!(!observed(pass).await);
-                assert!(workspace.requests.lock().unwrap().is_empty());
-                let pending = outbox(server, SCOPE);
-                assert_eq!(pending.len(), 1);
-                if api3 {
-                    let team = active(server);
-                    crate::modules::host::usage_ready(&team);
-                    let result = tokio::task::spawn_blocking(move || {
-                        team.connection
-                            .call(super::team_host::READY, Value::Null, budget())
-                            .unwrap()
-                    })
-                    .await
-                    .unwrap();
-                    assert_eq!(
-                        result, false,
-                        "the mod's own wakeup must not obtain a reporter"
-                    );
-                } else {
-                    let state = server.state.clone();
-                    let denied = tokio::task::spawn_blocking(move || {
-                        let owner = crate::modules::AccessContext::default().budget_owner(&state);
-                        crate::modules::legacy_policy(&state)
-                            .subscription_budget(&format!("team-{SHARE}"), &owner, || None)
-                            .unwrap_err()
-                            .public_error(&state)
-                    })
-                    .await
-                    .unwrap();
-                    assert_eq!(denied.body["error"]["code"], "workspace_budget_unavailable");
-                }
-                assert!(workspace.requests.lock().unwrap().is_empty());
-                assert_eq!(outbox(server, SCOPE), pending);
-            },
-        );
-    }
-}
-
-fn install_reporting_api2(root: &Path, base: &str) {
-    let budget = json!({"value":{"url":format!("{base}/workspace/v1/budget-status"),
-                "method":"get","announcement_origin":null},"error":null});
-    let report = json!({"url":format!("{base}/workspace/v1/report"),
-                "method":"post","announcement_origin":null});
-    let handler = format!(
-        r#"
-                while read -r line; do
-                    case "$line" in
-                        *'"action":"report"'*)
-                            events=${{line#*\"events\":}}
-                            printf '%s%s%s\n' '{{"value":{{"endpoint":{report},"report":{{"events":' "${{events%??}}" '}}}},"error":null}}'
-                            ;;
-                        *) printf '%s\n' '{budget}' ;;
-                    esac
-                done
-            "#
-    );
-    super::install_worker_fixture(root, super::TEAM_MODULE, "panel", &handler);
-}
-
-#[test]
-fn api2_frontend_budget_leases_the_writer_through_its_ack() {
-    fixture_with_install(
-        true,
-        Arc::default(),
-        install_reporting_api2,
-        async |server, root, workspace, _| {
-            crate::modules::legacy_policy(&server.state).isolate_team_for_test();
-            queue(server, SCOPE, "queued-for-frontend-budget");
-            let pending = outbox(server, SCOPE);
-            let gate = workspace.gate("report");
-            let state = server.state.clone();
-            let budget = tokio::task::spawn_blocking(move || {
-                let context = crate::modules::AccessContext::default();
-                let owner = context.budget_owner(&state);
-                crate::modules::legacy_policy(&state)
-                    .subscription_budget(&format!("team-{SHARE}"), &owner, || None)
-                    .is_ok()
-            });
-            let report = observed(gate).await;
-            assert_eq!(report.body["events"][0]["id"], pending[0].0);
-            let path = root.join("state/modules/modules.json");
-            let before = fs::read(&path).unwrap();
-            let (started, draining) = oneshot::channel();
-            *server
-                .state
-                .backend
-                .modules
-                .registry
-                .probes
-                .team_drain_started
-                .lock()
-                .unwrap() = Some(started);
-            let disable = change_module(server, "team", "disable", 200);
-            tokio::pin!(disable);
-            tokio::select! {
-                biased;
-                () = observed(draining) => {},
-                _ = &mut disable => panic!("retired the API2 writer before the VPS receipt"),
-            }
-            let busy = change_module(server, "team", "enable", 409).await;
-            assert_eq!(busy["error"]["code"], "module_busy");
-            assert_eq!(fs::read(&path).unwrap(), before);
-            assert_eq!(outbox(server, SCOPE), pending);
-            report.reply.send(Reply::Default).ok().unwrap();
-            assert!(budget.await.unwrap());
-            disable.await;
-            assert!(outbox(server, SCOPE).is_empty());
-            assert!(workspace.charged.lock().unwrap().contains(&pending[0].0));
-        },
-    );
 }
 
 #[test]

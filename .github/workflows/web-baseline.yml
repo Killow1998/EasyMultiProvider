@@ -28,22 +28,16 @@ jobs:
           shared-key: web-baseline-1.93.1
           cache-bin: false
       - name: Build the real EMP application and official modules
-        run: cargo build --locked -p emp-app -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team -p emp-mod-team-api3 -p emp-mod-decision-api3 -p emp-mod-gateway-api3 -p emp-mod-aggregate-api3 --bins
-      - name: Prepare and verify both Aero packages
+        run: cargo build --locked -p emp-app -p empt-server -p emp-mod-team-api3 -p emp-mod-decision-api3 -p emp-mod-gateway-api3 -p emp-mod-aggregate-api3 --bins
+      - name: Prepare and verify the Aero package
         shell: bash
         run: |
           report=$(cargo xtask module-e2e --package-aero "$RUNNER_TEMP/emp-aero" | tail -n 1)
           printf '%s\n' "$report"
-          for api in api2 api3; do
-            asset=$(jq -er --arg api "$api" '.[$api].asset' <<< "$report")
-            checksum=$(jq -er --arg api "$api" '.[$api].checksum' <<< "$report")
-            (cd "$(dirname "$asset")" && sha256sum --check "$checksum")
-            if [ "$api" = api2 ]; then
-              printf 'EMP_E2E_AERO_PACKAGE=%s\n' "$asset" >> "$GITHUB_ENV"
-            else
-              printf 'EMP_E2E_AERO_API3_PACKAGE=%s\n' "$asset" >> "$GITHUB_ENV"
-            fi
-          done
+          asset=$(jq -er '.api3.asset' <<< "$report")
+          checksum=$(jq -er '.api3.checksum' <<< "$report")
+          (cd "$(dirname "$asset")" && sha256sum --check "$checksum")
+          printf 'EMP_E2E_AERO_API3_PACKAGE=%s\n' "$asset" >> "$GITHUB_ENV"
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: "22"

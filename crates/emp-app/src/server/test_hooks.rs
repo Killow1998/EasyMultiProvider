@@ -28,7 +28,7 @@ mod implementation {
     pub(crate) struct ModuleHooks {}
 
     impl ModuleHooks {
-        pub(crate) fn before_aero_status(&self) {}
+        pub(crate) fn before_module_status(&self) {}
 
         pub(crate) fn team_draining(&self) {}
 
@@ -127,9 +127,6 @@ mod implementation {
 
         #[inline]
         pub(in crate::server) fn callback_intake_stopped(&self) {}
-
-        #[inline]
-        pub(crate) fn team_background_pass(&self, _: bool) {}
 
         pub(crate) fn before_catalog_wait(&self) {}
 
@@ -315,7 +312,7 @@ mod implementation {
 
     #[derive(Default)]
     pub(crate) struct ModuleHooks {
-        pub(crate) before_aero_status: Mutex<Option<OutputProbe>>,
+        pub(crate) before_module_status: Mutex<Option<OutputProbe>>,
         pub(crate) before_team_host_write: Mutex<Option<OutputProbe>>,
         pub(crate) before_team_host_read: Mutex<Option<OutputProbe>>,
         pub(crate) before_install_save: Mutex<Option<OutputProbe>>,
@@ -368,8 +365,8 @@ mod implementation {
                 .unwrap_or(std::time::Duration::from_secs(300))
         }
 
-        pub(crate) fn before_aero_status(&self) {
-            take_probe(&self.before_aero_status);
+        pub(crate) fn before_module_status(&self) {
+            take_probe(&self.before_module_status);
         }
 
         pub(crate) fn admit_team_host_call<T, E>(
@@ -511,7 +508,6 @@ mod implementation {
         pub(crate) quota_target_checked: Mutex<Option<OutputProbe>>,
         pub(crate) quota_retry: Mutex<Option<OutputProbe>>,
         pub(crate) websocket_turn_queued: Mutex<Option<OutputProbe>>,
-        pub(crate) team_background: Mutex<Option<oneshot::Sender<bool>>>,
         pub(crate) module_routes: Mutex<Vec<(String, String, u64, String)>>,
         pub(crate) module_operation_finish: Mutex<Option<OperationFinishProbe>>,
         pub(crate) module_operation_events: Mutex<Option<OperationObservations>>,
@@ -560,12 +556,6 @@ mod implementation {
 
         pub(crate) fn websocket_turn_queued(&self) {
             take_probe(&self.websocket_turn_queued);
-        }
-
-        pub(crate) fn team_background_pass(&self, processed: bool) {
-            if let Some(probe) = self.team_background.lock().unwrap().take() {
-                let _ = probe.send(processed);
-            }
         }
 
         pub(in crate::server) fn shared(self: &Arc<Self>) -> ServerHooksHandle {

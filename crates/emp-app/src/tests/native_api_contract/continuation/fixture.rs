@@ -28,6 +28,7 @@ pub(super) struct Traffic {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Fault {
     StatefulCpa,
+    BusyCpa,
     StatelessCpa,
     HttpOnlyCpa,
     None,
@@ -129,7 +130,7 @@ impl Upstream {
                     stream.set_nonblocking(false).unwrap();
                     let raw = read_request_head(&mut stream).unwrap();
                     let request = parse_request(&raw.head).unwrap();
-                    if matches!(fault, Fault::StatefulCpa | Fault::StatelessCpa | Fault::HttpOnlyCpa) {
+                    if matches!(fault, Fault::BusyCpa | Fault::StatefulCpa | Fault::StatelessCpa | Fault::HttpOnlyCpa) {
                         assert_eq!(request.header("Authorization"), Some("Bearer synthetic-cpa-key"));
                         assert_eq!(request.header("chatgpt-account-id"), None);
                         assert_eq!(request.header("x-emp-session"), None);
@@ -162,6 +163,11 @@ impl Upstream {
                         stats.socket_read_bytes += raw.head.len() + size;
                         stats.application_bytes += bytes.len();
                         stats.generated_hashes.push(format!("{:x}", hash.finalize()));
+                        if fault == Fault::BusyCpa {
+                            let detail = "server overloaded";
+                            write!(stream,"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 335\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{detail}",detail.len()).unwrap();
+                            return;
+                        }
                         let output = if matches!(fault, Fault::HttpOnlyCpa | Fault::DisconnectFull | Fault::DisconnectFullOnce | Fault::DisconnectIncremental | Fault::RejectIncremental) {
                             json!([{"id":format!("msg_http_{}",stats.http_requests),"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]}])
                         } else {
@@ -222,6 +228,13 @@ impl Upstream {
                             break;
                         }
                         let body: Value = serde_json::from_str(&text).unwrap();
+                        if fault == Fault::BusyCpa && body["model"] == "second" {
+                            ws.send_json(&json!({"type":"error","status":429,
+                                "headers":{"retry-after":"60"},
+                                "error":{"code":"rate_limit_exceeded","message":"busy"}
+                            })).unwrap();
+                            continue;
+                        }
                         let warmup = body["generate"] == false;
                         if !body["previous_response_id"].is_string() {
                             context_bytes = 0;
@@ -250,14 +263,14 @@ impl Upstream {
                             continue;
                         }
                         let fault_applies = match fault {
-                            Fault::DisconnectFull | Fault::DisconnectFullOnce => !warmup && context_bytes > 512 * 1024,
+                            Fault::BusyCpa | Fault::DisconnectFull | Fault::DisconnectFullOnce => !warmup && context_bytes > 512 * 1024,
                             Fault::DisconnectIncremental | Fault::RejectIncremental | Fault::ExpireIncremental | Fault::StatelessCpa => body["previous_response_id"].is_string(),
                             Fault::RejectPrefill | Fault::GeneratePrefill | Fault::SilentPrefill => warmup,
                             Fault::None | Fault::StatefulCpa | Fault::HttpOnlyCpa | Fault::IdlePing { .. } | Fault::ResetConnection | Fault::RejectInlineIds(_) | Fault::RejectAllInputs(_) | Fault::RejectAfterCreated(_) => false,
                         };
                         if fault_applies && (fault == Fault::DisconnectFull || !fault_used.swap(true, Ordering::AcqRel)) {
                             match fault {
-                                Fault::DisconnectFull | Fault::DisconnectFullOnce => { ws.close(1011, "synthetic upstream transport failure"); break; }
+                                Fault::BusyCpa | Fault::DisconnectFull | Fault::DisconnectFullOnce => { ws.close(1011, "synthetic upstream transport failure"); break; }
                                 Fault::ExpireIncremental => {
                                     ws.send_json(&json!({"type":"error","status":400,"error":{"code":"websocket_connection_limit_reached","message":"Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."}})).unwrap();
                                     continue;
@@ -341,7 +354,7 @@ impl Upstream {
                                 output.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":tag}]}));
                             }
                         }
-                        if !warmup && matches!(fault, Fault::IdlePing { .. } | Fault::RejectInlineIds(_) | Fault::DisconnectFullOnce | Fault::DisconnectIncremental | Fault::RejectIncremental | Fault::StatelessCpa) {
+                        if !warmup && matches!(fault, Fault::IdlePing { .. } | Fault::RejectInlineIds(_) | Fault::DisconnectFullOnce | Fault::DisconnectIncremental | Fault::RejectIncremental | Fault::StatelessCpa | Fault::BusyCpa) {
                             let item = json!({"id":format!("msg_{connection}_{sequence}"),"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[]}]});
                             ws.send_json(&json!({"type":"response.output_item.added","output_index":0,"item":item})).unwrap();
                             ws.send_json(&json!({"type":"response.output_text.delta","item_id":item["id"],"output_index":0,"content_index":0,"delta":"OK"})).unwrap();

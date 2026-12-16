@@ -1,10 +1,12 @@
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 import platform
 import subprocess
 import threading
 import time
+import tomllib
 
 
 class Release(BaseHTTPRequestHandler):
@@ -16,7 +18,7 @@ class Release(BaseHTTPRequestHandler):
             self.server.delayed_requests += 1
             time.sleep(65)
         tag = 'v' + self.server.version
-        releases = {tag: self.server.assets, **getattr(self.server, 'module_releases', {})}
+        releases = {tag: {}, **self.server.packages, **getattr(self.server, 'module_releases', {})}
 
         def metadata(release_tag, assets):
             notes = getattr(self.server, 'release_notes', {}).get(release_tag)
@@ -29,7 +31,7 @@ class Release(BaseHTTPRequestHandler):
         paginated = getattr(self.server, 'paginate_modules', False) and self.path.startswith('/releases?')
         second_page = paginated and 'page=2' in self.path
         if self.path == '/releases/tags/' + tag:
-            body = json.dumps(metadata(tag, self.server.assets)).encode()
+            body = json.dumps(metadata(tag, releases[tag])).encode()
         elif self.path.split('?', 1)[0] == '/releases':
             entries = releases.items()
             if paginated:
@@ -37,7 +39,7 @@ class Release(BaseHTTPRequestHandler):
             body = json.dumps([metadata(release_tag, assets) for release_tag, assets in entries]).encode()
         elif self.path.startswith('/releases/download/'):
             release_tag, name = self.path.rsplit('/', 2)[-2:]
-            if hasattr(self.server, 'package_requests'):
+            if name != COMPAT and hasattr(self.server, 'package_requests'):
                 self.server.package_requests.append(release_tag)
             if name not in releases.get(release_tag, {}):
                 self.send_error(404)
@@ -66,20 +68,43 @@ def http_server(stack, handler, tls=None):
     return server
 
 
-def local_module_release(stack, binary, modules):
+COMPAT = 'EMP-module-compat-v1.json'
+
+
+def package(tag, record, data):
+    manifest = dict(schema=1, release_tag=tag, assets=[record])
+    return {record['name']: data, COMPAT: json.dumps(manifest).encode()}
+
+
+def module_server(stack, binary, modules):
     system = {'Darwin': 'macos', 'Linux': 'linux', 'Windows': 'windows'}[platform.system()]
     machine = platform.machine().lower()
     arch = {'amd64': 'x86_64', 'arm64': 'aarch64'}.get(machine, machine)
     extension = '.exe' if system == 'windows' else ''
-    assets = {
-        f'EMP-mod-{module}-{system}-{arch}{extension}':
-            binary.with_name(f'empmod-{module}{extension}').read_bytes()
-        for module in modules
-    }
     release = http_server(stack, Release)
     release.version = subprocess.check_output([str(binary), '--version'], text=True).split()[-1]
-    release.assets = assets
     release.corrupt = None
+    release.packages = {}
+    release.records = {}
+    for module in modules:
+        crate = Path(__file__).resolve().parents[2] / 'crates' / f'emp-mod-{module}-api3'
+        version = tomllib.loads((crate / 'Cargo.toml').read_text())['package']['version']
+        data = binary.with_name(f'empmod-{module}-api3{extension}').read_bytes()
+        capabilities = dict(lifecycle=1)
+        if module == 'team':
+            capabilities.update(team_operations=2, team_notice=1)
+        record = dict(id=module, os=system, arch=arch, module_version=version,
+                      host_api=dict(major=3, min_minor=0), capabilities=capabilities,
+                      name=f'EMP-mod-{module}-api3-{system}-{arch}{extension}',
+                      size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        tag = f'emp-mod-{module}-api3-v{version}'
+        release.records[module] = record
+        release.packages[tag] = package(tag, record, data)
+    return release
+
+
+def local_module_release(stack, binary, modules):
+    release = module_server(stack, binary, modules)
     base = f'http://127.0.0.1:{release.server_port}'
     return {'EMP_UPDATE_TEST_REPOSITORY_URL': base,
             'EMP_UPDATE_TEST_API_URL': base + '/releases?per_page=100'}

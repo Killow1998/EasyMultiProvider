@@ -230,52 +230,46 @@ fn scenario(
             "restarted EMP model catalog returned HTTP {status}: {models}"
         ));
     }
-    let mut digest = None;
+    let mut decision = Value::Null;
     if !rollback {
         let (status, rows) = http(port, "GET", "/api/modules", &[("X-EMP-Session", token)])?;
         let rows: Value = serde_json::from_slice(&rows).map_err(|error| error.to_string())?;
         let enabled = configured || recorded;
         let installs = read_json(&registry)?;
+        let artifacts = fs::read_dir(&modules)
+            .map_err(io_error)?
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with("decision-"))
+            .collect::<Vec<_>>();
+        decision = installs["decision"].clone();
         if status != 200
             || !rows["modules"].as_array().is_some_and(|rows| {
                 rows.iter().any(|row| row["id"] == "decision")
                     && rows.iter().all(|row| {
-                        let expected = enabled && row["id"] == "decision";
-                        row["active"] == expected && row["enabled"] == expected
+                        let waiting = enabled && row["id"] == "decision";
+                        row["active"] == false
+                            && row["enabled"] == waiting
+                            && (!waiting || row["error"] == "module_migration_pending")
                     })
             })
             || installs.as_object().map(|rows| rows.len()) != Some(usize::from(enabled))
+            || !artifacts.is_empty()
+            || (enabled
+                && (decision["enabled"] != true
+                    || decision.get("artifact").is_some()
+                    || decision.get("by_host_api").is_some()
+                    || (recorded && decision["versions"][HISTORY] != history)))
         {
-            return Err(format!("K2 mismatch: {rows}; installs={installs}"));
-        }
-        if enabled {
-            let asset = format!(
-                "EMP-mod-decision-{}-{}{}",
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                target.executable_suffix()
-            );
-            let expected = sha256_file(&package.with_file_name(asset))?;
-            let installed_path =
-                modules.join(format!("decision-{expected}{}", target.executable_suffix()));
-            let row = &installs["decision"];
-            if row["artifact"]["digest"] != expected
-                || row["versions"][version] != expected
-                || (recorded && row["versions"][HISTORY] != history)
-                || sha256_file(&installed_path)? != expected
-            {
-                return Err(format!(
-                    "Decision API2 artifact or historic record mismatch: {row}"
-                ));
-            }
-            digest = Some(expected);
+            return Err(format!(
+                "Decision migration mismatch: {rows}; installs={installs}; artifacts={artifacts:?}"
+            ));
         }
     }
     Ok(json!({
         "scenario":name, "platform":target.identity(), "old_version":old_version,
         "candidate_version":version, "worker_receipt":receipt, "ready":ready, "failure":failure,
         "old_state":{"config_sha256":old_config,"registry":old_registry},
-        "installed_binary_sha256":sha256_file(&installed)?, "api2_decision_sha256":digest,
+        "installed_binary_sha256":sha256_file(&installed)?, "decision":decision,
         "health":health, "request":{"path":"/v1/models","status":status,"models":data.len()}
     }))
 }

@@ -13,58 +13,6 @@ impl ServerHandle {
     ) -> Result<Self, AppError> {
         Self::start_with_workers(context, Self::spawn_workers, false).map(|(handle, _)| handle)
     }
-
-    #[cfg(unix)]
-    pub(crate) fn has_worker(&self, name: &str) -> bool {
-        self.workers
-            .iter()
-            .any(|worker| worker.thread().name() == Some(name))
-    }
-}
-
-#[test]
-fn prepared_api2_startup_reports_the_missing_artifact_before_a_port_conflict() {
-    let fixture = emp_test_support::fixture_dir().unwrap();
-    let root = fixture.path();
-    let state = root.join("state");
-    let modules = state.join("modules");
-    std::fs::create_dir_all(&modules).unwrap();
-    let config_path = root.join("config.json");
-    let settings = serde_json::json!({
-        "decision":{"enabled":true,"versions":{},"artifact":{"digest":"0".repeat(64),"version":"2.0.0"}}
-    });
-    std::fs::write(modules.join("modules.json"), settings.to_string()).unwrap();
-    let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let address = occupied.local_addr().unwrap();
-    let owner = Arc::new(ServiceOwner::acquire(&state).unwrap());
-    let start = || {
-        ServerHandle::start_recorded(
-            StartupContext {
-                host: address.ip(),
-                port: address.port(),
-                config_path: &config_path,
-                codex_binary: "missing-test-codex",
-                native_auth_path: root.join("codex/auth.json"),
-                open_browser: false,
-                markers: UpdateStartupMarkers::default(),
-                http_client_override: None,
-                admission: ConnectionAdmissionConfig::default(),
-                enable_catalog_refresh_worker: false,
-                external_key: false,
-                official_models: emp_state::official_registry::bundled_snapshot,
-            },
-            Arc::new(Diagnostics::new(&state)),
-            Arc::clone(&owner),
-            Startup::PreparedUpdate,
-        )
-    };
-    assert_eq!(start().err().unwrap().to_string(), "module_not_installed");
-
-    std::fs::write(state.join("recovery-reset.json"), "{}").unwrap();
-    assert_eq!(
-        start().err().unwrap().to_string(),
-        AppError::RecoveryIncomplete.to_string()
-    );
 }
 
 #[test]

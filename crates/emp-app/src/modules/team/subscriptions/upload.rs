@@ -105,7 +105,7 @@ fn upload_source(state: &ServerState) -> Result<Upload> {
     })
 }
 
-pub(in crate::modules) fn upload_details(state: &ServerState) -> Result<Value> {
+fn upload_details(state: &ServerState) -> Result<Value> {
     Ok(match upload_source(state)? {
         Upload::Source(source) => json!({"source":source.details()}),
         Upload::Choose(options) => {
@@ -161,7 +161,7 @@ impl Upload {
     }
 }
 
-pub(in crate::modules) fn publish(
+fn publish(
     state: &ServerState,
     account_id: Result<Option<String>>,
     expected: Option<&PublishSelection>,

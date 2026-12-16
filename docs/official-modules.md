@@ -4,9 +4,9 @@
 
 启用中的模组用图标绿色外沿表示。停用会关闭相应入口，已进入上游的 Decision 请求继续完成。Aero 还在接力时，可先停用并等待当前请求完成，随后继续更新或移除。
 
-EMP 从官方 GitHub Release 读取对应平台的包。独立模组发布标签使用 `emp-mod-<id>-api2-v<版本>`，例如 `emp-mod-decision-api2-v0.10.0-beta`。没有兼容的独立发布时，安装器从 Core 对应的 Release 取包。EMP 核对下载地址、大小和 SHA-256，以及子进程报告的模组 ID、版本和宿主接口。已安装且兼容的模组可离线启动，并可在 Core 升级时复用。单个模组更新后仍保留此前可启动的版本，以便启动失败时回退。
+EMP 从官方 GitHub Release 读取对应平台的包。独立模组发布标签使用 `emp-mod-<id>-api3-v<版本>`，例如 `emp-mod-decision-api3-v0.11.0`。EMP 核对下载地址、大小和 SHA-256，以及子进程报告的模组 ID、版本和宿主接口。已安装且兼容的模组可离线启动，并可在 Core 升级时复用。单个模组更新后仍保留此前可启动的版本，以便启动失败时回退。
 
-从 v0.14.3 通过 EMP 的应用内更新升级时，新 Core 校验包内的三个过渡载荷，只安装并启用留下对应设置的模组。校验或启动失败时，旧更新程序会恢复原安装。也可以在模组页手动安装。
+从 v0.14.3 等旧版通过应用内更新升级时，新 Core 不内嵌模组。已启用或留下对应设置的模组保持启用并暂停，联网后自动下载当前版本，下载完成前相应入口不可用。新 Core 启动失败时，旧更新程序会恢复原安装。也可以在模组页手动安装。
 
 ## Aero 上令下效
 
@@ -29,7 +29,9 @@ cargo xtask module-e2e --aero-only
 
 ## 团队空间
 
-团队空间的 API2 和 API3 桌面客户端共用 API2 模组提供的 VPS 服务。VPS 只需要团队模组和提供 HTTPS 的反向代理。成员用量排行需要桌面团队模组（API2 `0.10.13-beta` 或 API3 `0.11.1`）及 VPS 团队服务（`0.10.13-beta`）一起更新。旧 VPS 仍可查看原来的 30 个 PST 自然日，不能提供滚动 24 小时。VPS 请下载[独立团队服务端](https://github.com/Killow1998/EasyMultiProvider/releases/tag/emp-mod-team-api2-v0.10.13-beta)，Core 发布页中的同名文件是为旧版保留的兼容包。
+VPS 使用独立的 `empt-server`，无需安装 EMP Core、桌面模组或 Codex。桌面团队模组仍通过 `/workspace/v1` 连接同一个 HTTPS 地址。服务端和桌面模组分别更新。
+
+从旧版 `empmod-team` 迁移时，先备份工作空间，再停止旧服务。下载 `empt-server-v<版本>` 发布页中对应平台的程序和 `.sha256`，核对摘要后将程序安装为 `empt-server`。只替换启动命令中的程序路径，沿用原服务用户、环境变量、`--state`、`--listen` 和 HTTPS 反向代理。使用原数据库时不需要恢复备份或重建成员。启动后可在 VPS 本机访问 `/healthz` 核对 `mode` 为 `workspace`。
 
 首次启动时通过 VPS 的服务环境配置以下变量。生产环境可用权限为 `0600` 的 systemd 环境文件保存。
 
@@ -45,14 +47,14 @@ cargo xtask module-e2e --aero-only
 在目标 VPS 上设置与原空间相同的 `EMP_TEAM_SPACE_PASSWORD`，恢复到空目录后再启动服务和 HTTPS 反向代理。
 
 ```sh
-empmod-team restore --state /var/lib/emp-team --from /path/to/EMP-team.empteam
-empmod-team serve --state /var/lib/emp-team --listen 127.0.0.1:4310
+empt-server restore --state /var/lib/emp-team --from /path/to/EMP-team.empteam
+empt-server serve --state /var/lib/emp-team --listen 127.0.0.1:4310
 ```
 
 恢复后，成员在 EMP 中使用原账号重新登录。沿用原 HTTPS 域名即可继续使用同一空间。
 
 ```sh
-./EMP-mod-team-linux-x86_64 serve --state /var/lib/emp-workspace --listen 127.0.0.1:4310
+empt-server serve --state /var/lib/emp-workspace --listen 127.0.0.1:4310
 ```
 
 将工作空间的 HTTPS 域名反向代理到 `127.0.0.1:4310`。团队服务只监听环回地址，无需在 VPS 上安装 Codex。管理员在自己的 EMP 中登录该域名后管理空间。
@@ -67,7 +69,11 @@ empmod-team serve --state /var/lib/emp-team --listen 127.0.0.1:4310
 
 团队首页直接显示身份、团队名称、成立和加入日期。成员可查看今日 USD 用量和上限，管理员和 VPS 维护者可查看团队人数与团队用量。点用量卡片右侧箭头展开明细，可切换今天（UTC）、近 1 天、7 天、30 天或全部。成员可直接查看共享订阅或同步。管理员从「管理」进入「成员管理」或「订阅管理」。
 
-成员、团队管理员和 VPS 维护者均可从自己的 EMP 登录工作空间。要登录另一台设备，点击团队主页的「复制登录」，粘贴到新设备团队登录页的「账号」栏，再输入密码。复制内容只包含团队名称、VPS 地址和账号。工作空间的管理、同步和用量数据都以该 VPS 为准，各设备用量按成员合并。本机团队登录有效期为七天，过期后需重新登录。
+成员、团队管理员和 VPS 维护者均可从自己的 EMP 登录工作空间。要登录另一台设备，点击团队主页的「复制登录」，粘贴到新设备团队登录页的「账号」栏，再输入密码。复制内容只包含团队名称、VPS 地址和账号。工作空间的管理、同步和用量数据都以该 VPS 为准，各设备用量按成员合并。
+
+登录续期需要 VPS 独立服务 `empt-server 0.1.0` 和桌面团队模组 `0.11.2` 或更高版本。每台设备单独计算登录期限。使用 Native、调用共享订阅或打开团队空间，VPS 收到活动后往后顺延 30 天。仅在后台运行 EMP、定时查预算和发送心跳不会续期。升级 VPS 时，仍有效的旧登录按原登录时间延长至 30 天，已经过期的登录需要重新登录。
+
+过期后，个人 Native 仍可独立使用。过期用量补报还需要同步更新 EMP Core。仅对过期前已获共享授权的本机 Native，EMP 在本机暂存用量。原成员在同一设备重新登录同一工作空间，并且同一账号的共享授权仍有效时，才按原调用时间补报。其他个人账号的用量不上传。主动退出后，新调用不计入团队。
 
 「退出登录」清除本机团队登录和已同步凭据。VPS 收到请求后撤销这台设备的会话。管理员可从成员列表的「移出」结束该成员所有设备的团队会话、停止其订阅共享，并保留团队用量和审计记录。若要重新加入，该账号需用团队码重新申请。团队管理员可从「成员管理」移交权限，选择一位已启用的成员接任。交接后，原管理员的其他设备继续登录并变为普通成员。
 
@@ -95,9 +101,9 @@ Banked Reset 的次数和到期信息可在同步后的订阅详情查看。个�
 
 ## 开发验收
 
-Team 的 Rust 黑盒入口是 [`tests/e2e/team.rs`](../crates/emp-app/tests/e2e/team.rs)，专用夹具在 [`tests/support/team.rs`](../crates/emp-app/tests/support/team.rs)。`m03_` 用例默认忽略，通过 `EMP_E2E_TEAM_PACKAGES` 读取真实 Team API2 和 API3 制品。API2 单协议热更新还需要 `EMP_E2E_MODULE_NEXT_DIR` 指向版本更高的 Team 构建目录，沿用 M01 的本地 Release 夹具。
+Team 的 Rust 黑盒入口是 [`tests/e2e/team.rs`](../crates/emp-app/tests/e2e/team.rs)，专用夹具在 [`tests/support/team.rs`](../crates/emp-app/tests/support/team.rs)。`m03_` 用例默认忽略，通过 `EMP_E2E_TEAM_PACKAGES` 读取真实 Team 制品。热更新还需要 `EMP_E2E_MODULE_NEXT_DIR` 指向版本更高的 Team 构建目录，沿用 M01 的本地 Release 夹具。
 
-夹具运行两个独立 EMP 和一个真实 Team 服务端。`empmod-team` 无参数时提供桌面模组协议；服务端使用 `empmod-team serve --state DIR --listen 127.0.0.1:PORT`，随机端口大于 4300，SQLite 保存在临时目录的 `workspace.sqlite3`。初始化环境变量为 `EMP_TEAM_SPACE_PASSWORD`、`EMP_TEAM_ADMIN`、`EMP_TEAM_ADMIN_PASSWORD`、`EMP_TEAM_NAME`，夹具只使用合成凭据。桌面端经 `/api/team/*` 调用模组生成的 `/workspace/v1/*` 接口；服务端分别由 enrollment、profiles、accounts、usage、backup 处理加入、资料、身份、账本和备份，共享订阅通过正式发布、审核、同步入口进入本地账号配置。
+夹具运行两个独立 EMP 和一个真实 Team 服务端。服务端使用 `empt-server serve --state DIR --listen 127.0.0.1:PORT`，随机端口大于 4300，SQLite 保存在临时目录的 `workspace.sqlite3`。初始化环境变量为 `EMP_TEAM_SPACE_PASSWORD`、`EMP_TEAM_ADMIN`、`EMP_TEAM_ADMIN_PASSWORD`、`EMP_TEAM_NAME`，夹具只使用合成凭据。桌面端经 `/api/team/*` 调用模组生成的 `/workspace/v1/*` 接口；服务端分别由 enrollment、profiles、accounts、usage、backup 处理加入、资料、身份、账本和备份，共享订阅通过正式发布、审核、同步入口进入本地账号配置。
 
 | 测试名（均以 `m03_` 开头） | 场景与失败条件 |
 |---|---|
@@ -106,31 +112,25 @@ Team 的 Rust 黑盒入口是 [`tests/e2e/team.rs`](../crates/emp-app/tests/e2e/
 | `offline_completion_retries_unacknowledged_usage_without_double_billing` | 已获准的流在服务端停机后完成，恢复后补报；真实服务端入账后丢弃一次回执，要求同事件重试且再次插入数为零；用量丢失、提前确认或重复计费会失败 |
 | `budget_and_revocation_block_shared_requests_before_the_upstream` | 预算上限、取消同步权限、禁用成员；拒绝后仍访问上游、共享模型仍可见或个人服务受损会失败 |
 | `hot_update_switches_workers_and_delivers_each_usage_event_once` | 放行真实上报回执后热更新，检查新版激活、旧进程回收，以及 Core 和另一设备保持运行；更新前后的事件按 ID 检查交付次数，重复上报会使测试失败 |
-| `api2_sync16b_preserves_account_and_classifies_shares`、`api3_sync16b_preserves_account_and_classifies_shares` | 复用个人条目、保留历史路由、选择最新共享快照。曾同步的凭据撤回后可重新导入，过期和读取失败保留条目。两套客户端也验证首次登录过期提示和成员资料的每日请求与 Token 汇总 |
+| `sync16b_preserves_account_and_classifies_shares` | 复用个人条目、保留历史路由、选择最新共享快照。曾同步的凭据撤回后可重新导入，过期和读取失败保留条目。同时验证首次登录过期提示和成员资料的每日请求与 Token 汇总 |
 
 用量和权限通过 HTTP 观察；本地转发夹具记录真实服务端接受的上报，在 Team 通道只控制回执时机。假上游的模型目录请求单独响应，业务响应按字节转发，门控流可在上游完成前到达 EMP。每个测试结束调用进程回收断言。取消同步权限场景先执行同步以刷新本地权限；禁用成员场景直接检查下一次请求被拒。共享调用在服务端离线时受预算核对约束，因此离线补报使用停机前已获准的流。
 
 更新下载发生在 Team 更新锁之后，状态 API 只提供激活版本快照。验证更新在锁上等待在途上报，以及旧进程退出与新版激活的严格顺序，需要能在黑盒测试中观察对应的生命周期事件。上报任务由 Core 执行，桌面模组提供策略。
 
 ```sh
-cargo build --locked -p emp-app -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team
-python3 -B scripts/shadow_frontend/e2e_official_modules.py \
-  --binaries target/debug --codex "$(command -v codex)" --output /tmp/emp-module-evidence
+cargo xtask module-e2e --skip-aero
 ```
 
-日常只改一个模组时，运行 `cargo build --locked -p emp-mod-decision`，或用 `cargo xtask package-module decision --output /tmp/emp-decision` 生成该平台的安装资产和校验文件。`decision` 可换成 `gateway`、`aggregate` 或 `team`。完整发行包继续使用 `cargo xtask package`，Aero 使用独立的包。
+`module-e2e` 构建 Core、四个模组和 `empt-server`，把 Team 包放进 `EMP_E2E_TEAM_PACKAGES`，再用版本更高的构建目录运行热更新场景。日常只改一个模组时，运行 `cargo build --locked -p emp-mod-decision-api3`，或用 `cargo xtask package-module decision --host-api 3 --output /tmp/emp-decision` 生成该平台的安装资产和校验文件。`decision` 可换成 `gateway`、`aggregate` 或 `team`。完整发行包继续使用 `cargo xtask package`，Aero 使用独立的包。
 
-该验收启动三套隔离的 EMP、一个团队服务和模拟上游，使用真实 Codex 选择器以及三个工作空间账号。需要 Firefox 和 geckodriver。仅验收 HTTP、账本和真实 Codex 时可以加 `--no-browser`。使用 `--manual-https` 验收手填 HTTPS 地址，使用 `--lan` 验收同网发现。两种模式均使用 OpenSSL 生成仅供夹具信任的证书，`--lan` 还需要一块启用广播的私有 IPv4 网卡。
+M01 的逐模组场景用真实 Core 和模组制品，按旧更新程序交付的更新计划与就绪标记触发升级启动。v0.14.3 的直接升级与回滚由 `cargo xtask package-smoke --legacy-core` 验收：已启用的 Decision 保持启用并等待下载，Core 不落地任何旧模组制品。
 
-`cargo xtask module-e2e --skip-aero` 包含 M01 的逐模组升级场景。它用真实 Core 和模组制品，按旧更新程序交付的更新计划与就绪标记触发升级启动。Python 夹具的 `--bundled-core` 和 `--transition-core` 参数用于验证三个模组一律启用的发行基线。
-
-使用另行构建、版本更高的 Decision 二进制运行 `--decision-update /path/to/empmod-decision`，可以验收独立热更新、损坏包拒绝及更新前后 Core 进程和其他三份模组文件保持一致。
-
-在验收命令后加 `--manual-https --no-browser --hold-demo`，可保留十人演示。命令输出成员、团队管理员、VPS 维护者与未入组页面的本机地址，以及入组表单使用的团队 HTTPS 地址。演示使用三个 Pro、一个 Pro Lite 和六个 Free 的合成账号。完成检阅后按 Ctrl+C 退出演示。
+[`scripts/shadow_frontend/e2e_official_modules.py`](../scripts/shadow_frontend/e2e_official_modules.py) 依赖旧协议模组程序，当前版本无法运行，它覆盖的页面流程由 [`tests/web/modules.spec.mjs`](../tests/web/modules.spec.mjs) 承接。
 
 ## Core 同标签 API2 打包
 
-Core 同标签发行包的四个 API2 资产使用 [`packaging/api2-freeze.json`](../packaging/api2-freeze.json) 指定的冻结源。Decision、Gateway 和 Aggregate 的同一份资产同时内嵌到 Core。Core 和独立 API3 频道使用候选源码。
+Core 同标签发行包的四个 API2 资产使用 [`packaging/api2-freeze.json`](../packaging/api2-freeze.json) 指定的冻结源，只供尚未升级的旧版 Core 更新时下载。新 Core 不内嵌、不安装这些资产，发布清单只声明宿主接口 3。Core 和独立 API3 频道使用候选源码。
 
 1. R 发布前最后一次上游同步收口后，把 `commit` 改成该提交的完整 SHA，将二十项资产设为 `"pending"`，并确保原生打包环境的 Git 历史包含该提交。
 2. 在 Windows x64、Linux x64、Linux ARM64、macOS Intel 和 macOS Apple Silicon 上按 [打包工作流](../.github/workflows/package.yml) 的工具链及 release 环境分别执行 `cargo xtask package` 和 `cargo xtask package-smoke`。记录冻结提交、Rust 及链接器或 SDK 版本、打包参数，以及各平台四个资产的 `Hello.version`、`module_version`、字节数和 SHA-256。
@@ -141,13 +141,13 @@ Core 同标签发行包的四个 API2 资产使用 [`packaging/api2-freeze.json`
 
 - 通用管理入口为 `GET/POST /api/modules`，要求同源管理会话。启用、停用和换版的选择写入 `state/modules/modules.json`，同目录存放按 SHA-256 命名的制品。已启用制品在启动时校验并握手，普通启动失败时尝试上个版本。更新先验证候选再切换，卸载前须停用，卸载移除注册项及闲置制品。参见 [HTTP 管理入口](../crates/emp-app/src/server/http/modules.rs#L78)、[鉴权](../crates/emp-app/src/server/http/management.rs#L139)、[启动](../crates/emp-app/src/services/modules.rs#L124)、[生命周期操作](../crates/emp-app/src/services/modules.rs#L357)及[制品存储](../crates/emp-app/src/services/modules/packages.rs#L99)。
 - 面板脚本 `GET /assets/module-<id>.js` 要求同源且模组已运行，可用 `revision` 指定当前制品。参见 [面板路由](../crates/emp-app/src/server/http/modules.rs#L26)和[制品匹配](../crates/emp-app/src/services/modules.rs#L278)。
-- 旧版捆绑升级时，Decision、Gateway 和 Aggregate 逐个判断。旧注册表已启用该模组，或者存在对应设置，满足任一条件就安装并启用。未命中过渡条件的已停用条目原样保留。已启用的非过渡模组缺少当前制品摘要时，会尝试校验并启动注册表中的 `previous`，原样保留其注册项。参见 [过渡规则](../crates/emp-app/src/services/modules/packages.rs#L114)和[启动](../crates/emp-app/src/services/modules.rs#L124)。
+- 旧版升级时，Decision、Gateway 和 Aggregate 逐个判断。旧注册表已启用该模组，或者存在对应设置，满足任一条件就标记为启用。只有旧协议制品的启用条目以 `module_migration_pending` 暂停，联网后自动下载当前版本，旧制品保留在磁盘上但不会启动。未命中条件的已停用条目原样保留。参见 [过渡规则](../crates/emp-app/src/services/modules/packages.rs)和[迁移](../crates/emp-app/src/services/modules.rs)。
 
 ### Decision API
 
 - `POST /v1/decisions` 和 `POST /v1/systemone` 走 Core 代理鉴权，可用本机密钥。`POST /api/decisions/models` 和 `GET /api/decisions/connection` 要求同源管理会话。参见 [推理路由](../crates/emp-app/src/server/http/inference.rs#L60)、[代理鉴权](../crates/emp-app/src/server/http/proxy.rs#L125)、[模型发现](../crates/emp-app/src/server/http/catalog.rs#L55)和[连接信息](../crates/emp-app/src/server/http/gateway.rs#L23)。
-- Core 读取 `decision_provider`、`providers[].decision_api` 的 `protocol` 和 `model`，从 Core 凭据库取 provider 密钥。配置和用量共用 Core 文件。参见 [配置规范化](../crates/emp-config/src/config.rs#L674)、[服务字段](../crates/emp-config/src/config/model_provider/provider.rs#L204)和[上游调用](../crates/emp-app/src/modules/legacy_v2/decision.rs#L47)。
-- 旧版升级时，`decision_provider` 非空或任一 provider 含 `decision_api` 字段即视为已有设置。停用关闭新请求入口，已发往上游的请求可完成。更新替换模组制品，卸载保留 Core 配置与用量。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)和[上游调用](../crates/emp-app/src/modules/legacy_v2/decision.rs#L132)。
+- Core 读取 `decision_provider`、`providers[].decision_api` 的 `protocol` 和 `model`，从 Core 凭据库取 provider 密钥。配置和用量共用 Core 文件。参见 [配置规范化](../crates/emp-config/src/config.rs#L674)、[服务字段](../crates/emp-config/src/config/model_provider/provider.rs#L204)和[上游调用](../crates/emp-app/src/modules/decision.rs)。
+- 旧版升级时，`decision_provider` 非空或任一 provider 含 `decision_api` 字段即视为已有设置。停用关闭新请求入口，已发往上游的请求可完成。更新替换模组制品，卸载保留 Core 配置与用量。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)和[上游调用](../crates/emp-app/src/modules/decision.rs)。
 
 ### 多设备网关
 
@@ -163,13 +163,13 @@ Core 同标签发行包的四个 API2 资产使用 [`packaging/api2-freeze.json`
 
 ### 团队空间
 
-- 桌面端 `GET /api/team/status`、`GET /api/team/notices` 和 `POST /api/team/*` 要求同源管理会话。VPS 的 `/workspace/v1/*` 除登录与加入入口外核验团队 Bearer 会话，再按操作检查角色和权限。参见 [桌面路由](../crates/emp-app/src/server/http/team.rs#L22)、[管理鉴权](../crates/emp-app/src/server/http/management.rs#L139)和[VPS 分派](../crates/emp-mod-team/src/server/mod.rs#L270)。
-- Core 解释 `accounts[].workspace_shared`，并用账号和密钥存储路径管理同步凭据。桌面状态包括加密的 `state/team-profile.json`、`state/team-device-id`、`state/team-budget-notices.json` 和用量账本的待上报队列。VPS 使用 `workspace.sqlite3`。参见 [桌面状态](../crates/emp-app/src/modules/team.rs#L100)、[共享配置提交](../crates/emp-app/src/modules/team.rs#L235)、[待上报队列](../crates/emp-storage/src/usage/ledger/team.rs#L34)和[VPS 存储](../crates/emp-mod-team/src/server/mod.rs#L231)。
-- 单独安装启用后，Core 运行用量补报与预算轮询。停用关闭入口并停止后台同步，更新与在途后台工作串行。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)、[切换锁](../crates/emp-app/src/modules/legacy_v2/team/mod.rs#L121)和[后台循环](../crates/emp-app/src/modules/legacy_v2/team/mod.rs#L191)。
+- 桌面端 `GET /api/team/status`、`GET /api/team/notices` 和 `POST /api/team/*` 要求同源管理会话。VPS 的 `/workspace/v1/*` 除登录与加入入口外核验团队 Bearer 会话，再按操作检查角色和权限。参见 [桌面路由](../crates/emp-app/src/server/http/team.rs#L22)、[管理鉴权](../crates/emp-app/src/server/http/management.rs#L139)和[VPS 分派](../crates/empt-server/src/server/mod.rs#L279)。
+- Core 解释 `accounts[].workspace_shared`，并用账号和密钥存储路径管理同步凭据。桌面状态包括加密的 `state/team-profile.json`、`state/team-device-id`、`state/team-budget-notices.json` 和用量账本的待上报队列。VPS 使用 `workspace.sqlite3`。参见 [桌面状态](../crates/emp-app/src/modules/team.rs#L100)、[共享配置提交](../crates/emp-app/src/modules/team.rs#L235)、[待上报队列](../crates/emp-storage/src/usage/ledger/team.rs#L34)和[VPS 存储](../crates/empt-server/src/server/mod.rs#L237)。
+- 单独安装启用后，Core 运行用量补报与预算轮询。停用关闭入口并停止后台同步，更新与在途后台工作串行。参见 [入口检查](../crates/emp-app/src/server/http/proxy.rs#L268)和[宿主调度](../crates/emp-app/src/modules/team_client.rs)。
 - Team 卸载钩子调用 `purge_local`，清除本机团队登录、共享配置和 Team 持有的同步凭据，保留设备 ID、个人凭据和账本。**退役或切换 Team 实例时不得走 Uninstall**。参见 [卸载钩子](../crates/emp-app/src/server/http/modules.rs#L162)和[本机清理](../crates/emp-app/src/modules/team.rs#L258)。
 
 ### Aero 上令下效
 
-- Core 用 `/v1/models` 发布配对，通过 `POST /v1/responses`、`POST /v1/responses/compact` 和 `GET /v1/responses` 的 WebSocket 处理请求，继承代理鉴权。私有 HTTP 转发使用 Core 生成的 Bearer 密钥，回调使用绑定当前调用的委托凭据。参见 [HTTP 转发](../crates/emp-app/src/modules/legacy_v2/aero/http.rs#L167)、[WebSocket 转发](../crates/emp-app/src/modules/legacy_v2/aero/websocket.rs)和[回调鉴权](../crates/emp-app/src/server/http/proxy.rs#L33)。
-- Core 解释 `aero_profiles` 的配对名称、别名和规划／执行模型。模组在配置目录的 `aero/sessions.sqlite3` 保存会话。参见 [配对校验](../crates/emp-app/src/modules/legacy_v2/aero/catalog.rs#L109)、[启动参数](../crates/emp-app/src/modules/legacy_v2/aero/mod.rs#L230)和[会话库](../crates/emp-mod-aero-api3/src/store.rs)。
-- 单独安装启用后启动 worker，首个配对请求启动私有端点。停用移出配对目录并排空在途请求，繁忙时更新或卸载会返回 `module_busy`。更新和卸载保留配对配置与会话库。参见 [目录过滤](../crates/emp-app/src/services/catalog.rs#L68)、[端点启动](../crates/emp-app/src/modules/legacy_v2/aero/mod.rs#L187)和[排空与切换](../crates/emp-app/src/services/modules.rs#L431)。
+- Core 用 `/v1/models` 发布配对，通过 `POST /v1/responses`、`POST /v1/responses/compact` 和 `GET /v1/responses` 的 WebSocket 处理请求，继承代理鉴权。私有 HTTP 转发使用 Core 生成的 Bearer 密钥，回调使用绑定当前调用的委托凭据。参见 [HTTP 转发](../crates/emp-app/src/modules/backend/http.rs)、[WebSocket 转发](../crates/emp-app/src/modules/backend/websocket.rs)和[回调鉴权](../crates/emp-app/src/server/http/proxy.rs#L33)。
+- Core 解释 `aero_profiles` 的配对名称、别名和规划／执行模型。模组在配置目录的 `aero/sessions.sqlite3` 保存会话。参见 [配对校验](../crates/emp-app/src/modules/aero_routes.rs)和[会话库](../crates/emp-mod-aero-api3/src/store.rs)。
+- 单独安装启用后启动 worker，首个配对请求启动私有端点。停用移出配对目录并排空在途请求，繁忙时更新或卸载会返回 `module_busy`。更新和卸载保留配对配置与会话库。参见 [目录过滤](../crates/emp-app/src/services/catalog.rs#L68)、[端点转发](../crates/emp-app/src/modules/backend/mod.rs)和[排空与切换](../crates/emp-app/src/services/modules.rs#L431)。

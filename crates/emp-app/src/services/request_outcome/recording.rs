@@ -1,7 +1,7 @@
 use super::RequestOutcome;
 use crate::{
     app::ServerState,
-    modules::{hooks::HookOperation, legacy_policy},
+    modules::{hooks::HookOperation, module_policy},
     services::memory_routing,
 };
 use serde_json::json;
@@ -48,7 +48,7 @@ pub(super) fn finish_request(
         recorded.then_some(true)
     };
     if let (Some(operation), Some(recorded)) = (completion, recorded) {
-        legacy_policy(state).call_finished(&operation, event, recorded);
+        module_policy(state).call_finished(&operation, event, recorded);
     }
 }
 
@@ -64,7 +64,7 @@ fn record_billing(state: &ServerState, outcome: &RequestOutcome) -> bool {
         .record_completion(event, now, started, finished)
     {
         Ok(()) => {
-            legacy_policy(state).completion_recorded(event);
+            module_policy(state).completion_recorded(event);
             true
         }
         Err(_) => {
@@ -83,7 +83,7 @@ fn record_route_feedback(state: &ServerState, outcome: &RequestOutcome) {
     let success = event["success"] == true;
     let reason = event["failure_reason"].as_str().unwrap_or_default();
     let class = event["error_class"].as_str().unwrap_or_default();
-    legacy_policy(state).source_finished(outcome.aggregate_owner.as_deref(), event);
+    module_policy(state).source_finished(outcome.aggregate_owner.as_deref(), event);
     if matches!(emp_state::usage::call_state(event), "completed" | "failed") {
         state.backend.auto_review.record_result(
             event["client_model"].as_str().unwrap_or_default(),

@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+## 0.16.6 (2026-12-16)
+
+### 中文
+
+#### 对话与断线恢复
+
+- **减少 OpenAI CPA 断线后的重复上传。** 完整请求发出后未收到响应就断开时，下一次重连可通过 HTTP 取得服务端的等待时间。等待期间，同一轮重试不再上传上下文，其他对话仍可使用号池。断流、连接失败和服务繁忙分别提示。
+- **切换服务时只处理 Codex 当前提供的上下文。** 普通会话和侧边对话都不用从头读取旧记录。新服务看不到仅存在于原生加密摘要中的细节。
+- **修复长会话切换服务时误报上下文已满。** 历史工具返回的图片不再当成大段文字，超长工具结果可分段总结，当前输入保持完整。
+- **重启 EMP 后可复用已完成的历史摘要。** 最终摘要加密保存在本机。继续同一会话时，若服务身份、模型、协议、预算和已总结的历史都没变，就不用重新总结这部分内容。
+
+#### 团队空间与升级
+
+- **团队 VPS 服务独立发布。** 将旧启动命令中的程序换为 `empt-server`，保留原参数和数据目录即可继续使用。桌面模组不再承担服务器功能。
+- **常用设备不再每周重登团队空间。** 使用 Native、调用团队订阅或打开团队空间即可续期。每台设备连续 30 天未使用才需重新登录。
+- **补报登录过期期间的共享 Native 用量。** 原成员在本机重新登录同一团队，且同一共享授权仍有效时才补报。主动退出后的个人调用不计入团队。
+- **找回原共享订阅。** 若本机团队资料文件丢失，重新登录并同步后，仍与团队快照完全相同的共享凭据可恢复关联，不创建重复账号。
+- **升级顺序。** VPS 维护者先备份工作空间，再按[迁移说明](https://github.com/Killow1998/EasyMultiProvider/blob/v0.16.6/docs/official-modules.md#团队空间)换用 [empt-server 0.1.0](https://github.com/Killow1998/EasyMultiProvider/releases/tag/empt-server-v0.1.0)。成员更新 EMP 后，在「模组」中更新团队空间至 0.11.2。三端配合才能使用新的续期和补报规则。
+- **从旧版直接升级。** 桌面端只运行 API3 模组。已启用的旧协议模组保留设置，等待联网下载新版后再恢复。决策 API、多设备网关、聚合路由同步更新至 0.11.1。
+
+### English
+
+#### Conversations and reconnects
+
+- **Reduce repeated uploads after an OpenAI CPA disconnect.** When a full WebSocket request gets no response, the next client retry can use HTTP to obtain retry guidance. EMP respects the delay for that turn without blocking other conversations and distinguishes interrupted streams from connection failures and busy servers.
+- **Switch services using the current Codex context.** Regular and side chats use the supplied window without replaying archived conversations. Details held only in an encrypted native checkpoint are unavailable to the new service.
+- **Fixed false context-window errors when switching services in long conversations.** Historical tool images stay images, and oversized tool results can be summarized in parts without splitting the current turn.
+- **Reuse completed summaries after restarting EMP.** Final summaries are encrypted locally. Reuse requires the same thread, service identity, model, protocol, budgets and unchanged history prefix.
+
+#### Team Workspace and upgrades
+
+- **The team workspace server is now a separate download.** Replace the old executable with `empt-server` and keep the same arguments and data directory. Desktop modules no longer run the server.
+- **Stay signed in to Team Workspace on active devices.** Using Native or a team subscription, or opening the workspace, renews the login on that device. Sign in again after 30 days of inactivity.
+- **Recover shared Native usage after a login expires.** EMP holds usage locally until the same member signs back into the same workspace on that device with the same sharing permission. Personal calls after explicit sign-out are excluded.
+- **Recover existing shared subscriptions.** If the local team profile is missing, sign in and sync to reconnect matching shared credentials without duplicating accounts. The saved credentials must still match the workspace snapshot exactly.
+- **Upgrade order.** VPS operators should back up the workspace and [migrate](https://github.com/Killow1998/EasyMultiProvider/blob/v0.16.6/docs/official-modules.md#团队空间) to [empt-server 0.1.0](https://github.com/Killow1998/EasyMultiProvider/releases/tag/empt-server-v0.1.0). Members should update EMP, then update Team Workspace to 0.11.2 under Modules. Renewal and usage recovery require all three updates.
+- **Upgrading from older versions.** The desktop now runs API3 modules only. Enabled legacy modules keep their settings and pause until EMP can download a compatible version. Decision API, Multi-device Gateway and Aggregate Routing are now at 0.11.1.
+
 ## 0.16.5 (2026-12-15)
 
 ### 中文

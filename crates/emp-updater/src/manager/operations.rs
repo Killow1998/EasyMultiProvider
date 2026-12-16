@@ -74,7 +74,6 @@ impl Read for Response<'_> {
 #[derive(Clone, Copy)]
 enum ReleaseRead {
     CorePreflight,
-    ModuleTag,
     ModuleManifest,
 }
 
@@ -86,9 +85,10 @@ impl UpdateManager {
         compatible: impl Fn(&ModuleCompatibility<T>) -> bool,
     ) -> std::result::Result<Option<ModuleRelease>, String> {
         let query = ModuleQuery {
-            api3: Some(id),
+            id,
             api3_version: minimum_version,
-            ..ModuleQuery::default()
+            legacy_version: None,
+            repair_api3: false,
         };
         Ok(self
             .official_module_releases(&[query], None, false, compatible)
@@ -103,9 +103,9 @@ impl UpdateManager {
         query: &ModuleQuery,
         action: ModuleDownload<'_>,
         compatible: impl Fn(&ModuleCompatibility<T>) -> bool,
-    ) -> Result<(bool, ModuleRelease)> {
+    ) -> Result<ModuleRelease> {
         let (updates_only, revision) = match action {
-            ModuleDownload::Install(_) => (false, None),
+            ModuleDownload::Install => (false, None),
             ModuleDownload::Update(revision) => (true, revision),
         };
         let offer = self
@@ -124,27 +124,11 @@ impl UpdateManager {
         {
             return Err(UpdateError("module_update_changed"));
         }
-        if let Some(offer) = offer {
-            return Ok((offer.api3, offer.release));
+        match (offer, action) {
+            (Some(offer), _) => Ok(offer.release),
+            (None, ModuleDownload::Install) => Err(UpdateError("incompatible_module")),
+            (None, ModuleDownload::Update(_)) => Err(UpdateError("package_missing")),
         }
-        let ModuleDownload::Install(core_version) = action else {
-            return Err(UpdateError("package_missing"));
-        };
-        let (_, asset_name) = query
-            .api2
-            .as_ref()
-            .filter(|_| !query.repair_api3)
-            .ok_or(UpdateError("incompatible_module"))?;
-        let release = self.release_tag(core_version, ReleaseRead::ModuleTag)?;
-        let asset = select_asset(&release, asset_name, &self.0.endpoints)?;
-        Ok((
-            false,
-            ModuleRelease {
-                asset,
-                version: String::new(),
-                notes: String::new(),
-            },
-        ))
     }
 
     pub fn official_module_releases<T: DeserializeOwned>(
@@ -155,96 +139,67 @@ impl UpdateManager {
         compatible: impl Fn(&ModuleCompatibility<T>) -> bool,
     ) -> Result<Vec<Option<ModuleOffer>>> {
         use std::env::consts::{ARCH, OS};
-        let (primary, fallback): (Vec<_>, Vec<_>) = queries
+        let mut offers: Vec<_> = queries.iter().map(|_| None).collect();
+        let targets: Vec<_> = queries
             .iter()
             .enumerate()
-            .flat_map(|(index, query)| {
-                let api3 = query
-                    .api3
-                    .filter(|_| {
-                        !updates_only
-                            || query.api3_version.is_some()
-                            || query.api2_version.is_some()
-                    })
-                    .map(|id| {
-                        (
-                            index,
-                            true,
-                            api3_channel(id),
-                            api3_asset(id, OS, ARCH),
-                            query.api3_version.as_deref(),
-                        )
-                    });
-                let api2 = query
-                    .api2
-                    .iter()
-                    .filter(|_| {
-                        if updates_only {
-                            query.api2_version.is_some()
-                        } else {
-                            !query.repair_api3
-                        }
-                    })
-                    .map(move |(channel, asset)| {
-                        (
-                            index,
-                            false,
-                            channel.clone(),
-                            asset.clone(),
-                            query.api2_version.as_deref(),
-                        )
-                    });
-                api3.into_iter().chain(api2)
+            .filter(|(_, query)| {
+                !updates_only || query.api3_version.is_some() || query.legacy_version.is_some()
             })
-            .filter(|(_, _, channel, _, _)| {
-                revision.is_none_or(|revision| revision.starts_with(channel))
-            })
-            .partition(|(index, api3, _, _, _)| *api3 || !queries[*index].repair_api3);
-        let mut offers: Vec<_> = queries.iter().map(|_| None).collect();
-        for mut targets in [primary, fallback] {
-            targets.retain(|(index, _, _, _, _)| offers[*index].is_none());
-            if targets.is_empty() {
-                continue;
-            }
-            let channels: Vec<_> = targets
-                .iter()
-                .map(|(_, _, channel, name, _)| (channel.as_str(), name.as_str()))
-                .collect();
-            let fetch = || {
-                self.module_releases(
-                    &channels,
-                    revision,
-                    |index, version| {
-                        let (query, api3, _, _, installed) = targets[index];
-                        let rank = module_version(version).cmp(&installed.and_then(module_version));
-                        if api3 && (!updates_only || queries[query].repair_api3) {
-                            !rank.is_lt()
-                        } else {
-                            !updates_only || rank.is_gt()
-                        }
-                    },
-                    |index, asset| {
-                        queries[targets[index].0].api3 == Some(asset.id.as_str())
-                            && asset.os == OS
-                            && asset.arch == ARCH
-                            && compatible(asset)
-                    },
+            .map(|(index, query)| {
+                (
+                    index,
+                    api3_channel(query.id),
+                    api3_asset(query.id, OS, ARCH),
                 )
-            };
-            let releases = if self.0.stop_background.is_some() {
-                self.retry_network(fetch)?
-            } else {
-                fetch()?
-            };
-            for ((index, api3, _, _, installed), release) in targets.into_iter().zip(releases) {
-                if let Some(release) = release {
-                    let current = installed.or(queries[index].api2_version.as_deref());
-                    offers[index].get_or_insert(ModuleOffer {
-                        api3,
-                        current_version: current.unwrap_or_default().to_owned(),
-                        release,
-                    });
-                }
+            })
+            .filter(|(_, channel, _)| revision.is_none_or(|revision| revision.starts_with(channel)))
+            .collect();
+        if targets.is_empty() {
+            return Ok(offers);
+        }
+        let channels: Vec<_> = targets
+            .iter()
+            .map(|(_, channel, name)| (channel.as_str(), name.as_str()))
+            .collect();
+        let fetch = || {
+            self.module_releases(
+                &channels,
+                revision,
+                |index, version| {
+                    let query = &queries[targets[index].0];
+                    let installed = query.api3_version.as_deref().and_then(module_version);
+                    let rank = module_version(version).cmp(&installed);
+                    if !updates_only || query.repair_api3 {
+                        !rank.is_lt()
+                    } else {
+                        rank.is_gt()
+                    }
+                },
+                |index, asset| {
+                    queries[targets[index].0].id == asset.id
+                        && asset.os == OS
+                        && asset.arch == ARCH
+                        && compatible(asset)
+                },
+            )
+        };
+        let releases = if self.0.stop_background.is_some() {
+            self.retry_network(fetch)?
+        } else {
+            fetch()?
+        };
+        for ((index, _, _), release) in targets.into_iter().zip(releases) {
+            if let Some(release) = release {
+                let query = &queries[index];
+                let current = query
+                    .api3_version
+                    .as_ref()
+                    .or(query.legacy_version.as_ref());
+                offers[index] = Some(ModuleOffer {
+                    current_version: current.cloned().unwrap_or_default(),
+                    release,
+                });
             }
         }
         Ok(offers)
@@ -387,20 +342,16 @@ impl UpdateManager {
             if diagnose {
                 self.stage("check_release");
             }
-            let transport_error = match read {
-                ReleaseRead::ModuleTag => "check_release",
-                _ => "check_failed",
-            };
-            let response = self.get(url, accept, Duration::from_secs(25), transport_error, None)?;
+            let response = self.get(url, accept, Duration::from_secs(25), "check_failed", None)?;
             let status = response.status();
             if !status.is_success() {
                 if diagnose {
                     self.http_error(status.as_u16());
                 }
-                return match read {
-                    ReleaseRead::ModuleTag => Err(UpdateError("package_missing")),
-                    _ if status == reqwest::StatusCode::NOT_FOUND => Ok(None),
-                    _ => Err(UpdateError("check_failed")),
+                return if status == reqwest::StatusCode::NOT_FOUND {
+                    Ok(None)
+                } else {
+                    Err(UpdateError("check_failed"))
                 };
             }
             if diagnose {
@@ -412,7 +363,6 @@ impl UpdateManager {
                 .read_to_end(&mut raw)
                 .map_err(|error| match read {
                     ReleaseRead::CorePreflight => self.io_error("read_release", error),
-                    ReleaseRead::ModuleTag => error.into(),
                     ReleaseRead::ModuleManifest => {
                         if diagnose {
                             self.io_error("read_release", error);
@@ -470,52 +420,33 @@ impl UpdateManager {
         target: &CoreRelease,
         manifest: &Compatibility<T, H>,
         id: &str,
-        api2_asset: Option<&str>,
-        api3: impl Fn(&ModuleCompatibility<T>) -> bool,
-        mut probe: impl FnMut(bool, ModuleRelease) -> std::result::Result<A, String>,
+        compatible: impl Fn(&ModuleCompatibility<T>) -> bool,
+        probe: impl FnOnce(ModuleRelease) -> std::result::Result<A, String>,
     ) -> std::result::Result<A, String> {
         use std::env::consts::{ARCH, OS};
         let mut records = manifest
             .assets
             .iter()
             .filter(|asset| asset.id == id && asset.os == OS && asset.arch == ARCH);
-        let resolve = |name: &str, version| {
-            select_asset(&target.release, name, &self.0.endpoints).map(|asset| ModuleRelease {
-                asset,
-                version,
-                notes: String::new(),
-            })
-        };
-        let failure = if let Some(record) = records.next() {
-            let candidate = (|| {
-                if records.next().is_some() || !api3(record) {
-                    return Err("incompatible_module".into());
-                }
-                let release = resolve(&api3_asset(id, OS, ARCH), record.module_version.clone())
-                    .map_err(|error| error.0)?;
-                if !record.matches(&release) {
-                    return Err("invalid_release".into());
-                }
-                probe(true, release)
-            })();
-            match candidate {
-                Ok(artifact) => return Ok(artifact),
-                Err(error) => error,
-            }
-        } else {
-            "package_missing".into()
-        };
-        if let Some(name) = api2_asset {
-            match resolve(name, String::new()) {
-                Ok(release) => {
-                    self.stage("prepare_modules");
-                    return probe(false, release);
-                }
-                Err(error) if error.0 != "package_missing" => return Err(error.0.into()),
-                Err(_) => {}
-            }
+        let record = records.next().ok_or("package_missing")?;
+        if records.next().is_some() || !compatible(record) {
+            return Err("incompatible_module".into());
         }
-        Err(failure)
+        let asset = select_asset(
+            &target.release,
+            &api3_asset(id, OS, ARCH),
+            &self.0.endpoints,
+        )
+        .map_err(|error| error.0)?;
+        let release = ModuleRelease {
+            asset,
+            version: record.module_version.clone(),
+            notes: String::new(),
+        };
+        if !record.matches(&release) {
+            return Err("invalid_release".into());
+        }
+        probe(release)
     }
 
     pub fn download_module(&self, release: &ModuleRelease, path: &Path) -> Result<()> {

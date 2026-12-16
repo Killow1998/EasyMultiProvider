@@ -16,13 +16,10 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
   const moduleText = (id, suffix = '') => tr(rowFor(id).ui.copy_key + suffix);
   const active = id => rowFor(id)?.active === true;
   const configurable = id => rowFor(id)?.ui.panel?.settings === true;
-  const isApi3Offer = (id, offer) => offer?.revision.startsWith(`emp-mod-${id}-api3-v`);
   const offerFor = id => {
     const offer = offers.get(id);
     const row = rowFor(id);
-    const current = isApi3Offer(id, offer)
-      ? row?.api3_version ?? row?.api2_version : row?.api2_version;
-    return offer && offer.current_version === current ? offer : null;
+    return offer && offer.current_version === (row?.api3_version ?? row?.installed_version) ? offer : null;
   };
 
   function renderUpdateHints() {
@@ -129,7 +126,7 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
       offer = offerFor(id);
     }
     const row = rowFor(id);
-    const repair = missingFiles(row) && (!offer || isApi3Offer(id, offer));
+    const repair = missingFiles(row);
     const current = esc(offer?.current_version ?? row.installed_version);
     if (!offer) {
       openModal(title, `<p class="muted">${current}</p><p>${tr(repair ? 'modules.no_installable_version' : 'modules.up_to_date')}</p>`, '', null, null, navigation);
@@ -192,7 +189,7 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
       const installText = tr('modules.' + installLabel);
       return `<div class="setting-row module-row" data-module-row="${id}">
         <div class="module-identity"><span class="module-icon" ${row.active ? `data-active role="img" aria-label="${esc(tr('modules.enabled'))}"` : 'aria-hidden="true"'}>${icon(row.ui.icon)}</span>
-          <div><strong>${esc(name)}</strong><div class="module-version">${esc(row.installed_version ?? row.version)}</div></div></div>
+          <div><strong>${esc(name)}</strong><div class="module-version">${esc(row.installed_version ?? '')}</div></div></div>
         <div class="module-description">
           <p>${esc(moduleText(row.id, '_summary'))}</p><button type="button" class="shadow-help" data-module-info="${id}" aria-label="${info}" title="${info}">?</button>
           ${status ? `<div class="setting-help">${status}</div>` : ''}</div>

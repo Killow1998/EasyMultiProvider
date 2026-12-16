@@ -219,7 +219,7 @@ fn unknown_provider_read_returns_not_found() {
 #[cfg(unix)]
 #[test]
 fn wrong_methods_keep_status_before_and_during_update_drain() {
-    Fixture::with_legacy_planners(&["gateway", "decision"]).run_wire(async |fixture, endpoint| {
+    Fixture::with_planners(&["gateway", "decision"]).run_wire(async |fixture, endpoint| {
         let port = fixture.port();
         let session = fixture.session();
         for (method, path) in [
@@ -283,67 +283,6 @@ fn wrong_methods_keep_status_before_and_during_update_drain() {
             wire_contract::assert_updating_reply(path, &reply);
         }
     });
-}
-
-#[cfg(unix)]
-#[test]
-fn idle_delegated_websocket_does_not_hold_parent_update_lease() {
-    use crate::{
-        modules::{CallParent, identity::CallLease},
-        server::raw_tcp::RawClient,
-    };
-
-    {
-        Fixture::new().run_wire(async |fixture, address| {
-            let state = &fixture.server.state;
-            let calls = crate::modules::aero_callback(state);
-            let parent = state.lifecycle.admission.acquire_request().unwrap();
-            let delegation = calls
-                .delegate_for_test(
-                    Caller {
-                        id: "local".into(),
-                        name: String::new(),
-                        used_device_key: false,
-                    },
-                    None,
-                    Some(CallLease {
-                        connection: parent.slot().clone(),
-                        work: Arc::new(state.lifecycle.updates().enter().unwrap()),
-                    }),
-                    || CallParent::Connection(parent.slot().clone()),
-                )
-                .unwrap();
-            let auth = format!("Authorization: Bearer {}", delegation.key);
-            let mut ws = RawClient::request(
-                address,
-                &request(
-                    fixture.port(),
-                    "GET",
-                    "/v1/responses",
-                    &[
-                        &auth,
-                        "Upgrade: websocket",
-                        "Connection: Upgrade",
-                        "Sec-WebSocket-Version: 13",
-                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
-                    ],
-                    b"",
-                ),
-            )
-            .await;
-            assert!(ws.head.starts_with("HTTP/1.1 101"), "{}", ws.head);
-            drop(delegation);
-            assert!(
-                state
-                    .lifecycle
-                    .updates()
-                    .drain_for_test(wire_timeout())
-                    .await,
-                "idle WebSocket kept the parent work active"
-            );
-            ws.io.shutdown().await.unwrap();
-        });
-    }
 }
 
 #[test]

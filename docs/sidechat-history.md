@@ -1,82 +1,46 @@
-# Ephemeral Side chat history
+# Switching services in Codex and Side chat
 
-Codex CLI's `side_fork_config` creates an ephemeral fork. `fork_side_thread`
-uses the normal fork operation, and the client inserts a reference-only boundary
-before the side question. Ephemeral threads need not have a SQLite row or rollout.
-Starting another app-server process cannot recover the original process's memory.
+Codex owns the conversation. For generation, EMP uses the working window in
+the request, including any visible history inherited by a Side chat. It does
+not read the thread or parent rollout to expand an encrypted checkpoint.
+An ephemeral thread can switch services without a local database record.
 
-EMP previously required the child thread's disk history when translating native
-opaque compaction to an external provider, producing `thread_missing` before any
-upstream request. This differs from an upstream 502.
+- A request continuing a previous response stays on the transport continuity
+  path. Native destinations retain their opaque Codex checkpoints.
+- EMP can read its own portable summaries. For other destinations it omits
+  unreadable native checkpoints and private reasoning. Facts present only
+  in a native checkpoint are unavailable to the new service. With no visible
+  input, EMP reports `opaque_replacement_unavailable`.
+- Explicit messages and paired tool calls and results keep their order, even
+  across a checkpoint. A lone tool record becomes historical data, not a new
+  invocation or a fabricated result. Tool images remain image parts.
 
-For a missing child with explicit `forked_from_thread_id` in Codex turn metadata,
-EMP resolves only that parent's rollout in the configured Codex home. It requires
-one exact match for the inherited `encrypted_content` in a persisted compaction
-replacement. It normalizes only the prefix through that checkpoint, including a
-checkpoint committed during a still-active turn. The incoming request supplies
-all post-checkpoint items, including the side boundary and current question.
-No parent-tail merge, transcript mutation, or heuristic parent search is used.
-Native destinations retain their original opaque history.
+## Destination budget and reuse
 
-When projecting an inherited checkpoint, explicit Codex items keep their places.
-EMP matches overlapping records by item type and ID. A client tool call and its
-output can come from different sides of the checkpoint. EMP pairs them across
-the combined request before filling missing results. If the destination needs
-another compaction, a final assistant answer followed by new user input marks
-a completed turn in the supplied tail. Earlier turns can enter the summary.
-Instructions and tool activity after that answer stay with the current turn.
-A tool exchange spanning the cut moves the boundary back to its call.
-A completed server-side tool search contributes its tool declarations to external
-protocols without creating a client tool invocation.
+If the projected request fits, it needs no summary. Otherwise EMP summarizes
+older visible items in this window through the chosen service. A final
+assistant answer before new user input separates completed work from the
+active turn. A tool exchange spanning the cut moves the boundary back to its
+call. If the active turn alone exceeds the budget, EMP reports the limit
+instead of clipping it.
 
-Missing parent metadata, unavailable parent history, and absent/ambiguous checkpoint
-identities still fail closed. A new native compaction created only inside the
-ephemeral child cannot be recovered from the parent by this mechanism. EMP cannot
-decrypt it or obtain it by launching a separate app-server. These limitations must
-not be reported as successful reconstruction. Diagnostic events carry fixed reason
-codes and pseudonymous references, never ciphertext or conversation text.
+EMP caches completed summaries of older visible history in
+`state/history-checkpoints.enc` using the local vault. Each entry holds a
+digest, the number of covered history units and the final summary. The cache
+is bounded; intermediate batches remain in memory only. An unreadable cache
+is a miss. EMP never writes these summaries into Codex rollouts.
 
-Tests cover inherited checkpoints after the parent has advanced/compacted again,
-active-turn checkpoints, preserved side instructions, missing or malformed parent
-metadata, ambiguous/missing checkpoints, cross-home paths, and native pass-through.
-
-Validation: 977 suite tests completed with 11 conditional skips. On Intel macOS,
-30 focused history tests passed, and both persisted checkpoints from the reported
-parent rollout were reconstructed locally with no upstream calls or history
-changes. That replay supplied synthetic official-format fork metadata, so it does
-not substitute for a desktop retry. Subsequent Intel macOS desktop verification
-completed an Astra reply in the existing long conversation and a reply in a new
-Side chat without the previous history-reconstruction or item-ID errors.
-Updated Windows and Intel macOS packages passed packaging checks; the Mac DMG
-also passed packaged update and rollback scenarios.
-
-A Windows loopback replay with a frozen parent history reproduced the v0.15.7
-HTTP 413 before the mock upstream received any calls. With completed turns
-eligible for compaction and a 467,368-token window, the same history reached
-the mock through 18 summary calls and one final request with intact tool pairs.
-EMP keeps a bounded in-memory cache of summaries. Reuse requires the same
-thread lineage, destination route, input budget and an exact match for the
-complete summarized prefix. A follow-up keeps its recent turns, and a sibling
-can reuse the common prefix without importing messages from the other branch.
-Restarting EMP clears the cache. Its summaries never modify Codex rollouts.
+Reuse requires the same thread, service, endpoint, deployment, configured
+credentials, model, protocol, token budgets and an exact match for the
+summarized prefix. Forks use their own thread IDs, not the parent ID.
+A follow-up retains recent turns. When they exceed the budget, compaction
+starts from the previous checkpoint plus the uncovered history.
 
 Codex can pin a request's initial reasoning effort and send subsequent changes
 as ordered `configuration_update` input items. For Native routes EMP preserves
 these items. For external routes it applies the last supplied effort to the
-request before history reconstruction, context estimation and protocol conversion.
+request before window preparation, context estimation and protocol conversion.
 The destination's existing effort and summary policies still apply.
-
-An isolated Codex 0.171.0 app-server ran two turns with effort set to `low`
-and then `high`. With effort updates enabled in the client and model catalog,
-the Native mock received a `low` baseline plus an ordered `high` update on
-the second turn. The Chat Completions mock received `reasoning_effort: high`.
-
-A Windows loopback replay included all 552 inherited items and synthetic side
-questions. The top-level effort was deliberately set to `low`. Both archived
-controls specified `xhigh`. Before the fix, EMP returned 422 before reaching
-the mock. After the fix, all three final Chat Completions requests carried
-`xhigh` and paired tools. The first needed 18 summary calls, the follow-up
-and sibling needed zero, and the sibling contained only its own branch markers.
 
 ## Official source references
 

@@ -1,5 +1,5 @@
 use crate::support::modules::{BuiltModule, Fault, ModuleEmp};
-use crate::support::team::{Protocol, SHARED_MODEL, Team, denied, next_event, poll, report, team};
+use crate::support::team::{SHARED_MODEL, Team, denied, next_event, poll, report, team};
 use serde_json::{Value, json};
 
 fn import_personal_login(fixture: &Team, token: &str) {
@@ -48,18 +48,12 @@ fn stop_reused_share(fixture: &Team) {
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_permission_refresh_revokes_reused_share() {
-    permission_refresh_revokes_reused_share(Protocol::Api2);
+fn m03_permission_refresh_revokes_reused_share() {
+    permission_refresh_revokes_reused_share();
 }
 
-#[test]
-#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api3_permission_refresh_revokes_reused_share() {
-    permission_refresh_revokes_reused_share(Protocol::Api3);
-}
-
-fn permission_refresh_revokes_reused_share(protocol: Protocol) {
-    let fixture = Team::start(protocol);
+fn permission_refresh_revokes_reused_share() {
+    let fixture = Team::start();
     let old_route = reused_share(&fixture);
     let emp = &fixture.devices[1];
     let path = fixture.workspaces[1]
@@ -103,18 +97,12 @@ fn permission_refresh_revokes_reused_share(protocol: Protocol) {
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_admin_requests_reset_for_reused_share() {
-    admin_requests_reset_for_reused_share(Protocol::Api2);
+fn m03_admin_requests_reset_for_reused_share() {
+    admin_requests_reset_for_reused_share();
 }
 
-#[test]
-#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api3_admin_requests_reset_for_reused_share() {
-    admin_requests_reset_for_reused_share(Protocol::Api3);
-}
-
-fn admin_requests_reset_for_reused_share(protocol: Protocol) {
-    let fixture = Team::start(protocol);
+fn admin_requests_reset_for_reused_share() {
+    let fixture = Team::start();
     reused_share(&fixture);
     fixture.login(1, "deployment", "vps_admin");
     let emp = &fixture.devices[1];
@@ -139,8 +127,8 @@ fn admin_requests_reset_for_reused_share(protocol: Protocol) {
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_catalog_restores_reimported_personal_login_after_restart() {
-    let mut fixture = Team::start(Protocol::Api2);
+fn m03_catalog_restores_reimported_personal_login_after_restart() {
+    let mut fixture = Team::start();
     reused_share(&fixture);
     fixture.devices.pop().unwrap().stop();
     fixture
@@ -177,21 +165,15 @@ fn m03_api2_catalog_restores_reimported_personal_login_after_restart() {
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_sync16b_preserves_account_and_classifies_shares() {
-    sync16b_preserves_account_and_classifies_shares(Protocol::Api2);
+fn m03_sync16b_preserves_account_and_classifies_shares() {
+    sync16b_preserves_account_and_classifies_shares();
 }
 
-#[test]
-#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api3_sync16b_preserves_account_and_classifies_shares() {
-    sync16b_preserves_account_and_classifies_shares(Protocol::Api3);
-}
-
-fn sync16b_preserves_account_and_classifies_shares(protocol: Protocol) {
+fn sync16b_preserves_account_and_classifies_shares() {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use std::fs;
 
-    let fixture = Team::start(protocol);
+    let fixture = Team::start();
     let emp = &fixture.devices[1];
     let manager = &fixture.devices[0];
     let workspace = &fixture.workspaces[1];
@@ -385,18 +367,12 @@ fn sync16b_preserves_account_and_classifies_shares(protocol: Protocol) {
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_roles_require_enrollment_review_and_enforce_management_permissions() {
-    roles_require_enrollment_review_and_enforce_management_permissions(Protocol::Api2);
+fn m03_roles_require_enrollment_review_and_enforce_management_permissions() {
+    roles_require_enrollment_review_and_enforce_management_permissions();
 }
 
-#[test]
-#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api3_roles_require_enrollment_review_and_enforce_management_permissions() {
-    roles_require_enrollment_review_and_enforce_management_permissions(Protocol::Api3);
-}
-
-fn roles_require_enrollment_review_and_enforce_management_permissions(protocol: Protocol) {
-    let fixture = Team::start(protocol);
+fn roles_require_enrollment_review_and_enforce_management_permissions() {
+    let fixture = Team::start();
     for (device, name, role, members_status, backup_status) in [
         (0, "deployment", "vps_admin", 200, 200),
         (0, "manager", "team_admin", 200, 403),
@@ -440,20 +416,12 @@ fn roles_require_enrollment_review_and_enforce_management_permissions(protocol: 
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_two_devices_forward_shared_subscription_and_keep_personal_data_after_uninstall() {
-    two_devices_forward_shared_subscription_and_keep_personal_data_after_uninstall(Protocol::Api2);
+fn m03_two_devices_forward_shared_subscription_and_keep_personal_data_after_uninstall() {
+    two_devices_forward_shared_subscription_and_keep_personal_data_after_uninstall();
 }
 
-#[test]
-#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api3_two_devices_forward_shared_subscription_and_keep_personal_data_after_uninstall() {
-    two_devices_forward_shared_subscription_and_keep_personal_data_after_uninstall(Protocol::Api3);
-}
-
-fn two_devices_forward_shared_subscription_and_keep_personal_data_after_uninstall(
-    protocol: Protocol,
-) {
-    let fixture = Team::start(protocol);
+fn two_devices_forward_shared_subscription_and_keep_personal_data_after_uninstall() {
+    let fixture = Team::start();
     let native_auth = std::fs::read(fixture.workspaces[1].codex_home.join("auth.json"))
         .expect("personal native credentials");
     let shared = fixture.share();
@@ -576,18 +544,12 @@ fn two_devices_forward_shared_subscription_and_keep_personal_data_after_uninstal
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_offline_completion_retries_unacknowledged_usage_without_double_billing() {
-    offline_completion_retries_unacknowledged_usage_without_double_billing(Protocol::Api2);
+fn m03_offline_completion_retries_unacknowledged_usage_without_double_billing() {
+    offline_completion_retries_unacknowledged_usage_without_double_billing();
 }
 
-#[test]
-#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api3_offline_completion_retries_unacknowledged_usage_without_double_billing() {
-    offline_completion_retries_unacknowledged_usage_without_double_billing(Protocol::Api3);
-}
-
-fn offline_completion_retries_unacknowledged_usage_without_double_billing(protocol: Protocol) {
-    let mut fixture = Team::start(protocol);
+fn offline_completion_retries_unacknowledged_usage_without_double_billing() {
+    let mut fixture = Team::start();
     let shared = fixture.share();
     let scope = fixture.member_scope(1);
     let (mut client, gate) = fixture.stream(&shared, "resp_m03_offline");
@@ -651,19 +613,13 @@ fn offline_completion_retries_unacknowledged_usage_without_double_billing(protoc
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_budget_and_revocation_block_shared_requests_before_the_upstream() {
-    budget_and_revocation_block_shared_requests_before_the_upstream(Protocol::Api2);
+fn m03_budget_and_revocation_block_shared_requests_before_the_upstream() {
+    budget_and_revocation_block_shared_requests_before_the_upstream();
 }
 
-#[test]
-#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api3_budget_and_revocation_block_shared_requests_before_the_upstream() {
-    budget_and_revocation_block_shared_requests_before_the_upstream(Protocol::Api3);
-}
-
-fn budget_and_revocation_block_shared_requests_before_the_upstream(protocol: Protocol) {
+fn budget_and_revocation_block_shared_requests_before_the_upstream() {
     for (sync, enabled, sync_status) in [(false, true, 403), (true, false, 401)] {
-        let fixture = Team::start(protocol);
+        let fixture = Team::start();
         let shared = fixture.share();
         let emp = &fixture.devices[1];
         let client_alias = format!("manager/{SHARED_MODEL}");
@@ -732,7 +688,7 @@ fn budget_and_revocation_block_shared_requests_before_the_upstream(protocol: Pro
         let rejected =
             fixture.devices[1].responses(&json!({"model":shared,"input":"revoked route"}));
         eprintln!(
-            "Team {protocol:?} sync={sync} enabled={enabled}: HTTP {} error {}",
+            "Team sync={sync} enabled={enabled}: HTTP {} error {}",
             rejected.status,
             rejected.json()["error"]["code"]
         );
@@ -748,13 +704,12 @@ fn budget_and_revocation_block_shared_requests_before_the_upstream(protocol: Pro
         );
         assert_ne!(etag, before.1);
         let config = report(emp, "/api/config");
-        assert_eq!(
-            config["catalog_models"]
+        assert!(
+            !config["catalog_models"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|model| model["id"] == shared),
-            protocol == Protocol::Api2,
+                .any(|model| model["id"] == shared)
         );
         let saved = emp.post("/api/config", &config);
         assert_eq!(saved.status, 200, "{}", saved.text());
@@ -774,8 +729,8 @@ fn budget_and_revocation_block_shared_requests_before_the_upstream(protocol: Pro
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_hot_update_switches_workers_and_delivers_each_usage_event_once() {
-    let fixture = Team::start(Protocol::Api2);
+fn m03_hot_update_switches_workers_and_delivers_each_usage_event_once() {
+    let fixture = Team::start();
     let shared = fixture.share();
     let emp = &fixture.devices[1];
     let next = BuiltModule::next("team");
@@ -834,21 +789,15 @@ fn m03_api2_hot_update_switches_workers_and_delivers_each_usage_event_once() {
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_disable_and_reenable_reaps_worker_and_resumes_outbox() {
-    disable_and_reenable_while_report_in_flight(Protocol::Api2);
+fn m03_disable_and_reenable_reaps_worker_and_resumes_outbox() {
+    disable_and_reenable_while_report_in_flight();
 }
 
-#[test]
-#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api3_disable_and_reenable_reaps_worker_and_resumes_outbox() {
-    disable_and_reenable_while_report_in_flight(Protocol::Api3);
-}
-
-fn disable_and_reenable_while_report_in_flight(protocol: Protocol) {
+fn disable_and_reenable_while_report_in_flight() {
     use crate::support::{Response, http::send_request, io_timeout};
     use emp_test_support::Deadline;
 
-    let fixture = Team::start(protocol);
+    let fixture = Team::start();
     let shared = fixture.share();
     let emp = &fixture.devices[1];
     let old_pid = emp.active(&fixture.current);
@@ -958,20 +907,14 @@ fn disable_and_reenable_while_report_in_flight(protocol: Protocol) {
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_sync_files_survive_restart_and_failed_commit() {
-    sync_files_survive_restart_and_failed_commit(Protocol::Api2);
+fn m03_sync_files_survive_dual_record_start_and_failed_commit() {
+    sync_files_survive_restart_and_failed_commit();
 }
 
-#[test]
-#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api3_sync_files_survive_dual_record_start_and_failed_commit() {
-    sync_files_survive_restart_and_failed_commit(Protocol::Api3);
-}
-
-fn sync_files_survive_restart_and_failed_commit(protocol: Protocol) {
+fn sync_files_survive_restart_and_failed_commit() {
     use std::fs;
 
-    let mut fixture = Team::start(protocol);
+    let mut fixture = Team::start();
     let shared = fixture.share();
     let workspace = &fixture.workspaces[1];
     let config = report(&fixture.devices[1], "/api/config");
@@ -1007,26 +950,24 @@ fn sync_files_survive_restart_and_failed_commit(protocol: Protocol) {
     assert_eq!(read(), before);
     fixture.devices.pop().unwrap().stop();
 
-    let api2_start_log = if protocol == Protocol::Api3 {
+    let legacy_start_log = {
         let directory = workspace.root.join("state/modules");
         let path = directory.join("modules.json");
         let mut saved: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        let (artifact, starts) = BuiltModule::team_package(2).stage_with_start_log(&directory);
+        let (artifact, starts) =
+            BuiltModule::legacy_bytes("team", "0.10.14-beta", b"#!/bin/sh\nexit 1\n".to_vec())
+                .stage_with_start_log(&directory);
         saved["team"]["artifact"] = artifact;
         fs::write(path, saved.to_string()).unwrap();
-        Some(starts)
-    } else {
-        None
+        starts
     };
     let emp = fixture.release.start_emp(workspace);
-    if let Some(starts) = &api2_start_log {
-        assert_eq!(
-            fs::read_to_string(starts).unwrap(),
-            "",
-            "API2 started with both records present"
-        );
-    }
+    assert_eq!(
+        fs::read_to_string(&legacy_start_log).unwrap(),
+        "",
+        "the legacy record started with both records present"
+    );
     emp.active(&fixture.current);
     fixture.devices.push(emp);
     assert_eq!(read(), before);
@@ -1128,25 +1069,20 @@ fn sync_files_survive_restart_and_failed_commit(protocol: Protocol) {
     assert!(!stopped_auth.exists());
     assert_eq!(after["imported"][stopped]["available"], false);
     assert!(team(emp, "sync", json!({}), 200).get("removed").is_none());
+    assert!(after["imported"].get(foreign).is_some());
+    assert!(has_provider(foreign));
     assert_eq!(
-        after["imported"].get(foreign).is_some(),
-        protocol == Protocol::Api3
+        fs::read_to_string(legacy_start_log).unwrap(),
+        "",
+        "the legacy record ran during dual-record operation"
     );
-    assert_eq!(has_provider(foreign), protocol == Protocol::Api3);
-    if let Some(starts) = api2_start_log {
-        assert_eq!(
-            fs::read_to_string(starts).unwrap(),
-            "",
-            "API2 ran during dual-record operation"
-        );
-    }
     fixture.stop();
 }
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_follow_images_checks_fast_for_a_retained_subscription() {
-    let mut fixture = Team::start(Protocol::Api2);
+fn m03_follow_images_checks_fast_for_a_retained_subscription() {
+    let mut fixture = Team::start();
     fixture.share();
     fixture.token.push_str("-local");
     import_personal_login(&fixture, &fixture.token);
@@ -1181,8 +1117,8 @@ fn m03_api2_follow_images_checks_fast_for_a_retained_subscription() {
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_follow_images_checks_fast_for_an_unsynced_native_usage_grant() {
-    let fixture = Team::start(Protocol::Api2);
+fn m03_follow_images_checks_fast_for_an_unsynced_native_usage_grant() {
+    let fixture = Team::start();
     let published = team(&fixture.devices[0], "publish", json!({}), 200);
     let review = json!({"id":published["id"],"version":published["version"],"shared":true});
     team(&fixture.devices[0], "review_service", review, 200);
@@ -1215,14 +1151,8 @@ fn m03_api2_follow_images_checks_fast_for_an_unsynced_native_usage_grant() {
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_projects_the_credential_used_by_responses_and_images() {
-    projects_the_credential_used_by_responses_and_images(Protocol::Api2);
-}
-
-#[test]
-#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api3_projects_the_credential_used_by_responses_and_images() {
-    projects_the_credential_used_by_responses_and_images(Protocol::Api3);
+fn m03_projects_the_credential_used_by_responses_and_images() {
+    projects_the_credential_used_by_responses_and_images();
 }
 
 fn request_images(emp: &ModuleEmp, turn: &str, tier: &str) -> crate::support::Response {
@@ -1243,13 +1173,13 @@ fn request_images(emp: &ModuleEmp, turn: &str, tier: &str) -> crate::support::Re
     )
 }
 
-fn projects_the_credential_used_by_responses_and_images(protocol: Protocol) {
+fn projects_the_credential_used_by_responses_and_images() {
     use crate::support::{WebSocket, WebSocketUpstream, write_file};
     use emp_test_support::{Deadline, test_timeout};
     use serde_json::Value;
     use std::fs;
 
-    let mut fixture = Team::start(protocol);
+    let mut fixture = Team::start();
     let shared = fixture.share();
     fixture.devices.pop().unwrap().stop();
     let workspace = &fixture.workspaces[1];
@@ -1389,29 +1319,13 @@ fn projects_the_credential_used_by_responses_and_images(protocol: Protocol) {
     };
 
     bind_turn("m03-explicit-image");
-    match protocol {
-        Protocol::Api2 => {
-            let reply = images("m03-explicit-image", "default");
-            assert_eq!(reply.status, 409, "{}", reply.text());
-            assert!(
-                reply
-                    .text()
-                    .contains("The configured image account is disabled, removed or unavailable"),
-                "{}",
-                reply.text()
-            );
-            fixture.subscription.assert_idle();
-        }
-        Protocol::Api3 => {
-            denied(
-                images("m03-explicit-image", "fast"),
-                403,
-                "workspace_fast_forbidden",
-            );
-            fixture.subscription.assert_idle();
-            assert_image("m03-explicit-image", "default");
-        }
-    }
+    denied(
+        images("m03-explicit-image", "fast"),
+        403,
+        "workspace_fast_forbidden",
+    );
+    fixture.subscription.assert_idle();
+    assert_image("m03-explicit-image", "default");
 
     let mut config = report(emp, "/api/config");
     config["image_routing"] = json!({"mode":"follow"});
@@ -1430,24 +1344,18 @@ fn projects_the_credential_used_by_responses_and_images(protocol: Protocol) {
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_rejects_both_catalog_collision_types_and_keeps_aero_sources() {
-    rejects_both_catalog_collision_types_and_keeps_aero_sources(Protocol::Api2);
+fn m03_rejects_both_catalog_collision_types_and_keeps_aero_sources() {
+    rejects_both_catalog_collision_types_and_keeps_aero_sources();
 }
 
-#[test]
-#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api3_rejects_both_catalog_collision_types_and_keeps_aero_sources() {
-    rejects_both_catalog_collision_types_and_keeps_aero_sources(Protocol::Api3);
-}
-
-fn rejects_both_catalog_collision_types_and_keeps_aero_sources(protocol: Protocol) {
+fn rejects_both_catalog_collision_types_and_keeps_aero_sources() {
     use serde_json::Value;
     use std::fs;
 
     const FAMILY: &str = "aero/m03-workflow-id";
     const CONTRIBUTION: &str = "fixture/addition";
 
-    let mut fixture = Team::start(protocol);
+    let mut fixture = Team::start();
     let shared = fixture.share();
     fixture.devices.pop().unwrap().stop();
     let workspace = &fixture.workspaces[1];
@@ -1535,12 +1443,12 @@ fn rejects_both_catalog_collision_types_and_keeps_aero_sources(protocol: Protoco
     assert_ne!(etag, baseline.3);
 
     let alias = format!("manager/{SHARED_MODEL}");
-    for collision in [FAMILY, alias.as_str()] {
+    for collision in ["aero/m03-workflow", shared.as_str(), alias.as_str()] {
         write_delta(vec![addition(CONTRIBUTION), addition(collision)]);
         assert_eq!(
             views(),
             baseline,
-            "catalog accepted one or more entries from a conflicting projection"
+            "catalog accepted a projection conflicting with {collision}"
         );
     }
     let completed = fixture.call(1, &shared, "resp_m03_finish", &fixture.subscription);
@@ -1585,117 +1493,20 @@ fn rejects_both_catalog_collision_types_and_keeps_aero_sources(protocol: Protoco
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_team_handoff_waits_for_the_old_background_ack() {
-    use crate::support::modules::{HeldResponse, ModuleRelease};
-    use std::fs;
-
-    let mut fixture = Team::start(Protocol::Api2);
-    let shared = fixture.share();
-    let next = BuiltModule::team_package(3);
-    let release = ModuleRelease::start(std::slice::from_ref(&next));
-    let background = release.hold_release_list();
-    fixture.devices.pop().unwrap().stop();
-    fixture
-        .devices
-        .push(release.start_emp(&fixture.workspaces[1]));
-    let _background = HeldResponse::await_migration(background);
-    let emp = &fixture.devices[1];
-    let core = emp.pid();
-    let pid = emp.active(&fixture.current);
-    let root = &fixture.workspaces[1].root;
-    let account = report(emp, "/api/config")["accounts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["prefix"] == shared.split('/').next().unwrap())
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let paths = [
-        root.join("state/team-profile.json"),
-        root.join("state/team-device-id"),
-        root.join("accounts").join(&account).join("auth.json.enc"),
-        root.join("accounts").join(&account).join("config.toml"),
-        fixture.workspaces[1].config_path.clone(),
-    ];
-    let bytes = || paths.each_ref().map(|path| fs::read(path).unwrap());
-    let original = bytes();
-    let installs = root.join("state/modules/modules.json");
-    let before = fs::read(&installs).unwrap();
-    let (mut stream, upstream) = fixture.stream(&shared, "resp_old_team_writer");
-    let receipt = fixture.relay.hold_next_report_reply();
-    upstream.finish();
-    next_event(&mut stream, "response.completed");
-    stream.stop_at_chunk_boundary().unwrap();
-    let report = fixture.relay.next_report();
-    assert_eq!(report.events.len(), 1);
-    let id = &report.events[0]["id"];
-    std::thread::scope(|scope| {
-        let update =
-            scope.spawn(|| emp.post("/api/modules", &json!({"id":"team","action":"update"})));
-        poll("old Team writer closes its admission", |_| {
-            (emp.status("team")["draining"] == true).then_some(())
-        });
-        denied(
-            emp.post("/api/modules", &json!({"id":"team","action":"update"})),
-            409,
-            "module_busy",
-        );
-        assert_eq!(fs::read(&installs).unwrap(), before);
-        assert_eq!(bytes(), original);
-        assert_eq!(fixture.outbox(1)[0].1["id"], *id);
-        fixture.relay.assert_single_delivery(id);
-        receipt.send(()).unwrap();
-        let reply = update.join().unwrap();
-        assert_eq!(reply.status, 200, "{}", reply.text());
-    });
-    assert_eq!(emp.pid(), core);
-    assert_ne!(emp.active(&next), pid);
-    emp.assert_gone(pid);
-    assert!(fixture.outbox(1).is_empty());
-    assert_eq!(bytes(), original);
-    fixture.relay.assert_single_delivery(id);
-    fixture.call(1, &shared, "resp_new_team_writer", &fixture.subscription);
-    let reported = fixture.relay.next_report();
-    assert_ne!(reported.events[0]["id"], *id);
-    fixture
-        .relay
-        .assert_single_delivery(&reported.events[0]["id"]);
-    fixture.stop();
+fn m03_guardian_reports_revoked_aggregate_source_as_permission_denied() {
+    guardian_reports_revoked_aggregate_source_as_permission_denied();
 }
 
-#[test]
-#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_guardian_reports_revoked_aggregate_source_as_permission_denied() {
-    guardian_reports_revoked_aggregate_source_as_permission_denied(Protocol::Api2);
-}
-
-#[test]
-#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api3_guardian_reports_revoked_aggregate_source_as_permission_denied() {
-    guardian_reports_revoked_aggregate_source_as_permission_denied(Protocol::Api3);
-}
-
-fn guardian_reports_revoked_aggregate_source_as_permission_denied(protocol: Protocol) {
-    let mut fixture = Team::start(protocol);
+fn guardian_reports_revoked_aggregate_source_as_permission_denied() {
+    let mut fixture = Team::start();
     let shared = fixture.share();
     fixture.devices.pop().unwrap().stop();
     let workspace = &fixture.workspaces[1];
     let directory = workspace.root.join("state/modules");
     let installs = directory.join("modules.json");
     let mut modules: Value = serde_json::from_slice(&std::fs::read(&installs).unwrap()).unwrap();
-    let aggregate = match protocol {
-        Protocol::Api2 => BuiltModule::current("aggregate"),
-        Protocol::Api3 => BuiltModule::aggregate_api3(),
-    };
-    let artifact = aggregate.stage(&directory);
-    modules["aggregate"] = match protocol {
-        Protocol::Api2 => json!({"enabled":true,"versions":{},"artifact":artifact}),
-        Protocol::Api3 => {
-            json!({"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}})
-        }
-    };
+    let aggregate = BuiltModule::current("aggregate");
+    modules["aggregate"] = aggregate.record(&aggregate.stage(&directory));
     crate::support::write_file(&installs, &modules.to_string());
     let mut config: Value =
         serde_json::from_slice(&std::fs::read(&workspace.config_path).unwrap()).unwrap();
@@ -1756,18 +1567,12 @@ fn guardian_reports_revoked_aggregate_source_as_permission_denied(protocol: Prot
 
 #[test]
 #[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api2_guardian_preserves_personal_and_team_access_when_workspace_is_offline() {
-    guardian_preserves_personal_and_team_access_when_workspace_is_offline(Protocol::Api2);
+fn m03_guardian_preserves_personal_and_team_access_when_workspace_is_offline() {
+    guardian_preserves_personal_and_team_access_when_workspace_is_offline();
 }
 
-#[test]
-#[ignore = "needs packaged Team modules; run cargo xtask module-e2e"]
-fn m03_api3_guardian_preserves_personal_and_team_access_when_workspace_is_offline() {
-    guardian_preserves_personal_and_team_access_when_workspace_is_offline(Protocol::Api3);
-}
-
-fn guardian_preserves_personal_and_team_access_when_workspace_is_offline(protocol: Protocol) {
-    let mut fixture = Team::start(protocol);
+fn guardian_preserves_personal_and_team_access_when_workspace_is_offline() {
+    let mut fixture = Team::start();
     let shared = fixture.share();
     let emp = &fixture.devices[1];
     let guardian = |model: &str, parent: &str| {

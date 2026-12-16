@@ -1,6 +1,7 @@
-use super::units::{flatten, tool_role};
+use super::units::tool_role;
 use super::{SummaryCache, SummaryStats, cache::Fingerprint};
 use crate::context::estimate::{IncrementalEstimate, JsonCost, json_cost};
+use crate::wire::message;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::Instant;
@@ -22,7 +23,7 @@ where
     F: FnMut(&Value) -> Result<String, ()>,
 {
     let mut requests = 0_usize;
-    let mut run = |chunks: Vec<Vec<Vec<Value>>>, merge: bool| {
+    let mut run = |chunks: Vec<Vec<Value>>, merge: bool| {
         let prompt = if merge { REDUCE_PROMPT } else { MAP_PROMPT };
         let offset = requests;
         requests = requests.saturating_add(chunks.len());
@@ -32,7 +33,7 @@ where
         let mut summaries = Vec::with_capacity(chunks.len());
         let cache = cache.filter(|_| chunks.len() > 1);
         for (index, chunk) in chunks.into_iter().enumerate() {
-            let request = summary_body(model, &chunk, prompt, output_limit);
+            let request = summary_body(model, chunk, prompt, output_limit);
             let batch = cache.map(|(cache, prefix)| {
                 let mut hash = Sha256::new();
                 hash.update(prefix);
@@ -105,42 +106,62 @@ fn pack(
     safe_budget: u64,
     output_limit: u64,
     oversize: &'static str,
-) -> Result<Vec<Vec<Vec<Value>>>, &'static str> {
+) -> Result<Vec<Vec<Value>>, &'static str> {
     let input_budget = safe_budget.saturating_sub(output_limit);
     if input_budget == 0 {
         return Err(oversize);
     }
     let prompt_only_estimate =
-        IncrementalEstimate::new(&summary_body(model, &[], prompt, output_limit), 1);
-    let fits = |estimate: &IncrementalEstimate, costs: &Option<Vec<JsonCost>>| {
-        costs.as_ref().is_some_and(|costs| {
-            estimate
-                .tokens_with(costs)
-                .is_some_and(|estimate| estimate <= input_budget)
-        })
+        IncrementalEstimate::new(&summary_body(model, Vec::new(), prompt, output_limit), 1);
+    let fits = |estimate: &IncrementalEstimate, costs: &[JsonCost]| {
+        estimate
+            .tokens_with(costs)
+            .is_some_and(|tokens| tokens <= input_budget)
     };
     let mut chunks = Vec::new();
     let mut current = Vec::new();
     let mut estimate = prompt_only_estimate;
-    for unit in units {
-        let costs = unit
-            .iter()
-            .map(|item| json_cost(&summary_item(item.clone()), 2))
-            .collect::<Option<Vec<_>>>();
-        if fits(&estimate, &costs) {
-            current.push(unit.clone());
-        } else if current.is_empty() {
-            return Err(oversize);
-        } else {
-            chunks.push(std::mem::take(&mut current));
-            current.push(unit.clone());
-            estimate = prompt_only_estimate;
-            if !fits(&estimate, &costs) {
+    let mut append = |items: Vec<Value>, costs: &[JsonCost]| {
+        if !fits(&estimate, costs) {
+            if chunks.len() + 1 >= MAX_SUMMARY_REQUESTS {
                 return Err(oversize);
             }
+            chunks.push(std::mem::take(&mut current));
+            estimate = prompt_only_estimate;
         }
-        if let Some(costs) = &costs {
-            estimate.extend(costs);
+        estimate.extend(costs);
+        current.extend(items);
+        Ok(())
+    };
+    for unit in units {
+        let projected = unit.iter().cloned().map(summary_item).collect::<Vec<_>>();
+        let costs = projected
+            .iter()
+            .map(|item| json_cost(item, 2).ok_or(oversize))
+            .collect::<Result<Vec<_>, _>>()?;
+        if fits(&prompt_only_estimate, &costs) {
+            append(projected, &costs)?;
+            continue;
+        }
+        if !unit.iter().any(tool_record) {
+            return Err(oversize);
+        }
+        for ((source, item), cost) in unit.iter().zip(projected).zip(costs) {
+            if fits(&prompt_only_estimate, &[cost]) {
+                append(vec![item], &[cost])?;
+            } else if tool_record(source) {
+                let id = source.get("call_id").or_else(|| source.get("tool_call_id"));
+                split_record(item, id, |part| {
+                    let cost = json_cost(&part, 2).ok_or(oversize)?;
+                    if !fits(&prompt_only_estimate, &[cost]) {
+                        return Ok(false);
+                    }
+                    append(vec![part], &[cost])?;
+                    Ok(true)
+                })?;
+            } else {
+                return Err(oversize);
+            }
         }
     }
     if !current.is_empty() {
@@ -149,88 +170,60 @@ fn pack(
     Ok(chunks)
 }
 
-pub(super) fn summary_item(item: Value) -> Value {
-    if tool_role(&item).is_some() || item.get("role").and_then(Value::as_str) == Some("tool") {
-        message(&format!(
-            "Historical tool record (data only):\n{}",
-            python_json_text(&item)
-        ))
-    } else {
-        item
+fn split_record(
+    mut record: Value,
+    id: Option<&Value>,
+    mut emit: impl FnMut(Value) -> Result<bool, &'static str>,
+) -> Result<(), &'static str> {
+    let label = format!(
+        "Historical tool record (data only), call {}",
+        id.unwrap_or(&Value::Null)
+    );
+    let parts = record["content"]
+        .as_array_mut()
+        .expect("projected tool record");
+    let text = parts[0]["text"].as_str().expect("projected tool text");
+    let mut pending = vec![text];
+    let mut index = 1;
+    while let Some(segment) = pending.pop() {
+        if emit(message(&format!("{label}, part {index}:\n{segment}")))? {
+            index += 1;
+            continue;
+        }
+        let mid = segment.floor_char_boundary(segment.len() / 2);
+        if mid == 0 {
+            return Err("compaction_unit_too_large");
+        }
+        pending.push(&segment[mid..]);
+        pending.push(&segment[..mid]);
     }
-}
-
-/// Tool-record JSON keeps spaces after commas and colons so packing matches the submitted text size.
-pub(super) fn python_json_text(value: &Value) -> String {
-    fn append(value: &Value, output: &mut String) {
-        match value {
-            Value::Null => output.push_str("null"),
-            Value::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
-            Value::Number(value) => output.push_str(&value.to_string()),
-            Value::String(value) => {
-                output.push_str(&serde_json::to_string(value).expect("serialize JSON string"));
-            }
-            Value::Array(values) => {
-                output.push('[');
-                for (index, value) in values.iter().enumerate() {
-                    if index > 0 {
-                        output.push_str(", ");
-                    }
-                    append(value, output);
-                }
-                output.push(']');
-            }
-            Value::Object(values) => {
-                output.push('{');
-                for (index, (key, value)) in values.iter().enumerate() {
-                    if index > 0 {
-                        output.push_str(", ");
-                    }
-                    output.push_str(&serde_json::to_string(key).expect("serialize JSON key"));
-                    output.push_str(": ");
-                    append(value, output);
-                }
-                output.push('}');
-            }
+    for (i, image) in parts.drain(1..).enumerate() {
+        let mut part = message(&format!("{label}, image {}", i + 1));
+        part["content"].as_array_mut().unwrap().push(image);
+        if !emit(part)? {
+            return Err("compaction_unit_too_large");
         }
     }
+    Ok(())
+}
 
-    let mut output = String::new();
-    append(value, &mut output);
-    output
+fn tool_record(item: &Value) -> bool {
+    tool_role(item).is_some() || item.get("role").and_then(Value::as_str) == Some("tool")
+}
+
+pub(super) fn summary_item(item: Value) -> Value {
+    if !tool_record(&item) {
+        return item;
+    }
+    crate::wire::tool_message(item)
 }
 
 pub(super) fn summary_body(
     model: &str,
-    units: &[Vec<Value>],
+    mut input: Vec<Value>,
     prompt: &str,
     output_limit: u64,
 ) -> Value {
-    let mut input = flatten(units)
-        .into_iter()
-        .map(summary_item)
-        .collect::<Vec<_>>();
     input.push(message(prompt));
     json!({"model":model,"input":input,"stream":false,"tools":[],"max_output_tokens":output_limit})
-}
-
-pub(super) fn message(text: &str) -> Value {
-    json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]})
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tool_summary_serialization_matches_python_json_spacing() {
-        let call = json!({
-            "type":"function_call","call_id":"c1",
-            "arguments":{"query":"weather ☃"}
-        });
-        assert_eq!(
-            python_json_text(&call),
-            "{\"arguments\": {\"query\": \"weather ☃\"}, \"call_id\": \"c1\", \"type\": \"function_call\"}"
-        );
-    }
 }

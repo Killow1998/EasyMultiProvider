@@ -1,7 +1,4 @@
-use super::{
-    legacy_v2::V2Handle,
-    planner::{self, Planner},
-};
+use super::planner::{self, Planner};
 use crate::app::ServerState;
 use crate::http::request::Request;
 use crate::server::http::error::{EntryError, HttpReply, JsonReply};
@@ -141,7 +138,7 @@ pub(crate) fn execute(
         };
         (input, provider)
     };
-    let reply = planner.call(PLAN, input, V2Handle::plan_decision);
+    let reply = planner.call::<Result<emp_modules::decision_plan::Plan, PlanError>, _>(PLAN, input);
     drop(planner);
     let plan = match reply {
         Ok(Ok(plan)) => plan,
@@ -308,7 +305,7 @@ fn service_snapshot<'a>(
     config: &'a Value,
     id: &str,
 ) -> (Service, Option<&'a Value>) {
-    if super::legacy_policy(state).shared_subscription(id) {
+    if super::module_policy(state).shared_subscription(id) {
         return (
             Service {
                 id: id.into(),
@@ -389,7 +386,7 @@ fn discover(state: &ServerState, body: &Value, planner: Planner) -> Result<Value
         .as_str()
         .filter(|id| !id.is_empty())
         .ok_or_else(|| DiscoveryError::Invalid("provider is required".into()))?;
-    if super::legacy_policy(state).shared_subscription(id) {
+    if super::module_policy(state).shared_subscription(id) {
         return Err(DiscoveryError::Invalid(
             "choose a personal HTTP API service".into(),
         ));
@@ -435,7 +432,7 @@ fn discover(state: &ServerState, body: &Value, planner: Planner) -> Result<Value
         protocol,
     };
     let plan = planner
-        .call(DISCOVERY_PLAN, input, V2Handle::discover_decision)
+        .call::<DiscoveryPlan, _>(DISCOVERY_PLAN, input)
         .map_err(|_| DiscoveryError::Unavailable)?;
     let transport = &state.backend.transport;
     let models = transport

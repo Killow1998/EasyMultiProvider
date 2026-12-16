@@ -285,7 +285,8 @@ test.describe('Decision panel navigation and ESM status entries', () => {
     await emp.login(page);
     const {modules} = await emp.json('/api/modules');
     const row = modules.find(row => row.id === 'decision');
-    expect(row.ui).toMatchObject({model_editor:true, factory:null, toolbar:{slot:'model-routes', id:'decision_open'}});
+    expect(row.ui).toMatchObject({model_editor:true, toolbar:{slot:'model-routes', id:'decision_open'}});
+    expect(row.ui).not.toHaveProperty('factory');
     await openPanel(page);
     await draft(page).fill('unsaved navigation draft');
     await page.evaluate(() => window.panelFixture.navigate());

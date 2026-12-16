@@ -1,5 +1,5 @@
 use crate::app::ServerState;
-use crate::modules::{AccessContext, AccessOperation, CallHooks, legacy_policy};
+use crate::modules::{AccessContext, AccessOperation, CallHooks, module_policy};
 use crate::services::catalog::response_catalog_etag;
 use crate::services::disconnect::DisconnectMonitor;
 use crate::services::disconnect::{DisconnectRace, UpstreamCancel};
@@ -229,7 +229,7 @@ async fn authorized_http<T>(
     usage: &mut RequestGuard<'_>,
     execute: impl AsyncFnOnce(&NativeRouter<'_>, &HeaderResolver<'_>) -> T,
 ) -> DisconnectRace<T> {
-    let team = legacy_policy(state);
+    let team = module_policy(state);
     let cancel = monitor
         .as_deref()
         .and_then(UpstreamCancel::callback)

@@ -102,6 +102,8 @@ pub(super) fn v3_release(workspace: &Workspace, id: &str, mode: &str, version: &
     store(workspace, id, &script, version)
 }
 
+/// Records an artifact installed by a Core that predates the current module host. The
+/// current Core must never start it, so each start is logged for the tests to reject.
 pub(super) fn v2(workspace: &Workspace, id: &str, stopped_first: bool) -> Value {
     v2_release(workspace, id, stopped_first, "2.0.0")
 }
@@ -112,56 +114,9 @@ pub(super) fn v2_release(
     stopped_first: bool,
     version: &str,
 ) -> Value {
-    let child = shell_argument(&workspace.root.join("failed-v3.pid"));
     let mark = shell_argument(&workspace.root.join(format!("v2-{id}.starts")));
-    let guard = if stopped_first {
-        format!("read -r old < {child}\nif kill -0 \"$old\" 2>/dev/null; then exit 1; fi\n")
-    } else {
-        String::new()
-    };
-    let hello = json!({"module":id,"version":env!("CARGO_PKG_VERSION"),"module_version":version,
-        "protocol":1,"host_api":2});
-    let panel = json!({"value":"export const protocol = 2;"});
-    let decision = json!({"value":{"Ok":{"provider":"responses","protocol":"systemone",
-        "model":{"default":"m01-decision-model"},"headers":[]}}});
-    let second = json!({"value":{"Ok":{"provider":"second","protocol":"openrouter",
-        "model":{"default":"decision-model"},"headers":["images"]}}});
-    let first = json!({"value":{"Ok":{"provider":"first","protocol":"openrouter",
-        "model":{"default":"decision-model"},"headers":[]}}});
-    let discovery = json!({"value":{"check_key":true,"filter_decisions":true}});
-    let unchosen = json!({"value":{"Err":"provider_required"}});
-    let disabled = json!({"value":{"Err":"provider_disabled"}});
-    let workspace_provider = json!({"value":{"Err":"workspace_provider"}});
-    if id == "gateway" {
-        let binary = shell_argument(&std::env::current_exe().unwrap());
-        let script = format!(
-            r#"#!/bin/sh
-{guard}printf '%s\n' "$$" >> {mark}
-printf '%s\n' '{hello}'
-{MODE}=api2-gateway exec {binary} --exact {MODULE_TEST} --nocapture 3>&1 1>&2
-"#
-        );
-        return store(workspace, id, &script, version);
-    }
     let script = format!(
-        r#"#!/bin/sh
-{guard}printf '%s\n' "$$" >> {mark}
-printf '%s\n' '{hello}'
-while IFS= read -r line; do
-    case "$line" in
-        *'"command":"read_panel"'*) printf '%s\n' '{panel}' ;;
-        *'"command":"decision"'*'"default_service":null,"override_service":null'*) printf '%s\n' '{unchosen}' ;;
-        *'"command":"decision"'*'"default_service":{{"id":"exit"'*) exit 0 ;;
-        *'"command":"decision"'*'"operation":"discover"'*) printf '%s\n' '{discovery}' ;;
-        *'"command":"decision"'*'"override_service":{{"id":"disabled-service","access":"disabled"}}'*) printf '%s\n' '{disabled}' ;;
-        *'"command":"decision"'*'"override_service":{{"id":"team-'*'"access":"workspace"}}'*) printf '%s\n' '{workspace_provider}' ;;
-        *'"command":"decision"'*'"override_service":{{"id":"first"'*) printf '%s\n' '{first}' ;;
-        *'"command":"decision"'*'"default_service":{{"id":"second"'*) printf '%s\n' '{second}' ;;
-        *'"command":"decision"'*'"operation":"plan"'*) printf '%s\n' '{decision}' ;;
-        *) printf '%s\n' '{{"value":null,"error":"invalid_module_command"}}' ;;
-    esac
-done
-"#
+        "#!/bin/sh\n# legacy {id} {version} stopped_first={stopped_first}\nprintf '%s\\n' \"$$\" >> {mark}\nexit 1\n"
     );
     store(workspace, id, &script, version)
 }
@@ -180,29 +135,6 @@ fn child_process() {
         return;
     };
     let mut output = OpenOptions::new().write(true).open("/dev/fd/3").unwrap();
-    if mode == "api2-gateway" {
-        for line in io::stdin().lock().lines() {
-            let command: Value = serde_json::from_str(&line.unwrap()).unwrap();
-            let reply = match command["command"].as_str() {
-                Some("read_panel") => json!({"value":"export const protocol = 2;"}),
-                Some("gateway") if command["request"]["operation"] == "identify" => {
-                    let request = &command["request"];
-                    let digest = request["digest"].as_str().unwrap();
-                    let caller = request["candidates"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .find(|candidate| candidate["digest"] == digest)
-                        .map(|candidate| json!({"id":candidate["id"],"name":candidate["name"]}));
-                    json!({"value":caller})
-                }
-                _ => json!({"value":null,"error":"invalid_module_command"}),
-            };
-            writeln!(output, "{reply}").unwrap();
-            output.flush().unwrap();
-        }
-        return;
-    }
     let id = std::env::var(ID).unwrap();
     let mut input = BufReader::new(io::stdin());
     let request = read_control(&mut input).unwrap();
@@ -320,7 +252,7 @@ fn child_process() {
             write_control(&mut output, &activation["id"], Value::Null);
         }
         let mut ready = ready.unwrap();
-        if aggregate || decision || matches!(mode.as_str(), "gateway-gated-http" | "gateway-gated-ws") {
+        if aggregate || decision || matches!(mode.as_str(), "gateway-gated-http" | "gateway-gated-ws" | "gateway-plans") {
             serve_plans(&mut input, &mut output, &mode, &mut ready).await;
             return;
         }
@@ -431,7 +363,8 @@ async fn serve_plans(
                     Identify { digest, candidates } => {
                         if digest != "gateway-probe" {
                             identify_count += 1;
-                            hold = identify_count == if mode == "gateway-gated-ws" { 2 } else { 1 };
+                            hold = mode.starts_with("gateway-gated")
+                                && identify_count == if mode == "gateway-gated-ws" { 2 } else { 1 };
                         }
                         let caller = candidates
                             .into_iter()

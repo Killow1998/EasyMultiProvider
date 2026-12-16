@@ -72,10 +72,9 @@ impl ServerState {
 }
 
 pub(crate) struct BackendState {
-    pub(crate) history_summaries: emp_context::context::SummaryCache,
+    pub(crate) history_summaries: crate::services::history::Checkpoints,
     pub(crate) modules: Arc<crate::services::modules::Modules>,
     pub(crate) team: crate::modules::TeamStateHandle,
-    pub(crate) aero_callers: crate::modules::Callers,
     pub(crate) gateway_key: String,
     pub(crate) claude_turns: crate::services::claude_cli::tui::TurnPool,
     pub(crate) configuration: ConfigurationState,
@@ -209,7 +208,7 @@ impl BackendState {
             updating,
             &config,
             gateway_clients,
-            Some(crate::services::modules::V3Host::new(
+            crate::services::modules::V3Host::new(
                 runtime.handle().clone(),
                 local_addr.port(),
                 callback_addr
@@ -218,15 +217,14 @@ impl BackendState {
                     .expect("bound callback port"),
                 gateway_key.len(),
                 diagnostics.clone(),
-            )),
+            ),
         )?;
         config["host"] = Value::String(local_addr.ip().to_string());
         config["port"] = Value::from(local_addr.port());
         let management_events = Arc::clone(&modules.registry.management_events);
         let backend = Self {
-            history_summaries: Default::default(),
+            history_summaries: crate::services::history::Checkpoints::new(&state_root),
             modules: Arc::new(modules),
-            aero_callers: Default::default(),
             team: crate::modules::TeamStateHandle::open(
                 state_root.join("team-profile.json"),
                 &vault,

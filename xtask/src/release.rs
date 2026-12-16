@@ -6,7 +6,6 @@ use emp_modules::{
     handshake::{
         AERO_LEGACY_PAIRS_MINOR, Capabilities, check_required_capabilities, required_capabilities,
     },
-    legacy_v2::HOST_API,
     manifest::{ApiRequirement, HOST_API_V3, HostApi, ModuleManifest},
 };
 use emp_updater::release::{MODULE_COMPAT, api3_asset, api3_channel};
@@ -45,13 +44,9 @@ const PUBLIC_ARTIFACTS: [&str; 9] = [
     "EMP.exe",
 ];
 
-const CORE_HOST_APIS: [HostApi; 2] = [
-    HostApi {
-        major: HOST_API as u16,
-        minor: 0,
-    },
-    HOST_API_V3,
-];
+/// Core hosts API3 only; Cores from the dual-protocol release see that API2
+/// is gone and leave API2-only modules for this Core to migrate.
+const CORE_HOST_APIS: [HostApi; 1] = [HOST_API_V3];
 const PLATFORMS: [(&str, &str); 5] = [
     ("windows", "x86_64"),
     ("linux", "x86_64"),
@@ -60,10 +55,26 @@ const PLATFORMS: [(&str, &str); 5] = [
     ("macos", "aarch64"),
 ];
 
+pub(crate) fn server_asset(os: &str, arch: &str) -> String {
+    let suffix = if os == "windows" { ".exe" } else { "" };
+    let arch = if arch == "aarch64" { "arm64" } else { arch };
+    format!("empt-server-{os}-{arch}{suffix}")
+}
+
+pub(crate) fn server_version(root: &Path) -> Result<String> {
+    let path = root.join("crates/empt-server/Cargo.toml");
+    let manifest =
+        fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    crate::check::modules::version(&manifest, "version")
+        .filter(|v| emp_updater::release::module_version(v).is_some())
+        .map(str::to_owned)
+        .ok_or_else(|| "invalid empt-server version".into())
+}
+
 fn module_artifacts() -> impl Iterator<Item = String> {
-    PLATFORMS
-        .into_iter()
-        .flat_map(|(os, arch)| Module::STANDARD.map(|module| module.asset_for(os, arch)))
+    PLATFORMS.into_iter().flat_map(|(os, arch)| {
+        crate::api2::STANDARD.map(|module| crate::api2::asset_for(module, os, arch))
+    })
 }
 
 const API2_FREEZE: &str = "packaging/api2-freeze.json";
@@ -113,13 +124,6 @@ pub(crate) struct FrozenAero {
     name: &'static str,
     pub(crate) sha256: &'static str,
 }
-
-pub(crate) const AERO_API2: FrozenAero = FrozenAero {
-    version: "0.10.0-beta",
-    api: 2,
-    name: "EMP-mod-aero-linux-x86_64",
-    sha256: "2f77d98947a1378ae2ce132d3b822a4aa029a344c8e10645e30407b8aa3a7190",
-};
 
 pub(crate) const AERO_API3_BASELINE: FrozenAero = FrozenAero {
     version: "0.10.23-beta",
@@ -245,7 +249,7 @@ struct Compatibility {
     schema: u8,
     release_tag: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    core_host_apis: Option<[HostApi; 2]>,
+    core_host_apis: Option<[HostApi; 1]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     core_required_capabilities: Option<BTreeMap<String, Capabilities>>,
     assets: Vec<ModuleAsset>,
@@ -277,7 +281,8 @@ struct ReleaseAssets {
 impl ReleaseAssets {
     fn for_tag(root: &Path, tag: &str, version: &str) -> Result<Self> {
         let core = tag == format!("v{version}");
-        let team_server = tag == format!("emp-mod-team-api2-v{}", Module::Team.version());
+        let team_server = tag.starts_with("empt-server-v")
+            && tag == format!("empt-server-v{}", server_version(root)?);
         let mut modules = BTreeMap::new();
         for module in Module::ALL {
             let prefix = api3_channel(module.id());
@@ -298,7 +303,7 @@ impl ReleaseAssets {
         }
         if modules.is_empty() && !team_server {
             return Err(format!(
-                "release tag {tag:?} does not match source version \"v{version}\" or a supported module tag"
+                "release tag {tag:?} does not match source version \"v{version}\" or a supported module or server tag"
             ));
         }
         Ok(Self {
@@ -314,7 +319,7 @@ impl ReleaseAssets {
             PLATFORMS
                 .into_iter()
                 .filter(|_| self.team_server)
-                .map(|(os, arch)| Module::Team.asset_for(os, arch)),
+                .map(|(os, arch)| server_asset(os, arch)),
         )
     }
 
@@ -743,7 +748,7 @@ mod tests {
         let root = directory.path();
         let tag = "v0.12.2";
         let mut release = complete_core_set(root);
-        let name = Module::Gateway.asset_for("linux", "x86_64");
+        let name = crate::api2::asset_for(Module::Gateway, "linux", "x86_64");
         release
             .frozen_api2
             .as_mut()
@@ -763,7 +768,7 @@ mod tests {
         let root = directory.path();
         let tag = "v0.12.2";
         let release = complete_core_set(root);
-        let name = Module::Gateway.asset_for("linux", "x86_64");
+        let name = crate::api2::asset_for(Module::Gateway, "linux", "x86_64");
         let asset = root.join(&name);
         fs::write(&asset, vec![b'x'; name.len()]).unwrap();
         fs::write(
@@ -834,9 +839,7 @@ mod tests {
         assert_eq!(manifest["release_tag"], tag);
         assert_eq!(
             manifest["core_host_apis"],
-            serde_json::json!([
-                {"major": 2, "minor": 0}, {"major": 3, "minor": 1}
-            ])
+            serde_json::json!([{"major": 3, "minor": 1}])
         );
         let assets = manifest["assets"].as_array().unwrap();
         assert_eq!(
@@ -897,14 +900,21 @@ mod tests {
 
     #[test]
     fn standalone_team_server_is_not_the_frozen_core_payload() {
-        let tag = format!("emp-mod-team-api2-v{}", Module::Team.version());
         let root = project_root();
+        let tag = format!("empt-server-v{}", server_version(&root).unwrap());
         let release = ReleaseAssets::for_tag(&root, &tag, VERSION).unwrap();
         let directory = emp_test_support::fixture_dir().unwrap();
         let assets = complete_set(directory.path(), &release);
         write_compatibility(directory.path(), &tag, &release, assets);
         validate_assets(&tag, directory.path(), &release).unwrap();
         assert_eq!(release.public_files().count(), 2 * PLATFORMS.len());
+        assert!(
+            release
+                .public_files()
+                .all(|asset| asset.starts_with("empt-server-"))
+        );
+        let old_tag = "emp-mod-team-api2-v0.10.14-beta";
+        assert!(ReleaseAssets::for_tag(&root, old_tag, VERSION).is_err());
         assert!(ReleaseAssets::for_tag(&root, &format!("{tag}.wrong"), VERSION).is_err());
     }
 

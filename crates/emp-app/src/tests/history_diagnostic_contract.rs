@@ -62,8 +62,8 @@ fn history_failures_match_across_http_compact_sse_and_websocket() {
     for (mut body, category, reason) in [
         (
             json!({"input":[{"type":"compaction", "encrypted_content":"private-checkpoint"}]}),
-            "anchor",
-            "thread_identity_missing",
+            "checkpoint",
+            "opaque_replacement_unavailable",
         ),
         (
             json!({"input":[{"type":"compaction", "encrypted_content":"emp1:private-invalid"}]}),
@@ -71,7 +71,7 @@ fn history_failures_match_across_http_compact_sse_and_websocket() {
             "portable_checkpoint_encoding_invalid",
         ),
         (
-            json!({"input":[{"type":"compaction", "encrypted_content":"private-checkpoint"}],
+            json!({"input":[{"type":"compaction", "encrypted_content":"private-checkpoint"},{"role":"user","content":"continue"}],
             "client_metadata":{"x-codex-turn-metadata":"private-invalid-json"}}),
             "anchor",
             "invalid_turn_metadata",

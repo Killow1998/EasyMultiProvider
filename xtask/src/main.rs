@@ -1,3 +1,4 @@
+mod api2;
 mod check;
 mod ci;
 mod cross_check;
@@ -27,6 +28,7 @@ commands:
   check                            check architecture, module versions, tests, docs and CI
   ci <profile>|--list              run or list CI test profiles
   package [--skip-service-smoke]   build and smoke-test this platform's native package
+  package-server [--output DIR]     build the standalone EMPT server and its checksum
   package-module ID [--host-api 3] [--output DIR]
                                    build one official module and its checksum
   module-e2e [--skip-aero | --aero-only | --package-aero DIR]
@@ -71,6 +73,7 @@ fn dispatch(args: &[String]) -> Result {
         Some("check") => check::run(rest),
         Some("ci") => ci::run(rest),
         Some("package") => package::run(rest),
+        Some("package-server") => package::run_server(rest),
         Some("package-module") => package::run_module(rest),
         Some("module-e2e") => module_e2e::run(rest),
         Some("cross-check") => cross_check::run(rest),

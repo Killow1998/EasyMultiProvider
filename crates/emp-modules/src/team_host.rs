@@ -2,6 +2,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+pub const ACTIVITY_HEADER: &str = "X-EMP-Team-Activity";
+
+#[derive(Default)]
+pub struct SessionActivity(std::sync::Mutex<Option<String>>);
+
+impl SessionActivity {
+    pub fn mark(&self, token: &str) {
+        *self.0.lock().expect("team activity") = Some(token.to_owned());
+    }
+
+    pub fn attach(
+        &self,
+        token: &str,
+        headers: &mut std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        if self.0.lock().expect("team activity").as_deref() != Some(token) {
+            return false;
+        }
+        headers.insert(ACTIVITY_HEADER.into(), "1".into());
+        true
+    }
+
+    pub fn acknowledge(&self, token: &str) {
+        self.0
+            .lock()
+            .expect("team activity")
+            .take_if(|pending| pending == token);
+    }
+}
+
 pub const NATIVE_SHARE: &str = "subscription:@native";
 pub const WRITER_PROBE: &str = "team.writer_probe";
 pub const ACTIVATE: &str = "team.activate";

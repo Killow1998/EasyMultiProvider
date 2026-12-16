@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 mod upload;
-pub(in crate::modules) use upload::{PublishSelection, export, publish, upload_details};
+pub(in crate::modules) use upload::{PublishSelection, export};
 
 pub(in crate::modules) fn subscription(auth: &Value) -> Option<SubscriptionSnapshot> {
     let headers = emp_codex::account_auth_headers(auth)?;
@@ -71,6 +71,24 @@ pub(super) fn check_share(
         }
     }
     Ok(())
+}
+
+pub(super) fn matches_snapshot(
+    state: &ServerState,
+    config: &Value,
+    account: &Value,
+    id: &str,
+    document: &Value,
+) -> bool {
+    let settings = &state.backend.configuration;
+    let Ok(path) = emp_state::account_auth_path(config, id, &settings.config_path) else {
+        return false;
+    };
+    owns_credential(account, &path)
+        && settings
+            .vault
+            .read_encrypted_json(&path)
+            .is_ok_and(|stored| stored == *document)
 }
 
 pub(in crate::modules) fn stage(

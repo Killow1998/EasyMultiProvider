@@ -84,7 +84,7 @@ fn execute_inner(
         QuotaCommand::Refresh => None,
         QuotaCommand::Reset(input) => Some(input?),
     };
-    if reset.is_some() && !crate::modules::legacy_policy(state).shared_subscription_reset(account) {
+    if reset.is_some() && !crate::modules::module_policy(state).shared_subscription_reset(account) {
         return Err(CommandError::ResetForbidden);
     }
     let (outcome, refreshed) = with_refresh_target(state, account, |replacement, authorized| {

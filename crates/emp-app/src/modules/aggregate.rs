@@ -1,5 +1,5 @@
 use super::{
-    legacy_policy,
+    module_policy,
     planner::{self, Planner},
 };
 use crate::{
@@ -115,7 +115,7 @@ pub(super) fn resolve(
         let cooling = state.backend.aggregate_availability.0.cooling();
         let native_quota = state.backend.quota.with_native_quota(Value::clone);
         let tier = body.get("service_tier").and_then(Value::as_str);
-        let modules = legacy_policy(state);
+        let modules = module_policy(state);
         let vault = &state.backend.configuration.vault;
         let mut original_denial = None;
         let mut originals = Vec::new();
@@ -202,11 +202,8 @@ pub(super) fn resolve(
                             && account["retained_identity"].as_str() == original_owner.as_deref();
                         if revoked_original_share {
                             let budget_owner = context.budget_owner(state);
-                            original_denial = original_denial.or_else(|| {
-                                modules
-                                    .check_route(&route, tier, false, &budget_owner)
-                                    .err()
-                            });
+                            original_denial = original_denial
+                                .or_else(|| modules.check_route(&route, tier, &budget_owner).err());
                         }
                         continue;
                     };
@@ -265,13 +262,10 @@ pub(super) fn resolve(
             (route, owner)
         } else {
             let (plan, owners) = planner
-                .call_until(
+                .call_until::<Result<BindingPlan, String>, _>(
                     PLAN,
                     Request { policy, candidates },
                     context.deadline,
-                    |worker, input| {
-                        worker.plan_aggregate(input, context.deadline, &state.backend.transport.runtime)
-                    },
                 )
                 .and_then(std::convert::identity)
                 .and_then(|plan| {
@@ -313,7 +307,7 @@ pub(super) fn resolve(
         let catalog = match catalog {
             Some(catalog) => catalog,
             None => {
-                let policy = legacy_policy(state);
+                let policy = module_policy(state);
                 let hooks = context.captured_hooks(state);
                 fallback = policy
                     .execution_catalog(

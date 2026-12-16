@@ -2,7 +2,7 @@ use crate::{
     Result,
     ci::run_counted_tests,
     project_root,
-    release::{AERO_API2, AERO_API3_BASELINE, FrozenAero},
+    release::{AERO_API3_BASELINE, FrozenAero},
     temporary_directory,
 };
 use serde_json::Value;
@@ -13,27 +13,26 @@ use std::process::{Command, Stdio};
 
 const MODULES: [&str; 4] = ["decision", "gateway", "aggregate", "team"];
 const USAGE: &str = "usage: cargo xtask module-e2e [--skip-aero | --aero-only | --package-aero DIR]\n\
-    [--aero-api2 PATH] [--aero-api3 PATH] [--aero-api3-baseline PATH] [--aero-test NAME_PREFIX (with --aero-only)]";
+    [--aero-api3 PATH] [--aero-api3-baseline PATH] [--aero-test NAME_PREFIX (with --aero-only)]";
 const IGNORED: [&str; 4] = ["--", "--ignored", "--test-threads=1", "--nocapture"];
 
 pub fn run(args: &[String]) -> Result {
     let (aero_only, options) = match args {
         [flag, rest @ ..] if flag == "--aero-only" => (true, rest),
         [flag, output] if flag == "--package-aero" => {
-            build_aero_pair(Path::new(output), [None, None])?;
+            build_aero(Path::new(output), None)?;
             return Ok(());
         }
         _ => (false, args),
     };
     let skip_aero = matches!(args, [flag] if flag == "--skip-aero");
-    let (mut api2, mut api3, mut baseline, mut filter) = (None, None, None, None);
+    let (mut api3, mut baseline, mut filter) = (None, None, None);
     let options = if skip_aero { &[] } else { options };
     for pair in options.chunks(2) {
         let [flag, value] = pair else {
             return Err(USAGE.into());
         };
         let slot = match flag.as_str() {
-            "--aero-api2" => &mut api2,
             "--aero-api3" => &mut api3,
             "--aero-api3-baseline" => &mut baseline,
             "--aero-test" if aero_only => &mut filter,
@@ -63,29 +62,19 @@ pub fn run(args: &[String]) -> Result {
     let next_target = candidate.path().join("target");
     let current = build_modules(&root, None)?;
     let team_packages = temporary.path().join("team");
-    for (protocol, suffix) in [(2, ""), (3, "-api3")] {
-        crate::package::write_team_package(
-            &current.join(format!(
-                "empmod-team{suffix}{}",
-                std::env::consts::EXE_SUFFIX
-            )),
-            &team_packages.join(protocol.to_string()),
-        )?;
-    }
-    let transition = temporary.path().join("transition.rs");
-    crate::package::write_transition_manifest(&transition, |module| {
-        let path = current.join(format!(
-            "empmod-{}{}",
-            module.id(),
-            std::env::consts::EXE_SUFFIX
-        ));
-        let (_, version) = crate::package::probe_api2(&path, module)?;
-        Ok((path, version))
-    })?;
+    fs::create_dir_all(&team_packages).map_err(|error| error.to_string())?;
+    fs::copy(
+        current.join("empt-server"),
+        team_packages.join("empt-server"),
+    )
+    .map_err(|error| format!("stage Team server: {error}"))?;
+    crate::package::write_team_package(
+        &current.join(format!("empmod-team-api3{}", std::env::consts::EXE_SUFFIX)),
+        &team_packages.join("3"),
+    )?;
     let e2e = || {
         let mut test = cargo(&root);
-        test.args(["test", "--locked", "-p", "emp-app", "--test", "e2e"])
-            .env("EMP_TRANSITION_MANIFEST", &transition);
+        test.args(["test", "--locked", "-p", "emp-app", "--test", "e2e"]);
         test
     };
     if !aero_only {
@@ -101,14 +90,11 @@ pub fn run(args: &[String]) -> Result {
     }
     if !skip_aero {
         let output = temporary.path().join("aero");
-        let (api2, api3) = build_aero_pair(&output, [api2, api3])?;
+        let api3 = build_aero(&output, api3)?;
         let baseline = frozen_aero(&output.join("baseline"), baseline, &AERO_API3_BASELINE)?;
         let aero = || {
             let mut test = e2e();
-            test.env("EMP_E2E_AERO_PACKAGE", &api2.path)
-                .env("EMP_E2E_AERO_VERSION", &api2.version)
-                .env("EMP_E2E_AERO_SHA256", &api2.sha256)
-                .env("EMP_E2E_AERO_API3_PACKAGE", &api3.path)
+            test.env("EMP_E2E_AERO_API3_PACKAGE", &api3.path)
                 .env("EMP_E2E_AERO_API3_VERSION", &api3.version)
                 .env("EMP_E2E_AERO_API3_SHA256", &api3.sha256)
                 .env("EMP_E2E_AERO_API3_BASELINE_PACKAGE", &baseline.path)
@@ -154,13 +140,7 @@ pub fn run(args: &[String]) -> Result {
     let next = next?;
     removed?;
     for (group, filters) in [
-        (
-            "M01",
-            &[
-                "e2e::modules::m01_",
-                "bundled_upgrade_preserves_every_legacy_field_in_a_dual_gateway_record",
-            ][..],
-        ),
+        ("M01", &["e2e::modules::m01_"][..]),
         ("M02 Decision", &["e2e::modules::m02_decision_"][..]),
         ("M02 Gateway", &["e2e::modules::m02_gateway_"][..]),
         ("M02 Aggregate", &["e2e::modules::m02_aggregate_"][..]),
@@ -247,20 +227,15 @@ fn frozen_aero(output: &Path, supplied: Option<&str>, release: &FrozenAero) -> R
     })
 }
 
-fn build_aero_pair(
-    output: &Path,
-    [api2, api3]: [Option<&str>; 2],
-) -> Result<(AeroAsset, AeroAsset)> {
-    let api2 = frozen_aero(&output.join("2"), api2, &AERO_API2)?;
+fn build_aero(output: &Path, api3: Option<&str>) -> Result<AeroAsset> {
     let api3 = aero_api3_asset(&output.join("3"), api3)?;
     println!(
         "{}",
         serde_json::json!({
-            "api2": {"asset": api2.path, "checksum": api2.path.with_added_extension("sha256"), "sha256": api2.sha256, "version": api2.version},
             "api3": {"asset": api3.path, "checksum": api3.path.with_added_extension("sha256"), "probe": api3.path.with_added_extension("probe.json"), "sha256": api3.sha256, "version": api3.version},
         })
     );
-    Ok((api2, api3))
+    Ok(api3)
 }
 
 fn cargo(root: &Path) -> Command {
@@ -292,14 +267,12 @@ fn build_modules(root: &Path, target: Option<&Path>) -> Result<PathBuf> {
         "--message-format=json-render-diagnostics",
     ]);
     for id in MODULES {
-        command.arg("-p").arg(format!("emp-mod-{id}"));
+        command.arg("-p").arg(format!("emp-mod-{id}-api3"));
     }
     if let Some(target) = target {
         command.env("CARGO_TARGET_DIR", target);
     } else {
-        for id in MODULES {
-            command.arg("-p").arg(format!("emp-mod-{id}-api3"));
-        }
+        command.args(["-p", "empt-server", "-p", "emp-mod-aero-api3"]);
     }
     eprintln!("module-e2e: {command:?}");
     let output = command
@@ -318,15 +291,14 @@ fn build_modules(root: &Path, target: Option<&Path>) -> Result<PathBuf> {
             && name.starts_with("empmod-")
             && let Some(path) = message["executable"].as_str().map(Path::new)
         {
-            let api = if name.ends_with("-api3") { 3 } else { 2 };
             let package = message["package_id"]
                 .as_str()
                 .ok_or("missing Cargo package ID")?;
             println!(
-                "module-e2e: {name} API{api} package={package} sha256={}",
+                "module-e2e: {name} package={package} sha256={}",
                 crate::sha256_file(path)?
             );
-            if name == "empmod-decision" {
+            if name == "empmod-decision-api3" {
                 directory = path.parent().map(Path::to_owned);
             }
         }
@@ -334,7 +306,8 @@ fn build_modules(root: &Path, target: Option<&Path>) -> Result<PathBuf> {
     if !output.status.success() {
         return Err(format!("{command:?} failed with {}", output.status));
     }
-    directory.ok_or_else(|| format!("{command:?}: no empmod-decision executable in Cargo output"))
+    directory
+        .ok_or_else(|| format!("{command:?}: no empmod-decision-api3 executable in Cargo output"))
 }
 
 fn package_version(manifest: &str) -> Option<&str> {
@@ -347,7 +320,7 @@ fn bump_versions(current: &Path, root: &Path) -> Result {
     let lock_path = root.join("Cargo.lock");
     let mut lock = fs::read_to_string(&lock_path).map_err(|error| error.to_string())?;
     for id in MODULES {
-        let name = format!("emp-mod-{id}");
+        let name = format!("emp-mod-{id}-api3");
         let relative = format!("crates/{name}/Cargo.toml");
         let path = root.join(&relative);
         let manifest = fs::read_to_string(&path).map_err(|error| error.to_string())?;

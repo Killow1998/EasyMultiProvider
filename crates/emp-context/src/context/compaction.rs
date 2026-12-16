@@ -4,9 +4,10 @@ use super::estimate::estimate_json_tokens;
 use super::estimate::{
     IncrementalEstimate, estimate_protocol_payload_tokens, json_cost, payload_view,
 };
+use crate::wire::{message, visible_candidate};
 use serde_json::{Map, Value};
-use summary::{map_reduce, message};
-use units::{flatten, split_atomic_units, visible_candidate};
+use summary::map_reduce;
+use units::{flatten, split_atomic_units};
 
 mod cache;
 pub use cache::SummaryCache;

@@ -1,5 +1,4 @@
-use crate::{HistoryError, VisibleItem};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,24 +38,6 @@ impl<'a> Endpoint<'a> {
         Self::from_type(kind, id)
     }
 
-    fn from_history(item: &'a VisibleItem) -> Result<Option<Self>, HistoryError> {
-        let default = match item.kind.as_str() {
-            "tool_call" => "function_call",
-            "tool_result" => "function_call_output",
-            _ => return Ok(None),
-        };
-        let kind = item.raw_type.as_deref().unwrap_or(default);
-        if hosted_search(kind, &item.content) {
-            return Ok(None);
-        }
-        let id = item
-            .call_id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty())
-            .ok_or_else(|| HistoryError::new("tool_call_identity_missing"))?;
-        Ok(Self::from_type(kind, id))
-    }
-
     fn counterpart(self) -> Self {
         match self {
             Self::Call(kind, id) => Self::Output(kind, id),
@@ -65,49 +46,17 @@ impl<'a> Endpoint<'a> {
     }
 }
 
-pub(super) fn normalize_tool_pairs(
-    history: &[VisibleItem],
-    request: &[Value],
-) -> Result<Vec<VisibleItem>, HistoryError> {
-    let retained: BTreeSet<_> = request
+pub(super) fn project_unpaired_tools(items: &mut [Value]) {
+    let endpoints: BTreeSet<_> = items.iter().filter_map(Endpoint::from_wire).collect();
+    let unpaired: Vec<_> = items
         .iter()
-        .filter_map(Value::as_object)
-        .filter_map(crate::wire_replay_key)
+        .enumerate()
+        .filter_map(|(i, item)| {
+            let endpoint = Endpoint::from_wire(item)?;
+            (!endpoints.contains(&endpoint.counterpart())).then_some(i)
+        })
         .collect();
-    let mut endpoints: BTreeSet<_> = request.iter().filter_map(Endpoint::from_wire).collect();
-    let mut items = Vec::with_capacity(history.len());
-    for item in history {
-        if item.replay_key().is_some_and(|key| retained.contains(&key)) {
-            continue;
-        }
-        let endpoint = Endpoint::from_history(item)?;
-        endpoints.extend(endpoint);
-        items.push((item, endpoint));
+    for index in unpaired {
+        items[index] = crate::wire::tool_message(items[index].take());
     }
-
-    let mut restored = Vec::with_capacity(items.len());
-    for (item, endpoint) in items {
-        if let Some(endpoint) = endpoint
-            && !endpoints.contains(&endpoint.counterpart())
-        {
-            if let Endpoint::Call(output_type, _) = endpoint {
-                restored.push(item.clone());
-                restored.push(VisibleItem {
-                    kind: "tool_result".to_owned(),
-                    content: if output_type == "tool_search_output" {
-                        json!({"status":"completed","execution":"client","tools":[]})
-                    } else {
-                        json!({"output":"aborted"})
-                    },
-                    item_id: None,
-                    turn_id: item.turn_id.clone(),
-                    call_id: item.call_id.clone(),
-                    raw_type: Some(output_type.to_owned()),
-                });
-            }
-            continue;
-        }
-        restored.push(item.clone());
-    }
-    Ok(restored)
 }
