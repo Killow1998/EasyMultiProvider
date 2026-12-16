@@ -560,26 +560,26 @@ fn rollback_at_ready(
         Some(1),
         "worker confirmed a candidate that could not be deployed"
     );
-    eventually(
-        &deadline,
-        "restored Gateway serves its registered clients",
-        || {
-            let restored = UpdateFixture::listeners(&fixture.workspace.config_path);
-            fixture.port.set(Some(*restored.last()?));
-            let response = try_request_before(
-                fixture.port(),
-                "GET",
-                "/api/gateway/clients",
-                Some(&fixture.session()),
-                None,
-                &deadline,
-            )
-            .ok()?;
-            (status(&response) == 200).then_some(())
-        },
-    );
+    let gateway = eventually(&deadline, "restored Core accepts requests", || {
+        let restored = UpdateFixture::listeners(&fixture.workspace.config_path);
+        fixture.port.set(Some(*restored.last()?));
+        try_request_before(
+            fixture.port(),
+            "GET",
+            "/api/gateway/clients",
+            Some(&fixture.session()),
+            None,
+            &deadline,
+        )
+        .ok()
+    });
     let response = fixture.inference(DEVICE_KEY, "responses/model");
     assert_eq!(status(&quit().unwrap()), 200);
+    assert_eq!(
+        status(&gateway),
+        200,
+        "restored Gateway must serve registered clients"
+    );
     assert!(fixture.job.join("rolled-back").is_file());
     assert!(!fixture.job.join("ready.json").exists());
     assert!(!fixture.job.join("success").exists());
