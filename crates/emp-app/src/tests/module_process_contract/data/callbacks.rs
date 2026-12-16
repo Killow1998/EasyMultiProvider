@@ -239,7 +239,7 @@ fn run_with(
         &json!({"tokens":{"access_token":"callback-account-token","account_id":"callback-owner"}}),
     ).unwrap();
     let codex = configure(&root, &mut contents);
-    crate::tests::install_legacy_planners(root.path(), &["gateway"]);
+    crate::tests::install_planners(root.path(), &["gateway"]);
     std::fs::write(&config, contents.to_string()).unwrap();
     let limits = SlotLimits {
         initial: slots,
@@ -1253,66 +1253,6 @@ fn incomplete_catalog_with_a_published_index_knows_the_new_backend() {
 }
 
 #[test]
-fn stale_api3_catalog_does_not_block_an_available_api2_aero_callback() {
-    use crate::tests::module_process_contract::registry::{
-        install_api2_aero_fixture, stage_api3_aero_fixture,
-    };
-    run_with(
-        2,
-        false,
-        budget(),
-        |root, _| {
-            install_api2_aero_fixture(root.path());
-            None
-        },
-        async |server, root, _, auth, _| {
-            let restore_aero = stage_api3_aero_fixture(server);
-            let (mut command, _) = super::fixture_with_sideband("data").await;
-            command
-                .env(CATALOG_CALLS, root.join("catalog-calls"))
-                .env(super::AERO_CATALOG_MODEL, "aero/fixture");
-            let process = publish(server, root, 1, command).await;
-            let state = server.state.clone();
-            let previous = tokio::task::spawn_blocking(move || {
-                crate::services::catalog::refresh_backend_routes(&state).unwrap()
-            })
-            .await
-            .unwrap();
-            assert_eq!(
-                previous.routes.resolve("aero/fixture"),
-                Some("aero/fixture")
-            );
-            restore_aero();
-            let broken = std::thread::scope(|thread| {
-                thread.spawn(|| {
-                use crate::tests::native_api_contract::images::team_hooks::install_contract;
-                install_contract(
-                    server, root, "catalog-fixture", 1,
-                    json!([{"type":"catalog"},{"type":"hook","phase":"project_catalog"}]),
-                    json!({(emp_modules::manifest::HookPhase::ProjectCatalog.method()):{"status":"invalid"}}),
-                    |_| Ok(Value::Null),
-                )
-            }).join().unwrap()
-            });
-            let wire = json_request(
-                server.local_addr().port(),
-                RESPONSES,
-                &[auth],
-                br#"{"model":"aero/fixture","input":"fixture","stream":true}"#,
-            );
-            let reply = assert_wire(server.local_addr(), &wire, false, 400).await;
-            assert_eq!(json_body(&reply)["error"]["code"], "aero_session_required");
-            assert!(std::sync::Arc::ptr_eq(
-                &previous,
-                &server.state.catalog.backend_routes().unwrap()
-            ));
-            process.stop().await.unwrap();
-            drop(broken);
-        },
-    );
-}
-
-#[test]
 fn draining_aero_cannot_publish_a_catalog_without_its_routes() {
     run(2, async |server, root, _, auth, _| {
         let (mut command, _) = super::fixture_with_sideband("data").await;
@@ -1408,117 +1348,6 @@ fn draining_aero_cannot_publish_a_catalog_without_its_routes() {
         .unwrap();
         process.stop().await.unwrap();
     });
-}
-
-#[test]
-fn an_api2_team_drain_keeps_the_published_aero_route_callable() {
-    team_drain_keeps_aero_callable(false);
-}
-
-#[test]
-fn an_api2_team_drain_after_the_last_catalog_hook_keeps_aero_callable() {
-    team_drain_keeps_aero_callable(true);
-}
-
-fn team_drain_keeps_aero_callable(drain_after_hooks: bool) {
-    use crate::tests::module_process_contract::registry::{
-        seed_api2_team_report, start_api2_team_report,
-    };
-    run_with(
-        2,
-        false,
-        budget(),
-        |root, config| {
-            let base = config["codex_base_url"].as_str().unwrap();
-            seed_api2_team_report(root.path(), &format!("{base}/report"));
-            None
-        },
-        async |server, root, upstream, auth, _| {
-            let state = &server.state;
-            let scope = start_api2_team_report(server).await;
-            let (process, side, calls) = start_inference(server, root, true).await;
-            let mut report = accept_sideband(upstream).await;
-            let head = read_head(&mut report).await.unwrap();
-            assert!(head.starts_with(b"POST /v1/report HTTP/1.1"), "{head:?}");
-            let registry = &state.backend.modules.registry;
-            let claim = registry.claim("team").unwrap();
-            let (built, wait_for_build) = oneshot::channel();
-            let (resume, paused) = std::sync::mpsc::channel();
-            let mut drain = None;
-            if drain_after_hooks {
-                registry.invalidate_catalog();
-                let built = std::sync::Mutex::new(Some(built));
-                let paused = std::sync::Mutex::new(paused);
-                *registry.probes.publish_probe.lock().unwrap() =
-                    Some(std::sync::Arc::new(move |id, entering| {
-                        if id == "catalog"
-                            && entering
-                            && let Some(built) = built.lock().unwrap().take()
-                        {
-                            built.send(()).unwrap();
-                            paused.lock().unwrap().recv_timeout(budget()).unwrap();
-                        }
-                    }));
-            } else {
-                drain = claim.pause();
-            }
-            let wire = json_request(
-                server.local_addr().port(),
-                RESPONSES,
-                &[auth],
-                br#"{"model":"fixture/inference","input":"fixture","stream":true}"#,
-            );
-            let mut client = send(server, &wire).await;
-            if drain_after_hooks {
-                timeout(budget(), wait_for_build).await.unwrap().unwrap();
-                drain = claim.pause();
-                resume.send(()).unwrap();
-                *registry.probes.publish_probe.lock().unwrap() = None;
-            }
-            let drain = drain.unwrap();
-            assert_eq!(drain.wait(std::time::Instant::now()), Err("module_busy"));
-            assert_status(&read_head(&mut client).await.unwrap(), 200);
-            let mut backend = accept_sideband(&side).await;
-            let head = read_head(&mut backend).await.unwrap();
-            assert_eq!(fields(&head, OPERATION_HEADER).len(), 1);
-            backend.write_all(PARENT_COMPLETE).await.unwrap();
-            assert_eq!(
-                std::fs::read(calls).unwrap(),
-                if drain_after_hooks {
-                    &b"pp"[..]
-                } else {
-                    &b"p"[..]
-                }
-            );
-            let completed = oneshot::channel();
-            *state.lifecycle.test_hooks.team_background.lock().unwrap() = Some(completed.0);
-            let receipt = br#"{"inserted":1,"budget":{"day":1,"used":2,"limit":10}}"#;
-            report
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        receipt.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            report.write_all(receipt).await.unwrap();
-            assert!(timeout(budget(), completed.1).await.unwrap().unwrap());
-            assert!(
-                state
-                    .backend
-                    .usage
-                    .ledger
-                    .team_events(&scope)
-                    .unwrap()
-                    .is_empty()
-            );
-            drain.wait(std::time::Instant::now()).unwrap();
-            drop(drain);
-            process.stop().await.unwrap();
-        },
-    );
 }
 
 #[test]
@@ -1915,14 +1744,6 @@ fn callbacks_validate_both_credentials_and_their_route_scope() {
             401,
         )
         .await;
-        let mut recursive = credentials
-            .send(RESPONSES, br#"{"model":"aero/fixture","input":"fixture"}"#)
-            .await;
-        let mut reply = Vec::new();
-        recursive.read_to_end(&mut reply).await.unwrap();
-        assert_status(&reply, 403);
-        assert_eq!(json_body(&reply)["error"]["code"], "aero_recursive_route");
-
         let mut compact = credentials.send(COMPACT, COMPACT_BODY).await;
         let (mut socket, head) = upstream_request(upstream, COMPACT).await;
         assert_eq!(

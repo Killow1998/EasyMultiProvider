@@ -45,7 +45,7 @@ pub(super) fn fixture(mode: &str) -> Command {
     command
 }
 
-pub(crate) use registry::install_legacy_planners;
+pub(crate) use registry::install_planners;
 
 fn sideband() -> std::net::TcpStream {
     let deadline = Deadline::after(test_timeout(Duration::from_secs(20)));
@@ -82,8 +82,8 @@ fn module_fixture() {
         return;
     }
     let mut output = OpenOptions::new().write(true).open("/dev/fd/3").unwrap();
-    if let Some(id) = mode.strip_prefix("legacy-") {
-        registry::legacy_planner(id, output);
+    if let Some(id) = mode.strip_prefix("planner-") {
+        registry::planner(id, output);
         return;
     }
     if let Some(close) = mode.strip_prefix("diagnostics-") {

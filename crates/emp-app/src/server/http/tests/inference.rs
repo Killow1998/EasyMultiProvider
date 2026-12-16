@@ -1,10 +1,10 @@
 use super::*;
 use crate::{
     server::raw_tcp::{RawClient, wire_timeout},
-    tests::{OneShotUpstream, flushed_journal, live_journal, wait_for},
+    tests::{OneShotUpstream, flushed_journal, live_journal},
 };
-use emp_test_support::{Deadline, sse, test_timeout};
-use std::{collections::BTreeMap, io::Read, sync::mpsc};
+use emp_test_support::{Deadline, sse};
+use std::{collections::BTreeMap, io::Read};
 
 const RESPONSE: &[u8] = br#"{ "id":"resp_fixture","object":"response","status":"completed","model":"upstream","output":[], "z":1.2300e+2, "a":null }"#;
 const COMPACT: &[u8] =
@@ -17,234 +17,13 @@ pub(super) const FIRST: &[u8] = b"data: {\"id\":\"chat_fixture\",\"choices\":[{\
 pub(super) const LAST: &[u8] = b"data: {\"id\":\"chat_fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n";
 const CHAT_COMPLETE: &[u8] = br#"{"id":"chat_fixture","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#;
 
-#[test]
-fn running_aero_callbacks_leave_head_capacity_for_public_and_callback_requests() {
-    use crate::modules::{CallParent, identity::CallLease};
-    use tokio::io::{AsyncBufReadExt, BufReader};
-
-    {
-        let upstream = TcpListener::bind(LOOPBACK).unwrap();
-        upstream.set_nonblocking(true).unwrap();
-        let base = format!("http://{}/v1", upstream.local_addr().unwrap());
-        fixture(&base).run_wire(async move |fixture, address| {
-            let upstream = tokio::net::TcpListener::from_std(upstream).unwrap();
-            let sender = tokio::spawn(async move {
-                let mut held = Vec::new();
-                for _ in 0..65 {
-                    let (socket, _) = upstream.accept().await.unwrap();
-                    let mut socket = BufReader::new(socket);
-                    let mut length = 0;
-                    loop {
-                        let mut line = String::new();
-                        assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
-                        if line == "\r\n" {
-                            break;
-                        }
-                        if let Some((name, value)) = line.split_once(':')
-                            && name.eq_ignore_ascii_case("Content-Length")
-                        {
-                            length = value.trim().parse().unwrap();
-                        }
-                    }
-                    assert!(length > 0);
-                    socket.read_exact(&mut vec![0; length]).await.unwrap();
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        FIRST.len() + LAST.len()
-                    );
-                    socket.write_all(head.as_bytes()).await.unwrap();
-                    socket.write_all(FIRST).await.unwrap();
-                    held.push(socket);
-                }
-                held
-            });
-            let state = &fixture.server.state;
-            let parent = state.lifecycle.admission.acquire_request().unwrap();
-            let delegation = crate::modules::aero_callback(state).delegate_for_test(
-                Caller { id: "local".into(), name: String::new(), used_device_key: false },
-                None,
-                Some(CallLease {
-                    connection: parent.slot().clone(),
-                    work: Arc::new(state.lifecycle.updates().enter().unwrap()),
-                }),
-                || CallParent::Connection(parent.slot().clone()),
-            ).unwrap();
-            let port = address.port();
-            let auth = format!("Authorization: Bearer {}", delegation.key);
-            let wire = json_request(port, "/v1/responses", &[&auth], STREAM_REQUEST);
-            let mut callbacks = Vec::new();
-            for _ in 0..64 {
-                let stream = RawClient::request(address, &wire).await;
-                assert!(stream.head.starts_with("HTTP/1.1 200"), "{}", stream.head);
-                callbacks.push(stream);
-            }
-            for path in ["/healthz", "/"] {
-                let reply = exchange_wire(address, &request(port, "GET", path, &[], b""), false).await;
-                assert!(reply.starts_with(b"HTTP/1.1 200 "),
-                    "{path} blocked by 64 active callbacks");
-            }
-            let state_for_wait = state.clone();
-            tokio::task::spawn_blocking(move || {
-                wait_for(&Deadline::after(wire_timeout()), || state_for_wait.lifecycle.admission.active_requests() == 1);
-            }).await.unwrap();
-            let admission = &state.lifecycle.admission;
-            let public_slots = std::iter::from_fn(|| admission.acquire_request()).collect::<Vec<_>>();
-            assert!(!public_slots.is_empty());
-            assert!(admission.acquire_request().is_none());
-            let stream = RawClient::request(address, &wire).await;
-            assert!(stream.head.starts_with("HTTP/1.1 200"), "{}", stream.head);
-            assert!(admission.acquire_request().is_none());
-            drop(public_slots);
-            callbacks.push(stream);
-            for (mut socket, mut callback) in sender.await.unwrap().into_iter().zip(callbacks) {
-                socket.write_all(LAST).await.unwrap();
-                assert!(String::from_utf8_lossy(&callback.rest(&Deadline::after(wire_timeout())).await).contains("response.completed"));
-            }
-        });
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn aero_callback_in_public_intake_inherits_parent_leases_during_update_drain() {
-    use crate::modules::{CallParent, identity::CallLease};
-
-    let (release, released) = mpsc::channel();
-    let upstream = OneShotUpstream::serve(1, move |socket| {
-        upstream_reply(
-            socket,
-            200,
-            "text/event-stream",
-            FIRST.len() + LAST.len(),
-            "",
-        );
-        socket.write_all(FIRST).unwrap();
-        released.recv_timeout(wire_timeout().duration()).unwrap();
-        socket.write_all(LAST).unwrap();
-    });
-    fixture(&upstream.base_url()).run_wire(async |fixture, address| {
-            let state = &fixture.server.state;
-            let admission = &state.lifecycle.admission;
-            let updates = state.lifecycle.updates();
-            let callers = crate::modules::aero_callback(state);
-            let parent_permit = admission.acquire_request().unwrap();
-            let parent = callers
-                .delegate_for_test(
-                    Caller {
-                        id: "local".into(),
-                        name: String::new(),
-                        used_device_key: false,
-                    },
-                    None,
-                    Some(CallLease {
-                        connection: parent_permit.slot().clone(),
-                        work: Arc::new(updates.enter().unwrap()),
-                    }),
-                || CallParent::Connection(parent_permit.slot().clone()),
-                )
-                .unwrap();
-            let header_slots = (0..64)
-                .map(|_| callers.acquire_header_for_test().unwrap())
-                .collect::<Vec<_>>();
-            assert!(callers.acquire_header_for_test().is_none());
-            let state_for_drain = state.clone();
-            let draining = tokio::spawn(async move {
-                state_for_drain
-                    .lifecycle
-                    .updates()
-                    .drain_for_test(test_timeout(Duration::from_secs(15)))
-                    .await
-            });
-            let state_for_gate = state.clone();
-            tokio::task::spawn_blocking(move || {
-                wait_for(&Deadline::after(wire_timeout()), || {
-                    state_for_gate.lifecycle.updates().enter().is_none()
-                });
-            })
-            .await
-            .unwrap();
-
-            let authorization = format!("Authorization: Bearer {}", parent.key);
-            let wire = json_request(
-                fixture.port(),
-                "/v1/responses",
-                &[&authorization],
-                STREAM_REQUEST,
-            );
-            let mut io = TcpStream::connect(address).await.unwrap();
-            let state_for_intake = state.clone();
-            tokio::task::spawn_blocking(move || {
-                wait_for(&Deadline::after(wire_timeout()), || {
-                    state_for_intake.lifecycle.admission.active_requests() == 2
-                });
-            })
-            .await
-            .unwrap();
-            io.write_all(&wire).await.unwrap();
-            let head = timeout(wire_timeout().duration(), crate::server::raw_tcp::head(&mut io))
-                .await
-                .unwrap()
-                .unwrap();
-            let mut callback = RawClient {
-                io,
-                head: String::from_utf8(head).unwrap(),
-            };
-            assert!(
-                callback.head.starts_with("HTTP/1.1 200 "),
-                "callback during drain: {}",
-                callback.head
-            );
-            assert_eq!(
-                admission.active_requests(),
-                1,
-                "callback kept the temporary public slot"
-            );
-            assert_eq!(
-                updates.active_for_test(),
-                1,
-                "callback used a separate work permit"
-            );
-            drop((parent, parent_permit));
-            assert_eq!(
-                admission.active_requests(),
-                1,
-                "callback lost the parent's connection permit"
-            );
-            assert_eq!(
-                updates.active_for_test(),
-                1,
-                "callback lost the parent's work permit"
-            );
-            assert!(
-                !draining.is_finished(),
-                "drain finished while the callback was open"
-            );
-            release.send(()).unwrap();
-            assert!(
-                {
-                    let mut received = Vec::new();
-                    let outcome = timeout(wire_timeout().duration(), callback.io.read_to_end(&mut received)).await;
-                    assert!(
-                        matches!(outcome, Ok(Ok(_))),
-                        "Aero callback drain: waiting for downstream EOF after releasing the upstream, received {} bytes: {outcome:?}",
-                        received.len()
-                    );
-                    String::from_utf8_lossy(&received).contains("response.completed")
-                },
-                "Aero callback drain: no response.completed before downstream EOF"
-            );
-            assert!(draining.await.unwrap());
-            drop(header_slots);
-        });
-}
-
 pub(super) fn fixture(base: &str) -> Fixture {
     Fixture::with_directory(fixture_directory(base))
 }
 
 pub(super) fn decision_fixture(base: &str) -> Fixture {
     let directory = fixture_directory(base);
-    crate::tests::install_legacy_planners(directory.path(), &["decision"]);
+    crate::tests::install_planners(directory.path(), &["decision"]);
     Fixture::with_directory(directory)
 }
 
@@ -530,7 +309,7 @@ fn inference_buffered_routes_preserve_wire_bytes_and_headers() {
 
 #[test]
 fn inference_gate_and_body_errors_match_before_upstream_dispatch() {
-    Fixture::with_legacy_planners(&["decision"]).run_wire(async |fixture, address| {
+    Fixture::with_planners(&["decision"]).run_wire(async |fixture, address| {
         for path in [
             "/v1/responses",
             "/v1/responses/compact",

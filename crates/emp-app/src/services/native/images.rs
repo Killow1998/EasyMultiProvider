@@ -1,7 +1,7 @@
 //! Native image forwarding shares account authentication, never response projection.
 use super::resolve_headers;
 use crate::app::ServerState;
-use crate::modules::{AccessContext, AccessOperation, legacy_policy};
+use crate::modules::{AccessContext, AccessOperation, module_policy};
 use crate::server::disconnect::UpstreamCancel;
 use crate::services::request_outcome::RequestGuard;
 use emp_router::native_http::{NativeCompleteResponse, NativeHttpError};
@@ -24,15 +24,14 @@ pub(crate) fn execute(
     mut monitor: Option<&mut crate::services::disconnect::DisconnectMonitor>,
 ) -> Result<NativeCompleteResponse, NativeHttpError> {
     let mut cancel = monitor.as_deref_mut().map(UpstreamCancel::WebSocketPeer);
-    let team = legacy_policy(state);
-    let mut hooks = team.call_hooks_for(incoming);
+    let team = module_policy(state);
+    let hooks = team.call_hooks_for(incoming);
     let mut context = AccessContext::new(incoming, cancel.as_mut()).with_hooks(&hooks);
     let route = state
         .backend
         .transport
         .image_routes
         .resolve(state, body, context.reborrow())?;
-    hooks.native_usage = team.image_budget(&route, &context)?;
     let base = route
         .provider
         .value()

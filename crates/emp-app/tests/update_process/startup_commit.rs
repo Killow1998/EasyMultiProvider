@@ -1,6 +1,7 @@
 use super::*;
 use crate::support::{Upstream, Workspace, http, modules::eventually, write_file};
 use emp_mod_team_api3::VERSION as TEAM_VERSION;
+use emp_modules::peer::{Peer, Side};
 use emp_updater::worker::UPDATE_READY_WAIT;
 use serde_json::{Value, json};
 use std::{cell::Cell, fs, path::PathBuf};
@@ -23,53 +24,22 @@ fn candidate_process() {
         let mut stream = deadline.io(deadline.connect(address.parse().unwrap()).unwrap());
         assert_eq!(stream.read(&mut [0]).unwrap(), 0);
     }
-    let mut output = fs::OpenOptions::new()
+    let output = fs::OpenOptions::new()
         .write(true)
         .open("/dev/fd/3")
         .unwrap();
     let input = BufReader::new(std::io::stdin());
-    if mode == "team" {
-        return emp_mod_team_api3::run(input, output).unwrap();
-    }
-    let version = api2_version(&mode);
-    writeln!(
-        output,
-        "{}",
-        json!({"module":mode,"version":version,
-        "module_version":version,"protocol":1,"host_api":2})
-    )
-    .unwrap();
-    for line in input.lines() {
-        let command: Value = serde_json::from_str(&line.unwrap()).unwrap();
-        let reply = if command["command"] == "read_panel" {
-            Ok(json!("fixture panel"))
-        } else {
-            match mode.as_str() {
-                "gateway" => emp_mod_gateway::handle(serde_json::from_value(command).unwrap()),
-                "aggregate" => emp_mod_aggregate::handle(serde_json::from_value(command).unwrap()),
-                _ => panic!("unexpected fixture candidate {mode}"),
-            }
-        };
-        match reply {
-            Ok(value) => write!(output, "{}", json!({"value":value,"error":null})),
-            Err(error) => write!(output, "{}", json!({"value":null,"error":error})),
-        }
-        .unwrap();
-        writeln!(output).unwrap();
-    }
-}
-
-fn api2_version(id: &str) -> &'static str {
-    let source = match id {
-        "aero" => return "0.10.0-beta",
-        "gateway" => include_str!("../../../emp-mod-gateway/Cargo.toml"),
-        "aggregate" => include_str!("../../../emp-mod-aggregate/Cargo.toml"),
-        _ => panic!("unexpected API2 fixture candidate {id}"),
+    let handlers = match mode.as_str() {
+        "team" => return emp_mod_team_api3::run(input, output).unwrap(),
+        "gateway" => emp_mod_gateway_api3::handlers(),
+        "aggregate" => emp_mod_aggregate_api3::handlers(),
+        "decision" => emp_mod_decision_api3::handlers(),
+        _ => panic!("unexpected fixture candidate {mode}"),
     };
-    source
-        .lines()
-        .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
-        .expect("API2 package version")
+    Peer::connect(Side::Module, input, output, handlers)
+        .unwrap()
+        .wait()
+        .unwrap();
 }
 
 struct UpdateFixture {
@@ -130,11 +100,14 @@ impl UpdateFixture {
         let script = format!("#!/bin/sh\nprintf '%s\\n' \"$$\" >> {starts}\n{setup}\n{work}\n");
         let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
         emp_test_support::write_executable(&self.modules.join(format!("{id}-{digest}")), &script);
-        let api3 = id == "team";
-        let version = if api3 { TEAM_VERSION } else { api2_version(id) };
-        self.required.push(
-            json!({"id":id,"host_api":if api3 {3} else {2},"version":version,"digest":digest}),
-        );
+        let version = match id {
+            "team" => TEAM_VERSION,
+            "gateway" => emp_mod_gateway_api3::VERSION,
+            "aggregate" => emp_mod_aggregate_api3::VERSION,
+            _ => panic!("unexpected fixture candidate {id}"),
+        };
+        self.required
+            .push(json!({"id":id,"host_api":3,"version":version,"digest":digest}));
         json!({"version":version,"digest":digest})
     }
 
@@ -382,59 +355,55 @@ fn rich_catalog_keeps_new_native_model_routable_after_confirmation() {
 }
 
 #[test]
-fn missing_aero_column_is_isolated_during_update_confirmation() {
+fn legacy_update_confirms_and_leaves_api2_only_modules_waiting_for_migration() {
     let upstream = Upstream::start();
     upstream.reply_json(&json!({"id":"resp_confirmed","object":"response","status":"completed","model":"upstream-model","output":[]}));
     let mut fixture = UpdateFixture::new(Workspace::with_routes(&upstream));
     fixture.legacy_prepared = true;
-    let aero = fixture.stage("aero", false);
-    let gateway = fixture.stage("gateway", false);
     let installs = json!({
-        "aero":{"enabled":true,"versions":{},"artifact":aero},
-        "gateway":{"enabled":true,"versions":{},"artifact":gateway}
+        "aero":{"enabled":true,"versions":{},
+            "artifact":{"version":"0.10.0-beta","digest":"a".repeat(64)}},
+        "gateway":{"enabled":true,"versions":{},
+            "artifact":{"version":"0.10.8-beta","digest":"b".repeat(64)}}
     });
-    write_file(&fixture.modules.join("modules.json"), &installs.to_string());
-    let database = fixture.workspace.root.join("aero/sessions.sqlite3");
-    fs::create_dir_all(database.parent().unwrap()).unwrap();
-    rusqlite::Connection::open(&database)
-        .unwrap()
-        .execute("CREATE TABLE sessions (id TEXT PRIMARY KEY)", [])
-        .unwrap();
-    let original = fs::read(&database).unwrap();
+    let settings = fixture.modules.join("modules.json");
+    write_file(&settings, &installs.to_string());
 
     let mut core = fixture.start_candidate();
     let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
-    eventually(&deadline, "Core reaches ready with damaged Aero", || {
-        assert_eq!(core.0.try_wait().unwrap(), None, "Core exited before ready");
-        fixture.job.join("ready.json").is_file().then_some(())
-    });
+    eventually(
+        &deadline,
+        "Core reaches ready with API2-only modules",
+        || {
+            assert_eq!(core.0.try_wait().unwrap(), None, "Core exited before ready");
+            fixture.job.join("ready.json").is_file().then_some(())
+        },
+    );
     fixture.validated_ready(&deadline);
     let session = fixture.session();
-    assert_eq!(fs::read(&database).unwrap(), original);
     fs::write(fixture.job.join("success"), []).unwrap();
-    let modules = eventually(&deadline, "Gateway publishes after success", || {
-        let rows = body_json(&request(
-            fixture.port(),
-            "GET",
-            "/api/modules",
-            Some(&session),
-            None,
-        ));
-        let modules = rows["modules"].as_array().unwrap();
-        modules
-            .iter()
-            .any(|row| row["id"] == "gateway" && row["active"] == true)
-            .then_some(rows)
+    eventually(&deadline, "confirmed update cleans up its job", || {
+        (!fixture.job.exists()).then_some(())
     });
-    let aero = modules["modules"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["id"] == "aero")
-        .unwrap();
-    assert_eq!(aero["active"], false);
-    assert_eq!(aero["error"], "aero_runtime_unavailable");
-    assert_eq!(fs::read(&database).unwrap(), original);
+    let rows = body_json(&request(
+        fixture.port(),
+        "GET",
+        "/api/modules",
+        Some(&session),
+        None,
+    ));
+    for id in ["aero", "gateway"] {
+        let row = rows["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(row["enabled"], true, "{row}");
+        assert_eq!(row["active"], false, "{row}");
+        assert_eq!(row["error"], "module_migration_pending", "{row}");
+    }
+    assert_eq!(fs::read_to_string(&settings).unwrap(), installs.to_string());
     let generated = emp_state::generated_catalog_path(Some(&fixture.workspace.codex_home));
     eventually(&deadline, "confirmed Core publishes its catalog", || {
         generated.is_file().then_some(())
@@ -442,6 +411,15 @@ fn missing_aero_column_is_isolated_during_update_confirmation() {
     let response = fixture.inference(support::NATIVE_TOKEN, "responses/model");
     assert_eq!(response.status, 200, "{}", response.text());
     assert_eq!(upstream.next_forwarded().path, "/v1/responses");
+}
+
+/// Seeds a serving Gateway that a rollback must restore.
+fn seed_serving(workspace: Workspace) -> (UpdateFixture, Value) {
+    let (fixture, mut saved) = migration::seed(workspace, false);
+    let gateway = saved["gateway"].as_object_mut().unwrap();
+    let artifact = gateway.remove("artifact").unwrap();
+    gateway.insert("by_host_api".into(), json!({"3":{"artifact":artifact}}));
+    (fixture, saved)
 }
 
 #[test]
@@ -491,7 +469,7 @@ fn replacement_failure_recovers_only_an_unchanged_install_table() {
     for changed in [true, false] {
         let upstream = Upstream::start();
         upstream.reply_json(&json!({"id":"resp_original","object":"response","status":"completed","model":"upstream-model","output":[]}));
-        let (mut fixture, saved) = migration::seed(Workspace::with_routes(&upstream), false);
+        let (mut fixture, saved) = seed_serving(Workspace::with_routes(&upstream));
         fixture.stage_with("gateway", false, ":");
         let settings = fixture.modules.join("modules.json");
         let output = fixture.workspace.root.join("candidate.stdout");
@@ -530,7 +508,7 @@ fn replacement_failure_recovers_only_an_unchanged_install_table() {
             assert_eq!(starts.len(), 2);
             assert_eq!(
                 gateway["active_revision"],
-                saved["gateway"]["artifact"]["digest"]
+                saved["gateway"]["by_host_api"]["3"]["artifact"]["digest"]
             );
             assert_eq!(upstream.next_forwarded().path, "/v1/responses");
         }
@@ -544,7 +522,7 @@ fn rollback_at_ready(
 ) {
     let upstream = Upstream::start();
     upstream.reply_json(&json!({"id":"resp_rollback","object":"response","status":"completed","model":"upstream-model","output":[]}));
-    let (mut fixture, saved) = migration::seed(Workspace::with_routes(&upstream), false);
+    let (mut fixture, saved) = seed_serving(Workspace::with_routes(&upstream));
     fixture.stage_with("gateway", false, ":");
     let settings = fixture.modules.join("modules.json");
     let mut original = format!(" {saved}\n").into_bytes();
@@ -925,185 +903,4 @@ fn confirmation_timeout_retires_candidate_and_keeps_previous() {
         http(fixture.port(), "GET", "/healthz", &[], b"").status,
         200
     );
-}
-
-#[test]
-#[ignore = "requires a Core build with the update_process transition.inc fixture"]
-fn original_v0143_plan_waits_for_success_before_saving_bundled_gateway() {
-    let workspace = Workspace::new();
-    workspace.write_config(json!({}));
-    write_file(
-        &workspace.root.join("state/gateway-clients.json"),
-        &json!([{
-            "id":"device","name":"Fixture device","created_at":1.0,
-            "digest":format!("{:x}", Sha256::digest(DEVICE_KEY))
-        }])
-        .to_string(),
-    );
-    let fixture = UpdateFixture::new(workspace);
-    let settings = fixture.modules.join("modules.json");
-    let _core = fixture.start_candidate();
-    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
-    fixture.validated_ready(&deadline);
-    let session = fixture.session();
-    let clients = || {
-        request(
-            fixture.port(),
-            "GET",
-            "/api/gateway/clients",
-            Some(&session),
-            None,
-        )
-    };
-    assert_eq!(status(&clients()), 404);
-    assert!(!settings.exists());
-    fs::write(fixture.job.join("success"), []).unwrap();
-    let response = eventually(&deadline, "bundled Gateway publishes after success", || {
-        let response = clients();
-        (status(&response) == 200).then_some(response)
-    });
-    assert_eq!(body_json(&response)["clients"][0]["id"], "device");
-    let settings: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
-    let artifact = &settings["gateway"]["artifact"];
-    assert_eq!(artifact["version"], "0.10.8-beta");
-    assert_eq!(
-        settings["gateway"]["versions"][env!("CARGO_PKG_VERSION")],
-        artifact["digest"].as_str().unwrap()
-    );
-    assert_eq!(
-        status(&request(
-            fixture.port(),
-            "POST",
-            "/api/quit",
-            Some(&session),
-            Some(b"{}")
-        )),
-        200
-    );
-}
-
-#[test]
-#[ignore = "requires a Core build with the update_process transition.inc fixture"]
-fn bundled_update_preserves_newer_api2_selection_and_previous() {
-    let mut preserved = Vec::new();
-    for slot in ["artifact", "previous"] {
-        let workspace = Workspace::new();
-        workspace.write_config(json!({}));
-        let mut fixture = UpdateFixture::new(workspace);
-        let artifact = fixture.stage("gateway", false);
-        fixture.required.clear();
-        let settings = fixture.modules.join("modules.json");
-        let before = json!({"gateway":{"enabled":true,"versions":{}, (slot):artifact}});
-        write_file(&settings, &before.to_string());
-        let _core = fixture.start_candidate();
-        let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
-        fixture.validated_ready(&deadline);
-        fs::write(fixture.job.join("success"), []).unwrap();
-        eventually(&deadline, "confirmed update cleans up its job", || {
-            (!fixture.job.exists()).then_some(())
-        });
-        let after: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
-        preserved.push((
-            slot,
-            after == before && fixture.starts("gateway").len() == 1,
-        ));
-    }
-    assert_eq!(preserved, [("artifact", true), ("previous", true)]);
-}
-
-#[test]
-#[ignore = "requires a Core build with the update_process transition.inc fixture"]
-fn bundled_update_replaces_newer_api2_selection_after_failed_handshake() {
-    let workspace = Workspace::new();
-    workspace.write_config(json!({}));
-    let mut fixture = UpdateFixture::new(workspace);
-    let newer = fixture.stage("gateway", true);
-    fixture.required.clear();
-    let settings = fixture.modules.join("modules.json");
-    write_file(
-        &settings,
-        &json!({"gateway":{"enabled":true,"versions":{},"artifact":newer}}).to_string(),
-    );
-    let _core = fixture.start_candidate();
-    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
-    fixture.validated_ready(&deadline);
-    assert_eq!(fixture.starts("gateway").len(), 1);
-    fs::write(fixture.job.join("success"), []).unwrap();
-    eventually(&deadline, "confirmed update cleans up its job", || {
-        (!fixture.job.exists()).then_some(())
-    });
-    let saved: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
-    let artifact = &saved["gateway"]["artifact"];
-    assert_eq!(artifact["version"], "0.10.8-beta");
-    assert_ne!(artifact["digest"], newer["digest"]);
-    assert_eq!(
-        saved["gateway"]["versions"][env!("CARGO_PKG_VERSION")],
-        artifact["digest"]
-    );
-}
-
-#[test]
-#[ignore = "requires a Core build with EMP_TRANSITION_MANIFEST"]
-fn legacy_plan_persists_empty_install_table_after_success() {
-    let workspace = Workspace::new();
-    workspace.write_config(json!({}));
-    let fixture = UpdateFixture::new(workspace);
-    let settings = fixture.modules.join("modules.json");
-    let _core = fixture.start_candidate();
-    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
-    fixture.validated_ready(&deadline);
-    assert!(!settings.exists());
-    fs::write(fixture.job.join("success"), []).unwrap();
-    eventually(&deadline, "confirmed update cleans up its job", || {
-        (!fixture.job.exists()).then_some(())
-    });
-    assert_eq!(
-        fs::read_to_string(settings).expect("saved empty install table"),
-        "{}"
-    );
-}
-
-#[test]
-fn planned_update_recovers_unlisted_gateway_from_api2_after_success() {
-    let workspace = Workspace::new();
-    workspace.write_config(json!({}));
-    write_file(
-        &workspace.root.join("state/gateway-clients.json"),
-        &json!([{"id":"device","name":"Fixture device","created_at":1.0,
-            "digest":format!("{:x}", Sha256::digest(DEVICE_KEY))}])
-        .to_string(),
-    );
-    let mut fixture = UpdateFixture::new(workspace);
-    let gateway = fixture.stage("gateway", false);
-    fixture.required.clear();
-    fixture.stage("aggregate", false);
-    let settings = fixture.modules.join("modules.json");
-    let before = json!({"gateway":{"enabled":true,"versions":{},"artifact":gateway,
-        "by_host_api":{"3":{"artifact":{"version":"3.0.0","digest":"0".repeat(64)}}}}});
-    write_file(&settings, &before.to_string());
-    let _core = fixture.start_candidate();
-    let deadline = Deadline::after(test_timeout(Duration::from_secs(15)));
-    fixture.validated_ready(&deadline);
-    let session = fixture.session();
-    let clients = || {
-        request(
-            fixture.port(),
-            "GET",
-            "/api/gateway/clients",
-            Some(&session),
-            None,
-        )
-    };
-    assert_eq!(status(&clients()), 404);
-    assert_eq!(fs::read_to_string(&settings).unwrap(), before.to_string());
-    fs::write(fixture.job.join("success"), []).unwrap();
-    let response = eventually(
-        &deadline,
-        "unlisted Gateway publishes after success",
-        || {
-            let response = clients();
-            (status(&response) == 200).then_some(response)
-        },
-    );
-    assert_eq!(body_json(&response)["clients"][0]["id"], "device");
 }

@@ -8,7 +8,6 @@ use super::{
 use crate::{
     app::ServerState,
     http::request::{Request, query_values},
-    modules::registry::{Protocol, Runtime},
     server::run_blocking,
     services::{
         configuration::{ChangeError, CommittedChange, after_commit, settings},
@@ -33,42 +32,31 @@ pub(crate) const PATH: &str = "/api/modules";
 
 fn panel_response(module: Module, request: Request<'_>, state: &ServerState) -> HttpReply {
     let snapshot = state.backend.modules.registry.running(module);
-    let source = snapshot.runtime.and_then(|runtime| {
+    let source = snapshot.runtime.and_then(|active| {
         let revision = query_values(request.target, "revision");
-        let digest = &runtime.artifact()?.digest;
-        match &runtime {
-            Runtime::V2(worker) => {
-                worker.panel(request.target.split_once('?').and_then(|(_, query)| {
-                    query
-                        .split('&')
-                        .find_map(|part| part.strip_prefix("revision="))
-                }))
-            }
-            Runtime::V3(active) => {
-                if query_values(request.target, "digest").as_slice() != [digest.as_str()] {
-                    return None;
-                }
-                let ids = query_values(request.target, "panel");
-                let [id] = ids.as_slice() else { return None };
-                let panel = active.panels.get(id)?;
-                if revision.as_slice() != [panel.revision.as_str()] {
-                    return None;
-                }
-                let reply = active
-                    .connection
-                    .call(
-                        READ_PANEL,
-                        json!(PanelRead {
-                            entry: panel.entry.clone(),
-                        }),
-                        Duration::from_secs(5),
-                    )
-                    .ok()?;
-                serde_json::from_value::<String>(reply)
-                    .ok()
-                    .filter(|source| !source.is_empty())
-            }
+        let digest = &active.artifact()?.digest;
+        if query_values(request.target, "digest").as_slice() != [digest.as_str()] {
+            return None;
         }
+        let ids = query_values(request.target, "panel");
+        let [id] = ids.as_slice() else { return None };
+        let panel = active.panels.get(id)?;
+        if revision.as_slice() != [panel.revision.as_str()] {
+            return None;
+        }
+        let reply = active
+            .connection
+            .call(
+                READ_PANEL,
+                json!(PanelRead {
+                    entry: panel.entry.clone(),
+                }),
+                Duration::from_secs(5),
+            )
+            .ok()?;
+        serde_json::from_value::<String>(reply)
+            .ok()
+            .filter(|source| !source.is_empty())
     });
     match source {
         Some(source) => HttpReply::new(200, source.into_bytes())
@@ -118,7 +106,7 @@ fn module_status(state: &ServerState) -> JsonReply {
         "modules":state.backend.modules.status(),
         "aero_removed_pairs":state.backend.modules
             .aero_pair_notice(&state.backend.configuration, false).unwrap_or_default(),
-        "migration_allowed":!crate::modules::legacy_policy(state).migration_restricted(),
+        "migration_allowed":!crate::modules::module_policy(state).migration_restricted(),
     }))
     .with_header("Cache-Control", "no-store")
 }
@@ -184,7 +172,7 @@ impl ModuleAction {
                 }
             };
         };
-        let result = crate::modules::legacy_policy(state).change_module(
+        let result = crate::modules::module_policy(state).change_module(
             module.id(),
             action,
             revision.as_deref(),
@@ -222,20 +210,14 @@ fn save_settings(body: Value, state: &ServerState, request_id: Option<&str>) -> 
         let generation = body["generation"].as_u64().ok_or_else(inactive)?;
         let registry = &state.backend.modules.registry;
         let panel = body["panel"].as_str();
-        let legacy_aero = module == Module::Aero
-            && panel == Some("settings")
-            && registry
-                .with_aero_generation((generation, Protocol::V2), || ())
-                .is_some();
-        if !legacy_aero
-            && !registry
-                .get(module.id())
-                .filter(|active| active.generation == generation)
-                .is_some_and(|active| {
-                    panel
-                        .and_then(|id| active.panels.get(id))
-                        .is_some_and(|panel| panel.requests.contains(&PanelRequest::SettingsWrite))
-                })
+        if !registry
+            .get(module.id())
+            .filter(|active| active.generation == generation)
+            .is_some_and(|active| {
+                panel
+                    .and_then(|id| active.panels.get(id))
+                    .is_some_and(|panel| panel.requests.contains(&PanelRequest::SettingsWrite))
+            })
         {
             return Err(inactive());
         }
@@ -261,7 +243,7 @@ fn save_settings(body: Value, state: &ServerState, request_id: Option<&str>) -> 
                     provider["decision_api"] = value.clone();
                 }
                 input["decision_provider"] = json!(id);
-                return Ok((input, None));
+                return Ok(input);
             }
             _ => return Err(invalid()),
         };
@@ -284,7 +266,7 @@ fn save_settings(body: Value, state: &ServerState, request_id: Option<&str>) -> 
             }
         }
         input[section] = json!(entries);
-        Ok((input, legacy_aero.then_some(generation)))
+        Ok(input)
     });
     match result {
         Ok(saved) => JsonReply::ok_json(&saved.stamp(json!({

@@ -128,7 +128,7 @@ fn refresh_sources(state: &ServerState) -> (Vec<RefreshSource>, Option<Projected
         &state.backend.configuration.vault,
         &state.backend.codex.auth_path,
     );
-    let projection = crate::modules::legacy_policy(state).account_projection(&config);
+    let projection = crate::modules::module_policy(state).account_projection(&config);
     let config = projection
         .as_ref()
         .map_or(&config, |projection| &projection.effective);

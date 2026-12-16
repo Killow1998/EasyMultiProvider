@@ -1,6 +1,4 @@
-use crate::support::modules::{
-    BuiltModule, Fault, HeldResponse, IDS, ModuleEmp, ModuleRelease, eventually,
-};
+use crate::support::modules::{BuiltModule, Fault, IDS, ModuleEmp, ModuleRelease, eventually};
 use crate::support::{
     Emp, NATIVE_TOKEN, Response, Upstream, UpstreamRequest, Workspace, http, write_file,
 };
@@ -8,13 +6,9 @@ use emp_test_support::{
     Deadline, test_timeout,
     websocket::{ClientWebSocket, WebSocketPoll},
 };
-#[cfg(target_os = "linux")]
-use emp_updater::worker::UPDATE_READY_WAIT;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
-#[cfg(target_os = "linux")]
-use std::{path::Path, process::Command, thread};
 
 const OLD_DEVICE_KEY: &str = "old-device-key";
 
@@ -452,316 +446,6 @@ fn m01_k2_normal_start_requires_install_and_restores_installed_modules_with_or_w
         .expect("module release server worker panicked");
 }
 
-#[cfg(target_os = "linux")]
-fn spawn_bundled_upgrade(
-    workspace: &Workspace,
-    command: Command,
-    job: &Path,
-    version: &str,
-    nonce: &str,
-) -> ModuleEmp {
-    thread::scope(|scope| {
-        let (emp, receipt) = ModuleEmp::spawn_with(workspace, command, || {
-            let deadline = Deadline::after(UPDATE_READY_WAIT.into());
-            scope.spawn(move || {
-                let ready = job.join("ready.json");
-                let expected = json!({"version":version,"nonce":nonce});
-                eventually(
-                    &deadline,
-                    "candidate Core did not acknowledge the update",
-                    || {
-                        let value: Value = serde_json::from_slice(&fs::read(&ready).ok()?).ok()?;
-                        (value == expected).then_some(())
-                    },
-                );
-                fs::write(job.join("success"), []).unwrap();
-            })
-        });
-        receipt.join().expect("confirm candidate Core startup");
-        emp
-    })
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "needs embedded transition payloads and current and next Team builds; run cargo xtask module-e2e"]
-fn m01_k2_bundled_update_restores_configured_or_enabled_modules() {
-    #[derive(PartialEq, Eq)]
-    enum TeamStart {
-        Absent,
-        Selected,
-        Previous,
-        MissingPrevious,
-    }
-
-    let modules = built_modules();
-    let team = BuiltModule::current("team");
-    let next_team = BuiltModule::next("team");
-    let release = ModuleRelease::start(&modules);
-    release.publish(&next_team, Fault::None);
-    let routes = Routes::new();
-    let installation = Workspace::new();
-    let built_core = Path::new(env!("CARGO_BIN_EXE_EMP"));
-    let executable = installation.root.join("EMP");
-    fs::copy(built_core, &executable).expect("copy packaged Core");
-    let version = env!("CARGO_PKG_VERSION");
-    assert_ne!(team.version, version, "Team must have its own version");
-    assert_eq!(UPDATE_READY_WAIT.get(), Duration::from_secs(60));
-
-    let cases: &[(&[&str], &[&str])] = &[
-        (&[], &[]),
-        (&["empty"], &[]),
-        (&["decision_provider"], &["decision"]),
-        (&["decision_api"], &["decision"]),
-        (&["gateway"], &["gateway"]),
-        (&["aggregate"], &["aggregate"]),
-        (&["decision_api", "aggregate"], &["decision", "aggregate"]),
-        (
-            &[
-                "decision_provider",
-                "decision_api",
-                "gateway_encrypted",
-                "aggregate",
-            ],
-            &["decision", "gateway", "aggregate"],
-        ),
-    ];
-    let legacy_install = |enabled| {
-        json!({"enabled":enabled, "versions":{"0.14.2":"0".repeat(64)},
-            "previous":{"version":"0.14.1", "digest":"1".repeat(64)}})
-    };
-    let decision = &modules[0];
-    let enable_without_package_change = (
-        &["decision_api"][..],
-        &["decision"][..],
-        json!({"decision":{"enabled":false,"versions":{(version):decision.digest},
-            "artifact":{"digest":decision.digest,"version":decision.version}}}),
-        false,
-        TeamStart::Absent,
-    );
-    let configured_cases = cases
-        .iter()
-        .map(|&(settings, expected)| (settings, expected, json!({}), false, TeamStart::Absent));
-    let cases = std::iter::once(enable_without_package_change)
-        .chain(configured_cases)
-        .chain([
-            (
-                &["aggregate"][..],
-                &["decision", "gateway", "aggregate"][..],
-                json!({"decision":legacy_install(true), "gateway":legacy_install(true),
-                    "aggregate":legacy_install(true), "team":{"enabled":true,
-                        "versions":{"0.14.2":"0".repeat(64)},
-                        "previous":{"digest":team.digest,"version":team.version}}}),
-                false,
-                TeamStart::Previous,
-            ),
-            (
-                &["aggregate"][..],
-                &["decision", "gateway", "aggregate"][..],
-                json!({"decision":legacy_install(true), "gateway":legacy_install(true),
-                    "aggregate":legacy_install(true), "team":legacy_install(true)}),
-                false,
-                TeamStart::MissingPrevious,
-            ),
-            (
-                &[][..],
-                &[][..],
-                json!({"team":{"enabled":true,"versions":{(version):team.digest}}}),
-                false,
-                TeamStart::Selected,
-            ),
-            (
-                &[][..],
-                &[][..],
-                json!({"decision":legacy_install(false)}),
-                false,
-                TeamStart::Absent,
-            ),
-            (
-                &["gateway_encrypted"][..],
-                &["gateway"][..],
-                json!({}),
-                true,
-                TeamStart::Absent,
-            ),
-        ]);
-    for (index, (settings, expected, mut expected_registry, damage_gateway, team_start)) in
-        cases.enumerate()
-    {
-        let workspace = routes.k2_workspace(settings);
-        let directory = workspace.root.join("state/modules");
-        let registry_path = directory.join("modules.json");
-        if expected_registry != json!({}) {
-            write_file(&registry_path, &expected_registry.to_string());
-        }
-        let team_active = matches!(team_start, TeamStart::Selected | TeamStart::Previous);
-        if team_active {
-            fs::copy(
-                built_core.with_file_name("empmod-team"),
-                directory.join(format!("team-{}", team.digest)),
-            )
-            .expect("stage the installed Team artifact");
-        }
-        let clients = workspace.root.join("state/gateway-clients.json");
-        let saved_clients = damage_gateway.then(|| {
-            let saved = fs::read(&clients).unwrap();
-            write_file(&clients, "{");
-            saved
-        });
-        let job = installation.root.join(format!(".emp-update-m01-{index}"));
-        let args = workspace.serve_arguments();
-        let nonce = format!("m01-{index}");
-        write_file(
-            &job.join("plan.json"),
-            &json!({"target":executable,"candidate":job.join("candidate"),"relative_binary":"",
-                "parents":[],"args":args,"version":version,"nonce":nonce})
-            .to_string(),
-        );
-        let ready = job.join("ready.json");
-        let mut command = workspace.command_for(&executable);
-        command.args(&args).env("EMP_UPDATE_READY", &ready);
-        release.configure_command(&mut command);
-        let emp = spawn_bundled_upgrade(&workspace, command, &job, version, &nonce);
-
-        let registry_bytes = fs::read(&registry_path).unwrap();
-        let registry: Value = serde_json::from_slice(&registry_bytes).unwrap();
-        let artifacts: Vec<_> = fs::read_dir(directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .filter(|name| name != "modules.json")
-            .collect();
-        assert_eq!(
-            artifacts.len(),
-            expected.len() + usize::from(team_active),
-            "settings={settings:?}: {artifacts:?}"
-        );
-        for module in &modules {
-            if expected.contains(&module.id.as_str()) {
-                if damage_gateway && module.id == "gateway" {
-                    let row = emp.status("gateway");
-                    assert_eq!(row["enabled"], true, "{row}");
-                    assert_eq!(row["active"], false, "{row}");
-                    assert_eq!(row["installed_version"], module.version, "{row}");
-                    assert_eq!(row["error"], "invalid_gateway_clients", "{row}");
-                } else {
-                    emp.active(module);
-                }
-                let install = expected_registry
-                    .as_object_mut()
-                    .unwrap()
-                    .entry(module.id.clone())
-                    .or_insert_with(|| json!({"versions":{}}));
-                install["enabled"] = json!(true);
-                install["versions"][version] = json!(module.digest);
-                install["artifact"] = json!({"digest":module.digest,"version":module.version});
-            } else {
-                let row = emp.status(&module.id);
-                assert_eq!(row["active"], false, "{row}");
-                assert_eq!(row["enabled"], false, "{row}");
-                if expected_registry.get(&module.id).is_none() {
-                    assert!(row["installed_version"].is_null(), "{row}");
-                }
-            }
-        }
-        assert_eq!(registry, expected_registry, "settings={settings:?}");
-        let team_status = emp.status("team");
-        let team_error = match team_start {
-            TeamStart::MissingPrevious => Some("incompatible_module"),
-            TeamStart::Absent | TeamStart::Selected | TeamStart::Previous => None,
-        };
-        assert_eq!(
-            team_status["enabled"],
-            team_start != TeamStart::Absent,
-            "{team_status}"
-        );
-        assert_eq!(team_status["active"], team_active, "{team_status}");
-        assert_eq!(team_status["error"], json!(team_error), "{team_status}");
-        assert_eq!(emp.status("aero")["active"], false);
-        if team_active {
-            assert_eq!(team_status["restart_required"], false, "{team_status}");
-            assert_eq!(
-                team_status["installed_version"], team.version,
-                "{team_status}"
-            );
-            assert_eq!(team_status["active_version"], team.version, "{team_status}");
-            assert_eq!(team_status["active_revision"], team.digest, "{team_status}");
-            let panel = emp.get("/assets/module-team.js");
-            assert_eq!(panel.status, 200, "{}", panel.text());
-            let updates = emp.post("/api/modules", &json!({"action":"check_updates"}));
-            assert_eq!(updates.status, 200, "{}", updates.text());
-            let updates = updates.json();
-            let offer = updates["updates"]
-                .as_array()
-                .expect("update offers")
-                .iter()
-                .find(|row| row["id"] == "team")
-                .expect("higher-version Team offer");
-            assert_eq!(offer["current_version"], team.version);
-            assert_eq!(offer["latest_version"], next_team.version);
-        }
-        if team_start == TeamStart::Previous {
-            emp.change("team", "disable");
-            let disabled = emp.status("team");
-            assert_eq!(disabled["enabled"], false, "{disabled}");
-            assert_eq!(disabled["active"], false, "{disabled}");
-            let mut disabled_registry = expected_registry.clone();
-            disabled_registry["team"]["enabled"] = json!(false);
-            let saved: Value = serde_json::from_slice(&fs::read(&registry_path).unwrap()).unwrap();
-            assert_eq!(saved, disabled_registry);
-
-            emp.change("team", "enable");
-            let enabled = emp.status("team");
-            assert_eq!(enabled["enabled"], true, "{enabled}");
-            assert_eq!(enabled["active"], true, "{enabled}");
-            assert_eq!(enabled["active_revision"], team.digest, "{enabled}");
-            assert!(enabled["error"].is_null(), "{enabled}");
-            assert_eq!(enabled["restart_required"], false, "{enabled}");
-            assert_eq!(fs::read(&registry_path).unwrap(), registry_bytes);
-        }
-        if expected.is_empty() {
-            assert_ok(
-                &routed(&emp, NATIVE_TOKEN, "first/model", "core-only"),
-                "first",
-            );
-            routes.assert_forwarded("first", "/v1/responses", "upstream-model");
-        }
-        if expected.contains(&"aggregate") {
-            exercise(&emp, "aggregate", &routes);
-        }
-        if settings.contains(&"decision_provider") && settings.contains(&"decision_api") {
-            exercise(&emp, "decision", &routes);
-        }
-        let emp = if let Some(saved) = saved_clients {
-            assert_eq!(fs::read(&clients).unwrap(), b"{");
-            emp.stop();
-            fs::write(clients, saved).unwrap();
-            let mut command = workspace.command_for(&executable);
-            command.args(workspace.serve_arguments());
-            let restarted = ModuleEmp::spawn(&workspace, command);
-            restarted.active(
-                modules
-                    .iter()
-                    .find(|module| module.id == "gateway")
-                    .unwrap(),
-            );
-            restarted
-        } else {
-            emp
-        };
-        if settings.contains(&"gateway") || settings.contains(&"gateway_encrypted") {
-            assert_ok(
-                &routed(&emp, OLD_DEVICE_KEY, "first/model", "old-device"),
-                "first",
-            );
-            routes.assert_forwarded("first", "/v1/responses", "upstream-model");
-        }
-        emp.stop();
-    }
-    release
-        .finish()
-        .expect("module release server worker panicked");
-}
-
 #[test]
 #[ignore = "needs current and next-version module binaries; see tests/support/modules.rs"]
 fn m02_decision_routes_to_default_and_overridden_real_services() {
@@ -772,7 +456,7 @@ fn m02_decision_routes_to_default_and_overridden_real_services() {
     let emp = release.start_emp(&workspace);
     emp.change("decision", "install");
     let pid = emp.active(&module);
-    assert_decision_panel(&emp, &module.digest);
+    assert_esm_panel(&emp, &module);
     exercise_decision_services(&emp, &routes);
     emp.change("decision", "disable");
     emp.assert_gone(pid);
@@ -802,31 +486,25 @@ fn m02_decision_routes_to_default_and_overridden_real_services() {
 }
 
 #[test]
-#[ignore = "needs both real Decision binaries; run cargo xtask module-e2e"]
-fn m02_decision_api3_cold_start_uses_one_worker_and_serves_the_legacy_urls() {
-    let mut api2 = BuiltModule::current("decision");
-    let mut api3 = BuiltModule::decision_api3();
+#[ignore = "needs the real Decision binary; run cargo xtask module-e2e"]
+fn m02_decision_cold_start_uses_one_worker_and_serves_the_legacy_urls() {
+    let mut module = BuiltModule::current("decision");
     let routes = Routes::new();
     let workspace = routes.configured_workspace("priority");
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
-    let (legacy, api2_starts) = api2.stage_with_start_log(&directory);
-    let (current, api3_starts) = api3.stage_with_start_log(&directory);
-    let installs = json!({"decision":{"enabled":true,"versions":{},
-        "artifact":legacy,"by_host_api":{"3":{"artifact":current}}}});
+    let (artifact, starts) = module.stage_with_start_log(&directory);
+    let installs = json!({"decision":module.record(&artifact)});
     write_file(&directory.join("modules.json"), &installs.to_string());
     let mut command = workspace.command();
     command.args(workspace.serve_arguments());
     let emp = ModuleEmp::spawn(&workspace, command);
-    let pid = emp.active(&api3);
-    emp.assert_not_running(&api2);
-    assert_esm_panel(&emp, &api3);
+    let pid = emp.active(&module);
+    assert_esm_panel(&emp, &module);
     exercise_decision_services(&emp, &routes);
-    assert_eq!(emp.active(&api3), pid);
-    emp.assert_not_running(&api2);
+    assert_eq!(emp.active(&module), pid);
     emp.stop();
-    assert_eq!(fs::read_to_string(api2_starts).unwrap(), "");
-    assert_eq!(fs::read_to_string(api3_starts).unwrap(), format!("{pid}\n"));
+    assert_eq!(fs::read_to_string(starts).unwrap(), format!("{pid}\n"));
 }
 
 fn assert_esm_panel(emp: &ModuleEmp, module: &BuiltModule) {
@@ -884,29 +562,6 @@ fn assert_esm_panel(emp: &ModuleEmp, module: &BuiltModule) {
         let response = emp.get(&url);
         assert_eq!(response.status, 404, "{url}: {}", response.text());
     }
-}
-
-fn assert_decision_panel(emp: &ModuleEmp, digest: &str) {
-    assert_eq!(
-        emp.status("decision")["ui"]["factory"],
-        "createDecisionSettings"
-    );
-    let path = "/assets/module-decision.js";
-    let source = include_bytes!("../../../emp-mod-decision/web/decision-settings.js");
-    for url in [path.into(), format!("{path}?revision={digest}")] {
-        let response = emp.get(&url);
-        assert_eq!(response.status, 200, "{url}: {}", response.text());
-        assert_eq!(
-            response.header("Content-Type"),
-            Some("text/javascript; charset=utf-8")
-        );
-        assert_eq!(response.header("Cache-Control"), Some("no-store"));
-        assert_eq!(response.body, source);
-    }
-    let stale = emp.get(&format!("{path}?revision=stale"));
-    assert_eq!(stale.status, 404);
-    assert_eq!(stale.header("Content-Type"), Some("text/plain"));
-    assert!(stale.body.is_empty());
 }
 
 fn assert_decision_credential(request: &UpstreamRequest, local_key: &str) {
@@ -1081,227 +736,187 @@ const REPORT_CALLS: &str = "/api/calls?start=0&end=4102444800";
 const SHARED_GATEWAY_KEY: &str =
     "emp-local-0000000000000000000000000000000000000000000000000000000000000001";
 
-fn start_gateway(
-    workspace: &Workspace,
-    api2: &mut BuiltModule,
-    api3: Option<&mut BuiltModule>,
-) -> (ModuleEmp, PathBuf, Option<PathBuf>) {
+fn start_gateway(workspace: &Workspace, gateway: &mut BuiltModule) -> (ModuleEmp, PathBuf) {
     let directory = workspace.root.join("state/modules");
     fs::create_dir_all(&directory).unwrap();
-    let (decision, _) = BuiltModule::current("decision").stage_with_start_log(&directory);
-    let (legacy, api2_starts) = api2.stage_with_start_log(&directory);
-    let mut installs = json!({
-        "decision":{"enabled":true,"versions":{},"artifact":decision},
-        "gateway":{"enabled":true,"versions":{},"artifact":legacy}
-    });
-    let api3_starts = api3.map(|api3| {
-        let (current, starts) = api3.stage_with_start_log(&directory);
-        installs["gateway"]["by_host_api"] = json!({"3":{"artifact":current}});
-        starts
+    let mut decision = BuiltModule::current("decision");
+    let (decision_artifact, _) = decision.stage_with_start_log(&directory);
+    let (artifact, starts) = gateway.stage_with_start_log(&directory);
+    let installs = json!({
+        "decision":decision.record(&decision_artifact),
+        "gateway":gateway.record(&artifact),
     });
     write_file(&directory.join("modules.json"), &installs.to_string());
     let mut command = workspace.command();
     command.args(workspace.serve_arguments());
-    (
-        ModuleEmp::spawn(workspace, command),
-        api2_starts,
-        api3_starts,
-    )
+    (ModuleEmp::spawn(workspace, command), starts)
 }
 
 #[test]
 #[ignore = "needs both real Gateway binaries; run cargo xtask module-e2e"]
-fn m02_gateway_api2_and_api3_enforce_the_same_device_contract() {
-    for v3 in [false, true] {
-        let mut api2 = BuiltModule::current("gateway");
-        let mut api3 = v3.then(BuiltModule::gateway_api3);
-        let routes = Routes::new();
-        let workspace = Workspace::new();
-        workspace.write_config(gateway_fixture_config(&routes));
-        write_file(
-            &workspace.root.join("state/gateway-key"),
-            SHARED_GATEWAY_KEY,
-        );
-        write_file(
-            &workspace.root.join("state/gateway-clients.json"),
-            &json!([{"id":"same-key-device","name":"Same key device","created_at":1.0,
-                "digest":format!("{:x}", Sha256::digest(SHARED_GATEWAY_KEY.as_bytes()))}])
-            .to_string(),
-        );
-        let (emp, api2_starts, api3_starts) = start_gateway(&workspace, &mut api2, api3.as_mut());
-        let module = api3.as_ref().unwrap_or(&api2);
-        let pid = emp.active(module);
-        if v3 {
-            emp.assert_not_running(&api2);
-        }
+fn m02_gateway_enforces_the_device_contract() {
+    let mut module = BuiltModule::current("gateway");
+    let routes = Routes::new();
+    let workspace = Workspace::new();
+    workspace.write_config(gateway_fixture_config(&routes));
+    write_file(
+        &workspace.root.join("state/gateway-key"),
+        SHARED_GATEWAY_KEY,
+    );
+    write_file(
+        &workspace.root.join("state/gateway-clients.json"),
+        &json!([{"id":"same-key-device","name":"Same key device","created_at":1.0,
+            "digest":format!("{:x}", Sha256::digest(SHARED_GATEWAY_KEY.as_bytes()))}])
+        .to_string(),
+    );
+    let (emp, starts) = start_gateway(&workspace, &mut module);
+    let pid = emp.active(&module);
+    assert_esm_panel(&emp, &module);
+    let device = gateway_client(&emp, &json!({"name":"  Desktop  "}));
+    let remaining = gateway_client(&emp, &json!({"name":"Laptop"}));
+    assert_eq!(device["name"], "Desktop");
+    assert_eq!(remaining["name"], "Laptop");
+    let device_key = device["api_key"].as_str().unwrap();
+    for (key, id, name) in [
+        (SHARED_GATEWAY_KEY, "shared", ""),
+        (device_key, device["id"].as_str().unwrap(), "Desktop"),
+        (
+            remaining["api_key"].as_str().unwrap(),
+            remaining["id"].as_str().unwrap(),
+            "Laptop",
+        ),
+    ] {
+        assert_ok(&routed(&emp, key, "first/model", "gateway-http"), "first");
+        let forwarded = routes.assert_forwarded("first", "/v1/responses", "upstream-model");
+        assert_gateway_caller(&emp, &forwarded, id, name);
+    }
+    let usage = report(
+        &emp,
+        "/api/gateway/usage?group=device&start=0&end=4102444800",
+    );
+    let rows = usage["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{usage}");
+    for client in [&device, &remaining] {
+        let row = rows
+            .iter()
+            .find(|row| row["caller_id"] == client["id"])
+            .unwrap();
+        assert_eq!(row["caller_name"], client["name"]);
+        assert_eq!(row["calls"], 1, "{row}");
+        assert_eq!(row["completed"], 1, "{row}");
+        assert_eq!(row["input_tokens"], 7, "{row}");
+        assert_eq!(row["output_tokens"], 3, "{row}");
+        assert_eq!(row["models"][0]["model"], "upstream-model", "{row}");
+    }
+    let denied = routed(&emp, device_key, "second/model", "gateway-forward");
+    assert_eq!(denied.status, 401, "{}", denied.text());
+    assert!(
+        denied
+            .text()
+            .contains("forward provider requires an incoming Authorization header")
+    );
+    routes.assert_idle();
+    assert_ok(
+        &routed(&emp, NATIVE_TOKEN, "second/model", "forward-control"),
+        "second",
+    );
+    let forwarded = routes.second.next_forwarded();
+    assert_eq!(
+        forwarded.headers["authorization"],
+        format!("Bearer {NATIVE_TOKEN}")
+    );
+    assert_eq!(emp.active(&module), pid);
 
-        if v3 {
-            assert_esm_panel(&emp, module);
-        } else {
-            let panel = emp.get(&format!(
-                "/assets/module-gateway.js?revision={}",
-                module.digest
-            ));
-            assert_eq!(panel.status, 200);
-            assert_eq!(
-                panel.body,
-                include_bytes!("../../../emp-mod-gateway/web/gateway-settings.js")
-            );
-            assert_eq!(
-                emp.status("gateway")["ui"]["factory"],
-                "createGatewaySettings"
-            );
-        }
-        let device = gateway_client(&emp, &json!({"name":"  Desktop  "}));
-        let remaining = gateway_client(&emp, &json!({"name":"Laptop"}));
-        assert_eq!(device["name"], "Desktop");
-        assert_eq!(remaining["name"], "Laptop");
-        let device_key = device["api_key"].as_str().unwrap();
-        for (key, id, name) in [
-            (SHARED_GATEWAY_KEY, "shared", ""),
-            (device_key, device["id"].as_str().unwrap(), "Desktop"),
-            (
-                remaining["api_key"].as_str().unwrap(),
-                remaining["id"].as_str().unwrap(),
-                "Laptop",
-            ),
-        ] {
-            assert_ok(&routed(&emp, key, "first/model", "gateway-http"), "first");
-            let forwarded = routes.assert_forwarded("first", "/v1/responses", "upstream-model");
-            assert_gateway_caller(&emp, &forwarded, id, name);
-        }
-        let usage = report(
+    for (method, body, message) in [
+        (
+            "POST",
+            json!({"name":"   "}),
+            "Caller name must contain 1–64 characters",
+        ),
+        ("POST", json!({"id":""}), "A device key ID is required"),
+        ("DELETE", json!({}), "A device key ID is required"),
+        ("POST", json!({"id":"missing"}), "Device key was not found"),
+    ] {
+        let reply = emp.api(method, GATEWAY_CLIENTS, Some(&body));
+        assert_eq!(reply.status, 400, "{}", reply.text());
+        assert_eq!(reply.json()["error"]["message"], message);
+    }
+    let absent = emp.api("DELETE", GATEWAY_CLIENTS, Some(&json!({"id":"missing"})));
+    assert_eq!(absent.json(), json!({"ok":true}));
+    let replacement = gateway_client(&emp, &json!({"id":device["id"]}));
+    assert_eq!(replacement["id"], device["id"]);
+    assert_eq!(replacement["name"], device["name"]);
+    assert_ne!(replacement["api_key"], device["api_key"]);
+    assert_eq!(
+        routed(&emp, device_key, "first/model", "superseded").status,
+        401
+    );
+    routes.assert_idle();
+
+    gateway_websocket(&emp, &routes, &replacement);
+    assert_eq!(
+        routed(
             &emp,
-            "/api/gateway/usage?group=device&start=0&end=4102444800",
-        );
-        let rows = usage["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), 3, "{usage}");
-        for client in [&device, &remaining] {
-            let row = rows
-                .iter()
-                .find(|row| row["caller_id"] == client["id"])
-                .unwrap();
-            assert_eq!(row["caller_name"], client["name"]);
-            assert_eq!(row["calls"], 1, "{row}");
-            assert_eq!(row["completed"], 1, "{row}");
-            assert_eq!(row["input_tokens"], 7, "{row}");
-            assert_eq!(row["output_tokens"], 3, "{row}");
-            assert_eq!(row["models"][0]["model"], "upstream-model", "{row}");
-        }
-        let denied = routed(&emp, device_key, "second/model", "gateway-forward");
-        assert_eq!(denied.status, 401, "{}", denied.text());
-        assert!(
-            denied
-                .text()
-                .contains("forward provider requires an incoming Authorization header")
-        );
-        routes.assert_idle();
-        assert_ok(
-            &routed(&emp, NATIVE_TOKEN, "second/model", "forward-control"),
-            "second",
-        );
-        let forwarded = routes.second.next_forwarded();
-        assert_eq!(
-            forwarded.headers["authorization"],
-            format!("Bearer {NATIVE_TOKEN}")
-        );
-        assert_eq!(emp.active(module), pid);
-        if v3 {
-            emp.assert_not_running(&api2);
-        }
-
-        for (method, body, message) in [
-            (
-                "POST",
-                json!({"name":"   "}),
-                "Caller name must contain 1–64 characters",
-            ),
-            ("POST", json!({"id":""}), "A device key ID is required"),
-            ("DELETE", json!({}), "A device key ID is required"),
-            ("POST", json!({"id":"missing"}), "Device key was not found"),
-        ] {
-            let reply = emp.api(method, GATEWAY_CLIENTS, Some(&body));
-            assert_eq!(reply.status, 400, "{}", reply.text());
-            assert_eq!(reply.json()["error"]["message"], message);
-        }
-        let absent = emp.api("DELETE", GATEWAY_CLIENTS, Some(&json!({"id":"missing"})));
-        assert_eq!(absent.json(), json!({"ok":true}));
-        let replacement = gateway_client(&emp, &json!({"id":device["id"]}));
-        assert_eq!(replacement["id"], device["id"]);
-        assert_eq!(replacement["name"], device["name"]);
-        assert_ne!(replacement["api_key"], device["api_key"]);
-        assert_eq!(
-            routed(&emp, device_key, "first/model", "superseded").status,
-            401
-        );
-        routes.assert_idle();
-
-        gateway_websocket(&emp, &routes, &replacement);
-        assert_eq!(
-            routed(
-                &emp,
-                replacement["api_key"].as_str().unwrap(),
-                "first/model",
-                "revoked"
-            )
-            .status,
-            401
-        );
-        routes.assert_idle();
-        assert_device_history(&emp, &replacement, &remaining);
-        let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
-        let mut forward = gateway_socket(&emp, remaining["api_key"].as_str().unwrap(), &deadline);
-        forward.send_json_before(
+            replacement["api_key"].as_str().unwrap(),
+            "first/model",
+            "revoked"
+        )
+        .status,
+        401
+    );
+    routes.assert_idle();
+    assert_device_history(&emp, &replacement, &remaining);
+    let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
+    let mut forward = gateway_socket(&emp, remaining["api_key"].as_str().unwrap(), &deadline);
+    forward
+        .send_json_before(
             &json!({"type":"response.create","model":"second/model","input":"Gateway WS forward"}),
             &deadline,
-        ).unwrap();
-        let frame = forward
-            .poll_receive_text_with_timeout(deadline.remaining())
-            .unwrap();
-        let WebSocketPoll::Text(text) = frame else {
-            panic!("unexpected Gateway WS forward frame: {frame:?}");
-        };
-        let event: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(event["type"], "error", "{event}");
-        assert_eq!(event["status"], denied.status, "{event}");
-        assert_eq!(
-            event["error"]["message"],
-            denied.json()["error"]["message"],
-            "{event}"
-        );
-        routes.assert_idle();
-        forward.close();
-        emp.change("gateway", "disable");
-        emp.assert_gone(pid);
-        assert_unavailable(&emp, "gateway", &routes);
-        assert_eq!(
-            routed(
-                &emp,
-                remaining["api_key"].as_str().unwrap(),
-                "first/model",
-                "disabled"
-            )
-            .status,
-            401
-        );
-        let local = http(
-            emp.port,
-            "POST",
-            "/v1/decisions",
-            &[
-                ("Authorization", &format!("Bearer {SHARED_GATEWAY_KEY}")),
-                ("Content-Type", "application/json"),
-            ],
-            br#"{"questions":{}}"#,
-        );
-        assert_ok(&local, "first");
-        routes.assert_forwarded("first", "/v1/decisions", "first-decision");
-        emp.stop();
-        if let Some(api3_starts) = api3_starts {
-            assert_eq!(fs::read_to_string(api2_starts).unwrap(), "");
-            assert_eq!(fs::read_to_string(api3_starts).unwrap(), format!("{pid}\n"));
-        }
-    }
+        )
+        .unwrap();
+    let frame = forward
+        .poll_receive_text_with_timeout(deadline.remaining())
+        .unwrap();
+    let WebSocketPoll::Text(text) = frame else {
+        panic!("unexpected Gateway WS forward frame: {frame:?}");
+    };
+    let event: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(event["type"], "error", "{event}");
+    assert_eq!(event["status"], denied.status, "{event}");
+    assert_eq!(
+        event["error"]["message"],
+        denied.json()["error"]["message"],
+        "{event}"
+    );
+    routes.assert_idle();
+    forward.close();
+    emp.change("gateway", "disable");
+    emp.assert_gone(pid);
+    assert_unavailable(&emp, "gateway", &routes);
+    assert_eq!(
+        routed(
+            &emp,
+            remaining["api_key"].as_str().unwrap(),
+            "first/model",
+            "disabled"
+        )
+        .status,
+        401
+    );
+    let local = http(
+        emp.port,
+        "POST",
+        "/v1/decisions",
+        &[
+            ("Authorization", &format!("Bearer {SHARED_GATEWAY_KEY}")),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"questions":{}}"#,
+    );
+    assert_ok(&local, "first");
+    routes.assert_forwarded("first", "/v1/decisions", "first-decision");
+    emp.stop();
+    assert_eq!(fs::read_to_string(starts).unwrap(), format!("{pid}\n"));
 }
 
 fn gateway_fixture_config(routes: &Routes) -> Value {
@@ -1442,171 +1057,143 @@ fn assert_device_history(emp: &Emp, revoked: &Value, remaining: &Value) {
 
 #[test]
 #[ignore = "needs both real Gateway binaries; run cargo xtask module-e2e"]
-fn m02_gateway_api2_and_api3_preserve_a_bad_device_file() {
-    for v3 in [false, true] {
-        let mut api2 = BuiltModule::current("gateway");
-        let mut api3 = v3.then(BuiltModule::gateway_api3);
-        let routes = Routes::new();
-        let workspace = routes.configured_workspace("priority");
-        let path = workspace.root.join("state/gateway-clients.json");
-        let bytes = format!("[{},", old_gateway_client());
-        write_file(&path, &bytes);
-        write_file(
-            &workspace.root.join("state/gateway-key"),
-            SHARED_GATEWAY_KEY,
-        );
-        let (emp, _, _) = start_gateway(&workspace, &mut api2, api3.as_mut());
-        let rejected = || {
-            assert_eq!(emp.status("gateway")["error"], "invalid_gateway_clients");
-            assert_unavailable(&emp, "gateway", &routes);
-            for key in [OLD_DEVICE_KEY, SHARED_GATEWAY_KEY] {
-                assert_eq!(
-                    routed(&emp, key, "first/model", "bad-device-store").status,
-                    401
-                );
-            }
-            for (method, body) in [
-                ("POST", json!({"name":"new device"})),
-                ("POST", json!({"id":"old-device"})),
-                ("DELETE", json!({"id":"old-device"})),
-            ] {
-                let reply = emp.api(method, GATEWAY_CLIENTS, Some(&body));
-                assert_eq!(reply.status, 404, "{}", reply.text());
-                assert_eq!(reply.json()["error"]["code"], "module_disabled");
-            }
-            routes.assert_idle();
-            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
-        };
-        rejected();
-        emp.change("gateway", "disable");
-        let enabled = emp.post("/api/modules", &json!({"id":"gateway","action":"enable"}));
-        assert_eq!(enabled.status, 409, "{}", enabled.text());
-        assert_eq!(enabled.json()["error"]["code"], "invalid_gateway_clients");
-        rejected();
-        emp.stop();
+fn m02_gateway_preserves_a_bad_device_file() {
+    let mut module = BuiltModule::current("gateway");
+    let routes = Routes::new();
+    let workspace = routes.configured_workspace("priority");
+    let path = workspace.root.join("state/gateway-clients.json");
+    let bytes = format!("[{},", old_gateway_client());
+    write_file(&path, &bytes);
+    write_file(
+        &workspace.root.join("state/gateway-key"),
+        SHARED_GATEWAY_KEY,
+    );
+    let (emp, _) = start_gateway(&workspace, &mut module);
+    let rejected = || {
+        assert_eq!(emp.status("gateway")["error"], "invalid_gateway_clients");
+        assert_unavailable(&emp, "gateway", &routes);
+        for key in [OLD_DEVICE_KEY, SHARED_GATEWAY_KEY] {
+            assert_eq!(
+                routed(&emp, key, "first/model", "bad-device-store").status,
+                401
+            );
+        }
+        for (method, body) in [
+            ("POST", json!({"name":"new device"})),
+            ("POST", json!({"id":"old-device"})),
+            ("DELETE", json!({"id":"old-device"})),
+        ] {
+            let reply = emp.api(method, GATEWAY_CLIENTS, Some(&body));
+            assert_eq!(reply.status, 404, "{}", reply.text());
+            assert_eq!(reply.json()["error"]["code"], "module_disabled");
+        }
+        routes.assert_idle();
         assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
-    }
+    };
+    rejected();
+    emp.change("gateway", "disable");
+    let enabled = emp.post("/api/modules", &json!({"id":"gateway","action":"enable"}));
+    assert_eq!(enabled.status, 409, "{}", enabled.text());
+    assert_eq!(enabled.json()["error"]["code"], "invalid_gateway_clients");
+    rejected();
+    emp.stop();
+    assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
 }
 
 #[test]
 #[ignore = "needs both real Aggregate binaries; run cargo xtask module-e2e"]
-fn m02_aggregate_api2_and_api3_enforce_the_same_routing_contract() {
-    for use_api3 in [false, true] {
-        let routes = Routes::new();
-        let workspace = aggregate_workspace(&routes);
-        let directory = workspace.root.join("state/modules");
-        fs::create_dir_all(&directory).unwrap();
-        let mut api2 = BuiltModule::current("aggregate");
-        let (legacy, api2_starts) = api2.stage_with_start_log(&directory);
-        let mut installs = json!({"aggregate":{"enabled":true,"versions":{},"artifact":legacy}});
-        let api3 = use_api3.then(|| {
-            let mut module = BuiltModule::aggregate_api3();
-            let (artifact, starts) = module.stage_with_start_log(&directory);
-            installs["aggregate"]["by_host_api"] = json!({"3":{"artifact":artifact}});
-            (module, starts)
-        });
-        write_file(&directory.join("modules.json"), &installs.to_string());
-        let mut command = workspace.command();
-        command.args(workspace.serve_arguments());
-        let emp = ModuleEmp::spawn(&workspace, command);
-        let module = api3.as_ref().map_or(&api2, |(module, _)| module);
-        let pid = emp.active(module);
-        if use_api3 {
-            assert_esm_panel(&emp, module);
-        } else {
-            let panel = emp.get(&format!(
-                "/assets/module-aggregate.js?revision={}",
-                module.digest
-            ));
-            assert_eq!(panel.status, 200, "{}", panel.text());
-            assert_eq!(
-                panel.body,
-                include_bytes!("../../../emp-mod-aggregate/web/aggregate-settings.js")
-            );
-        }
-        assert_aggregate_catalog(&emp, true);
+fn m02_aggregate_enforces_the_routing_contract() {
+    let routes = Routes::new();
+    let workspace = aggregate_workspace(&routes);
+    let directory = workspace.root.join("state/modules");
+    fs::create_dir_all(&directory).unwrap();
+    let mut module = BuiltModule::current("aggregate");
+    let (artifact, starts) = module.stage_with_start_log(&directory);
+    let installs = json!({"aggregate":module.record(&artifact)});
+    write_file(&directory.join("modules.json"), &installs.to_string());
+    let mut command = workspace.command();
+    command.args(workspace.serve_arguments());
+    let emp = ModuleEmp::spawn(&workspace, command);
+    let pid = emp.active(&module);
+    assert_esm_panel(&emp, &module);
+    assert_aggregate_catalog(&emp, true);
 
-        for (group, thread, session, account) in [
-            ("probe", "priority", "window", "a"),
-            ("balanced", "balanced", "window", "b"),
-            ("rotate", "thread-a", "window-1", "a"),
-            ("rotate", "thread-a", "window-2", "a"),
-            ("rotate", "thread-b", "window-2", "b"),
-            ("rotate", "thread-a", "window-3", "a"),
-            ("exhausted", "exhausted", "window", "a"),
-            ("local", "local", "window", "b"),
-        ] {
-            let reply = aggregate_request(&emp, group, thread, session);
-            assert_ok(&reply, "first");
-            assert_aggregate_account(&routes, account);
-        }
-        let mixed = aggregate_request(&emp, "mixed", "mixed", "window");
-        assert_eq!(mixed.status, 503, "{}", mixed.text());
-        assert_eq!(
-            mixed.json()["error"]["message"],
-            "EMP 请求处理出错\n[EMP] provider for model is missing or disabled: auto/mixed: quota balance requires accounts on the same subscription plan"
-        );
-        routes.assert_idle();
-
-        assert_eq!(emp.active(module), pid);
-        if let Some((_, starts)) = &api3 {
-            emp.assert_not_running(&api2);
-            assert_eq!(fs::read_to_string(&api2_starts).unwrap(), "");
-            assert_eq!(fs::read_to_string(starts).unwrap(), format!("{pid}\n"));
-        }
-        emp.change("aggregate", "disable");
-        emp.assert_gone(pid);
-        assert_aggregate_catalog(&emp, false);
-        let disabled = aggregate_request(&emp, "probe", "cooled", "window");
-        assert_eq!(disabled.status, 503, "{}", disabled.text());
-        assert_eq!(
-            disabled.json()["error"]["message"],
-            "EMP 请求处理出错\n[EMP] provider for model is missing or disabled: auto/probe: Aggregate Routing is disabled"
-        );
-        routes.assert_idle();
-        assert_ok(
-            &routed(&emp, SHARED_GATEWAY_KEY, "first/model", "direct-route"),
-            "first",
-        );
-        routes.assert_forwarded("first", "/v1/responses", "upstream-model");
-        emp.change("aggregate", "enable");
-        emp.active(module);
-        assert_ok(
-            &aggregate_request(&emp, "rotate", "thread-b", "window-3"),
-            "first",
-        );
-        assert_aggregate_account(&routes, "b");
-
-        for (session, account) in [
-            ("session-a", "a"),
-            ("session-b", "b"),
-            ("session-a", "a"),
-            ("session-b", "b"),
-        ] {
-            let reply = routed(&emp, SHARED_GATEWAY_KEY, "auto/rotate", session);
-            assert_ok(&reply, "first");
-            assert_aggregate_account(&routes, account);
-        }
-
-        routes.first.configure(
-            429,
-            "application/json",
-            br#"{"error":{"code":"rate_limit_exceeded","message":"fixture rate limit"}}"#,
-        );
-        let limited = aggregate_request(&emp, "probe", "cooled", "window");
-        assert_eq!(limited.status, 429, "{}", limited.text());
-        assert_aggregate_account(&routes, "a");
-        routes
-            .first
-            .reply_json(&json!({"id":"resp-first","object":"response",
-            "status":"completed","model":"upstream-model","output":[]}));
-        assert_ok(
-            &aggregate_request(&emp, "probe", "cooled", "window"),
-            "first",
-        );
-        assert_aggregate_account(&routes, "b");
-        emp.stop();
+    for (group, thread, session, account) in [
+        ("probe", "priority", "window", "a"),
+        ("balanced", "balanced", "window", "b"),
+        ("rotate", "thread-a", "window-1", "a"),
+        ("rotate", "thread-a", "window-2", "a"),
+        ("rotate", "thread-b", "window-2", "b"),
+        ("rotate", "thread-a", "window-3", "a"),
+        ("exhausted", "exhausted", "window", "a"),
+        ("local", "local", "window", "b"),
+    ] {
+        let reply = aggregate_request(&emp, group, thread, session);
+        assert_ok(&reply, "first");
+        assert_aggregate_account(&routes, account);
     }
+    let mixed = aggregate_request(&emp, "mixed", "mixed", "window");
+    assert_eq!(mixed.status, 503, "{}", mixed.text());
+    assert_eq!(
+        mixed.json()["error"]["message"],
+        "EMP 请求处理出错\n[EMP] provider for model is missing or disabled: auto/mixed: quota balance requires accounts on the same subscription plan"
+    );
+    routes.assert_idle();
+
+    assert_eq!(emp.active(&module), pid);
+    assert_eq!(fs::read_to_string(&starts).unwrap(), format!("{pid}\n"));
+    emp.change("aggregate", "disable");
+    emp.assert_gone(pid);
+    assert_aggregate_catalog(&emp, false);
+    let disabled = aggregate_request(&emp, "probe", "cooled", "window");
+    assert_eq!(disabled.status, 503, "{}", disabled.text());
+    assert_eq!(
+        disabled.json()["error"]["message"],
+        "EMP 请求处理出错\n[EMP] provider for model is missing or disabled: auto/probe: Aggregate Routing is disabled"
+    );
+    routes.assert_idle();
+    assert_ok(
+        &routed(&emp, SHARED_GATEWAY_KEY, "first/model", "direct-route"),
+        "first",
+    );
+    routes.assert_forwarded("first", "/v1/responses", "upstream-model");
+    emp.change("aggregate", "enable");
+    emp.active(&module);
+    assert_ok(
+        &aggregate_request(&emp, "rotate", "thread-b", "window-3"),
+        "first",
+    );
+    assert_aggregate_account(&routes, "b");
+
+    for (session, account) in [
+        ("session-a", "a"),
+        ("session-b", "b"),
+        ("session-a", "a"),
+        ("session-b", "b"),
+    ] {
+        let reply = routed(&emp, SHARED_GATEWAY_KEY, "auto/rotate", session);
+        assert_ok(&reply, "first");
+        assert_aggregate_account(&routes, account);
+    }
+
+    routes.first.configure(
+        429,
+        "application/json",
+        br#"{"error":{"code":"rate_limit_exceeded","message":"fixture rate limit"}}"#,
+    );
+    let limited = aggregate_request(&emp, "probe", "cooled", "window");
+    assert_eq!(limited.status, 429, "{}", limited.text());
+    assert_aggregate_account(&routes, "a");
+    routes
+        .first
+        .reply_json(&json!({"id":"resp-first","object":"response",
+        "status":"completed","model":"upstream-model","output":[]}));
+    assert_ok(
+        &aggregate_request(&emp, "probe", "cooled", "window"),
+        "first",
+    );
+    assert_aggregate_account(&routes, "b");
+    emp.stop();
 }
 
 fn aggregate_workspace(routes: &Routes) -> Workspace {
@@ -1712,117 +1299,4 @@ fn assert_aggregate_account(routes: &Routes, account: &str) {
     );
     assert_eq!(forwarded.body.unwrap()["model"], "upstream-model");
     routes.assert_idle();
-}
-
-#[test]
-#[ignore = "needs both real Gateway binaries; run cargo xtask module-e2e"]
-fn m02_gateway_switches_protocol_without_rewriting_the_device_store() {
-    let old = BuiltModule::current("gateway");
-    let next = BuiltModule::gateway_api3();
-    let release = ModuleRelease::start(std::slice::from_ref(&next));
-    let background = release.hold_release_list();
-    let routes = Routes::new();
-    let workspace = routes.configured_workspace("priority");
-    let path = workspace.root.join("state/modules/modules.json");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let legacy = old.stage(path.parent().unwrap());
-    let before = json!({"gateway":{"enabled":true,"artifact":legacy,"previous":legacy,
-        "versions":{"0.14.2":old.digest},"module_versions":{"0.14.2":old.version}}});
-    fs::write(&path, before.to_string()).unwrap();
-    let emp = release.start_emp(&workspace);
-    let mut background = HeldResponse::await_migration(background);
-    let core = emp.pid();
-    let pid = emp.active(&old);
-    let device = gateway_client(&emp, &json!({"name":"Carry device through update"}));
-    let key = device["api_key"].as_str().unwrap();
-    let credentials = workspace.root.join("state/gateway-clients.json");
-    let bytes = fs::read(&credentials).unwrap();
-    let verify = || {
-        assert_ok(
-            &routed(&emp, key, "first/model", "gateway-handoff"),
-            "first",
-        );
-        let forwarded = routes.assert_forwarded("first", "/v1/responses", "upstream-model");
-        assert_gateway_caller(
-            &emp,
-            &forwarded,
-            device["id"].as_str().unwrap(),
-            device["name"].as_str().unwrap(),
-        );
-    };
-    verify();
-    emp.change("gateway", "update");
-    assert_eq!(emp.pid(), core);
-    assert_ne!(emp.active(&next), pid);
-    emp.assert_gone(pid);
-    assert_eq!(fs::read(&credentials).unwrap(), bytes);
-    verify();
-    let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(
-        after["gateway"]["by_host_api"]["3"]["artifact"]["digest"],
-        next.digest
-    );
-    for field in ["artifact", "previous", "versions", "module_versions"] {
-        assert_eq!(after["gateway"][field], before["gateway"][field]);
-    }
-    assert_eq!(release.downloads(), 1);
-    emp.stop();
-    assert!(
-        background
-            .disconnected(&Deadline::after(crate::support::io_timeout()))
-            .unwrap()
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "needs the packaged Core and two real Gateway API2 versions; run cargo xtask module-e2e"]
-fn bundled_upgrade_preserves_every_legacy_field_in_a_dual_gateway_record() {
-    let previous = BuiltModule::current("gateway");
-    let selected = BuiltModule::next("gateway");
-    let routes = Routes::new();
-    let workspace = routes.k2_workspace(&["gateway_encrypted"]);
-    let directory = workspace.root.join("state/modules");
-    fs::create_dir_all(&directory).unwrap();
-    let selected_record = selected.stage(&directory);
-    let previous_record = previous.stage(&directory);
-    let before = json!({"gateway":{"enabled":true,"artifact":selected_record,"previous":previous_record,
-        "versions":{"0.14.2":previous.digest},"module_versions":{"0.14.2":previous.version},
-        "by_host_api":{"3":{"artifact":{"version":"3.0.0","digest":"0".repeat(64)}}}}});
-    let path = directory.join("modules.json");
-    fs::write(&path, before.to_string()).unwrap();
-    let installation = Workspace::new();
-    let executable = installation.root.join("EMP");
-    fs::copy(env!("CARGO_BIN_EXE_EMP"), &executable).unwrap();
-    let job = installation.root.join(".emp-update-dual-gateway");
-    let args = workspace.serve_arguments();
-    let nonce = "dual-gateway";
-    let version = env!("CARGO_PKG_VERSION");
-    write_file(
-        &job.join("plan.json"),
-        &json!({"target":executable,
-        "candidate":job.join("candidate"),"relative_binary":"","parents":[],
-        "args":args,"version":version,"nonce":nonce})
-        .to_string(),
-    );
-    let ready = job.join("ready.json");
-    // The recorded API3 file was never staged: Gateway keeps serving API2 and
-    // asks for a reinstall, which the empty local catalog cannot satisfy.
-    let release = ModuleRelease::start(&[]);
-    let mut command = workspace.command_for(&executable);
-    command.args(&args).env("EMP_UPDATE_READY", &ready);
-    release.configure_command(&mut command);
-    let emp = spawn_bundled_upgrade(&workspace, command, &job, version, nonce);
-    emp.active_reporting(&selected, Some("module_artifact_missing"));
-    let after = fs::read_to_string(&path).unwrap();
-    for field in ["artifact", "previous", "versions", "module_versions"] {
-        let raw = format!("{}:{}", json!(field), before["gateway"][field]);
-        assert!(after.contains(&raw), "{field}: {after}");
-    }
-    assert_ok(
-        &routed(&emp, OLD_DEVICE_KEY, "first/model", "dual-record"),
-        "first",
-    );
-    routes.assert_forwarded("first", "/v1/responses", "upstream-model");
-    emp.stop();
 }

@@ -1,3 +1,4 @@
+mod aero_routes;
 mod aggregate;
 pub(crate) mod backend;
 pub(crate) mod callbacks;
@@ -12,10 +13,10 @@ pub(crate) mod gateway_http;
 pub(crate) mod hooks;
 pub(crate) mod host;
 pub(crate) mod identity;
-mod legacy_v2;
 #[path = "modules/registry/panel_ui.rs"]
 mod panel_ui;
 pub(crate) mod planner;
+mod policy;
 pub mod process;
 pub mod registry;
 mod team;
@@ -30,10 +31,7 @@ pub(crate) use team_access::{
 
 pub use callbacks::CallbackHost;
 pub(crate) use gateway::GatewayClientsHandle;
-pub(crate) use legacy_v2::{
-    ActiveWorker, AeroRetirement, Call, CallParent, Callers, ProjectedAccounts, RefreshTarget,
-    TeamStateHandle, aero_callback, legacy_policy, legacy_runtime, legacy_url,
-};
+pub(crate) use policy::{ProjectedAccounts, RefreshTarget, TeamStateHandle, module_policy};
 
 fn call_error_code(error: emp_modules::peer::CallError) -> &'static str {
     use emp_modules::peer::CallError;

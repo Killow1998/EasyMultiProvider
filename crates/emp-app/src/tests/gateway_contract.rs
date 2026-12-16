@@ -4,7 +4,7 @@ use super::*;
 #[cfg(unix)]
 fn gateway_server() -> (TempDir, ServerHandle) {
     let directory = emp_test_support::fixture_dir().unwrap();
-    install_legacy_planners(directory.path(), &["gateway", "decision"]);
+    install_planners(directory.path(), &["gateway", "decision"]);
     let server = ServerHandle::start_with_config(
         Ipv4Addr::LOCALHOST.into(),
         0,
@@ -290,7 +290,7 @@ fn jev_decisions_forward_the_body_and_provider_key_without_entering_the_model_ca
         }
     });
     let directory = emp_test_support::fixture_dir().unwrap();
-    install_legacy_planners(directory.path(), &["gateway", "decision"]);
+    install_planners(directory.path(), &["gateway", "decision"]);
     let config = directory.path().join("config.json");
     std::fs::write(&config, serde_json::to_vec(&json!({
         "providers":[{"id":"openrouter","base_url":endpoint,"auth_mode":"api_key","api_key":"provider-fixture"}],
@@ -374,7 +374,7 @@ fn decision_settings_persist_and_route_native_payloads_with_per_service_defaults
         }
     });
     let directory = emp_test_support::fixture_dir().unwrap();
-    install_legacy_planners(directory.path(), &["gateway", "decision"]);
+    install_planners(directory.path(), &["gateway", "decision"]);
     let config = directory.path().join("config.json");
     let providers = [
         ("openai", "/openai/v1/decisions", "openai", "gpt-6-luna"),

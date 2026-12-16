@@ -37,7 +37,7 @@ pub(super) fn automatic(
         .and_then(|auth| emp_codex::account_auth_headers(&auth))
         .map(|_| ("@native", native_quota.as_ref(), &Value::Null));
     let mut first_highest_headroom: Option<(&str, Option<f64>)> = None;
-    let scan = crate::modules::legacy_policy(state).subscription_scan(context);
+    let scan = crate::modules::module_policy(state).subscription_scan(context);
     for (id, quota, account) in native.into_iter().chain(imported) {
         if limited.contains_key(id)
             || !image_supported(quota)
@@ -84,7 +84,7 @@ pub(super) fn account_route(
             RouteSource::ImplicitNative,
         )
     } else {
-        let policy = crate::modules::legacy_policy(state);
+        let policy = crate::modules::module_policy(state);
         if policy.unavailable_projection(config, id) {
             return Err(crate::modules::TeamRequestDenied::ModuleUnavailable.public_error(state));
         }

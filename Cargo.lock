@@ -861,8 +861,9 @@ dependencies = [
  "emp-context",
  "emp-domain",
  "emp-files",
- "emp-mod-aggregate",
- "emp-mod-gateway",
+ "emp-mod-aggregate-api3",
+ "emp-mod-decision-api3",
+ "emp-mod-gateway-api3",
  "emp-mod-team-api3",
  "emp-modules",
  "emp-process",
@@ -1026,68 +1027,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "emp-mod-aggregate"
-version = "0.10.11-beta"
-dependencies = [
- "emp-modules",
- "serde_json",
-]
-
-[[package]]
 name = "emp-mod-aggregate-api3"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
- "emp-mod-aggregate",
  "emp-modules",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "emp-mod-decision"
-version = "0.10.11-beta"
-dependencies = [
- "emp-modules",
- "serde_json",
- "url",
 ]
 
 [[package]]
 name = "emp-mod-decision-api3"
-version = "0.11.0"
-dependencies = [
- "emp-mod-decision",
- "emp-modules",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "emp-mod-gateway"
-version = "0.10.11-beta"
-dependencies = [
- "emp-modules",
- "serde_json",
-]
-
-[[package]]
-name = "emp-mod-gateway-api3"
-version = "0.11.0"
-dependencies = [
- "emp-mod-gateway",
- "emp-modules",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "emp-mod-team"
-version = "0.10.14-beta"
+version = "0.11.1"
 dependencies = [
  "emp-modules",
  "serde",
  "serde_json",
  "url",
+]
+
+[[package]]
+name = "emp-mod-gateway-api3"
+version = "0.11.1"
+dependencies = [
+ "emp-modules",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

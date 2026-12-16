@@ -1,10 +1,7 @@
 use crate::{
     PRODUCT_NAME, Result, VERSION, copy, make_executable, project_root, run_command, windows,
 };
-use emp_modules::{
-    Module,
-    legacy_v2::{self, Hello},
-};
+use emp_modules::Module;
 use emp_modules::{
     handshake::{Capabilities, INITIALIZE, Initialize, Initialized},
     manifest::{
@@ -18,7 +15,7 @@ use emp_process::OwnedProcessTree;
 use emp_updater::worker::{MACOS_BUNDLE_BINARY, MACOS_LEGACY_BINARY};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
@@ -161,12 +158,11 @@ fn build(root: &Path, skip_service_smoke: bool) -> Result<Vec<PathBuf>> {
     } else {
         None
     };
-    let manifest = build_root.join("transition.rs");
     let build_targets = build_root.join("target");
     fs::create_dir(&build_targets).map_err(|error| error.to_string())?;
     let frozen_target = tempfile::tempdir_in(build_targets).map_err(|error| error.to_string())?;
-    let modules = build_frozen_modules(source.path(), frozen_target.path(), &artifacts, &manifest)?;
-    let executable = build_binary(root, target, resource.as_deref(), &manifest)?;
+    let modules = build_frozen_modules(source.path(), frozen_target.path(), &artifacts)?;
+    let executable = build_binary(root, target, resource.as_deref())?;
     if target.os == Os::Windows {
         windows::validate_executable(&executable, VERSION)?;
     }
@@ -262,17 +258,15 @@ fn release_directory(root: &Path) -> PathBuf {
 
 pub fn run_module(args: &[String]) -> Result {
     let usage = || {
-        "usage: cargo xtask package-module <decision|gateway|aggregate|team|aero> [--host-api 3] [--output DIR]"
+        "usage: cargo xtask package-module <decision|gateway|aggregate|team|aero> --host-api 3 [--output DIR]"
             .to_owned()
     };
-    let (id, api3, output) = match args {
-        [id] => (id, false, project_root().join("artifacts")),
-        [id, flag, path] if flag == "--output" => (id, false, PathBuf::from(path)),
+    let (id, output) = match args {
         [id, flag, api] if flag == "--host-api" && api == "3" => {
-            (id, true, project_root().join("artifacts/3"))
+            (id, project_root().join("artifacts/3"))
         }
         [id, flag, api, out, path] if flag == "--host-api" && api == "3" && out == "--output" => {
-            (id, true, PathBuf::from(path))
+            (id, PathBuf::from(path))
         }
         _ => return Err(usage()),
     };
@@ -281,42 +275,21 @@ pub fn run_module(args: &[String]) -> Result {
         .find(|module| module.id() == id)
         .ok_or_else(usage)?;
     let root = project_root();
-    let asset = if !api3 && module == Module::Aero {
-        crate::release::AERO_API2.resolve(&output, None)?
-    } else {
-        fs::create_dir_all(&output)
-            .map_err(|error| format!("create {}: {error}", output.display()))?;
-        let build = if api3 {
-            ModuleBuild::Api3
-        } else {
-            ModuleBuild::StandaloneV2
-        };
-        build_modules(&root, &output, &[module], build)?.remove(0)
-    };
-    if api3 || module == Module::Aero {
-        let asset = crate::physical(&asset)?;
-        let version = if api3 {
-            crate::release::api3_version(&root, module)?
-        } else {
-            crate::release::AERO_API2.version.into()
-        };
-        println!(
-            "{}",
-            serde_json::json!({
-                "asset": asset,
-                "checksum": asset.with_added_extension("sha256"),
-                "version": version,
-            }),
-        );
-    } else {
-        let checksum = write_checksum(&asset)?;
-        println!("{}\n{}", asset.display(), checksum.display());
-    }
+    fs::create_dir_all(&output).map_err(|error| format!("create {}: {error}", output.display()))?;
+    let asset = crate::physical(&build_modules(&root, &output, &[module])?.remove(0))?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "asset": asset,
+            "checksum": asset.with_added_extension("sha256"),
+            "version": crate::release::api3_version(&root, module)?,
+        }),
+    );
     Ok(())
 }
 
 pub(crate) fn build_aero_api3(output: &Path) -> Result<PathBuf> {
-    Ok(build_modules(&project_root(), output, &[Module::Aero], ModuleBuild::Api3)?.remove(0))
+    Ok(build_modules(&project_root(), output, &[Module::Aero])?.remove(0))
 }
 
 type PackageProbe = (ModuleManifest, Capabilities);
@@ -661,20 +634,15 @@ fn wait_for_api3_shutdown(
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ModuleBuild<'a> {
-    StandaloneV2,
-    BundledV2(&'a str),
-    Api3,
-}
-
+/// Builds official modules. `frozen_core` selects the byte-frozen API2 build
+/// that ships beside a Core release; otherwise the API3 crates are built.
 fn module_build_command(
     root: &Path,
     modules: &[Module],
-    build: ModuleBuild<'_>,
+    frozen_core: Option<&str>,
     target: Option<&Path>,
 ) -> Result<(Command, &'static str)> {
-    let mut command = if matches!(build, ModuleBuild::BundledV2(_)) {
+    let mut command = if frozen_core.is_some() {
         let mut cargo = Command::new("cargo");
         cargo.env_remove("RUSTUP_TOOLCHAIN");
         cargo
@@ -684,24 +652,16 @@ fn module_build_command(
     command
         .current_dir(root)
         .args(["build", "--locked", "--release", "--bins"]);
-    let suffix = if build == ModuleBuild::Api3 {
-        "-api3"
-    } else {
-        ""
-    };
+    let suffix = if frozen_core.is_some() { "" } else { "-api3" };
     for module in modules {
         command
             .arg("-p")
             .arg(format!("emp-mod-{}{suffix}", module.id()));
     }
-    match build {
-        ModuleBuild::BundledV2(version) => {
-            command.env("EMP_LEGACY_CORE_VERSION", version);
-        }
-        ModuleBuild::StandaloneV2 | ModuleBuild::Api3 => {
-            command.env_remove("EMP_LEGACY_CORE_VERSION");
-        }
-    }
+    match frozen_core {
+        Some(version) => command.env("EMP_LEGACY_CORE_VERSION", version),
+        None => command.env_remove("EMP_LEGACY_CORE_VERSION"),
+    };
     if let Some(path) = target {
         command.env("CARGO_TARGET_DIR", path);
     }
@@ -709,17 +669,9 @@ fn module_build_command(
     Ok((command, suffix))
 }
 
-fn build_modules(
-    root: &Path,
-    artifacts: &Path,
-    modules: &[Module],
-    build: ModuleBuild<'_>,
-) -> Result<Vec<PathBuf>> {
-    let api3 = build == ModuleBuild::Api3;
-    let (mut command, suffix) = module_build_command(root, modules, build, None)?;
-    if api3 {
-        command.stdout(Stdio::from(io::stderr()));
-    }
+fn build_modules(root: &Path, artifacts: &Path, modules: &[Module]) -> Result<Vec<PathBuf>> {
+    let (mut command, suffix) = module_build_command(root, modules, None, None)?;
+    command.stdout(Stdio::from(io::stderr()));
     run_command(&mut command)?;
     let target = release_directory(root);
     modules
@@ -730,40 +682,25 @@ fn build_modules(
                 module.id(),
                 std::env::consts::EXE_SUFFIX
             ));
-            if api3 {
-                let crate_root = root.join(format!("crates/emp-mod-{}{suffix}", module.id()));
-                let version = crate::release::api3_version(root, *module)?;
-                return package_api3(
-                    artifacts,
-                    *module,
-                    |stage| {
-                        let staged = stage.join(module.asset());
-                        copy(&binary, &staged)?;
-                        make_executable(&staged)?;
-                        Ok(staged)
-                    },
-                    |staged| {
-                        probe_rust_api3(
-                            *module,
-                            &crate_root,
-                            &version,
-                            Command::new(staged),
-                            staged,
-                        )
-                    },
-                );
-            }
-            let (_, version) = probe_api2(&binary, *module)?;
-            if *module == Module::Team && version != module.version() {
-                return Err(format!(
-                    "Team server version {version} does not match {}",
-                    module.version()
-                ));
-            }
-            let artifact = artifacts.join(module.asset());
-            copy(&binary, &artifact)?;
-            make_executable(&artifact)?;
-            Ok(artifact)
+            let crate_root = root.join(format!("crates/emp-mod-{}{suffix}", module.id()));
+            let version = crate::release::api3_version(root, *module)?;
+            package_api3(
+                artifacts,
+                *module,
+                |stage| {
+                    let staged = stage.join(format!(
+                        "empmod-{}{suffix}{}",
+                        module.id(),
+                        std::env::consts::EXE_SUFFIX
+                    ));
+                    copy(&binary, &staged)?;
+                    make_executable(&staged)?;
+                    Ok(staged)
+                },
+                |staged| {
+                    probe_rust_api3(*module, &crate_root, &version, Command::new(staged), staged)
+                },
+            )
         })
         .collect()
 }
@@ -793,33 +730,7 @@ fn frozen_source(root: &Path) -> Result<tempfile::TempDir> {
     Ok(snapshot)
 }
 
-pub(crate) fn probe_api2(binary: &Path, module: Module) -> Result<(String, String)> {
-    let handshake = Command::new(crate::physical(binary)?)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("{}: {error}", binary.display()))?;
-    let hello: Hello = serde_json::from_slice(&handshake.stdout)
-        .map_err(|_| format!("Invalid module handshake for {}", module.id()))?;
-    if !handshake.status.success()
-        || hello.module != module
-        || hello.protocol != legacy_v2::PROTOCOL
-        || hello.host_api != Some(legacy_v2::HOST_API)
-    {
-        return Err(format!("Invalid module handshake for {}", module.id()));
-    }
-    let version = hello
-        .module_version
-        .filter(|version| !version.is_empty())
-        .ok_or_else(|| format!("Missing API2 module version for {}", module.id()))?;
-    Ok((hello.version, version))
-}
-
-fn build_frozen_modules(
-    root: &Path,
-    target: &Path,
-    artifacts: &Path,
-    manifest: &Path,
-) -> Result<Vec<PathBuf>> {
+fn build_frozen_modules(root: &Path, target: &Path, artifacts: &Path) -> Result<Vec<PathBuf>> {
     let version_at = |path: PathBuf, key| {
         let source =
             fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -828,23 +739,19 @@ fn build_frozen_modules(
             .ok_or_else(|| format!("{}: missing {key}", path.display()))
     };
     let core = version_at(root.join("Cargo.toml"), "workspace.version")?;
-    let (mut command, _) = module_build_command(
-        root,
-        &Module::STANDARD,
-        ModuleBuild::BundledV2(&core),
-        Some(target),
-    )?;
+    let (mut command, _) =
+        module_build_command(root, &crate::api2::STANDARD, Some(&core), Some(target))?;
     run_command(&mut command)?;
-    let mut verified = BTreeMap::new();
-    for module in Module::STANDARD {
+    let mut verified = Vec::new();
+    for module in crate::api2::STANDARD {
         let name = module.id();
         let binary = target
             .join("release")
             .join(format!("empmod-{name}{}", std::env::consts::EXE_SUFFIX));
-        let asset = artifacts.join(module.asset());
+        let asset = artifacts.join(crate::api2::asset(module));
         copy(&binary, &asset)?;
         make_executable(&asset)?;
-        let (hello, version) = probe_api2(&asset, module)?;
+        let (hello, version) = crate::api2::probe(&asset, module)?;
         let expected = version_at(
             root.join(format!("crates/emp-mod-{name}/Cargo.toml")),
             "version",
@@ -856,39 +763,18 @@ fn build_frozen_modules(
         }
         println!(
             "{} Hello.version={hello} module_version={version} size={} sha256={}",
-            module.asset(),
+            crate::api2::asset(module),
             fs::metadata(&asset)
                 .map_err(|error| error.to_string())?
                 .len(),
             crate::sha256_file(&asset)?
         );
-        verified.insert(module, (asset, version));
+        verified.push(asset);
     }
-    write_transition_manifest(manifest, |module| Ok(verified[&module].clone()))?;
-    Ok(verified.into_values().map(|(asset, _)| asset).collect())
+    Ok(verified)
 }
 
-pub(crate) fn write_transition_manifest(
-    manifest: &Path,
-    payload: impl Fn(Module) -> Result<(PathBuf, String)>,
-) -> Result {
-    let mut entries = Vec::new();
-    for module in [Module::Gateway, Module::Aggregate, Module::Decision] {
-        let (path, version) = payload(module)?;
-        entries.push(format!(
-            "(Module::{module:?}, include_bytes!({path:?}), {:?}, {version:?})",
-            crate::sha256_file(&path)?
-        ));
-    }
-    fs::write(manifest, format!("&[{}]", entries.join(","))).map_err(|error| error.to_string())
-}
-
-fn build_binary(
-    root: &Path,
-    target: Target,
-    resource: Option<&Path>,
-    transition: &Path,
-) -> Result<PathBuf> {
+fn build_binary(root: &Path, target: Target, resource: Option<&Path>) -> Result<PathBuf> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let version = Command::new(&cargo)
         .arg("--version")
@@ -900,9 +786,7 @@ fn build_binary(
         ));
     }
     let mut command = Command::new(&cargo);
-    command
-        .current_dir(root)
-        .env("EMP_TRANSITION_MANIFEST", transition);
+    command.current_dir(root);
     if std::env::var("CARGO_NET_OFFLINE")
         .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
     {
@@ -1518,7 +1402,11 @@ fn write_dmg(
 
 pub(crate) fn write_team_package(binary: &Path, directory: &Path) -> Result {
     fs::create_dir_all(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
-    let artifact = directory.join(Module::Team.asset());
+    let artifact = directory.join(emp_updater::release::api3_asset(
+        "team",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    ));
     copy(binary, &artifact)?;
     make_executable(&artifact)?;
     write_checksum(&artifact)?;

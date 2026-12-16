@@ -4,6 +4,7 @@ use emp_modules::manifest::HookPhase;
 
 mod catalog;
 mod completion;
+mod refresh_locks;
 mod settings;
 
 const SCHEDULING_MARGIN_MS: u128 = 1_000;
@@ -224,7 +225,7 @@ fn project_accounts_continues_after_a_non_team_protocol_error() {
     );
     let state = &case.server.state;
     let config = state.backend.configuration.snapshot().unwrap();
-    let projected = crate::modules::legacy_policy(state)
+    let projected = crate::modules::module_policy(state)
         .account_projection(&config)
         .unwrap();
     assert_eq!(
@@ -261,7 +262,7 @@ fn account_projection_obeys_the_parent_deadline() {
     );
     let state = &server.state;
     let deadline = std::time::Instant::now() + HookPhase::ProjectAccounts.local_budget() / 5;
-    let policy = crate::modules::legacy_policy(state);
+    let policy = crate::modules::module_policy(state);
     let hooks = policy.call_hooks(None, None);
     let result = state.backend.transport.runtime.block_on(
         policy.refresh_target_until(
@@ -351,7 +352,7 @@ fn refresh_cancellation_preserves_an_admitted_team_ack() {
         let (mut sender, receiver) = tokio::sync::oneshot::channel();
         let mut cancel = crate::server::disconnect::UpstreamCancel::Response(&mut sender);
         let headers = Default::default();
-        let policy = crate::modules::legacy_policy(state);
+        let policy = crate::modules::module_policy(state);
         let refresh = policy.refresh_target_until(
             "selected",
             crate::modules::AccessContext::new(&headers, Some(&mut cancel)),
@@ -637,7 +638,7 @@ fn api3_access_uses_the_parent_deadline_and_cancels_the_hook() {
     let case = Case::new(project(json!({"selected":SHARED})), json!("block"));
     let state = &case.server.state;
     let deadline = std::time::Instant::now() + test_timeout(Duration::from_secs(1)).duration();
-    let error = crate::modules::legacy_policy(state)
+    let error = crate::modules::module_policy(state)
         .account_access(
             crate::modules::AccessOperation::Search,
             "codex-native",
@@ -750,7 +751,7 @@ fn api3_buffered_responses_candidate_uses_request_deadline() {
         "missing-test-codex",
         Some(client),
         |root, config| {
-            crate::tests::install_legacy_planners(root, &["aggregate"]);
+            crate::tests::install_planners(root, &["aggregate"]);
             config["model_groups"] = json!([{"id":"auto/fixture","name":"Fixture","policy":"priority",
                 "sources":["selected/gpt-6.1-sol","other/gpt-6.1-sol"]}]);
         },
@@ -1230,7 +1231,7 @@ fn websocket_aggregate_cancellation(queue_next: bool) {
         &upstream.base_url(),
         "missing-test-codex",
         |root, config| {
-            crate::tests::install_legacy_planners(root, &["aggregate"]);
+            crate::tests::install_planners(root, &["aggregate"]);
             config["model_groups"] = json!([{"id":"auto/fixture","name":"Fixture","policy":"priority",
             "sources":["selected/gpt-6.1-sol","other/gpt-6.1-sol"]}]);
         },

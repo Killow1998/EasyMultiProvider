@@ -1,9 +1,6 @@
 use crate::{
     http::response::status_text,
-    modules::{
-        Call, CallParent,
-        callbacks::{CallbackCancel, OperationRef},
-    },
+    modules::callbacks::{CallbackCancel, OperationRef},
     server::{
         connection::{ForwardCancellation, ForwardSignal},
         disconnect::{DisconnectMonitor, UpstreamCancel},
@@ -155,14 +152,12 @@ pub(crate) struct BodyOutput<'a> {
 
 enum ResponseWork {
     Request(BusinessToken),
-    Delegated(Call),
     Backend(OperationRef),
 }
 
 impl ResponseWork {
     fn handoff(work: Option<Self>, delivered: bool, publish: impl FnOnce()) {
         match work {
-            Some(Self::Delegated(mut call)) => call.finish_with(publish),
             Some(Self::Backend(mut operation)) => operation.finish_with(delivered, |_| {}, publish),
             Some(Self::Request(business)) => business.finish_with(publish),
             None => publish(),
@@ -231,16 +226,6 @@ impl<'a> BodyOutput<'a> {
             unreachable!("an inference request delegates once");
         };
         business
-    }
-
-    pub(crate) fn delegate(
-        &mut self,
-        delegate: impl FnOnce(&mut dyn FnMut() -> CallParent) -> Option<Call>,
-    ) -> Option<String> {
-        let call = delegate(&mut || CallParent::Request(self.take_business()))?;
-        let key = call.key.clone();
-        self.work = Some(ResponseWork::Delegated(call));
-        Some(key)
     }
 
     pub(crate) fn attach_backend(&mut self, operation: OperationRef) {

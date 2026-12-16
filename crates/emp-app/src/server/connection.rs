@@ -293,12 +293,7 @@ pub(super) async fn drive_http(
     let request = head.as_ref().ok().map(|head| head.raw.request());
     let (permit, delegation, cancellation) = match intake {
         HttpIntake::Public(intake) => {
-            let Some((permit, delegation)) = intake.admit(request, &state, Some(peer.ip())) else {
-                let _ =
-                    run_blocking(move || super::request_rejected(&state, "connection_capacity"))
-                        .await;
-                return;
-            };
+            let (permit, delegation) = intake.admit();
             (permit, delegation, None)
         }
         HttpIntake::Callback(head_permit, cutoff) => {

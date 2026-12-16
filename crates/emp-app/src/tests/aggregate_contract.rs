@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 fn subscription_balance_keeps_affinity_and_follows_actual_account_after_native_login_changes() {
     let endpoint = "http://127.0.0.1:9/v1";
     let directory = emp_test_support::fixture_dir().unwrap();
-    super::install_legacy_planners(directory.path(), &["aggregate"]);
+    super::install_planners(directory.path(), &["aggregate"]);
     let (_directory, server, config) = make_review_server_in(
         directory,
         endpoint,
@@ -180,7 +180,7 @@ fn guardian_uses_the_parent_aggregate_binding_without_binding_the_review_thread(
         vec![br#"{"id":"upstream","object":"response","status":"completed","output":[]}"#.to_vec()],
     );
     let directory = emp_test_support::fixture_dir().unwrap();
-    super::install_legacy_planners(directory.path(), &["aggregate"]);
+    super::install_planners(directory.path(), &["aggregate"]);
     let (_directory, server) =
         configured_protocol_server_in(directory, &upstream.base_url(), "responses", "api_key");
     let configuration = server.state.backend.configuration.test_config();
@@ -249,7 +249,7 @@ fn guardian_explicit_aggregate(bound: bool) {
         "id":"resp_aggregate_approval","object":"response","status":"completed","output":[]
     }));
     let directory = emp_test_support::fixture_dir().unwrap();
-    super::install_legacy_planners(directory.path(), &["aggregate"]);
+    super::install_planners(directory.path(), &["aggregate"]);
     let (_directory, server) =
         configured_protocol_server_in(directory, &upstream.base_url(), "responses", "api_key");
     let configuration = server.state.backend.configuration.test_config();
@@ -327,7 +327,7 @@ fn guardian_explicit_aggregate_keeps_the_parent_alias_on_a_shared_upstream() {
         vec![br#"{"id":"upstream","object":"response","status":"completed","output":[]}"#.to_vec()],
     );
     let directory = emp_test_support::fixture_dir().unwrap();
-    super::install_legacy_planners(directory.path(), &["aggregate"]);
+    super::install_planners(directory.path(), &["aggregate"]);
     let (_directory, server) =
         configured_protocol_server_in(directory, &upstream.base_url(), "responses", "api_key");
     let configuration = server.state.backend.configuration.test_config();
@@ -383,7 +383,7 @@ fn guardian_explicit_aggregate_keeps_the_parent_alias_on_a_shared_upstream() {
 fn guardian_reports_a_revoked_api2_share_bound_to_the_parent_as_permission_denied() {
     let endpoint = "http://127.0.0.1:9/v1";
     let directory = emp_test_support::fixture_dir().unwrap();
-    super::install_legacy_planners(directory.path(), &["aggregate"]);
+    super::install_planners(directory.path(), &["aggregate"]);
     let (_directory, server, config) = make_review_server_in(
         directory,
         endpoint,

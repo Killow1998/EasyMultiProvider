@@ -10,7 +10,7 @@ use syn::visit::{self, Visit};
 use syn::{AttrStyle, Attribute, Meta, Token};
 
 const BASELINE: &[(&str, usize)] = &[
-    ("emp-app", 69),
+    ("emp-app", 66),
     ("emp-codex", 15),
     ("emp-config", 3),
     ("emp-context", 1),

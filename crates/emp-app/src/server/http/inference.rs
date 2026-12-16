@@ -158,17 +158,7 @@ impl InferenceRoute {
             observation.phase(Phase::ResolveRoute);
             let compact = matches!(self, Self::Compact);
             if let Some(result) =
-                backend::relay_http(state, sink, request, &body, observation, compact).or_else(
-                    || {
-                        crate::modules::aero_callback(state).relay_http(
-                            sink,
-                            request,
-                            &body,
-                            observation,
-                            compact,
-                        )
-                    },
-                )
+                backend::relay_http(state, sink, request, &body, observation, compact)
             {
                 return result;
             }

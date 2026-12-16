@@ -150,9 +150,17 @@ fn gateway_rechecks_websocket_identification_after_rotation() {
 const LOCAL_KEY: &str =
     "emp-local-0000000000000000000000000000000000000000000000000000000000000001";
 
-fn credential_gateway(workspace: &Workspace, active: bool) -> Emp {
-    let artifact = v2(workspace, "gateway", false);
-    save(workspace, &json!({"gateway":install(Some(&artifact),None)}));
+fn credential_gateway(
+    workspace: &Workspace,
+    active: bool,
+) -> (Emp, (TcpListener, Option<Observation>)) {
+    let side = sideband();
+    let record = if active {
+        install(None, Some(&v3(workspace, "gateway", "gateway-plans")))
+    } else {
+        install(Some(&v2(workspace, "gateway", false)), None)
+    };
+    save(workspace, &json!({"gateway":record}));
     let state = workspace.root.join("state");
     let clients = [DEVICE_TOKEN, LOCAL_KEY].map(|key| {
         json!({
@@ -164,7 +172,13 @@ fn credential_gateway(workspace: &Workspace, active: bool) -> Emp {
     write_file(&clients_path, &json!(clients).to_string());
     write_file(&state.join("gateway-key"), LOCAL_KEY);
     let emp = if active {
-        workspace.start_without_path_cli()
+        let mut command = workspace.command();
+        command
+            .env("PATH", workspace.root.join("empty-bin"))
+            .env_remove("NVM_DIR")
+            .args(workspace.serve_arguments());
+        configure_side(&mut command, &side);
+        Emp::spawn(command)
     } else {
         let executable = workspace.root.join("EMP.app/Contents/MacOS/EMP");
         fs::create_dir_all(executable.parent().unwrap()).unwrap();
@@ -185,12 +199,13 @@ fn credential_gateway(workspace: &Workspace, active: bool) -> Emp {
             .env("EMP_UPDATE_READY", job.join("ready.json"));
         Emp::spawn(command)
     };
+    let started = active.then(|| Observation::next(&side, &deadline()));
     let gateway = status(&emp, "gateway");
     assert_eq!(gateway["active"], active, "{gateway}");
     if !active {
         assert_eq!(gateway["error"], "module_migration_pending", "{gateway}");
     }
-    emp
+    (emp, (side, started))
 }
 
 fn credential_ws(emp: &Emp, header: (&str, &str), model: &str) -> (u16, Value) {
@@ -235,7 +250,7 @@ fn gateway_bearer_variants_share_credential_ownership() {
             &workspace.codex_home.join("auth.json"),
             &json!({"OPENAI_API_KEY":DEVICE_TOKEN}).to_string(),
         );
-        let emp = credential_gateway(&workspace, active);
+        let (emp, _gateway) = credential_gateway(&workspace, active);
         let device_status = if active { 200 } else { 401 };
         for (bearer, expected) in [
             (format!("Bearer \u{a0}{DEVICE_TOKEN}"), 401),
@@ -271,7 +286,7 @@ fn gateway_blocks_implicit_native_device_credentials() {
     let auth = workspace.codex_home.join("auth.json");
     let set_key = |key: &str| write_file(&auth, &json!({"OPENAI_API_KEY":key}).to_string());
     set_key(DEVICE_TOKEN);
-    let emp = credential_gateway(&workspace, true);
+    let (emp, _gateway) = credential_gateway(&workspace, true);
     let body = json!({"model":"native-model","input":"credential fixture"});
     let response = emp.post("/v1/responses", &body);
     let (ws, event) = credential_ws(&emp, ("X-EMP-Session", &emp.session), "native-model");
@@ -409,17 +424,12 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
     assert!(aero["ui"]["factory"].is_null());
     assert_eq!(aero["ui"]["model_editor"], false);
     assert_eq!(emp.get(&format!("{RUNTIME}/aero/probe")).text(), "API3");
-    upstream.reply_json(&json!({"decision":"m01 worker plan"}));
     let decision_reply = emp.codex("POST", "/v1/decisions", Some(&json!({"input":"choose"})));
-    assert_eq!(decision_reply.status, 200, "{}", decision_reply.text());
-    assert_eq!(decision_reply.json()["decision"], "m01 worker plan");
-    let request = upstream.next_forwarded();
-    assert_eq!(request.path, "/v1/systemone");
-    assert_eq!(request.body.unwrap()["model"], "m01-decision-model");
-    assert_eq!(
-        status(&emp, "decision")["active_revision"],
-        decision["digest"]
-    );
+    assert_eq!(decision_reply.status, 404, "{}", decision_reply.text());
+    assert_eq!(decision_reply.json()["error"]["code"], "module_disabled");
+    let decision_row = status(&emp, "decision");
+    assert_eq!(decision_row["active"], false, "{decision_row}");
+    assert_eq!(decision_row["error"], "module_migration_pending");
     let legacy = emp.codex(
         "POST",
         "/v1/responses",
@@ -453,6 +463,7 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
     );
     assert_eq!(emp.get(&format!("{RUNTIME}/aero/probe")).text(), "API3");
     assert!(!workspace.root.join("v2-aero.starts").exists());
+    assert!(!workspace.root.join("v2-decision.starts").exists());
     let saved: Value = serde_json::from_slice(
         &fs::read(workspace.root.join("state/modules/modules.json")).unwrap(),
     )
@@ -462,7 +473,7 @@ fn m01_api3_mixed_offline_start_uses_only_one_protocol_per_id() {
 }
 
 #[test]
-fn m01_api3_rejected_current_uses_api2_and_keeps_device_credentials() {
+fn m01_api3_rejected_current_never_starts_api2_and_keeps_device_credentials() {
     for fault in ["digest", "wrong-id"] {
         let workspace = Workspace::new();
         workspace.write_config(json!({}));
@@ -509,29 +520,30 @@ fn m01_api3_rejected_current_uses_api2_and_keeps_device_credentials() {
                     .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
             );
         }
-        let assert_gateway = || {
-            let response = emp.get("/api/gateway/clients");
-            assert_eq!(response.status, 200);
-            assert_eq!(response.json()["clients"][0]["id"], "retained");
-            assert_eq!(status(&emp, "gateway")["active_revision"], api2["digest"]);
-            assert_eq!(emp.get(&format!("{V3}/probe")).status, 404);
-        };
-        assert_gateway();
-        let inference = |token| {
-            http(
+        let gateway = status(&emp, "gateway");
+        assert_eq!(gateway["active"], false, "{fault}: {gateway}");
+        assert!(gateway["active_revision"].is_null(), "{fault}: {gateway}");
+        assert!(gateway["error"].is_string(), "{fault}: {gateway}");
+        let response = emp.get("/api/gateway/clients");
+        assert_eq!(response.status, 404, "{}", response.text());
+        assert_eq!(response.json()["error"]["code"], "module_disabled");
+        assert_eq!(emp.get(&format!("{V3}/probe")).status, 404);
+        for token in [
+            "Bearer unknown-device".to_owned(),
+            format!("Bearer {DEVICE_TOKEN}"),
+        ] {
+            let reply = http(
                 emp.port,
                 "POST",
                 "/v1/responses",
                 &[
-                    ("Authorization", token),
+                    ("Authorization", &token),
                     ("Content-Type", "application/json"),
                 ],
                 b"{}",
-            )
-        };
-        assert_eq!(inference("Bearer unknown-device").status, 401);
-        let device = inference(&format!("Bearer {DEVICE_TOKEN}"));
-        assert_eq!(device.status, 400, "{}", device.text());
+            );
+            assert_eq!(reply.status, 401, "{}", reply.text());
+        }
         change(&emp, "gateway", "disable", 200);
 
         let old = api3["digest"].as_str().unwrap();
@@ -539,22 +551,15 @@ fn m01_api3_rejected_current_uses_api2_and_keeps_device_credentials() {
         let dir = workspace.root.join("state/modules");
         assert!(dir.join(format!("gateway-{old}")).exists());
         assert!(dir.join(format!("gateway-{valid}")).exists());
-        if fault == "digest" {
-            assert_ne!(fs::read(&artifact).unwrap(), original_artifact);
-            fs::write(&artifact, original_artifact).unwrap();
-        }
-        change(&emp, "gateway", "enable", 200);
-        assert_gateway();
-        assert!(
-            side.accept()
-                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
-        );
-        assert_eq!(fs::read_to_string(clients).unwrap(), original);
+        assert!(!workspace.root.join("v2-gateway.starts").exists());
+        assert_eq!(fs::read_to_string(&clients).unwrap(), original);
         let saved: Value =
             serde_json::from_slice(&fs::read(dir.join("modules.json")).unwrap()).unwrap();
+        installs["gateway"]["enabled"] = json!(false);
         assert_eq!(saved, installs);
 
         fs::write(previous_path, previous_bytes).unwrap();
+        installs["gateway"]["enabled"] = json!(true);
         installs["gateway"]["by_host_api"]["3"]["artifact"] = previous;
         save(&workspace, &installs);
         emp.stop();
@@ -562,12 +567,13 @@ fn m01_api3_rejected_current_uses_api2_and_keeps_device_credentials() {
         let _active = Observation::next(&side, &deadline());
         assert_eq!(restarted.get(&format!("{V3}/probe")).text(), "API3");
         assert_eq!(restarted.get("/api/gateway/clients").status, 404);
+        assert_eq!(fs::read_to_string(clients).unwrap(), original);
         restarted.stop();
     }
 }
 
 #[test]
-fn private_gateway_and_team_damage_preserves_files_and_other_inference() {
+fn private_gateway_damage_preserves_files_and_other_inference() {
     let upstream = Upstream::start();
     let workspace = Workspace::with_routes(&upstream);
     let state = workspace.root.join("state");
@@ -585,143 +591,44 @@ fn private_gateway_and_team_damage_preserves_files_and_other_inference() {
         .unwrap();
     provider.as_object_mut().unwrap().remove("api_key");
     provider["api_key_file"] = json!(key);
-    provider["decision_api"] = json!({"protocol":"openai","model":"m01-decision-model"});
-    config["decision_provider"] = json!("responses");
     workspace.write_config(config);
-    let gateway = v2(&workspace, "gateway", false);
-    let team = v2(&workspace, "team", false);
-    let decision = v2(&workspace, "decision", false);
-    save(
-        &workspace,
-        &json!({"gateway":install(Some(&gateway),None),"team":install(Some(&team),None),
-                "decision":install(Some(&decision),None)}),
-    );
+    let gateway = v3(&workspace, "gateway", "gateway-plans");
+    save(&workspace, &json!({"gateway":install(None,Some(&gateway))}));
     let gateway_path = state.join("gateway-clients.json");
-    let team_path = state.join("team-profile.json");
     let mut damaged = emp_state::vault::VAULT_MAGIC.to_vec();
     damaged.extend_from_slice(b"damaged-fixture");
     fs::write(&gateway_path, &damaged).unwrap();
-    vault
-        .write_encrypted_json(&team_path, &json!({"imported":false}))
-        .unwrap();
-    let team_bytes = fs::read(&team_path).unwrap();
     let side = sideband();
     let emp = start(&workspace, &side, None, None);
-    for (id, error) in [
-        ("gateway", "invalid_gateway_clients"),
-        ("team", "workspace_local_storage_unavailable"),
-    ] {
-        let status = status(&emp, id);
-        assert_eq!(status["active"], false, "{status}");
-        assert_eq!(status["error"], error);
-    }
+    let row = status(&emp, "gateway");
+    assert_eq!(row["active"], false, "{row}");
+    assert_eq!(row["error"], "invalid_gateway_clients", "{row}");
     assert_eq!(
         emp.post("/api/gateway/clients", &json!({"name":"should be refused"}))
             .status,
         404
     );
-    upstream.reply_json(&json!({"decision":"independent route"}));
+    upstream.reply_json(&json!({"id":"resp-independent","object":"response",
+        "status":"completed","model":"upstream-model","output":[]}));
     let response = emp.codex(
         "POST",
-        "/v1/decisions",
-        Some(&json!({"input":"usable route"})),
+        "/v1/responses",
+        Some(&json!({"model":"responses/model","input":"usable route"})),
     );
     assert_eq!(response.status, 200, "{}", response.text());
-    assert_eq!(response.json()["decision"], "independent route");
     let forwarded = upstream.next_forwarded();
-    assert_eq!(forwarded.path, "/v1/systemone");
     assert_eq!(
         forwarded.headers["authorization"],
         format!("Bearer {PROVIDER_KEY}")
     );
     emp.stop();
     assert_eq!(fs::read(&gateway_path).unwrap(), damaged);
-    assert_eq!(fs::read(&team_path).unwrap(), team_bytes);
     fs::remove_file(gateway_path).unwrap();
-    fs::remove_file(team_path).unwrap();
     let restarted = start(&workspace, &side, None, None);
-    for id in ["gateway", "team"] {
-        let status = status(&restarted, id);
-        assert_eq!(status["active"], true, "{status}");
-    }
+    let _active = Observation::next(&side, &deadline());
+    let row = status(&restarted, "gateway");
+    assert_eq!(row["active"], true, "{row}");
     restarted.stop();
-}
-
-#[test]
-fn m01_api2_versions_drive_release_offers_for_disabled_ids() {
-    let workspace = Workspace::new();
-    let gateway = v3(&workspace, "gateway", "valid");
-    let aero = v3(&workspace, "aero", "valid");
-    let digest = "0".repeat(64);
-    save(
-        &workspace,
-        &json!({
-            "gateway": install(Some(&json!({"version":"2.2.0","digest":digest})), Some(&gateway)),
-            "decision": {"enabled":false,"versions":{},"previous":{"version":"2.0.0","digest":digest}},
-            "aggregate": {"enabled":false,"versions":{"0.1.0":digest}},
-            "team": {"enabled":false,"versions":{"0.1.0":digest},"module_versions":{"0.1.0":"1.0.0"}},
-            "aero": {"enabled":false,"versions":{},"artifact":{"version":"2.1.0","digest":digest},
-                "by_host_api":{"3":{"artifact":aero}}}
-        }),
-    );
-    let side = sideband();
-    let release = Upstream::start();
-    let base = release.base_url();
-    let releases: Vec<_> = ["gateway", "decision", "aggregate", "team", "aero"]
-        .map(|id| {
-            let tag = format!("emp-mod-{id}-api2-v9.9.0");
-            let asset = format!(
-                "EMP-mod-{id}-{}-{}",
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            );
-            json!({"tag_name":tag,"draft":false,"prerelease":false,
-                "assets":[{"name":asset,"size":1,"digest":format!("sha256:{digest}"),
-                    "browser_download_url":format!("{base}/releases/download/{tag}/{asset}")}]})
-        })
-        .into();
-    release.reply_json(&json!(releases));
-    let emp = start(&workspace, &side, None, Some(&release));
-    change(&emp, "gateway", "disable", 200);
-    let response = emp.post(MODS, &json!({"action":"check_updates"}));
-    assert_eq!(response.status, 200, "{}", response.text());
-    assert_eq!(release.next_request().path, "/v1/releases");
-    let updates = response.json();
-    let offers: Vec<_> = updates["updates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|offer| {
-            assert_eq!(offer["latest_version"], "9.9.0");
-            (
-                offer["id"].as_str().unwrap(),
-                offer["current_version"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    let installed = |id| status(&emp, id).get("installed_version").cloned();
-    assert_eq!(
-        (
-            offers,
-            ["decision", "aggregate", "team", "gateway", "aero"].map(installed)
-        ),
-        (
-            vec![
-                ("gateway", "2.2.0"),
-                ("aggregate", "0.1.0"),
-                ("team", "1.0.0"),
-                ("aero", "2.1.0")
-            ],
-            [
-                Some(Value::Null),
-                Some(json!("0.1.0")),
-                Some(json!("1.0.0")),
-                Some(gateway["version"].clone()),
-                Some(aero["version"].clone())
-            ]
-        )
-    );
-    emp.stop();
 }
 
 fn request(emp: &Emp, key: &str, suffix: &str, wait: &Deadline) -> TcpStream {
@@ -783,7 +690,7 @@ fn updating_api3_aero_times_out_and_ignores_the_old_drain_reply() {
     let old = v3(&workspace, "aero", "history-drain-gate");
     let candidate = fixture::v3_release(&workspace, "aero", "valid", "3.2.0");
     let directory = workspace.root.join("state/modules");
-    let candidate = BuiltModule::from_api3_binary(
+    let candidate = BuiltModule::api3(
         &directory.join(format!("aero-{}", candidate["digest"].as_str().unwrap())),
         "aero",
         "3.2.0",
@@ -837,32 +744,6 @@ fn updating_api3_aero_times_out_and_ignores_the_old_drain_reply() {
         let wait = deadline();
         finish(open_stream(&wait), &wait);
     });
-    emp.stop();
-}
-
-#[test]
-fn api2_release_install_ignores_an_unusable_api3_state_directory() {
-    use crate::support::modules::{BuiltModule, ModuleRelease};
-    let upstream = Upstream::start();
-    let workspace = Workspace::with_routes(&upstream);
-    let artifact = v2(&workspace, "gateway", false);
-    let root = workspace.root.join("state/modules");
-    let state = root.join("api3/gateway");
-    fs::create_dir(root.join("api3")).unwrap();
-    fs::write(&state, "occupied").unwrap();
-    let module = BuiltModule::from_binary(
-        &root.join(format!("gateway-{}", artifact["digest"].as_str().unwrap())),
-        "gateway",
-    );
-    let release = ModuleRelease::start(&[module]);
-    let emp = release.start_emp(&workspace);
-    let response = emp.post(MODS, &json!({"id":"gateway","action":"install"}));
-    assert_eq!(response.status, 200, "{}", response.text());
-    assert_eq!(
-        status(&emp, "gateway")["active_revision"],
-        artifact["digest"]
-    );
-    assert_eq!(fs::read(state).unwrap(), b"occupied");
     emp.stop();
 }
 

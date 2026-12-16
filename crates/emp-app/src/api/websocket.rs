@@ -422,30 +422,16 @@ async fn responses_turns(
                 continue;
             }
         };
-        let aero = backend
-            .is_none()
-            .then(|| block_in_place(|| crate::modules::aero_callback(state).route(&request_body)))
-            .flatten();
-        if backend.is_some() || aero.is_some() {
+        if let Some(target) = backend {
             let generate = request_body.as_object_mut().unwrap().remove("generate");
             if generate == Some(Value::Bool(false)) {
-                let result = match aero {
-                    Some(Err(unavailable)) => {
-                        let error = unavailable.websocket_error(None, websocket.observation);
-                        websocket.send_json(&error).await
-                    }
-                    _ => {
-                        websocket.observation.delegated_route("aero");
-                        websocket.warmup().await
-                    }
-                };
-                if result.is_err() {
+                websocket.observation.delegated_route("aero");
+                if websocket.warmup().await.is_err() {
                     return;
                 }
                 continue;
             }
             request_body["stream"] = Value::Bool(true);
-            let request_headers = websocket.observation.headers(incoming.clone());
             let (control, mut monitor) = control::TurnControl::start(
                 state,
                 &mut websocket,
@@ -460,35 +446,9 @@ async fn responses_turns(
                 source: Some(&source),
                 ..request
             };
-            let result = match (backend, aero) {
-                (Some(target), _) => {
-                    target
-                        .serve(state, &request_body, request, &mut websocket, &mut monitor)
-                        .await
-                }
-                (None, Some(Ok(route))) => {
-                    route
-                        .serve(
-                            &request_body,
-                            (request, &request_headers),
-                            &mut websocket,
-                            &mut monitor,
-                        )
-                        .await
-                }
-                (None, Some(Err(unavailable))) => {
-                    let error = unavailable.websocket_error(
-                        Some((&request_body, request, &request_headers)),
-                        websocket.observation,
-                    );
-                    if websocket.send_json(&error).await.is_ok() {
-                        TurnResult::Finished
-                    } else {
-                        TurnResult::Closed
-                    }
-                }
-                (None, None) => unreachable!("module turn was routed"),
-            };
+            let result = target
+                .serve(state, &request_body, request, &mut websocket, &mut monitor)
+                .await;
             let result = control
                 .finish(&mut websocket, &mut native_session.pending_request, result)
                 .await;

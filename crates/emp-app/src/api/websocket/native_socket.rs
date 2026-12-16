@@ -94,7 +94,7 @@ impl NativeSession {
             }
         };
         use crate::{
-            modules::{AccessContext, AccessOperation, legacy_policy},
+            modules::{AccessContext, AccessOperation, module_policy},
             server::disconnect::UpstreamCancel,
         };
         let (control, mut monitor) = super::control::TurnControl::start(
@@ -102,7 +102,7 @@ impl NativeSession {
             websocket,
             std::mem::take(&mut self.pending_request),
         );
-        let checked = legacy_policy(state)
+        let checked = module_policy(state)
             .check_outbound(
                 route,
                 AccessOperation::Websocket,

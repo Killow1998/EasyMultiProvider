@@ -191,7 +191,7 @@ impl TeamHost {
                         .expect("Team notice IDs")
                         .insert(notice.id);
                     if displayed {
-                        super::legacy_policy(&state)
+                        super::module_policy(&state)
                             .display_budget_notice(notice.title, notice.message);
                     }
                     displayed

@@ -2,15 +2,15 @@ pub mod aggregate_plan;
 pub mod decision_plan;
 pub mod gateway_plan;
 pub mod handshake;
-pub mod legacy_v2;
 pub mod manifest;
+mod module;
 pub mod peer;
 mod strict_json;
 pub mod team_hooks;
 pub mod team_host;
 pub mod workspace;
 
-pub use legacy_v2::{Command, GatewayIdentity, Module, aggregate, decision, gateway, team, worker};
+pub use module::Module;
 
 pub fn reply_object(
     value: serde_json::Value,

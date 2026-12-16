@@ -178,22 +178,21 @@ pub struct ModuleRelease {
     pub notes: String,
 }
 
-#[derive(Default)]
 pub struct ModuleQuery {
-    pub api2: Option<(String, String)>,
-    pub api3: Option<&'static str>,
-    pub api2_version: Option<String>,
+    pub id: &'static str,
     pub api3_version: Option<String>,
+    /// Version of an installed record that has not migrated to an API3 revision yet.
+    pub legacy_version: Option<String>,
     pub repair_api3: bool,
 }
 
+#[derive(Clone, Copy)]
 pub enum ModuleDownload<'a> {
-    Install(&'a str),
+    Install,
     Update(Option<&'a str>),
 }
 
 pub struct ModuleOffer {
-    pub api3: bool,
     pub current_version: String,
     pub release: ModuleRelease,
 }

@@ -19,12 +19,6 @@ pub const PASSWORD: &str = "team-e2e-password";
 pub const SHARED_MODEL: &str = "team-shared-fixture-model";
 pub const PERSONAL_MODEL: &str = "team-personal-fixture-model";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Protocol {
-    Api2,
-    Api3,
-}
-
 pub fn poll<T>(description: &str, mut observe: impl FnMut(&Deadline) -> Option<T>) -> T {
     let deadline = Deadline::after(test_timeout(Duration::from_secs(30)));
     eventually(&deadline, description, || observe(&deadline))
@@ -484,11 +478,8 @@ pub struct Team {
 }
 
 impl Team {
-    pub fn start(protocol: Protocol) -> Self {
-        let current = match protocol {
-            Protocol::Api2 => BuiltModule::team_package(2),
-            Protocol::Api3 => BuiltModule::team_package(3),
-        };
+    pub fn start() -> Self {
+        let current = BuiltModule::team_package();
         let server = TeamServer::start();
         let subscription = Upstream::start();
         let relay = TeamRelay::start(server.port, &subscription);
@@ -542,54 +533,44 @@ impl Team {
             }
             fixture.workspaces.push(workspace);
             let workspace = &fixture.workspaces[index];
-            if protocol == Protocol::Api3 {
-                let directory = workspace.root.join("state/modules");
-                std::fs::create_dir_all(&directory).expect("module directory");
-                let artifact = fixture.current.stage(&directory);
-                write_file(
-                    &directory.join("modules.json"),
-                    &json!({"team":{"enabled":true,"versions":{},"by_host_api":{"3":{"artifact":artifact}}}}).to_string(),
-                );
-            }
+            let directory = workspace.root.join("state/modules");
+            std::fs::create_dir_all(&directory).expect("module directory");
+            let artifact = fixture.current.stage(&directory);
+            write_file(
+                &directory.join("modules.json"),
+                &json!({"team":fixture.current.record(&artifact)}).to_string(),
+            );
             let emp = fixture.release.start_emp(workspace);
-            if protocol == Protocol::Api2 {
-                emp.change("team", "install");
-            }
             emp.active(&fixture.current);
             let panel = emp.get(&format!(
                 "/assets/module-team.js?revision={}",
                 fixture.current.digest
             ));
-            if protocol == Protocol::Api2 {
-                assert_eq!(panel.status, 200, "{}", panel.text());
-                assert!(!panel.body.is_empty());
-            } else {
-                assert_eq!(panel.status, 404, "{}", panel.text());
-                let status = emp.status("team");
-                let panel = &status["ui"]["panel"];
-                assert_eq!(panel["format"], "esm");
-                assert_eq!(panel["digest"], fixture.current.digest);
-                assert_eq!(panel["settings"], true);
-                assert_eq!(panel["background"], true);
-                let revision = panel["revision"].as_str().expect("panel revision");
-                assert!(!revision.is_empty());
-                let url = panel["url"].as_str().expect("same-origin panel URL");
-                assert_eq!(
-                    url,
-                    format!(
-                        "/assets/module-team.js?digest={}&panel=settings&revision={revision}",
-                        fixture.current.digest
-                    )
-                );
-                let asset = emp.get(url);
-                assert_eq!(asset.status, 200, "{}", asset.text());
-                assert_eq!(
-                    asset.header("content-type"),
-                    Some("text/javascript; charset=utf-8")
-                );
-                assert!(asset.text().contains("export function mount("));
-                assert!(asset.text().contains("export function startBackground("));
-            }
+            assert_eq!(panel.status, 404, "{}", panel.text());
+            let status = emp.status("team");
+            let panel = &status["ui"]["panel"];
+            assert_eq!(panel["format"], "esm");
+            assert_eq!(panel["digest"], fixture.current.digest);
+            assert_eq!(panel["settings"], true);
+            assert_eq!(panel["background"], true);
+            let revision = panel["revision"].as_str().expect("panel revision");
+            assert!(!revision.is_empty());
+            let url = panel["url"].as_str().expect("same-origin panel URL");
+            assert_eq!(
+                url,
+                format!(
+                    "/assets/module-team.js?digest={}&panel=settings&revision={revision}",
+                    fixture.current.digest
+                )
+            );
+            let asset = emp.get(url);
+            assert_eq!(asset.status, 200, "{}", asset.text());
+            assert_eq!(
+                asset.header("content-type"),
+                Some("text/javascript; charset=utf-8")
+            );
+            assert!(asset.text().contains("export function mount("));
+            assert!(asset.text().contains("export function startBackground("));
             fixture.devices.push(emp);
         }
         fixture.login(0, "deployment", "vps_admin");

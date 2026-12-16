@@ -322,7 +322,7 @@ impl FromRequest<Arc<ServerState>> for JsonBody<MigrationRequest> {
 }
 
 fn check_permission(state: &ServerState) -> Result<(), HttpReply> {
-    crate::modules::legacy_policy(state).check_migration()
+    crate::modules::module_policy(state).check_migration()
 }
 
 async fn write(

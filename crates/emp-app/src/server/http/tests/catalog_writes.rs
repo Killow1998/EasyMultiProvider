@@ -24,7 +24,7 @@ const BALANCE_BODY: &[u8] = br#"{"balance_infos":[{"currency":"USD","total_balan
 fn fixture(upstream: SocketAddr, balance: SocketAddr, root_certificate: &[u8]) -> Fixture {
     let directory = emp_test_support::fixture_dir().unwrap();
     let root = directory.path().canonicalize().unwrap();
-    crate::tests::install_legacy_planners(&root, &["decision"]);
+    crate::tests::install_planners(&root, &["decision"]);
     let config = root.join("config.json");
     std::fs::write(
         &config,
@@ -541,14 +541,12 @@ fn catalog_writes_persist_models_and_provider_observations() {
             fixture.read("/v1/models/fixture/gpt-6-luna").await["id"],
             "fixture/gpt-6-luna"
         );
-        {
-            fixture
-                .server
-                .state
-                .backend
-                .modules
-                .mark_unavailable(emp_modules::Module::Decision, "fixture_disabled");
-        }
+        let modules = fixture.server.state.backend.modules.clone();
+        tokio::task::spawn_blocking(move || {
+            modules.mark_unavailable(emp_modules::Module::Decision, "fixture_disabled")
+        })
+        .await
+        .unwrap();
         let disabled = fixture
             .request_json(|port, _| json_request(port, DECISION, &[], b"{"), 404)
             .await;

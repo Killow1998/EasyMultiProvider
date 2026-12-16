@@ -4,14 +4,13 @@ mod ci_profiles;
 mod comments;
 mod doc_links;
 mod imports;
-mod legacy_team_boundary;
-mod legacy_v2_imports;
 mod module_panel_boundary;
 mod module_paths;
 pub(crate) mod modules;
 mod no_now_or_never;
 mod production_sockets;
 mod prose;
+mod sdk_imports;
 mod test_deadlines;
 mod test_drop;
 mod test_fixture_root;
@@ -41,8 +40,6 @@ const RULES: &[&str] = &[
     "doc-links",
     "docs-prose",
     "domain-purity",
-    "legacy-team-boundary",
-    "legacy-v2-imports",
     "module-lifecycle-entry",
     "module-panel-boundary",
     "module-path-extension",
@@ -56,6 +53,7 @@ const RULES: &[&str] = &[
     "no-source-include",
     "production-sockets",
     "rust-extension-case",
+    "sdk-imports",
     "shared-test-module",
     "single-http-driver",
     "team-access-snapshot",
@@ -154,8 +152,7 @@ fn check_files(
             single_http_driver(path, source, errors);
             module_panel_boundary::check(path, source, errors);
             module_panel_boundary::whole_config_draft(path, source, errors);
-            legacy_v2_imports::check(path, source, errors)?;
-            legacy_team_boundary::check(path, source, errors)?;
+            sdk_imports::check(path, source, errors)?;
             team_hooks_boundary(path, source, scopes, errors)?;
             team_access_snapshot(path, source, errors)?;
             no_now_or_never::check(path, source, scopes, errors)?;
@@ -361,7 +358,7 @@ fn team_hooks_boundary(
         return Ok(());
     }
     let outside_modules = !path.starts_with("crates/emp-app/src/modules/");
-    let outside_policy = path != "crates/emp-app/src/modules/legacy_v2/policy.rs";
+    let outside_policy = path != "crates/emp-app/src/modules/policy.rs";
     if !(outside_modules && source.contains("team_hooks")
         || outside_policy
             && ["capture_catalog", "team_projects"]
@@ -403,14 +400,7 @@ fn team_hooks_boundary(
 fn team_access_snapshot(path: &str, source: &str, errors: &mut Vec<String>) -> Result {
     use syn::visit::{self, Visit};
 
-    if !path.starts_with("crates/emp-app/src/modules/legacy_v2/policy/")
-        && ![
-            "crates/emp-app/src/modules/legacy_v2/policy.rs",
-            "crates/emp-app/src/modules/legacy_v2/team/budget.rs",
-            "crates/emp-app/src/modules/legacy_v2/team/transport.rs",
-        ]
-        .contains(&path)
-    {
+    if path != "crates/emp-app/src/modules/policy.rs" {
         return Ok(());
     }
 
@@ -498,7 +488,7 @@ mod tests {
         let source = "fn snapshot() { capture_catalog(); team_projects(); }";
         let scopes = test_scope::TestScopes::default();
         let mut errors = Vec::new();
-        let policy = "crates/emp-app/src/modules/legacy_v2/policy.rs";
+        let policy = "crates/emp-app/src/modules/policy.rs";
         team_hooks_boundary(policy, source, &scopes, &mut errors).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
         for path in [
@@ -516,7 +506,7 @@ mod tests {
 
     #[test]
     fn team_access_snapshot_checks_each_direct_registry_lookup() {
-        let path = "crates/emp-app/src/modules/legacy_v2/policy.rs";
+        let path = "crates/emp-app/src/modules/policy.rs";
         let source = r#"
 impl Policy {
     fn use_snapshot(&self, context: &AccessContext<'_, '_>) {
@@ -540,64 +530,25 @@ fn candidate(state: &ServerState, _context: &AccessContext<'_, '_>) {
         assert!(errors[0].contains(&format!("{path}:5:")));
         assert!(errors[1].contains(&format!("{path}:6:")));
         assert!(errors[2].contains(&format!("{path}:15:")));
-
-        for (path, signature) in [
-            ("policy.rs", "owner: &BudgetOwner"),
-            ("policy/v2_team.rs", "owner: &BudgetOwner"),
-            ("policy/other.rs", "context: &AccessContext<'_, '_>"),
-            ("team/budget.rs", "worker: &V2Handle"),
-            ("team/transport.rs", "worker: &V2Handle"),
-        ] {
-            let path = format!("crates/emp-app/src/modules/legacy_v2/{path}");
-            let source = format!(
-                "fn budget({signature}) {{\n    state.backend.modules.v2(Module::Team);\n    live_worker(state);\n    request(state);\n}}"
-            );
-            let mut errors = Vec::new();
-            team_access_snapshot(&path, &source, &mut errors).unwrap();
-            assert_eq!(errors.len(), 3, "{errors:?}");
-            assert!(errors[0].contains(&format!("{path}:2:")));
-            assert!(errors[1].contains(&format!("{path}:3:")));
-            assert!(errors[2].contains(&format!("{path}:4:")));
-        }
     }
 
     #[test]
-    fn legacy_v2_imports_reports_every_violating_line() {
+    fn sdk_imports_reports_every_violating_line() {
         let path = "crates/emp-app/src/modules/probe.rs";
-        let source = "use emp_modules::manifest;\nuse emp_modules::Module;\nfn ok() {}\njson!(emp_modules::team);\n";
+        let source = "use emp_modules::manifest;\nuse emp_modules::worker;\nfn ok() {}\njson!(emp_modules::team);\n";
         let mut errors = Vec::new();
-        legacy_v2_imports::check(path, source, &mut errors).unwrap();
+        sdk_imports::check(path, source, &mut errors).unwrap();
         assert_eq!(errors.len(), 2, "{errors:?}");
-        assert!(errors[0].starts_with(&format!("[legacy-v2-imports] {path}:2:")));
-        assert!(errors[1].starts_with(&format!("[legacy-v2-imports] {path}:4:")));
+        assert!(errors[0].starts_with(&format!("[sdk-imports] {path}:2:")));
+        assert!(errors[1].starts_with(&format!("[sdk-imports] {path}:4:")));
     }
 
     #[test]
-    fn legacy_v2_imports_rejects_team_host_dependency_on_api2() {
-        for path in [
-            "crates/emp-app/src/modules/team.rs",
-            "crates/emp-app/src/modules/team/subscriptions/upload.rs",
-        ] {
-            let mut errors = Vec::new();
-            legacy_v2_imports::check(
-                path,
-                "use crate::modules::{legacy_v2::legacy_policy, host::TEAM};",
-                &mut errors,
-            )
-            .unwrap();
-            assert_eq!(errors.len(), 1, "{errors:?}");
-            assert!(errors[0].contains("Team 宿主不得依赖"));
-        }
-    }
-
-    #[test]
-    fn legacy_v2_imports_requires_explicit_sdk_permissions() {
+    fn sdk_imports_require_public_names_and_reject_the_old_protocol() {
         let app = "crates/emp-app/src/modules/probe.rs";
-        let module = "crates/emp-app/src/services/modules.rs";
         let sdk = "crates/emp-modules/src/handshake.rs";
-        let root = "crates/emp-modules/src/lib.rs";
+        let module = "crates/emp-mod-decision-api3/src/main.rs";
         for (path, source) in [
-            (app, "fn inspect<'a>(_: &'a ::emp_modules::Module) {}"),
             (app, "emit!(use emp_modules as sdk);"),
             (app, "use emp_modules as sdk;"),
             (app, "extern crate emp_modules as sdk;"),
@@ -611,57 +562,27 @@ fn candidate(state: &ServerState, _context: &AccessContext<'_, '_>) {
                 "emit!(use emp_modules::{manifest::ModuleManifest worker});",
             ),
             (app, "use emp_modules::{manifest::{ModuleManifest} worker};"),
-            (root, "pub fn old_runner() -> impl Copy { worker }"),
-            (root, "fn enabled(team: bool) -> bool { true }"),
             (
                 app,
                 "use {::emp_modules::legacy_v2::Hello, std::fmt::Debug};",
             ),
+            (app, "json!(other::emp_modules::legacy);"),
             (
                 app,
-                "assert_eq!({ use emp_modules as sdk; sdk::legacy_v2::HOST_API }, 2);",
+                "use crate::modules::{legacy_v2::legacy_policy, host::TEAM};",
             ),
-            (app, "json!(emp_modules::Module::Team);"),
-            (app, "json!(other::emp_modules::Module);"),
-            (app, "json!(score > ::emp_modules::legacy_v2::HOST_API);"),
-            (app, "use emp_modules::legacy_v2::{};"),
+            (app, "json!(legacy_v2);"),
+            (module, "pub use emp_modules::legacy_v2::*;"),
+            (sdk, "pub mod legacy_v2;"),
             (
-                module,
-                "pub(crate) type CompatHello = emp_modules::legacy_v2::Hello;",
+                "xtask/src/package.rs",
+                "use emp_modules::legacy_v2::HOST_API;",
             ),
-            (
-                module,
-                "pub(crate) type CompatHello = Id<emp_modules::legacy_v2::Hello>;",
-            ),
-            (
-                module,
-                "use emp_modules::legacy_v2::*; pub(crate) use Hello as CompatHello;",
-            ),
-            (
-                "crates/emp-mod-decision/src/api3.rs",
-                "pub use emp_modules::legacy_v2::*;",
-            ),
-            (sdk, "assert_eq!(crate::legacy_v2::HOST_API, 2);"),
-            (sdk, "use crate::Module;"),
-            (sdk, "use super::worker;"),
-            (sdk, "mod inner { use super::super::team; }"),
-            (sdk, "use self::{peer, Module};"),
-            (sdk, "use crate::*;"),
-            (sdk, "use super::{*, peer};"),
-            (
-                root,
-                "pub mod compat { pub use crate::legacy_v2 as gateway; }",
-            ),
-            (root, "pub use crate::manifest as gateway;"),
-            (root, "pub use crate::legacy_v2::worker as other;"),
-            (root, "pub struct GatewayIdentity;"),
-            (root, "unsafe extern \"C\" { pub fn gateway(); }"),
-            (root, "unsafe extern \"C\" { pub static gateway: u32; }"),
         ] {
             let mut errors = Vec::new();
-            legacy_v2_imports::check(path, source, &mut errors).unwrap();
+            sdk_imports::check(path, source, &mut errors).unwrap();
             assert_eq!(errors.len(), 1, "{path}: {source}: {errors:?}");
-            assert!(errors[0].starts_with(&format!("[legacy-v2-imports] {path}:1:")));
+            assert!(errors[0].starts_with(&format!("[sdk-imports] {path}:1:")));
         }
         for (path, source) in [
             (
@@ -669,26 +590,21 @@ fn candidate(state: &ServerState, _context: &AccessContext<'_, '_>) {
                 "use emp_modules::{handshake, peer::{Peer, Message as Rpc}};",
             ),
             (app, "use super::modules::*;"),
-            (app, "json!(legacy_v2);"),
-            (module, "use emp_modules::{Module, manifest};"),
+            (app, "fn inspect<'a>(_: &'a ::emp_modules::Module) {}"),
+            (app, "json!(emp_modules::Module::Team);"),
+            (app, "use emp_modules::{Module, manifest};"),
             (app, "use emp_modules::{manifest::*, peer::Peer as P};"),
-            (
-                "crates/emp-mod-decision/src/main.rs",
-                "pub use emp_modules::legacy_v2::*;",
-            ),
-            (
-                "crates/emp-modules/src/legacy_v2/worker.rs",
-                "use crate::Module;",
-            ),
+            (sdk, "use crate::Module;"),
+            (module, "use emp_modules::{decision_plan, workspace};"),
         ] {
             let mut errors = Vec::new();
-            legacy_v2_imports::check(path, source, &mut errors).unwrap();
+            sdk_imports::check(path, source, &mut errors).unwrap();
             assert!(errors.is_empty(), "{path}: {source}: {errors:?}");
         }
     }
 
     #[test]
-    fn repository_has_no_unapproved_api2_references() {
+    fn repository_uses_only_public_sdk_names() {
         let root = crate::project_root();
         let mut files = ["crates", "tests", "xtask/src"]
             .map(|path| root.join(path))
@@ -708,8 +624,7 @@ fn candidate(state: &ServerState, _context: &AccessContext<'_, '_>) {
                     .to_str()
                     .unwrap()
                     .replace('\\', "/");
-                legacy_v2_imports::check(&path, &fs::read_to_string(file).unwrap(), &mut errors)
-                    .unwrap();
+                sdk_imports::check(&path, &fs::read_to_string(file).unwrap(), &mut errors).unwrap();
             }
         }
         errors.sort();

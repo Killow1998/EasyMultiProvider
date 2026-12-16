@@ -70,7 +70,7 @@ impl CatalogSources {
         deadline: Option<std::time::Instant>,
     ) -> Self {
         let mut native = emp_codex::load_native_catalog(config);
-        let team = crate::modules::legacy_policy(state);
+        let team = crate::modules::module_policy(state);
         let credentials = team.catalog_credentials(config, request, deadline, |config| {
             credentials_from(config, &state.backend.configuration.vault, |account| {
                 account
@@ -147,7 +147,7 @@ impl CatalogSources {
             &self.duplicates,
             regular_file,
         );
-        crate::modules::legacy_policy(state).public_configuration_permissions(config, &mut public);
+        crate::modules::module_policy(state).public_configuration_permissions(config, &mut public);
         public["claude_quota"] = state
             .backend
             .claude_quota

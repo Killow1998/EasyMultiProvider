@@ -101,17 +101,13 @@ impl Cli {
         }
     }
 
-    fn start(&self, api3: bool, control: Option<&TcpListener>) -> ModuleEmp {
-        self.start_with(api3, control.map(|listener| (listener, "gateway", "valid")))
+    fn start(&self, control: Option<&TcpListener>) -> ModuleEmp {
+        self.start_with(control.map(|listener| (listener, "gateway", "valid")))
     }
 
-    fn start_with(
-        &self,
-        api3: bool,
-        callback_fixture: Option<(&TcpListener, &str, &str)>,
-    ) -> ModuleEmp {
+    fn start_with(&self, callback_fixture: Option<(&TcpListener, &str, &str)>) -> ModuleEmp {
         let workspace = &self.workspace;
-        let mut modules = json!({"aero":aero_install(workspace, api3)});
+        let mut modules = json!({"aero":aero_install(workspace)});
         if let Some((_, id, mode)) = callback_fixture {
             let artifact = fixture::v3(workspace, id, mode);
             modules[id] =
@@ -228,62 +224,40 @@ fn assert_answer(reply: &Value, answer: &str) {
 }
 
 #[test]
-#[ignore = "needs the packaged API2 and API3 Aero workers and fake Claude"]
-fn packaged_claude_roles_agree_and_api3_resumes_the_pending_tool() {
-    let mut answers = Vec::new();
-    for api3 in [false, true] {
-        let cli = Cli::new();
-        let emp = cli.start(api3, None);
-        let wait = deadline();
-        let body = json!({"model":"aero/Claude","input":"Read the fixture",
-            "tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}]});
-        let first = request(&emp, RESPONSES, "tool-resume", &body, &wait);
-        let mut turn = cli.turn(&wait, "sonnet");
-        turn.send(json!({"tool":["aero_read_file",{"path":"fixture.txt","offset":1,"limit":2}]}));
-        let first = buffered(first, &wait);
-        let call = &first["output"][0];
-        assert_eq!(call["name"], "exec_command", "{first}");
-        let mut continuation = body;
-        continuation["previous_response_id"] = first["id"].clone();
-        continuation["input"] = json!([{"type":"function_call_output","call_id":call["call_id"],"output":"fixture evidence"}]);
-        let second = request(&emp, RESPONSES, "tool-resume", &continuation, &wait);
-        if api3 {
-            let result = turn.read(&wait);
-            assert_eq!(result["phase"], "tool_result");
-            assert!(
-                result["result"].to_string().contains("fixture evidence"),
-                "{result}"
-            );
-        } else {
-            turn.assert_closed(&wait);
-            turn = cli.turn(&wait, "sonnet");
-            assert!(
-                turn.event["context"]
-                    .to_string()
-                    .contains("fixture evidence")
-            );
-        }
-        turn.send(json!({"finish":"CLAUDE_FIXTURE_COMPLETE"}));
-        let answer = buffered(second, &wait);
-        assert_answer(&answer, "CLAUDE_FIXTURE_COMPLETE");
-        answers.push(
-            answer["output"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|item| item["content"].clone())
-                .collect::<Vec<_>>(),
-        );
-        emp.stop();
-    }
-    assert_eq!(answers[0], answers[1]);
+#[ignore = "needs packaged API3 Aero and fake Claude"]
+fn packaged_claude_resumes_the_pending_tool() {
+    let cli = Cli::new();
+    let emp = cli.start(None);
+    let wait = deadline();
+    let body = json!({"model":"aero/Claude","input":"Read the fixture",
+        "tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}]});
+    let first = request(&emp, RESPONSES, "tool-resume", &body, &wait);
+    let mut turn = cli.turn(&wait, "sonnet");
+    turn.send(json!({"tool":["aero_read_file",{"path":"fixture.txt","offset":1,"limit":2}]}));
+    let first = buffered(first, &wait);
+    let call = &first["output"][0];
+    assert_eq!(call["name"], "exec_command", "{first}");
+    let mut continuation = body;
+    continuation["previous_response_id"] = first["id"].clone();
+    continuation["input"] = json!([{"type":"function_call_output","call_id":call["call_id"],"output":"fixture evidence"}]);
+    let second = request(&emp, RESPONSES, "tool-resume", &continuation, &wait);
+    let result = turn.read(&wait);
+    assert_eq!(result["phase"], "tool_result");
+    assert!(
+        result["result"].to_string().contains("fixture evidence"),
+        "{result}"
+    );
+    turn.send(json!({"finish":"CLAUDE_FIXTURE_COMPLETE"}));
+    let answer = buffered(second, &wait);
+    assert_answer(&answer, "CLAUDE_FIXTURE_COMPLETE");
+    emp.stop();
 }
 
 #[test]
 #[ignore = "needs packaged API3 Aero and fake Claude"]
 fn packaged_claude_rebuilds_when_tool_results_arrive_with_new_instructions() {
     let cli = Cli::new();
-    let emp = cli.start(true, None);
+    let emp = cli.start(None);
     let wait = deadline();
     let mut body = json!({"model":"aero/Claude","input":"Read the fixture",
         "tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}]});
@@ -312,10 +286,10 @@ fn packaged_claude_rebuilds_when_tool_results_arrive_with_new_instructions() {
 }
 
 #[test]
-#[ignore = "needs packaged API2 and API3 Aero and fake Claude"]
+#[ignore = "needs packaged API3 Aero and fake Claude"]
 fn packaged_claude_preserves_distinct_whitespace_session_keys() {
     let cli = Cli::new();
-    let emp = cli.start(false, None);
+    let emp = cli.start(None);
     let wait = deadline();
     let markers = ["ONE_SPACE_SESSION", "TWO_SPACE_SESSION"];
     let mut bodies = [
@@ -331,26 +305,24 @@ fn packaged_claude_preserves_distinct_whitespace_session_keys() {
         body["previous_response_id"] = response["id"].clone();
     }
     emp.stop();
-    for api3 in [true, false] {
-        let emp = cli.start(api3, None);
-        let wait = deadline();
-        for (index, body) in bodies.iter_mut().enumerate() {
-            body["input"] = json!(format!("Follow-up on API {}", if api3 { 3 } else { 2 }));
-            let response = request(&emp, RESPONSES, "", body, &wait);
-            let mut turn = cli.turn(&wait, "sonnet");
-            let context = turn.event["context"].to_string();
-            let (own, other) = (markers[index], markers[1 - index]);
-            assert!(
-                context.contains(own) && !context.contains(other),
-                "{context}"
-            );
-            turn.send(json!({"finish":own}));
-            let response = buffered(response, &wait);
-            assert_answer(&response, own);
-            body["previous_response_id"] = response["id"].clone();
-        }
-        emp.stop();
+    let emp = cli.start(None);
+    let wait = deadline();
+    for (index, body) in bodies.iter_mut().enumerate() {
+        body["input"] = json!("Follow-up after a restart");
+        let response = request(&emp, RESPONSES, "", body, &wait);
+        let mut turn = cli.turn(&wait, "sonnet");
+        let context = turn.event["context"].to_string();
+        let (own, other) = (markers[index], markers[1 - index]);
+        assert!(
+            context.contains(own) && !context.contains(other),
+            "{context}"
+        );
+        turn.send(json!({"finish":own}));
+        let response = buffered(response, &wait);
+        assert_answer(&response, own);
+        body["previous_response_id"] = response["id"].clone();
     }
+    emp.stop();
 }
 
 #[cfg(target_os = "linux")]
@@ -373,51 +345,45 @@ fn packaged_claude_hands_off_to_a_different_model_with_one_process_slot() {
         .args(["-ldl", "-pthread"]);
     let compiled = OwnedChild::output(compiler, deadline()).unwrap();
     assert!(compiled.status.success(), "{compiled:?}");
-    for api3 in [false, true] {
-        let emp = cli.start(api3, None);
-        let wait = deadline();
-        let thread = if api3 {
-            "01a00000-0000-7000-8000-000000000002"
-        } else {
-            "01a00000-0000-7000-8000-000000000001"
-        };
-        let metadata = json!({"thread_id":thread}).to_string();
-        let response = http::send_request(
-            emp.port,
-            "POST",
-            RESPONSES,
-            &[
-                ("Authorization", &format!("Bearer {NATIVE_TOKEN}")),
-                ("Content-Type", "application/json"),
-                ("x-codex-turn-metadata", &metadata),
-            ],
-            br#"{"model":"aero/Claude","input":"Plan and execute the fixture"}"#,
-            &wait,
-        )
-        .unwrap();
-        let mut planner = cli.turn(&wait, "sonnet");
-        planner.send(json!({"tool":["exit_plan_mode",{"plan":"Fixture plan"}]}));
-        let mut executor = cli.turn(&wait, "haiku");
-        planner.assert_closed(&wait);
-        assert!(
-            executor.event["context"]
-                .to_string()
-                .contains("Fixture plan")
-        );
-        executor.send(json!({"tool":["enter_plan_mode",{"reason":"Fixture done"}]}));
-        let mut final_planner = cli.turn(&wait, "sonnet");
-        executor.assert_closed(&wait);
-        final_planner.send(json!({"finish":"HANDOFF_COMPLETE"}));
-        assert_answer(&buffered(response, &wait), "HANDOFF_COMPLETE");
-        emp.stop();
-    }
+    let emp = cli.start(None);
+    let wait = deadline();
+    let thread = "01a00000-0000-7000-8000-000000000002";
+    let metadata = json!({"thread_id":thread}).to_string();
+    let response = http::send_request(
+        emp.port,
+        "POST",
+        RESPONSES,
+        &[
+            ("Authorization", &format!("Bearer {NATIVE_TOKEN}")),
+            ("Content-Type", "application/json"),
+            ("x-codex-turn-metadata", &metadata),
+        ],
+        br#"{"model":"aero/Claude","input":"Plan and execute the fixture"}"#,
+        &wait,
+    )
+    .unwrap();
+    let mut planner = cli.turn(&wait, "sonnet");
+    planner.send(json!({"tool":["exit_plan_mode",{"plan":"Fixture plan"}]}));
+    let mut executor = cli.turn(&wait, "haiku");
+    planner.assert_closed(&wait);
+    assert!(
+        executor.event["context"]
+            .to_string()
+            .contains("Fixture plan")
+    );
+    executor.send(json!({"tool":["enter_plan_mode",{"reason":"Fixture done"}]}));
+    let mut final_planner = cli.turn(&wait, "sonnet");
+    executor.assert_closed(&wait);
+    final_planner.send(json!({"finish":"HANDOFF_COMPLETE"}));
+    assert_answer(&buffered(response, &wait), "HANDOFF_COMPLETE");
+    emp.stop();
 }
 
 #[test]
 #[ignore = "needs packaged API3 Aero and fake Claude"]
 fn packaged_claude_cancelled_turn_waiter_leaves_the_holder_running() {
     let cli = Cli::new();
-    let emp = cli.start(true, None);
+    let emp = cli.start(None);
     let wait = deadline();
     let holder = request(
         &emp,
@@ -485,7 +451,7 @@ fn begin_drain(emp: &ModuleEmp, deadline: &Deadline) {
 #[ignore = "needs packaged API3 Aero and fake Claude"]
 fn packaged_claude_admits_role_callbacks_after_soft_drain_begins() {
     let cli = Cli::new();
-    let emp = cli.start(true, None);
+    let emp = cli.start(None);
     let wait = deadline();
     let parent = request(
         &emp,
@@ -511,7 +477,7 @@ fn packaged_claude_admits_role_callbacks_after_soft_drain_begins() {
 #[ignore = "needs packaged API3 Aero and fake Claude; observes the production drain cutoff"]
 fn packaged_claude_cutoff_reaps_the_terminal_and_its_descendant() {
     let cli = Cli::new();
-    let emp = cli.start(true, None);
+    let emp = cli.start(None);
     let wait = deadline();
     let parent = request(
         &emp,
@@ -557,7 +523,7 @@ fn a_non_aero_manifest_with_claude_callbacks_is_denied() {
 fn assert_claude_callback_denied(id: &str, mode: &str) {
     let cli = Cli::new();
     let control = fixture::sideband();
-    let emp = cli.start_with(true, Some((&control, id, mode)));
+    let emp = cli.start_with(Some((&control, id, mode)));
     let wait = deadline();
     let ready = fixture::Observation::next(&control, &wait);
     if id == "aero" {
@@ -618,37 +584,32 @@ fn assert_claude_callback_denied(id: &str, mode: &str) {
 }
 
 #[test]
-#[ignore = "needs packaged API2 and API3 Aero and fake Claude"]
+#[ignore = "needs packaged API3 Aero and fake Claude"]
 fn packaged_claude_compact_preserves_each_existing_route() {
-    let mut outcomes = Vec::new();
-    for api3 in [false, true] {
-        let cli = Cli::new();
-        let emp = cli.start(api3, None);
-        let wait = deadline();
-        let compact = request(
-            &emp,
-            COMPACT,
-            "compact",
-            &json!({"model":"aero/Claude","input":"Summarize"}),
-            &wait,
-        );
-        let mut turn = cli.turn(&wait, "sonnet");
-        turn.send(json!({"finish":"COMPACT_FIXTURE"}));
-        let result = buffered(compact, &wait);
-        let checkpoint = result["output"][0]["encrypted_content"].as_str().unwrap();
-        assert!(checkpoint.starts_with("emp1:"), "{result}");
-        let compact = request(
-            &emp,
-            COMPACT,
-            "compact-empty",
-            &json!({"model":"aero/Claude","input":"Summarize"}),
-            &wait,
-        );
-        cli.turn(&wait, "sonnet").send(json!({"finish":" "}));
-        let error = Response::read_before(compact, &wait).unwrap();
-        assert_eq!(error.status, 502, "{}", error.text());
-        outcomes.push((checkpoint.to_owned(), error.json()));
-        emp.stop();
-    }
-    assert_eq!(outcomes[0], outcomes[1]);
+    let cli = Cli::new();
+    let emp = cli.start(None);
+    let wait = deadline();
+    let compact = request(
+        &emp,
+        COMPACT,
+        "compact",
+        &json!({"model":"aero/Claude","input":"Summarize"}),
+        &wait,
+    );
+    let mut turn = cli.turn(&wait, "sonnet");
+    turn.send(json!({"finish":"COMPACT_FIXTURE"}));
+    let result = buffered(compact, &wait);
+    let checkpoint = result["output"][0]["encrypted_content"].as_str().unwrap();
+    assert!(checkpoint.starts_with("emp1:"), "{result}");
+    let compact = request(
+        &emp,
+        COMPACT,
+        "compact-empty",
+        &json!({"model":"aero/Claude","input":"Summarize"}),
+        &wait,
+    );
+    cli.turn(&wait, "sonnet").send(json!({"finish":" "}));
+    let error = Response::read_before(compact, &wait).unwrap();
+    assert_eq!(error.status, 502, "{}", error.text());
+    emp.stop();
 }

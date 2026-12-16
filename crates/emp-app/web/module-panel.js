@@ -5,7 +5,6 @@ class EmpModulePanel extends HTMLElement {
 
   async open(row, props, host) {
     this.#props = props;
-    if (row.ui.panel.format === 'api2') return host.legacy.open(this, row, props, host.back);
     const reads = this.#reads = new AbortController();
     const current = () => this.isConnected && !reads.signal.aborted && host.current(row);
     const ensureCurrent = () => {
@@ -79,7 +78,7 @@ class EmpModulePanel extends HTMLElement {
     const lifecycle = this.#lifecycle;
     this.#lifecycle = null;
     this.#reads?.abort();
-    try { lifecycle?.dispose(); this.legacyDispose?.(); }
+    try { lifecycle?.dispose(); }
     catch (error) { console.error(error); }
     finally { this.shadowRoot?.replaceChildren(); }
   }
@@ -178,10 +177,10 @@ function modulePanelContext(row, reads, current, host, onAction, onSaved) {
   }};
 }
 
-function createModuleBackgrounds(host, legacy) {
+function createModuleBackgrounds(host) {
   const active = new Map();
   function sync(rows) {
-    const desired = new Map(rows.filter(row => row.ui.panel?.background || legacy.hasBackground(row))
+    const desired = new Map(rows.filter(row => row.ui.panel?.background)
       .map(row => [row.id, row]));
     for (const [id, owner] of active) {
       if (owner.key === modulePanelKey(desired.get(id))) continue;
@@ -199,12 +198,10 @@ function createModuleBackgrounds(host, legacy) {
       const {context, dispose} = modulePanelContext(row, reads, current, host, action => owner.instance.action(action));
       owner.dispose = () => {
         dispose();
-        if (row.ui.panel.format === 'api2') legacy.stopBackground(row);
-        else owner.instance?.dispose();
+        owner.instance?.dispose();
       };
       active.set(id, owner);
-      const start = row.ui.panel.format === 'api2' ? legacy.startBackground(row)
-        : importModulePanel(row).then(entry => current() && entry.startBackground(context, host.props()));
+      const start = importModulePanel(row).then(entry => current() && entry.startBackground(context, host.props()));
       owner.ready = start.then(instance => {
         if (current()) owner.instance = instance;
         else instance?.dispose?.();

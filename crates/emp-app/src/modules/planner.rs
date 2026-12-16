@@ -1,7 +1,4 @@
-use super::{
-    legacy_v2::V2Handle,
-    registry::{GenerationLease, Protocol, Runtime},
-};
+use super::registry::GenerationLease;
 use crate::services::modules::Modules;
 use emp_modules::{
     Module,
@@ -15,36 +12,26 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) enum Planner {
-    V2(V2Handle),
-    V3 {
-        peer: PeerHandle,
-        _lease: Arc<GenerationLease>,
-    },
+pub(super) struct Planner {
+    peer: PeerHandle,
+    _lease: Arc<GenerationLease>,
 }
 
 impl Planner {
     pub(super) fn active(modules: &Modules, module: Module, connection_only: bool) -> Option<Self> {
-        let slot = modules.registry.running(module);
-        if slot.protocol == Some(Protocol::V3) {
-            let Some(Runtime::V3(active)) = slot.runtime else {
-                return None;
-            };
-            return (active.has_plan || connection_only).then_some(Self::V3 {
-                peer: active.connection.clone(),
-                _lease: active.admission.acquire()?,
-            });
-        }
-        modules.v2_in(module, slot).map(Self::V2)
+        let active = modules.registry.running(module).runtime?;
+        (active.has_plan || connection_only).then_some(Self {
+            peer: active.connection.clone(),
+            _lease: active.admission.acquire()?,
+        })
     }
 
     pub(super) fn call<T: DeserializeOwned, P: Serialize>(
         &self,
         method: &str,
         input: P,
-        legacy: impl FnOnce(&V2Handle, P) -> Result<T, String>,
     ) -> Result<T, String> {
-        self.call_until(method, input, None, legacy)
+        self.call_until(method, input, None)
     }
 
     pub(super) fn call_until<T: DeserializeOwned, P: Serialize>(
@@ -52,13 +39,9 @@ impl Planner {
         method: &str,
         input: P,
         deadline: Option<Instant>,
-        legacy: impl FnOnce(&V2Handle, P) -> Result<T, String>,
     ) -> Result<T, String> {
-        match self {
-            Self::V2(worker) => legacy(worker, input),
-            Self::V3 { peer, .. } => call_until(peer, method, input, deadline)
-                .map_err(|error| super::call_error_code(error).into()),
-        }
+        call_until(&self.peer, method, input, deadline)
+            .map_err(|error| super::call_error_code(error).into())
     }
 }
 

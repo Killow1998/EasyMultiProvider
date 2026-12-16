@@ -8,8 +8,6 @@ pub(crate) enum RequestDenied {
     ShareUnavailable,
     Fast,
     Ultrafast,
-    DailyBudgetReached,
-    WeeklyBudgetReached,
     BudgetUnavailable,
     Deadline,
 }
@@ -49,18 +47,6 @@ impl RequestDenied {
                 "workspace_ultrafast_forbidden",
                 "团队管理员尚未授予你 Ultrafast（极速模式）权限。",
                 "Your team administrator has not enabled Ultrafast for you.",
-            ),
-            Self::DailyBudgetReached => (
-                403,
-                "workspace_budget_reached",
-                "你已达到团队每日 USD 上限，团队调用已暂停。",
-                "You have reached your daily team USD limit. Team requests are paused.",
-            ),
-            Self::WeeklyBudgetReached => (
-                403,
-                "workspace_budget_reached",
-                "你已达到团队每周 USD 上限，团队调用已暂停。",
-                "You have reached your weekly team USD limit. Team requests are paused.",
             ),
             Self::BudgetUnavailable => (
                 503,

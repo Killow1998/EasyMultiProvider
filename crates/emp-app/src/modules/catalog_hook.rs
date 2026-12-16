@@ -1,4 +1,4 @@
-use super::{hooks::HookOperation, host::TEAM, legacy_v2::aero, planner};
+use super::{aero_routes as aero, hooks::HookOperation, host::TEAM, planner};
 use crate::{app::ServerState, services::catalog::CatalogOutcome};
 use emp_codex::{management_views::api_visible, merged_catalog::CatalogOrigin};
 use emp_modules::manifest::catalog::{

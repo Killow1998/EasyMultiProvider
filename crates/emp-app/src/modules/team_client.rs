@@ -656,6 +656,39 @@ pub(in crate::modules) fn request(
     .with_team_delivery(delivery)
 }
 
+pub(crate) fn owns_path(path: &str) -> bool {
+    path.starts_with("/api/team/")
+}
+
+pub(crate) fn require_active(state: &ServerState) -> std::result::Result<(), EntryError> {
+    active(state).map(drop).ok_or(EntryError::MODULE_DISABLED)
+}
+
+pub(crate) fn read(state: &ServerState, notices: bool) -> JsonReply {
+    let Some(active) = active(state) else {
+        return EntryError::MODULE_DISABLED.reply();
+    };
+    let path = if notices {
+        "/api/team/notices"
+    } else {
+        "/api/team/status"
+    };
+    request(state, &active, path, None)
+}
+
+pub(crate) fn write(
+    state: &ServerState,
+    path: &str,
+    body: Value,
+    disconnected: oneshot::Receiver<()>,
+    admission: &Arc<TeamAdmission>,
+) -> JsonReply {
+    let Some(active) = active(state) else {
+        return EntryError::MODULE_DISABLED.reply();
+    };
+    request(state, &active, path, Some((body, disconnected, admission)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::TeamDelivery;

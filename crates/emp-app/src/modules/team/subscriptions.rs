@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 mod upload;
-pub(in crate::modules) use upload::{PublishSelection, export, publish, upload_details};
+pub(in crate::modules) use upload::{PublishSelection, export};
 
 pub(in crate::modules) fn subscription(auth: &Value) -> Option<SubscriptionSnapshot> {
     let headers = emp_codex::account_auth_headers(auth)?;

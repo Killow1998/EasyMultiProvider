@@ -87,7 +87,7 @@ fn interrupted_ws_resumes_through_http_compact_without_cross_family_reasoning() 
     let planner = Upstream::start();
     let executor = Upstream::start();
     let workspace = two_roles(&planner, &executor);
-    let emp = start_aero(&workspace, true, false);
+    let emp = start_aero(&workspace, false);
     let session = "interrupted-ws";
     let connect = || WebSocket::connect_with_thread(emp.port, &format!("thread-id: {session}\r\n"));
     let deadline = Deadline::after(io_timeout());
@@ -215,7 +215,7 @@ fn session_row(database: &Connection) -> rusqlite::Result<String> {
 fn disconnected_turns_leave_the_last_completed_row_and_id() {
     let upstream = Upstream::start();
     let workspace = inference_fixture(&upstream);
-    let emp = start_aero(&workspace, true, false);
+    let emp = start_aero(&workspace, false);
     let session = "cancel-after-success";
     upstream.reply_response_script(&[answer("Retained answer")]);
     let initial = json!({"model":MODEL,"input":"Initial turn"});
@@ -277,7 +277,7 @@ fn disconnected_turns_leave_the_last_completed_row_and_id() {
 fn committed_stream_replays_when_client_loses_completion() {
     let upstream = Upstream::start();
     let workspace = inference_fixture(&upstream);
-    let emp = start_aero(&workspace, true, false);
+    let emp = start_aero(&workspace, false);
     let mut ws = WebSocket::connect(emp.port);
     let deadline = Deadline::after(io_timeout());
     let body = json!({"type":"response.create","model":MODEL,"input":"Commit this turn once"});
@@ -352,7 +352,7 @@ fn resume_legacy_opaque_checkpoint(equal_efforts: bool) {
     )
     .unwrap();
     drop(db);
-    let emp = start_aero(&workspace, true, false);
+    let emp = start_aero(&workspace, false);
     let status = emp.status("aero");
     let direct =
         equal_efforts && super::supports_direct(status["active_version"].as_str().unwrap());
@@ -382,7 +382,7 @@ fn resume_legacy_opaque_checkpoint(equal_efforts: bool) {
         assert!(!wire.contains("native-fixture-opaque"), "{wire}");
     }
     emp.stop();
-    let emp = start_aero(&workspace, true, false);
+    let emp = start_aero(&workspace, false);
     assert_eq!(complete(&emp, RESPONSES, session, request), reply);
     upstream.assert_no_request();
     emp.stop();
@@ -394,7 +394,7 @@ fn code_mode_tool_chain_survives_restart_and_compacts() {
     let upstream = Upstream::start();
     let workspace = two_roles(&upstream, &upstream);
     let session = "long-code-mode-chain";
-    let emp = start_aero(&workspace, true, false);
+    let emp = start_aero(&workspace, false);
     let tools = json!([{"type":"custom","name":"exec","format":{"type":"text"}}]);
     let mut input = vec![json!({"role":"user","content":"Read each section"})];
     let mut restart_request = Value::Null;
@@ -422,7 +422,7 @@ fn code_mode_tool_chain_survives_restart_and_compacts() {
     }
     emp.stop();
 
-    let emp = start_aero(&workspace, true, false);
+    let emp = start_aero(&workspace, false);
     upstream.reply_response_script(&[answer("All sections read")]);
     let resumed = complete(&emp, RESPONSES, session, &restart_request);
     let forwarded = upstream.next_forwarded().body.unwrap();
@@ -458,7 +458,7 @@ fn unavailable_pair_is_hidden_but_editable_and_does_not_fall_back() {
     let planner = Upstream::start();
     let executor = Upstream::start();
     let workspace = two_roles(&planner, &executor);
-    let emp = start_aero(&workspace, true, false);
+    let emp = start_aero(&workspace, false);
     let visible = || catalog(&emp).iter().any(|entry| entry["slug"] == MODEL);
     planner.reply_response_script(&[answer("Before route changes")]);
     assert!(visible());

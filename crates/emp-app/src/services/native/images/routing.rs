@@ -94,7 +94,7 @@ impl ImageRoutes {
             .clone();
         let hooks = context.captured_hooks(state);
         let context = context.with_hooks(&hooks);
-        let policy = crate::modules::legacy_policy(state);
+        let policy = crate::modules::module_policy(state);
         let scan = policy.subscription_scan(&context);
         scan.project_accounts(&mut config, &context);
         if let Some(provider_id) = incoming

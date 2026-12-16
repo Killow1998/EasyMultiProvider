@@ -20,14 +20,6 @@ use std::sync::Arc;
 pub(crate) struct CallHooks {
     pub(crate) operation: Option<Arc<HookOperation>>,
     pub(crate) catalog_generation: u64,
-    pub(super) legacy_team: Option<super::legacy_v2::V2Ref>,
-    pub(crate) native_usage: Option<Arc<NativeUsage>>,
-}
-
-#[derive(Debug)]
-pub(crate) struct NativeUsage {
-    pub(super) identity: String,
-    pub(super) attachment: UsageAttachment,
 }
 
 impl CallHooks {
@@ -67,13 +59,11 @@ use std::time::Instant;
 #[must_use]
 pub(crate) struct TeamDelegation(pub(super) bool);
 
-/// Who checks the budget, as of the call snapshot. `legacy` is set when API2 Team was running
-/// then; it is upgraded only for the VPS budget call, and a stopped worker makes that call
-/// unavailable instead of skipping it.
+/// Who checks the budget, as of the call snapshot: the Team module when it projects accounts,
+/// otherwise the stored Team profile alone.
 pub(crate) struct BudgetOwner {
     pub(super) api3: bool,
     pub(super) deadline: Option<Instant>,
-    pub(super) legacy: Option<super::legacy_v2::V2Ref>,
 }
 
 impl BudgetOwner {
@@ -128,10 +118,6 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
         BudgetOwner {
             api3: self.team_owns_budget(state),
             deadline: self.deadline,
-            legacy: self.hooks.map_or_else(
-                || super::legacy_v2::team_worker(state),
-                |hooks| hooks.legacy_team.clone(),
-            ),
         }
     }
 
@@ -140,7 +126,7 @@ impl<'a, 'peer> AccessContext<'a, 'peer> {
             let id = self
                 .incoming
                 .and_then(|headers| headers.get("X-EMP-Request-ID"));
-            super::legacy_policy(state).call_hooks(id.map(String::as_str), self.deadline)
+            super::module_policy(state).call_hooks(id.map(String::as_str), self.deadline)
         })
     }
 

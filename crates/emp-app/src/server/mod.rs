@@ -6,7 +6,6 @@ pub(crate) mod head;
 pub(crate) mod http;
 pub(crate) mod lan;
 pub(crate) mod recovery;
-pub(crate) mod team_discovery;
 mod test_hooks;
 #[cfg(test)]
 pub(crate) use test_hooks::RECOVERY_ACCEPT_FAILURE;
@@ -393,8 +392,7 @@ impl Listener {
             };
             let (state, intake) = match &intake {
                 ListenerIntake::Public(state) => {
-                    let Some(intake) = http::proxy::ConnectionIntake::accept(state, peer.ip())
-                    else {
+                    let Some(intake) = http::proxy::ConnectionIntake::accept(state) else {
                         request_rejected(state, "connection_capacity");
                         continue;
                     };

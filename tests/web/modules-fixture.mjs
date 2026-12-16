@@ -8,7 +8,21 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test as base, expect, fakeUpstream, freePort, isolatedEnvironment, listen } from './fixtures.mjs';
 
-const buildModules = 'cargo build --locked -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p empt-server -p emp-mod-team -p emp-mod-team-api3 -p emp-mod-decision-api3 -p emp-mod-gateway-api3 -p emp-mod-aggregate-api3 --bins';
+const buildModules = 'cargo build --locked -p empt-server -p emp-mod-team-api3 -p emp-mod-decision-api3 -p emp-mod-gateway-api3 -p emp-mod-aggregate-api3 --bins';
+const capabilities = {
+  decision: {lifecycle:1}, gateway: {lifecycle:1}, aggregate: {lifecycle:1},
+  team: {lifecycle:1, team_operations:2, team_notice:1},
+};
+
+async function moduleBinary(binary, id) {
+  const path = join(dirname(binary.path), `empmod-${id}-api3`);
+  try { await access(path, constants.X_OK); }
+  catch (error) { throw new Error(`Missing real module binary ${path}: ${error.message}; first run ${buildModules} with the same target directory and profile as EMP`); }
+  const bytes = await readFile(path);
+  const manifest = await readFile(new URL(`../../crates/emp-mod-${id}-api3/Cargo.toml`, import.meta.url), 'utf8');
+  return { id, path, bytes, version: manifest.match(/^version = "([^"]+)"/m)[1],
+    digest: createHash('sha256').update(bytes).digest('hex') };
+}
 
 export function moduleProcesses(emp, id = '') {
   const prefix = join(emp.root, 'state', 'modules', id ? id + '-' : '');
@@ -70,29 +84,28 @@ export const test = base.extend({
     await mkdir(environment.HOME, { mode: 0o700 });
     let server;
     try {
+      const platform = { linux: 'linux', darwin: 'macos' }[process.platform];
+      const arch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
+      if (!platform || !arch) throw new Error(`Unsupported module fixture platform: ${process.platform}/${process.arch}`);
       const modules = new Map();
       for (const id of ['decision', 'gateway', 'aggregate', 'team']) {
-        const path = join(dirname(binary.path), `empmod-${id}`);
-        try { await access(path, constants.X_OK); }
-        catch (error) { throw new Error(`Missing real module binary ${path}: ${error.message}; first run ${buildModules} with the same target directory and profile as EMP`); }
-        const bytes = await readFile(path);
-        const hello = JSON.parse(execFileSync(path, { input: '', encoding: 'utf8', env: environment,
-          cwd: root, timeout: 10_000 }));
-        expect(hello).toMatchObject({ module: id, protocol: 1 });
-        expect(hello.module_version).toEqual(expect.any(String));
-        expect(hello.host_api).toEqual(expect.any(Number));
-        const platform = { linux: 'linux', darwin: 'macos' }[process.platform];
-        const arch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
-        if (!platform || !arch) throw new Error(`Unsupported module fixture platform: ${process.platform}/${process.arch}`);
-        modules.set(id, { id, path, bytes, version: hello.module_version, hostAPI: hello.host_api,
-          digest: createHash('sha256').update(bytes).digest('hex'),
-          name: `EMP-mod-${id}-${platform}-${arch}` });
+        const module = await moduleBinary(binary, id);
+        modules.set(id, { ...module, name: `EMP-mod-${id}-api3-${platform}-${arch}` });
       }
       const version = execFileSync(binary.path, ['--version'], { encoding: 'utf8', env: environment,
         cwd: root, timeout: 10_000 }).trim().replace(/^EMP /, '');
       const coreTag = 'v' + version;
-      const entries = new Map([[coreTag, [...modules.values()]], ...[...modules.values()].map(module =>
-        [`emp-mod-${module.id}-api${module.hostAPI}-v${module.version}`, [module]])]);
+      const compatibility = (tag, module) => {
+        const bytes = Buffer.from(JSON.stringify({ schema: 1, release_tag: tag, assets: [{ id: module.id,
+          module_version: module.version, host_api: { major: 3, min_minor: 0 }, capabilities: capabilities[module.id],
+          os: platform, arch, name: module.name, size: module.bytes.length, sha256: module.digest }] }));
+        return { id: module.id, name: 'EMP-module-compat-v1.json', bytes,
+          digest: createHash('sha256').update(bytes).digest('hex') };
+      };
+      const entries = new Map([[coreTag, []], ...[...modules.values()].map(module => {
+        const tag = `emp-mod-${module.id}-api3-v${module.version}`;
+        return [tag, [module, compatibility(tag, module)]];
+      })]);
       const downloads = [];
       let url;
       const metadata = (tag, assets) => ({ tag_name: tag, draft: false, prerelease: tag.includes('-beta'),
@@ -113,7 +126,10 @@ export const test = base.extend({
         } else if (pathname.startsWith('/releases/download/')) {
           const [tag, name] = pathname.slice('/releases/download/'.length).split('/').map(decodeURIComponent);
           const module = entries.get(tag)?.find(module => module.name === name);
-          if (module) { body = module.bytes; binaryBody = true; downloads.push({ id: module.id, tag, name }); }
+          if (module) {
+            body = module.bytes; binaryBody = true;
+            if (module.name !== 'EMP-module-compat-v1.json') downloads.push({ id: module.id, tag, name });
+          }
         }
         response.writeHead(body === undefined ? 404 : 200, {
           'Content-Type': binaryBody ? 'application/octet-stream' : 'application/json',
@@ -124,7 +140,7 @@ export const test = base.extend({
       expect(port).toBeGreaterThan(4300);
       url = `http://127.0.0.1:${port}`;
       await testInfo.attach('module-binaries', { body: JSON.stringify([...modules.values()].map(
-        ({ id, path, version, digest, hostAPI }) => ({ id, path, version, digest, hostAPI }))), contentType: 'application/json' });
+        ({ id, path, version, digest }) => ({ id, path, version, digest }))), contentType: 'application/json' });
       await use({ url, modules, downloads });
     } finally {
       if (server?.listening) await closeServer(server);
@@ -152,48 +168,22 @@ export const test = base.extend({
       if (failures.length) throw new AggregateError(failures, 'Module fixture cleanup failed');
     }
   },
-  panelDevice: async ({binary, moduleRelease, moduleEmpFactory}, use) => {
-    await use(async (id, protocol, options = {}) => {
-      const legacy = moduleRelease.modules.get(id);
-      const bytes = protocol === 2 ? legacy.bytes : await readFile(join(dirname(binary.path), 'empmod-' + id + '-api3'));
-      const manifest = protocol === 3
-        ? await readFile(new URL('../../crates/emp-mod-' + id + '-api3/Cargo.toml', import.meta.url), 'utf8')
-        : null;
-      const version = manifest ? manifest.match(/^version = "([^"]+)"/m)[1] : legacy.version;
-      const digest = createHash('sha256').update(bytes).digest('hex');
+  panelDevice: async ({moduleRelease, moduleEmpFactory}, use) => {
+    await use(async (id, options = {}) => {
+      const module = moduleRelease.modules.get(id);
       const emp = await moduleEmpFactory({...options, async prepareModules(directory) {
         await mkdir(directory, {recursive:true, mode:0o700});
-        await writeFile(join(directory, id + '-' + digest), bytes, {mode:0o700});
-        const artifact = {digest, version};
+        await writeFile(join(directory, id + '-' + module.digest), module.bytes, {mode:0o700});
         await writeFile(join(directory, 'modules.json'), JSON.stringify({
-          [id]:{enabled:true, versions:{}, ...(protocol === 2 ? {artifact} : {by_host_api:{3:{artifact}}})}
+          [id]:{enabled:true, versions:{}, by_host_api:{3:{artifact:{digest:module.digest, version:module.version}}}}
         }), {mode:0o600});
         await options.prepareModules?.(directory);
       }});
-      return {emp, module:{...legacy, version, digest, hostAPI:protocol}};
-    });
-  },
-  teamDevice: async ({binary, moduleRelease, moduleEmpFactory}, use) => {
-    await use(async (protocol, options) => {
-      const legacy = moduleRelease.modules.get('team');
-      if (protocol === 2) return {emp:await moduleEmpFactory(options), module:legacy};
-      const path = join(dirname(binary.path), 'empmod-team-api3');
-      try { await access(path, constants.X_OK); }
-      catch (error) { throw new Error(`Missing real module binary ${path}: ${error.message}; first run ${buildModules} with the same target directory and profile as EMP`); }
-      const bytes = await readFile(path);
-      const manifest = await readFile(new URL('../../crates/emp-mod-team-api3/Cargo.toml', import.meta.url), 'utf8');
-      const version = manifest.match(/^version = "([^"]+)"/m)[1];
-      const digest = createHash('sha256').update(bytes).digest('hex');
-      const module = {...legacy, version, digest, hostAPI:3};
-      const emp = await moduleEmpFactory({...options, async prepareModules(directory) {
-        await mkdir(directory, {recursive:true, mode:0o700});
-        await writeFile(join(directory, 'team-' + digest), bytes, {mode:0o700});
-        await writeFile(join(directory, 'modules.json'), JSON.stringify({
-          team:{enabled:true, versions:{}, by_host_api:{3:{artifact:{digest, version}}}}
-        }), {mode:0o600});
-      }});
       return {emp, module};
     });
+  },
+  teamDevice: async ({panelDevice}, use) => {
+    await use(options => panelDevice('team', options));
   },
   decisionUpstreams: async ({ upstream }, use) => {
     const second = await fakeUpstream();

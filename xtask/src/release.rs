@@ -6,7 +6,6 @@ use emp_modules::{
     handshake::{
         AERO_LEGACY_PAIRS_MINOR, Capabilities, check_required_capabilities, required_capabilities,
     },
-    legacy_v2::HOST_API,
     manifest::{ApiRequirement, HOST_API_V3, HostApi, ModuleManifest},
 };
 use emp_updater::release::{MODULE_COMPAT, api3_asset, api3_channel};
@@ -45,13 +44,9 @@ const PUBLIC_ARTIFACTS: [&str; 9] = [
     "EMP.exe",
 ];
 
-const CORE_HOST_APIS: [HostApi; 2] = [
-    HostApi {
-        major: HOST_API as u16,
-        minor: 0,
-    },
-    HOST_API_V3,
-];
+/// Core hosts API3 only; Cores from the dual-protocol release see that API2
+/// is gone and leave API2-only modules for this Core to migrate.
+const CORE_HOST_APIS: [HostApi; 1] = [HOST_API_V3];
 const PLATFORMS: [(&str, &str); 5] = [
     ("windows", "x86_64"),
     ("linux", "x86_64"),
@@ -77,9 +72,9 @@ pub(crate) fn server_version(root: &Path) -> Result<String> {
 }
 
 fn module_artifacts() -> impl Iterator<Item = String> {
-    PLATFORMS
-        .into_iter()
-        .flat_map(|(os, arch)| Module::STANDARD.map(|module| module.asset_for(os, arch)))
+    PLATFORMS.into_iter().flat_map(|(os, arch)| {
+        crate::api2::STANDARD.map(|module| crate::api2::asset_for(module, os, arch))
+    })
 }
 
 const API2_FREEZE: &str = "packaging/api2-freeze.json";
@@ -129,13 +124,6 @@ pub(crate) struct FrozenAero {
     name: &'static str,
     pub(crate) sha256: &'static str,
 }
-
-pub(crate) const AERO_API2: FrozenAero = FrozenAero {
-    version: "0.10.0-beta",
-    api: 2,
-    name: "EMP-mod-aero-linux-x86_64",
-    sha256: "2f77d98947a1378ae2ce132d3b822a4aa029a344c8e10645e30407b8aa3a7190",
-};
 
 pub(crate) const AERO_API3_BASELINE: FrozenAero = FrozenAero {
     version: "0.10.23-beta",
@@ -261,7 +249,7 @@ struct Compatibility {
     schema: u8,
     release_tag: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    core_host_apis: Option<[HostApi; 2]>,
+    core_host_apis: Option<[HostApi; 1]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     core_required_capabilities: Option<BTreeMap<String, Capabilities>>,
     assets: Vec<ModuleAsset>,
@@ -760,7 +748,7 @@ mod tests {
         let root = directory.path();
         let tag = "v0.12.2";
         let mut release = complete_core_set(root);
-        let name = Module::Gateway.asset_for("linux", "x86_64");
+        let name = crate::api2::asset_for(Module::Gateway, "linux", "x86_64");
         release
             .frozen_api2
             .as_mut()
@@ -780,7 +768,7 @@ mod tests {
         let root = directory.path();
         let tag = "v0.12.2";
         let release = complete_core_set(root);
-        let name = Module::Gateway.asset_for("linux", "x86_64");
+        let name = crate::api2::asset_for(Module::Gateway, "linux", "x86_64");
         let asset = root.join(&name);
         fs::write(&asset, vec![b'x'; name.len()]).unwrap();
         fs::write(
@@ -851,9 +839,7 @@ mod tests {
         assert_eq!(manifest["release_tag"], tag);
         assert_eq!(
             manifest["core_host_apis"],
-            serde_json::json!([
-                {"major": 2, "minor": 0}, {"major": 3, "minor": 1}
-            ])
+            serde_json::json!([{"major": 3, "minor": 1}])
         );
         let assets = manifest["assets"].as_array().unwrap();
         assert_eq!(
@@ -927,8 +913,8 @@ mod tests {
                 .public_files()
                 .all(|asset| asset.starts_with("empt-server-"))
         );
-        let old_tag = format!("emp-mod-team-api2-v{}", Module::Team.version());
-        assert!(ReleaseAssets::for_tag(&root, &old_tag, VERSION).is_err());
+        let old_tag = "emp-mod-team-api2-v0.10.14-beta";
+        assert!(ReleaseAssets::for_tag(&root, old_tag, VERSION).is_err());
         assert!(ReleaseAssets::for_tag(&root, &format!("{tag}.wrong"), VERSION).is_err());
     }
 

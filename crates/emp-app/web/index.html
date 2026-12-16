@@ -128,7 +128,7 @@
 <script src="/assets/quota-display.js"></script>
 <script src="/assets/context-help.js"></script><script src="/assets/settings.js"></script><script src="/assets/copy-modules.js"></script><script src="/assets/module-settings.js"></script>
 <script src="/assets/collaboration-comparison.js"></script>
-<script src="/assets/module-panel.js"></script><script src="/assets/legacy-v2/panel.js"></script>
+<script src="/assets/module-panel.js"></script>
 <script src="/assets/routing-settings.js"></script>
 <script src="/assets/ultra-settings.js"></script>
 <script src="/assets/copy-login.js"></script>
@@ -230,10 +230,6 @@ const tutorialGuide = createTutorials({openModal,$,tr,esc,api,getLanguage:() => 
 const moduleSettings = createModuleSettings({api,openModal,notice,$,esc,tr,icon:uiIcon,getLanguage:() => language,onChange:renderModuleEntries,
   openPanel:openModulePanel, onCommitted:moduleCommitted});
 const currentPanelRow = row => modulePanelKey(row) === modulePanelKey(moduleSettings.rowFor(row.id));
-const legacyPanels = createLegacyModulePanels({current:currentPanelRow, show:showLegacyModulePanel,
-  accountsChanged:moduleAccountsChanged, present:presentModule, props:moduleProps,
-  observeWorkspaceStatus,
-  rememberNotices:entries => notifications.remember(entries)});
 const moduleBackgrounds = createModuleBackgrounds({
   api, observeWorkspaceStatus, managementWritten:moduleManagementWritten, props:moduleProps, present:presentModule,
   readSettings:readPanelConfiguration, settingsSelection:() => undefined,
@@ -241,7 +237,7 @@ const moduleBackgrounds = createModuleBackgrounds({
   settingsSaved:(stamp, confirmed) => applyPanelWrite(stamp, undefined, confirmed),
   rememberNotices:entries => notifications.remember(entries), showNotice:(...args) => notifications.show(...args),
   withdrawNotice:id => notifications.withdraw(id)
-}, legacyPanels);
+});
 const settings = createSettings({api, notice, modules:moduleSettings, quotaDisplay, draftFor, openModal, $, esc, t, tr, help:shadowHelp, contextHelp, openAppIcon:back=>appIcon.open(back), presentationOptions:quotaChoice => presentationSettingsHtml(quotaChoice), collaborationHelp:collaborationComparison});
 const {open:openSettings, toggle:toggleSetting} = settings;
 function selectableServiceState() {
@@ -1334,18 +1330,6 @@ function applyPanelWrite(stamp, message, confirmed) {
   if (message) notice(message);
   void refreshConfiguration().then(syncSavedCatalog).catch(panelRefreshFailed);
 }
-function legacyPanelElement(id) {
-  return id === 'modal_body' && modulePanel?.row.ui.panel.format === 'api2' ? modulePanel.owner : $(id);
-}
-function showLegacyModulePanel(owner, ...args) {
-  if (!owner) return;
-  if (!owner.isConnected) {
-    disposeModulePanel();
-    modulePanel = owner.legacyView;
-  }
-  const [title, body, label, submit, service, navigation] = args;
-  openModal(title, body, label, submit, service, navigation, owner);
-}
 function disposeModulePanel() {
   const previous = modulePanel;
   modulePanel = null;
@@ -1364,10 +1348,8 @@ function syncModulePanel() {
   if (!panelAvailable(next, use)) { disposeModulePanel(); (back || closeModal)(); return; }
   if (!currentPanelRow(row)) {
     void openModulePanel(next, use, back, data);
-  } else if (row.ui.panel.format === 'esm') {
-    owner.update(panelProps(row));
   } else {
-    owner.updateAeroConfiguration?.();
+    owner.update(panelProps(row));
   }
 }
 function panelProps(row) {
@@ -1382,12 +1364,11 @@ async function openModulePanel(row, use, back, {draft, serviceId, ...data} = {})
     ? openModulePanel(row, use, back, nextData) : (back || closeModal)();
   const title = tr(row.ui.copy_key);
   modulePanel = {owner, row, use, back, data};
-  if (row.ui.panel.format === 'api2') owner.legacyView = modulePanel;
   openModal(title, '', '', null, null, {back, reopen}, owner);
   const error = cause => { if (modulePanel?.owner === owner) $('modal_status').textContent = cause.message; };
   try {
-    await owner.open(row, row.ui.panel.format === 'esm' ? {...panelProps(row), ...data, draft, serviceId} : data, {
-      api, back, error, legacy:legacyPanels, current:currentPanelRow,
+    await owner.open(row, {...panelProps(row), ...data, draft, serviceId}, {
+      api, back, error, current:currentPanelRow,
       status:text => { $('modal_status').textContent = text; },
       submit:() => $('modal_submit').click(),
       done(message) { if (message) notice(message); (back || closeModal)(); },

@@ -7,7 +7,7 @@ use crate::{
     },
 };
 use emp_modules::team_host::{
-    ClearSession, CommitReceipt, LoginState, ProfileUpdate, SaveState, SharedCredentialChange,
+    ClearSession, CommitReceipt, LoginState, SaveState, SharedCredentialChange,
     SharedCredentialsChange, SharedService, SyncCounts, VersionedProfile, joined_status,
 };
 use serde::Serialize;
@@ -311,39 +311,7 @@ impl Profile {
         request: SharedCredentialsChange,
         defer_publication: bool,
     ) -> Result<CommitReceipt> {
-        self.commit_changes(state, request, defer_publication, false)
-    }
-
-    pub(in crate::modules) fn apply_legacy(
-        &self,
-        state: &ServerState,
-        old: &Store,
-        session: Session,
-        changes: Vec<SharedCredentialChange>,
-        synchronize: bool,
-    ) -> Result<CommitReceipt> {
-        let expected_config = service_revision(
-            &*state
-                .backend
-                .configuration
-                .read()
-                .map_err(|_| Failure::unavailable())?,
-        );
-        self.commit_changes(
-            state,
-            SharedCredentialsChange {
-                expected_config,
-                expected_profile: old.revision(),
-                profile_update: ProfileUpdate {
-                    session: json!(session),
-                },
-                changes,
-                synchronize,
-                classified_sync: true,
-            },
-            false,
-            true,
-        )
+        self.commit_changes(state, request, defer_publication)
     }
 
     fn commit_changes(
@@ -351,7 +319,6 @@ impl Profile {
         state: &ServerState,
         request: SharedCredentialsChange,
         defer_publication: bool,
-        legacy_client: bool,
     ) -> Result<CommitReceipt> {
         let settings = &state.backend.configuration;
         let next_session: Option<Session> = serde_json::from_value(request.profile_update.session)
@@ -392,9 +359,7 @@ impl Profile {
                 .imported
                 .iter()
                 .filter(|(_, record)| {
-                    cleanup_legacy
-                        && record.expires_at.is_none()
-                        && (record.workspace == workspace || legacy_client)
+                    cleanup_legacy && record.expires_at.is_none() && record.workspace == workspace
                 })
                 .map(|(id, record)| (id.clone(), record.clone()))
                 .collect();
@@ -477,7 +442,7 @@ impl Profile {
                                         account_id.eq_ignore_ascii_case(&id)
                                             && (account_id != id
                                                 || account["workspace_shared"] != true
-                                                || (previous.is_none() && !legacy_client))
+                                                || previous.is_none())
                                     })
                                 })
                                 .then(|| Failure(409, "workspace_share_collision".into()))
@@ -651,10 +616,6 @@ impl Profile {
             catalog_published: if defer_publication {
                 catalog::request_publication(state);
                 false
-            } else if changed && legacy_client {
-                after_commit(state, CommittedChange::Team)
-                    .map_err(|_| Failure::unavailable())?
-                    .is_some()
             } else if changed {
                 after_commit(state, CommittedChange::Team).is_ok_and(|path| path.is_some())
             } else {

@@ -5,7 +5,7 @@ use super::{
 use crate::VERSION;
 use crate::app::ServerState;
 use crate::http::request::Request;
-use crate::modules::{AccessContext, AccessFacts, CallHooks, TeamDelegation, legacy_policy};
+use crate::modules::{AccessContext, AccessFacts, CallHooks, TeamDelegation, module_policy};
 use crate::server::http::error::HttpReply;
 use crate::services::accounts::native_auth_document;
 use emp_codex::account_auth_headers;
@@ -33,7 +33,7 @@ pub(crate) fn prepare_call(
     let Some((mut headers, auth)) = native_credentials(state) else {
         return Err(super::native_subscription_unavailable().into());
     };
-    let policy = legacy_policy(state);
+    let policy = module_policy(state);
     let hooks = policy.call_hooks_for(&incoming);
     let (facts, delegation) = policy
         .prepare_realtime(&auth, &AccessContext::default().with_hooks(&hooks))
@@ -89,7 +89,7 @@ impl PreparedCall {
     pub(crate) async fn send(self, state: &ServerState) -> HttpReply {
         let deadline = tokio::time::Instant::now() + REALTIME_TIMEOUT;
         let (facts, incoming, delegation, hooks) = self.access;
-        if let Err(error) = legacy_policy(state)
+        if let Err(error) = module_policy(state)
             .check_access(
                 facts,
                 AccessContext::new(&incoming, None)

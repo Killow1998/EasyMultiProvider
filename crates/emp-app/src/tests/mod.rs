@@ -86,7 +86,7 @@ mod module_disconnect_contract;
 #[cfg(unix)]
 mod module_process_contract;
 #[cfg(unix)]
-pub(crate) use module_process_contract::install_legacy_planners;
+pub(crate) use module_process_contract::install_planners;
 
 #[cfg(unix)]
 pub(crate) const TEAM_WRITE_VALIDATION_ERRORS: &[(&str, &str, u16, &str)] = &[

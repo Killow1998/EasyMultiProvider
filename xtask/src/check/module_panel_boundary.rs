@@ -23,20 +23,16 @@ pub(super) fn check(path: &str, source: &str, errors: &mut Vec<String>) {
     let Some(file) = path.strip_prefix("crates/emp-app/web/") else {
         return;
     };
-    if file.starts_with("legacy-v2/")
-        || !(file.ends_with(".js") || file.ends_with(".mjs") || file.ends_with(".html"))
-    {
+    if !(file.ends_with(".js") || file.ends_with(".mjs") || file.ends_with(".html")) {
         return;
     }
     let loads = LOADER
         .find_iter(source)
         .filter(|_| file != "module-panel.js");
-    let boundaries = FACTORY.find_iter(source).chain(loads).map(|found| {
-        (
-            found,
-            "通过 <emp-module-panel> 打开模组面板，旧 factory 只允许在 web/legacy-v2/",
-        )
-    });
+    let boundaries = FACTORY
+        .find_iter(source)
+        .chain(loads)
+        .map(|found| (found, "通过 <emp-module-panel> 打开模组面板"));
     let branches = MODULE_ID_BRANCH
         .find_iter(source)
         .map(|found| (found, "根据模组声明或操作结果驱动宿主行为"));
@@ -77,26 +73,26 @@ mod tests {
     fn whole_config_copy_calls_are_rejected_in_host_views() {
         let mut errors = Vec::new();
         whole_config_draft(
-            "crates/emp-app/web/legacy-v2/panel.js",
+            "crates/emp-app/web/module-settings.js",
             "const copy = draft.copy();\nconst stale = cloneState ();",
             &mut errors,
         );
         assert_eq!(errors.len(), 1);
         assert!(
-            errors[0].contains("[whole-config-draft] crates/emp-app/web/legacy-v2/panel.js:2:")
+            errors[0].contains("[whole-config-draft] crates/emp-app/web/module-settings.js:2:")
         );
     }
 
     #[test]
-    fn whole_config_draft_allows_the_frozen_factory_property_and_external_calls() {
+    fn whole_config_draft_allows_a_clone_state_property_and_module_crate_calls() {
         let mut errors = Vec::new();
         whole_config_draft(
-            "crates/emp-app/web/legacy-v2/panel.js",
+            "crates/emp-app/web/module-settings.js",
             "const context = {cloneState: () => draft.copy()};",
             &mut errors,
         );
         whole_config_draft(
-            "crates/emp-mod-aggregate/web/aggregate-settings.js",
+            "crates/emp-mod-aggregate-api3/web/aggregate-settings.js",
             "const stale = cloneState();",
             &mut errors,
         );

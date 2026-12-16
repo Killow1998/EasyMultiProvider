@@ -65,8 +65,9 @@ emp-modules = { path = "../emp-modules", features = ["test-support"] }
 emp-storage = { path = "../emp-storage", features = ["test-support"] }
 emp-test-support = { path = "../emp-test-support", features = ["websocket"] }
 emp-state = { path = "../emp-state", features = ["test-support"] }
-emp-mod-gateway = { path = "../emp-mod-gateway" }
-emp-mod-aggregate = { path = "../emp-mod-aggregate" }
+emp-mod-aggregate-api3 = { path = "../emp-mod-aggregate-api3" }
+emp-mod-decision-api3 = { path = "../emp-mod-decision-api3" }
+emp-mod-gateway-api3 = { path = "../emp-mod-gateway-api3" }
 emp-mod-team-api3 = { path = "../emp-mod-team-api3" }
 flate2 = "1.1"
 rcgen = "0.14.10"

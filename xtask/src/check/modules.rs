@@ -16,113 +16,11 @@ pub(super) fn check(root: &Path, errors: &mut Vec<String>) -> Result {
 }
 
 fn check_since(root: &Path, merge_target: &str, errors: &mut Vec<String>) -> Result {
-    check_api2_release_floor(root, errors)?;
     match git(root, &["merge-base", "HEAD", merge_target]) {
         Ok(base) => check_at(root, base.trim(), errors)?,
         Err(reason) => println!(
             "[module-version] 跳过分叉点检查：{reason}；在 CI checkout 设置 fetch-depth 为 0"
         ),
-    }
-    Ok(())
-}
-
-fn latest_release_tag(root: &Path, prefix: &str) -> Option<String> {
-    let tags = git(root, &["tag", "--list", &format!("{prefix}*")])
-        .and_then(|tags| {
-            tags.lines()
-                .filter_map(|tag| Some((module_version(tag.strip_prefix(prefix)?)?, tag)))
-                .max()
-                .map(|(_, tag)| tag.to_owned())
-                .ok_or_else(|| format!("无 {prefix}* 发布标签"))
-        })
-        .and_then(|tag| {
-            let reference = format!("refs/tags/{tag}");
-            git(root, &["cat-file", "-e", &format!("{reference}^{{tree}}")])?;
-            Ok(reference)
-        });
-    match tags {
-        Ok(tag) => Some(tag),
-        Err(reason) => {
-            println!(
-                "[module-version] 跳过 API2 发布版本下限检查：{reason}；在 CI checkout 设置 fetch-depth 为 0"
-            );
-            None
-        }
-    }
-}
-
-fn check_api2_release_floor(root: &Path, errors: &mut Vec<String>) -> Result {
-    const TEAM_PREFIX: &str = "emp-mod-team-api2-v";
-    let core = latest_release_tag(root, "v");
-    let team = latest_release_tag(root, TEAM_PREFIX);
-    for (name, tag) in [
-        ("decision", &core),
-        ("gateway", &core),
-        ("aggregate", &core),
-        ("team", &team),
-    ] {
-        let Some(tag) = tag else {
-            continue;
-        };
-        let directory = format!("crates/emp-mod-{name}");
-        let manifest = format!("{directory}/Cargo.toml");
-        let before;
-        let published = if name == "team" {
-            tag.strip_prefix(&format!("refs/tags/{TEAM_PREFIX}"))
-        } else {
-            before = git(root, &["show", &format!("{tag}:{manifest}")])?;
-            version(&before, "version")
-        };
-        let Some((published, minimum)) =
-            published.and_then(|v| module_version(v).map(|parsed| (v, parsed)))
-        else {
-            return Err(format!(
-                "[module-version] {tag}:{manifest}: 缺少合法的已发布模组版本"
-            ));
-        };
-        let current = read(root, &manifest)?;
-        let current = version(&current, "version");
-        let Some(parsed) = current.and_then(module_version) else {
-            errors.push(format!(
-                "[module-version] {manifest}: 缺少合法的 API2 模组版本"
-            ));
-            continue;
-        };
-        if parsed < minimum {
-            errors.push(format!(
-                "[module-version] {manifest}: API2 版本 {current:?} 低于已发布版本 {published}（{tag}）"
-            ));
-        } else if parsed == minimum
-            && (!git(
-                root,
-                &[
-                    "diff",
-                    "--name-only",
-                    "--no-renames",
-                    "-z",
-                    tag,
-                    "--",
-                    &directory,
-                ],
-            )?
-            .is_empty()
-                || !git(
-                    root,
-                    &[
-                        "ls-files",
-                        "--others",
-                        "--exclude-standard",
-                        "-z",
-                        "--",
-                        &directory,
-                    ],
-                )?
-                .is_empty())
-        {
-            errors.push(format!(
-                "[module-version] {directory}: 源码与 {tag} 不同，API2 版本必须高于已发布版本 {published}"
-            ));
-        }
     }
     Ok(())
 }
@@ -335,13 +233,6 @@ mod tests {
         .unwrap();
     }
 
-    const API2_FIXTURES: [&str; 4] = [
-        "crates/emp-mod-decision",
-        "crates/emp-mod-gateway",
-        "crates/emp-mod-aggregate",
-        "crates/emp-mod-team",
-    ];
-
     fn write_manifest(root: &Path, directory: &str, version: &str) {
         fs::write(
             root.join(directory).join("Cargo.toml"),
@@ -353,15 +244,11 @@ mod tests {
     fn module_fixture() -> tempfile::TempDir {
         let fixture = emp_test_support::fixture_dir().unwrap();
         let root = fixture.path();
-        for directory in API2_FIXTURES
-            .into_iter()
-            .chain(["crates/emp-mod-gateway-api3"])
-        {
-            let source = root.join(directory).join("src");
-            fs::create_dir_all(&source).unwrap();
-            fs::write(source.join("main.rs"), "fn main() {}\n").unwrap();
-            write_manifest(root, directory, "0.10.2-beta");
-        }
+        let directory = "crates/emp-mod-gateway-api3";
+        let source = root.join(directory).join("src");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("main.rs"), "fn main() {}\n").unwrap();
+        write_manifest(root, directory, "0.10.2-beta");
         let sdk = root.join("crates/emp-modules/src");
         fs::create_dir_all(&sdk).unwrap();
         fs::write(sdk.join("lib.rs"), "pub const LIMIT: usize = 1;\n").unwrap();
@@ -371,93 +258,15 @@ mod tests {
         fixture
     }
 
-    fn tagged_module_fixture() -> tempfile::TempDir {
-        let fixture = module_fixture();
-        let root = fixture.path();
-        git(root, &["tag", "v0.15.9"]).unwrap();
-        git(root, &["tag", "emp-mod-team-api2-v0.10.2-beta"]).unwrap();
-        for directory in &API2_FIXTURES[..3] {
-            write_manifest(root, directory, "0.10.10-beta");
-        }
-        commit_fixture(root);
-        git(root, &["tag", "v0.15.10"]).unwrap();
-        write_manifest(root, "crates/emp-mod-team", "0.10.10-beta");
-        commit_fixture(root);
-        git(root, &["tag", "emp-mod-team-api2-v0.10.10-beta"]).unwrap();
-        git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
-        fixture
-    }
-
     #[test]
-    fn api2_shared_sdk_changes_do_not_require_a_bump() {
-        let fixture = tagged_module_fixture();
+    fn shared_sdk_changes_do_not_require_a_bump() {
+        let fixture = module_fixture();
         let root = fixture.path();
         fs::write(
             root.join("crates/emp-modules/src/lib.rs"),
             "pub const LIMIT: usize = 2;\n",
         )
         .unwrap();
-        let mut errors = Vec::new();
-        check_since(root, "origin/main", &mut errors).unwrap();
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn api2_rejects_versions_below_the_latest_release() {
-        let fixture = tagged_module_fixture();
-        let root = fixture.path();
-        for directory in API2_FIXTURES {
-            write_manifest(root, directory, "0.10.9-beta");
-        }
-        let mut errors = Vec::new();
-        check_since(root, "origin/main", &mut errors).unwrap();
-        assert_eq!(errors.len(), API2_FIXTURES.len(), "{errors:?}");
-        for directory in API2_FIXTURES {
-            assert!(
-                errors.iter().any(|error| error.contains(directory)
-                    && error.contains("低于已发布版本 0.10.10-beta")),
-                "{errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn api2_equal_versions_require_matching_source() {
-        let fixture = tagged_module_fixture();
-        let root = fixture.path();
-        let mut errors = Vec::new();
-        check_since(root, "origin/main", &mut errors).unwrap();
-        assert!(errors.is_empty(), "{errors:?}");
-
-        let gateway = "crates/emp-mod-gateway";
-        let team = "crates/emp-mod-team";
-        fs::write(
-            root.join(gateway).join("src/main.rs"),
-            "fn main() { run(); }\n",
-        )
-        .unwrap();
-        fs::write(root.join(team).join("src/new.rs"), "pub fn run() {}\n").unwrap();
-        check_since(root, "origin/main", &mut errors).unwrap();
-        assert_eq!(errors.len(), 2, "{errors:?}");
-        for directory in [gateway, team] {
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| error.contains(directory) && error.contains("源码与")),
-                "{errors:?}"
-            );
-            write_manifest(root, directory, "0.10.11-beta");
-        }
-        errors.clear();
-        check_since(root, "origin/main", &mut errors).unwrap();
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn api2_skips_the_release_floor_without_tags() {
-        let fixture = module_fixture();
-        let root = fixture.path();
-        write_manifest(root, "crates/emp-mod-gateway", "0.10.1-beta");
         let mut errors = Vec::new();
         check_since(root, "origin/main", &mut errors).unwrap();
         assert!(errors.is_empty(), "{errors:?}");

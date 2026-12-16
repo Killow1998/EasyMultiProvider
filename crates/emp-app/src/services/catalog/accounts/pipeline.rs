@@ -326,7 +326,7 @@ pub(in crate::services::catalog) fn catalog_headers(
     config: &Value,
     account: &Value,
 ) -> Option<BTreeMap<String, String>> {
-    let source = crate::modules::legacy_policy(state).catalog_account(config, account)?;
+    let source = crate::modules::module_policy(state).catalog_account(config, account)?;
     crate::services::accounts::subscription_auth_headers(
         source.as_object()?,
         &state.backend.configuration.vault,

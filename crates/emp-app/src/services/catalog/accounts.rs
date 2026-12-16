@@ -84,7 +84,7 @@ impl BackendRoutes {
                 self.matches(
                     state,
                     config.published(),
-                    &crate::modules::legacy_policy(state).authorization_revision(),
+                    &crate::modules::module_policy(state).authorization_revision(),
                 )
             })
     }
@@ -118,7 +118,7 @@ pub(crate) fn effective_catalog_until(
 ) -> Result<Arc<BackendRoutes>, ()> {
     let registry = &state.backend.modules.registry;
     let cached_routes = &state.catalog.routes;
-    let policy = crate::modules::legacy_policy(state);
+    let policy = crate::modules::module_policy(state);
     while deadline.is_none_or(|deadline| Instant::now() < deadline) {
         let generation = registry.catalog_generation();
         let previous = state.catalog.cached_view();
@@ -236,7 +236,7 @@ fn publish_catalog(state: &ServerState) -> Result<CatalogOutcome<(PathBuf, usize
     }
     let configuration = &state.backend.configuration;
     let snapshot = configuration.snapshot()?;
-    let policy = crate::modules::legacy_policy(state);
+    let policy = crate::modules::module_policy(state);
     let started_at = state.lifecycle.test_hooks.catalog_now();
     let projection = policy.account_projection(&snapshot);
     let projection = projection.as_ref();
@@ -296,7 +296,7 @@ impl<'a> CatalogPublication<'a> {
             state,
             ticket: refresh.begin_catalog_publication()?,
             generation,
-            authorization: crate::modules::legacy_policy(state).authorization_revision(),
+            authorization: crate::modules::module_policy(state).authorization_revision(),
         })
     }
 
@@ -325,7 +325,7 @@ impl<'a> CatalogPublication<'a> {
         }
         if routes.outcome == CatalogOutcome::Pending
             || self.authorization
-                != crate::modules::legacy_policy(self.state).authorization_revision()
+                != crate::modules::module_policy(self.state).authorization_revision()
         {
             return Ok(CatalogOutcome::Pending);
         }
@@ -417,7 +417,7 @@ pub(crate) fn refresh_subscription(
                 let generation = state.catalog.refresh.account_generation(id);
                 (current.clone(), generation)
             };
-            let projection = crate::modules::legacy_policy(state).account_projection(&config);
+            let projection = crate::modules::module_policy(state).account_projection(&config);
             let config = projection
                 .as_ref()
                 .map_or(&config, |projection| &projection.effective);

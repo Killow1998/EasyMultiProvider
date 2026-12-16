@@ -1,6 +1,6 @@
 [package]
 name = "emp-mod-decision-api3"
-version = "0.11.0"
+version = "0.11.1"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -13,7 +13,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-emp-mod-decision = { path = "../emp-mod-decision" }
 emp-modules = { path = "../emp-modules" }
 serde.workspace = true
 serde_json.workspace = true
+url = "2.5.7"

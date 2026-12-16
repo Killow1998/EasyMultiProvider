@@ -79,7 +79,6 @@ struct Work {
     write: Option<WritePause>,
     status: u16,
     completed: &'static str,
-    expected_frame: Option<&'static [u8]>,
 }
 
 impl Work {
@@ -97,14 +96,7 @@ impl Work {
             write: probe.write,
             status,
             completed,
-            expected_frame: None,
         }
-    }
-
-    #[cfg(unix)]
-    fn expect_frame(mut self, frame: &'static [u8]) -> Self {
-        self.expected_frame = Some(frame);
-        self
     }
 
     fn finish_business(&mut self) {
@@ -116,13 +108,6 @@ impl Work {
     async fn writing(&mut self) {
         if let Some((reached, _)) = &mut self.write {
             let frame = receive(reached, "paused response write").await;
-            if let Some(expected) = self.expected_frame {
-                assert_eq!(
-                    frame.as_deref(),
-                    Some(expected),
-                    "final bytes queued for delivery"
-                );
-            }
             if let Some(frame) = frame {
                 self.assert_queued_event(&frame);
             }
@@ -1108,48 +1093,9 @@ fn drain_inference_history_failure_before_last_flush() {
 fn drain_inference_stream() {
     for &phase in ACTIVE {
         for via_quit in [false, true] {
-            inference_case(phase, via_quit, false);
+            inference_case(phase, via_quit);
         }
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn drain_aero_callback() {
-    for &phase in ACTIVE {
-        for via_quit in [false, true] {
-            inference_case(phase, via_quit, true);
-        }
-    }
-    inference_case(RetriesQuit, true, true);
-}
-
-#[cfg(unix)]
-fn install_aero_fixture(directory: &std::path::Path, endpoint: &str) {
-    let path = directory.join("config.json");
-    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    config["aero_profiles"] = json!([{
-        "id":"aero/fixture","name":"fixture","planner":{"model":"demo/model"},"executor":{"model":"demo/model"}
-    }]);
-    std::fs::write(path, config.to_string()).unwrap();
-    let started = json!({"value":{"endpoint":endpoint},"error":null});
-    install_worker_fixture(
-        directory,
-        emp_modules::Module::Aero,
-        "{}",
-        &format!("while read -r line; do printf '%s\\n' '{started}'; done"),
-    );
-}
-
-#[cfg(unix)]
-fn aero_request(fixture: &Fixture, stream: bool) -> Vec<u8> {
-    json_request(
-        fixture.port(),
-        "/v1/responses",
-        &[&fixture.session(), "session_id: fixture"],
-        &serde_json::to_vec(&json!({"model":"aero/fixture","stream":stream,"input":"fixture"}))
-            .unwrap(),
-    )
 }
 
 #[cfg(unix)]
@@ -1193,26 +1139,6 @@ fn drain_native_eof_before_last_flush() {
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn drain_aero_json_eof_before_last_flush() {
-    aero_last_flush(
-        "application/json",
-        br#"{"id":"resp_aero_fixture","output":[]"#,
-        b"}",
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn drain_aero_sse_eof_before_last_flush() {
-    aero_last_flush(
-        "text/event-stream",
-        b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n",
-        b"\n",
-    );
-}
-
 async fn assert_stream_prefix(client: &mut BufReader<TcpStream>, prefix: &[u8]) {
     timeout(wire_timeout().duration(), async {
         let mut decoder = ChunkDecoder::default();
@@ -1231,171 +1157,37 @@ async fn assert_stream_prefix(client: &mut BufReader<TcpStream>, prefix: &[u8]) 
 }
 
 #[cfg(unix)]
-async fn assert_stream_end(client: &mut BufReader<TcpStream>) {
-    let mut rest = Vec::new();
-    timeout(wire_timeout().duration(), client.read_to_end(&mut rest))
-        .await
-        .expect("HTTP stream ends")
-        .unwrap();
-    assert_eq!(rest, b"0\r\n\r\n");
-}
-
-#[cfg(unix)]
-fn aero_last_flush(content_type: &'static str, prefix: &'static [u8], last: &'static [u8]) {
-    use super::inference::fixture_directory;
-    use crate::tests::OneShotUpstream;
-
-    let (release, wait) = oneshot::channel();
-    let mut wait = Some(wait);
-    let upstream = OneShotUpstream::serve(1, move |socket| {
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        socket.write_all(prefix).unwrap();
-        if wait.take().unwrap().blocking_recv().is_ok() {
-            socket.write_all(last).unwrap();
-        }
-    });
-    let directory = fixture_directory("http://127.0.0.1:1/v1");
-    install_aero_fixture(directory.path(), &upstream.base_url());
-    run_case(
-        Fixture::with_directory(directory),
-        content_type,
-        Sending,
-        false,
-        async |fixture| {
-            let prefix_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let probe = Probe::arm(
-                fixture,
-                "/v1/responses",
-                Some(WriteTrigger::Frame(Box::new({
-                    let prefix_read = prefix_read.clone();
-                    move |frame| prefix_read.load(Ordering::Acquire) && frame == last
-                }))),
-            );
-            let client = RawClient::request(
-                fixture.server.local_addr(),
-                &aero_request(fixture, content_type == "text/event-stream"),
-            )
-            .await;
-            assert!(client.head.starts_with("HTTP/1.1 200 OK\r\n"));
-            assert_eq!(upstream.observed().0, "/v1/responses");
-            let mut work = Work::new(probe, client.io, Some(release), 200, "").await;
-            assert_stream_prefix(&mut work.client, prefix).await;
-            prefix_read.store(true, Ordering::Release);
-            assert!(fixture.server.state.lifecycle.admission.has_business_work());
-            work.expect_frame(last)
-        },
-    );
-}
-
-#[cfg(unix)]
 #[test]
-fn drain_aero_sse_terminal_without_eof_at_deadline_stops_server() {
-    use super::inference::fixture_directory;
-    use crate::tests::OneShotUpstream;
-
-    let terminal = b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n";
-    let (close, keep_open) = oneshot::channel::<()>();
-    let mut keep_open = Some(keep_open);
-    let upstream = OneShotUpstream::serve(1, move |socket| {
-        socket
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
-            )
-            .unwrap();
-        socket.write_all(terminal).unwrap();
-        let _ = keep_open.take().unwrap().blocking_recv();
-    });
-    let directory = fixture_directory("http://127.0.0.1:1/v1");
-    install_aero_fixture(directory.path(), &upstream.base_url());
-    run_case(
-        Fixture::with_directory(directory),
-        "Aero SSE terminal without EOF",
-        BusyAtDeadline,
-        false,
-        async |fixture| {
-            let probe = Probe::arm(fixture, "/v1/responses", None);
-            let client =
-                RawClient::request(fixture.server.local_addr(), &aero_request(fixture, true)).await;
-            let mut work = Work::new(probe, client.io, Some(close), 200, "").await;
-            assert_stream_prefix(&mut work.client, terminal).await;
-            assert!(fixture.server.state.lifecycle.admission.has_business_work());
-            work
-        },
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn drain_native_and_aero_preserve_sse_bytes_and_json_diagnostics() {
+fn drain_native_preserves_sse_bytes() {
     use super::inference::{fixture_directory, upstream_reply};
     use crate::tests::OneShotUpstream;
 
-    let conflict = b"event: response.completed\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
-    let malformed = b"event: response.completed\ndata: broken-json\n\n";
-    for (model, frame) in [
-        ("native/alias", conflict.as_slice()),
-        ("aero/fixture", conflict.as_slice()),
-        ("aero/fixture", malformed.as_slice()),
-    ] {
-        let upstream = OneShotUpstream::serve(1, move |socket| {
-            upstream_reply(socket, 200, "text/event-stream", frame.len(), "");
-            socket.write_all(frame).unwrap();
+    let frame = b"event: response.completed\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
+    let upstream = OneShotUpstream::serve(1, move |socket| {
+        upstream_reply(socket, 200, "text/event-stream", frame.len(), "");
+        socket.write_all(frame).unwrap();
+    });
+    let fixture = Fixture::with_directory(fixture_directory(&upstream.base_url()));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let wire = json_request(
+                fixture.port(),
+                "/v1/responses",
+                &[&fixture.session(), "Authorization: Bearer caller"],
+                br#"{"model":"native/alias","stream":true,"input":"fixture"}"#,
+            );
+            let reply = assert_sse_wire(fixture.server.local_addr(), &wire).await;
+            let body = reply
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .unwrap()
+                + 4;
+            assert!(reply[body..].starts_with(frame));
         });
-        let directory = fixture_directory(&upstream.base_url());
-        if model == "aero/fixture" {
-            install_aero_fixture(directory.path(), &upstream.base_url());
-        }
-        let fixture = Fixture::with_directory(directory);
-        let id = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let path = "/v1/responses";
-                let probe = Probe::arm(&fixture, path, None);
-                let wire = json_request(
-                    fixture.port(),
-                    path,
-                    &[
-                        &fixture.session(),
-                        "session_id: fixture",
-                        "Authorization: Bearer caller",
-                    ],
-                    &serde_json::to_vec(&json!({"model":model,"stream":true,"input":"fixture"}))
-                        .unwrap(),
-                );
-                let reply = assert_sse_wire(fixture.server.local_addr(), &wire).await;
-                let body = reply
-                    .windows(4)
-                    .position(|bytes| bytes == b"\r\n\r\n")
-                    .unwrap()
-                    + 4;
-                if model == "native/alias" {
-                    assert!(reply[body..].starts_with(frame));
-                } else {
-                    assert_eq!(&reply[body..], frame);
-                }
-                receive(probe.id, "request ID").await
-            });
-        fixture.server.shutdown().unwrap();
-        if model == "native/alias" {
-            continue;
-        }
-        let journal = live_journal(fixture.directory.path());
-        let receipt = &journal
-            .iter()
-            .find(|event| {
-                event["event"] == "request_finished" && event["fields"]["request_id"] == id
-            })
-            .unwrap()["fields"];
-        assert_eq!(receipt["delivery"], "partial");
-        assert_eq!(receipt["terminal_written"], false);
-        assert_eq!(receipt["downstream_terminal"], "unknown");
-    }
+    fixture.server.shutdown().unwrap();
 }
 
 #[cfg(unix)]
@@ -1712,7 +1504,7 @@ fn drain_external_protocol_learning(
     }]);
     std::fs::write(&path, config.to_string()).unwrap();
     if requested_model == "auto/learning" {
-        crate::tests::install_legacy_planners(directory.path(), &["aggregate"]);
+        crate::tests::install_planners(directory.path(), &["aggregate"]);
     }
     let mut body: Value = serde_json::from_slice(STREAM_REQUEST).unwrap();
     body["model"] = json!(requested_model);
@@ -1930,346 +1722,78 @@ fn drain_vertex_discards_learning_when_the_region_changes() {
 
 #[cfg(unix)]
 #[test]
-fn drain_aero_observes_the_parent_terminal_before_previous_frame_flush() {
-    use super::inference::fixture_directory;
+fn drain_native_publishes_error_at_flush_while_producer_is_held() {
+    use super::inference::{SseClient, fixture_directory};
+    use crate::tests::OneShotUpstream;
 
-    let (upstream, send_terminal) = terminal_after_delta();
-    let native = crate::tests::OneShotUpstream::start_repeated_wire(
-        200,
-        "text/event-stream",
-        None,
-        1,
-        vec![ACCOUNTED_TERMINAL.to_vec()],
-    );
-    let directory = fixture_directory(&native.base_url());
-    install_aero_fixture(directory.path(), &upstream.base_url());
+    let (close_upstream, keep_open) = oneshot::channel::<()>();
+    let mut keep_open = Some(keep_open);
+    let upstream =
+        OneShotUpstream::serve(1, move |socket| {
+            socket.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        ).unwrap();
+            socket.write_all(NATIVE_DELTA).unwrap();
+            socket.write_all(FAILED_EVENT).unwrap();
+            let _ = keep_open.take().unwrap().blocking_recv();
+        });
+    let directory = fixture_directory(&upstream.base_url());
     Fixture::with_directory(directory).run_wire(async move |fixture, address| {
-        let native_request = json_request(
+        let (entered, at_handoff) = oneshot::channel();
+        let (resume, wait) = oneshot::channel::<()>();
+        *fixture
+            .server
+            .state
+            .lifecycle
+            .test_hooks
+            .on_stream_handoff
+            .lock()
+            .unwrap() = Some(Box::new(move || {
+            let _ = entered.send(());
+            let _ = wait.blocking_recv();
+        }));
+        let probe = Probe::arm(fixture, "/v1/responses", None);
+        let wire = json_request(
             fixture.port(),
             "/v1/responses",
             &[&fixture.session(), "Authorization: Bearer caller"],
             br#"{"model":"native/alias","stream":true,"input":"fixture"}"#,
         );
-        assert_status(&exchange_wire(address, &native_request, false).await, 200);
-        let diagnostics = request(
-            fixture.port(),
-            "GET",
-            "/api/diagnostics",
-            &[&fixture.session()],
-            b"",
-        );
-        let snapshot = json_body(&exchange_wire(address, &diagnostics, false).await);
-        assert_eq!(snapshot["sample_count"], 1);
-        assert!(snapshot["records"][0]["observation_id"].is_string());
-        assert!(snapshot["records"][0]["observed_at"].is_string());
-        assert!(snapshot["records"][0]["request_id"].is_string());
-        let probe = Probe::arm(
-            fixture,
-            "/v1/responses",
-            Some(WriteTrigger::Frame(Box::new(|frame| frame == NATIVE_DELTA))),
-        );
-        let client = RawClient::request(address, &aero_request(fixture, true)).await;
-        let (reached, hold_write) = probe.write.unwrap();
-        assert_eq!(
-            receive(reached, "paused Aero delta write").await.as_deref(),
-            Some(NATIVE_DELTA)
-        );
-        let id = receive(probe.id, "request ID").await;
-        send_terminal.send(()).unwrap();
-        wait_for_diagnostic(fixture, &id, "request_terminal_observed", |fields| {
-            fields["route"] == "aero" && fields["terminal_event_observed"] == true
-        });
-        client.io.set_zero_linger().unwrap();
-        drop(client);
-        drop(hold_write);
-        wait_for_diagnostic(fixture, &id, "request_finished", |fields| {
-            fields["terminal_event_observed"] == true
-                && fields["delivery"] == "write_failed"
-                && fields["terminal_written"] == false
-                && fields["downstream_terminal"] == "unknown"
-        });
-        for _ in 0..2 {
-            let replay = json_body(&exchange_wire(address, &diagnostics, false).await);
-            assert_eq!(replay["sample_count"], snapshot["sample_count"]);
-            assert_eq!(replay["records"], snapshot["records"]);
-        }
-
-        let wire = request(
-            fixture.port(),
-            "GET",
-            "/api/calls?start=0&end=4102444800",
-            &[&fixture.session()],
-            b"",
-        );
-        let reply = exchange_wire(address, &wire, false).await;
-        assert_status(&reply, 200);
-        let calls = json_body(&reply);
-        let records = calls["records"].as_array().unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(
-            records[0]["request_id"],
-            snapshot["records"][0]["request_id"]
-        );
-    });
-}
-
-#[cfg(unix)]
-#[test]
-fn drain_aero_resumes_diagnostics_after_malformed_sse_chunk() {
-    use super::inference::{fixture_directory, upstream_reply};
-    use crate::tests::OneShotUpstream;
-
-    let malformed = b"event: response.failed\ndata: broken-json\n\n";
-    let (send_next, next) = oneshot::channel();
-    let mut next = Some(next);
-    let upstream = OneShotUpstream::serve(1, move |socket| {
-        upstream_reply(
-            socket,
-            200,
-            "text/event-stream",
-            malformed.len() + FAILED_EVENT.len(),
-            "",
-        );
-        socket.write_all(malformed).unwrap();
-        if next.take().unwrap().blocking_recv().is_ok() {
-            socket.write_all(FAILED_EVENT).unwrap();
-        }
-    });
-    let directory = fixture_directory("http://127.0.0.1:1/v1");
-    install_aero_fixture(directory.path(), &upstream.base_url());
-    Fixture::with_directory(directory).run_wire(async move |fixture, address| {
-        let probe = Probe::arm(fixture, "/v1/responses", None);
-        let raw = RawClient::request(address, &aero_request(fixture, true)).await;
-        let mut client = BufReader::new(raw.io);
-        assert_stream_prefix(&mut client, malformed).await;
-        send_next.send(()).unwrap();
-        assert_stream_prefix(&mut client, FAILED_EVENT).await;
-        assert_stream_end(&mut client).await;
-        let id = receive(probe.id, "request ID").await;
-        wait_for_diagnostic(fixture, &id, "request_finished", |fields| {
-            fields["downstream_terminal"] == "failed"
-        });
-        let journal = fixture.flushed_journal().await;
-        let failures = journal
-            .iter()
-            .filter(|row| row["event"] == "response_error" && row["fields"]["request_id"] == id)
-            .collect::<Vec<_>>();
-        assert_eq!(failures.len(), 1, "{failures:?}");
-        assert_eq!(failures[0]["fields"]["error_code"], "fixture_failure");
-        assert_eq!(failures[0]["fields"]["delivered"], true);
-    });
-}
-
-#[cfg(unix)]
-#[test]
-fn drain_native_and_aero_publish_error_at_flush_while_producer_is_held() {
-    use super::inference::{SseClient, fixture_directory};
-    use crate::tests::OneShotUpstream;
-
-    for aero in [false, true] {
-        let (close_upstream, keep_open) = oneshot::channel::<()>();
-        let mut keep_open = Some(keep_open);
-        let upstream = OneShotUpstream::serve(1, move |socket| {
-            socket.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
-            ).unwrap();
-            socket.write_all(NATIVE_DELTA).unwrap();
-            socket.write_all(FAILED_EVENT).unwrap();
-            let _ = keep_open.take().unwrap().blocking_recv();
-        });
-        let directory = fixture_directory(&upstream.base_url());
-        if aero {
-            install_aero_fixture(directory.path(), &upstream.base_url());
-        }
-        Fixture::with_directory(directory).run_wire(async move |fixture, address| {
-            let (entered, at_handoff) = oneshot::channel();
-            let (resume, wait) = oneshot::channel::<()>();
-            if !aero {
-                *fixture
-                    .server
-                    .state
-                    .lifecycle
-                    .test_hooks
-                    .on_stream_handoff
-                    .lock()
-                    .unwrap() = Some(Box::new(move || {
-                    let _ = entered.send(());
-                    let _ = wait.blocking_recv();
-                }));
-            }
-            let probe = Probe::arm(fixture, "/v1/responses", None);
-            let wire = if aero {
-                aero_request(fixture, true)
-            } else {
-                json_request(
-                    fixture.port(),
-                    "/v1/responses",
-                    &[&fixture.session(), "Authorization: Bearer caller"],
-                    br#"{"model":"native/alias","stream":true,"input":"fixture"}"#,
-                )
-            };
-            let mut client = SseClient::from_raw(RawClient::request(address, &wire).await);
-            timeout(wire_timeout().duration(), async {
-                while client.next().await.expect("failure frame")["type"] != "response.failed" {}
-            })
-            .await
-            .unwrap();
-            if !aero {
-                receive(at_handoff, "native producer paused at business handoff").await;
-            }
-            let id = receive(probe.id, "request ID").await;
-            let origin = if aero { "emp" } else { "upstream" };
-            wait_for_diagnostic(fixture, &id, "response_error", |fields| {
-                fields["error_origin"] == origin
-                    && fields["error_code"] == "fixture_failure"
-                    && fields["phase"] == "execute_and_relay"
-                    && fields["delivered"] == true
-            });
-            drop(resume);
-            close_upstream.send(()).unwrap();
-            timeout(wire_timeout().duration(), async {
-                while client.next().await.is_some() {}
-            })
-            .await
-            .unwrap();
-            let journal = fixture.flushed_journal().await;
-            assert_eq!(
-                journal
-                    .iter()
-                    .filter(
-                        |row| row["event"] == "response_error" && row["fields"]["request_id"] == id
-                    )
-                    .count(),
-                1
-            );
-        });
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn drain_aero_revokes_delegation_at_eof_handoff() {
-    use super::inference::{STREAM_REQUEST, fixture_directory};
-    use crate::{
-        http::request::parse_request, server::http::proxy::ConnectionIntake, tests::OneShotUpstream,
-    };
-    use std::io::ErrorKind;
-
-    let (close, wait_for_eof) = oneshot::channel::<()>();
-    let mut wait_for_eof = Some(wait_for_eof);
-    let response = br#"{"id":"resp_aero_fixture","output":[]}"#;
-    let aero = OneShotUpstream::serve(1, move |socket| {
-        socket
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
-            )
-            .unwrap();
-        socket.write_all(response).unwrap();
-        let _ = wait_for_eof.take().unwrap().blocking_recv();
-    });
-    let inference_calls = Arc::new(AtomicUsize::new(0));
-    let upstream = OneShotUpstream::serve(1, {
-        let inference_calls = inference_calls.clone();
-        move |_| {
-            inference_calls.fetch_add(1, Ordering::Relaxed);
-        }
-    });
-    let directory = fixture_directory(&upstream.base_url());
-    install_aero_fixture(directory.path(), &aero.base_url());
-    Fixture::with_directory(directory).run_wire(async |fixture, address| {
-        let state = &fixture.server.state;
-        let control = &state.lifecycle;
-        let parent = RawClient::request(address, &aero_request(fixture, false)).await;
-        let mut parent = BufReader::new(parent.io);
-        assert_stream_prefix(&mut parent, response).await;
-        let (_, headers, _) = aero.observed();
-        let key = &headers["x-aero-caller-key"];
-        let authorization = format!("Authorization: Bearer {key}");
-        let callback = json_request(
-            fixture.port(),
-            "/v1/responses",
-            &[&authorization],
-            STREAM_REQUEST,
-        );
-        let aero = crate::modules::aero_callback(state);
-        let request = parse_request(str::from_utf8(&callback).unwrap()).unwrap();
-        assert!(aero.identify(request, Some(LOOPBACK.ip())).is_some());
-        assert!(control.admission.has_business_work());
-        let header = aero.acquire_header_for_test().unwrap();
-        let (revoked, before_publish) = oneshot::channel();
-        let (publish, wait_for_publish) = oneshot::channel::<()>();
-        *control.test_hooks.on_stream_handoff.lock().unwrap() = Some(Box::new(move || {
-            let _ = revoked.send(());
-            let _ = wait_for_publish.blocking_recv();
-        }));
-        close.send(()).unwrap();
-        receive(before_publish, "Aero entered the EOF handoff locks").await;
-
-        let (observed, contended) = oneshot::channel();
-        *control.test_hooks.callback_lock_contended.lock().unwrap() = Some(observed);
-        let racing_callback = tokio::task::spawn_blocking({
-            let state = state.clone();
-            let callback = callback.clone();
-            move || {
-                let request = parse_request(str::from_utf8(&callback).unwrap()).unwrap();
-                let (_, delegation) = ConnectionIntake::CallbackHead(header)
-                    .admit(Some(request), &state, Some(address.ip()))
-                    .unwrap();
-                assert!(delegation.is_none());
-            }
-        });
-        assert!(receive(contended, "callback reached the locked delegation table").await);
-        publish.send(()).unwrap();
-        racing_callback.await.unwrap();
-        assert!(!control.admission.has_business_work());
-        let reply = exchange_wire(address, &callback, false).await;
-        assert_status(&reply, 401);
-        assert!(
-            json_body(&reply)["error"]["message"]
-                .as_str()
-                .unwrap()
-                .ends_with("proxy caller authentication is required")
-        );
-
-        let quit = Probe::arm(fixture, "/api/quit", Some(WriteTrigger::Output));
-        let wire = json_request(fixture.port(), "/api/quit", &[&fixture.session()], b"{}");
-        let quit_client = submit(address, &wire).await;
-        let mut quit = Work::new(quit, quit_client, None, 200, "stopping").await;
-        quit.writing().await;
-        assert!(!control.admission.has_business_work());
-
-        let mut reply = Vec::new();
-        let result = timeout(wire_timeout().duration(), async {
-            let mut client = TcpStream::connect(address).await?;
-            client.write_all(&callback).await?;
-            client.read_to_end(&mut reply).await
+        let mut client = SseClient::from_raw(RawClient::request(address, &wire).await);
+        timeout(wire_timeout().duration(), async {
+            while client.next().await.expect("failure frame")["type"] != "response.failed" {}
         })
         .await
-        .expect("callback rejected while quit response is paused");
-        assert!(
-            matches!(result, Ok(0))
-                || result.is_err_and(|error| matches!(
-                    error.kind(),
-                    ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
-                ))
-        );
-        assert!(reply.is_empty());
-        assert!(!control.admission.has_business_work());
-        assert_eq!(inference_calls.load(Ordering::Relaxed), 0);
-
-        assert_stream_end(&mut parent).await;
-        quit.write.take().unwrap().1.send(()).unwrap();
-        wire_contract::assert_json_reply(
-            "quit after Aero handoff",
-            &quit.read_to_end("quit response").await,
-            "200 OK",
-            &json!({"status":"stopping"}),
+        .unwrap();
+        receive(at_handoff, "native producer paused at business handoff").await;
+        let id = receive(probe.id, "request ID").await;
+        let origin = "upstream";
+        wait_for_diagnostic(fixture, &id, "response_error", |fields| {
+            fields["error_origin"] == origin
+                && fields["error_code"] == "fixture_failure"
+                && fields["phase"] == "execute_and_relay"
+                && fields["delivered"] == true
+        });
+        drop(resume);
+        close_upstream.send(()).unwrap();
+        timeout(wire_timeout().duration(), async {
+            while client.next().await.is_some() {}
+        })
+        .await
+        .unwrap();
+        let journal = fixture.flushed_journal().await;
+        assert_eq!(
+            journal
+                .iter()
+                .filter(|row| row["event"] == "response_error" && row["fields"]["request_id"] == id)
+                .count(),
+            1
         );
     });
 }
 
 #[cfg(unix)]
-fn inference_case(phase: Phase, via_quit: bool, delegated: bool) {
+fn inference_case(phase: Phase, via_quit: bool) {
     use super::inference::{FIRST, LAST, STREAM_REQUEST, fixture_directory, upstream_reply};
     use crate::tests::OneShotUpstream;
 
@@ -2295,49 +1819,15 @@ fn inference_case(phase: Phase, via_quit: bool, delegated: bool) {
         (upstream, release)
     };
     let directory = fixture_directory(&upstream.base_url());
-    let parent = delegated.then(|| {
-        let (disconnect, wait) = oneshot::channel();
-        let mut wait = Some(wait);
-        let upstream = (
-            disconnect,
-            OneShotUpstream::serve(1, move |_| {
-                let _ = wait.take().unwrap().blocking_recv();
-            }),
-        );
-        install_aero_fixture(directory.path(), &upstream.1.base_url());
-        upstream
-    });
-    let name = if delegated {
-        "Aero callback"
-    } else {
-        "inference stream"
-    };
     run_case(
         Fixture::with_directory(directory),
-        name,
+        "inference stream",
         phase,
         via_quit,
         async |fixture| {
             let address = fixture.server.local_addr();
             let path = "/v1/responses";
             let session = fixture.session();
-            let parent = if let Some(upstream) = parent {
-                let wire = aero_request(fixture, false);
-                let task = tokio::spawn(async move { exchange_wire(address, &wire, false).await });
-                let (upstream, headers) = tokio::task::spawn_blocking(move || {
-                    let (_, headers, _) = upstream.1.observed();
-                    (upstream, headers)
-                })
-                .await
-                .unwrap();
-                Some((
-                    upstream,
-                    task,
-                    format!("Authorization: Bearer {}", headers["x-aero-caller-key"]),
-                ))
-            } else {
-                None
-            };
             let probe = Probe::arm(
                 fixture,
                 path,
@@ -2347,13 +1837,9 @@ fn inference_case(phase: Phase, via_quit: bool, delegated: bool) {
                     }))
                 }),
             );
-            let headers = parent.as_ref().map_or_else(
-                || vec![session.as_str()],
-                |(_, _, token)| vec![token.as_str()],
-            );
             let client = RawClient::request(
                 address,
-                &json_request(fixture.port(), path, &headers, STREAM_REQUEST),
+                &json_request(fixture.port(), path, &[&session], STREAM_REQUEST),
             )
             .await;
             assert!(
@@ -2362,17 +1848,6 @@ fn inference_case(phase: Phase, via_quit: bool, delegated: bool) {
                 client.head
             );
             assert_eq!(upstream.observed().0, "/v1/chat/completions");
-            if let Some((upstream, task, _)) = parent {
-                let slots = fixture.server.state.lifecycle.admission.active_requests();
-                upstream.0.send(()).unwrap();
-                assert_eq!(slots, 1);
-                let reply = task.await.unwrap();
-                assert_status(&reply, 503);
-                assert_eq!(
-                    json_body(&reply)["error"]["code"],
-                    "aero_runtime_unavailable"
-                );
-            }
             Work::new(
                 probe,
                 client.io,

@@ -67,9 +67,6 @@ pub(crate) fn lookup_backend<'a>(
     };
     let registry = &state.backend.modules.registry;
     let active = registry.get(&route.owner);
-    if active.is_none() && route.owner == "aero" && registry.aero_uses_api2() {
-        return CatalogOutcome::Complete(Backend::Absent);
-    }
     let Some((module, settings)) = routes.backend(&route.owner).filter(|(module, _)| {
         active
             .as_deref()

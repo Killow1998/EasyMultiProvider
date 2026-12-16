@@ -1,4 +1,4 @@
-use super::aero;
+use super::aero_routes as aero;
 use crate::modules::TeamRequestDenied as RequestDenied;
 use crate::modules::{
     AccessContext, AccessFacts, AccessOperation, BudgetOwner, CallHooks, TeamDelegation,
@@ -20,16 +20,12 @@ use emp_updater::manager::UpdateManager;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-mod team_transition;
-mod v2_team;
-use crate::modules::team::Profile;
+use crate::modules::team::{Failure, Profile, can_migrate};
+use crate::services::modules::SaveUninstall;
 use std::sync::Arc;
-pub(super) use team_transition::TeamTransition;
 
 pub(crate) struct TeamStateHandle {
-    profile: Arc<Profile>,
-    pub(in crate::modules::legacy_v2) legacy_team_state: v2_team::LegacyTeamState,
-    pub(super) transition: Arc<TeamTransition>,
+    profile: Profile,
 }
 
 impl TeamStateHandle {
@@ -38,15 +34,8 @@ impl TeamStateHandle {
         vault: &emp_state::VaultStore,
         config: &Value,
     ) -> Self {
-        let profile = Arc::new(Profile::open(path, vault, config));
-        let transition = Arc::<TeamTransition>::default();
         Self {
-            legacy_team_state: v2_team::open_legacy_team(
-                Arc::clone(&profile),
-                Arc::clone(&transition),
-            ),
-            profile,
-            transition,
+            profile: Profile::open(path, vault, config),
         }
     }
 
@@ -55,13 +44,13 @@ impl TeamStateHandle {
     }
 }
 
-pub(crate) struct LegacyPolicy<'a>(pub(super) &'a ServerState);
+pub(crate) struct ModulePolicy<'a>(&'a ServerState);
 
-pub(crate) fn legacy_policy(state: &ServerState) -> LegacyPolicy<'_> {
-    LegacyPolicy(state)
+pub(crate) fn module_policy(state: &ServerState) -> ModulePolicy<'_> {
+    ModulePolicy(state)
 }
 
-impl<'state> LegacyPolicy<'state> {
+impl<'state> ModulePolicy<'state> {
     pub(crate) fn select_source(
         &self,
         config: &Value,
@@ -70,19 +59,18 @@ impl<'state> LegacyPolicy<'state> {
         catalog: Option<&Value>,
         prior: Option<&Value>,
     ) -> Option<Result<ResolvedRoute, RequestPreparationError>> {
-        super::super::aggregate::resolve(self.0, config, request, context, catalog, prior)
+        super::aggregate::resolve(self.0, config, request, context, catalog, prior)
     }
 
     pub(crate) fn check_route(
         &self,
         route: &ResolvedRoute,
         tier: Option<&str>,
-        budget: bool,
         owner: &BudgetOwner,
-    ) -> Result<Option<Arc<super::super::team_access::NativeUsage>>, RequestDenied> {
+    ) -> Result<(), RequestDenied> {
         if owner.api3 {
             if route.dialect == Dialect::CodexNative {
-                return Ok(None);
+                return Ok(());
             }
             let source = route
                 .provider
@@ -95,10 +83,44 @@ impl<'state> LegacyPolicy<'state> {
                 .backend
                 .team
                 .profile()
-                .check_route(source, false, tier)
-                .map(|()| None);
+                .check_route(source, false, tier);
         }
-        self.check_legacy_route(route, tier, owner, budget)
+        if owner.deadline_elapsed() {
+            return Err(RequestDenied::Deadline);
+        }
+        self.check_inactive_route(route, tier)
+    }
+
+    /// Route checks that apply from the stored Team profile while no Team module projects
+    /// accounts, so shared services stay unavailable instead of silently becoming personal.
+    fn check_inactive_route(
+        &self,
+        route: &ResolvedRoute,
+        tier: Option<&str>,
+    ) -> Result<(), RequestDenied> {
+        if route.provider.value().get("implicit_native") == Some(&Value::Bool(true)) {
+            return Ok(());
+        }
+        let account = route
+            .provider
+            .value()
+            .get("account")
+            .unwrap_or(&Value::Null);
+        if account["retained_identity"].is_string() && account["auth_file"] == "" {
+            return Err(RequestDenied::ShareUnavailable);
+        }
+        let shared = account["workspace_shared"] == true;
+        let source = account["_emp_shared_source"]
+            .as_str()
+            .unwrap_or(&route.provider_id);
+        if source != route.provider_id || shared || emp_state::config::is_team_service_id(source) {
+            self.0
+                .backend
+                .team
+                .profile()
+                .check_service(source, shared, false, tier)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn route_candidate(
@@ -109,7 +131,7 @@ impl<'state> LegacyPolicy<'state> {
     ) -> bool {
         let state = self.0;
         let owner = context.budget_owner(state);
-        if !owner.api3 && self.check_legacy_route(route, tier, &owner, false).is_err() {
+        if !owner.api3 && self.check_route(route, tier, &owner).is_err() {
             return false;
         }
         let identity = route.provider.value().get("account").and_then(|account| {
@@ -138,22 +160,16 @@ impl<'state> LegacyPolicy<'state> {
         context: AccessContext<'_, '_>,
     ) -> Result<Option<Option<UsageAttachment>>, NativeHttpError> {
         let facts = team_hooks::route_facts(self.0, route, operation, identity, tier);
-        if operation == AccessOperation::Images && !context.team_owns_budget(self.0) {
-            let active = context.budget_owner(self.0).legacy.is_some();
-            let profile = self.0.backend.team.profile();
-            let source = &facts.credential_source;
-            let shared = source
-                .shared
-                .then(|| source.id.clone())
-                .or_else(|| self.matching_source(source.identity.as_deref().filter(|_| active)?));
-            if let Some(id) = shared {
-                profile
-                    .check_service(&id, true, active, tier)
-                    .map_err(|denial| denial.public_error(self.0))?;
-            } else if active && let Some(identity) = source.identity.as_deref() {
-                self.check_native_usage_tier(identity, tier)
-                    .map_err(|denial| denial.public_error(self.0))?;
-            }
+        if operation == AccessOperation::Images
+            && !context.team_owns_budget(self.0)
+            && facts.credential_source.shared
+        {
+            self.0
+                .backend
+                .team
+                .profile()
+                .check_service(&facts.credential_source.id, true, false, tier)
+                .map_err(|denial| denial.public_error(self.0))?;
         }
         self.check_access(facts, context).await
     }
@@ -167,8 +183,7 @@ impl<'state> LegacyPolicy<'state> {
             && facts.route_source == RouteSource::ImplicitNative
             && !facts.credential_source.shared
             && let Some(identity) = facts.credential_source.identity.as_deref()
-            && let owner = context.budget_owner(self.0)
-            && (owner.api3 || owner.legacy.is_some())
+            && context.budget_owner(self.0).api3
         {
             self.0.backend.team.profile().deferred_usage(identity)
         } else {
@@ -212,16 +227,12 @@ impl<'state> LegacyPolicy<'state> {
     }
 
     pub(crate) fn project_credentials(&self, config: &mut Value, context: &AccessContext<'_, '_>) {
-        if team_hooks::project_accounts(
+        team_hooks::project_accounts(
             self.0,
             config,
             &context.captured_hooks(self.0),
             context.deadline,
-        )
-        .is_none()
-        {
-            self.project_legacy_credentials(config);
-        }
+        );
     }
 
     pub(crate) fn projected_route_denial(
@@ -245,7 +256,7 @@ impl<'state> LegacyPolicy<'state> {
         if config.get(team_hooks::PERMISSIONS).is_some() {
             team_hooks::public_permissions(config, accounts);
         } else {
-            self.legacy_account_permissions(accounts);
+            self.inactive_account_permissions(accounts);
         }
         for account in accounts.as_array_mut().expect("public accounts") {
             if account["team_shared"] == true
@@ -306,29 +317,12 @@ impl<'state> LegacyPolicy<'state> {
                 &captured
             }
         };
-        let projected = team_hooks::project_accounts(self.0, config, hooks, deadline);
-        let credentials = read(config);
-        if projected.is_none() && request.is_none() {
-            self.project_legacy_credentials(config);
-        }
-        credentials
+        team_hooks::project_accounts(self.0, config, hooks, deadline);
+        read(config)
     }
 
     pub(crate) fn projects_configuration(&self) -> bool {
         team_hooks::active(self.0) || self.capture_catalog().is_some()
-    }
-
-    pub(crate) fn image_budget(
-        &self,
-        route: &ResolvedRoute,
-        context: &AccessContext<'_, '_>,
-    ) -> Result<Option<Arc<super::super::team_access::NativeUsage>>, NativeHttpError> {
-        let owner = context.budget_owner(self.0);
-        if owner.api3 {
-            return Ok(None);
-        }
-        self.model_budget(route, &owner)
-            .map_err(|error| error.public_error(self.0))
     }
 
     pub(crate) fn prepare_realtime(
@@ -338,7 +332,7 @@ impl<'state> LegacyPolicy<'state> {
     ) -> Result<(AccessFacts, TeamDelegation), NativeHttpError> {
         let owner = context.budget_owner(self.0);
         if !owner.api3 {
-            self.native_budget(&owner)
+            self.inactive_budget("codex-native")
                 .map_err(|denial| denial.public_error(self.0))?;
         }
         let facts = team_hooks::account_facts(
@@ -355,7 +349,7 @@ impl<'state> LegacyPolicy<'state> {
 
     pub(crate) fn shared_subscription_reset(&self, id: &str) -> bool {
         if !team_hooks::active(self.0) {
-            return self.legacy_subscription_reset(id);
+            return !self.shared_subscription(id);
         }
         self.account_access(
             AccessOperation::Reset,
@@ -403,7 +397,7 @@ impl<'state> LegacyPolicy<'state> {
         let wait = async {
             if hooks.projection_generation().is_none() {
                 return Ok(RefreshTarget {
-                    replacement: self.replacement_account(id),
+                    replacement: None,
                     projection: None,
                     authorized: Ok(()),
                 });
@@ -412,7 +406,7 @@ impl<'state> LegacyPolicy<'state> {
             let projection = hooks
                 .clone()
                 .wait(deadline, move |hooks, deadline| {
-                    legacy_policy(&state).account_projection_with(&config, hooks, deadline)
+                    module_policy(&state).account_projection_with(&config, hooks, deadline)
                 })
                 .await
                 .ok()
@@ -495,10 +489,7 @@ impl<'state> LegacyPolicy<'state> {
         if config.get(team_hooks::PERMISSIONS).is_some() {
             return (!self.projected_share_denied(config, account)).then_some(account);
         }
-        Some(
-            self.replacement_subscription(config["accounts"].as_array()?, account)
-                .unwrap_or(account),
-        )
+        Some(account)
     }
 
     fn projection_version(&self) -> Option<(u64, Option<String>)> {
@@ -525,12 +516,6 @@ impl<'state> LegacyPolicy<'state> {
             defer()
         } else {
             render()
-        }
-    }
-
-    pub(crate) fn augment_catalog(&self, config: &Value, catalog: &mut Value) {
-        if let Some(worker) = self.0.backend.modules.v2(Module::Aero) {
-            aero::augment_catalog(&worker, config, catalog);
         }
     }
 
@@ -615,9 +600,7 @@ impl<'state> LegacyPolicy<'state> {
         let build = |sources: &CatalogSources,
                      visible: &Value,
                      origins: Option<&mut BTreeMap<String, CatalogOrigin>>| {
-            let mut catalog = sources.merged(visible, origins);
-            self.augment_catalog(config, &mut catalog);
-            catalog
+            sources.merged(visible, origins)
         };
         let mut origins = BTreeMap::new();
         let catalog = build(sources, &*visible, operation.map(|_| &mut origins));
@@ -652,7 +635,7 @@ impl<'state> LegacyPolicy<'state> {
         captured: Option<&CallHooks>,
     ) -> Value {
         let mut visible = config.clone();
-        if super::super::planner::Planner::active(&self.0.backend.modules, Module::Aggregate, false)
+        if super::planner::Planner::active(&self.0.backend.modules, Module::Aggregate, false)
             .is_none()
             && config["model_groups"]
                 .as_array()
@@ -663,10 +646,12 @@ impl<'state> LegacyPolicy<'state> {
         if operation.is_some_and(team_projects) {
             return visible;
         }
-        let unavailable = self.0.backend.team.profile().unavailable_providers(
-            captured.map_or_else(|| self.team_active(), |hooks| hooks.legacy_team.is_some()),
-            config,
-        );
+        let unavailable = self
+            .0
+            .backend
+            .team
+            .profile()
+            .unavailable_providers(false, config);
         if !unavailable.is_empty() {
             if !captured.map_or_else(
                 || team_hooks::active(self.0),
@@ -719,18 +704,6 @@ impl<'state> LegacyPolicy<'state> {
         if projected {
             sources.render_views(&visible, public);
         }
-        if let Some(worker) = self.0.backend.modules.v2(Module::Aero) {
-            public["aero_profiles"] = config
-                .get("aero_profiles")
-                .cloned()
-                .unwrap_or(serde_json::json!([]));
-            aero::augment_public(
-                &worker,
-                config,
-                public,
-                projection.as_ref().map(|(catalog, _)| catalog),
-            );
-        }
         if let Some(section) = operation
             .as_deref()
             .and_then(|operation| operation.module(Module::Aero.id()))
@@ -760,7 +733,7 @@ impl<'state> LegacyPolicy<'state> {
         if current["aero_profiles"] == updated["aero_profiles"] {
             return Ok(());
         }
-        if !normalized_by_module && self.0.backend.modules.v2(Module::Aero).is_none() {
+        if !normalized_by_module {
             return Err("module_disabled".into());
         }
         aero::validate_update(current, updated, || {
@@ -848,7 +821,145 @@ impl<'state> LegacyPolicy<'state> {
                 _ => Ok(()),
             };
         }
-        self.check_legacy_migration()
+        self.check_inactive_migration()
+    }
+
+    fn check_inactive_migration(&self) -> Result<(), HttpReply> {
+        let profile = self.0.backend.team.profile();
+        if profile.migration_restricted() {
+            return Err(HttpReply::error(
+                403,
+                "Service migration requires a team administrator",
+                Some("workspace_migration_permission_required"),
+            ));
+        }
+        let joined = profile
+            .store
+            .lock()
+            .ok()
+            .and_then(|store| store.as_ref().map(|store| store.session.is_some()));
+        match joined {
+            Some(false) => Ok(()),
+            Some(true) => Err(HttpReply::error(
+                400,
+                "Could not confirm team permissions for service migration",
+                Some("module_disabled"),
+            )),
+            None => {
+                let Failure(status, code) = Failure::unavailable();
+                Err(HttpReply::error(
+                    status,
+                    "Could not confirm team permissions for service migration",
+                    Some(&code),
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn prepare_team(&self) -> std::io::Result<()> {
+        use emp_state::FilesystemError;
+        use std::io::{Error, ErrorKind};
+        match *self.0.backend.team.profile().load_error.lock().unwrap() {
+            None => Ok(()),
+            Some(
+                error @ (FilesystemError::CredentialFileUnavailable
+                | FilesystemError::ManagedFileUnavailable),
+            ) => Err(Error::other(error)),
+            Some(error) => Err(Error::new(ErrorKind::InvalidData, error)),
+        }
+    }
+
+    fn purge_team_for_uninstall(&self, save: SaveUninstall<'_>) -> Result<(), String> {
+        let state = self.0;
+        state
+            .backend
+            .team
+            .profile()
+            .purge_local(&state.backend.configuration, Some(save))
+            .map_err(|error| error.1)
+    }
+
+    fn inactive_account_permissions(&self, accounts: &mut Value) {
+        let Ok(store) = self.0.backend.team.profile().store.lock() else {
+            return;
+        };
+        let Some(store) = store.as_ref() else { return };
+        for account in accounts.as_array_mut().expect("public account list") {
+            let Some(id) = account["id"]
+                .as_str()
+                .filter(|_| account["credential_source"] == "team")
+            else {
+                continue;
+            };
+            let can_reset = store.grant(id).is_some_and(|record| {
+                record.usable()
+                    && store.session.as_ref().is_some_and(|session| {
+                        session.can_sync(record) && can_migrate(&session.identity)
+                    })
+            });
+            account["team_shared"] = serde_json::json!(true);
+            account["team_reset_allowed"] = serde_json::json!(can_reset);
+        }
+    }
+
+    /// Without a Team module nothing can confirm a shared subscription's budget.
+    fn inactive_budget(&self, provider: &str) -> Result<(), RequestDenied> {
+        if self.shared_subscription(provider) {
+            self.0
+                .backend
+                .team
+                .profile()
+                .check_route(provider, false, None)?;
+            return Err(RequestDenied::BudgetUnavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn route_needs_budget(&self, route: &ResolvedRoute, owner: &BudgetOwner) -> bool {
+        if !owner.api3 {
+            return false;
+        }
+        let identity = self.review_budget_identity(route);
+        let facts =
+            team_hooks::route_facts(self.0, route, AccessOperation::Responses, identity, None);
+        team_hooks::requires_team_budget(self.0, &facts)
+    }
+
+    pub(crate) fn review_budget_available(
+        &self,
+        route: &ResolvedRoute,
+        tier: Option<&str>,
+        context: AccessContext<'_, '_>,
+    ) -> bool {
+        self.0
+            .backend
+            .transport
+            .runtime
+            .block_on(self.check_outbound(
+                route,
+                AccessOperation::Responses,
+                self.review_budget_identity(route),
+                tier,
+                context,
+            ))
+            .is_ok()
+    }
+
+    fn review_budget_identity(&self, route: &ResolvedRoute) -> Option<String> {
+        match route.source {
+            RouteSource::ImplicitNative => {
+                let auth = crate::services::accounts::native_auth_document(
+                    &self.0.backend.codex.auth_path,
+                )?;
+                emp_codex::account_auth_headers(&auth)?;
+                Some(emp_state::accounts::account_auth_identity(&auth))
+            }
+            RouteSource::SubscriptionAccount => crate::modules::team::stored_identity(
+                &self.0.backend.configuration.vault,
+                &route.provider.value()["account"],
+            ),
+            _ => None,
+        }
     }
 
     pub(crate) fn change_module(
@@ -860,7 +971,10 @@ impl<'state> LegacyPolicy<'state> {
     ) -> Result<(), String> {
         let state = self.0;
         let backend = &state.backend;
-        let module = super::module_by_id(id);
+        let module = Module::ALL
+            .into_iter()
+            .find(|module| module.id() == id)
+            .expect("known module ID");
         backend
             .modules
             .change(module, action, revision, updater, |save| {
@@ -877,7 +991,6 @@ impl<'state> LegacyPolicy<'state> {
 
     pub(crate) fn completion_recorded(&self, event: &Value) {
         if event["team_usage"].is_object() {
-            self.0.backend.team.transition.events.notify_one();
             self.0.backend.modules.team_usage_ready();
         }
     }
@@ -893,7 +1006,7 @@ impl<'state> LegacyPolicy<'state> {
     ) -> CallHooks {
         let modules = &self.0.backend.modules;
         let catalog_generation = modules.registry.catalog_generation();
-        let (hooks, team) = modules.registry.hooks();
+        let (hooks, _) = modules.registry.hooks();
         CallHooks {
             catalog_generation,
             operation: HookOperation::from_snapshot(
@@ -902,8 +1015,6 @@ impl<'state> LegacyPolicy<'state> {
                 id,
                 deadline,
             ),
-            legacy_team: super::runtime::V2Ref::capture(team),
-            native_usage: None,
         }
     }
 
@@ -954,7 +1065,7 @@ impl ProjectedAccounts {
 
     pub(crate) fn unchanged(&self, state: &ServerState, config: &Value) -> bool {
         self.config == *config
-            && Some(&self.version) == legacy_policy(state).projection_version().as_ref()
+            && Some(&self.version) == module_policy(state).projection_version().as_ref()
     }
 }
 
@@ -965,13 +1076,10 @@ pub(crate) struct RefreshTarget {
 }
 
 impl RefreshTarget {
-    pub(crate) fn unchanged(&self, state: &ServerState, id: &str) -> bool {
+    pub(crate) fn unchanged(&self, state: &ServerState) -> bool {
         match &self.projection {
             Some(projection) => projection.current(state),
-            None => {
-                !team_hooks::active(state)
-                    && legacy_policy(state).replacement_account(id) == self.replacement
-            }
+            None => !team_hooks::active(state) && self.replacement.is_none(),
         }
     }
 }
@@ -1024,17 +1132,13 @@ impl SubscriptionScan<'_> {
         auth: &Value,
         context: AccessContext<'_, '_>,
     ) -> Result<(), NativeHttpError> {
-        let team = legacy_policy(self.state);
-        let identity = || Some(emp_state::accounts::account_auth_identity(auth));
+        let team = module_policy(self.state);
         if !self.owner.api3 {
-            let result = if id == "codex-native" {
-                team.native_budget(&self.owner)
-            } else {
-                team.subscription_budget(id, &self.owner, identity)
-            };
-            result.map_err(|denial| denial.public_error(self.state))?;
+            team.inactive_budget(id)
+                .map_err(|denial| denial.public_error(self.state))?;
         }
-        team.account_access(AccessOperation::Search, id, account, identity(), context)
+        let identity = Some(emp_state::accounts::account_auth_identity(auth));
+        team.account_access(AccessOperation::Search, id, account, identity, context)
     }
 
     pub(crate) fn search_candidate<'a>(
@@ -1044,7 +1148,7 @@ impl SubscriptionScan<'_> {
         context: AccessContext<'_, '_>,
     ) -> Result<std::borrow::Cow<'a, str>, NativeHttpError> {
         if self.owner.api3 {
-            legacy_policy(self.state).account_access(
+            module_policy(self.state).account_access(
                 AccessOperation::Candidate,
                 id,
                 account,
@@ -1053,16 +1157,68 @@ impl SubscriptionScan<'_> {
             )?;
             Ok(id.into())
         } else {
-            let source = self.source(id, account);
+            let source = source(id, account);
             self.access(&source)
                 .map_err(|error| error.public_error(self.state))?;
             Ok(source)
         }
     }
+
+    pub(crate) fn image_candidate(
+        &self,
+        id: &str,
+        account: Option<&Value>,
+    ) -> Result<(), NativeHttpError> {
+        if !self.owner.api3 {
+            let source = account.map_or(id.into(), |account| source(id, account));
+            self.access(&source)
+                .map_err(|error| error.public_error(self.state))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn access(&self, provider: &str) -> Result<(), RequestDenied> {
+        let access = self
+            .state
+            .backend
+            .team
+            .profile()
+            .check_route(provider, false, None);
+        self.state.lifecycle.test_hooks.subscription_candidate();
+        access
+    }
+}
+
+fn source<'a>(provider: &'a str, account: &Value) -> std::borrow::Cow<'a, str> {
+    account["_emp_shared_source"]
+        .as_str()
+        .map_or(provider.into(), |source| source.to_owned().into())
 }
 
 fn team_projects(operation: &HookOperation) -> bool {
     operation
         .module(host::TEAM)
         .is_some_and(|module| module.catalog && module.hooks.contains(&ProjectCatalog))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    impl ModulePolicy<'_> {
+        pub(crate) fn commit_team_login_for_test(
+            &self,
+            request: emp_modules::team_host::LoginState,
+        ) {
+            let state = self.0;
+            let _writes = state.backend.modules.team_host_change().unwrap();
+            state
+                .backend
+                .team
+                .profile()
+                .login(state, request, "")
+                .map_err(|error| error.1)
+                .unwrap();
+        }
+    }
 }

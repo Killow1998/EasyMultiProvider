@@ -35,48 +35,43 @@ fn catalog(emp: &Emp) -> Vec<Value> {
         .clone()
 }
 
-fn package_var(api3: bool, key: &str) -> String {
-    let protocol = if api3 { "_API3" } else { "" };
-    format!("EMP_E2E_AERO{protocol}_{key}")
-}
-
-fn package_path(api3: bool) -> PathBuf {
-    std::env::var_os(package_var(api3, "PACKAGE"))
+fn package_path() -> PathBuf {
+    std::env::var_os("EMP_E2E_AERO_API3_PACKAGE")
         .expect("Aero package from module-e2e")
         .into()
 }
 
-fn version(api3: bool) -> String {
-    std::env::var(package_var(api3, "VERSION")).expect("Aero version from module-e2e")
+fn version() -> String {
+    std::env::var("EMP_E2E_AERO_API3_VERSION").expect("Aero version from module-e2e")
 }
 
-fn assert_package_digest(api3: bool, digest: &str) {
-    let expected = std::env::var(package_var(api3, "SHA256")).expect("Aero SHA256 from module-e2e");
+fn assert_package_digest(digest: &str) {
+    let expected = std::env::var("EMP_E2E_AERO_API3_SHA256").expect("Aero SHA256 from module-e2e");
     assert_eq!(digest, expected, "unexpected Aero package SHA256");
+}
+
+/// An artifact recorded by a Core that predates the current module host; it must never start.
+fn legacy_module(id: &str) -> BuiltModule {
+    BuiltModule::legacy_bytes(id, "0.10.16-beta", b"#!/bin/sh\nexit 1\n".to_vec())
 }
 
 #[test]
 #[ignore = "needs packaged Aero; run cargo xtask module-e2e --aero-only"]
-fn m04_packaged_aero_hands_off_streams_attributes_usage_and_stops() {
-    packaged_handoff(false);
+fn m04_released_aero_installs_hands_off_streams_attributes_usage_and_stops() {
+    packaged_handoff(true);
 }
 
 #[test]
 #[ignore = "needs packaged API3 Aero; run cargo xtask module-e2e --aero-only"]
 fn m04_packaged_api3_routes_roles_and_records_actual_outbound_usage() {
-    packaged_handoff(true);
+    packaged_handoff(false);
 }
 
-fn packaged_module(api3: bool) -> BuiltModule {
-    let package = package_path(api3);
-    let version = version(api3);
-    let module = if api3 {
-        BuiltModule::from_api3_binary(&package, "aero", &version)
-    } else {
-        BuiltModule::from_binary(&package, "aero")
-    };
+fn packaged_module() -> BuiltModule {
+    let version = version();
+    let module = BuiltModule::api3(&package_path(), "aero", &version);
     assert_eq!(module.version, version, "stale Aero package");
-    assert_package_digest(api3, &module.digest);
+    assert_package_digest(&module.digest);
     module
 }
 
@@ -87,19 +82,24 @@ enum ParentTransport {
     WebSocket,
 }
 
-fn packaged_handoff(api3: bool) {
-    let module = packaged_module(api3);
+/// `from_release` installs the package through the module release instead of staging it.
+fn packaged_handoff(from_release: bool) {
+    let module = packaged_module();
     for transport in [
         ParentTransport::Sse,
         ParentTransport::Buffered,
         ParentTransport::WebSocket,
     ] {
-        eprintln!("M04 API{} {transport:?}", if api3 { 3 } else { 2 });
-        packaged_transport_handoff(&module, api3, transport);
+        eprintln!("M04 from_release={from_release} {transport:?}");
+        packaged_transport_handoff(&module, from_release, transport);
     }
 }
 
-fn packaged_transport_handoff(module: &BuiltModule, api3: bool, transport: ParentTransport) {
+fn packaged_transport_handoff(
+    module: &BuiltModule,
+    from_release: bool,
+    transport: ParentTransport,
+) {
     let planner = Upstream::start();
     let executor = Upstream::start();
     let plan = "Implement the requested change and verify the result";
@@ -147,10 +147,10 @@ fn packaged_transport_handoff(module: &BuiltModule, api3: bool, transport: Paren
     let pair = json!([{"id":"aero/m04", "name":"M04 Pair",
         "planner":{"model":"planner-api/model", "effort":"low"},
         "executor":{"model":"executor-api/model", "effort":"high"}}]);
-    let (emp, pids, release) = if api3 {
+    let (emp, pids, release) = if !from_release {
         config["aero_profiles"] = pair;
         workspace.write_config(config);
-        let emp = api3::start_aero(&workspace, true, false);
+        let emp = api3::start_aero(&workspace, false);
         let pids = emp.active_processes(module);
         (emp, pids, None)
     } else {
@@ -445,20 +445,20 @@ fn packaged_transport_handoff(module: &BuiltModule, api3: bool, transport: Paren
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "needs frozen Aero; run cargo xtask module-e2e --aero-only"]
-fn m01_aero_callback_completes_with_public_slots_full_and_during_drain() {
-    callback_completes_with_public_slots_full_and_during_drain(false);
+#[ignore = "needs packaged Aero; run cargo xtask module-e2e --aero-only"]
+fn m01_released_aero_callback_completes_with_public_slots_full_and_during_drain() {
+    callback_completes_with_public_slots_full_and_during_drain(true);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs packaged API3 Aero"]
 fn m01_packaged_api3_callback_completes_with_public_slots_full_and_during_drain() {
-    callback_completes_with_public_slots_full_and_during_drain(true);
+    callback_completes_with_public_slots_full_and_during_drain(false);
 }
 
 #[cfg(target_os = "linux")]
-fn callback_completes_with_public_slots_full_and_during_drain(api3: bool) {
+fn callback_completes_with_public_slots_full_and_during_drain(from_release: bool) {
     use crate::support::{Response, SseClient};
     use std::{
         io::{Read, Write},
@@ -509,13 +509,13 @@ fn callback_completes_with_public_slots_full_and_during_drain(api3: bool) {
         ],
         "aero_profiles": [{"id":"aero/saturation","name":"Saturation","planner":{"model":"fixture/model","effort":"high"},"executor":{"model":"fixture/model"}}]
     }));
-    let (emp, workers, release) = if api3 {
-        let emp = api3::start_aero(&workspace, true, false);
-        let module = packaged_module(true);
+    let (emp, workers, release) = if !from_release {
+        let emp = api3::start_aero(&workspace, false);
+        let module = packaged_module();
         let workers = emp.active_processes(&module);
         (emp, workers, None)
     } else {
-        let module = packaged_module(false);
+        let module = packaged_module();
         let release = ModuleRelease::start(std::slice::from_ref(&module));
         let emp = release.start_emp(&workspace);
         emp.change("aero", "install");

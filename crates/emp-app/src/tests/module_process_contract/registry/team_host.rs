@@ -307,9 +307,7 @@ fn failed_update_recovery_does_not_release_team_usage_or_acknowledge_events() {
     );
     let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
     emp_test_support::write_executable(&directory.join(format!("aero-{digest}")), &script);
-    let fallback = "b".repeat(64);
     saved["aero"] = json!({"enabled":true,"versions":{},
-        "artifact":{"digest":fallback,"version":"2.0.0"},
         "by_host_api":{"3":{"artifact":{"digest":digest,"version":"3.1.0"}}}});
     saved["team"]["enabled"] = json!(true);
     with_runtime_fixture(dir, async |server, _| {
@@ -333,7 +331,7 @@ fn failed_update_recovery_does_not_release_team_usage_or_acknowledge_events() {
                 .unwrap();
         gate.write_all(b"f").await.unwrap();
         let error = recovering.await.unwrap().unwrap_err();
-        assert_eq!(error.to_string(), "module_not_installed");
+        assert_eq!(error.to_string(), "incompatible_module");
         assert_eq!(notified.unwrap(), false);
         assert!(vps.observed.try_recv().is_err());
         let pending = backend.usage.ledger.team_events(&scope).unwrap();

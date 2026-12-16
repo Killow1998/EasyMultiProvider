@@ -8,7 +8,7 @@ U01–U06 的浏览器测试入口。这里的入口来自 `crates/emp-app/web/`
 
 ```bash
 cargo build --locked -p emp-app
-cargo build --locked -p emp-mod-decision -p emp-mod-gateway -p emp-mod-aggregate -p emp-mod-team -p emp-mod-team-api3 --bins
+cargo build --locked -p emp-mod-decision-api3 -p emp-mod-gateway-api3 -p emp-mod-aggregate-api3 -p emp-mod-team-api3 -p empt-server --bins
 export EMP_BIN="$PWD/target/debug/EMP"
 cd tests/web
 npm ci
@@ -34,7 +34,7 @@ npm test -- modules.spec.mjs
 
 `fixtures.mjs` 默认将 `EMP_UPDATE_TEST_REPOSITORY_URL` 和 `EMP_UPDATE_TEST_API_URL` 设为不可达的 `http://127.0.0.1:9/releases`；U05、U06 通过 `release: { repositoryURL, apiURL }` 将其指向本地 Release 服务。`services/updates.rs` 的 `test_endpoints()` 仅在 debug 构建接收它们，因此本基线要求 debug 二进制；默认夹具日志中的 `EMP update retry ... os_error 111` 是预期结果
 
-U06 从 `EMP_BIN` 同目录读取 API2 模组和 API3 Team 的 `empmod-*` 可执行文件，缺失或不可执行时直接失败并给出上面的模组构建命令；不自动构建或下载。API2 模组版本和宿主 API 由真实二进制握手读取，Core 版本由 `EMP --version` 读取。`modules-fixture.mjs` 提供与 Rust `ModuleRelease` 相同的资产命名、大小、SHA-256 digest、下载地址和分页 Release 元数据：第一页为当前 Core tag，第二页为独立模组 tag。API2 经正式 UI 安装，API3 Team 由夹具预置真实制品及隔离 registry
+U06 从 `EMP_BIN` 同目录读取四个模组的 `empmod-*-api3` 可执行文件，缺失或不可执行时直接失败并给出上面的模组构建命令；不自动构建或下载。模组版本取自对应 crate 的 `Cargo.toml`，Core 版本由 `EMP --version` 读取。`modules-fixture.mjs` 提供与 Rust `ModuleRelease` 相同的资产命名、大小、SHA-256 digest、兼容清单、下载地址和分页 Release 元数据：第一页为当前 Core tag，第二页为独立模组 tag。安装用例经正式 UI 从本地 Release 安装，面板与 Team 用例由夹具预置真实制品及隔离 registry
 
 Team 运行真实 `empt-server serve --state DIR --listen 127.0.0.1:PORT`，状态目录和 HOME 隔离。夹具只通过真实 Team HTTP 接口建立团队管理员账号和邀请码；浏览器负责登录、成员申请、批准、上传、审核及同步。环回 relay 将团队请求交给真实 Team 服务，将模型目录和推理请求交给本地假上游。浏览器的非环回请求及 `/api/team/discover` 被中止，测试使用手动填写的环回地址；邀请码在 Team 服务端直接签发，避免启动局域网发现广播。EMP、Release、上游、relay 和 Team 监听端口均随机且高于 4300
 

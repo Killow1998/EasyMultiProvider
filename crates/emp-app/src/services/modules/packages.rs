@@ -1,4 +1,3 @@
-use crate::modules::registry::Protocol;
 use emp_modules::{
     Module,
     handshake::check_required_capabilities,
@@ -6,7 +5,7 @@ use emp_modules::{
 };
 use emp_updater::{
     manager::{RejectedModules, UpdateManager},
-    release::{ModuleCompatibility, ModuleRelease, module_version as module_version_rank},
+    release::{ModuleCompatibility, ModuleRelease},
     worker::{ModulePreparation, module_preparations},
 };
 use serde::{Deserialize, Serialize};
@@ -73,17 +72,6 @@ impl Install {
             })
     }
 
-    pub(super) fn selected_version(&self) -> Option<&str> {
-        self.artifact
-            .as_ref()
-            .map(|artifact| artifact.version.as_str())
-            .or_else(|| {
-                self.module_versions
-                    .get(crate::VERSION)
-                    .and_then(Option::as_deref)
-            })
-    }
-
     pub(super) fn selected_digest(&self) -> Option<&str> {
         self.artifact
             .as_ref()
@@ -136,42 +124,7 @@ impl Install {
     }
 }
 
-const BUNDLED_ARTIFACTS: &[(Module, &[u8], &str, &str)] =
-    include!(concat!(env!("OUT_DIR"), "/module-transition.rs"));
-
-pub(super) fn bundled_intact() -> Result<(), &'static str> {
-    if BUNDLED_ARTIFACTS.len() != 3
-        || BUNDLED_ARTIFACTS
-            .iter()
-            .any(|&(_, bytes, digest, _)| format!("{:x}", Sha256::digest(bytes)) != digest)
-    {
-        return Err("legacy_module_transition_missing");
-    }
-    Ok(())
-}
-
 pub(crate) type Installs = BTreeMap<Module, Install>;
-
-impl Artifact {
-    pub(super) fn verified_version(
-        mut self,
-        version: String,
-        minimum: Option<&str>,
-    ) -> Result<Option<Self>, String> {
-        let rank = module_version_rank(&version).ok_or("incompatible_module")?;
-        if !self.version.is_empty() && module_version_rank(&self.version) != Some(rank) {
-            return Err("incompatible_module".into());
-        }
-        if minimum
-            .and_then(module_version_rank)
-            .is_some_and(|installed| installed > rank)
-        {
-            return Ok(None);
-        }
-        self.version = version;
-        Ok(Some(self))
-    }
-}
 
 fn is_artifact_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -207,17 +160,16 @@ impl Packages {
     }
 
     /// The registered API3 file is gone and nothing else took its place: a
-    /// process still running the registered file (unlinked) needs the same
-    /// repair as one that fell back to API2; only a fallback to another API3
-    /// package that started successfully does not.
+    /// process still running the registered file (unlinked) needs repair; only a
+    /// fallback to another API3 package that started successfully does not.
     pub(super) fn needs_v3_repair(
         &self,
         module: Module,
         install: &Install,
-        serving: Option<(Protocol, &Artifact)>,
+        serving: Option<&Artifact>,
     ) -> bool {
         install.v3_candidates().next().is_some_and(|registered| {
-            !matches!(serving, Some((Protocol::V3, active)) if active.digest != registered.digest)
+            serving.is_none_or(|active| active.digest == registered.digest)
                 && is_artifact_digest(&registered.digest)
                 && self
                     .root
@@ -279,16 +231,17 @@ impl Packages {
         }
     }
 
+    /// Upgrading from a Core with built-in routing features enables the modules that now
+    /// provide them; they stay paused until their packages download.
     pub(super) fn bundled_transition(
         &self,
         config: &serde_json::Value,
         has_gateway_devices: Option<bool>,
         saved: &mut Installs,
     ) -> Result<(), String> {
-        bundled_intact()?;
         emp_state::filesystem::create_private_directory(&self.root)
             .map_err(|_| "module_directory_unavailable")?;
-        for &(module, _, _, _) in BUNDLED_ARTIFACTS {
+        for module in [Module::Decision, Module::Gateway, Module::Aggregate] {
             let configured = match module {
                 Module::Decision => {
                     config["decision_provider"]
@@ -301,64 +254,15 @@ impl Packages {
                             .any(|provider| provider.get("decision_api").is_some())
                 }
                 Module::Gateway => has_gateway_devices.unwrap_or(true),
-                Module::Aggregate => config["model_groups"]
+                _ => config["model_groups"]
                     .as_array()
                     .is_some_and(|groups| !groups.is_empty()),
-                Module::Team | Module::Aero => false,
             };
             if configured && !saved.get(&module).is_some_and(Install::has_v3) {
                 saved.entry(module).or_default().enabled = true;
             }
         }
         Ok(())
-    }
-
-    pub(super) fn bundled_fallback(
-        &self,
-        module: Module,
-        install: &Install,
-        previous: bool,
-        start_newer: impl FnOnce() -> bool,
-    ) -> Result<Option<Install>, &'static str> {
-        let Some(&(_, bytes, digest, version)) = BUNDLED_ARTIFACTS
-            .iter()
-            .find(|&&(id, _, _, _)| id == module)
-        else {
-            return Ok(None);
-        };
-        let selected = install.selected_version().zip(install.selected_digest());
-        let previous = install.previous.as_ref().filter(|_| previous);
-        if selected
-            .into_iter()
-            .chain(previous.map(|artifact| (artifact.version.as_str(), artifact.digest.as_str())))
-            .any(|(installed, digest)| {
-                module_version_rank(installed) > module_version_rank(version)
-                    && self.verified_path(module.id(), digest).is_ok()
-            })
-            && start_newer()
-        {
-            return Ok(None);
-        }
-        if self.verified_path(module.id(), digest).is_err() {
-            let path = self.root.join(Self::filename(module.id(), digest));
-            emp_state::filesystem::atomic_write_private_state(&path, bytes)
-                .map_err(|_| "module_directory_unavailable")?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
-                    .map_err(|_| "module_directory_unavailable")?;
-            }
-        }
-        let mut install = install.clone();
-        install
-            .versions
-            .insert(crate::VERSION.into(), digest.into());
-        install.artifact = Some(Artifact {
-            digest: digest.into(),
-            version: version.into(),
-        });
-        Ok(Some(install))
     }
 
     pub(super) fn remove_unused(
@@ -410,7 +314,6 @@ impl Packages {
         module: Module,
         updater: &UpdateManager,
         release: ModuleRelease,
-        api3: bool,
         reuse_cache: bool,
     ) -> Result<Artifact, String> {
         let id = module.id();
@@ -432,7 +335,7 @@ impl Packages {
         updater
             .download_module(&release, &downloaded)
             .inspect_err(|error| {
-                if api3 && error.0 == "checksum_mismatch" {
+                if error.0 == "checksum_mismatch" {
                     self.rejected_v3
                         .record(id, &release.version, digest, error.0);
                 }

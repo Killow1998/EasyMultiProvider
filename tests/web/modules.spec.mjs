@@ -1,4 +1,4 @@
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { access, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { test, expect, expectModule } from './modules-fixture.mjs';
@@ -11,39 +11,6 @@ async function openModules(page) {
   await page.getByRole('button', { name: /^(Modules|模组)$/ }).click();
   await expect(dialog(page).getByRole('heading', { name: 'Modules', exact: true })).toBeVisible();
 }
-
-test('A2-S13cfix confirms an API2 update for a disabled dual-protocol Gateway', async ({page, panelDevice, moduleRelease, responseGates}) => {
-  const current = '0.1.0-beta';
-  const next = moduleRelease.modules.get('gateway').version;
-  const {emp, module} = await panelDevice('gateway', 3, {async prepareModules(directory) {
-    const path = join(directory, 'modules.json');
-    const installs = JSON.parse(await readFile(path, 'utf8'));
-    const hello = JSON.stringify({module:'gateway', version:current, module_version:current, protocol:1, host_api:2});
-    const executable = `#!/bin/sh\nprintf '%s\\n' '${hello}'\n`;
-    const digest = createHash('sha256').update(executable).digest('hex');
-    await writeFile(join(directory, 'gateway-' + digest), executable, {mode:0o700});
-    Object.assign(installs.gateway, {enabled:false, artifact:{version:current, digest}});
-    await writeFile(path, JSON.stringify(installs));
-  }});
-  await emp.login(page);
-  await page.reload();
-  await page.getByRole('button', {name:/^(Modules|Module updates available)$/}).click();
-  await expect(dialog(page)).toHaveAccessibleName('Modules');
-  const hint = dialog(page).locator('[data-module-id="gateway"][data-module-action="check_updates"]');
-  await expect(hint).toHaveAccessibleName(`Version ${next} available. View release notes`);
-  await hint.click();
-  await expect(dialog(page)).toContainText(`${current} → ${next}`);
-  const status = await responseGates('/api/modules');
-  await dialog(page).getByRole('button', {name:'Install update', exact:true}).click();
-  expect((await status.arrived).response.status()).toBe(200);
-  await expect(page.locator('#modules_open')).not.toHaveClass(/has-update/);
-  status.release();
-  await expect(dialog(page)).toHaveAccessibleName('Modules');
-  await expect(hint).toHaveAccessibleName('Check for updates');
-  const row = (await emp.json('/api/modules')).modules.find(row => row.id === 'gateway');
-  expect(row).toMatchObject({installed_version:module.version, api2_version:next, enabled:false, active:false});
-  expect(moduleRelease.downloads.filter(row => row.id === 'gateway')).toHaveLength(1);
-});
 
 async function changeModule(page, id, name, action) {
   const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/modules'
@@ -99,67 +66,58 @@ test('U06 模组安装、启停、设置入口与卸载对应真实状态和进�
   await expectModule(emp, module, { installed: false });
 });
 
-for (const protocol of [2, 3]) {
-  test(`U06 API${protocol} Decision 面板保存所选服务和模型后真实请求切换上游`, async ({ page, context, panelDevice, moduleEmpFactory, moduleRelease, decisionUpstreams }) => {
-    const {emp, module} = protocol === 2
-      ? {emp:await moduleEmpFactory(decisionOptions(decisionUpstreams)), module:moduleRelease.modules.get('decision')}
-      : await panelDevice('decision', protocol, decisionOptions(decisionUpstreams));
-    await emp.login(page);
-    await openModules(page);
-    if (protocol === 2) await changeModule(page, 'decision', 'Decision API', 'install');
-    await expectModule(emp, module, { installed: true, enabled: true });
-    const { api_key: key } = await emp.json('/api/decisions/connection');
-    expect(key).toEqual(expect.any(String));
-    const call = async () => {
-      const response = await fetch(emp.baseURL + '/v1/decisions', { method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
-        body: JSON.stringify({ state: 'U06 fixture', questions: {} }),
-      });
-      expect(response.status, await response.clone().text()).toBe(200);
-      expect(await response.json()).toMatchObject({ status: 'completed' });
-    };
-    await call();
-    expect(decisionUpstreams[0].requests.filter(row => row.method === 'POST')).toEqual([
-      expect.objectContaining({ path: '/v1/decisions', authorization: 'Bearer first-key', model: 'fixture-model' }),
-    ]);
-    expect(decisionUpstreams[1].requests.filter(row => row.method === 'POST')).toEqual([]);
-    await openDecision(page);
-    await dialog(page).getByLabel('Default service', { exact: true }).selectOption({ label: 'Second API' });
-    await expect(dialog(page).getByLabel('Decision model', { exact: true })).toBeEnabled();
-    await dialog(page).getByLabel('Decision model', { exact: true }).selectOption('spare-model');
-    await dialog(page).getByRole('button', {name:'Add service', exact:true}).click();
-    await back(page);
-    await expect(dialog(page).getByLabel('Default service', {exact:true})).toHaveValue('second');
-    await expect(dialog(page).getByLabel('Decision model', {exact:true})).toHaveValue('spare-model');
-    await dialog(page).locator('[data-decision-gateway]').click();
-    await expect(dialog(page).locator('#decision_local_key')).toHaveValue(key);
-    await back(page);
-    await expect(dialog(page).getByLabel('Decision model', {exact:true})).toHaveValue('spare-model');
-    await changeOtherSetting(context, emp);
-    await dialog(page).getByRole('button', { name: 'Save', exact: true }).click();
-    if (protocol === 2) {
-      await expect(dialog(page).locator('#modal_status')).toContainText('Configuration changed elsewhere');
-      await dialog(page).getByRole('button', { name: 'Save', exact: true }).click();
-    }
-    await expect(dialog(page).getByRole('heading', { name: 'Modules', exact: true })).toBeVisible();
-    for (const config of [await emp.config(), await emp.storedConfig()]) {
-      expect(config.auto_review_fallback).toBe(false);
-      expect(config.decision_provider).toBe('second');
-      expect(config.providers.find(row => row.id === 'second').decision_api)
-        .toEqual({ protocol: 'openai', model: 'spare-model' });
-    }
-    await call();
-    expect(decisionUpstreams[1].requests.filter(row => row.method === 'POST')).toEqual([
-      expect.objectContaining({ path: '/v1/decisions', authorization: 'Bearer second-key', model: 'spare-model' }),
-    ]);
-    expect(decisionUpstreams[0].requests.filter(row => row.method === 'POST')).toHaveLength(1);
-    await page.reload();
-    await openModules(page);
-    await openDecision(page);
-    await expect(dialog(page).getByLabel('Default service', { exact: true })).toHaveValue('second');
-    await expect(dialog(page).getByLabel('Decision model', { exact: true })).toHaveValue('spare-model');
-  });
-}
+test(`U06 Decision 面板保存所选服务和模型后真实请求切换上游`, async ({ page, context, panelDevice, decisionUpstreams }) => {
+  const {emp, module} = await panelDevice('decision', decisionOptions(decisionUpstreams));
+  await emp.login(page);
+  await openModules(page);
+  await expectModule(emp, module, { installed: true, enabled: true });
+  const { api_key: key } = await emp.json('/api/decisions/connection');
+  expect(key).toEqual(expect.any(String));
+  const call = async () => {
+    const response = await fetch(emp.baseURL + '/v1/decisions', { method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+      body: JSON.stringify({ state: 'U06 fixture', questions: {} }),
+    });
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(await response.json()).toMatchObject({ status: 'completed' });
+  };
+  await call();
+  expect(decisionUpstreams[0].requests.filter(row => row.method === 'POST')).toEqual([
+    expect.objectContaining({ path: '/v1/decisions', authorization: 'Bearer first-key', model: 'fixture-model' }),
+  ]);
+  expect(decisionUpstreams[1].requests.filter(row => row.method === 'POST')).toEqual([]);
+  await openDecision(page);
+  await dialog(page).getByLabel('Default service', { exact: true }).selectOption({ label: 'Second API' });
+  await expect(dialog(page).getByLabel('Decision model', { exact: true })).toBeEnabled();
+  await dialog(page).getByLabel('Decision model', { exact: true }).selectOption('spare-model');
+  await dialog(page).getByRole('button', {name:'Add service', exact:true}).click();
+  await back(page);
+  await expect(dialog(page).getByLabel('Default service', {exact:true})).toHaveValue('second');
+  await expect(dialog(page).getByLabel('Decision model', {exact:true})).toHaveValue('spare-model');
+  await dialog(page).locator('[data-decision-gateway]').click();
+  await expect(dialog(page).locator('#decision_local_key')).toHaveValue(key);
+  await back(page);
+  await expect(dialog(page).getByLabel('Decision model', {exact:true})).toHaveValue('spare-model');
+  await changeOtherSetting(context, emp);
+  await dialog(page).getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(dialog(page).getByRole('heading', { name: 'Modules', exact: true })).toBeVisible();
+  for (const config of [await emp.config(), await emp.storedConfig()]) {
+    expect(config.auto_review_fallback).toBe(false);
+    expect(config.decision_provider).toBe('second');
+    expect(config.providers.find(row => row.id === 'second').decision_api)
+      .toEqual({ protocol: 'openai', model: 'spare-model' });
+  }
+  await call();
+  expect(decisionUpstreams[1].requests.filter(row => row.method === 'POST')).toEqual([
+    expect.objectContaining({ path: '/v1/decisions', authorization: 'Bearer second-key', model: 'spare-model' }),
+  ]);
+  expect(decisionUpstreams[0].requests.filter(row => row.method === 'POST')).toHaveLength(1);
+  await page.reload();
+  await openModules(page);
+  await openDecision(page);
+  await expect(dialog(page).getByLabel('Default service', { exact: true })).toHaveValue('second');
+  await expect(dialog(page).getByLabel('Decision model', { exact: true })).toHaveValue('spare-model');
+});
 
 async function retireDecisionInOtherTab({ page, context, moduleEmpFactory, moduleRelease, decisionUpstreams }, action, beforeRetire = () => {}) {
   const emp = await moduleEmpFactory(decisionOptions(decisionUpstreams));
@@ -235,22 +193,20 @@ async function signInTeam(page, server, username) {
   await expect(dialog(page).getByRole('button', { name: 'Manage', exact: true })).toBeVisible();
 }
 
-for (const protocol of [2, 3]) {
-test(`U06 API${protocol} Team 加入、管理员审核入口与成员同步获批共享订阅`, async ({page, context, teamDevice, teamServer, responseGates}) => {
+test(`U06 Team 加入、管理员审核入口与成员同步获批共享订阅`, async ({page, context, teamDevice, teamServer, responseGates}) => {
   const claims = { exp: Math.floor(Date.now() / 1000) + 86400, 'https://api.openai.com/auth': {
     chatgpt_account_id: 'u06-subscription', chatgpt_plan_type: 'pro',
   } };
   const token = 'e30.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.fixture';
-  const {emp:admin, module} = await teamDevice(protocol, { catalog: teamServer.catalog, config: { codex_base_url: teamServer.url + '/v1' },
+  const {emp:admin, module} = await teamDevice({ catalog: teamServer.catalog, config: { codex_base_url: teamServer.url + '/v1' },
     nativeAuth: { tokens: { account_id: 'u06-subscription', access_token: token, id_token: token } } });
   const personalCatalog = teamServer.catalog.map(model => ({...model, slug:'u06-personal-model', display_name:'U06 personal model'}));
-  const {emp:member} = await teamDevice(protocol, {catalog:personalCatalog, config:{codex_base_url:teamServer.url + '/v1'}});
+  const {emp:member} = await teamDevice({catalog:personalCatalog, config:{codex_base_url:teamServer.url + '/v1'}});
   const memberPage = await context.newPage();
   try {
     for (const [emp, browserPage] of [[admin, page], [member, memberPage]]) {
       await emp.login(browserPage);
       await openModules(browserPage);
-      if (protocol === 2) await changeModule(browserPage, 'team', 'Team Workspace', 'install');
       await expectModule(emp, module, { installed: true, enabled: true });
       await moduleActions(browserPage, 'Team Workspace').getByRole('button', { name: 'Configure Team Workspace', exact: true }).click();
       await expect(dialog(browserPage).getByRole('heading', { name: 'Join Workspace', exact: true })).toBeVisible();
@@ -420,26 +376,6 @@ test(`U06 API${protocol} Team 加入、管理员审核入口与成员同步获�
     await memberPage.close();
   }
 });
-}
-
-for (const [id, name, control] of [
-  ['gateway', 'Device Gateway', 'Device connections'],
-  ['aggregate', 'Aggregate Routing', 'Add aggregate route'],
-]) {
-  test(`U06 ${name} opens through the API2 adapter`, async ({page, moduleEmpFactory, moduleRelease}) => {
-    const emp = await moduleEmpFactory();
-    await emp.login(page);
-    await openModules(page);
-    await changeModule(page, id, name, 'install');
-    await expectModule(emp, moduleRelease.modules.get(id), {installed:true, enabled:true});
-    await moduleActions(page, name).getByRole('button', {name:`Configure ${name}`, exact:true}).click();
-    const panel = dialog(page).locator('emp-module-panel');
-    await expect(panel.getByRole('button', {name:control, exact:true})).toBeVisible();
-    expect(await panel.evaluate(node => node.shadowRoot)).toBeNull();
-    await dialog(page).getByRole('button', {name:'Back to previous dialog', exact:true}).click();
-    await expect(dialog(page)).toHaveAccessibleName('Modules');
-  });
-}
 
 test('U06 a delayed enable response cannot restore the Aggregate gear or toolbar', async ({page, context, moduleEmpFactory, responseGates}) => {
   const emp = await moduleEmpFactory();
@@ -515,7 +451,7 @@ test('U06 a retired Team approval read cannot issue a notice or schedule another
       release, captured:new Promise(resolve => { captured = resolve; }), scheduled:0
     };
     window.setTimeout = (callback, delay, ...args) => {
-      if (delay === 10000 && callback.name === 'checkApprovals') window.approvalRead.scheduled++;
+      if (delay === 10000 && String(callback).includes('checkApprovals(')) window.approvalRead.scheduled++;
       return schedule(callback, delay, ...args);
     };
     Response.prototype.text = async function () {
@@ -596,19 +532,6 @@ async function releaseSyncAfterDisable(emp, page, context, gate) {
   }
 }
 
-test('U06 API2 Team finishes a committed sync after another tab disables the module', async ({page, context, teamDevice, teamServer, responseGates}) => {
-  const {emp} = await teamDevice(2, {catalog:teamServer.catalog});
-  await emp.login(page);
-  await openModules(page);
-  await changeModule(page, 'team', 'Team Workspace', 'install');
-  await teamGear(page).click();
-  await signInTeam(page, teamServer, 'manager');
-  const gate = await responseGates('/api/team/sync', 'POST');
-  await dialog(page).getByRole('button', {name:'Sync', exact:true}).click();
-  expect((await gate.arrived).response.status()).toBe(200);
-  await releaseSyncAfterDisable(emp, page, context, gate);
-});
-
 const approvalSelector = '[data-island-member-approve], [data-notification-action^="approve:"]';
 const approvalButtons = page => page.locator(approvalSelector);
 
@@ -620,105 +543,101 @@ function teamRequests(page, operation) {
   return requests;
 }
 
-for (const protocol of [2, 3]) {
-  test(`U06 API${protocol} Team hands off approvals and cancels foreground reads`, async ({page, teamDevice, teamServer, responseGates}) => {
-    const {emp} = await teamDevice(protocol, {catalog:teamServer.catalog});
-    await page.clock.install();
-    await page.emulateMedia({reducedMotion:'reduce'});
-    await emp.login(page);
-    await page.clock.pauseAt(new Date(Date.now() + 1000));
-    await openModules(page);
-    if (protocol === 2) await changeModule(page, 'team', 'Team Workspace', 'install');
-    await teamGear(page).click();
-    await teamServer.request('join', {name:'first-waiting', nickname:'First pending member',
-      code:teamServer.code, password:teamServer.password});
+test(`U06 Team hands off approvals and cancels foreground reads`, async ({page, teamDevice, teamServer, responseGates}) => {
+  const {emp} = await teamDevice({catalog:teamServer.catalog});
+  await page.clock.install();
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await emp.login(page);
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await openModules(page);
+  await teamGear(page).click();
+  await teamServer.request('join', {name:'first-waiting', nickname:'First pending member',
+    code:teamServer.code, password:teamServer.password});
 
-    const overview = teamRequests(page, 'overview');
-    const polls = teamRequests(page, 'list_members');
-    const overviewGate = await responseGates('/api/team/overview', 'POST');
-    await signInTeam(page, teamServer, 'manager');
-    expect((await overviewGate.arrived).response.status()).toBe(200);
-    const activePoll = await responseGates('/api/team/list_members', 'POST');
-    await page.clock.runFor(1500);
-    expect((await activePoll.arrived).response.status()).toBe(200);
-    expect(polls).toHaveLength(1);
-    await page.keyboard.press('Escape');
-    await expect(dialog(page)).toHaveAccessibleName('Modules');
-    for (const gate of [overviewGate, activePoll]) {
-      expect((await gate.cancelled).errorText).toMatch(/ABORTED|CANCELLED/i);
-      gate.release();
-    }
+  const overview = teamRequests(page, 'overview');
+  const polls = teamRequests(page, 'list_members');
+  const overviewGate = await responseGates('/api/team/overview', 'POST');
+  await signInTeam(page, teamServer, 'manager');
+  expect((await overviewGate.arrived).response.status()).toBe(200);
+  const activePoll = await responseGates('/api/team/list_members', 'POST');
+  await page.clock.runFor(1500);
+  expect((await activePoll.arrived).response.status()).toBe(200);
+  expect(polls).toHaveLength(1);
+  await page.keyboard.press('Escape');
+  await expect(dialog(page)).toHaveAccessibleName('Modules');
+  for (const gate of [overviewGate, activePoll]) {
+    expect((await gate.cancelled).errorText).toMatch(/ABORTED|CANCELLED/i);
+    gate.release();
+  }
 
-    await page.clock.runFor(1500);
-    await expect(approvalButtons(page)).toHaveCount(1);
-    await page.evaluate(selector => {
-      window.repeatedApproval = 0;
-      const observer = new MutationObserver(changes => {
-        for (const change of changes) for (const node of change.addedNodes) {
-          if (node instanceof Element && node.querySelector(selector)) window.repeatedApproval++;
-        }
-      });
-      observer.observe(document.getElementById('notification_stack'), {childList:true});
-    }, approvalSelector);
-    expect(polls).toHaveLength(2);
-    const stale = await responseGates('/api/team/list_members', 'POST');
-    await page.clock.runFor(10000);
-    expect((await stale.arrived).response.status()).toBe(200);
-    const accepted = page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/member_access');
-    await approvalButtons(page).click();
-    expect((await accepted).status()).toBe(200);
-    await expect(approvalButtons(page)).toHaveCount(0);
-    stale.release();
-    await stale.finished;
-    await page.evaluate(() => new Promise(resolve => {
-      const channel = new MessageChannel();
-      channel.port1.onmessage = resolve;
-      channel.port2.postMessage(null);
-    }));
-    const next = page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/list_members');
-    await page.clock.runFor(10000);
-    expect((await next).status()).toBe(200);
-    await expect(approvalButtons(page)).toHaveCount(0);
-    expect(await page.evaluate(() => window.repeatedApproval)).toBe(0);
-    expect(overview).toHaveLength(1);
+  await page.clock.runFor(1500);
+  await expect(approvalButtons(page)).toHaveCount(1);
+  await page.evaluate(selector => {
+    window.repeatedApproval = 0;
+    const observer = new MutationObserver(changes => {
+      for (const change of changes) for (const node of change.addedNodes) {
+        if (node instanceof Element && node.querySelector(selector)) window.repeatedApproval++;
+      }
+    });
+    observer.observe(document.getElementById('notification_stack'), {childList:true});
+  }, approvalSelector);
+  expect(polls).toHaveLength(2);
+  const stale = await responseGates('/api/team/list_members', 'POST');
+  await page.clock.runFor(10000);
+  expect((await stale.arrived).response.status()).toBe(200);
+  const accepted = page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/member_access');
+  await approvalButtons(page).click();
+  expect((await accepted).status()).toBe(200);
+  await expect(approvalButtons(page)).toHaveCount(0);
+  stale.release();
+  await stale.finished;
+  await page.evaluate(() => new Promise(resolve => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = resolve;
+    channel.port2.postMessage(null);
+  }));
+  const next = page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/list_members');
+  await page.clock.runFor(10000);
+  expect((await next).status()).toBe(200);
+  await expect(approvalButtons(page)).toHaveCount(0);
+  expect(await page.evaluate(() => window.repeatedApproval)).toBe(0);
+  expect(overview).toHaveLength(1);
 
-    await changeModule(page, 'team', 'Team Workspace', 'disable');
-    await expect(teamGear(page)).toBeDisabled();
-    const remaining = polls.length;
-    await page.clock.runFor(20000);
-    expect(polls).toHaveLength(remaining);
-    await expect(approvalButtons(page)).toHaveCount(0);
-  });
+  await changeModule(page, 'team', 'Team Workspace', 'disable');
+  await expect(teamGear(page)).toBeDisabled();
+  const remaining = polls.length;
+  await page.clock.runFor(20000);
+  expect(polls).toHaveLength(remaining);
+  await expect(approvalButtons(page)).toHaveCount(0);
+});
 
-  test(`U06 API${protocol} Team retires old actions while importing a new generation`, async ({page, teamDevice, teamServer, responseGates}) => {
-    const {emp} = await teamDevice(protocol, {catalog:teamServer.catalog});
-    await page.clock.install();
-    await page.emulateMedia({reducedMotion:'reduce'});
-    await emp.login(page);
-    await page.clock.pauseAt(new Date(Date.now() + 1000));
-    await openModules(page);
-    if (protocol === 2) await changeModule(page, 'team', 'Team Workspace', 'install');
-    await teamGear(page).click();
-    await teamServer.request('join', {name:'waiting', nickname:'Pending member',
-      code:teamServer.code, password:teamServer.password});
-    await signInTeam(page, teamServer, 'manager');
-    await page.keyboard.press('Escape');
-    await page.clock.runFor(1500);
-    await expect(approvalButtons(page)).toHaveCount(1);
-    await expect(page.getByRole('heading', {name:'EMPT', exact:true})).toBeVisible();
-    const status = await emp.json('/api/modules');
-    status.modules.find(row => row.id === 'team').ui.panel.generation++;
-    const script = await responseGates('/assets/module-team.js');
-    await page.route('**/api/modules', route => route.request().method() === 'GET'
-      ? route.fulfill({json:status}) : route.fallback());
-    await signalModulesChanged(page);
-    expect((await script.arrived).response.status()).toBe(200);
-    await expect(approvalButtons(page)).toHaveCount(0);
-    await expect(page.getByRole('heading', {name:'EMP', exact:true})).toBeVisible();
-    script.release();
-    await script.finished;
-  });
-}
+test(`U06 Team retires old actions while importing a new generation`, async ({page, teamDevice, teamServer, responseGates}) => {
+  const {emp} = await teamDevice({catalog:teamServer.catalog});
+  await page.clock.install();
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await emp.login(page);
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await openModules(page);
+  await teamGear(page).click();
+  await teamServer.request('join', {name:'waiting', nickname:'Pending member',
+    code:teamServer.code, password:teamServer.password});
+  await signInTeam(page, teamServer, 'manager');
+  await page.keyboard.press('Escape');
+  await page.clock.runFor(1500);
+  await expect(approvalButtons(page)).toHaveCount(1);
+  await expect(page.getByRole('heading', {name:'EMPT', exact:true})).toBeVisible();
+  const status = await emp.json('/api/modules');
+  status.modules.find(row => row.id === 'team').ui.panel.generation++;
+  const script = await responseGates('/assets/module-team.js');
+  await page.route('**/api/modules', route => route.request().method() === 'GET'
+    ? route.fulfill({json:status}) : route.fallback());
+  await signalModulesChanged(page);
+  expect((await script.arrived).response.status()).toBe(200);
+  await expect(approvalButtons(page)).toHaveCount(0);
+  await expect(page.getByRole('heading', {name:'EMP', exact:true})).toBeVisible();
+  script.release();
+  await script.finished;
+});
 
 test('U06 a successful module operation refreshes configuration after a newer status read wins', async ({page, moduleEmpFactory, upstream, responseGates}) => {
   const emp = await moduleEmpFactory({config:{
@@ -765,14 +684,13 @@ function browserTurn(page) {
 const teamResponse = (page, operation) => page.waitForResponse(response =>
   new URL(response.url()).pathname === '/api/team/' + operation);
 
-async function teamReviewDevice(page, teamDevice, teamServer, protocol) {
-  const {emp} = await teamDevice(protocol, {catalog:teamServer.catalog});
+async function teamReviewDevice(page, teamDevice, teamServer) {
+  const {emp} = await teamDevice({catalog:teamServer.catalog});
   await page.clock.install();
   await page.emulateMedia({reducedMotion:'reduce'});
   await emp.login(page);
   await page.clock.pauseAt(new Date(Date.now() + 1000));
   await openModules(page);
-  if (protocol === 2) await changeModule(page, 'team', 'Team Workspace', 'install');
   await teamGear(page).click();
   return emp;
 }
@@ -834,117 +752,107 @@ for (const loss of ['another tab signs out', 'identity refresh returns 401']) {
   });
 }
 
-for (const protocol of [2, 3]) {
-  test(`S11bfix 03 API${protocol} finishes approval after changing views`, async ({page, teamDevice, teamServer, responseGates}) => {
-    const emp = await teamReviewDevice(page, teamDevice, teamServer, protocol);
-    await signInTeam(page, teamServer, 'manager');
-    await addPendingMember(teamServer);
-    await page.clock.resume();
-    await expect(approvalButtons(page)).toHaveCount(1);
-    const before = await emp.json('/api/team/list_members', {});
-    const openMembers = () => dialog(page).getByRole('button', {name:'Manage', exact:true}).click();
-    const pending = dialog(page).getByRole('row').filter({hasText:'Review member'});
-    const approval = await responseGates('/api/team/member_access', 'POST');
-    if (protocol === 3) {
-      await openMembers();
-      await pending.getByRole('button', {name:'Approve', exact:true}).click();
-      expect((await approval.arrived).response.status()).toBe(200);
-      await dialog(page).getByRole('tab', {name:'Activity log'}).click();
-    } else {
-      await page.keyboard.press('Escape');
-      await approvalButtons(page).click();
-      expect((await approval.arrived).response.status()).toBe(200);
-      await teamGear(page).click();
-    }
-    const stale = await responseGates('/api/team/list_members', 'POST', page, before);
-    if (protocol === 3) await dialog(page).getByRole('tab', {name:'Manage members'}).click();
-    else await openMembers();
-    expect((await stale.arrived).response.status()).toBe(200);
-    approval.release();
-    await approval.finished;
-    await expect(approvalButtons(page)).toHaveCount(0);
-    stale.release();
-    await stale.finished;
-    await expect(dialog(page).getByRole('row').filter({hasText:'manager'})).toBeVisible();
-    await expect(pending.getByRole('button', {name:'Approve', exact:true})).toHaveCount(0);
-  });
+test(`S11bfix 03 finishes approval after changing views`, async ({page, teamDevice, teamServer, responseGates}) => {
+  const emp = await teamReviewDevice(page, teamDevice, teamServer);
+  await signInTeam(page, teamServer, 'manager');
+  await addPendingMember(teamServer);
+  await page.clock.resume();
+  await expect(approvalButtons(page)).toHaveCount(1);
+  const before = await emp.json('/api/team/list_members', {});
+  const openMembers = () => dialog(page).getByRole('button', {name:'Manage', exact:true}).click();
+  const pending = dialog(page).getByRole('row').filter({hasText:'Review member'});
+  const approval = await responseGates('/api/team/member_access', 'POST');
+  await openMembers();
+  await pending.getByRole('button', {name:'Approve', exact:true}).click();
+  expect((await approval.arrived).response.status()).toBe(200);
+  await dialog(page).getByRole('tab', {name:'Activity log'}).click();
+  const stale = await responseGates('/api/team/list_members', 'POST', page, before);
+  await dialog(page).getByRole('tab', {name:'Manage members'}).click();
+  expect((await stale.arrived).response.status()).toBe(200);
+  approval.release();
+  await approval.finished;
+  await expect(approvalButtons(page)).toHaveCount(0);
+  stale.release();
+  await stale.finished;
+  await expect(dialog(page).getByRole('row').filter({hasText:'manager'})).toBeVisible();
+  await expect(pending.getByRole('button', {name:'Approve', exact:true})).toHaveCount(0);
+});
 
-  test(`S11bfix 06 API${protocol} retries the first failed background identity read`, async ({page, teamDevice, teamServer}) => {
-    const emp = await teamReviewDevice(page, teamDevice, teamServer, protocol);
-    await signInTeam(page, teamServer, 'manager');
-    await addPendingMember(teamServer);
-    await page.goto('about:blank');
-    await page.addInitScript(() => {
-      const readText = Response.prototype.text;
-      const startup = new Promise(resolve => { window.releaseTeamIdentityFailure = resolve; });
-      window.teamIdentityFailureHandled = new Promise(resolve => {
-        Response.prototype.text = async function () {
-          const body = await readText.call(this);
-          if (this.status === 503 && new URL(this.url).pathname === '/api/team/status') {
-            Response.prototype.text = readText;
-            await startup;
-            const {port1, port2} = new MessageChannel();
-            port1.onmessage = () => {
-              port1.close();
-              port2.close();
-              resolve();
-            };
-            port2.postMessage(null);
-          }
-          return body;
-        };
-      });
+test(`S11bfix 06 retries the first failed background identity read`, async ({page, teamDevice, teamServer}) => {
+  const emp = await teamReviewDevice(page, teamDevice, teamServer);
+  await signInTeam(page, teamServer, 'manager');
+  await addPendingMember(teamServer);
+  await page.goto('about:blank');
+  await page.addInitScript(() => {
+    const readText = Response.prototype.text;
+    const startup = new Promise(resolve => { window.releaseTeamIdentityFailure = resolve; });
+    window.teamIdentityFailureHandled = new Promise(resolve => {
+      Response.prototype.text = async function () {
+        const body = await readText.call(this);
+        if (this.status === 503 && new URL(this.url).pathname === '/api/team/status') {
+          Response.prototype.text = readText;
+          await startup;
+          const {port1, port2} = new MessageChannel();
+          port1.onmessage = () => {
+            port1.close();
+            port2.close();
+            resolve();
+          };
+          port2.postMessage(null);
+        }
+        return body;
+      };
     });
-    await page.route('**/api/team/status', route => route.fulfill({
-      status:503, json:{error:{message:'Temporary identity read failure'}}
-    }), {times:1});
-    const first = teamResponse(page, 'status');
-    const updateCheck = page.waitForRequest(request => new URL(request.url()).pathname === '/api/modules'
-      && request.method() === 'POST' && request.postDataJSON()?.action === 'check_updates');
-    await page.goto(emp.baseURL);
-    expect((await first).status()).toBe(503);
-    await updateCheck;
-    await expect.poll(() => page.evaluate(() => managementEvents.connected())).toBe(true);
-    await page.evaluate(async () => {
-      await moduleSettings.refresh();
-      window.releaseTeamIdentityFailure();
-      await window.teamIdentityFailureHandled;
-    });
-    await expect(page.getByRole('heading', {name:'EMP', exact:true})).toBeVisible();
-    await expect(approvalButtons(page)).toHaveCount(0);
-    const retry = teamResponse(page, 'status');
-    await signalModulesChanged(page);
-    expect((await retry).status()).toBe(200);
-    await expect(page.getByRole('heading', {name:'EMPT', exact:true})).toBeVisible();
-    await page.clock.runFor(1500);
-    await expect(approvalButtons(page)).toHaveCount(1);
   });
+  await page.route('**/api/team/status', route => route.fulfill({
+    status:503, json:{error:{message:'Temporary identity read failure'}}
+  }), {times:1});
+  const first = teamResponse(page, 'status');
+  const updateCheck = page.waitForRequest(request => new URL(request.url()).pathname === '/api/modules'
+    && request.method() === 'POST' && request.postDataJSON()?.action === 'check_updates');
+  await page.goto(emp.baseURL);
+  expect((await first).status()).toBe(503);
+  await updateCheck;
+  await expect.poll(() => page.evaluate(() => managementEvents.connected())).toBe(true);
+  await page.evaluate(async () => {
+    await moduleSettings.refresh();
+    window.releaseTeamIdentityFailure();
+    await window.teamIdentityFailureHandled;
+  });
+  await expect(page.getByRole('heading', {name:'EMP', exact:true})).toBeVisible();
+  await expect(approvalButtons(page)).toHaveCount(0);
+  const retry = teamResponse(page, 'status');
+  await signalModulesChanged(page);
+  expect((await retry).status()).toBe(200);
+  await expect(page.getByRole('heading', {name:'EMPT', exact:true})).toBeVisible();
+  await page.clock.runFor(1500);
+  await expect(approvalButtons(page)).toHaveCount(1);
+});
 
-  test(`S11bfix 08 API${protocol} resumes waiting after closing and reopening Team`, async ({page, teamDevice, teamServer}) => {
-    const emp = await teamReviewDevice(page, teamDevice, teamServer, protocol);
-    await dialog(page).getByRole('button', {name:'Set workspace manually', exact:true}).click();
-    await dialog(page).getByLabel('Workspace address', {exact:true}).fill(teamServer.url);
-    await dialog(page).getByLabel('Seven-digit join code', {exact:true}).fill(teamServer.code);
-    await dialog(page).getByLabel('Nickname', {exact:true}).fill('Waiting member');
-    await dialog(page).getByLabel('Username', {exact:true}).fill('waiting-member');
-    await dialog(page).getByLabel('Choose a password', {exact:true}).fill(teamServer.password);
-    await dialog(page).getByRole('button', {name:'Request to join', exact:true}).click();
-    const waiting = dialog(page).getByRole('heading', {name:'Waiting for approval', exact:true});
-    await expect(waiting).toBeVisible();
-    const logins = teamRequests(page, 'login');
-    await page.keyboard.press('Escape');
-    await page.clock.runFor(10000);
-    expect(logins).toHaveLength(0);
-    await teamGear(page).click();
-    await expect(waiting).toBeVisible();
-    const {members} = await teamServer.request('members', undefined, teamServer.managerToken);
-    const {id} = members.find(member => member.name === 'waiting-member');
-    await teamServer.request('member-access', {id,role:'member',sync:true,publish:false,enabled:true}, teamServer.managerToken);
-    await page.clock.runFor(4000);
-    await expect(dialog(page).getByRole('button', {name:'Sync', exact:true})).toBeVisible();
-    expect((await emp.json('/api/team/status')).identity.member.id).toBe(id);
-  });
-}
+test(`S11bfix 08 resumes waiting after closing and reopening Team`, async ({page, teamDevice, teamServer}) => {
+  const emp = await teamReviewDevice(page, teamDevice, teamServer);
+  await dialog(page).getByRole('button', {name:'Set workspace manually', exact:true}).click();
+  await dialog(page).getByLabel('Workspace address', {exact:true}).fill(teamServer.url);
+  await dialog(page).getByLabel('Seven-digit join code', {exact:true}).fill(teamServer.code);
+  await dialog(page).getByLabel('Nickname', {exact:true}).fill('Waiting member');
+  await dialog(page).getByLabel('Username', {exact:true}).fill('waiting-member');
+  await dialog(page).getByLabel('Choose a password', {exact:true}).fill(teamServer.password);
+  await dialog(page).getByRole('button', {name:'Request to join', exact:true}).click();
+  const waiting = dialog(page).getByRole('heading', {name:'Waiting for approval', exact:true});
+  await expect(waiting).toBeVisible();
+  const logins = teamRequests(page, 'login');
+  await page.keyboard.press('Escape');
+  await page.clock.runFor(10000);
+  expect(logins).toHaveLength(0);
+  await teamGear(page).click();
+  await expect(waiting).toBeVisible();
+  const {members} = await teamServer.request('members', undefined, teamServer.managerToken);
+  const {id} = members.find(member => member.name === 'waiting-member');
+  await teamServer.request('member-access', {id,role:'member',sync:true,publish:false,enabled:true}, teamServer.managerToken);
+  await page.clock.runFor(4000);
+  await expect(dialog(page).getByRole('button', {name:'Sync', exact:true})).toBeVisible();
+  expect((await emp.json('/api/team/status')).identity.member.id).toBe(id);
+});
 
 test('S11bfix 07 API3 completes the weekly budget change after leaving members', async ({page, teamDevice, teamServer, responseGates}) => {
   const emp = await teamReviewDevice(page, teamDevice, teamServer, 3);
@@ -972,25 +880,6 @@ test('S11bfix 07 API3 completes the weekly budget change after leaving members',
   expect(second.status()).toBe(200);
   expect((await emp.json('/api/team/list_members', {})).budget_mode).toBe('weekly_usd');
   await expect(dialog(page).getByRole('tab', {name:'Activity log'})).toHaveAttribute('aria-selected','true');
-});
-
-test('S11bfix 09 API2 keeps an in-flight budget notice read across Team windows', async ({page, teamDevice, teamServer, responseGates}) => {
-  await teamReviewDevice(page, teamDevice, teamServer, 2);
-  await signInTeam(page, teamServer, 'manager');
-  await page.keyboard.press('Escape');
-  const notice = {id:'review-budget',at:1800000000,kind:'daily_usd',used:90e9,limit:100e9,reached:false};
-  const history = await responseGates('/api/team/notices', 'GET', page, [notice]);
-  await page.clock.runFor(60000);
-  expect((await history.arrived).response.status()).toBe(200);
-  await teamGear(page).click();
-  await expect(dialog(page).getByRole('button', {name:'Manage', exact:true})).toBeVisible();
-  await page.keyboard.press('Escape');
-  history.release();
-  const failure = await Promise.race([history.cancelled, history.finished.then(() => null)]);
-  expect(failure).toBeNull();
-  await page.keyboard.press('Escape');
-  await page.locator('#notification_mailbox').click();
-  await expect(page.locator('#notification_history')).toContainText('Approaching the daily team budget. $10.00 remaining.');
 });
 
 test('S11bfix 10 API3 model usage keeps model, token and spend values aligned in the tooltip', async ({page, teamDevice, teamServer}) => {
@@ -1206,74 +1095,29 @@ test('S11d 05 an approval receipt removes the matching controls from a reopened 
   expect(writes).toHaveLength(1);
 });
 
-test('S11d 06 API2 sign-out cancels budget history from the signed-out identity', async ({page, teamDevice, teamServer, responseGates}) => {
-  await teamReviewDevice(page, teamDevice, teamServer, 2);
+test(`S11d 07 retries a failed first identity read on the minute refresh`, async ({page, teamDevice, teamServer}) => {
+  const emp = await teamReviewDevice(page, teamDevice, teamServer);
   await signInTeam(page, teamServer, 'manager');
-  const notice = {id:'signed-out-budget',at:1800000000,kind:'daily_usd',used:90e9,limit:100e9,reached:false};
-  const history = await responseGates('/api/team/notices', 'GET', page, [notice]);
-  await page.clock.runFor(60000);
-  expect((await history.arrived).response.status()).toBe(200);
-  await dialog(page).getByRole('button', {name:'Sign out', exact:true}).click();
-  const logout = teamResponse(page, 'logout');
-  await dialog(page).getByRole('button', {name:'Sign out', exact:true}).click();
-  expect((await logout).status()).toBe(200);
-  await expect(dialog(page).getByRole('button', {name:'Sign in', exact:true})).toBeVisible();
-  history.release();
-  const cancelled = await Promise.race([history.cancelled, history.finished.then(() => null)]);
-  await page.keyboard.press('Escape');
-  await dialog(page).getByRole('button', {name:'Close', exact:true}).click();
-  await page.locator('#notification_mailbox').click();
-  await expect(page.locator('#notification_history')).not.toContainText('Approaching the daily team budget. $10.00 remaining.');
-  expect(cancelled).toMatchObject({errorText:'net::ERR_ABORTED'});
-});
-
-for (const protocol of [2, 3]) {
-  test(`S11d 07 API${protocol} retries a failed first identity read on the minute refresh`, async ({page, teamDevice, teamServer}) => {
-    const emp = await teamReviewDevice(page, teamDevice, teamServer, protocol);
-    await signInTeam(page, teamServer, 'manager');
-    await addPendingMember(teamServer);
-    await page.goto('about:blank');
-    await page.route('**/api/team/status', route => route.fulfill({
-      status:503, json:{error:{message:'Temporary identity read failure'}}
-    }), {times:1});
-    const first = teamResponse(page, 'status');
-    await page.goto(emp.baseURL);
-    const rejected = await first;
-    expect(rejected.status()).toBe(503);
-    await rejected.finished();
-    await browserTurn(page);
-    await expect(approvalButtons(page)).toHaveCount(0);
-    const recovered = teamResponse(page, 'status');
-    const budget = teamResponse(page, 'notices');
-    await page.clock.runFor(60000);
-    expect((await recovered).status()).toBe(200);
-    expect((await budget).status()).toBe(200);
-    await expect(page.getByRole('heading', {name:'EMPT', exact:true})).toBeVisible();
-    await page.clock.runFor(1500);
-    await expect(approvalButtons(page)).toHaveCount(1);
-  });
-}
-
-test('S11cdfix API2 keeps the logout configuration when sync refresh arrives later', async ({page, teamDevice, teamServer, responseGates}) => {
-  const emp = await teamReviewDevice(page, teamDevice, teamServer, 2);
-  await signInTeam(page, teamServer, 'manager');
-  const config = await emp.config();
-  const older = await responseGates('/api/config', 'GET', page,
-    {...config, revision:config.revision+1, accounts:[...config.accounts,{id:'stale-sync',name:'Stale sync',prefix:'stale-sync',enabled:true}]});
-  await page.route('**/api/team/sync', route => route.fulfill({json:{synced:1}}), {times:1});
-  await dialog(page).getByRole('button', {name:'Sync', exact:true}).click();
-  expect((await older.arrived).response.status()).toBe(200);
-  const newer = await responseGates('/api/config', 'GET', page, {...config,revision:config.revision+2,emp_version:'after-logout'});
-  await dialog(page).getByRole('button', {name:'Sign out', exact:true}).click();
-  await dialog(page).getByRole('button', {name:'Sign out', exact:true}).click();
-  expect((await newer.arrived).response.status()).toBe(200);
-  newer.release();
-  await expect(page.locator('#emp_version')).toHaveText('vafter-logout');
-  older.release();
-  await older.finished;
+  await addPendingMember(teamServer);
+  await page.goto('about:blank');
+  await page.route('**/api/team/status', route => route.fulfill({
+    status:503, json:{error:{message:'Temporary identity read failure'}}
+  }), {times:1});
+  const first = teamResponse(page, 'status');
+  await page.goto(emp.baseURL);
+  const rejected = await first;
+  expect(rejected.status()).toBe(503);
+  await rejected.finished();
   await browserTurn(page);
-  await expect(page.locator('#emp_version')).toHaveText('vafter-logout');
-  expect(await page.evaluate(() => state.accounts.map(account => account.id))).not.toContain('stale-sync');
+  await expect(approvalButtons(page)).toHaveCount(0);
+  const recovered = teamResponse(page, 'status');
+  const budget = teamResponse(page, 'notices');
+  await page.clock.runFor(60000);
+  expect((await recovered).status()).toBe(200);
+  expect((await budget).status()).toBe(200);
+  await expect(page.getByRole('heading', {name:'EMPT', exact:true})).toBeVisible();
+  await page.clock.runFor(1500);
+  await expect(approvalButtons(page)).toHaveCount(1);
 });
 
 test('S11e a late-started GET cannot hide a committed POST', async ({page, emp}) => {
@@ -1428,7 +1272,7 @@ test('S11efix a retried device receipt reaches the parent even when configuratio
 });
 
 test('SYNC16d1 API3 Team toolbar uses the background sign-in status without another read', async ({page, teamDevice, responseGates}) => {
-  const {emp} = await teamDevice(3);
+  const {emp} = await teamDevice();
   await page.clock.install();
   const identity = await responseGates('/api/team/status', 'GET', page, {joined:false, sign_in_required:true});
   const requests = teamRequests(page, 'status');
@@ -1515,36 +1359,6 @@ test('S11efix API3 Team initializes the open panel after its shared identity rea
   await page.clock.runFor(60000);
   await expect(dialog(page).getByRole('button', {name:'Manage', exact:true})).toBeVisible();
   await expect(dialog(page).locator('#modal_status')).toBeEmpty();
-});
-
-test('S11cdfix API2 cancels old budget reads when a closed window’s sync loses authentication', async ({page, teamDevice, teamServer,responseGates}) => {
-  await teamReviewDevice(page, teamDevice, teamServer, 2);
-  await signInTeam(page, teamServer, 'manager');
-  const history = await responseGates('/api/team/notices', 'GET', page,
-    [{id:'revoked-budget',at:1800000000,kind:'daily_usd',used:90e9,limit:100e9,reached:false}]);
-  await page.clock.runFor(60000);
-  expect((await history.arrived).response.status()).toBe(200);
-  let release, reached;
-  const pending = new Promise(resolve => { release = resolve; });
-  const syncing = new Promise(resolve => { reached = resolve; });
-  await page.route('**/api/team/sync', async route => {
-    reached();
-    await pending;
-    await route.fulfill({status:401, json:{error:{code:'workspace_authentication_required',message:'Team sign-in required'}}});
-  }, {times:1});
-  await dialog(page).getByRole('button', {name:'Sync', exact:true}).click();
-  await syncing;
-  await page.keyboard.press('Escape');
-  const response = teamResponse(page, 'sync');
-  release();
-  expect((await response).status()).toBe(401);
-  await browserTurn(page);
-  history.release();
-  expect(await Promise.race([history.cancelled, history.finished.then(() => null)]))
-    .toMatchObject({errorText:'net::ERR_ABORTED'});
-  await page.keyboard.press('Escape');
-  await page.locator('#notification_mailbox').click();
-  await expect(page.locator('#notification_history')).not.toContainText('Approaching the daily team budget.');
 });
 
 for (const confirmed of [true, false]) {
@@ -1665,28 +1479,6 @@ test('S11c2 routing reports the rejected write and the subsequent refresh failur
   expect((await emp.storedConfig()).auto_review_fallback).toBe(false);
 });
 
-test('S11c2 API2 Aggregate keeps a delete bound to its group after a conflict', async ({page, context, panelDevice, decisionUpstreams}) => {
-  const options = aggregateOptions(decisionUpstreams);
-  options.config.model_groups = ['A','B','C'].map(name => ({
-    id:'auto/' + name, name, policy:'priority', sources:['first/fixture-model','second/fixture-model']
-  }));
-  const {emp} = await panelDevice('aggregate', 2, options);
-  await emp.login(page);
-  const other = await secondTab(context, emp);
-  await openSettingsPanel(page, 'Aggregate Routing');
-  await openSettingsPanel(other, 'Aggregate Routing');
-  const remove = (tab, name) => dialog(tab).getByRole('button', {name:new RegExp('^Remove .*' + name + '$')});
-  await expect(remove(other, 'B')).toBeVisible();
-  await remove(page, 'A').click();
-  await expect(remove(page, 'A')).toHaveCount(0);
-  await remove(other, 'B').click();
-  await expect(dialog(other).locator('#modal_status')).toContainText('Configuration changed elsewhere');
-  await expect(remove(other, 'A')).toHaveCount(0);
-  await remove(other, 'B').click();
-  await expect(remove(other, 'B')).toHaveCount(0);
-  expect((await emp.storedConfig()).model_groups.map(group => group.id)).toEqual(['auto/C']);
-});
-
 test('S11c2 a late same-revision snapshot cannot restore the previous Native sign-in', async ({page, emp, responseGates}) => {
   await emp.login(page);
   await page.route('**/api/accounts', route => route.abort());
@@ -1707,136 +1499,128 @@ test('S11c2 a late same-revision snapshot cannot restore the previous Native sig
   await expect(dialog(page)).toContainText('Codex currently uses an API key.');
 });
 
-for (const protocol of [2, 3]) {
-  test(`U06 API${protocol} Gateway creates, rotates and revokes working device keys`, async ({page, context, panelDevice, decisionUpstreams}) => {
-    const legacyKey = 'legacy-fixture-gateway-key';
-    const {emp} = await panelDevice('gateway', protocol, {...aggregateOptions(decisionUpstreams), async prepareModules(directory) {
-      await writeFile(join(directory, '../gateway-clients.json'), JSON.stringify([{
-        id:'legacy', name:'Legacy device', created_at:1, digest:createHash('sha256').update(legacyKey).digest('hex')
-      }]), {mode:0o600});
-    }});
-    const call = key => fetch(emp.baseURL + '/v1/responses', {
-      method:'POST',
-      headers:{Authorization:'Bearer ' + key, 'Content-Type':'application/json'},
-      body:JSON.stringify({model:'first/fixture-model', input:'U06 device request', stream:false})
-    });
-    await emp.login(page);
-    await openSettingsPanel(page, 'Device Gateway');
-    await dialog(page).getByRole('button', {name:'Device connections', exact:true}).click();
-    await changeOtherSetting(context, emp);
-    await dialog(page).getByRole('button', {name:'Add device key', exact:true}).click();
-    await dialog(page).locator('#gateway_client_name').fill('U06 desktop');
-    await dialog(page).getByRole('button', {name:'Create key', exact:true}).click();
-    await expect(dialog(page).locator('#gateway_created_key')).not.toBeEmpty();
-    const key = await dialog(page).locator('#gateway_created_key').inputValue();
-    expect((await call(key)).status).toBe(200);
-    await back(page);
-    const row = name => dialog(page).locator('.setting-row').filter({hasText:name});
-    expect((await call(legacyKey)).status).toBe(200);
-    await row('Legacy device').getByRole('button', {name:'View key', exact:true}).click();
-    await dialog(page).getByRole('button', {name:'Regenerate key', exact:true}).click();
-    await expect(dialog(page).locator('#gateway_created_key')).not.toBeEmpty();
-    const rotated = await dialog(page).locator('#gateway_created_key').inputValue();
-    const countCalls = () => decisionUpstreams[0].requests.filter(request => request.method === 'POST').length;
-    const beforeRotationCheck = countCalls();
-    expect((await call(legacyKey)).status).toBe(401);
-    expect(countCalls()).toBe(beforeRotationCheck);
-    expect((await call(rotated)).status).toBe(200);
-    await back(page);
-    await row('U06 desktop').getByRole('button', {name:'Revoke device key', exact:true}).click();
-    const revoked = page.waitForResponse(response => new URL(response.url()).pathname === '/api/gateway/clients'
-      && response.request().method() === 'DELETE');
-    await dialog(page).getByRole('button', {name:'Remove', exact:true}).click();
-    expect((await revoked).status()).toBe(200);
-    const beforeRevocationCheck = countCalls();
-    expect((await call(key)).status).toBe(401);
-    expect(countCalls()).toBe(beforeRevocationCheck);
-    expect((await call(rotated)).status).toBe(200);
-    await expect(dialog(page)).toHaveAccessibleName('Device connections');
-    await expect(row('U06 desktop')).toHaveCount(0);
-    expect((await emp.storedConfig()).auto_review_fallback).toBe(false);
+test(`U06 Gateway creates, rotates and revokes working device keys`, async ({page, context, panelDevice, decisionUpstreams}) => {
+  const legacyKey = 'legacy-fixture-gateway-key';
+  const {emp} = await panelDevice('gateway', {...aggregateOptions(decisionUpstreams), async prepareModules(directory) {
+    await writeFile(join(directory, '../gateway-clients.json'), JSON.stringify([{
+      id:'legacy', name:'Legacy device', created_at:1, digest:createHash('sha256').update(legacyKey).digest('hex')
+    }]), {mode:0o600});
+  }});
+  const call = key => fetch(emp.baseURL + '/v1/responses', {
+    method:'POST',
+    headers:{Authorization:'Bearer ' + key, 'Content-Type':'application/json'},
+    body:JSON.stringify({model:'first/fixture-model', input:'U06 device request', stream:false})
   });
+  await emp.login(page);
+  await openSettingsPanel(page, 'Device Gateway');
+  await dialog(page).getByRole('button', {name:'Device connections', exact:true}).click();
+  await changeOtherSetting(context, emp);
+  await dialog(page).getByRole('button', {name:'Add device key', exact:true}).click();
+  await dialog(page).locator('#gateway_client_name').fill('U06 desktop');
+  await dialog(page).getByRole('button', {name:'Create key', exact:true}).click();
+  await expect(dialog(page).locator('#gateway_created_key')).not.toBeEmpty();
+  const key = await dialog(page).locator('#gateway_created_key').inputValue();
+  expect((await call(key)).status).toBe(200);
+  await back(page);
+  const row = name => dialog(page).locator('.setting-row').filter({hasText:name});
+  expect((await call(legacyKey)).status).toBe(200);
+  await row('Legacy device').getByRole('button', {name:'View key', exact:true}).click();
+  await dialog(page).getByRole('button', {name:'Regenerate key', exact:true}).click();
+  await expect(dialog(page).locator('#gateway_created_key')).not.toBeEmpty();
+  const rotated = await dialog(page).locator('#gateway_created_key').inputValue();
+  const countCalls = () => decisionUpstreams[0].requests.filter(request => request.method === 'POST').length;
+  const beforeRotationCheck = countCalls();
+  expect((await call(legacyKey)).status).toBe(401);
+  expect(countCalls()).toBe(beforeRotationCheck);
+  expect((await call(rotated)).status).toBe(200);
+  await back(page);
+  await row('U06 desktop').getByRole('button', {name:'Revoke device key', exact:true}).click();
+  const revoked = page.waitForResponse(response => new URL(response.url()).pathname === '/api/gateway/clients'
+    && response.request().method() === 'DELETE');
+  await dialog(page).getByRole('button', {name:'Remove', exact:true}).click();
+  expect((await revoked).status()).toBe(200);
+  const beforeRevocationCheck = countCalls();
+  expect((await call(key)).status).toBe(401);
+  expect(countCalls()).toBe(beforeRevocationCheck);
+  expect((await call(rotated)).status).toBe(200);
+  await expect(dialog(page)).toHaveAccessibleName('Device connections');
+  await expect(row('U06 desktop')).toHaveCount(0);
+  expect((await emp.storedConfig()).auto_review_fallback).toBe(false);
+});
 
-  test(`U06 API${protocol} Aggregate creates, edits and deletes a group using its source order`, async ({page, context, panelDevice, decisionUpstreams}) => {
-    const {emp} = await panelDevice('aggregate', protocol, aggregateOptions(decisionUpstreams));
+test(`U06 Aggregate creates, edits and deletes a group using its source order`, async ({page, context, panelDevice, decisionUpstreams}) => {
+  const {emp} = await panelDevice('aggregate', aggregateOptions(decisionUpstreams));
+  await emp.login(page);
+  await openSettingsPanel(page, 'Aggregate Routing');
+  const add = dialog(page).locator('[data-aggregate-add]');
+  const edit = dialog(page).locator('[data-aggregate-edit]');
+  const sources = dialog(page).locator('[data-aggregate-source]');
+  const order = () => sources.evaluateAll(rows => rows.map(row => row.dataset.aggregateSource));
+  await add.click();
+  await expect(sources).toHaveCount(2);
+  const original = await order();
+  await sources.first().locator('[data-source-down]').click();
+  const reversed = [...original].reverse();
+  await savePanel(page);
+  await expect(edit).toHaveCount(1);
+  expect((await emp.storedConfig()).model_groups[0].sources).toEqual(reversed);
+  await edit.click();
+  expect(await order()).toEqual(reversed);
+  await changeOtherSetting(context, emp);
+  await dialog(page).locator('#aggregate_prefix').fill('u06');
+  await savePanel(page);
+  await expect(edit).toHaveCount(1);
+  expect(await emp.storedConfig()).toMatchObject({auto_review_fallback:false, model_groups:[{name_prefix:'u06', sources:reversed}]});
+  await dialog(page).locator('[data-aggregate-remove]').click();
+  await expect(edit).toHaveCount(0);
+  expect((await emp.storedConfig()).model_groups).toEqual([]);
+});
+
+for (const [id, title, path, method] of [
+  ['gateway', 'Device Gateway', '/api/gateway', 'GET'],
+  ['decision', 'Decision API', '/api/decisions/models', 'POST'],
+  ['aggregate', 'Aggregate Routing', '/api/config', 'GET'],
+]) {
+  test(`U06 ${title} close and replacement cancel the old panel read`, async ({page, panelDevice, decisionUpstreams, responseGates}) => {
+    const {emp} = await panelDevice(id, aggregateOptions(decisionUpstreams));
     await emp.login(page);
-    await openSettingsPanel(page, 'Aggregate Routing');
-    const add = dialog(page).locator('[data-aggregate-add]');
-    const edit = dialog(page).locator('[data-aggregate-edit]');
-    const sources = dialog(page).locator('[data-aggregate-source]');
-    const order = () => sources.evaluateAll(rows => rows.map(row => row.dataset.aggregateSource));
-    await add.click();
-    await expect(sources).toHaveCount(2);
-    const original = await order();
-    await sources.first().locator('[data-source-down]').click();
-    const reversed = [...original].reverse();
-    await savePanel(page);
-    await expect(edit).toHaveCount(1);
-    expect((await emp.storedConfig()).model_groups[0].sources).toEqual(reversed);
-    await edit.click();
-    expect(await order()).toEqual(reversed);
-    await changeOtherSetting(context, emp);
-    await dialog(page).locator('#aggregate_prefix').fill('u06');
-    await savePanel(page);
-    if (protocol === 2) {
-      await expect(dialog(page).locator('#modal_status')).toContainText('Configuration changed elsewhere');
-      expect(await order()).toEqual(reversed);
-      await dialog(page).locator('#aggregate_prefix').fill('u06');
-      await savePanel(page);
-    }
-    await expect(edit).toHaveCount(1);
-    expect(await emp.storedConfig()).toMatchObject({auto_review_fallback:false, model_groups:[{name_prefix:'u06', sources:reversed}]});
-    await dialog(page).locator('[data-aggregate-remove]').click();
-    await expect(edit).toHaveCount(0);
-    expect((await emp.storedConfig()).model_groups).toEqual([]);
-  });
+    await openModules(page);
+    const held = await responseGates(path, method);
+    const configure = () => dialog(page).getByRole('button', {name:'Configure ' + title, exact:true}).click();
+    await configure();
+    await held.arrived;
+    await back(page);
+    expect((await held.cancelled).errorText).toMatch(/ABORTED|CANCELLED/i);
+    held.release();
+    await expect(dialog(page)).toHaveAccessibleName('Modules');
+    await configure();
+    const control = dialog(page).locator({
+      gateway:'#gateway_key', decision:'#decision_provider', aggregate:'[data-aggregate-add]'
+    }[id]);
+    await expect(control).toBeVisible();
+    await back(page);
 
-  for (const [id, title, path, method] of [
-    ['gateway', 'Device Gateway', '/api/gateway', 'GET'],
-    ['decision', 'Decision API', '/api/decisions/models', 'POST'],
-    ['aggregate', 'Aggregate Routing', '/api/config', 'GET'],
-  ]) {
-    test(`U06 API${protocol} ${title} close and replacement cancel the old panel read`, async ({page, panelDevice, decisionUpstreams, responseGates}) => {
-      const {emp} = await panelDevice(id, protocol, aggregateOptions(decisionUpstreams));
-      await emp.login(page);
-      await openModules(page);
-      const held = await responseGates(path, method);
-      const configure = () => dialog(page).getByRole('button', {name:'Configure ' + title, exact:true}).click();
-      await configure();
-      await held.arrived;
-      await back(page);
-      expect((await held.cancelled).errorText).toMatch(/ABORTED|CANCELLED/i);
-      held.release();
-      await expect(dialog(page)).toHaveAccessibleName('Modules');
-      await configure();
-      const control = dialog(page).locator({
-        gateway:'#gateway_key', decision:'#decision_provider', aggregate:'[data-aggregate-add]'
-      }[id]);
-      await expect(control).toBeVisible();
-      await back(page);
-
-      const replaced = await responseGates(path, method);
-      await configure();
-      await replaced.arrived;
-      const owner = await dialog(page).locator('emp-module-panel').elementHandle();
-      await page.route(url => url.pathname === '/api/modules', async route => {
-        if (route.request().method() !== 'GET') return route.fallback();
-        const response = await route.fetch();
-        const status = await response.json();
-        status.modules.find(row => row.id === id).ui.panel.generation++;
-        await route.fulfill({response, json:status});
-      });
-      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-      expect((await replaced.cancelled).errorText).toMatch(/ABORTED|CANCELLED/i);
-      replaced.release();
-      expect(await owner.evaluate(node => node.isConnected)).toBe(false);
-      await expect(control).toBeVisible();
+    const replaced = await responseGates(path, method);
+    await configure();
+    await replaced.arrived;
+    const owner = await dialog(page).locator('emp-module-panel').elementHandle();
+    await page.route(url => url.pathname === '/api/modules', async route => {
+      if (route.request().method() !== 'GET') return route.fallback();
+      const response = await route.fetch();
+      const status = await response.json();
+      status.modules.find(row => row.id === id).ui.panel.generation++;
+      await route.fulfill({response, json:status});
     });
-  }
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    expect((await replaced.cancelled).errorText).toMatch(/ABORTED|CANCELLED/i);
+    replaced.release();
+    expect(await owner.evaluate(node => node.isConnected)).toBe(false);
+    await expect(control).toBeVisible();
+  });
 }
 
 test('S11c2 a late complete snapshot preserves both confirmed Decision services', async ({page, panelDevice, decisionUpstreams, responseGates}) => {
-  const {emp} = await panelDevice('decision', 3, decisionOptions(decisionUpstreams));
+  const {emp} = await panelDevice('decision', decisionOptions(decisionUpstreams));
   await emp.login(page);
   await page.route('**/api/accounts', route => route.abort());
   const stale = await responseGates('/api/config');
@@ -1859,63 +1643,6 @@ test('S11c2 a late complete snapshot preserves both confirmed Decision services'
   const corrected = await page.evaluate(() => window.staleDecisionRefresh);
   expect(preferences(corrected)).toEqual(['spare-model','spare-model']);
   expect(corrected.decision_provider).toBe('second');
-});
-
-test('S11c2fix a late API2 Aggregate edit conflict cannot retarget the returned list', async ({page, context, panelDevice, decisionUpstreams, responseGates}) => {
-  const options = aggregateOptions(decisionUpstreams);
-  options.config.model_groups = ['A','B','C'].map(name => ({
-    id:'auto/' + name, name, policy:'priority', sources:['first/fixture-model','second/fixture-model']
-  }));
-  const {emp} = await panelDevice('aggregate', 2, options);
-  await emp.login(page);
-  const other = await secondTab(context, emp);
-  for (const tab of [page, other]) await openSettingsPanel(tab, 'Aggregate Routing');
-  const remove = (tab, name) => dialog(tab).getByRole('button', {name:new RegExp('^Remove .*' + name + '$')});
-  const row = remove(other, 'B').locator('../..');
-  await row.locator('[data-aggregate-edit]').click();
-  await dialog(other).locator('#aggregate_prefix').fill('stale edit');
-  await remove(page, 'A').click();
-  await expect(remove(page, 'A')).toHaveCount(0);
-  const post = await responseGates('/api/config', 'POST', other);
-  await savePanel(other);
-  expect((await post.arrived).response.status()).toBe(409);
-  await back(other);
-  await expect(remove(other, 'B')).toBeVisible();
-  const refresh = await responseGates('/api/config', 'GET', other);
-  post.release();
-  expect((await refresh.arrived).response.status()).toBe(200);
-  refresh.release();
-  await refresh.finished;
-  await browserTurn(other);
-  await expect(remove(other, 'A')).toHaveCount(0);
-  const deleting = other.waitForResponse(response => new URL(response.url()).pathname === '/api/config'
-    && response.request().method() === 'POST');
-  await remove(other, 'B').click();
-  expect((await deleting).status()).toBe(200);
-  expect((await emp.storedConfig()).model_groups.map(group => group.id)).toEqual(['auto/C']);
-  await expect(remove(other, 'B')).toHaveCount(0);
-});
-
-test('S11c2fix API2 Decision retries a model edit with the confirmed protocol', async ({page, context, panelDevice, decisionUpstreams}) => {
-  const {emp} = await panelDevice('decision', 2, decisionOptions(decisionUpstreams));
-  await emp.login(page);
-  const other = await secondTab(context, emp);
-  for (const tab of [page, other]) await openSettingsPanel(tab, 'Decision API');
-  const protocol = tab => dialog(tab).locator('#decision_api');
-  const model = tab => dialog(tab).locator('#decision_model');
-  await expect(model(other)).toBeEnabled();
-  await protocol(page).selectOption('openrouter');
-  await model(page).selectOption('fixture-model');
-  await savePanel(page);
-  await expect(dialog(page)).toHaveAccessibleName('Modules');
-  await model(other).selectOption('spare-model');
-  await savePanel(other);
-  await expect(dialog(other).locator('#modal_status')).toContainText('Configuration changed elsewhere');
-  await expect(protocol(other)).toHaveValue('openrouter');
-  await expect(model(other)).toHaveValue('spare-model');
-  await savePanel(other);
-  await expect(dialog(other)).toHaveAccessibleName('Modules');
-  expect((await emp.storedConfig()).providers[0].decision_api).toEqual({protocol:'openrouter', model:'spare-model'});
 });
 
 test('S11c2fix the image credit retry keeps the confirmed budget', async ({page, context, empFactory}) => {
@@ -1956,7 +1683,7 @@ test('S11c2fix the image credit retry keeps the confirmed budget', async ({page,
 test('S11c2fix an untouched API3 Decision form follows the refreshed default', async ({page, context, panelDevice, decisionUpstreams, responseGates}) => {
   const options = decisionOptions(decisionUpstreams);
   options.config.providers[1].decision_api.model = 'spare-model';
-  const {emp} = await panelDevice('decision', 3, options);
+  const {emp} = await panelDevice('decision', options);
   await emp.login(page);
   const other = await secondTab(context, emp);
   await openSettingsPanel(other, 'Decision API');
@@ -2076,7 +1803,7 @@ test('S11c2fix2 a model editor conflict keeps the service locked to the managed 
 });
 
 test('S11c2fix2 API3 Decision clears the model when the user switches protocol', async ({page, panelDevice, decisionUpstreams}) => {
-  const {emp} = await panelDevice('decision', 3, decisionOptions(decisionUpstreams));
+  const {emp} = await panelDevice('decision', decisionOptions(decisionUpstreams));
   await emp.login(page);
   await openModules(page);
   await openDecision(page);
