@@ -10,8 +10,9 @@ fn main() -> std::process::ExitCode {
             concat!(
                 "(()=>{const style=document.getElementById('emp_team_style')||document.head.appendChild(Object.assign(document.createElement('style'),{id:'emp_team_style'}));style.textContent=String.raw`",
                 include_str!("../web/team.css"),
+                include_str!("../../../modules/team/usage.css"),
                 "`;})();\n",
-                include_str!("../web/team-profile.js"),
+                include_str!("../../../modules/team/usage.js"),
                 "\n",
                 include_str!("../web/team-workspace.js")
             ),

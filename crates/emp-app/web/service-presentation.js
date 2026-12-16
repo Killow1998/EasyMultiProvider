@@ -3,14 +3,17 @@ function shadowHelp(message, label = '?', tone = 'info') {
 }
 function shadowCompactNumber(value, usd = false) {
   const n = Number(value), absolute = Math.abs(n);
-  const unit = absolute >= 1e9 ? [1e9,'b'] : absolute >= 1e6 ? [1e6,'m'] : absolute >= 1e3 ? [1e3,'k'] : [1,''];
+  const unit = absolute >= 1e12 ? [1e12,'t'] : absolute >= 1e9 ? [1e9,'b'] : absolute >= 1e6 ? [1e6,'m'] : absolute >= 1e3 ? [1e3,'k'] : [1,''];
   return (usd ? 'US$' : '') + (n/unit[0]).toLocaleString('en-US',{maximumFractionDigits:usd && absolute<1 ? 9 : 2}) + unit[1];
 }
 function compactUsage(value, usd = false, hint = '') {
   if (value === null || value === undefined) return {text:'—',title:'',html:'—'};
-  const text = shadowCompactNumber(value,usd);
+  const short = shadowCompactNumber(value,usd);
   const title = (usd ? 'US$' : '') + value.toLocaleString('en-US',{maximumFractionDigits:9});
-  return {text,title,html:`<span title="${esc(hint ? title+'\n'+hint : title)}">${text}</span>`};
+  const showExact = !usd && value >= 1000;
+  const text = showExact ? `${short} (${title})` : short;
+  const exact = showExact ? ` <span class="usage-exact">(${esc(title)})</span>` : '';
+  return {text,title,html:`<span title="${esc(hint ? title+'\n'+hint : title)}">${short}${exact}</span>`};
 }
 function renderAccountInfo(account) {
   const name = account.native ? 'Native' : account.name || account.id;

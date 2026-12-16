@@ -107,6 +107,31 @@ fn revision(value: impl Serialize) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn service_revision(config: &Value) -> String {
+    let accounts = config["accounts"].as_array().expect("normalized accounts");
+    let providers = config["providers"]
+        .as_array()
+        .expect("normalized providers");
+    let accounts: Vec<_> = accounts
+        .iter()
+        .map(|row| {
+            [
+                &row["id"],
+                &row["name"],
+                &row["prefix"],
+                &row["auth_file"],
+                &row["credential_source"],
+                &row["workspace_shared"],
+            ]
+        })
+        .collect();
+    let providers: Vec<_> = providers
+        .iter()
+        .map(|row| [&row["id"], &row["name"], &row["api_key_file"]])
+        .collect();
+    revision((&config["account_store_path"], accounts, providers))
+}
+
 impl Profile {
     pub(in crate::modules) fn revision(&self) -> Option<String> {
         self.store.lock().ok()?.as_ref().map(Store::revision)
@@ -128,7 +153,7 @@ impl Profile {
             revision: store.revision(),
             supports_expire: true,
             english: config["language"] == "en",
-            config_revision: revision(&*config),
+            config_revision: service_revision(&config),
             profile: serde_json::to_value(&store).expect("serializable Team profile"),
             scope_ref: scope_ref(store.scope()),
             device: if store.device.is_empty() {
@@ -297,7 +322,7 @@ impl Profile {
         changes: Vec<SharedCredentialChange>,
         synchronize: bool,
     ) -> Result<CommitReceipt> {
-        let expected_config = revision(
+        let expected_config = service_revision(
             &*state
                 .backend
                 .configuration
@@ -350,7 +375,7 @@ impl Profile {
                         && matches!(change, SharedCredentialChange::Revoke { .. }))
             });
         let commit = |config: &mut super::ConfigurationEdit<'_>| {
-            if revision(&**config) != request.expected_config {
+            if service_revision(config) != request.expected_config {
                 return Err(Failure(409, "workspace_config_revision_conflict".into()));
             }
             let mut stored = self.store.lock().map_err(|_| Failure::unavailable())?;
@@ -470,17 +495,12 @@ impl Profile {
                             owner,
                             payload,
                         };
-                        let document = share
-                            .payload
-                            .subscription
-                            .as_ref()
-                            .expect("validated share")
-                            .auth_document();
                         let auth = share
                             .payload
                             .subscription
                             .as_ref()
                             .expect("validated share");
+                        let document = auth.auth_document();
                         if subscriptions::subscription(&document)
                             .is_none_or(|local| local.expires_at != auth.expires_at)
                         {
@@ -607,7 +627,11 @@ impl Profile {
                 )?;
                 *stored = Some(next);
             }
-            Ok(((changed, counts), revision(&**config), profile_revision))
+            Ok((
+                (changed, counts),
+                service_revision(config),
+                profile_revision,
+            ))
         };
         let ((changed, sync), config_revision, profile_revision) = if edits_accounts {
             crate::services::accounts::edit_account_credentials(state, commit, |result| {

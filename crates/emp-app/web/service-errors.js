@@ -26,7 +26,7 @@ function serviceActivityIcon(kind, id, label, brand, cpa = false, error = null) 
     button.append(colored);
   }
   const halo=document.createElement('span'); halo.className='presentation-activity-halo'; halo.dataset.presentationMotion='halo'; halo.setAttribute('aria-hidden','true'); button.append(halo);
-  if (cpa) button.innerHTML += '<span class="service-cpa-badge">CPA</span>';
+  if (cpa) button.insertAdjacentHTML('beforeend','<span class="service-cpa-badge" aria-hidden="true">CPA</span>');
   if (error) {
     button.dataset.errorTitle = error.title;
     button.dataset.errorMessage = String(error.message);

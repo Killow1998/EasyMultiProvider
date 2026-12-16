@@ -118,6 +118,13 @@ pub fn normalize_model(raw: &Value) -> ConfigResult<Value> {
             "model.capabilities",
         )?,
     });
+    if let Some(window) = raw.get("codex_context_window") {
+        let window = window
+            .as_i64()
+            .filter(|n| (1..=MAX_CONTEXT_WINDOW).contains(n))
+            .ok_or_else(|| ConfigError::new("invalid model.codex_context_window"))?;
+        model["codex_context_window"] = window.into();
+    }
     if let Some(efforts) = raw.get("catalog_efforts") {
         let efforts = strict_reasoning_levels(Some(efforts))?;
         if !efforts.is_empty() {

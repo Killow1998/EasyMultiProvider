@@ -1,5 +1,6 @@
 use super::*;
 use crate::support::{Upstream, Workspace, http, modules::eventually, write_file};
+use emp_mod_team_api3::VERSION as TEAM_VERSION;
 use emp_updater::worker::UPDATE_READY_WAIT;
 use serde_json::{Value, json};
 use std::{cell::Cell, fs, path::PathBuf};
@@ -8,7 +9,6 @@ mod migration;
 
 const DEVICE_KEY: &str =
     "emp-client-0000000000000000000000000000000000000000000000000000000000000001";
-const TEAM_VERSION: &str = "0.11.0";
 const TEAM_WORKSPACE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TEAM_MEMBER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const NONCE: &str = "startup-commit-fixture";

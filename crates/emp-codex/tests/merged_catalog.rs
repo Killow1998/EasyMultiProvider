@@ -683,3 +683,66 @@ fn retained_and_reference_models_keep_history_metadata_without_picker_recommenda
         assert_eq!(retained["supported_in_api"], true);
     }
 }
+
+#[test]
+fn codex_pool_uses_the_exact_picker_profile_without_adding_subscription_routes() {
+    let reference = json!({"slug":"test-pool", "visibility":"list", "context_window":272000,
+        "max_context_window":872000,"effective_context_window_percent":95,
+        "supported_reasoning_levels":[{"effort":"high"},{"effort":"max"},{"effort":"ultra"}],
+        "default_reasoning_level":"high","multi_agent_reasoning_effort":"max","multi_agent_version":"v2",
+        "additional_speed_tiers":["fast"], "service_tiers":[{"id":"priority","name":"Fast"}]});
+    let native = json!({"models":[reference]});
+    let mut config = json!({
+        "native_hidden_models":["test-pool"],
+        "providers":[{"id":"pool","protocol":"responses","cpa":"codex"}],
+        "models":[{"id":"pool/test-pool","provider":"pool","upstream_id":"test-pool",
+          "context_window":1050000,"reasoning_levels":["low"],
+          "capability_sources":{"context_window":{"source":"manual"},"reasoning_levels":{"source":"manual"}}},
+          {"id":"pool/alias","provider":"pool","upstream_id":"alias","family_id":"test-pool"}],
+        "ultra_reasoning_efforts":{"test-pool":"high"}});
+    let build = |config: &Value| build_catalog(config, &native, &BTreeMap::new(), &BTreeMap::new());
+    let catalog = build(&config);
+    let entries = catalog["models"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let pool = entries
+        .iter()
+        .find(|entry| entry["slug"] == "pool/test-pool")
+        .unwrap();
+    for key in [
+        "context_window",
+        "max_context_window",
+        "effective_context_window_percent",
+        "supported_reasoning_levels",
+        "default_reasoning_level",
+        "multi_agent_version",
+        "service_tiers",
+        "additional_speed_tiers",
+    ] {
+        assert_eq!(pool[key], reference[key], "{key}");
+    }
+    assert_eq!(pool["multi_agent_reasoning_effort"], "high");
+    let alias = entries
+        .iter()
+        .find(|entry| entry["slug"] == "pool/alias")
+        .unwrap();
+    assert_eq!(alias["service_tiers"], json!([]));
+    assert!(alias.get("context_window").is_none());
+
+    let model = &mut config["models"][0];
+    model["codex_context_window"] = json!(500000);
+    model["reasoning_levels"] = json!(["high"]);
+    model["capability_sources"]["reasoning_levels"]["source"] = json!("advertised");
+    let catalog = build(&config);
+    let pool = catalog["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["slug"] == "pool/test-pool")
+        .unwrap();
+    assert_eq!(pool["context_window"], 500000);
+    assert_eq!(
+        pool["supported_reasoning_levels"].as_array().unwrap().len(),
+        1
+    );
+    assert!(pool["multi_agent_reasoning_effort"].is_null());
+}

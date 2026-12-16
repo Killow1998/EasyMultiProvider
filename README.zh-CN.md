@@ -351,6 +351,10 @@ API Key 模式展示 EMP 收录的 Google 公开模型，选择后可测试项�
 **Responses** 或 **Chat Completions**，再到「模型设置」更新模型列表。服务提供
 额度观察接口时，可查看号池和各账号的 5h／7d 余量与趋势。[额度接口对接说明](docs/usage-accounting.md#cpa-operator-integration)
 
+号池模型的上游 ID 与本机 Codex 目录一致时，打开模型显示即可自动沿用上下文、思考强度和速度选项。
+以前添加的模型也会自动识别。想单独调整窗口，在「编辑模型」中填写，清空后重新跟随 Codex。
+实际能否使用所选档位由号池决定。
+
 选择 Responses 后，EMP 在 Codex 首次通过 WebSocket 发起实际请求时自动尝试连接号池，
 不额外发送测试对话。号池支持续接时，后续消息和工具结果只需发送新增内容。
 号池不支持 WebSocket 时走 HTTP；能连接但拒绝上一轮回复 ID 时，Codex 可通过 WebSocket 补发完整历史。

@@ -1,6 +1,6 @@
 //! Credential-free model and family controls for the management UI.
 use crate::merged_catalog::{
-    build_catalog_with_registry, family_identity, strip_context_prefix, usable_context,
+    build_catalog_with_registry, family_identity, pool, strip_context_prefix, usable_context,
 };
 use emp_state::official_registry::RegistrySource;
 use serde_json::{Value, json};
@@ -63,7 +63,12 @@ pub fn model_views(
     );
     let models = catalog_models(config, native, &catalog, &baseline);
     let families = catalog_families(config, &models);
+    let profiles = pool::references(config, native, account_catalogs)
+        .into_iter()
+        .map(|(id, model)| (id, pool::options(model)))
+        .collect::<BTreeMap<_, _>>();
     json!({
+        "codex_pool_models":profiles,
         "subscription_models":subscription_model_options(native, false),
         "catalog_models":models, "catalog_families":families,
     })
@@ -192,6 +197,9 @@ fn catalog_models(config: &Value, native: &Value, catalog: &Value, baseline: &Va
             ("native", "", native_model(native,route), route, true)
         };
         let original = array(baseline,"models").iter().find(|entry|text(entry,"slug")==route).unwrap_or(&Value::Null);
+        let subscription = matches!(kind, "native" | "account")
+            || (kind == "provider" && array(config, "providers").iter()
+                .any(|provider| text(provider,"id")==source_id && provider["cpa"]=="codex"));
         let default_name = nonempty(original,"display_name").unwrap_or(route);
         json!({
             "id":route, "display_name":nonempty(model,"display_name").unwrap_or(route),
@@ -199,8 +207,8 @@ fn catalog_models(config: &Value, native: &Value, catalog: &Value, baseline: &Va
             "source_type":kind, "source_id":source_id, "family_id":family_identity(source,fallback),
             "family_verified":verified,
             "reasoning_levels":reasoning_levels(model),
-            "ultra_reasoning_levels":if matches!(kind, "provider" | "aggregate") { Vec::new() } else { crate::merged_catalog::ultra_reasoning_levels(model) },
-            "ultra_default_effort":if matches!(kind, "provider" | "aggregate") { None } else { ultra_default_effort(original) },
+            "ultra_reasoning_levels":if !subscription { Vec::new() } else { crate::merged_catalog::ultra_reasoning_levels(model) },
+            "ultra_default_effort":if !subscription { None } else { ultra_default_effort(original) },
             "supports_reasoning_summaries":model.get("supports_reasoning_summary_parameter")==Some(&Value::Bool(true)),
         })
     }).collect()

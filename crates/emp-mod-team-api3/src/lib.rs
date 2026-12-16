@@ -28,6 +28,8 @@ mod protocol;
 mod rules;
 mod workspace;
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub fn run(
     input: impl BufRead + Send + 'static,
     output: impl Write + Send + 'static,
@@ -49,7 +51,7 @@ pub fn run(
         Ok(Initialized {
             manifest: ModuleManifest {
                 id: "team".into(),
-                module_version: env!("CARGO_PKG_VERSION").into(),
+                module_version: VERSION.into(),
                 host_api: api,
                 contributions: MANAGEMENT_HOOKS
                     .into_iter()
@@ -118,8 +120,9 @@ pub fn run(
         Ok(json!(concat!(
             "const teamStyles = String.raw`",
             include_str!("../web/team.css"),
+            include_str!("../../../modules/team/usage.css"),
             "`\n",
-            include_str!("../web/profiles.js"),
+            include_str!("../../../modules/team/usage.js"),
             "\n",
             include_str!("../web/workspace.js"),
             "\n",
@@ -207,7 +210,7 @@ fn panel() -> Contribution {
         kind: PanelKind::Panel,
         id: "settings".into(),
         entry: "team.js".into(),
-        revision: env!("CARGO_PKG_VERSION").into(),
+        revision: VERSION.into(),
         format: PanelFormat::Esm,
         uses: PanelUses {
             settings: true,

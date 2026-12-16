@@ -126,7 +126,7 @@ function createUsageReport({api, $, tr, esc, getState, getLanguage, draftFor, op
       const x = 70 + (Math.max(data.start,row.start)-data.start)/range*plot;
       const w = Math.max(1,(Math.min(data.end,row.end)-Math.max(data.start,row.start))/range*plot-2);
       const tokens = row.input_tokens+row.output_tokens, h = tokens/max*130;
-      const label = new Date(row.start*1000).toLocaleString() + ' · ' + usageNumber(tokens) + ' tokens · ' + (row.priced_requests ? usageMoney(row.cost_nanos) : '—');
+      const label = new Date(row.start*1000).toLocaleString() + ' · ' + compactUsage(tokens).text + ' tokens · ' + (row.priced_requests ? usageMoney(row.cost_nanos) : '—');
       return `<rect x="${x}" y="${150-h}" width="${w}" height="${Math.max(1,h)}" rx="2" tabindex="0" role="button" aria-label="${esc(label)}" data-usage-action="zoom" data-start="${Number(row.start)}" data-end="${Number(row.end)}"><title>${esc(label)}</title></rect>`;
     }).join('');
     const groups = serviceUsage.renderGroups(data, getState()?.providers, row => usageRowSource(row) + ' · ' + usageOwner(row));

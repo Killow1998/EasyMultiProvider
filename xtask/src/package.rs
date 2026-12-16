@@ -712,7 +712,13 @@ fn build_modules(
                     },
                 );
             }
-            probe_api2(&binary, *module)?;
+            let (_, version) = probe_api2(&binary, *module)?;
+            if *module == Module::Team && version != module.version() {
+                return Err(format!(
+                    "Team server version {version} does not match {}",
+                    module.version()
+                ));
+            }
             let artifact = artifacts.join(module.asset());
             copy(&binary, &artifact)?;
             make_executable(&artifact)?;

@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+## 0.16.5 (2026-12-15)
+
+### 中文
+
+#### OpenAI CPA
+
+- **显示模型后即可在 Codex 选档。** 号池的上游模型 ID 与本机 Codex 目录一致时，EMP 自动沿用上下文、思考强度和速度选项，包括目录支持的 Ultra 和 Fast。以前添加的模型也会自动识别，不用逐个修改。号池明确声明的限制仍然有效。
+- **窗口大小可以单独调整。** 在「管理模型 → 编辑模型」填写上下文，留空使用 Codex 默认值。
+- **调用时更容易辨认号池。** CPA 字样移到图标下方，不再与服务标志和光晕重叠。
+
+#### 团队空间
+
+- **在「成员资料」横向比较用量。** 可按 Token 或 USD 排序，切换近 1 天、7 天、30 天。近 1 天为过去 24 小时。点击成员可查看同一时段的活动，查看权限不变。
+- **大额 Token 同时显示缩写和准确数字。** 例如 11.23b (11,234,097,000)。
+- **修复部分同步需要再点一次的问题。** 同步过程中更新额度或切换界面语言，不再被误判为账号配置冲突。
+
+#### 更新方式
+
+- 桌面端更新 EMP 后，在「模组」中更新团队空间至 0.11.1。要查看排行，VPS 维护者还需更新[独立团队服务端 0.10.13-beta](https://github.com/Killow1998/EasyMultiProvider/releases/tag/emp-mod-team-api2-v0.10.13-beta)。旧服务端仍显示原有 30 天活动。
+
+### English
+
+#### OpenAI CPA
+
+- **Show a model and pick its mode in Codex.** Exact upstream IDs now inherit context, reasoning and speed options from the local Codex catalog, including Ultra and Fast when listed. Existing pool models follow automatically. Explicit pool limits still apply.
+- **Override context in Manage models → Edit model.** Clear the field to return to the Codex default.
+- **CPA labels sit below the icon**, clear of the logo and activity glow.
+
+#### Team workspace
+
+- **Compare members side by side in Member profiles.** Rank by Token or USD over the last 24 hours, 7 days or 30 days. Select a member to see activity for the same period. Existing visibility permissions still apply.
+- **Large token totals show both compact and exact values**, for example 11.23b (11,234,097,000).
+- **Fixed a sync conflict** when quota or language changed during a sync. These changes no longer require another click.
+
+#### Updating
+
+- Update EMP and then Team to 0.11.1 in Modules. For rankings, VPS operators also need the [standalone Team server 0.10.13-beta](https://github.com/Killow1998/EasyMultiProvider/releases/tag/emp-mod-team-api2-v0.10.13-beta). Older servers keep the original 30-day activity view.
+
 ## 0.16.4 (2026-12-15)
 
 ### 中文

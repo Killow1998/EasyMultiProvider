@@ -157,6 +157,12 @@ Enter the CPA Base URL and service key, select **Responses** or **Chat Completio
 and update the model list. A compatible quota observer adds 5h/7d quota and trends
 for the pool and its accounts. [CPA observer contract](docs/usage-accounting.md#cpa-operator-integration)
 
+Show a pool model with the same upstream ID as a model in your local Codex
+catalog and EMP follows its context window, reasoning levels and speed options
+automatically. This also applies to existing pool models. To change the window,
+edit the model; clear the field to follow Codex again. The pool decides whether
+it can serve a requested tier.
+
 With Responses, EMP tries WebSocket on the first real Codex WebSocket request.
 If the pool accepts the previous response ID, later turns and tool results send
 only the new input. If the pool declines the upgrade, EMP uses HTTP. If it

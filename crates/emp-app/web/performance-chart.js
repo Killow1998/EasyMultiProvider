@@ -1,7 +1,7 @@
 function createPerformanceChart({esc, tr, getLanguage, number, seconds, tps}) {
   const valid = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
   const label = metric => metric === 'tokens' ? 'Token' : metric === 'cost_nanos' ? tr("reports.api_estimate_usd") : metric === 'calls' ? tr("reports.calls_3") : metric === 'ttft_ms' ? 'TTFT' : 'TPS';
-  const format = (value, metric) => !valid(value) ? '—' : metric === 'cost_nanos' ? compactUsage(value/1e9,true).title : metric === 'tokens' ? number(value) : metric === 'calls' ? number(value) : metric === 'ttft_ms' ? seconds(value) : tps(value);
+  const format = (value, metric) => !valid(value) ? '—' : metric === 'cost_nanos' ? compactUsage(value/1e9,true).title : metric === 'tokens' ? compactUsage(value).text : metric === 'calls' ? number(value) : metric === 'ttft_ms' ? seconds(value) : tps(value);
   const date = value => new Date(value*1000).toLocaleString(getLanguage() === 'en' ? 'en-US' : 'zh-CN', {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
   function buckets(report) {
     const span = report.end-report.start, step = report.bucket;

@@ -269,6 +269,7 @@ fn core_required_capabilities(core: bool) -> Option<BTreeMap<String, Capabilitie
 
 struct ReleaseAssets {
     core: bool,
+    team_server: bool,
     frozen_api2: Option<FrozenApi2>,
     modules: BTreeMap<String, (Module, String, &'static str, &'static str)>,
 }
@@ -276,6 +277,7 @@ struct ReleaseAssets {
 impl ReleaseAssets {
     fn for_tag(root: &Path, tag: &str, version: &str) -> Result<Self> {
         let core = tag == format!("v{version}");
+        let team_server = tag == format!("emp-mod-team-api2-v{}", Module::Team.version());
         let mut modules = BTreeMap::new();
         for module in Module::ALL {
             let prefix = api3_channel(module.id());
@@ -294,16 +296,26 @@ impl ReleaseAssets {
                 }
             }
         }
-        if modules.is_empty() {
+        if modules.is_empty() && !team_server {
             return Err(format!(
-                "release tag {tag:?} does not match source version \"v{version}\" or an API3 module tag"
+                "release tag {tag:?} does not match source version \"v{version}\" or a supported module tag"
             ));
         }
         Ok(Self {
             core,
+            team_server,
             frozen_api2: core.then(|| FrozenApi2::read(root)).transpose()?,
             modules,
         })
+    }
+
+    fn standalone_binaries(&self) -> impl Iterator<Item = String> + '_ {
+        self.modules.keys().cloned().chain(
+            PLATFORMS
+                .into_iter()
+                .filter(|_| self.team_server)
+                .map(|(os, arch)| Module::Team.asset_for(os, arch)),
+        )
     }
 
     fn binaries(&self) -> impl Iterator<Item = String> + '_ {
@@ -312,7 +324,7 @@ impl ReleaseAssets {
             .map(str::to_owned)
             .chain(module_artifacts())
             .filter(|_| self.core)
-            .chain(self.modules.keys().cloned())
+            .chain(self.standalone_binaries())
     }
 
     fn public_files(&self) -> impl Iterator<Item = String> + '_ {
@@ -322,11 +334,10 @@ impl ReleaseAssets {
             .chain(module_artifacts())
             .filter(|_| self.core)
             .chain(
-                self.modules
-                    .keys()
+                self.standalone_binaries()
                     .flat_map(|name| [name.clone(), format!("{name}.sha256")]),
             )
-            .chain([MODULE_COMPAT.to_owned()])
+            .chain((!self.team_server).then(|| MODULE_COMPAT.to_owned()))
     }
 }
 
@@ -882,6 +893,19 @@ mod tests {
                 .contains("duplicate release asset")
         );
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn standalone_team_server_is_not_the_frozen_core_payload() {
+        let tag = format!("emp-mod-team-api2-v{}", Module::Team.version());
+        let root = project_root();
+        let release = ReleaseAssets::for_tag(&root, &tag, VERSION).unwrap();
+        let directory = emp_test_support::fixture_dir().unwrap();
+        let assets = complete_set(directory.path(), &release);
+        write_compatibility(directory.path(), &tag, &release, assets);
+        validate_assets(&tag, directory.path(), &release).unwrap();
+        assert_eq!(release.public_files().count(), 2 * PLATFORMS.len());
+        assert!(ReleaseAssets::for_tag(&root, &format!("{tag}.wrong"), VERSION).is_err());
     }
 
     #[test]

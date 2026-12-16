@@ -1,3 +1,21 @@
+function codexPoolPreview(model, profile) {
+  const explicit = field => ['advertised','observed'].includes(model.capability_sources?.[field]?.source);
+  const preview = {...model, capability_sources:{...model.capability_sources}};
+  if (profile.context_window) {
+    const maximum = profile.max_context_window || profile.context_window;
+    preview.max_context_window = explicit('context_window') && model.context_window ? Math.min(model.context_window, maximum) : maximum;
+    preview.default_context_window = Math.min(profile.context_window, preview.max_context_window);
+    preview.context_window = Math.min(model.codex_context_window || preview.default_context_window, preview.max_context_window);
+  }
+  if (explicit('supports_reasoning') && model.supports_reasoning === false) {
+    preview.reasoning_levels = [];
+  } else if ((!explicit('reasoning_levels') || !model.reasoning_levels?.length) && profile.reasoning_levels.length) {
+    preview.reasoning_levels = profile.reasoning_levels;
+    preview.capability_sources.reasoning_levels = {source:'official'};
+  }
+  return preview;
+}
+
 function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, closeModal, notice, help, contextHelp,
   upstreamErrorText, testModelAudio, testModelVision, movePresentation, format, reopen = null}) {
   const {visionStatus, modalityLabel, compactContext, usableContext} = format;
@@ -7,6 +25,7 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
   let modalReasoningLevels = null;
   let modalReasoningSupport = null;
   let modalReasoningSummarySupport = null;
+  let poolProfile;
   let editingModelId = '';
   let modalityEvidence, imageEvidence, inspected, draftRoute;
   let modalModalitiesSource;
@@ -119,10 +138,14 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
         previewModalContext();
       }
     };
-    root.onclick = event => { const action = event.target.closest('[data-editor-action]')?.dataset.editorAction; if (action === 'inspect') inspectModalModel(); else if (action === 'vision') testModalVision(); else if (action === 'audio') testModalAudio(); };
+    root.onclick = event => {
+      const action = event.target.closest('[data-editor-action]')?.dataset.editorAction;
+      if (action === 'inspect') inspectModalModel();
+      else if (action === 'vision') testModalVision();
+      else if (action === 'audio') testModalAudio();
+    };
     if (selectedProviderId) $('modal_model_provider').value = selectedProviderId;
     updateManualModelRoute();
-    previewModalContext();
     showEvidence($('modal_model_vision_evidence'), visionEvidence());
   }
   function reasoningOptions(selected) {
@@ -151,34 +174,63 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
       const modalities = $('modal_model_modalities');
       if (modalities) modalities.innerHTML = modalityOptions(['text'], route === editingModelId);
       $('modal_model_reasoning').innerHTML = reasoningOptions([]);
-      previewModalContext();
       showEvidence($('modal_model_vision_evidence'), visionEvidence());
     }
     draftRoute = route;
     if ($('modal_model_route')) $('modal_model_route').textContent = route || tr("models.generated_after_save");
-    const provider = (getState().providers || []).find(item => item.id === $('modal_model_provider')?.value);
+    const state = getState();
+    const provider = (state.providers || []).find(item => item.id === $('modal_model_provider')?.value);
     const localClaude = provider?.auth_mode === 'claude_login';
     const label = $('modal_model_upstream_label');
     const upstream = $('modal_model_upstream');
     const inspect = $('modal_model_context_inspect');
     if (label) label.textContent = localClaude ? tr("models.model_alias_or_full_id") : tr("models.upstream_model_name");
     if (upstream) upstream.placeholder = localClaude ? tr("models.enter_a_claude_code_model_alias_or_full_id") : tr("models.for_example_glm");
-    if (inspect) inspect.hidden = Boolean(localClaude);
+    const id = route.slice((provider?.id.length || 0) + 1);
+    const profile = provider?.cpa === 'codex' ? state.codex_pool_models?.[id] : null;
+    const input = $('modal_model_context');
+    poolProfile = null;
+    input.placeholder = '';
+    if (profile?.reasoning_levels?.length || profile?.context_window) {
+      const model = state.models.find(item => item.id === route) || {};
+      const preview = codexPoolPreview(model, profile);
+      poolProfile = {...profile, context_window:preview.default_context_window, max_context_window:preview.max_context_window};
+      if (profile.context_window) {
+        input.placeholder = poolProfile.context_window;
+        input.value = model.codex_context_window ? preview.context_window : '';
+        delete input.dataset.source;
+      }
+      if (profile.reasoning_levels.length) {
+        const levels = preview.reasoning_levels.length ? preview.reasoning_levels.join(' / ') : tr('core.unavailable');
+        $('modal_model_reasoning').textContent = levels;
+      }
+    }
+    if (inspect) inspect.hidden = Boolean(localClaude || poolProfile);
+    previewModalContext();
   }
   function previewModalContext() {
     const input = $('modal_model_context');
-    const value = Number(input.value) || 0;
+    const value = Number(input.value) || poolProfile?.context_window || 0;
     const existing = (getState().models || []).find(model => model.id === manualModelRoute()) || {};
-    const model = {...existing, ...inspected};
+    const model = {...existing, ...inspected, ...poolProfile};
+    const options = {external:!poolProfile, custom:Boolean(input.value)};
     const source = input.dataset?.source === 'manual' || evidence(existing,'context_window').source === 'manual'
       ? {source:'manual'} : input.dataset?.source ? evidence(inspected,'context_window') : evidence(existing,'context_window');
     const preview = {...model, max_input_tokens: Number(inspected?.max_input_tokens ?? inspected?.input_token_limit) || Number(existing.max_input_tokens) || 0,
       output_limit: Number($('modal_model_output')?.value) || 0,
       capability_sources:{...model.capability_sources,context_window:source}};
-    showEvidence($('modal_model_context_evidence'), {text:tr(value ? (source.input_only ? 'models.upstream_input_limit' : 'models.upstream_context') : 'models.context_unknown'), evidence:source});
-    $('modal_model_context_usable').textContent = value ? tr('models.codex_uses', {context:compactContext(contextHelp.budget(preview,value,{external:true})?.usable || 0)}) : '';
+    if (poolProfile?.context_window) {
+      const maximum = poolProfile.max_context_window || poolProfile.context_window;
+      const labels = [tr('models.catalog_limit')+compactContext(maximum), tr('models.default')+compactContext(poolProfile.context_window)];
+      labels.push(tr('models.codex_uses', {context:compactContext(contextHelp.budget(preview,value,options)?.usable || 0)}));
+      if (poolProfile.fast) labels.push('Fast');
+      const hint = $('modal_model_context_evidence');
+      hint.hidden = false;
+      hint.textContent = labels.join(' · ');
+    } else showEvidence($('modal_model_context_evidence'), {text:tr(value ? (source.input_only ? 'models.upstream_input_limit' : 'models.upstream_context') : 'models.context_unknown'), evidence:source});
+    $('modal_model_context_usable').textContent = !poolProfile?.context_window && value ? tr('models.codex_uses', {context:compactContext(contextHelp.budget(preview,value,options)?.usable || 0)}) : '';
     const button = $('modal_model_context_help');
-    if (button) { button.dataset.shadowHelp = contextHelp.describe(preview,value,{external:true}); button.setAttribute('aria-label',tr('models.context_compression_details')); }
+    if (button) { button.dataset.shadowHelp = contextHelp.describe(preview,value,options); button.setAttribute('aria-label',tr('models.context_compression_details')); }
   }
   async function inspectModalModel() {
     const provider = $('modal_model_provider').value, upstream = $('modal_model_upstream').value.trim();
@@ -235,6 +287,8 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
     const contextSource = $('modal_model_context').dataset.source;
     const outputSource = $('modal_model_output').dataset.source;
     const contextWindow = Number($('modal_model_context').value) || 0;
+    const maximum = poolProfile?.max_context_window || poolProfile?.context_window;
+    if (maximum && contextWindow > maximum) throw new Error(tr('models.catalog_limit')+maximum);
     const outputText = $('modal_model_output').value.trim();
     const outputLimit = outputText ? Number(outputText) : 0;
     if (outputText && (!/^\d+$/.test(outputText) || !Number.isSafeInteger(outputLimit) || outputLimit<=0)) throw new Error(tr('models.invalid_output_limit'));
@@ -275,6 +329,13 @@ function createModelEditor({getState, $, tr, esc, api, draftFor, openModal, clos
             .map(field => [field,evidence(inspected,field)])))},
       enabled:previous ? previous.enabled : true,
     };
+
+    if (poolProfile?.context_window) {
+      model.context_window = sameRoute ? previous.context_window : 0;
+      if (contextWindow) model.codex_context_window = contextWindow;
+      else delete model.codex_context_window;
+      if (sameRoute) model.capability_sources.context_window = evidence(previous,'context_window');
+    }
     if (editingModelId && editingModelId !== id) {
       candidate.models = candidate.models.filter(m => m.id !== editingModelId);
       movePresentation(editingModelId, id, candidate);

@@ -57,7 +57,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
     .formatToParts(at).find(part => part.type === 'timeZoneName').value.replace('GMT','UTC');
   const periods = ['today','1d','7d','30d','lifetime'];
   const periodLabel = id => id === 'lifetime' ? periodPresetLabel('all') : id === 'today' ? tr('modules.today_utc') : periodPresetLabel(id);
-  const periodBar = period => `<div class="period-presets" role="group" aria-label="${escapeHtml(tr('core.period'))}">${periods.map(id =>
+  const periodBar = (period, options = periods) => `<div class="period-presets" role="group" aria-label="${escapeHtml(tr('core.period'))}">${options.map(id =>
     `<button class="secondary ${id === period ? 'active' : ''}" type="button" data-team-period="${id}" aria-pressed="${id === period}">${escapeHtml(periodLabel(id))}</button>`).join('')}</div>`;
   const pressPeriod = (buttons, period) => buttons.forEach(button => {
     const active = button.dataset.teamPeriod === period;
@@ -66,12 +66,16 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
   });
   const scope = () => current.identity?.member;
   const date = seconds => finite(seconds) == null ? '—' : new Date((seconds - 8 * 3600) * 1000).toISOString().slice(0,10);
-  const compact = row => compactUsage(tokens(row)).html;
+  const compact = row => formatTeamTokens(teamTokenTotal(row)).html;
   const spend = row => finite(row?.spend_nanos) ?? (row?.requests === 0 ? 0 : null);
   const compactSpend = row => escapeHtml(money(spend(row)));
   const subscriptionHead = last => `<div class="team-subscription-head"><span>${tr('modules.subscription_column')}</span><span>${tr('modules.subscription_usage')} ${shadowHelp(tr('modules.subscription_usage_help'))}</span><span>${tr(last)}</span></div>`;
   const planTag = plan => plan ? `<span class="team-plan">${escapeHtml(subscriptionPlanLabel(plan))}</span>` : '';
-  const profiles = createTeamProfiles({action,renderView,element,escapeHtml,tr,scope,number,money,tokens,roleName,roleBadge,date,compact,compactSpend,planTag,failure,subscriptionHead});
+  const profiles = createTeamProfiles({
+    action, tr, scope, periodBar, pressPeriod, money, roleName, roleBadge, date, compact,
+    compactSpend, planTag, failure, subscriptionHead, element, escapeHtml,
+    open: (title, html, navigation) => renderView(title,html,'',null,navigation)
+  });
   const summaryCell = (label, value) => `<div><dt>${tr(label)}</dt><dd>${value}</dd></div>`;
 
   function load(status) {
@@ -650,27 +654,22 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
     }
   }
 
-  function tokens(row) {
-    const input = finite(row?.input_tokens), output = finite(row?.output_tokens);
-    return input == null && output == null ? null : (input ?? 0) + (output ?? 0);
-  }
-
   function tokenDetails(row) {
-    const total = compactUsage(tokens(row));
+    const total = formatTeamTokens(teamTokenTotal(row));
     const cost = ` / ${compactSpend(row)}`;
     if (!row?.models?.length) return total.html + cost;
     const id = escapeHtml('team_models_' + row.member);
-    const text = `${number(row.input_tokens)} / ${number(row.output_tokens)}`;
-    return `<button type="button" class="secondary team-token-detail" data-shadow-help="" data-shadow-help-template="${id}" aria-label="${escapeHtml(tr('modules.view_model_usage') + ' · ' + total.title)}" aria-haspopup="dialog" aria-expanded="false" aria-controls="shadow_feedback">${escapeHtml(total.text)}${cost}</button>
+    const text = `${formatTeamTokens(row.input_tokens).text} / ${formatTeamTokens(row.output_tokens).text}`;
+    return `<button type="button" class="secondary team-token-detail" data-shadow-help="" data-shadow-help-template="${id}" aria-label="${escapeHtml(tr('modules.view_model_usage') + ' · ' + total.title)}" aria-haspopup="dialog" aria-expanded="false" aria-controls="shadow_feedback">${total.html}${cost}</button>
       <template id="${id}"><strong>${tr('modules.view_model_usage')}</strong><p>${tr('modules.input_output')} · ${escapeHtml(text)}</p>${modelUsage(row)}</template>`;
   }
 
   function modelUsage(row) {
-    const models = [...row.models].sort((left, right) => (tokens(right) ?? 0) - (tokens(left) ?? 0));
+    const models = [...row.models].sort((left, right) => (teamTokenTotal(right) ?? 0) - (teamTokenTotal(left) ?? 0));
     return `<table>
       <thead><tr><th scope="col">${tr('modules.model')}</th><th scope="col">Token</th><th scope="col">${tr('modules.spend')}</th></tr></thead>
-      <tbody>${models.map(model => `<tr><th scope="row">${escapeHtml(model.model)}</th><td>${escapeHtml(number(tokens(model)))}</td><td>${escapeHtml(money(spend(model)))}</td></tr>`).join('')}</tbody>
-      <tfoot><tr><th scope="row">${tr('modules.total')}</th><td>${escapeHtml(number(tokens(row)))}</td><td>${escapeHtml(money(spend(row)))}</td></tr></tfoot>
+      <tbody>${models.map(model => `<tr><th scope="row">${escapeHtml(model.model)}</th><td>${compact(model)}</td><td>${escapeHtml(money(spend(model)))}</td></tr>`).join('')}</tbody>
+      <tfoot><tr><th scope="row">${tr('modules.total')}</th><td>${compact(row)}</td><td>${escapeHtml(money(spend(row)))}</td></tr></tfoot>
     </table>`;
   }
 
