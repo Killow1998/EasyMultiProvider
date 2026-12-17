@@ -48,8 +48,7 @@ impl RefreshUpstream {
         let (sender, observed) = mpsc::sync_channel(expected_requests);
         let worker = thread::spawn(move || {
             for attempt in 0..expected_requests {
-                let Some(mut stream) = super::oversized::accept_fixture_connection(&listener)
-                else {
+                let Some(mut stream) = super::support::accept_fixture_connection(&listener) else {
                     return;
                 };
                 let raw = read_request_head(&mut stream).expect("refresh request head");
@@ -654,12 +653,12 @@ fn native_account_401_refreshes_once_and_failed_refresh_keeps_original_rejection
 #[test]
 fn native_endpoint_matches_retry_and_terminal_error_decisions() {
     for (case, expected_status, attempts) in [
-        ("reasoning", 200, 2usize),
+        ("reasoning", 400, 1usize),
         ("rate", 429, 1),
         ("gateway", 504, 1),
-        ("context", 413, 1),
+        ("context", 400, 1),
         ("forward401", 401, 1),
-        ("network", 200, 2),
+        ("network", 503, 1),
     ] {
         let upstream = ScenarioUpstream::start(case, attempts);
         let (directory, server) = forward_server(&upstream.base_url());
@@ -681,17 +680,6 @@ fn native_endpoint_matches_retry_and_terminal_error_decisions() {
             .filter(|record| record["event"] == "native_retry_decision")
             .collect();
         assert_eq!(decisions.len(), attempts - 1, "scenario {case}");
-        if let Some(decision) = decisions.first() {
-            assert_eq!(decision["fields"]["retry"], true);
-            assert_eq!(
-                decision["fields"]["reason"],
-                if case == "reasoning" {
-                    "reasoning_fallback"
-                } else {
-                    "network"
-                }
-            );
-        }
         if case == "rate" {
             assert_eq!(
                 response_header(response_parts(&wire).0, "retry-after"),
@@ -709,18 +697,6 @@ fn native_endpoint_matches_retry_and_terminal_error_decisions() {
         let requests = upstream.requests(attempts);
         if case == "reasoning" {
             assert!(requests[0].body.get("reasoning_effort").is_some());
-            assert!(requests[1].body.get("reasoning_effort").is_none());
-            let mut first = requests[0].body.clone();
-            first.as_object_mut().unwrap().remove("reasoning_effort");
-            assert_eq!(
-                first, requests[1].body,
-                "fallback changes only reasoning_effort"
-            );
-        } else if attempts == 2 {
-            assert_eq!(
-                requests[0].body, requests[1].body,
-                "network retry reuses projected body"
-            );
         }
         server.shutdown().unwrap();
     }
@@ -862,7 +838,7 @@ fn imported_account_model_refusal_keeps_the_upstream_status_and_diagnostics() {
     );
     assert!(wire.starts_with("HTTP/1.1 403"), "{wire}");
     let body: Value = serde_json::from_slice(response_parts(&wire).1).unwrap();
-    assert_eq!(body["error"]["code"], "auth_rejected");
+    assert_eq!(body["error"]["code"], "model_not_allowed");
     assert!(
         body["error"]["message"]
             .as_str()

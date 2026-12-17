@@ -608,15 +608,13 @@ async fn responses_turns(
             scope: request_scope,
             hooks,
         };
-        let native_usage = if stateful {
+        if stateful {
             match native_session.serve(state, &turn, &mut websocket).await {
                 NativeTurnResult::Finished => continue,
                 NativeTurnResult::Closed => return,
-                NativeTurnResult::HttpFallback(usage) => usage,
+                NativeTurnResult::HttpFallback => {}
             }
-        } else {
-            None
-        };
+        }
         let body = turn.body.as_object_mut().unwrap();
         body.remove("previous_response_id");
         let generate = body
@@ -655,30 +653,17 @@ async fn responses_turns(
             )
             .await
         } else {
-            let started = std::time::Instant::now();
-            let native = turn.route.dialect == emp_domain::Dialect::CodexNative;
-            let mut usage = native_usage.map(|usage| *usage).unwrap_or_else(|| {
-                let usage = crate::services::request_outcome::RequestGuard::prepared(
-                    state,
-                    &turn.route,
-                    &turn.body,
-                    &turn.headers,
-                    "responses",
-                    &turn.hooks,
-                );
-                if native {
-                    usage
-                } else {
-                    usage.started_at(started)
-                }
-            });
-            let result = if native {
-                http_stream::serve_native(state, &turn, &mut websocket, &mut monitor, &mut usage)
-                    .await
-            } else {
+            let mut usage = crate::services::request_outcome::RequestGuard::prepared(
+                state,
+                &turn.route,
+                &turn.body,
+                &turn.headers,
+                "responses",
+                &turn.hooks,
+            );
+            let result =
                 http_stream::serve_external(state, &turn, &mut websocket, &mut monitor, &mut usage)
-                    .await
-            };
+                    .await;
             usage.finish();
             control
                 .finish(&mut websocket, &mut native_session.pending_request, result)

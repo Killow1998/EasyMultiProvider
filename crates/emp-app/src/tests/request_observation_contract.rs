@@ -735,7 +735,7 @@ fn downstream_write_failure_does_not_rewrite_or_repeat_upstream_accounting() {
 
 #[test]
 fn ledger_keeps_execution_facts_after_activity_eviction() {
-    use emp_router::native_http::{NativeRetryDecision, NativeRetryReason};
+    use emp_router::native_http::NativeRetryDecision;
     let (_root, server) = configured_server("http://127.0.0.1:1/v1");
     let config = server
         .state
@@ -752,8 +752,7 @@ fn ledger_keeps_execution_facts_after_activity_eviction() {
     outcome.dispatch();
     outcome.native_retry(NativeRetryDecision {
         retry: true,
-        status: 502,
-        reason: NativeRetryReason::Network,
+        status: 401,
     });
     outcome.dispatch();
     // Fill the existing bounded projection while this request is still active.

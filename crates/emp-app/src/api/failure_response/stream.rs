@@ -34,26 +34,13 @@ pub(crate) fn safe_failure_reason(value: &str) -> String {
         .collect()
 }
 
-pub(crate) fn stream_failure_value(error: &RouterError, response_id: &str) -> Value {
-    stream_failure_value_with_route(error, response_id, None, false)
-}
-
 pub(crate) fn stream_failure_value_for_route(
     error: &RouterError,
     response_id: &str,
     route: &ResolvedRoute,
     output_started: bool,
 ) -> Value {
-    stream_failure_value_with_route(error, response_id, Some(route), output_started)
-}
-
-fn stream_failure_value_with_route(
-    error: &RouterError,
-    response_id: &str,
-    route: Option<&ResolvedRoute>,
-    output_started: bool,
-) -> Value {
-    let detail = error_detail(error, route, output_started);
+    let detail = error_detail(error, Some(route), output_started);
     serde_json::json!({
         "type": "response.failed",
         "response": {"id": response_id, "object": "response", "status": "failed", "error": detail}

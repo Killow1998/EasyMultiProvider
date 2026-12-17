@@ -146,12 +146,12 @@ fn failed_upload_does_not_force_another_session_or_retry_to_http() {
 }
 
 #[test]
-fn native_write_and_prefill_disconnects_wait_for_client_websocket_retry() {
-    for prefill in [false, true] {
-        let upstream = Upstream::with_fault(10 * 1024 * 1024, Fault::ResetConnection);
+fn native_small_and_large_write_disconnects_wait_for_client_websocket_retry() {
+    for large in [false, true] {
+        let upstream = Upstream::with_fault(20 * 1024 * 1024, Fault::ResetConnection);
         let (directory, server, model) = server(&upstream, true);
         let mut input = initial_input();
-        if !prefill {
+        if !large {
             input.truncate(4);
         }
         let full = json!({"type":"response.create","model":model,"input":input});
@@ -165,8 +165,8 @@ fn native_write_and_prefill_disconnects_wait_for_client_websocket_retry() {
         client.close();
         server.shutdown().unwrap();
         let stats = upstream.traffic.lock().unwrap();
-        assert_eq!(stats.ws_connections, 2, "prefill={prefill}");
-        assert_eq!(stats.http_requests, 0, "prefill={prefill}");
+        assert_eq!(stats.ws_connections, 2, "large={large}");
+        assert_eq!(stats.http_requests, 0, "large={large}");
         let mut hash = Sha256::new();
         append_input(&mut hash, &full);
         assert_eq!(stats.generated_hashes, [format!("{:x}", hash.finalize())]);
@@ -181,31 +181,34 @@ fn native_write_and_prefill_disconnects_wait_for_client_websocket_retry() {
 }
 
 #[test]
-fn only_a_definite_size_rejection_falls_back_and_the_next_small_turn_uses_websocket() {
-    use crate::services::native_connections::TransportState;
+fn native_size_rejection_reaches_codex_without_http_replay() {
+    use emp_test_support::websocket::WebSocketPoll;
     let upstream = Upstream::with_fault(4096, Fault::None);
     let (_directory, server, model) = server(&upstream, false);
-    let mut client = connect(&server, "11111111-1111-4111-8111-111111111111");
+    let mut client = connect(&server, "size-fixture");
     let mut full = small_request(&model, None, "window");
     full["input"] = json!([{"role":"user","content":"x".repeat(600*1024)}]);
-    assert!(completed(turn(&mut client, &full)).is_empty());
-    assert_eq!(
-        server
-            .state
-            .backend
-            .native_websocket_connections
-            .take_notice(),
-        Some(TransportState::HttpFallback)
-    );
-    assert!(completed(turn(&mut client, &full)).is_empty());
-    assert_eq!(
-        server
-            .state
-            .backend
-            .native_websocket_connections
-            .take_notice(),
-        None
-    );
+    let deadline = Deadline::after(large_context_turn());
+    client.send_json_before(&full, &deadline).unwrap();
+    loop {
+        assert!(!deadline.is_expired());
+        match client
+            .poll_receive_text_with_timeout(deadline.remaining())
+            .unwrap()
+        {
+            WebSocketPoll::Text(text) => assert_eq!(
+                serde_json::from_str::<Value>(&text).unwrap()["type"],
+                "codex.response.metadata"
+            ),
+            WebSocketPoll::Closed { code } => {
+                assert_eq!(code, Some(1009));
+                break;
+            }
+            WebSocketPoll::Pending => continue,
+            other => panic!("{other:?}"),
+        }
+    }
+    let mut client = connect(&server, "size-fixture");
     let id = completed(turn(&mut client, &small_request(&model, None, "window")));
     assert!(!id.is_empty());
     completed(turn(
@@ -213,8 +216,8 @@ fn only_a_definite_size_rejection_falls_back_and_the_next_small_turn_uses_websoc
         &small_request(&model, Some(&id), "window"),
     ));
     let stats = upstream.traffic.lock().unwrap();
-    assert_eq!((stats.ws_connections, stats.http_requests), (2, 2));
-    assert_eq!(stats.generated_hashes.len(), 4);
+    assert_eq!((stats.ws_connections, stats.http_requests), (2, 0));
+    assert_eq!(stats.generated_hashes.len(), 2);
 }
 
 #[test]

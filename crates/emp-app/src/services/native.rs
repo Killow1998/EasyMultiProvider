@@ -1,7 +1,6 @@
 use crate::app::ServerState;
 use crate::modules::{AccessContext, AccessOperation, CallHooks, module_policy};
 use crate::services::catalog::response_catalog_etag;
-use crate::services::disconnect::DisconnectMonitor;
 use crate::services::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::services::request_outcome::RequestGuard;
 use emp_domain::ResolvedRoute;
@@ -80,16 +79,6 @@ pub(crate) async fn open_stream(
     }
 }
 
-pub(crate) fn record_open_disconnect(usage: &mut RequestGuard<'_>, monitor: &DisconnectMonitor) {
-    if monitor.is_draining() {
-        usage.drained();
-    } else if monitor.is_interrupted() {
-        usage.interrupted();
-    } else {
-        usage.disconnected_before_delivery();
-    }
-}
-
 pub(crate) fn buffered_deadline(state: &ServerState) -> std::time::Instant {
     state
         .backend
@@ -124,17 +113,16 @@ pub(crate) fn buffered(
         monitor,
         &mut usage,
         async |router, headers| {
-            let execute = router.execute_buffered(
-                route,
-                body.as_object().unwrap(),
-                plaintext_collaboration(config),
-                true,
-                (compact, Some(deadline)),
-                headers,
-            );
-            tokio::time::timeout_at(deadline.into(), execute)
+            router
+                .execute_buffered(
+                    route,
+                    body.as_object().unwrap(),
+                    plaintext_collaboration(config),
+                    true,
+                    (compact, Some(deadline)),
+                    headers,
+                )
                 .await
-                .map_err(|_| NativeHttpError::router(504, "upstream request timed out"))?
         },
     ));
     let DisconnectRace::Ready(result) = result else {

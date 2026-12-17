@@ -189,7 +189,6 @@ pub(crate) fn execute(
                 {
                     let refreshed = resolve_headers(state, &route, &incoming, false, true, None);
                     usage.native_retry(emp_router::native_http::NativeRetryDecision {
-                        reason: emp_router::native_http::NativeRetryReason::AccountRefresh,
                         status,
                         retry: refreshed.is_ok(),
                     });

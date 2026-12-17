@@ -214,7 +214,7 @@ pub(super) fn upstream_http_error(
     });
     let mut error = NativeHttpError::classified(
         "upstream",
-        failure.status,
+        status,
         failure.error_class,
         detail,
         reason,
@@ -225,6 +225,7 @@ pub(super) fn upstream_http_error(
         },
     );
     if let Some(code) = code {
+        error.body["error"]["code"] = code.clone().into();
         error.body["error"]["upstream_code"] = code.into();
     }
     selected.extend(error.headers);

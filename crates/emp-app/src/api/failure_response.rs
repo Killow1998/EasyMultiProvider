@@ -14,8 +14,7 @@ use serde_json::Value;
 mod stream;
 pub(crate) use stream::{safe_failure_reason, stream_error_code};
 pub(crate) use stream::{
-    stream_failure_value, stream_failure_value_for_route, websocket_router_error,
-    websocket_router_error_for_route,
+    stream_failure_value_for_route, websocket_router_error, websocket_router_error_for_route,
 };
 
 pub(crate) fn emp_websocket_error(status: u16, code: &str, message: &str) -> Value {

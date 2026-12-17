@@ -21,7 +21,6 @@ pub(super) struct Traffic {
     pub(super) http_encoded_bytes: Vec<usize>,
     pub(super) socket_read_bytes: usize,
     pub(super) generated_hashes: Vec<String>,
-    pub(super) cancelled_prefills: usize,
     pub(super) inline_rejections: usize,
 }
 
@@ -39,16 +38,13 @@ pub(super) enum Fault {
     ExpireIncremental,
     IdlePing { after_notices: bool },
     RejectIncremental,
-    RejectPrefill,
-    GeneratePrefill,
-    SilentPrefill,
     RejectInlineIds(&'static str),
     RejectAllInputs(&'static str),
     RejectAfterCreated(&'static str),
 }
 
-pub(super) struct Upstream {
-    pub(super) address: SocketAddr,
+pub(in crate::tests::native_api_contract) struct Upstream {
+    pub(in crate::tests::native_api_contract) address: SocketAddr,
     pub(super) traffic: Arc<Mutex<Traffic>>,
     pub(super) idle_pong: mpsc::Receiver<bool>,
     stop: Arc<AtomicBool>,
@@ -91,7 +87,7 @@ pub(super) fn append_input(hash: &mut Sha256, body: &Value) {
 }
 
 impl Upstream {
-    pub(super) fn start(limit: usize) -> Self {
+    pub(in crate::tests::native_api_contract) fn start(limit: usize) -> Self {
         Self::with_fault(limit, Fault::None)
     }
 
@@ -265,7 +261,6 @@ impl Upstream {
                         let fault_applies = match fault {
                             Fault::BusyCpa | Fault::DisconnectFull | Fault::DisconnectFullOnce => !warmup && context_bytes > 512 * 1024,
                             Fault::DisconnectIncremental | Fault::RejectIncremental | Fault::ExpireIncremental | Fault::StatelessCpa => body["previous_response_id"].is_string(),
-                            Fault::RejectPrefill | Fault::GeneratePrefill | Fault::SilentPrefill => warmup,
                             Fault::None | Fault::StatefulCpa | Fault::HttpOnlyCpa | Fault::IdlePing { .. } | Fault::ResetConnection | Fault::RejectInlineIds(_) | Fault::RejectAllInputs(_) | Fault::RejectAfterCreated(_) => false,
                         };
                         if fault_applies && (fault == Fault::DisconnectFull || !fault_used.swap(true, Ordering::AcqRel)) {
@@ -286,34 +281,6 @@ impl Upstream {
                                     ws.send_json(&json!({"type":"error","status":400,"error":{"code":"previous_response_not_found","message":"synthetic state loss"}})).unwrap();
                                     last_id.clear();
                                     continue;
-                                }
-                                Fault::RejectPrefill => {
-                                    ws.send_json(&json!({"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"synthetic prefill rejection"}})).unwrap();
-                                    continue;
-                                }
-                                Fault::GeneratePrefill => {
-                                    ws.send_json(&json!({"type":"response.output_text.delta","delta":"unexpected generation"})).unwrap();
-                                    continue;
-                                }
-                                Fault::SilentPrefill => {
-                                    traffic.lock().unwrap().warmups += 1;
-                                    while !stop.load(Ordering::Acquire) {
-                                        match ws.poll_text() {
-                                            Ok(WebSocketPoll::Pending) => {
-                                                #[expect(
-                                                    clippy::disallowed_methods,
-                                                    reason = "非阻塞 WebSocket 暂无帧时按既有间隔轮询，避免空转"
-                                                )]
-                                                thread::sleep(Duration::from_millis(1));
-                                            }
-                                            Ok(WebSocketPoll::Closed{..}) | Err(_) => {
-                                                traffic.lock().unwrap().cancelled_prefills += 1;
-                                                break;
-                                            }
-                                            _ => panic!("no next request while a prefill is pending"),
-                                        }
-                                    }
-                                    break;
                                 }
                                 _ => unreachable!(),
                             }
@@ -418,7 +385,10 @@ impl Drop for Upstream {
     }
 }
 
-pub(super) fn server(upstream: &Upstream, imported: bool) -> (TempDir, ServerHandle, String) {
+pub(in crate::tests::native_api_contract) fn server(
+    upstream: &Upstream,
+    imported: bool,
+) -> (TempDir, ServerHandle, String) {
     server_at(upstream.address, imported)
 }
 

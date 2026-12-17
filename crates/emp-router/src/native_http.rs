@@ -1,6 +1,3 @@
-//! Project each native request once; retries retain the request and credential snapshot
-//! except for explicit account refresh and effort fallback.
-
 use crate::discovery::python_json_error_message;
 use crate::native_metadata::{native_response_headers, rewrite_native_model_event};
 use crate::{
@@ -14,9 +11,7 @@ use emp_protocol::collaboration::{
 use emp_protocol::context_error::is_explicit_context_error;
 use emp_protocol::native_responses::project_request;
 use emp_protocol::portable_responses::validate_responses_body;
-use emp_transport::{
-    FailureClass, HttpClient, HttpMethod, HttpResponse, HttpTransportErrorKind, zstd_encode,
-};
+use emp_transport::{FailureClass, HttpClient, HttpMethod, HttpResponse, zstd_encode};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use tokio::time::{Instant, timeout_at};
@@ -205,15 +200,7 @@ pub struct NativeRouter<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub enum NativeRetryReason {
-    Network,
-    AccountRefresh,
-    ReasoningFallback,
-    InlineInputReplay,
-}
-#[derive(Clone, Copy)]
 pub struct NativeRetryDecision {
-    pub reason: NativeRetryReason,
     pub status: u16,
     pub retry: bool,
 }
@@ -248,13 +235,9 @@ impl<'a> NativeRouter<'a> {
         self
     }
 
-    fn retry_decision(&self, reason: NativeRetryReason, status: u16, retry: bool) {
+    fn retry_decision(&self, status: u16, retry: bool) {
         if let Some(observer) = self.retry_observer {
-            observer(NativeRetryDecision {
-                reason,
-                status,
-                retry,
-            });
+            observer(NativeRetryDecision { status, retry });
         }
     }
 
@@ -381,7 +364,7 @@ impl<'a> NativeRouter<'a> {
                 .map_err(collaboration_error)?;
         }
         let compress = !has_inline_image(&payload["input"]);
-        let mut data = encoded(&payload, compress)?;
+        let data = encoded(&payload, compress)?;
         let deadline = deadline.map_or_else(
             || Instant::now() + self.client.policy().timeout_policy().non_stream_wall_clock,
             Instant::from_std,
@@ -392,8 +375,11 @@ impl<'a> NativeRouter<'a> {
             endpoint(route.provider.value(), Protocol::Responses)
                 .map_err(|error| NativeHttpError::router(error.status(), error.to_string()))?
         };
-        let mut headers: Option<BTreeMap<String, String>> = None;
-        for attempt in 0..2 {
+        let mut request_headers = resolve_headers(false)?;
+        let mut refresh = self
+            .refresh_headers
+            .filter(|_| allow_retries && route.provider.value()["auth_mode"] == "account");
+        loop {
             if Instant::now() >= deadline {
                 return Err(NativeHttpError::transport(
                     FailureClass::LocalDeadline,
@@ -401,10 +387,6 @@ impl<'a> NativeRouter<'a> {
                     None,
                 ));
             }
-            if headers.is_none() {
-                headers = Some(resolve_headers(false)?);
-            }
-            let request_headers = headers.as_ref().expect("resolved headers").clone();
             if let Some(check) = self.before_request {
                 check(
                     payload["service_tier"].as_str().map(str::to_owned),
@@ -412,38 +394,10 @@ impl<'a> NativeRouter<'a> {
                 )
                 .await?;
             }
-            let send = self.send(&url, request_headers, data.clone(), compress, false);
-            let opened = timeout_at(deadline, send).await;
-            let response = match opened {
-                Ok(Ok(response)) => response,
-                result => {
-                    let kind = match result {
-                        Ok(Err(error)) => error.kind(),
-                        Err(_) => HttpTransportErrorKind::ConnectTimeout,
-                        _ => unreachable!(),
-                    };
-                    if attempt == 0
-                        && allow_retries
-                        && matches!(
-                            kind,
-                            HttpTransportErrorKind::Network
-                                | HttpTransportErrorKind::DnsFailure
-                                | HttpTransportErrorKind::TlsFailure
-                                | HttpTransportErrorKind::ProxyUnavailable
-                                | HttpTransportErrorKind::ConnectTimeout
-                                | HttpTransportErrorKind::ReadTimeout
-                        )
-                    {
-                        self.retry_decision(
-                            NativeRetryReason::Network,
-                            send_error(kind).status,
-                            true,
-                        );
-                        continue;
-                    }
-                    return Err(send_error(kind));
-                }
-            };
+            let response = self
+                .send(&url, request_headers, data.clone(), compress, false)
+                .await
+                .map_err(|error| send_error(error.kind()))?;
             let status = response.status();
             let content_type = response.header("content-type").unwrap_or("").to_owned();
             let mut observation = crate::model_observation::ModelObservation::default();
@@ -463,23 +417,12 @@ impl<'a> NativeRouter<'a> {
                     .collect::<Vec<_>>()
                     .join(" ")
                     .to_lowercase();
-                let raw = timeout_at(deadline, response.read_prefix(MAX_UPSTREAM_ERROR_BYTES))
+                let raw = response
+                    .read_prefix(MAX_UPSTREAM_ERROR_BYTES)
                     .await
-                    .map_err(|_| NativeHttpError::router(504, "upstream request timed out"))?
                     .map_err(|error| read_error(error.kind()))?;
-                if is_explicit_context_error(status, &content_type, &raw) {
-                    return Err(NativeHttpError::context(selected));
-                }
-                if allow_retries
-                    && attempt == 0
-                    && status == 401
-                    && let Some(refresh) = self.refresh_headers
-                    && route
-                        .provider
-                        .value()
-                        .get("auth_mode")
-                        .and_then(Value::as_str)
-                        == Some("account")
+                if status == 401
+                    && let Some(refresh) = refresh.take()
                 {
                     let refreshed = timeout_at(deadline, refresh(deadline.into_std()))
                         .await
@@ -487,34 +430,15 @@ impl<'a> NativeRouter<'a> {
                     if Instant::now() >= deadline {
                         return Err(NativeHttpError::router(504, "upstream request timed out"));
                     }
-                    self.retry_decision(
-                        NativeRetryReason::AccountRefresh,
-                        status,
-                        refreshed.is_ok(),
-                    );
+                    self.retry_decision(status, refreshed.is_ok());
                     match refreshed {
                         Ok(refreshed) => {
-                            headers = Some(refreshed);
+                            request_headers = refreshed;
                             continue;
                         }
                         Err(error) if matches!(error.status, 499 | 504) => return Err(error),
                         Err(_) => {}
                     }
-                }
-                if allow_retries
-                    && attempt == 0
-                    && status == 400
-                    && payload.get("reasoning_effort").is_some()
-                    && String::from_utf8_lossy(&raw).contains("reasoning_effort")
-                {
-                    self.retry_decision(NativeRetryReason::ReasoningFallback, status, true);
-                    payload
-                        .as_object_mut()
-                        .expect("request object")
-                        .remove("reasoning_effort");
-                    data = encoded(&payload, compress)?;
-                    headers = None;
-                    continue;
                 }
                 return Err(upstream_http_error(
                     status,
@@ -525,9 +449,9 @@ impl<'a> NativeRouter<'a> {
                     selected,
                 ));
             }
-            let raw = timeout_at(deadline, response.read_limited(MAX_UPSTREAM_BODY_BYTES))
+            let raw = response
+                .read_limited(MAX_UPSTREAM_BODY_BYTES)
                 .await
-                .map_err(|_| NativeHttpError::router(504, "upstream request timed out"))?
                 .map_err(|error| read_error(error.kind()))?;
             if is_explicit_context_error(status, &content_type, &raw) {
                 return Err(NativeHttpError::context(BTreeMap::new()));
@@ -568,7 +492,6 @@ impl<'a> NativeRouter<'a> {
                 headers: selected,
             });
         }
-        Err(NativeHttpError::router(502, "upstream request failed"))
     }
 
     fn send<'request>(
@@ -584,7 +507,7 @@ impl<'a> NativeRouter<'a> {
             headers.insert("Content-Encoding".to_owned(), "zstd".to_owned());
         }
         self.client
-            .open(HttpMethod::Post, url, headers, Some(data), stream)
+            .open_until_cancelled(HttpMethod::Post, url, headers, Some(data), stream)
     }
 
     pub async fn open_stream<F>(
@@ -646,9 +569,6 @@ impl<'a> NativeRouter<'a> {
                 .read_prefix(MAX_UPSTREAM_ERROR_BYTES)
                 .await
                 .map_err(|error| read_error(error.kind()))?;
-            if is_explicit_context_error(status, &content_type, &raw) {
-                return Err(NativeHttpError::context(selected));
-            }
             return Err(upstream_http_error(
                 status,
                 &content_type,

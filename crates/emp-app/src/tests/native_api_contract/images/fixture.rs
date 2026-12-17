@@ -61,19 +61,20 @@ impl ImageUpstream {
                     let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
                     let mut input = deadline.io(&socket);
                     let mut websocket = WebSocketConnection::new(&mut input);
-                    let text = receive_upstream_websocket_text(&mut websocket, &deadline)
-                        .unwrap()
-                        .unwrap();
-                    let body = serde_json::from_str(&text).unwrap();
-                    sender
-                        .send(ObservedNativeRequest {
-                            path: head.target.to_owned(),
-                            headers,
-                            body,
-                        })
-                        .unwrap();
-                    websocket.send_json(&json!({"type":"response.created","response":{"id":"response_fixture","status":"in_progress"}})).unwrap();
-                    websocket.send_json(&json!({"type":"response.completed","response":{"id":"response_fixture","object":"response","status":"completed","model":"upstream","output":[]}})).unwrap();
+                    while let Ok(Some(text)) =
+                        receive_upstream_websocket_text(&mut websocket, &deadline)
+                    {
+                        let body = serde_json::from_str(&text).unwrap();
+                        sender
+                            .send(ObservedNativeRequest {
+                                path: head.target.to_owned(),
+                                headers: headers.clone(),
+                                body,
+                            })
+                            .unwrap();
+                        websocket.send_json(&json!({"type":"response.created","response":{"id":"response_fixture","status":"in_progress"}})).unwrap();
+                        websocket.send_json(&json!({"type":"response.completed","response":{"id":"response_fixture","object":"response","status":"completed","model":"upstream","output":[]}})).unwrap();
+                    }
                     continue;
                 }
                 let request = finish_native_request(&socket, raw);

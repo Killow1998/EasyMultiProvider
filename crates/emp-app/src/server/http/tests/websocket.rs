@@ -939,40 +939,16 @@ pub(super) fn native_fixture(address: SocketAddr) -> Fixture {
 const NATIVE_CREATE: &[u8] =
     br#"{"type":"response.create","model":"gpt-fixture","input":"drain fixture"}"#;
 
-async fn reject_native_upgrade(
-    listener: &AsyncListener,
-    delay: Duration,
-) -> (AsyncStream, std::time::Instant) {
-    let (mut ws, _) = listener.accept().await.unwrap();
-    let request = String::from_utf8(head(&mut ws).await.unwrap()).unwrap();
-    assert_eq!(
-        parse_request(&request).unwrap().header("Upgrade"),
-        Some("websocket")
-    );
-    if !delay.is_zero() {
-        tokio::time::sleep(delay).await;
-    }
-    let rejected_at = std::time::Instant::now();
-    ws.write_all(
-        b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-    )
-    .await
-    .unwrap();
-    ws.shutdown().await.unwrap();
-    (ws, rejected_at)
-}
-
 #[test]
-fn native_http_fallback_drain_cancels_open_and_allows_restore() {
+fn native_upgrade_rejection_reaches_codex_without_a_second_request() {
     let listener = TcpListener::bind(LOOPBACK).unwrap();
     listener.set_nonblocking(true).unwrap();
     native_fixture(listener.local_addr().unwrap()).run_wire(async |fixture, address| {
         let listener = AsyncListener::from_std(listener).unwrap();
-        let session = fixture.session();
         let wire = upgrade(
             fixture.port(),
             "/v1/responses",
-            &session,
+            &fixture.session(),
             &["originator: codex_cli_rs"],
             &[],
         );
@@ -983,128 +959,25 @@ fn native_http_fallback_drain_cancels_open_and_allows_restore() {
             .write_all(&websocket_frame(0x81, MASK, NATIVE_CREATE))
             .await
             .unwrap();
-        receive_event(&mut client, "codex.response.metadata").await;
-        let deadline = Deadline::after(wire_timeout());
-        let (_rejected, _) = timeout(
-            deadline.remaining(),
-            reject_native_upgrade(&listener, Duration::ZERO),
+        let (mut ws, _) = timeout(wire_timeout().duration(), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let request = String::from_utf8(head(&mut ws).await.unwrap()).unwrap();
+        assert_eq!(
+            parse_request(&request).unwrap().header("Upgrade"),
+            Some("websocket")
+        );
+        ws.write_all(
+            b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )
         .await
-        .expect("native upstream WebSocket upgrade request");
-        deadline
-            .accept((), "rejected native WebSocket upgrade")
-            .unwrap();
-        let mut upstream = timeout(deadline.remaining(), async {
-            let (mut http, _) = listener.accept().await.unwrap();
-            let request = String::from_utf8(head(&mut http).await.unwrap()).unwrap();
-            let request = parse_request(&request).unwrap();
-            assert_eq!(request.method, crate::http::request::RequestMethod::Post);
-            let mut body = vec![0; request.header("Content-Length").unwrap().parse().unwrap()];
-            http.read_exact(&mut body).await.unwrap();
-            let body = emp_transport::decode_content(
-                body,
-                request.header("Content-Encoding").unwrap_or(""),
-                4 * 1024 * 1024,
-                None,
-            )
-            .unwrap();
-            assert_eq!(
-                serde_json::from_slice::<Value>(&body).unwrap()["model"],
-                "gpt-fixture"
-            );
-            http
-        })
-        .await
-        .expect("native HTTP fallback POST after 426");
-        deadline.accept((), "native HTTP fallback POST").unwrap();
-        let restore = begin_restore(fixture, address, &session);
-        assert_eq!(
-            read_websocket_frame(&mut client.io, false, &Deadline::after(wire_timeout())).await,
-            (0x88, close_payload(1001, "EMP connection is draining")),
-        );
-        assert_eq!(
-            timeout(wire_timeout().duration(), upstream.read(&mut [0]))
-                .await
-                .expect("drain must cancel the request waiting for HTTP response headers")
-                .unwrap(),
-            0,
-        );
-        let reply = timeout(wire_timeout().duration(), restore)
-            .await
-            .expect("restore must complete without waiting for the upstream")
-            .unwrap();
-        assert_status(&reply, 200);
-        assert_eq!(
-            fixture.server.state.lifecycle.admission.active_websockets(),
-            0
-        );
+        .unwrap();
+        ws.shutdown().await.unwrap();
+        let rejection = receive_event(&mut client, "error").await;
+        assert_eq!(rejection["status"], 426);
+        assert_eq!(rejection["error"]["code"], "websocket_connection_failed");
     });
-}
-
-#[test]
-fn native_http_fallback_open_error_uses_sse_transport_and_fallback_clock() {
-    {
-        let listener = TcpListener::bind(LOOPBACK).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        native_fixture(listener.local_addr().unwrap()).run_wire(async |fixture, address| {
-            let listener = AsyncListener::from_std(listener).unwrap();
-            let session = fixture.session();
-            let wire = upgrade(
-                fixture.port(),
-                "/v1/responses",
-                &session,
-                &["originator: codex_cli_rs", "Session-Id: fallback-open-error"],
-                &[],
-            );
-            let mut client = RawClient::request(address, &wire).await;
-            assert_upgrade(&client);
-            client.io.write_all(&websocket_frame(0x81, MASK, NATIVE_CREATE)).await.unwrap();
-
-            let ws_handshake_delay = Duration::from_millis(400);
-            let deadline = Deadline::after(wire_timeout());
-            let (_rejected, fallback_started) = timeout(deadline.remaining(), reject_native_upgrade(&listener, ws_handshake_delay))
-                .await.expect("native upstream WebSocket upgrade request");
-        deadline.accept((), "rejected native WebSocket upgrade").unwrap();
-            let http_wait_ms = timeout(deadline.remaining(), async {
-                let (mut http, _) = listener.accept().await.unwrap();
-                let request = String::from_utf8(head(&mut http).await.unwrap()).unwrap();
-                let request = parse_request(&request).unwrap();
-                assert_eq!(request.method, crate::http::request::RequestMethod::Post);
-                let mut body = vec![0; request.header("Content-Length").unwrap().parse().unwrap()];
-                http.read_exact(&mut body).await.unwrap();
-                let http_wait_started = std::time::Instant::now();
-                tokio::time::sleep(ws_handshake_delay / 4).await;
-                let http_wait_ms = http_wait_started.elapsed().as_millis() as u64;
-                http.write_all(
-                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                ).await.unwrap();
-                http.shutdown().await.unwrap();
-                http_wait_ms
-            }).await.expect("native HTTP fallback POST after 426");
-        deadline.accept((), "native HTTP fallback POST").unwrap();
-            let error = receive_event(&mut client, "error").await;
-            let fallback_elapsed_ms = fallback_started.elapsed().as_millis() as u64;
-            assert_eq!(error["status"], 403);
-
-            let calls = exchange_wire(address, &request(fixture.port(), "GET", "/api/calls?start=0&end=9999999999", &[&session], &[]), false).await;
-            let calls = json_body(&calls);
-            let record = calls["records"].as_array().unwrap().iter()
-                .find(|record| record["session_id"] == "fallback-open-error").unwrap();
-            assert_eq!(record["status"], 403);
-            assert_eq!(record["error_origin"], "upstream");
-            assert_eq!(record["state"], "failed");
-            let duration_ms = record["duration_ms"].as_u64().unwrap();
-            assert!(
-                duration_ms >= http_wait_ms,
-                "call duration {duration_ms} ms is below the HTTP upstream wait of {http_wait_ms} ms"
-            );
-            assert!(
-                duration_ms <= fallback_elapsed_ms,
-                "call duration {duration_ms} ms exceeds the HTTP fallback window of {fallback_elapsed_ms} ms"
-            );
-            assert_eq!(record["transport"], "sse");
-        });
-    }
 }
 
 #[test]

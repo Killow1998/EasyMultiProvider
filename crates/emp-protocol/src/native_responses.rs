@@ -135,7 +135,7 @@ fn native_input(source: &Value) -> Result<Value, NativeProjectionError> {
 pub fn project_request(body: &Map<String, Value>) -> Result<Value, NativeProjectionError> {
     let mut projected = body
         .iter()
-        .filter(|(key, _)| key.as_str() != "input")
+        .filter(|(key, _)| key.as_str() != "input" && !key.starts_with("_emp_"))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<Map<String, Value>>();
     projected.insert(
@@ -143,49 +143,6 @@ pub fn project_request(body: &Map<String, Value>) -> Result<Value, NativeProject
         native_input(body.get("input").unwrap_or(&Value::Null))?,
     );
     Ok(Value::Object(projected))
-}
-
-/// Match the explicit pre-generation rejection, never a generic input error.
-pub fn persisted_input_lookup_rejected(event: &Value) -> bool {
-    event["type"] == "error"
-        && event["status"] == 400
-        && event["error"]["code"] == "unsupported_parameter"
-        && event["error"]["param"] == "input"
-        && matches!(
-            event["error"]["message"].as_str(),
-            Some(
-                "Supplied input item IDs require persisted-item lookup that is not supported by rustponsesapi."
-                    | "This request does not support user-supplied input item IDs."
-            )
-        )
-}
-
-/// Inline text/media and tool declarations do not need a persisted lookup.
-/// References, opaque native items and tool-call/output identities stay intact.
-pub fn remove_inline_input_ids(body: &mut Value) -> usize {
-    let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
-        return 0;
-    };
-    input
-        .iter_mut()
-        .filter_map(|item| {
-            let inline = match item["type"].as_str() {
-                Some("message") => item["content"].is_array(),
-                Some("additional_tools") => item["tools"].is_array(),
-                _ => false,
-            };
-            if inline
-                && item
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| !id.is_empty())
-            {
-                item.as_object_mut()?.remove("id")
-            } else {
-                None
-            }
-        })
-        .count()
 }
 
 #[cfg(test)]

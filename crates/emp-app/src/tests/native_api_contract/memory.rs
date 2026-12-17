@@ -3,8 +3,14 @@ use super::*;
 
 #[test]
 fn memory_websocket_pause_keeps_the_connection_usable_for_normal_turns() {
+    let upstream = super::continuation::fixture::Upstream::start(1024 * 1024);
     let (_directory, server) =
-        crate::tests::memory_routing_contract::fixture("http://127.0.0.1:9/v1");
+        crate::tests::memory_routing_contract::fixture(&format!("http://{}/v1", upstream.address));
+    std::fs::write(
+        &server.state.backend.codex.auth_path,
+        br#"{"tokens":{"access_token":"fixture-access","account_id":"fixture-owner"}}"#,
+    )
+    .unwrap();
     server
         .state
         .backend

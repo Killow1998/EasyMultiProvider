@@ -293,13 +293,6 @@ impl RequestObservation {
         }
     }
 
-    pub(crate) fn native_prefill_sent(&mut self, bytes: usize) {
-        let facts = self.native_continuation();
-        facts.prefill_requests += 1;
-        facts.prefill_application_bytes =
-            facts.prefill_application_bytes.saturating_add(bytes as u64);
-    }
-
     pub(crate) fn native_continuation(&mut self) -> &mut super::continuation::NativeContinuation {
         self.continuation.get_or_insert_with(Default::default)
     }

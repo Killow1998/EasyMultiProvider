@@ -4,13 +4,13 @@ use emp_test_support::test_timeout;
 
 #[test]
 fn responses_websocket_keeps_connection_and_requests_full_recovery_for_missing_previous() {
-    let upstream = NativeSseUpstream::start(false);
-    let (_directory, server) = native_alias_server(&upstream.base_url());
+    let upstream = super::continuation::fixture::Upstream::start(1024 * 1024);
+    let (_directory, server, model) = super::continuation::fixture::server(&upstream, false);
     let cookie = session_header(&server);
     let mut stream = TcpStream::connect(server.local_addr()).unwrap();
     let mut request = format!("GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\noriginator: codex_cli_rs\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{cookie}\r\nAuthorization: Bearer caller\r\nthread-id: websocket-thread\r\n\r\n",server.local_addr().port()).into_bytes();
     request.extend_from_slice(&masked_websocket_text(
-        &json!({"type":"response.create","model":"native/alias","input":"hello"}),
+        &json!({"type":"response.create","model":model,"input":[{"role":"user","content":"hello"}]}),
     ));
     stream.write_all(&request).unwrap();
     stream.flush().unwrap();
@@ -41,17 +41,12 @@ fn responses_websocket_keeps_connection_and_requests_full_recovery_for_missing_p
     assert!(
         events
             .iter()
-            .any(|event| event["type"] == "response.metadata")
+            .any(|event| event["type"] == "response.created")
     );
-    assert!(
-        events
-            .iter()
-            .any(|event| event["type"] == "response.output_text.delta")
-    );
-    assert_eq!(events.last().unwrap()["response"]["model"], "upstream");
+    assert_eq!(events.last().unwrap()["response"]["model"], "gpt-fixture");
     send_masked_websocket_text(
         &mut stream,
-        &json!({"type":"response.create","model":"native/alias","previous_response_id":"resp_stream","input":[]}),
+        &json!({"type":"response.create","model":model,"previous_response_id":"resp_stream","input":[]}),
     );
     assert_eq!(
         receive_websocket_json(&mut stream)["type"],
@@ -61,7 +56,7 @@ fn responses_websocket_keeps_connection_and_requests_full_recovery_for_missing_p
     assert_eq!(recovery["error"]["code"], "previous_response_not_found");
     send_masked_websocket_text(
         &mut stream,
-        &json!({"type":"response.create","model":"native/alias","generate":false,"input":[]}),
+        &json!({"type":"response.create","model":model,"generate":false,"input":[]}),
     );
     assert_eq!(
         receive_websocket_json(&mut stream)["type"],
@@ -114,10 +109,7 @@ fn responses_websocket_keeps_connection_and_requests_full_recovery_for_missing_p
             .any(|r| r["state"] == "recovery_required"
                 && r["error_code"] == "previous_response_not_found")
     );
-    assert_eq!(
-        warmup["response"]["id"], "",
-        "HTTP warmup has no resumable server history"
-    );
+    assert!(!warmup["response"]["id"].as_str().unwrap().is_empty());
     let mask = [5u8, 6, 7, 8];
     let close = [0x03u8, 0xe8];
     let mut frame = vec![0x88, 0x80 | 2];
@@ -130,10 +122,6 @@ fn responses_websocket_keeps_connection_and_requests_full_recovery_for_missing_p
     );
     stream.write_all(&frame).unwrap();
     stream.flush().unwrap();
-    let observed = upstream.observed();
-    assert_eq!(observed.headers["authorization"], "Bearer caller");
-    assert_eq!(observed.headers["thread-id"], "websocket-thread");
-    assert_eq!(observed.body["stream"], true);
     drop(stream);
     server.shutdown().unwrap();
 }
@@ -240,8 +228,8 @@ fn responses_websocket_streams_first_external_event_and_cancels_on_disconnect() 
 
 #[test]
 fn generic_websocket_client_receives_only_public_responses_events() {
-    let upstream = NativeSseUpstream::start(false);
-    let (_directory, server) = native_alias_server(&upstream.base_url());
+    let upstream = super::continuation::fixture::Upstream::start(1024 * 1024);
+    let (_directory, server, model) = super::continuation::fixture::server(&upstream, false);
     let mut socket = TcpStream::connect(server.local_addr()).unwrap();
     write!(socket, "GET /v1/responses HTTP/1.1\r\nHost: {}\r\n{}\r\nAuthorization: Bearer fixture\r\nUser-Agent: async-openai\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",server.local_addr(),session_header(&server)).unwrap();
     let mut socket = Deadline::after(test_timeout(Duration::from_secs(5))).io(socket);
@@ -254,7 +242,7 @@ fn generic_websocket_client_receives_only_public_responses_events() {
     assert!(head.starts_with(b"HTTP/1.1 101"));
     send_masked_websocket_text(
         &mut socket,
-        &json!({"type":"response.create","model":"native/alias","input":"hello"}),
+        &json!({"type":"response.create","model":model,"input":[{"role":"user","content":"hello"}]}),
     );
     loop {
         let event = receive_websocket_json(&mut socket);
