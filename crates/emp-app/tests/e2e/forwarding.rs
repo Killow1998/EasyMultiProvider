@@ -444,7 +444,7 @@ fn native_and_imported_subscription_routes_keep_credentials_and_catalogs_separat
             request.body.expect("native request JSON")["model"],
             "subscription-model"
         );
-        upstream.assert_idle();
+        upstream.assert_no_forwarded();
     }
 }
 
