@@ -150,7 +150,18 @@ fn compaction_keeps_recent_tool_pairs_and_preserves_summary_shape() {
     .expect("compaction succeeds");
 
     let input = result["input"].as_array().expect("compacted input");
-    assert!(!requests.is_empty());
+    assert!(requests.len() > 1);
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.to_string().contains("Merge the visible"))
+    );
+    assert!(
+        input[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("summary 1\n\nsummary 2")
+    );
     assert!(requests.iter().all(|request| {
         request["stream"] == false
             && request["tools"] == json!([])
@@ -222,9 +233,9 @@ fn interrupted_compaction_reuses_only_successful_batches() {
         .collect();
     input.push(json!({"role":"user","content":"final turn"}));
     let body = json!({"model":"fixture","input":input,"_emp_active_input_start":32,"max_output_tokens":32});
-    let cache = SummaryCache::default();
+    let mut cache = SummaryCache::default();
     let mut successful = Vec::new();
-    for failure in [Some("map"), Some("merge"), None] {
+    for failure in [Some("map"), Some("merge"), Some("oversized"), None] {
         let mut stats = SummaryStats::default();
         let result = compact_with_cache(
             &body,
@@ -232,6 +243,7 @@ fn interrupted_compaction_reuses_only_successful_batches() {
             1200,
             Some((&cache, &["thread", "route", "model"])),
             &mut stats,
+            |_| false,
             |request| {
                 assert!(!successful.contains(request));
                 let prompt =
@@ -243,22 +255,32 @@ fn interrupted_compaction_reuses_only_successful_batches() {
                 {
                     return Err(());
                 }
+                if failure == Some("oversized") && prompt == super::summary::REDUCE_PROMPT {
+                    return Ok("x".repeat(6000));
+                }
                 successful.push(request.clone());
                 Ok(format!("checkpoint {}", successful.len()))
             },
         );
-        assert_eq!(stats.failed_stage, failure);
-        if failure.is_some() {
-            assert_eq!(result.unwrap_err(), "summary_call_failed");
-            assert_eq!(cache.encode_checkpoints(), b"[]");
-        } else {
-            assert!(stats.batch_hits > 2);
-            assert_eq!(stats.map_calls, 0);
-            assert_eq!(
-                result.unwrap()["input"].as_array().unwrap().last().unwrap()["content"],
-                "final turn"
-            );
+        match failure {
+            Some("oversized") => {
+                assert_eq!(result.unwrap_err(), "compaction_result_over_budget");
+                assert_eq!(stats.map_calls, 0);
+            }
+            Some(stage) => {
+                assert_eq!(stats.failed_stage, Some(stage));
+                assert_eq!(result.unwrap_err(), "summary_call_failed");
+            }
+            None => {
+                assert!(stats.batch_hits > 2);
+                assert_eq!(stats.map_calls, 0);
+                assert_eq!(
+                    result.unwrap()["input"].as_array().unwrap().last().unwrap()["content"],
+                    "final turn"
+                );
+            }
         }
+        cache = SummaryCache::from_checkpoints(&cache.encode_checkpoints());
     }
 }
 
@@ -277,6 +299,7 @@ fn shared_prefix_is_reused_and_extended_without_mixing_branch_history() {
             1200,
             Some((&cache, &["parent", route])),
             &mut SummaryStats::default(),
+            |_| true,
             |body| {
                 calls.push(body.to_string());
                 Ok(answer.to_owned())

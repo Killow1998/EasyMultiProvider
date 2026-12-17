@@ -1,6 +1,7 @@
 use super::Turn;
 use super::socket::{ClientRequest, Downstream, DownstreamEvent, PendingTurns};
 use crate::app::ServerState;
+use crate::services::compaction;
 use crate::services::events::stream_event_activity;
 use crate::services::events::terminal_stream_event;
 use crate::services::native_connections::{RouteKey, TransportState};
@@ -82,8 +83,16 @@ impl NativeSession {
             hooks,
             ..
         } = turn;
+        let portable = route.dialect != emp_domain::Dialect::CodexNative
+            && compaction::has_trailing_compaction_trigger(request_body);
+        let summary = portable.then(|| {
+            let mut summary = compaction::compaction_summary_body(request_body);
+            summary["previous_response_id"] = request_body["previous_response_id"].clone();
+            summary
+        });
+        let payload = summary.as_ref().unwrap_or(request_body);
         let (plan, identity) = match tokio::task::block_in_place(|| {
-            native::websocket_plan(state, route, config, request_body, request_headers)
+            native::websocket_plan(state, route, config, payload, request_headers)
         }) {
             Ok(plan) => plan,
             Err(error) => {
@@ -218,7 +227,7 @@ impl NativeSession {
                 route,
                 request_body,
                 request_headers,
-                "responses",
+                if portable { "compact" } else { "responses" },
                 hooks,
             )
             .started_at(websocket.observation.execution_started())
@@ -281,6 +290,7 @@ impl NativeSession {
             let mut projected_error = false;
             let mut received_upstream_event = false;
             let mut delivered_output = false;
+            let mut summary_items = Vec::new();
             let mut before_generation = true;
             let mut connection_expired = false;
             loop {
@@ -366,6 +376,35 @@ impl NativeSession {
                 };
                 usage.observe_upstream(&event);
                 terminal = terminal_stream_event(&event);
+                if portable {
+                    if event["type"] == "response.output_item.done"
+                        && event["item"]["type"] == "message"
+                    {
+                        summary_items.push(event["item"].take());
+                    }
+                    if !terminal {
+                        continue;
+                    }
+                    upstream.last_response = None;
+                    if event["type"] == "response.completed"
+                        || event["type"] == "response.incomplete"
+                            && event["response"]["incomplete_details"]["reason"] != "interrupted"
+                    {
+                        let response = &mut event["response"];
+                        if response["output"].as_array().is_none_or(Vec::is_empty) {
+                            response["output"] = Value::Array(summary_items);
+                        }
+                        let result = compaction::external_compaction_result(request_body, response);
+                        if matches!(
+                            super::http_stream::send_compaction(result, turn, websocket, false)
+                                .await,
+                            super::TurnResult::Closed
+                        ) {
+                            return NativeTurnResult::Closed;
+                        }
+                        break;
+                    }
+                }
                 let sent = if upstream.stateless {
                     websocket.send_stateless_json(&mut event, true).await
                 } else {

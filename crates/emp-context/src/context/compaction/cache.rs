@@ -40,17 +40,19 @@ impl SummaryCache {
         let entries = self.entries.lock().expect("history summaries");
         let checkpoints = entries
             .iter()
-            .filter_map(|entry| Some((entry.prefix, entry.units?, entry.summary.as_ref())))
+            .map(|entry| (entry.prefix, entry.units, entry.summary.as_ref()))
             .collect::<Vec<_>>();
         serde_json::to_vec(&checkpoints).expect("serialize history checkpoints")
     }
 
     pub fn from_checkpoints(bytes: &[u8]) -> Self {
         let cache = Self::default();
-        if let Ok(entries) = serde_json::from_slice::<Vec<(Fingerprint, usize, String)>>(bytes) {
+        if let Ok(entries) =
+            serde_json::from_slice::<Vec<(Fingerprint, Option<usize>, String)>>(bytes)
+        {
             for (prefix, count, summary) in entries {
-                if count > 0 && !summary.is_empty() {
-                    cache.insert(prefix, Some(count), &summary);
+                if count != Some(0) && !summary.is_empty() {
+                    cache.insert(prefix, count, &summary);
                 }
             }
         }
@@ -67,6 +69,13 @@ impl SummaryCache {
             })
             .max_by_key(|(count, _)| *count)
             .map(|(count, entry)| (count, Arc::clone(&entry.summary)))
+    }
+
+    pub(super) fn remove_batches(&self, keys: &[Fingerprint]) {
+        self.entries
+            .lock()
+            .expect("history summaries")
+            .retain(|entry| entry.units.is_some() || !keys.contains(&entry.prefix));
     }
 
     pub(super) fn batch(&self, key: Fingerprint) -> Option<Arc<str>> {

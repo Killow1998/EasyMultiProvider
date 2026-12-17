@@ -142,6 +142,10 @@ pub(crate) fn prepare_destination_context(
             )
         }),
         &mut stats,
+        |request| {
+            assess_destination_context(&candidate, context_guard_body(request).as_ref())
+                .is_ok_and(|assessment| !assessment.blocked())
+        },
         |summary_body| {
             let (ids, request_id) = match (projection_ids(), crate::util::random_hex(8)) {
                 (Ok(ids), Ok(request_id)) => (ids, request_id),
@@ -201,7 +205,10 @@ pub(crate) fn prepare_destination_context(
             }
         },
     );
-    let saved = (scope.is_some() && compacted.is_ok() && stats.map_calls + stats.merge_calls > 0)
+    let completed_calls =
+        stats.map_calls + stats.merge_calls > usize::from(stats.failed_stage.is_some());
+    let resumed_batches = compacted.is_ok() && stats.batch_hits > 0;
+    let saved = (scope.is_some() && (completed_calls || resumed_batches))
         .then(|| state.backend.history_summaries.save(vault));
     state.backend.diagnostics.journal.event(
         "info",

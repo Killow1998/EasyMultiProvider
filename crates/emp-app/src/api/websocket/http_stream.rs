@@ -51,12 +51,21 @@ pub(super) async fn serve_compaction(
         );
         Ok(response)
     });
+    send_compaction(result, turn, websocket, monitor.is_interrupted()).await
+}
+
+pub(super) async fn send_compaction(
+    result: Result<Value, CompactionError>,
+    turn: &Turn,
+    websocket: &mut super::ObservedWebSocket<'_>,
+    interrupted: bool,
+) -> TurnResult {
     let response = match result {
         Ok(response) => response,
         Err(error) => {
             let event = match error {
                 CompactionError::Execution(SummaryExecutionError::Disconnected) => {
-                    return if monitor.is_interrupted() {
+                    return if interrupted {
                         TurnResult::Finished
                     } else {
                         TurnResult::Closed
@@ -92,8 +101,12 @@ pub(super) async fn serve_compaction(
     };
     match emp_router::response_json_stream_events(response, &turn.ids, false) {
         Ok(events) => {
-            for event in events {
-                if websocket.send_json(&event).await.is_err() {
+            for mut event in events {
+                if websocket
+                    .send_stateless_json(&mut event, false)
+                    .await
+                    .is_err()
+                {
                     return TurnResult::Closed;
                 }
             }

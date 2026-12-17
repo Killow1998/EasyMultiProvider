@@ -328,7 +328,7 @@ impl HttpClient {
             ResponseWait::Caller => request.send().await,
             ResponseWait::Policy => tokio::time::timeout(send_timeout, request.send())
                 .await
-                .map_err(|_| HttpTransportError::new(HttpTransportErrorKind::ConnectTimeout))?,
+                .map_err(|_| HttpTransportError::new(HttpTransportErrorKind::ReadTimeout))?,
         }
         .map_err(|error| {
             map_send_error(

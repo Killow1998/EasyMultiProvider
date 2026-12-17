@@ -560,10 +560,13 @@ async fn responses_turns(
             .observation
             .native_continuation()
             .downstream_decoded_bytes = Some(decoded_bytes);
-        let stateful = route.dialect == emp_domain::Dialect::CodexNative
+        let compact = crate::services::compaction::has_trailing_compaction_trigger(&request_body);
+        let native = route.dialect == emp_domain::Dialect::CodexNative;
+        let incremental = request_body["previous_response_id"].is_string();
+        let stateful = native
             || (route.can_try_cpa_websocket()
                 && request_body["generate"] != false
-                && !crate::services::compaction::has_trailing_compaction_trigger(&request_body));
+                && (!compact || incremental));
         if let Some(reason) = native_session.check_scope(
             stateful,
             &request_scope,
@@ -582,10 +585,13 @@ async fn responses_turns(
                 .await;
             continue;
         }
-        let request_body = match context
-            .prepare_websocket(request_body, websocket.observation, monitor)
-            .await
-        {
+        let preparation = context.prepare_websocket(request_body, websocket.observation, monitor);
+        let portable_codex = !native && websocket.codex;
+        let prepared = websocket
+            .inner
+            .with_keepalive(portable_codex && !incremental, preparation)
+            .await;
+        let request_body = match prepared {
             Ok(body) => body,
             Err(error) => {
                 let Some(event) = prepare_websocket_error(state, error, websocket.observation)
@@ -609,7 +615,14 @@ async fn responses_turns(
             hooks,
         };
         if stateful {
-            match native_session.serve(state, &turn, &mut websocket).await {
+            let result = websocket
+                .inner
+                .with_keepalive(
+                    portable_codex && compact,
+                    native_session.serve(state, &turn, &mut websocket),
+                )
+                .await;
+            match result {
                 NativeTurnResult::Finished => continue,
                 NativeTurnResult::Closed => return,
                 NativeTurnResult::HttpFallback => {}
@@ -634,11 +647,14 @@ async fn responses_turns(
             &mut websocket,
             std::mem::take(&mut native_session.pending_request),
         );
-        let result = if turn.route.dialect != emp_domain::Dialect::CodexNative
-            && crate::services::compaction::has_trailing_compaction_trigger(&turn.body)
-        {
-            let result =
-                http_stream::serve_compaction(state, &turn, &mut websocket, &mut monitor).await;
+        let result = if compact {
+            let result = websocket
+                .inner
+                .with_keepalive(
+                    portable_codex,
+                    http_stream::serve_compaction(state, &turn, &mut websocket, &mut monitor),
+                )
+                .await;
             control
                 .finish(&mut websocket, &mut native_session.pending_request, result)
                 .await

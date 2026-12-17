@@ -504,6 +504,23 @@ fn cpa_websocket_continues_across_models_and_tools_only_with_the_same_provider_a
         &small_request("pool/first", Some(&id), "window-one"),
     );
     assert!(answer["response"]["output"][0]["content"][0]["text"] == tag);
+    let mut compact = small_request("pool/first", Some(&completed(answer)), "window-one");
+    compact["input"] = json!([
+        {"type":"function_call_output","call_id":"last_tool","output":"latest result"},
+        {"type":"compaction_trigger"}
+    ]);
+    let checkpoint = turn_observing(&mut client, &compact, |event| {
+        assert_ne!(event["type"], "response.output_text.delta");
+    });
+    assert_eq!(checkpoint["type"], "response.completed");
+    assert_eq!(checkpoint["response"]["id"], "");
+    assert_eq!(checkpoint["response"]["output"][0]["type"], "compaction");
+    assert!(
+        checkpoint["response"]["output"][0]["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .starts_with("emp1:")
+    );
     let traffic = upstream.traffic.lock().unwrap();
     assert_eq!((traffic.ws_connections, traffic.http_requests), (1, 0));
     assert!(traffic.application_bytes < tag.len() + 4096);

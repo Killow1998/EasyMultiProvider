@@ -310,7 +310,8 @@ impl Upstream {
                                 output.push(json!({"type":"function_call","call_id":"call_fixture","name":"read","arguments":"{}","status":"completed"}));
                             } else {
                                 assert!(body["previous_response_id"].is_string());
-                                assert_eq!(body["input"].as_array().unwrap().len(),1);
+                                let input = body["input"].as_array().unwrap();
+                                assert_eq!(input.len(), if sequence == 4 { 2 } else { 1 });
                                 if sequence == 2 {
                                     assert_eq!(body["model"],"second");
                                     assert_eq!(body["input"][0]["call_id"],"call_fixture");
@@ -318,7 +319,18 @@ impl Upstream {
                                 } else {
                                     assert_eq!(body["model"],"first");
                                 }
-                                output.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":tag}]}));
+                                if sequence == 4 {
+                                    assert_eq!(input[0]["call_id"], "last_tool");
+                                    assert_eq!(input[0]["output"], "latest result");
+                                    assert_eq!(input[1]["content"][0]["text"], crate::services::compaction::COMPACTION_PROMPT);
+                                    ws.send_json(&json!({"type":"response.output_text.delta","delta":"summary"})).unwrap();
+                                    ws.send_json(&json!({"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"summary"}]}})).unwrap();
+                                } else {
+                                    output.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":tag}]}));
+                                    if sequence == 3 {
+                                        output.push(json!({"type":"function_call","call_id":"last_tool","name":"read","arguments":"{}","status":"completed"}));
+                                    }
+                                }
                             }
                         }
                         if !warmup && matches!(fault, Fault::IdlePing { .. } | Fault::RejectInlineIds(_) | Fault::DisconnectFullOnce | Fault::DisconnectIncremental | Fault::RejectIncremental | Fault::StatelessCpa | Fault::BusyCpa) {

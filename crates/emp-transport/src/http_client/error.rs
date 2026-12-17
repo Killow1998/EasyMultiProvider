@@ -73,8 +73,10 @@ impl From<HttpClientPolicyError> for HttpTransportError {
 }
 
 pub(super) fn map_send_error(error: reqwest::Error, proxied: bool) -> HttpTransportError {
-    let kind = if error.is_timeout() {
+    let kind = if error.is_timeout() && error.is_connect() {
         HttpTransportErrorKind::ConnectTimeout
+    } else if error.is_timeout() {
+        HttpTransportErrorKind::ReadTimeout
     } else {
         classify_source(&error, proxied && error.is_connect())
     };
