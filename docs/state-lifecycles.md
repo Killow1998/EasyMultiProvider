@@ -201,7 +201,7 @@ receipt, preserving the distinction between queued and delivered writes.
 
 | ID | Owner | Phases / transition triggers | Representation and boundary |
 |---|---|---|---|
-| H01 | [History scan](../crates/emp-codex/src/sessions/read/scan.rs), [replay](../crates/emp-codex/src/sessions/read/replay.rs) | Read records → identify turn/window/ordinal boundaries → materialize selected prefix or fail | I. Do not confuse complete file traversal with complete recoverable history. |
+| H01 | [History reader](../crates/emp-codex/src/sessions/read.rs), [tool timing](../crates/emp-codex/src/sessions/read/tool_timing.rs) | Locate the rollout → read matching tool activity → return timings | I. Tool timing does not supply history for inference. |
 | H02 | [History preparation](../crates/emp-context/src/preparation.rs), [tool pairs](../crates/emp-context/src/tool_pairs.rs) | Read the supplied window → project checkpoints and tool pairs → destination-ready input | I. Switching services does not load thread or parent archives. |
 | H03 | [Compaction](../crates/emp-context/src/context/compaction.rs), [service](../crates/emp-app/src/services/compaction.rs) | Budget context → choose complete units → compact → checkpoint / error | I. Context limits and legal tool-pair boundaries both constrain transition. |
 | H04 | [History repair transaction](../crates/emp-codex/src/sessions/repair/transaction.rs), [selection](../crates/emp-codex/src/sessions/repair/selection.rs) | Inspect → select → stage → prepare → commit / preserve original; unavailable writer → skip | M. File locks and staged records protect existing user history, not theoretical duplicate checks. |
@@ -210,14 +210,10 @@ receipt, preserving the distinction between queued and delivered writes.
 | H07 | [Model observations](../crates/emp-router/src/model_observation.rs) | Observe headers / first event → collect model, effort and timing → reconcile terminal metadata | I. Conflicting observations and missing observations are different results. |
 | H08 | [Chat text](../crates/emp-protocol/src/chat_text.rs) | Accumulate marker prefix / backticks → emit text, enter/leave code span, or reject tool markup | I. Stream chunk boundaries must not become user-visible content boundaries; code fences are parser state. |
 
-Paginated history replays ancestors oldest first within frozen byte and ordinal
-bounds; only the newest eligible compaction can seed reverse replay, which
-preserves prefix control/model state, checks ordinals through the anchor, and
-uses full replay for opaque checkpoints, missing anchors or invalid seed/suffix
-state, while legacy non-paginated histories may use visible summaries.
-Rollback precedes failed-turn filtering and clears the inherited active turn;
-exact checkpoint lookup and replay share fork bounds, and later segments check
-checkpoint ambiguity while the client supplies the post-checkpoint tail.
+Codex supplies the working window. EMP does not replay the parent conversation
+to fill an opaque checkpoint. The encrypted summary cache can reuse a matching
+prefix for the same conversation, destination and budget. Completed batches
+remain available until a usable checkpoint replaces them.
 
 History repair keeps replacement arrays empty in checkpoints and writes the
 canonical response items immediately afterward to bound checkpoint size.

@@ -1,7 +1,7 @@
 use super::*;
 
 const ALLOWED: &[(&str, usize)] = &[
-    ("docs/architecture.md", 16),
+    ("docs/architecture.md", 14),
     ("docs/backend-workflows.zh-CN.md", 4),
     ("docs/claude-switch-failures.md", 4),
     ("docs/codex-compatibility.md", 3),

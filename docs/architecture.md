@@ -228,7 +228,7 @@ completion directly, without a single-variant result wrapper. Initial request
 preparation and the transport adapters still retain their actual responsibilities.
 
 Preserve meaningful differences: compact does not currently apply auto-review
-routing; WebSocket checks incremental-request scope before history replay;
+routing; WebSocket checks incremental-request scope before preparing the working context;
 protocol fallback must stop after output or tool side effects. Connection-local
 WebSocket continuation stays in the WebSocket adapter. Share these operations
 without replacing them with an oversized universal pipeline.

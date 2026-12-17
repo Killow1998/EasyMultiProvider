@@ -15,7 +15,7 @@ use syn::{
     visit::{self, Visit},
 };
 
-const ALLOWED: &[(&str, usize)] = &[("emp-app", 60), ("emp-codex", 2), ("emp-transport", 9)];
+const ALLOWED: &[(&str, usize)] = &[("emp-app", 57), ("emp-codex", 2), ("emp-transport", 9)];
 
 const SOCKET_TIMEOUTS: &[(&str, usize)] = &[("emp-app", 5)];
 const TEST_SUPPORT_LIB: &str = "crates/emp-test-support/src/lib.rs";
