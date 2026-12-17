@@ -180,11 +180,7 @@ fn execute_inner(
         let successful = operation == "verify"
             || matches!(
                 result.state,
-                "catalog_unverified"
-                    | "emp_loaded"
-                    | "native_loaded"
-                    | "reload_required"
-                    | "stopped_waiting_for_start"
+                "catalog_unverified" | "emp_loaded" | "native_loaded" | "reload_required"
             );
         let error = (!successful).then(|| json!({"message":result.detail}));
         return summary(

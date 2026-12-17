@@ -585,7 +585,7 @@ function renderIntegration(info) {
     restoring: [tr("core.restoring"), tr("core.restoring_native_codex")],
     unavailable: [tr("core.unavailable"), tr("core.emp_status_is_unavailable_try_again")],
   };
-  const runtimeNeedsDisplay = ['catalog_loaded','emp_catalog_absent','stopped_waiting_for_start','reload_required','catalog_unverified','verification_failed'].includes(info.runtime?.state || '');
+  const runtimeNeedsDisplay = ['catalog_loaded','emp_catalog_absent','reload_required','catalog_unverified','verification_failed'].includes(info.runtime?.state || '');
   const view = configuration.state === 'conflict' ? conflictView(configuration)
     : configuration.state === 'emp_applied' || configuration.state === 'native' && runtimeNeedsDisplay ? runtimeView(info.runtime || {})
     : views[configuration.state] || views.unavailable;
@@ -678,7 +678,7 @@ function integrationOutcomeMessage(info, action) {
       : tr("core.the_emp_model_catalog_matches_request_routing_is_unverified");
     if (runtime.state === 'emp_catalog_absent') return tr("core.previous_emp_model_ids_are_absent_native_restoration_and");
     if (runtime.state === 'reload_required') return tr("core.settings_are_saved_the_shared_catalog_is_stale_after");
-    if (runtime.state === 'catalog_unverified' || runtime.state === 'stopped_waiting_for_start') return runtimeView(runtime)[1];
+    if (runtime.state === 'catalog_unverified') return runtimeView(runtime)[1];
     if (runtime.state === 'verification_failed') return tr("core.settings_are_saved_but_the_shared_model_catalog_could");
     return tr("core.settings_are_saved_the_shared_model_catalog_has_not");
   }

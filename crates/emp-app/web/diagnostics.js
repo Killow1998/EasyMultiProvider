@@ -87,7 +87,6 @@ function createDiagnostics({callReports, api, getLanguage, openModal, $, esc, t,
     return {
       catalog_loaded:tr("reports.model_catalog_matches_target_request_route_unverified"),
       emp_catalog_absent:tr("reports.previous_emp_model_ids_are_absent_restoration_unverified"),
-      stopped_waiting_for_start:tr("reports.control_interface_unavailable_catalog_unverified"),
       reload_required:tr("reports.shared_catalog_is_stale_ask_its_owner_to_restart"),
       catalog_unverified:tr("reports.shared_model_catalog_not_yet_verified"),
       verification_failed:tr("reports.shared_model_catalog_could_not_be_read"),

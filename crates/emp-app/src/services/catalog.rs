@@ -51,24 +51,10 @@ impl BackendRoutes {
 }
 
 pub(crate) fn client_catalog(state: &ServerState, config: &Value) -> Value {
-    selected_client_view(state, config, server_catalog(state, config))
+    codex_catalog(config, server_catalog(state, config))
 }
 
-pub(crate) fn client_view(
-    config: &Value,
-    server: Value,
-    version: Option<&str>,
-    with_etag: bool,
-) -> (Value, Option<emp_state::ConfigResult<String>>) {
-    let catalog = codex_catalog(config, server);
-    let etag = with_etag.then(|| emp_state::catalog_etag(&catalog));
-    (
-        emp_codex::merged_catalog::for_client_version(catalog, version),
-        etag,
-    )
-}
-
-fn codex_catalog(config: &Value, server: Value) -> Value {
+pub(crate) fn codex_catalog(config: &Value, server: Value) -> Value {
     let mut catalog = emp_codex::merged_catalog::client_catalog(config, server);
     for model in catalog["models"].as_array_mut().expect("model catalog") {
         if let Some(slug) = model["slug"]
@@ -79,15 +65,6 @@ fn codex_catalog(config: &Value, server: Value) -> Value {
         }
     }
     catalog
-}
-
-fn selected_client_view(state: &ServerState, config: &Value, server: Value) -> Value {
-    let version = state
-        .backend
-        .integration
-        .inventory
-        .selected_trusted_version();
-    client_view(config, server, version.as_deref(), false).0
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]

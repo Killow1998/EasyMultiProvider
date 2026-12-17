@@ -216,7 +216,7 @@ fn project_catalog_drives_management_publication_and_etag_preserving_aero_source
     assert_ne!(etag, before.1);
     assert_eq!(etag, emp_state::catalog_etag(&catalog).unwrap());
     let (older, same_etag) = client(&server, "0.167.0");
-    assert_ne!(older, catalog);
+    assert_eq!(older, catalog);
     assert_eq!(same_etag, etag);
     let (path, _) = crate::services::catalog::refresh_catalog(&server.state).unwrap();
     let published: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -714,7 +714,7 @@ fn unsupported_catalog_addition_is_absent_from_all_views_and_etag() {
             configure(config)
         });
     let before = client(&server, "0.168.0");
-    let older = client(&server, "0.167.0");
+
     let team = catalog_contract(&server, root.path(), json!("host_reply"), |_| {
         let mut unsupported = addition(CONTRIBUTED, "team");
         unsupported["model"]["supported_in_api"] = json!(false);
@@ -741,8 +741,7 @@ fn unsupported_catalog_addition_is_absent_from_all_views_and_etag() {
         CONTRIBUTED
     ));
     assert_eq!(client(&server, "0.168.0"), before);
-    assert_eq!(client(&server, "0.167.0"), older);
-    assert_eq!(published_catalog(&server), older.0);
+    assert_eq!(published_catalog(&server), before.0);
     server.shutdown().unwrap();
     drop(team);
 }

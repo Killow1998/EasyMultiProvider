@@ -50,12 +50,10 @@ pub(crate) fn models_request(
     if request.raw_path() == "/v1/models" {
         crate::services::catalog::request_refresh(state, false);
     }
-    let versions = query_values(request.target, "client_version");
-    let client_version = versions
-        .iter()
-        .find(|version| !version.is_empty())
-        .map(String::as_str);
-    let rich = request.raw_path() == "/v1/models" && client_version.is_some();
+    let rich = request.raw_path() == "/v1/models"
+        && query_values(request.target, "client_version")
+            .iter()
+            .any(|version| !version.is_empty());
     if rich {
         let permit = state.lifecycle.updates().enter();
         let config = state
@@ -97,10 +95,8 @@ pub(crate) fn models_request(
         ));
     }
     if rich {
-        let (catalog, etag) = catalog::client_view(config, catalog.clone(), client_version, true);
-        let etag = etag
-            .expect("rich model ETag")
-            .map_err(|_| EntryError::internal())?;
+        let catalog = catalog::codex_catalog(config, catalog.clone());
+        let etag = emp_state::catalog_etag(&catalog).map_err(|_| EntryError::internal())?;
         return Ok(JsonReply::ok_json(&catalog).with_header("ETag", etag));
     }
     let catalog = emp_codex::merged_catalog::client_catalog(config, catalog.clone());

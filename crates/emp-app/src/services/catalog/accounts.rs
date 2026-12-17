@@ -342,7 +342,7 @@ impl<'a> CatalogPublication<'a> {
             }
             let result = edit
                 .commit_with(selection, |saved, transaction| {
-                    let catalog = super::selected_client_view(self.state, saved, catalog.clone());
+                    let catalog = super::codex_catalog(saved, catalog.clone());
                     transaction.remember(path)?;
                     write(&catalog)?;
                     Ok::<_, emp_state::ConfigError>((model_count(&catalog), true))
@@ -350,7 +350,7 @@ impl<'a> CatalogPublication<'a> {
                 .map_err(|_| DiscoveryError::Unavailable)?;
             (result, edit.published())
         } else {
-            let view = super::selected_client_view(self.state, config, catalog.clone());
+            let view = super::codex_catalog(config, catalog.clone());
             let changed = read_catalog(path).as_ref() != Some(&view);
             if changed {
                 write(&view).map_err(|_| DiscoveryError::Unavailable)?;
