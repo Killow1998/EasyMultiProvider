@@ -80,7 +80,7 @@ function createRoutingSettings({api, getState, draftFor, openModal, closeModal, 
   function open({back} = {}, draft, source) {
     const config = draftFor(() => open({back}), source), state = config.snapshot;
     const eligible = accounts(state);
-    draft ||= {review:state.auto_review_fallback !== false, mode:state.image_routing?.mode || 'follow', account:state.image_routing?.account_id || '', credit:state.image_routing?.credit || {}, memory_model:state.memory_model || '', memory_extraction_model:state.memory_extraction_model ?? state.memory_model ?? '', memory_extraction_effort:state.memory_extraction_effort || '', memory_consolidation_effort:state.memory_consolidation_effort || ''};
+    draft ||= {mode:state.image_routing?.mode || 'follow', account:state.image_routing?.account_id || '', credit:state.image_routing?.credit || {}, memory_model:state.memory_model || '', memory_extraction_model:state.memory_extraction_model ?? state.memory_model ?? '', memory_extraction_effort:state.memory_extraction_effort || '', memory_consolidation_effort:state.memory_consolidation_effort || ''};
     const selected = draft.account || eligible[0]?.id || '';
     const options = eligible.map(account => `<option value="${esc(account.id)}" ${account.id === selected ? 'selected' : ''}>${esc(account.name || account.id)}</option>`).join('');
     const missing = selected && !eligible.some(account => account.id === selected);
@@ -103,7 +103,6 @@ function createRoutingSettings({api, getState, draftFor, openModal, closeModal, 
       return `<div class="setting-row routing-mode"><div class="setting-title collaboration-title"><label for="${stage.id}">${tr(stage.label)}</label><button type="button" class="shadow-help" data-shadow-help="" data-shadow-help-template="${stage.id}_help" aria-label="${esc(tr(stage.label))}" aria-haspopup="dialog" aria-expanded="false" aria-controls="shadow_feedback">?</button><template id="${stage.id}_help"><div class="collaboration-comparison">${tr(stage.help).split('\n\n').map(text => `<p>${esc(text)}</p>`).join('')}${comparison}</div></template></div><div class="memory-routing-controls"><select id="${stage.id}"><option value="">${esc(defaultLabel)}</option>${selectedModel && !models.has(selectedModel) ? `<option value="${esc(selectedModel)}" selected disabled>${esc(selectedModel)} · ${tr('core.unavailable')}</option>` : ''}${options}</select><select id="${stage.id}_effort" aria-label="${esc(tr('models.memory_effort_for', {stage:tr(stage.label)}))}" title="${esc(tr('models.subscription_comparison_effort'))}"></select></div></div><p id="${stage.id}_status" class="setting-help" role="status"></p>`;
     }).join('');
     openModal(title, `<div class="routing-settings">
-      <div class="setting-row"><div class="setting-title collaboration-title"><span id="routing_review_label">${tr("models.auto_review")}</span>${shadowHelp(tr("models.use_another_subscription_when_native_runs_out_of_quota"))}</div><button type="button" class="setting-switch" id="routing_review" role="switch" aria-checked="${draft.review}" aria-labelledby="routing_review_label"></button></div>
       <div class="setting-row routing-mode"><div class="setting-title collaboration-title"><label for="routing_image_mode">${tr("models.image_generation_and_editing")}</label><button type="button" class="shadow-help" data-shadow-help="" data-shadow-help-template="routing_image_help" aria-label="${esc(tr('models.image_generation_and_editing'))}" aria-haspopup="dialog" aria-expanded="false" aria-controls="shadow_feedback">?</button><template id="routing_image_help">${tr('models.image_routing_help').split('\n\n').map(text => `<p>${esc(text)}</p>`).join('')}</template></div><select id="routing_image_mode">${[['follow',tr("models.follow_conversation")],['account',tr("models.specific_account")],['auto',tr("models.automatic")],['credit',tr("models.openai_image_credit")]].map(([mode,label]) => `<option value="${mode}" ${mode === draft.mode ? 'selected' : ''}>${label}</option>`).join('')}</select></div>
       <div class="setting-row routing-account" id="routing_image_account_row" ${draft.mode === 'account' ? '' : 'hidden'}><label class="setting-title" for="routing_image_account">${tr("models.image_account")}</label><select id="routing_image_account"><option value="" ${selected ? '' : 'selected'}>${tr("models.choose_an_account")}</option>${missing ? `<option value="${esc(selected)}" selected disabled>${esc(selected)} · ${tr("core.unavailable")}</option>` : ''}${options}</select></div>
       <div id="routing_image_credit" class="settings-list" ${draft.mode === 'credit' ? '' : 'hidden'}>
@@ -120,7 +119,6 @@ function createRoutingSettings({api, getState, draftFor, openModal, closeModal, 
       ${memoryRows}
     </div>`, tr("save_display"), async () => {
       const candidate = config.copy(), form = $('routing_image_mode').closest('.routing-settings'), controls = [...form.querySelectorAll('input,select,button')];
-      candidate.auto_review_fallback = $('routing_review').getAttribute('aria-checked') === 'true';
       const mode = $('routing_image_mode').value, account = $('routing_image_account').value;
       if (mode === 'account' && !accounts(getState()).some(item => item.id === account)) throw new Error(tr("models.choose_an_available_subscription_account"));
       candidate.image_routing = {mode, account_id:mode === 'account' ? account : ''};
@@ -150,8 +148,7 @@ function createRoutingSettings({api, getState, draftFor, openModal, closeModal, 
         budget_cents:Math.round($('credit_budget').valueAsNumber * 100), percent:$('credit_percent').valueAsNumber,
         cycle_started_at:new Date($('credit_start').value).getTime() / 1000, expires_at:new Date($('credit_expiry').value).getTime() / 1000, renew_monthly:$('credit_monthly').checked};
     }
-    function read() { return {review:$('routing_review').getAttribute('aria-checked') === 'true', mode:$('routing_image_mode').value, account:$('routing_image_account').value, credit:readCredit(), ...Object.fromEntries(memoryStages.flatMap(stage => [[stage.field, $(stage.id).value], [stage.effort, $(stage.id + '_effort').value]]))}; }
-    $('routing_review').onclick = () => $('routing_review').setAttribute('aria-checked', String($('routing_review').getAttribute('aria-checked') !== 'true'));
+    function read() { return {mode:$('routing_image_mode').value, account:$('routing_image_account').value, credit:readCredit(), ...Object.fromEntries(memoryStages.flatMap(stage => [[stage.field, $(stage.id).value], [stage.effort, $(stage.id + '_effort').value]]))}; }
     const creditUsage = $('routing_credit_usage');
     if (state.image_routing?.credit) void api('/api/image-credit').then(usage => {
       if (!creditUsage.isConnected || !usage) return;

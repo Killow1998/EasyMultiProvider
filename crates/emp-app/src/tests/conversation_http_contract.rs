@@ -98,7 +98,7 @@ fn complete_chat_request_crosses_the_real_server_boundary() {
     let (path, headers, upstream_body) = upstream.observed();
     assert_eq!(path, "/v1/chat/completions");
     assert_eq!(headers["authorization"], "Bearer upstream-secret");
-    assert_eq!(headers["x-emp-request-id"].len(), 16);
+    assert!(!headers.contains_key("x-emp-request-id"));
     assert_eq!(upstream_body["model"], "upstream-model");
     assert_eq!(upstream_body["stream"], false);
     server.shutdown().expect("shutdown");
@@ -380,6 +380,7 @@ fn long_to_short_external_switch_compacts_before_the_destination_request() {
     let worker = thread::spawn(move || {
         let mut requests = Vec::new();
         let mut turns = 0;
+        let mut interrupted = false;
         loop {
             let (mut stream, _) = listener.accept().expect("accept compaction request");
             let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
@@ -388,6 +389,12 @@ fn long_to_short_external_switch_compacts_before_the_destination_request() {
             let summary = wire.contains("structured portable checkpoint")
                 || wire.contains("Merge the visible portable checkpoints");
             requests.push(body);
+            if turns == 2 && summary && requests.len() == 2 && !interrupted {
+                interrupted = true;
+                stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                sender.send(std::mem::take(&mut requests)).unwrap();
+                continue;
+            }
             let answer = if summary {
                 "checkpoint"
             } else {
@@ -437,6 +444,8 @@ fn long_to_short_external_switch_compacts_before_the_destination_request() {
             "model":"short/model","stream":false,"max_output_tokens":64,
             "input":[
                 {"type":"message","role":"user","content":[{"type":"input_text","text":"x".repeat(500)}]},
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"s".repeat(500)}]},
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"t".repeat(500)}]},
                 {"type":"message","role":"user","content":[{"type":"input_text","text":"y".repeat(500)}]},
                 {"type":"message","role":"user","content":[{"type":"input_text","text":"z".repeat(500)}]},
                 {"type":"message","role":"user","content":[{"type":"input_text","text":"w".repeat(500)}]},
@@ -503,8 +512,17 @@ fn long_to_short_external_switch_compacts_before_the_destination_request() {
     let resumed = receive();
     assert_eq!(resumed.len(), 1);
     assert_eq!(resumed[0].to_string(), final_request);
-    assert!(send(&server, "01a00000-0000-7000-8000-000000000012").starts_with("HTTP/1.1 200 OK"));
-    assert!(receive().len() > 1);
+    let other = "01a00000-0000-7000-8000-000000000012";
+    let failed = send(&server, other);
+    assert!(failed.starts_with("HTTP/1.1 429"), "{failed}");
+    let partial = receive();
+    server.shutdown().unwrap();
+    let server = start();
+    assert!(send(&server, other).starts_with("HTTP/1.1 200 OK"));
+    let retried = receive();
+    assert_eq!(retried[0], partial[1]);
+    assert!(!retried.contains(&partial[0]));
+    assert_eq!(retried.last().unwrap().to_string(), final_request);
     server.shutdown().unwrap();
     write_config("different-service-credential");
     let server = start();

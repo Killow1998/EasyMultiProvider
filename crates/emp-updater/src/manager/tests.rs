@@ -275,6 +275,7 @@ fn nonce_random_source_failure_is_returned() {
 #[cfg(target_os = "linux")]
 #[test]
 fn failed_download_receipt_survives_staging_cleanup_and_restart_without_secrets() {
+    use sha2::{Digest, Sha256};
     let root = emp_test_support::fixture_dir().unwrap();
     let binary = root.path().join("EMP");
     std::fs::write(&binary, b"original executable").unwrap();
@@ -288,13 +289,29 @@ fn failed_download_receipt_survives_staging_cleanup_and_restart_without_secrets(
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
-        let request_budget = test_timeout(retry::REQUEST_MARGIN);
-        let retries = (0..NETWORK_RETRY_BACKOFF.len())
-            .map(|attempt| request_budget.with_product_wait(NETWORK_RETRY_BACKOFF[attempt]));
-        let attempts = std::iter::once(request_budget).chain(retries);
-        retry::serve_responses(listener, attempts.map(|budget| {
-            (budget, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec())
-        }))
+        let budget = test_timeout(retry::REQUEST_MARGIN);
+        let first =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npac".to_vec();
+        let failures = NETWORK_RETRY_BACKOFF.map(|delay| {
+            let unavailable = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            (budget.with_product_wait(delay), unavailable.to_vec())
+        });
+        let suffix = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-6/7\r\nContent-Length: 4\r\nConnection: close\r\n\r\nkage";
+        let replacements = ["changed", "package"].map(|body| {
+            let response = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+            (budget, response.into_bytes())
+        });
+        let responses = std::iter::once((budget, first))
+            .chain(failures)
+            .chain([(budget, suffix.to_vec())])
+            .chain(replacements);
+        retry::serve_checked(listener, responses, |index, request| {
+            let range = request
+                .lines()
+                .find_map(|line| line.strip_prefix("range: "));
+            let resume = (1..=NETWORK_RETRY_BACKOFF.len() + 1).contains(&index);
+            assert_eq!(range, resume.then_some("bytes=3-"));
+        })
     });
     let endpoints = UpdateEndpoints::for_source(&base, format!("{base}/latest"));
     let manager = UpdateManager::with_endpoints(
@@ -305,15 +322,15 @@ fn failed_download_receipt_survives_staging_cleanup_and_restart_without_secrets(
         || panic!("failed download must not exit EMP"),
     )
     .unwrap();
-    *manager.0.asset.lock().unwrap() = Some(super::Asset {
+    let asset = super::Asset {
         version: "9.0.0".into(),
         name: "EMP-linux-x86_64.tar.gz".into(),
         url: format!("{base}/package?token=secret-never-log"),
         size: 7,
-        digest: "a".repeat(64),
-    });
+        digest: format!("{:x}", Sha256::digest(b"package")),
+    };
+    *manager.0.asset.lock().unwrap() = Some(asset.clone());
     manager.start("install").unwrap();
-    assert_eq!(server.join().unwrap(), 4);
     let deadline = Deadline::after(test_timeout(Duration::from_secs(12)));
     while manager.snapshot().state != "error" && !deadline.is_expired() {
         #[expect(
@@ -348,6 +365,28 @@ fn failed_download_receipt_survives_staging_cleanup_and_restart_without_secrets(
     assert_eq!(receipt.http_status, Some(503));
     assert_eq!(receipt.retry_count, 3);
     assert_eq!(receipt.retry_limit, 3);
+
+    let cache = reopened.partial_package_path(&asset).unwrap();
+    let mut saved = std::fs::read(&cache).unwrap();
+    let download = |asset: &super::Asset, name: &str| {
+        let destination = root.path().join(name);
+        crate::download::download_package(&reopened, asset, &destination, |_| {}).unwrap();
+        assert!(!cache.exists());
+        std::fs::read(destination).unwrap()
+    };
+    assert_eq!(download(&asset, "resumed"), b"package");
+
+    std::fs::write(&cache, &saved).unwrap();
+    let changed = super::Asset {
+        digest: format!("{:x}", Sha256::digest(b"changed")),
+        ..asset.clone()
+    };
+    assert_eq!(download(&changed, "replacement"), b"changed");
+
+    *saved.last_mut().unwrap() ^= 1;
+    std::fs::write(&cache, saved).unwrap();
+    assert_eq!(download(&asset, "uncorrupted"), b"package");
+    assert_eq!(server.join().unwrap(), 7);
 }
 
 #[cfg(unix)]

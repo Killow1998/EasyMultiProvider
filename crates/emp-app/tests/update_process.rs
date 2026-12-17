@@ -308,9 +308,10 @@ impl FakeReleaseMode {
             | Self::PreparationError(_) => {
                 budget.with_product_wait(NETWORK_RETRY_BACKOFF.iter().sum())
             }
-            Self::TemporaryPackageError | Self::ShortManifest => {
-                budget.with_product_wait(NETWORK_RETRY_BACKOFF[0])
-            }
+            Self::TemporaryPackageError => budget
+                .with_product_wait(NETWORK_RETRY_BACKOFF[0])
+                .with_product_wait(NETWORK_RETRY_BACKOFF[1]),
+            Self::ShortManifest => budget.with_product_wait(NETWORK_RETRY_BACKOFF[0]),
             Self::TemporaryPreparationErrors => budget
                 .with_product_wait(NETWORK_RETRY_BACKOFF[0])
                 .with_product_wait(NETWORK_RETRY_BACKOFF[0]),
@@ -438,7 +439,7 @@ fn release_server_with_mode(
             FakeReleaseMode::ReleaseError | FakeReleaseMode::TruncatedResponse => 8,
             FakeReleaseMode::Valid => 6,
             FakeReleaseMode::PackageError => 12,
-            FakeReleaseMode::TemporaryPackageError => 8,
+            FakeReleaseMode::TemporaryPackageError => 10,
             FakeReleaseMode::MissingModule => 4,
             FakeReleaseMode::IncompatibleModule => 5,
             FakeReleaseMode::PreparedModule => 7,
@@ -537,13 +538,24 @@ fn release_server_with_mode(
                 observed_core.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 write!(stream, "HTTP/1.1 302 Found\r\nLocation: {artifact_redirect}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
             } else if path == format!("/assets/{name}") {
-                if matches!(mode, FakeReleaseMode::PackageError)
-                    || (matches!(mode, FakeReleaseMode::TemporaryPackageError) && handled == 5)
-                {
+                let interrupted = matches!(mode, FakeReleaseMode::TemporaryPackageError);
+                let attempt = observed_core.load(std::sync::atomic::Ordering::Relaxed);
+                let split = package.len() / 2;
+                if matches!(mode, FakeReleaseMode::PackageError) || (interrupted && attempt == 1) {
                     unavailable(&mut stream);
+                } else if interrupted && attempt == 3 {
+                    let range = format!("range: bytes={split}-");
+                    assert!(
+                        std::str::from_utf8(&request)
+                            .unwrap()
+                            .lines()
+                            .any(|line| line.eq_ignore_ascii_case(&range))
+                    );
+                    write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {split}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        package.len() - 1, package.len(), package.len() - split).unwrap();
+                    stream.write_all(&package[split..]).unwrap();
                 } else {
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", package.len()).unwrap();
-                    let split = package.len() / 2;
                     stream.write_all(&package[..split]).unwrap();
                     stream.flush().unwrap();
                     #[expect(
@@ -551,7 +563,9 @@ fn release_server_with_mode(
                         reason = "分段发送更新包并固定延迟，模拟慢下载期间的并发请求"
                     )]
                     thread::sleep(Duration::from_millis(800));
-                    stream.write_all(&package[split..]).unwrap();
+                    if !interrupted {
+                        stream.write_all(&package[split..]).unwrap();
+                    }
                 }
             } else {
                 write!(
@@ -983,8 +997,8 @@ fn fake_release_http_install_replaces_running_process_and_preserves_config() {
         assert_update_accepted_wire(&install.join().unwrap());
     }
 
-    let gate_budget =
-        test_timeout(Duration::from_secs(9)).with_product_wait(NETWORK_RETRY_BACKOFF[0]);
+    let gate_budget = FakeReleaseMode::TemporaryPackageError
+        .with_retry_backoff(test_timeout(Duration::from_secs(9)));
     let gate_deadline = Deadline::after(gate_budget);
     let mut observed_closed_gate = false;
     let mut delete_during_update = None;
@@ -1215,15 +1229,32 @@ fn fake_release_http_install_replaces_running_process_and_preserves_config() {
         }
     }
     assert!(events.iter().any(|event| event["event"] == "update_retry"));
-    let download = events
+    let downloads: Vec<_> = events
         .iter()
-        .find(|event| event["event"] == "update_download")
-        .unwrap();
+        .filter(|event| event["event"] == "update_download")
+        .map(|event| &event["fields"])
+        .collect();
+    assert_eq!(downloads.len(), 2);
+    let bytes: u64 = downloads
+        .iter()
+        .map(|fields| fields["received_bytes"].as_u64().unwrap())
+        .sum();
     assert_eq!(
-        download["fields"]["received_bytes"],
-        download["fields"]["expected_bytes"]
+        bytes,
+        std::fs::metadata(temp.path().join("candidate.tar.gz"))
+            .unwrap()
+            .len()
     );
-    assert!(download["fields"]["duration_ms"].is_number());
+    assert!(
+        downloads
+            .iter()
+            .any(|fields| fields["offset_bytes"] == bytes / 2)
+    );
+    assert!(
+        downloads
+            .iter()
+            .all(|fields| fields["duration_ms"].is_number() && fields["expected_bytes"] == bytes)
+    );
     for stage in [
         "download_package",
         "verify_checksum",

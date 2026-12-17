@@ -585,20 +585,11 @@ fn auto_review_reports_only_projected_subscription_denials_as_permission_require
             br#"{"models":[{"slug":"codex-auto-review","supported_in_api":true}]}"#,
         )
         .unwrap();
-        assert!(
-            crate::services::auto_review::resolve_auto_review_route(
-                &case.server.state,
-                &config,
-                "codex-auto-review"
-            )
-            .unwrap()
-            .is_ok()
-        );
     }
     let review = || {
         case.post(
             "/v1/responses",
-            json!({"model":"codex-auto-review","input":"review"}),
+            json!({"model":"other/codex-auto-review","input":"review"}),
             &[],
         )
     };
@@ -610,7 +601,7 @@ fn auto_review_reports_only_projected_subscription_denials_as_permission_require
     configuration.test_config().lock().unwrap()["accounts"] = json!([]);
     let unavailable = review();
     assert!(
-        unavailable.starts_with("HTTP/1.1 503") && unavailable.contains("Free and Go are excluded"),
+        unavailable.starts_with("HTTP/1.1 404") && unavailable.contains("unknown model"),
         "{unavailable}"
     );
     assert!(case.upstream.observed.try_recv().is_err());
@@ -1351,8 +1342,8 @@ fn websocket_reader_stops_at_the_third_create_until_the_slot_opens() {
 }
 
 #[test]
-fn api3_websocket_http_fallback_preserves_queued_turns_in_order() {
-    let upstream = ImageUpstream::with_websocket(200, false);
+fn api3_websocket_preserves_queued_turns_in_order() {
+    let upstream = ImageUpstream::start(200);
     let (root, server) = image_server(&upstream.base_url());
     let (sent, arrived) = mpsc::channel();
     let (release, waiting) = mpsc::channel();
@@ -1608,7 +1599,7 @@ if [ "$1" = "--version" ]; then echo 'codex-cli 0.150.0'; else exit 99; fi
 }
 
 #[test]
-fn api3_retry_with_no_attachment_clears_the_previous_attempts_team_usage() {
+fn api3_new_call_does_not_reuse_a_rejected_calls_attachment() {
     let mut attempts = 0;
     let upstream = OneShotUpstream::serve(2, move |stream| {
         let first = attempts == 0;
@@ -1654,11 +1645,19 @@ fn api3_retry_with_no_attachment_clears_the_previous_attempts_team_usage() {
         br#"{"model":"selected/gpt-6.1-sol","input":[],"reasoning_effort":"low","stream":false}"#,
         &[&session_header(&server)],
     );
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    let ledger = &server.state.backend.usage.ledger;
+    let first = ledger.team_events(&scope).unwrap();
+    let reply = post(
+        &server,
+        "/v1/responses",
+        br#"{"model":"selected/gpt-6.1-sol","input":[],"stream":false}"#,
+        &[&session_header(&server)],
+    );
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     assert!(upstream.observed().2.get("reasoning_effort").is_some());
     assert!(upstream.observed().2.get("reasoning_effort").is_none());
-    let ledger = &server.state.backend.usage.ledger;
-    assert!(ledger.team_events(&scope).unwrap().is_empty());
+    assert_eq!(ledger.team_events(&scope).unwrap(), first);
     server.shutdown().unwrap();
     drop(team);
 }

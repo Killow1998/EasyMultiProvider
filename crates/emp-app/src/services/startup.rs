@@ -125,7 +125,7 @@ pub(crate) fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Re
         let enabled = match super::integration::enable::apply(state) {
             Ok(enabled) => enabled,
             Err(super::integration::enable::EnableError::EmptyCatalog) => return Ok(()),
-            Err(super::integration::enable::EnableError::Unavailable(_)) => return Err(()),
+            Err(EnableError::UnknownLogin | EnableError::Unavailable(_)) => return Err(()),
         };
         if !enabled.ok() {
             return Err(());

@@ -24,30 +24,36 @@ fn opaque_state_and_unknown_fields_survive_native_passthrough() {
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
         ]
     });
-    let projected = project(body);
+    let projected = project(body.clone());
     assert_eq!(projected["previous_response_id"], "resp_native");
     assert_eq!(projected["store"], true);
     assert_eq!(projected["vendor_extension"]["keep"], true);
     // Plaintext reasoning is dropped; the opaque item survives untouched.
     assert_eq!(projected["input"].as_array().map(Vec::len), Some(2));
-    assert_eq!(projected["input"][0]["id"], "rs_native");
+    assert_eq!(projected["input"][0], body["input"][1]);
+    let original = json!({"input":[
+        {"type":"function_call","id":"future","call_id":"pair","arguments":"{}"},
+        {"type":"function_call_output","id":"item","call_id":"pair","output":"test"},
+        {"type":"reasoning","summary":[],"id":"native","content":[]}
+    ]});
+    assert_eq!(project(original.clone()), original);
     assert_eq!(projected["input"][0]["encrypted_content"], "opaque");
 }
 
 #[test]
 fn foreign_tool_ids_are_stripped_only_when_the_pair_is_complete() {
     let body = json!({"input": [
-        {"type": "function_call", "id": "foreign", "call_id": "pair", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call", "id": "pair", "call_id": "pair", "name": "lookup", "arguments": "{}"},
         {"type": "function_call_output", "id": "foreign_output", "call_id": "pair", "output": "result"}
     ]});
-    let projected = project(body);
+    let projected = project(body.clone());
     assert!(projected["input"][0].get("id").is_none());
     assert!(projected["input"][1].get("id").is_none());
     assert_eq!(projected["input"][0]["call_id"], "pair");
 
     // An unpaired foreign call cannot be made stateless; fail closed.
     let unpaired = json!({"input": [
-        {"type": "function_call", "id": "orphan", "call_id": "missing", "name": "lookup", "arguments": "{}"}
+        {"type": "function_call", "id": "missing", "call_id": "missing", "name": "lookup", "arguments": "{}"}
     ]});
     let error =
         project_request(unpaired.as_object().unwrap()).expect_err("unpaired foreign tool call");
@@ -71,7 +77,7 @@ fn emp_compaction_summaries_are_decoded_into_plaintext_user_messages() {
     let body = json!({"input": [
         {"type": "compaction", "encrypted_content": format!("emp1:{encoded}")}
     ]});
-    let projected = project(body);
+    let projected = project(body.clone());
     assert_eq!(projected["input"][0]["type"], "message");
     assert_eq!(projected["input"][0]["role"], "user");
     assert!(

@@ -11,7 +11,7 @@ pub const NETWORK_RETRY_BACKOFF: [FixedWait; 3] = [
 pub(super) const MAX_RETRIES: u8 = NETWORK_RETRY_BACKOFF.len() as u8;
 
 impl UpdateManager {
-    pub(super) fn network_failure(&self, error: &str) -> Option<UpdateDiagnostic> {
+    pub(crate) fn network_failure(&self, error: &str) -> Option<UpdateDiagnostic> {
         self.0
             .diagnostic
             .lock()
@@ -65,7 +65,6 @@ impl UpdateManager {
                     return Err(error);
                 }
                 snapshot.retry_count += 1;
-                snapshot.progress = 0;
                 snapshot.retry_count
             };
             self.trace_retry(&diagnostic, count);

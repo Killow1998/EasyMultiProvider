@@ -8,6 +8,11 @@ use crate::worker::{MAX_PLAN_BYTES, Plan, ProcessIdentity};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
+pub(super) enum RequestKind<'a> {
+    Metadata(Option<&'a str>),
+    Package(u64),
+}
+
 enum Client<'a> {
     Blocking(reqwest::blocking::Client),
     Background(reqwest::Client, &'a ShutdownRace),
@@ -26,7 +31,7 @@ impl Response<'_> {
         }
     }
 
-    pub(super) fn headers(&self) -> &reqwest::header::HeaderMap {
+    pub(crate) fn headers(&self) -> &reqwest::header::HeaderMap {
         match self {
             Self::Blocking(response) => response.headers(),
             Self::Background(response, ..) => response.headers(),
@@ -237,7 +242,7 @@ impl UpdateManager {
                 } else {
                     "check_release"
                 },
-                None,
+                RequestKind::Metadata(None),
             )?;
             if response.status() == reqwest::StatusCode::NOT_FOUND && page == 1 {
                 break;
@@ -342,7 +347,13 @@ impl UpdateManager {
             if diagnose {
                 self.stage("check_release");
             }
-            let response = self.get(url, accept, Duration::from_secs(25), "check_failed", None)?;
+            let response = self.get(
+                url,
+                accept,
+                Duration::from_secs(25),
+                "check_failed",
+                RequestKind::Metadata(None),
+            )?;
             let status = response.status();
             if !status.is_success() {
                 if diagnose {
@@ -714,13 +725,13 @@ impl UpdateManager {
         Ok(())
     }
 
-    pub(crate) fn open_package(&self, raw_url: &str) -> Result<Response<'_>> {
+    pub(crate) fn open_package(&self, raw_url: &str, offset: u64) -> Result<Response<'_>> {
         self.get(
             raw_url,
             "application/octet-stream",
             Duration::from_secs(600),
             "update_failed",
-            None,
+            RequestKind::Package(offset),
         )
     }
 
@@ -730,7 +741,7 @@ impl UpdateManager {
         accept: &str,
         timeout: Duration,
         transport_error: &'static str,
-        etag: Option<&str>,
+        kind: RequestKind<'_>,
     ) -> Result<Response<'_>> {
         if self.background_stopped(Duration::ZERO) {
             return Err(UpdateError("module_migration_stopped"));
@@ -749,18 +760,29 @@ impl UpdateManager {
                     .map(Client::Blocking),
             }
             .map_err(|_| UpdateError("update_failed"))?;
-            let etag = (url.as_str() == raw_url)
-                .then_some(etag)
-                .flatten()
-                .filter(|value| value.len() <= 1024)
-                .and_then(|value| reqwest::header::HeaderValue::from_str(value).ok());
-            let mut headers = reqwest::header::HeaderMap::new();
-            headers.insert(
-                reqwest::header::ACCEPT,
-                accept.parse().expect("static Accept header"),
-            );
-            if let Some(etag) = etag {
-                headers.insert(reqwest::header::IF_NONE_MATCH, etag);
+            use reqwest::header::{
+                ACCEPT, ACCEPT_ENCODING, HeaderMap, HeaderValue, IF_NONE_MATCH, RANGE,
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT, accept.parse().expect("static Accept header"));
+            match kind {
+                RequestKind::Package(offset) => {
+                    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+                    if offset > 0 {
+                        headers.insert(
+                            RANGE,
+                            format!("bytes={offset}-").parse().expect("byte range"),
+                        );
+                    }
+                }
+                RequestKind::Metadata(Some(etag))
+                    if url.as_str() == raw_url && etag.len() <= 1024 =>
+                {
+                    if let Ok(value) = HeaderValue::from_str(etag) {
+                        headers.insert(IF_NONE_MATCH, value);
+                    }
+                }
+                RequestKind::Metadata(_) => {}
             }
             let response = match &client {
                 Client::Blocking(client) => client

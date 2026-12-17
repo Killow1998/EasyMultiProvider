@@ -6,7 +6,6 @@ use crate::modules::{AccessContext, module_policy};
 use crate::server::disconnect::UpstreamCancel;
 use crate::server::http::error::HttpReply;
 use crate::services::accounts::native_auth_document;
-use crate::util::random_hex;
 use emp_codex::account_auth_headers;
 use emp_transport::HttpMethod;
 use serde_json::Value;
@@ -43,7 +42,38 @@ pub(crate) fn execute(
     let mut context = AccessContext::new(&incoming, cancel.as_mut()).with_hooks(&hooks);
     let scan = policy.subscription_scan(&context);
     let mut denied = scan.project_accounts(&mut config, &context);
-    let credentials = native_auth_document(&state.backend.codex.auth_path)
+    let prior = ["thread-id", "x-codex-parent-thread-id", "session-id"]
+        .into_iter()
+        .find_map(|key| incoming.get(key))
+        .and_then(|thread| {
+            state
+                .backend
+                .usage
+                .ledger
+                .latest_conversation_call_for(
+                    thread,
+                    Some(
+                        incoming
+                            .get("x-emp-caller-id")
+                            .map_or("local", String::as_str),
+                    ),
+                )
+                .ok()
+                .flatten()
+        });
+    let owner = prior
+        .as_ref()
+        .filter(|call| {
+            matches!(
+                call["route_source"].as_str(),
+                Some("subscription_account" | "implicit_native")
+            )
+        })
+        .and_then(|call| call["provider_id"].as_str());
+    let credentials = owner
+        .is_none_or(|id| id == "codex-native")
+        .then(|| native_auth_document(&state.backend.codex.auth_path))
+        .flatten()
         .and_then(|auth| emp_state::validate_auth_json(&auth).ok())
         .and_then(|auth| {
             account_auth_headers(&auth)
@@ -54,7 +84,9 @@ pub(crate) fn execute(
                 .as_array()
                 .expect("normalized accounts")
                 .iter()
-                .filter(|account| account["enabled"] != false)
+                .filter(|account| {
+                    account["enabled"] != false && owner.is_none_or(|id| account["id"] == id)
+                })
                 .find_map(|account| {
                     let id = account["id"].as_str().expect("normalized account ID");
                     let source = scan
@@ -77,7 +109,8 @@ pub(crate) fn execute(
             return super::native_response::error_reply(denial);
         }
         headers.extend(credentials);
-    } else if denied
+    } else if owner.is_some()
+        || denied
         || emp_codex::configuration::local_auth::mode(&state.backend.codex.auth_path) == "local_key"
     {
         return HttpReply::error(
@@ -91,9 +124,6 @@ pub(crate) fn execute(
                 headers.insert(name.to_owned(), value.to_owned());
             }
         }
-    }
-    if let Ok(id) = random_hex(8) {
-        headers.insert("X-EMP-Request-ID".to_owned(), id);
     }
     let base = config
         .get("codex_base_url")

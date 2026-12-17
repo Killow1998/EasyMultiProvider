@@ -5,8 +5,11 @@ the request, including any visible history inherited by a Side chat. It does
 not read the thread or parent rollout to expand an encrypted checkpoint.
 An ephemeral thread can switch services without a local database record.
 
-- A request continuing a previous response stays on the transport continuity
-  path. Native destinations retain their opaque Codex checkpoints.
+- Native destinations retain their opaque Codex checkpoints. On a stateful
+  external Responses WebSocket, an incremental compaction request can use
+  the previous response on the same connection after the usual identity
+  and window checks. EMP returns a portable checkpoint, not the summary
+  text as a chat reply or a synthetic ID for another continuation.
 - EMP can read its own portable summaries. For other destinations it omits
   unreadable native checkpoints and private reasoning. Facts present only
   in a native checkpoint are unavailable to the new service. With no visible
@@ -24,11 +27,18 @@ active turn. A tool exchange spanning the cut moves the boundary back to its
 call. If the active turn alone exceeds the budget, EMP reports the limit
 instead of clipping it.
 
-EMP caches completed summaries of older visible history in
-`state/history-checkpoints.enc` using the local vault. Each entry holds a
-digest, the number of covered history units and the final summary. The cache
-is bounded; intermediate batches remain in memory only. An unreadable cache
-is a miss. EMP never writes these summaries into Codex rollouts.
+EMP keeps batch summaries in order and checks the whole request, including
+instructions, tools and recent turns, against both the common and projected
+protocol budgets. Only summaries that do not fit together need another
+model call to merge them. While preparing or compacting external context,
+EMP sends Codex WebSocket keepalives every 30 seconds, not extra model requests.
+
+EMP encrypts summaries in `state/history-checkpoints.enc` using the local
+vault. Final checkpoints store the prefix digest and number of covered
+history units. On a handled interruption, finished batches can also be
+saved by exact request digest. Successful compaction retires those batches.
+Both share an 8 MiB limit on summary text. An unreadable cache is a miss.
+EMP never writes these summaries into Codex rollouts.
 
 Reuse requires the same thread, service, endpoint, deployment, configured
 credentials, model, protocol, token budgets and an exact match for the

@@ -1,80 +1,21 @@
 use super::MAX_ROLLOUT_SCAN_BYTES;
-use super::location::Location;
-use super::visible::{content_text, normalize_visible_item, string_from, token, uuid_shape};
-use emp_context::{HistoryError, VisibleItem};
+use emp_context::HistoryError;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-pub(super) fn locate(database: &Path, thread: &str) -> Result<Location, HistoryError> {
-    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| HistoryError::new("database_unavailable"))?;
-    let columns = connection
-        .prepare("PRAGMA table_info(threads)")
-        .and_then(|mut statement| {
-            statement
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<Result<BTreeSet<_>, _>>()
-        })
-        .map_err(|_| HistoryError::new("database_unavailable"))?;
-    if !columns.contains("id") || !columns.contains("rollout_path") {
-        return Err(HistoryError::new("threads_schema_unsupported"));
-    }
-    let mode = if columns.contains("history_mode") {
-        "history_mode"
-    } else {
-        "'legacy'"
-    };
-    let model = if columns.contains("model") {
-        "model"
-    } else {
-        "NULL"
-    };
-    let query = format!(
-        "SELECT id, rollout_path, {mode} AS history_mode, {model} AS model FROM threads WHERE id = ?1 LIMIT 2"
-    );
+pub(super) fn locate(database: &Path, thread: &str) -> Option<PathBuf> {
+    let connection =
+        Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     let mut statement = connection
-        .prepare(&query)
-        .map_err(|_| HistoryError::new("database_unavailable"))?;
-    let rows = statement
-        .query_map([thread], |row| {
-            Ok((
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        })
-        .map_err(|_| HistoryError::new("database_unavailable"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| HistoryError::new("database_unavailable"))?;
-    if rows.is_empty() {
-        return Err(HistoryError::new("thread_missing"));
+        .prepare("SELECT rollout_path FROM threads WHERE id = ?1 LIMIT 2")
+        .ok()?;
+    let mut rows = statement.query([thread]).ok()?;
+    let raw: String = rows.next().ok()??.get(0).ok()?;
+    if raw.trim().is_empty() || rows.next().ok()?.is_some() {
+        return None;
     }
-    if rows.len() != 1 {
-        return Err(HistoryError::new("thread_identity_conflict"));
-    }
-    let (raw_path, mode, model) = rows.into_iter().next().expect("one row");
-    if raw_path.trim().is_empty() {
-        return Err(HistoryError::new("rollout_path_missing"));
-    }
-    let mode = mode.unwrap_or_else(|| "legacy".to_owned());
-    if !matches!(mode.as_str(), "legacy" | "paginated") {
-        return Err(HistoryError::new("invalid_history_mode"));
-    }
-    let path = PathBuf::from(raw_path.trim());
-    Ok(Location {
-        path: if path.is_absolute() {
-            path
-        } else {
-            database
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(path)
-        },
-        mode,
-        source_model: model.filter(|value| !value.trim().is_empty() && value.len() <= 512),
-    })
+    Some(database.parent()?.join(raw.trim()))
 }
 
 pub(crate) fn session_meta_id(record: &Map<String, Value>) -> Option<String> {
@@ -150,132 +91,45 @@ pub(crate) fn session_meta_history_base(
     }))
 }
 
-pub(super) fn replacement_contains_encoded(record: &Map<String, Value>, encoded: &str) -> bool {
-    if !matches!(
-        token(record.get("type")).as_str(),
-        "compaction" | "compaction_summary" | "compacted" | "compacted_summary"
-    ) {
-        return false;
-    }
-    let payload = record
-        .get("payload")
-        .and_then(Value::as_object)
-        .unwrap_or(record);
-    payload
-        .get("replacement_history")
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items.iter().any(|item| {
-                item.get("type").and_then(Value::as_str) == Some("compaction")
-                    && item.get("encrypted_content").and_then(Value::as_str) == Some(encoded)
-            })
-        })
+fn string_from(raw: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        raw.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    })
 }
 
-pub(super) fn replacement_history(
-    record: &Map<String, Value>,
-) -> Result<Option<Vec<Map<String, Value>>>, HistoryError> {
-    if !matches!(
-        token(record.get("type")).as_str(),
-        "compaction" | "compaction_summary" | "compacted" | "compacted_summary"
-    ) {
-        return Ok(None);
-    }
-    let payload = record
-        .get("payload")
-        .and_then(Value::as_object)
-        .unwrap_or(record);
-    let Some(value) = payload.get("replacement_history") else {
-        return Ok(None);
-    };
-    if value.is_null() {
-        return Ok(None);
-    }
-    let items = value
-        .as_array()
-        .ok_or_else(|| HistoryError::new("invalid_replacement_history"))?;
-    let items = items
-        .iter()
-        .map(|item| {
-            item.as_object()
-                .cloned()
-                .ok_or_else(|| HistoryError::new("invalid_replacement_history"))
+pub(crate) fn token(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .enumerate()
+        .flat_map(|(index, character)| {
+            let separator = index > 0 && character.is_ascii_uppercase();
+            std::iter::once(separator.then_some('_'))
+                .flatten()
+                .chain(std::iter::once(character.to_ascii_lowercase()))
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    if let Some(metadata) = payload
-        .get("replacement_history_metadata")
-        .filter(|value| !value.is_null())
-        && metadata
-            .as_array()
-            .is_none_or(|metadata| metadata.len() != items.len())
-    {
-        return Err(HistoryError::new("invalid_replacement_history_metadata"));
-    }
-    Ok(Some(items))
-}
-
-pub(super) fn replacement_entries(
-    replacement: Vec<Map<String, Value>>,
-    previous: &[VisibleItem],
-    turn: Option<String>,
-) -> Result<Vec<VisibleItem>, HistoryError> {
-    let retained: BTreeSet<_> = replacement
-        .iter()
-        .filter_map(emp_context::wire_replay_key)
-        .collect();
-    let mut output = Vec::new();
-    for raw in &replacement {
-        if raw.get("type").and_then(Value::as_str) == Some("compaction")
-            && raw
-                .get("encrypted_content")
-                .and_then(Value::as_str)
-                .is_some_and(|value| !value.is_empty())
-        {
-            let boundary = previous.iter().rposition(|item| {
-                matches!(
-                    item.kind.as_str(),
-                    "compaction_summary" | "compaction_marker"
-                )
-            });
-            let (before, after) = match boundary {
-                Some(index) if content_text(&previous[index].content).trim().is_empty() => {
-                    (&previous[..index], &previous[index + 1..])
-                }
-                Some(index) => (&[][..], &previous[index..]),
-                None => (&[][..], previous),
-            };
-            if before.is_empty() && after.is_empty() {
-                return Err(HistoryError::new("opaque_replacement_unavailable"));
+        .map(|character| {
+            if matches!(character, '-' | ' ') {
+                '_'
+            } else {
+                character
             }
-            output.extend(
-                before
-                    .iter()
-                    .chain(after)
-                    .filter(|item| !item.replay_key().is_some_and(|key| retained.contains(&key)))
-                    .cloned(),
-            );
-        } else if let Some(item) = normalize_visible_item(raw, turn.clone()) {
-            output.push(item);
-        }
-    }
-    let mut marker = VisibleItem::new("compaction_marker", Value::String(String::new()));
-    marker.turn_id = turn;
-    output.push(marker);
-    Ok(output)
+        })
+        .collect()
 }
 
-pub(super) fn payload_window_number(record: &Map<String, Value>) -> Option<u64> {
-    let payload = record.get("payload").and_then(Value::as_object);
-    payload
-        .unwrap_or(record)
-        .get("window_number")
-        .and_then(Value::as_u64)
-}
-
-pub(super) fn payload_resume_metadata(record: &Map<String, Value>) -> Option<&Value> {
-    let payload = record.get("payload").and_then(Value::as_object);
-    payload
-        .unwrap_or(record)
-        .get("resume_metadata")
-        .filter(|value| !value.is_null())
+pub(crate) fn uuid_shape(value: &str) -> bool {
+    value.len() == 36
+        && value.chars().enumerate().all(|(index, character)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                character == '-'
+            } else {
+                character.is_ascii_hexdigit()
+            }
+        })
 }

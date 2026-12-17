@@ -915,53 +915,6 @@ impl<'state> ModulePolicy<'state> {
         Ok(())
     }
 
-    pub(crate) fn route_needs_budget(&self, route: &ResolvedRoute, owner: &BudgetOwner) -> bool {
-        if !owner.api3 {
-            return false;
-        }
-        let identity = self.review_budget_identity(route);
-        let facts =
-            team_hooks::route_facts(self.0, route, AccessOperation::Responses, identity, None);
-        team_hooks::requires_team_budget(self.0, &facts)
-    }
-
-    pub(crate) fn review_budget_available(
-        &self,
-        route: &ResolvedRoute,
-        tier: Option<&str>,
-        context: AccessContext<'_, '_>,
-    ) -> bool {
-        self.0
-            .backend
-            .transport
-            .runtime
-            .block_on(self.check_outbound(
-                route,
-                AccessOperation::Responses,
-                self.review_budget_identity(route),
-                tier,
-                context,
-            ))
-            .is_ok()
-    }
-
-    fn review_budget_identity(&self, route: &ResolvedRoute) -> Option<String> {
-        match route.source {
-            RouteSource::ImplicitNative => {
-                let auth = crate::services::accounts::native_auth_document(
-                    &self.0.backend.codex.auth_path,
-                )?;
-                emp_codex::account_auth_headers(&auth)?;
-                Some(emp_state::accounts::account_auth_identity(&auth))
-            }
-            RouteSource::SubscriptionAccount => crate::modules::team::stored_identity(
-                &self.0.backend.configuration.vault,
-                &route.provider.value()["account"],
-            ),
-            _ => None,
-        }
-    }
-
     pub(crate) fn change_module(
         &self,
         id: &str,
@@ -1037,7 +990,7 @@ impl<'state> ModulePolicy<'state> {
 
     pub(crate) fn source_finished(&self, owner: Option<&str>, event: &Value) {
         if let Some(owner) = owner {
-            let availability = &self.0.backend.aggregate_availability.0;
+            let availability = &self.0.backend.aggregate_availability;
             availability.record_source_result(
                 owner,
                 event["success"] == true,

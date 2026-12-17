@@ -190,7 +190,8 @@ fn held_http_requests_report_public_route_and_concurrent_count_then_finish() {
     assert_eq!(path, "/v1/responses");
     assert_eq!(headers["authorization"], "Bearer upstream-secret");
     assert_eq!(upstream_body["model"], "upstream-model");
-    let first_id = &headers["x-emp-request-id"];
+    assert!(!headers.contains_key("x-emp-request-id"));
+    let first_id = &super::internal_events_contract::last_request_id(&server.state);
 
     let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
     set_sse_deadline(&mut events, &deadline);
@@ -204,7 +205,8 @@ fn held_http_requests_report_public_route_and_concurrent_count_then_finish() {
     let (second_index, path, headers, _) = observed.wait().unwrap();
     assert_eq!(second_index, 1);
     assert_eq!(path, "/v1/responses");
-    let second_id = &headers["x-emp-request-id"];
+    assert!(!headers.contains_key("x-emp-request-id"));
+    let second_id = &super::internal_events_contract::last_request_id(&server.state);
 
     let active = next_activity_snapshot(&mut events, |snapshot| {
         snapshot["routes"][0]["in_flight"] == 2

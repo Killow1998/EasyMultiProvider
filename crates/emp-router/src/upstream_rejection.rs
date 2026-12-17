@@ -2,7 +2,19 @@
 use emp_domain::json_truthy;
 use serde_json::Value;
 
-pub(crate) fn details(status: u16, content_type: &str, raw: &[u8]) -> (Option<String>, String) {
+pub(crate) struct Rejection {
+    pub code: Option<String>,
+    kind: Option<String>,
+    pub detail: String,
+}
+
+impl Rejection {
+    pub fn classifier(&self) -> Option<&str> {
+        self.code.as_deref().or(self.kind.as_deref())
+    }
+}
+
+pub(crate) fn details(status: u16, content_type: &str, raw: &[u8]) -> Rejection {
     let media = content_type
         .split(';')
         .next()
@@ -15,13 +27,15 @@ pub(crate) fn details(status: u16, content_type: &str, raw: &[u8]) -> (Option<St
         || stripped.starts_with("<html")
         || stripped.starts_with("<!doctype html")
     {
-        return (
-            None,
-            format!("HTTP {status}: upstream returned an HTML error page."),
-        );
+        return Rejection {
+            code: None,
+            kind: None,
+            detail: format!("HTTP {status}: upstream returned an HTML error page."),
+        };
     }
     let mut detail = decoded.to_string();
     let mut code = None;
+    let mut kind = None;
     let mut parameter = None;
     if (media.contains("json") || stripped.starts_with(['{', '[']))
         && let Ok(value) = serde_json::from_str::<Value>(&decoded)
@@ -39,8 +53,12 @@ pub(crate) fn details(status: u16, content_type: &str, raw: &[u8]) -> (Option<St
         code = nested
             .get("code")
             .and_then(Value::as_str)
-            .or_else(|| nested.get("type").and_then(Value::as_str))
-            .map(str::to_owned);
+            .filter(|code| !code.is_empty())
+            .map(emp_domain::redaction::redact_sensitive_text);
+        kind = nested
+            .get("type")
+            .and_then(Value::as_str)
+            .map(emp_domain::redaction::redact_sensitive_text);
         parameter = nested
             .get("param")
             .and_then(Value::as_str)
@@ -58,10 +76,11 @@ pub(crate) fn details(status: u16, content_type: &str, raw: &[u8]) -> (Option<St
             .map(str::to_owned)
             .unwrap_or_else(|| "Upstream returned an error without a readable message.".to_owned());
     }
-    let code = code.map(|value| emp_domain::redaction::redact_sensitive_text(&value));
     let mut metadata = Vec::new();
     if let Some(code) = &code {
         metadata.push(format!("code: {code}"));
+    } else if let Some(kind) = &kind {
+        metadata.push(format!("type: {kind}"));
     }
     if let Some(parameter) = parameter {
         metadata.push(format!("parameter: {parameter}"));
@@ -74,10 +93,11 @@ pub(crate) fn details(status: u16, content_type: &str, raw: &[u8]) -> (Option<St
     if detail.trim().is_empty() {
         detail = "Upstream returned an empty error response.".to_owned();
     }
-    (
+    Rejection {
         code,
-        bounded_detail(&format!("HTTP {status}{metadata}: {detail}")),
-    )
+        kind,
+        detail: bounded_detail(&format!("HTTP {status}{metadata}: {detail}")),
+    }
 }
 
 pub(crate) fn bounded_detail(raw: &str) -> String {

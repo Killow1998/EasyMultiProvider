@@ -98,12 +98,16 @@ pub fn subscription_route_model(
     catalog_auth_path: Option<&str>,
     account_headers: impl FnOnce(&Map<String, Value>) -> Option<BTreeMap<String, String>>,
 ) -> Option<Map<String, Value>> {
-    let catalog = account
-        .and_then(|account| {
-            let path = catalog_auth_path.or_else(|| account.get("auth_file")?.as_str())?;
-            cached_subscription_catalog(config, path, || account_headers(account))
-        })
-        .unwrap_or_else(|| load_native_catalog_from_map(config));
+    let (catalog, windows) = if let Some(account) = account {
+        let path = catalog_auth_path.or_else(|| account.get("auth_file")?.as_str())?;
+        let catalog = cached_subscription_catalog(config, path, || account_headers(account))?;
+        (catalog, account.get("model_context_windows"))
+    } else {
+        (
+            load_native_catalog_from_map(config),
+            config.get("native_model_context_windows"),
+        )
+    };
     let item = catalog["models"]
         .as_array()
         .expect("parsed catalog models")
@@ -114,9 +118,6 @@ pub fn subscription_route_model(
                 && model.get("supported_in_api").and_then(Value::as_bool) != Some(false)
         })?;
     let mut model = item.clone();
-    let windows = account
-        .and_then(|account| account.get("model_context_windows"))
-        .or_else(|| config.get("native_model_context_windows"));
     apply_subscription_context(&mut model, windows);
     Some(model)
 }
@@ -248,15 +249,6 @@ fn empty_catalog() -> Value {
 }
 
 fn apply_subscription_context(model: &mut Map<String, Value>, windows: Option<&Value>) {
-    if model
-        .get("effective_context_window_percent")
-        .is_none_or(Value::is_null)
-    {
-        model.insert(
-            "effective_context_window_percent".to_owned(),
-            Value::from(95),
-        );
-    }
     let slug = model
         .get("slug")
         .and_then(Value::as_str)
@@ -273,7 +265,9 @@ fn apply_subscription_context(model: &mut Map<String, Value>, windows: Option<&V
     } else {
         model.get("context_window").and_then(context_limit)
     };
-    if let (Some(requested), Some(maximum)) = (requested, maximum) {
+    if let (Some(requested), Some(maximum)) = (requested, maximum)
+        && model.get("context_window").and_then(context_limit) != Some(requested.min(maximum))
+    {
         model.insert(
             "context_window".to_owned(),
             Value::from(requested.min(maximum)),

@@ -88,7 +88,6 @@ pub(crate) fn execute(
                     headers: emp_router::upstream_headers(
                         route.provider.value(),
                         emp_domain::Protocol::Responses,
-                        &incoming,
                     )
                     .map_err(|error| NativeHttpError::router(error.status(), error.to_string()))?,
                     identity: None,
@@ -189,7 +188,6 @@ pub(crate) fn execute(
                 {
                     let refreshed = resolve_headers(state, &route, &incoming, false, true, None);
                     usage.native_retry(emp_router::native_http::NativeRetryDecision {
-                        reason: emp_router::native_http::NativeRetryReason::AccountRefresh,
                         status,
                         retry: refreshed.is_ok(),
                     });

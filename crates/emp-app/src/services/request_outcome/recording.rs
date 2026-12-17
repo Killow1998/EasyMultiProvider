@@ -80,19 +80,7 @@ fn record_billing(state: &ServerState, outcome: &RequestOutcome) -> bool {
 
 fn record_route_feedback(state: &ServerState, outcome: &RequestOutcome) {
     let event = &outcome.event;
-    let success = event["success"] == true;
-    let reason = event["failure_reason"].as_str().unwrap_or_default();
-    let class = event["error_class"].as_str().unwrap_or_default();
     module_policy(state).source_finished(outcome.aggregate_owner.as_deref(), event);
-    if matches!(emp_state::usage::call_state(event), "completed" | "failed") {
-        state.backend.auto_review.record_result(
-            event["client_model"].as_str().unwrap_or_default(),
-            event["provider_id"].as_str().unwrap_or_default(),
-            success,
-            reason,
-            class,
-        );
-    }
     memory_routing::observe(
         &state.backend.memory_status,
         &state.backend.management_events,

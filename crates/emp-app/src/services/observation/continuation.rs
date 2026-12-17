@@ -11,8 +11,6 @@ pub(crate) enum ContinuationReason {
     UpstreamDisconnected,
     UpstreamRecoveryRequired,
     IncrementalFallbackUnavailable,
-    PrefillRejected,
-    PrefillInvalidResponse,
 }
 
 #[derive(Default, Serialize)]
@@ -32,8 +30,6 @@ pub(crate) struct NativeContinuation {
     pub(crate) transport_error: Option<String>,
     pub(crate) http_fallback: bool,
     pub(crate) upload_ms: Option<u64>,
-    pub(crate) prefill_requests: u32,
-    pub(crate) prefill_application_bytes: u64,
     pub(crate) downstream_decoded_bytes: Option<u64>,
     pub(crate) upstream_decoded_bytes_sent: Option<u64>,
     pub(crate) upstream_encoded_bytes_sent: Option<u64>,

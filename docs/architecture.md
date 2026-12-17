@@ -228,7 +228,7 @@ completion directly, without a single-variant result wrapper. Initial request
 preparation and the transport adapters still retain their actual responsibilities.
 
 Preserve meaningful differences: compact does not currently apply auto-review
-routing; WebSocket checks incremental-request scope before history replay;
+routing; WebSocket checks incremental-request scope before preparing the working context;
 protocol fallback must stop after output or tool side effects. Connection-local
 WebSocket continuation stays in the WebSocket adapter. Share these operations
 without replacing them with an oversized universal pipeline.
@@ -304,9 +304,8 @@ credentials and external files. Measure before introducing that mechanism.
 ### 5. Workflow outcomes and wire rendering have explicit owners
 
 [`RequestOutcome`](../crates/emp-app/src/services/request_outcome.rs) owns a
-request's terminal result. It updates auto-review eligibility through
-`ReviewState`, then submits content-free usage/[diagnostic evidence](../crates/emp-app/src/services/observation/diagnostics.rs). The
-observation reporter no longer decides routing cooldowns or owns their locks.
+request's terminal result and submits content-free usage and
+[diagnostic evidence](../crates/emp-app/src/services/observation/diagnostics.rs).
 Network evidence lives below the HTTP support-report adapter.
 
 [`request_facts`](../crates/emp-app/src/services/request_facts.rs) owns the pure
@@ -427,36 +426,15 @@ An older client or an interrupted continuation can still send a prior ID;
 `previous_response_not_found` then requests full history rather than losing input.
 A `generate: false` warmup also returns an empty response ID.
 Native WebSocket continuations keep the actual upstream ID and incremental state.
-Native HTTP fallback retains its existing recovery behavior. EMP does not invent
-usage for cancelled inference.
+EMP does not invent usage for cancelled inference.
 
 Native WebSocket forwarding delegates connection identity and scope checks to
 `native_socket/connection.rs` and error projection to `native_socket/errors.rs`.
-Large native full-history requests use the pure planner in
-[`native_socket/prefill/plan.rs`](../crates/emp-app/src/api/websocket/native_socket/prefill/plan.rs);
-`prefill.rs` owns only the generation-free exchange and its failure handling.
-The plan borrows the original history and allocates one outgoing batch at a time.
-It partitions whole input items under an 8 MiB decoded JSON message budget,
-keeping client tool calls/results together and repeating the original request
-instructions and controls. Prefixes use `generate:false`; each must finish with
-an upstream response ID, empty output and no reported output tokens before the
-next chunk references it. Only the last chunk uses the caller's generation flag
-and reaches downstream projection/accounting. Later turns retain the resulting
-upstream connection and prior ID. No history is cached on disk or removed to
-achieve smaller messages. The budget is EMP policy, not a published upstream
-limit; warmup round trips increase initial setup latency.
-
-This avoids the old oversized-message loop: a pre-event 1009 led to full HTTP
-fallback, whose successful response did not create reusable WebSocket state;
-the next incremental turn required another complete history. Incremental
-requests are never partitioned or stripped of their prior ID. An individually
-oversized item, unpaired tool history or unknown tool protocol retains the
-existing fallback behavior, so such histories can still require full recovery.
-Prefill rejection, unexpected generation and transport failure terminate the
-attempt without automatic replay. Downstream disconnect releases the same
-upstream owner. Scope/route/credential mismatches still reject continuation;
-locally rejecting an incompatible request no longer erases an otherwise valid
-base. Explicit `previous_response_id:null` remains a full request.
+Each full input is sent as one request, without speculative prefill batches.
+A failed handshake or oversized frame does not trigger a second HTTP upload
+by EMP. Codex decides whether to reconnect or send a new request. A scope,
+route or credential mismatch rejects continuation without discarding a valid
+base for the original caller. Explicit `previous_response_id:null` is full input.
 
 OpenAI CPA Responses connections use [per-turn recovery](../crates/emp-app/src/services/native_connections/cpa.rs).
 If a full WebSocket upload finishes but the connection closes before any event,
@@ -811,7 +789,7 @@ startup and gateway connection. External services contains cross-service
 collaboration, web search and decision models. Native services contains background
 compaction, Ultra effort and routing. Child dialogs return to their owning category.
 Existing controllers keep persistence and validation ownership; display choices
-remain browser-local, and Auto Review, image and memory routes share one child dialog.
+remain browser-local, and image and memory routes share one child dialog.
 Service-row actions use labelled, tooltip-equipped icons in the order sign-in,
 refresh, trends and model settings; sign-in is Native-only. The shared right edge
 aligns the same actions across services. Sign-in methods reuse the existing choice
@@ -994,15 +972,14 @@ and does not pin either model in `config.toml`. Recheck these two constants when
 updating Codex compatibility. Extraction and consolidation overrides are independent.
 
 External-only onboarding uses `emp_codex::configuration::local_auth` under the existing
-integration operation lock. When `auth.json` is absent, a private ownership
+integration operation lock. When file authentication is configured and `auth.json` is absent, a private ownership
 journal stages an `emp-local-` API credential and publishes it without overwriting
 an existing file. Restore removes only an unchanged, owned credential. Caller
 authentication accepts the local key, while native forwarding rejects it and
 never sends it upstream. Existing subscription/API authentication is retained.
 Native subscription consumers share one validated credential-header reader.
-The presence of
-`auth.json` alone does not make Native eligible; local/API keys and invalid files
-must not prevent Auto Review from selecting an imported subscription.
+Auto Review follows the actual subscription or OpenAI CPA Responses source.
+It never selects a spare subscription or substitutes a chat model.
 
 `emp-codex::quota::DeviceLogin` reuses the verified executable, isolated home,
 bounded pipes and child-tree cleanup of the quota helper. Official app-server
@@ -1635,9 +1612,7 @@ Execution facts now belong to the request's `RequestOutcome`: each dispatch
 increments its own attempt count and records its protocol/model; scheduled
 retries append bounded, content-free facts. HTTP and Claude execution create the
 outcome before entering the executor. Stream opening and relay use the same
-request guard. A native WebSocket 1009 fallback
-also transfers its outcome into HTTP opening, preserving both attempts in one
-completed receipt. The 128-row activity buffer is only a UI projection;
+request guard. A new request from Codex after a WebSocket failure has its own receipt. The 128-row activity buffer is only a UI projection;
 persistence never snapshots it to reconstruct execution history.
 
 Codex `response.create` with explicit `generate=false` is connection prewarm,

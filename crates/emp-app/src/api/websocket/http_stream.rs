@@ -1,7 +1,6 @@
 use super::{Turn, TurnResult};
 use crate::api::failure_response::{
-    stream_failure_value, stream_failure_value_for_route, websocket_router_error,
-    websocket_router_error_for_route,
+    stream_failure_value_for_route, websocket_router_error_for_route,
 };
 use crate::app::ServerState;
 use crate::services::compaction::{
@@ -10,7 +9,7 @@ use crate::services::compaction::{
 use crate::services::disconnect::{DisconnectRace, UpstreamCancel};
 use crate::services::events::{stream_event_activity, terminal_stream_event};
 use crate::services::providers::save_learned_protocol;
-use crate::services::{native, request_outcome::RequestGuard};
+use crate::services::request_outcome::RequestGuard;
 use crate::util::random_hex;
 use emp_state::{config::LearnedProtocol, observed_at_now};
 use serde_json::Value;
@@ -52,12 +51,21 @@ pub(super) async fn serve_compaction(
         );
         Ok(response)
     });
+    send_compaction(result, turn, websocket, monitor.is_interrupted()).await
+}
+
+pub(super) async fn send_compaction(
+    result: Result<Value, CompactionError>,
+    turn: &Turn,
+    websocket: &mut super::ObservedWebSocket<'_>,
+    interrupted: bool,
+) -> TurnResult {
     let response = match result {
         Ok(response) => response,
         Err(error) => {
             let event = match error {
                 CompactionError::Execution(SummaryExecutionError::Disconnected) => {
-                    return if monitor.is_interrupted() {
+                    return if interrupted {
                         TurnResult::Finished
                     } else {
                         TurnResult::Closed
@@ -93,8 +101,12 @@ pub(super) async fn serve_compaction(
     };
     match emp_router::response_json_stream_events(response, &turn.ids, false) {
         Ok(events) => {
-            for event in events {
-                if websocket.send_json(&event).await.is_err() {
+            for mut event in events {
+                if websocket
+                    .send_stateless_json(&mut event, false)
+                    .await
+                    .is_err()
+                {
                     return TurnResult::Closed;
                 }
             }
@@ -103,116 +115,6 @@ pub(super) async fn serve_compaction(
             let event = websocket_router_error_for_route(&error, &turn.route);
             if websocket.send_json(&event).await.is_err() {
                 return TurnResult::Closed;
-            }
-        }
-    }
-    TurnResult::Finished
-}
-
-pub(super) async fn serve_native(
-    state: &ServerState,
-    turn: &Turn,
-    websocket: &mut super::ObservedWebSocket<'_>,
-    monitor: &mut crate::services::disconnect::DisconnectMonitor,
-    usage: &mut RequestGuard<'_>,
-) -> TurnResult {
-    let Turn {
-        route,
-        config,
-        body: request_body,
-        headers: request_headers,
-        ids,
-        ..
-    } = turn;
-    let mut sent_output = false;
-    let execution_started = websocket.observation.execution_started();
-    let mut upstream = match native::open_stream(
-        state,
-        route,
-        config,
-        request_body,
-        request_headers,
-        ids,
-        Some(&mut UpstreamCancel::WebSocketPeer(monitor)),
-        usage,
-    )
-    .await
-    {
-        Ok(Some(stream)) => stream,
-        Ok(None) => {
-            usage.websocket(execution_started);
-            native::record_open_disconnect(usage, monitor);
-            return if monitor.is_interrupted() {
-                TurnResult::Finished
-            } else {
-                TurnResult::Closed
-            };
-        }
-        Err(error) => {
-            usage.finish();
-            let _=websocket.send_json(&serde_json::json!({"type":"error","status":error.status,"error":error.body["error"]})).await;
-            return TurnResult::Finished;
-        }
-    };
-    usage.websocket(execution_started);
-    let state_headers = upstream
-        .headers
-        .iter()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case("x-models-etag"))
-        .map(|(name, value)| (name.clone(), Value::String(value.clone())))
-        .collect::<serde_json::Map<_, _>>();
-    if !state_headers.is_empty()
-        && websocket
-            .send_json(&serde_json::json!({"type":"response.metadata","headers":state_headers}))
-            .await
-            .is_err()
-    {
-        return TurnResult::Closed;
-    }
-    loop {
-        let polled = monitor.race(upstream.next_event()).await;
-        match polled {
-            DisconnectRace::Disconnected => {
-                if websocket.interrupted() {
-                    usage.interrupted();
-                    return TurnResult::Finished;
-                }
-                if monitor.is_draining() {
-                    usage.drained();
-                } else {
-                    usage.disconnected();
-                }
-                return TurnResult::Closed;
-            }
-            DisconnectRace::Ready(Ok(Some(mut event))) => {
-                usage.upstream_observation(&upstream.observation);
-                usage.observe(&event.body);
-                block_in_place(|| {
-                    crate::services::context::record_event(state, route, request_body, &event.body)
-                });
-                sent_output |= stream_event_activity(&event.body).0;
-                if websocket
-                    .send_stateless_json(&mut event.body, true)
-                    .await
-                    .is_err()
-                {
-                    return TurnResult::Closed;
-                }
-                if terminal_stream_event(&event.body) {
-                    break;
-                }
-            }
-            DisconnectRace::Ready(Ok(None)) => break,
-            DisconnectRace::Ready(Err(error)) => {
-                usage.router_error(&error);
-                if sent_output {
-                    let id = format!("resp_{}", random_hex(16).unwrap_or_else(|_| "0".repeat(32)));
-                    let failure = stream_failure_value(&error, &id);
-                    let _ = websocket.send_json(&failure).await;
-                } else {
-                    let _ = websocket.send_json(&websocket_router_error(&error)).await;
-                }
-                break;
             }
         }
     }

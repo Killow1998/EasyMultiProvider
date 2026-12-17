@@ -162,10 +162,11 @@ pub(crate) fn summary_output(value: &Value) -> Result<String, &'static str> {
         .ok_or("summary_output_missing")
 }
 
-fn external_compaction_from_summary(body: &Value, summary: &str) -> Result<Value, CompactionError> {
-    if summary.trim().is_empty() {
-        return Err(CompactionError::InvalidSummary("summary_empty"));
-    }
+pub(crate) fn external_compaction_result(
+    body: &Value,
+    response: &Value,
+) -> Result<Value, CompactionError> {
+    let summary = summary_output(response).map_err(CompactionError::InvalidSummary)?;
     if summary.chars().count() > MAX_EXTERNAL_COMPACTION_SUMMARY_CHARS {
         return Err(CompactionError::InvalidSummary("summary_too_large"));
     }
@@ -226,9 +227,7 @@ pub(crate) fn external_compaction_response(
                 usage.http_status(result.status);
                 usage.upstream_observation(&result.observation);
                 usage.observe(&result.body);
-                let summary =
-                    summary_output(&result.body).map_err(CompactionError::InvalidSummary)?;
-                return external_compaction_from_summary(body, &summary)
+                return external_compaction_result(body, &result.body)
                     .map(|compacted| (compacted, executed_route));
             }
             Err(SummaryExecutionError::Router(error))

@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+## 0.16.7 (2026-12-16)
+
+### 中文
+
+#### 长对话与断线恢复
+
+- **少传一次历史，少做一次压缩。** 兼容的 WebSocket 连接仍有效时，跨服务压缩可以沿用上一条响应。分段摘要和最近对话放得下时，直接继续回答，不再额外调用模型合并。
+- **中断后不用从头压缩。** 已完成的分段摘要会加密保存在本机。同一会话、同一服务身份重试时，可以复用匹配的部分。等待外部模型摘要时，EMP 会向 Codex 发送保活消息。
+- **原生订阅的重连交还 Codex。** EMP 不再预先拆分长请求，也不会在 WebSocket 失败后自行改用 HTTP 重发。原生上下文和压缩参数默认沿用 Codex 设置，手动设置的窗口仍然有效。
+
+#### 审批、登录与更新
+
+- **自动审查跟随当前对话的服务。** 使用当前订阅或 OpenAI CPA Responses 的专用审查模型，不再换账号或让聊天模型代审。服务不支持时，请在 Codex 权限设置中切换到手动审批。
+- **更新下载支持断点续传。** 主程序和模组下载中断后，自动重试或再次点击更新时可以接着下载。下载源不支持续传时重新下载，安装前仍校验完整包。
+- **兼容 Codex CLI 0.178。** 维护范围调整为 0.174–0.178。使用系统钥匙串等存储方式时，找不到登录文件不再自动创建本机 Key。
+
+### English
+
+#### Long conversations and reconnects
+
+- **Send less history and skip unnecessary merges.** Cross-service compaction can reuse a valid WebSocket continuation. When the summaries and recent turns fit together, EMP skips the extra model call to merge them.
+- **Resume interrupted compaction.** EMP encrypts completed batches locally and reuses matching work within the same conversation and service identity. It keeps Codex connected while waiting for external summaries.
+- **Codex controls native retries.** EMP no longer splits large subscription requests ahead of time or replays a failed WebSocket request over HTTP on its own. Native context and compaction settings follow Codex by default, with manual window overrides still available.
+
+#### Approvals, sign-in and updates
+
+- **Auto Review stays with the conversation’s service.** EMP uses the dedicated review model on the current subscription or OpenAI CPA Responses service. It no longer switches accounts or uses the chat model for approvals. If unavailable, select manual approval in Codex permissions.
+- **Resume interrupted Core and module downloads.** Automatic and manual retries can reuse the downloaded portion. If a source ignores range requests, EMP downloads the full file. The complete package is verified before installation.
+- **Codex CLI 0.178 compatibility.** The maintenance window is now 0.174–0.178. With a system keyring or other non-file credential store, a missing login file no longer triggers automatic local key creation.
+
 ## 0.16.6 (2026-12-16)
 
 ### 中文

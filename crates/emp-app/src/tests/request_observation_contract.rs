@@ -307,9 +307,7 @@ fn http_and_compact_use_one_id_from_entry_through_dispatch_and_write() {
         );
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
         let (_, headers, sent) = upstream.observed();
-        let id = &headers["x-emp-request-id"];
-        assert_ne!(id, "aaaaaaaaaaaaaaaa");
-        assert_eq!(id.len(), 16);
+        assert!(!headers.contains_key("x-emp-request-id"));
         if path == "/v1/responses" {
             assert_eq!(sent["reasoning_effort"], "medium");
             assert_eq!(sent["tools"].as_array().unwrap().len(), 2);
@@ -323,6 +321,14 @@ fn http_and_compact_use_one_id_from_entry_through_dispatch_and_write() {
                 .count(),
             1
         );
+        let id = records
+            .iter()
+            .find(|r| r["event"] == "request_started")
+            .unwrap()["fields"]["request_id"]
+            .as_str()
+            .unwrap();
+        assert_ne!(id, "aaaaaaaaaaaaaaaa");
+        assert_eq!(id.len(), 16);
         for event in [
             "http_request_started",
             "request_started",
@@ -334,7 +340,7 @@ fn http_and_compact_use_one_id_from_entry_through_dispatch_and_write() {
             assert!(
                 records
                     .iter()
-                    .any(|r| r["event"] == event && r["fields"]["request_id"] == *id),
+                    .any(|r| r["event"] == event && r["fields"]["request_id"] == id),
                 "missing {event}"
             );
         }
@@ -425,7 +431,7 @@ fn sse_receipts_distinguish_model_completion_and_written_failure() {
             .iter()
             .find(|r| r["event"] == "request_finished")
             .unwrap();
-        assert_eq!(done["fields"]["request_id"], headers["x-emp-request-id"]);
+        assert!(!headers.contains_key("x-emp-request-id"));
         assert_eq!(done["fields"]["transport"], "sse");
         assert_eq!(
             done["fields"]["downstream_terminal"],
@@ -612,9 +618,10 @@ fn websocket_rejection_and_success_have_separate_turn_ids_on_the_same_connection
         request_phases(&records, &done[1]["fields"]["request_id"]),
         ["read_body", "resolve_route"]
     );
-    assert_eq!(
-        done[2]["fields"]["request_id"],
-        sent_headers["x-emp-request-id"]
+    assert!(!sent_headers.contains_key("x-emp-request-id"));
+    assert_ne!(
+        done[1]["fields"]["request_id"],
+        done[2]["fields"]["request_id"]
     );
     assert_eq!(done[2]["fields"]["downstream_terminal"], "completed");
     assert_eq!(
@@ -735,7 +742,7 @@ fn downstream_write_failure_does_not_rewrite_or_repeat_upstream_accounting() {
 
 #[test]
 fn ledger_keeps_execution_facts_after_activity_eviction() {
-    use emp_router::native_http::{NativeRetryDecision, NativeRetryReason};
+    use emp_router::native_http::NativeRetryDecision;
     let (_root, server) = configured_server("http://127.0.0.1:1/v1");
     let config = server
         .state
@@ -752,8 +759,7 @@ fn ledger_keeps_execution_facts_after_activity_eviction() {
     outcome.dispatch();
     outcome.native_retry(NativeRetryDecision {
         retry: true,
-        status: 502,
-        reason: NativeRetryReason::Network,
+        status: 401,
     });
     outcome.dispatch();
     // Fill the existing bounded projection while this request is still active.
@@ -806,7 +812,7 @@ fn ledger_keeps_execution_facts_after_activity_eviction() {
     assert_eq!(report["total"], 1);
     assert_eq!(receipt["state"], "completed");
     assert_eq!(receipt["attempts"], 2);
-    assert_eq!(receipt["retries"][0]["reason"], "network");
+    assert_eq!(receipt["retries"][0]["reason"], "account_refresh");
     assert_eq!(receipt["attempt_routes"].as_array().unwrap().len(), 2);
     assert!(!report.to_string().contains("private-fixture"));
     drop(outcome);

@@ -120,13 +120,7 @@ impl RequestGuard<'_> {
     }
 
     pub(crate) fn native_retry(&mut self, decision: emp_router::native_http::NativeRetryDecision) {
-        use emp_router::native_http::NativeRetryReason;
-        let reason = match decision.reason {
-            NativeRetryReason::Network => "network",
-            NativeRetryReason::AccountRefresh => "account_refresh",
-            NativeRetryReason::ReasoningFallback => "reasoning_fallback",
-            NativeRetryReason::InlineInputReplay => "inline_input_replay",
-        };
+        let reason = "account_refresh";
         if decision.retry {
             self.retry_fact(reason, decision.status, None, None);
         }

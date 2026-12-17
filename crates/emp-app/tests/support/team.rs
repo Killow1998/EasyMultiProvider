@@ -728,7 +728,7 @@ impl Team {
         );
     }
 
-    pub fn call(&self, device: usize, route: &str, id: &str, upstream: &Upstream) -> String {
+    pub fn call(&self, device: usize, route: &str, id: &str, upstream: &Upstream) {
         let model = if route == "personal/model" {
             PERSONAL_MODEL
         } else {
@@ -758,6 +758,7 @@ impl Team {
         assert_eq!(response.status, 200, "{}", response.text());
         assert_eq!(response.json()["id"], id);
         let forwarded = upstream.next_forwarded();
+        forwarded.assert_no_emp_headers();
         assert_eq!(forwarded.path, "/v1/responses");
         assert_eq!(forwarded.body.expect("forwarded JSON")["model"], model);
         assert_eq!(
@@ -772,7 +773,6 @@ impl Team {
             assert_eq!(forwarded.headers["chatgpt-account-id"], "m03-subscription");
         }
         upstream.assert_idle();
-        forwarded.headers["x-emp-request-id"].clone()
     }
 
     pub fn stream(&self, route: &str, id: &str) -> (SseClient, super::upstream::StreamGate) {
@@ -833,19 +833,20 @@ impl Team {
         })
     }
 
-    pub fn local_call(&self, device: usize, request: &str) -> Value {
+    pub fn completed_call(&self, device: usize, session: &str) -> Value {
+        let call = self.local_call(device, session);
+        assert_eq!(call["state"], "completed", "{call}");
+        assert_eq!(call["input_tokens"], 7, "{call}");
+        call
+    }
+
+    pub fn local_call(&self, device: usize, session: &str) -> Value {
+        let path = format!("/api/calls?start=0&end=4102444800&session={session}");
         poll("local call ledger", |deadline| {
-            let calls = report_before(
-                &self.devices[device],
-                "/api/calls?start=0&end=4102444800",
-                deadline,
-            );
-            calls["records"]
-                .as_array()
-                .expect("calls")
-                .iter()
-                .find(|row| row["request_id"] == request && row["input_tokens"] == 7)
-                .cloned()
+            let calls = report_before(&self.devices[device], &path, deadline);
+            let total = calls["total"].as_u64().expect("call count");
+            assert!(total <= 1, "duplicate call receipts: {calls}");
+            (total == 1).then(|| calls["records"][0].clone())
         })
     }
 

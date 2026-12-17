@@ -43,6 +43,7 @@ where
         safe_budget,
         None,
         &mut SummaryStats::default(),
+        |_| true,
         summarize,
     )
 }
@@ -53,6 +54,7 @@ pub fn compact_with_cache<F>(
     safe_budget: u64,
     cache: Option<(&SummaryCache, &[&str])>,
     stats: &mut SummaryStats,
+    fits_destination: impl Fn(&Value) -> bool,
     mut summarize: F,
 ) -> Result<Value, &'static str>
 where
@@ -145,7 +147,7 @@ where
         stats.prefix_hit = true;
         let remaining = units.split_off(covered);
         let resumed = final_body(&projected, Some(&summary), &remaining, &active, &suffix);
-        if fits_budget(&resumed) {
+        if fits_budget(&resumed) && fits_destination(&resumed) {
             return Ok(resumed);
         }
         units = vec![vec![checkpoint(&summary)]];
@@ -195,19 +197,24 @@ where
             body.get("model")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown"),
-            safe_budget,
-            output_limit,
+            (safe_budget, output_limit),
             prefix.map(|(cache, key, _)| (cache, key)),
             stats,
+            |joined| {
+                let request = final_body(&projected, Some(joined), retained, &active, &suffix);
+                fits_budget(&request) && fits_destination(&request)
+            },
             &mut summarize,
         )?)
     };
-    let result = final_body(&projected, summary.as_deref(), retained, &active, &suffix);
+    let text = summary.as_ref().map(|(text, _)| text.as_str());
+    let result = final_body(&projected, text, retained, &active, &suffix);
     if !fits_budget(&result) {
         return Err("compaction_result_over_budget");
     }
-    if let (Some((cache, key, covered)), Some(summary)) = (prefix, summary) {
+    if let (Some((cache, key, covered)), Some((summary, batches))) = (prefix, summary) {
         cache.insert(key, Some(covered), &summary);
+        cache.remove_batches(&batches);
     }
     Ok(result)
 }

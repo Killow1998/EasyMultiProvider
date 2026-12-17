@@ -1,15 +1,11 @@
 //! Read subscription capacity without treating absent usage as zero capacity.
 use serde_json::Value;
 
-pub(crate) fn headroom(quota: Option<&Value>) -> Option<f64> {
-    capacity(quota, None)
-}
-
 pub(crate) fn current_headroom(quota: Option<&Value>) -> Option<f64> {
-    capacity(quota, Some(crate::util::system_now()))
+    capacity(quota, crate::util::system_now())
 }
 
-fn capacity(quota: Option<&Value>, now: Option<f64>) -> Option<f64> {
+fn capacity(quota: Option<&Value>, now: f64) -> Option<f64> {
     let quota = quota?.as_object()?;
     if quota
         .get("credits")
@@ -28,7 +24,7 @@ fn capacity(quota: Option<&Value>, now: Option<f64>) -> Option<f64> {
 }
 
 pub(crate) fn image_headroom(quota: Option<&Value>) -> Option<f64> {
-    let now = Some(crate::util::system_now());
+    let now = crate::util::system_now();
     let general = capacity(quota, now);
     let image = window_headroom(
         quota
@@ -42,19 +38,17 @@ pub(crate) fn image_headroom(quota: Option<&Value>) -> Option<f64> {
     }
 }
 
-fn window_headroom(limits: Option<&Value>, now: Option<f64>) -> Option<f64> {
+fn window_headroom(limits: Option<&Value>, now: f64) -> Option<f64> {
     let limits = limits?.as_object()?;
     ["primary", "secondary"]
         .into_iter()
         .filter_map(|name| limits.get(name))
         .filter(|window| {
-            !now.is_some_and(|now| {
-                window
-                    .get("resetsAt")
-                    .or_else(|| window.get("resets_at"))
-                    .and_then(finite_number)
-                    .is_some_and(|reset| reset <= now)
-            })
+            window
+                .get("resetsAt")
+                .or_else(|| window.get("resets_at"))
+                .and_then(finite_number)
+                .is_none_or(|reset| reset > now)
         })
         .filter_map(|window| {
             window

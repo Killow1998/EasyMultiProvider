@@ -733,11 +733,7 @@ def verify_auto_review_offline(stack, emppy, root, vps, vps_proc, workspace, rel
     complete({
         'model':personal['prefix']+'/gpt-6.2-sol', 'input':'Personal parent turn',
     })
-    assert_review(personal_token)
     before = len(upstream.requests)
-    config = owner.api('/api/config')
-    config['auto_review_fallback'] = False
-    owner.api('/api/config', config)
     status, denied = request(endpoint, review, local)
     assert status == 503 and denied['error']['code'] == 'workspace_budget_unavailable', (status, denied)
     assert len(upstream.requests) == before

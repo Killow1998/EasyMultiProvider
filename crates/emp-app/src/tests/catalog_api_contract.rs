@@ -702,7 +702,7 @@ fn discovered_image_capabilities_survive_selection_publication_and_restart() {
             "google/gemini-4-argon",
             json!(["text", "image", "audio", "video", "file"]),
             "official",
-            json!(["text", "image"]),
+            json!(["text", "image", "audio"]),
         ),
         (
             "anthropic/claude-opus-5.5",
@@ -755,7 +755,7 @@ fn discovered_image_capabilities_survive_selection_publication_and_restart() {
     let public = parsed_body(&request(&restarted, "/api/config", &[&cookie]));
     let catalog = parsed_body(&request(
         &restarted,
-        "/v1/models?client_version=0.166.0",
+        "/v1/models?client_version=0.177.0",
         &[],
     ));
     for (id, modalities, source, codex_modalities) in &expected {

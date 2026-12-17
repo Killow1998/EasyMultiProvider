@@ -395,7 +395,7 @@ async fn an_expired_account_credential_is_refreshed_exactly_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unsupported_reasoning_effort_is_dropped_and_the_request_retried() {
+async fn unsupported_effort_reaches_the_caller_without_downgrading() {
     let upstream = NativeUpstream::start();
     let (result, _refreshes) = run(
         &upstream,
@@ -409,11 +409,10 @@ async fn an_unsupported_reasoning_effort_is_dropped_and_the_request_retried() {
         ),
     )
     .await;
-    assert_eq!(result["status"], 200);
+    assert_eq!(result["status"], 400);
     let requests = upstream.requests();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[0].body.get("reasoning_effort").is_some());
-    assert!(requests[1].body.get("reasoning_effort").is_none());
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["reasoning_effort"], "low");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -431,26 +430,26 @@ async fn rate_limits_and_gateway_timeouts_surface_retry_information() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn context_length_errors_become_413_even_inside_noise() {
+async fn native_context_errors_preserve_the_upstream_status() {
     let upstream = NativeUpstream::start();
     let (context, _refreshes) = run(&upstream, "context", false, None).await;
-    assert_eq!(context["status"], 413);
+    assert_eq!(context["status"], 400);
 
     // Noise within the error-evidence budget does not hide the marker; noise
     // beyond the 4 KiB per-text cap does, and the 400 passes through as-is.
     let (large, _refreshes) = run(&upstream, "large_error", false, None).await;
-    assert_eq!(large["status"], 413);
+    assert_eq!(large["status"], 400);
 
     let (buried, _refreshes) = run(&upstream, "buried_error", false, None).await;
     assert_eq!(buried["status"], 400);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dropped_connection_is_retried_once_then_the_request_succeeds() {
+async fn a_dropped_connection_does_not_replay_generation() {
     let upstream = NativeUpstream::start();
     let (result, _refreshes) = run(&upstream, "network_once", false, None).await;
-    assert_eq!(result["status"], 200);
-    assert_eq!(upstream.requests().len(), 2, "exactly one network retry");
+    assert_eq!(result["status"], 503);
+    assert_eq!(upstream.requests().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

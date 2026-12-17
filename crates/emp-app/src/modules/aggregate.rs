@@ -14,9 +14,58 @@ use emp_modules::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
-pub(crate) struct AggregateAvailability(pub(super) crate::services::auto_review::ReviewState);
+pub(crate) struct AggregateAvailability {
+    cooldowns: Mutex<BTreeMap<String, Instant>>,
+}
+
+impl AggregateAvailability {
+    fn cooling(&self) -> BTreeSet<String> {
+        let now = Instant::now();
+        self.cooldowns
+            .lock()
+            .map(|cooldowns| {
+                cooldowns
+                    .iter()
+                    .filter(|(_, until)| **until > now)
+                    .map(|(account, _)| account.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn clear(&self, account: &str) {
+        if let Ok(mut cooldowns) = self.cooldowns.lock() {
+            cooldowns.remove(account);
+        }
+    }
+
+    pub(crate) fn record_source_result(
+        &self,
+        account: &str,
+        success: bool,
+        reason: &str,
+        error: &str,
+    ) {
+        if success {
+            self.clear(account);
+            return;
+        }
+        let unavailable = matches!(
+            reason,
+            "quota_exhausted" | "rate_limited" | "payment_required" | "auth_rejected"
+        ) || matches!(error, "rate_limit" | "auth");
+        if unavailable && let Ok(mut cooldowns) = self.cooldowns.lock() {
+            cooldowns.insert(
+                account.to_owned(),
+                Instant::now() + Duration::from_secs(300),
+            );
+        }
+    }
+}
 
 pub(super) fn probe(peer: &PeerHandle) -> Result<(), CallError> {
     let candidate: Candidate = Candidate {
@@ -101,7 +150,7 @@ pub(super) fn resolve(
         } else {
             None
         };
-        if prior.is_some() && original_owner.is_none() {
+        if guardian && original_owner.is_none() {
             return Err(original_unavailable());
         }
         let prior_source = prior.and_then(|call| call["aggregate_source"].as_str());
@@ -112,7 +161,7 @@ pub(super) fn resolve(
         let mut routes = BTreeMap::new();
         let mut candidates = Vec::new();
         let mut owner_ids = BTreeMap::new();
-        let cooling = state.backend.aggregate_availability.0.cooling();
+        let cooling = state.backend.aggregate_availability.cooling();
         let native_quota = state.backend.quota.with_native_quota(Value::clone);
         let tier = body.get("service_tier").and_then(Value::as_str);
         let modules = module_policy(state);

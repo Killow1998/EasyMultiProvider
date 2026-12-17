@@ -11,6 +11,7 @@ pub(super) struct UpdateTrace {
 impl UpdateManager {
     pub(crate) fn trace_download(
         &self,
+        offset: u64,
         received: u64,
         expected: u64,
         duration: Duration,
@@ -19,9 +20,9 @@ impl UpdateManager {
         (self.0.observe)(
             "update_download",
             &json!({
-                "received_bytes": received, "expected_bytes": expected,
+                "offset_bytes": offset, "received_bytes": received - offset, "expected_bytes": expected,
                 "duration_ms": duration.as_millis(), "outcome": outcome,
-                "bytes_per_second": received as u128 * 1000 / duration.as_millis().max(1),
+                "bytes_per_second": (received - offset) as u128 * 1000 / duration.as_millis().max(1),
             }),
         );
     }

@@ -1,5 +1,5 @@
 //! Response reads own decoded limits, deadlines and bounded connection cleanup.
-use super::{HttpTransportError, HttpTransportErrorKind};
+use super::{HttpTransportError, HttpTransportErrorKind, ResponseWait};
 use crate::http_policy::{RequestPlan, TimeoutPolicy};
 use reqwest::{StatusCode, header::HeaderMap};
 use std::{fmt, time::Instant};
@@ -18,7 +18,7 @@ pub struct HttpResponse {
     status: StatusCode,
     headers: HeaderMap,
     timeout_policy: TimeoutPolicy,
-    non_stream_deadline: Instant,
+    non_stream_deadline: Option<Instant>,
     stream: bool,
     output_emitted: bool,
 }
@@ -36,13 +36,19 @@ impl fmt::Debug for HttpResponse {
 }
 
 impl HttpResponse {
-    pub(super) fn new(response: reqwest::Response, plan: RequestPlan, started_at: Instant) -> Self {
+    pub(super) fn new(
+        response: reqwest::Response,
+        plan: RequestPlan,
+        started_at: Instant,
+        wait: ResponseWait,
+    ) -> Self {
         Self {
             status: response.status(),
             headers: response.headers().clone(),
             response: Some(response),
             timeout_policy: plan.timeout_policy,
-            non_stream_deadline: plan.timeout_policy.non_stream_deadline(started_at),
+            non_stream_deadline: (wait == ResponseWait::Policy)
+                .then(|| plan.timeout_policy.non_stream_deadline(started_at)),
             stream: plan.stream,
             output_emitted: false,
         }
@@ -74,10 +80,14 @@ impl HttpResponse {
             .response
             .as_mut()
             .ok_or_else(|| HttpTransportError::new(HttpTransportErrorKind::InvalidRequest))?;
-        let chunk = tokio::time::timeout(timeout, response.chunk())
-            .await
-            .map_err(|_| HttpTransportError::new(HttpTransportErrorKind::ReadTimeout))?
-            .map_err(map_read_error)?;
+        let chunk = if self.non_stream_deadline.is_some() {
+            tokio::time::timeout(timeout, response.chunk())
+                .await
+                .map_err(|_| HttpTransportError::new(HttpTransportErrorKind::ReadTimeout))?
+        } else {
+            response.chunk().await
+        }
+        .map_err(map_read_error)?;
         if chunk.as_ref().is_some_and(|chunk| !chunk.is_empty()) {
             self.output_emitted = true;
         }
@@ -116,24 +126,20 @@ impl HttpResponse {
                 HttpTransportErrorKind::ResponseTooLarge,
             ));
         }
-        let remaining = self
-            .non_stream_deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| HttpTransportError::new(HttpTransportErrorKind::ReadTimeout))?;
         let mut response = self
             .response
             .take()
             .ok_or_else(|| HttpTransportError::new(HttpTransportErrorKind::InvalidRequest))?;
-        let deadline = Instant::now() + remaining;
         let mut result = Vec::new();
         loop {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or_else(|| HttpTransportError::new(HttpTransportErrorKind::ReadTimeout))?;
-            let chunk = tokio::time::timeout(remaining, response.chunk())
-                .await
-                .map_err(|_| HttpTransportError::new(HttpTransportErrorKind::ReadTimeout))?
-                .map_err(map_read_error)?;
+            let chunk = if let Some(deadline) = self.non_stream_deadline {
+                tokio::time::timeout_at(deadline.into(), response.chunk())
+                    .await
+                    .map_err(|_| HttpTransportError::new(HttpTransportErrorKind::ReadTimeout))?
+            } else {
+                response.chunk().await
+            }
+            .map_err(map_read_error)?;
             let Some(chunk) = chunk else {
                 return Ok(result);
             };

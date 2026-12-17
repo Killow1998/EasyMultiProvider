@@ -4,9 +4,7 @@ use super::transaction::{
     write_manifest,
 };
 use super::*;
-use crate::sessions::read::CodexHomeHistoryReader;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
-use emp_context::HistoryAnchor;
 use emp_files::lock::FileLock;
 use rusqlite::Connection;
 use rusqlite::params;
@@ -473,13 +471,21 @@ fn assert_canonical_replacement_suffix(records: &[Value], checkpoint: &Value) {
     assert!(suffix_count > 0);
 }
 
-fn resumed_snapshot(home: &Path, thread_id: &str) -> emp_context::HistorySnapshot {
-    CodexHomeHistoryReader::new(home)
-        .read_visible_history(&HistoryAnchor {
-            thread_id: Some(thread_id.to_owned()),
-            ..HistoryAnchor::default()
-        })
-        .unwrap()
+fn assert_portable_summary(path: &Path) {
+    use std::io::BufRead;
+    let mut checkpoint = None;
+    for line in std::io::BufReader::new(File::open(path).unwrap()).lines() {
+        let record: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if record["type"] == "compacted" {
+            checkpoint = Some(record);
+        }
+    }
+    let checkpoint = checkpoint.unwrap();
+    assert_eq!(
+        checkpoint["payload"]["message"],
+        "Portable EMP summary: keep the task plan"
+    );
+    assert!(!checkpoint.to_string().contains("emp1:"));
 }
 
 fn make_parent_legacy(fixture: &mut Fixture) {
@@ -672,30 +678,6 @@ fn repairs_zstd_parent_and_depth_two_paginated_descendants_without_losing_histor
         7
     );
     assert_retained_tail(&parent_records, parent_checkpoint);
-    let parent_snapshot = resumed_snapshot(&fixture.home, PARENT_ID);
-    assert_eq!(parent_snapshot.thread_id, PARENT_ID);
-    assert!(parent_snapshot.items.iter().any(|item| {
-        item.item_id.as_deref() == Some("msg_parent_user")
-            && item.content.to_string().contains("parent request")
-    }));
-    let parent_call = parent_snapshot
-        .items
-        .iter()
-        .find(|item| item.item_id.as_deref() == Some("fc_parent_tool"))
-        .unwrap();
-    let parent_output = parent_snapshot
-        .items
-        .iter()
-        .find(|item| item.item_id.as_deref() == Some("fo_parent_tool"))
-        .unwrap();
-    assert_eq!(parent_call.call_id, parent_output.call_id);
-    assert!(
-        parent_snapshot
-            .items
-            .iter()
-            .any(|item| item.content.to_string().contains("Portable EMP summary"))
-    );
-
     let child_path = fixture.child_path.as_ref().unwrap();
     let child_original = fixture.child_plain.as_ref().unwrap();
     let repaired_child = fs::read(child_path).unwrap();
@@ -720,21 +702,6 @@ fn repairs_zstd_parent_and_depth_two_paginated_descendants_without_losing_histor
             .any(|item| item["id"] == "cmp_native_keep_id")
     );
     assert_retained_tail(&child_records, child_checkpoint);
-    let child_snapshot = resumed_snapshot(&fixture.home, CHILD_ID);
-    assert_eq!(child_snapshot.thread_id, CHILD_ID);
-    assert!(
-        child_snapshot
-            .items
-            .iter()
-            .any(|item| item.item_id.as_deref() == Some("msg_child_user"))
-    );
-    assert!(
-        child_snapshot
-            .items
-            .iter()
-            .any(|item| item.content.to_string().contains("Portable EMP summary"))
-    );
-
     let repaired_grandchild = fs::read(&grandchild_path).unwrap();
     assert!(repaired_grandchild.starts_with(&grandchild_original));
     let grandchild_records = records(&repaired_grandchild);
@@ -774,26 +741,6 @@ fn repairs_zstd_parent_and_depth_two_paginated_descendants_without_losing_histor
         grandchild_history.len()
     );
     assert_retained_tail(&grandchild_records, grandchild_checkpoint);
-    let grandchild_snapshot = resumed_snapshot(&fixture.home, GRANDCHILD_ID);
-    assert_eq!(grandchild_snapshot.thread_id, GRANDCHILD_ID);
-    assert!(
-        grandchild_snapshot
-            .items
-            .iter()
-            .any(|item| item.item_id.as_deref() == Some("msg_grandchild_user"))
-    );
-    let grandchild_call = grandchild_snapshot
-        .items
-        .iter()
-        .find(|item| item.item_id.as_deref() == Some("fc_parent_tool"))
-        .unwrap();
-    let grandchild_output = grandchild_snapshot
-        .items
-        .iter()
-        .find(|item| item.item_id.as_deref() == Some("fo_parent_tool"))
-        .unwrap();
-    assert_eq!(grandchild_call.call_id, grandchild_output.call_id);
-
     let repair_root = fixture.home.join(REPAIR_DIRECTORY);
     let manifest_path = fs::read_dir(&repair_root)
         .unwrap()
@@ -855,16 +802,13 @@ fn repairs_paginated_lineage_with_codex_timestamped_rollout_names() {
     let (lock, report) = repair_before_native_restore(&fixture.home).unwrap();
     assert_eq!(report.threads_repaired, 3);
     assert_eq!(report.checkpoints_converted, 3);
-    for thread_id in [PARENT_ID, CHILD_ID, GRANDCHILD_ID] {
-        let snapshot = resumed_snapshot(&fixture.home, thread_id);
-        assert_eq!(snapshot.thread_id, thread_id);
-        assert!(snapshot.items.iter().any(|item| {
-            item.content
-                .to_string()
-                .contains("Portable EMP summary: keep the task plan")
-        }));
+    for path in [
+        &fixture.parent_path,
+        fixture.child_path.as_ref().unwrap(),
+        &grandchild_path,
+    ] {
+        assert_portable_summary(path);
     }
-    assert!(grandchild_path.is_file());
     drop(lock);
 }
 
@@ -933,24 +877,13 @@ fn idle_restore_skips_both_directions_of_a_live_fork_and_repairs_independent_his
                 .unwrap()
                 .starts_with(original.as_bytes())
         );
-        let snapshot = resumed_snapshot(&fixture.home, independent_id);
-        assert!(snapshot.items.iter().any(|item| {
-            item.content
-                .to_string()
-                .contains("Portable EMP summary: keep the task plan")
-        }));
+        assert_portable_summary(&independent);
         drop((lock, writer));
 
         let (lock, report) = repair_idle_before_native_restore(&fixture.home).unwrap();
         assert_eq!((report.threads_repaired, report.threads_deferred), (2, 0));
-        for id in [PARENT_ID, CHILD_ID] {
-            let snapshot = resumed_snapshot(&fixture.home, id);
-            assert!(snapshot.items.iter().any(|item| {
-                item.content
-                    .to_string()
-                    .contains("Portable EMP summary: keep the task plan")
-            }));
-        }
+        assert_portable_summary(&fixture.parent_path);
+        assert_portable_summary(fixture.child_path.as_ref().unwrap());
         let repaired = records(&fs::read(&fixture.parent_path).unwrap());
         assert!(
             streamed_history(&repaired, latest_checkpoint(&repaired))
@@ -1377,15 +1310,7 @@ fn streams_and_resumes_rollout_larger_than_128_mib() {
     let (lock, report) = repair_before_native_restore(&fixture.home).unwrap();
     assert_eq!(report.threads_repaired, 1);
     assert_eq!(report.checkpoints_converted, 1);
-    let snapshot = resumed_snapshot(&fixture.home, PARENT_ID);
-    assert_eq!(snapshot.thread_id, PARENT_ID);
-    assert!(
-        snapshot
-            .items
-            .iter()
-            .any(|item| item.content.to_string().contains("Portable EMP summary"))
-    );
-
+    assert_portable_summary(&fixture.parent_path);
     let repair_root = fixture.home.join(REPAIR_DIRECTORY);
     let manifest_path = fs::read_dir(&repair_root)
         .unwrap()
@@ -1412,19 +1337,7 @@ fn selected_child_migration_preserves_parent_and_ignores_its_open_writer() {
     let (lock, report) = repair_thread_before_native_resume(&fixture.home, CHILD_ID).unwrap();
     assert_eq!(report.threads_repaired, 1);
     assert_eq!(fs::read(&fixture.parent_path).unwrap(), parent_before);
-    let snapshot = resumed_snapshot(&fixture.home, CHILD_ID);
-    assert!(
-        !snapshot
-            .items
-            .iter()
-            .any(|item| item.content.to_string().contains("emp1:"))
-    );
-    assert!(
-        snapshot
-            .items
-            .iter()
-            .any(|item| item.content.to_string().contains("Portable EMP summary"))
-    );
+    assert_portable_summary(fixture.child_path.as_ref().unwrap());
     drop(lock);
     let (lock, report) = repair_thread_before_native_resume(&fixture.home, CHILD_ID).unwrap();
     assert_eq!(report.threads_repaired, 0);

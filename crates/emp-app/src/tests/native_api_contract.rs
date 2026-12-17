@@ -15,7 +15,6 @@ mod installed_tool_updates;
 mod interrupt;
 mod interrupt_http;
 mod memory;
-mod oversized;
 mod sse;
 mod support;
 mod vertex;

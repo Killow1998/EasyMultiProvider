@@ -185,11 +185,11 @@ pub fn normalize_upstream_error_event(event: &mut Value) -> Option<emp_transport
 }
 
 pub fn upstream_error(status: u16, raw: &[u8], retry_after_seconds: Option<u64>) -> RouterError {
-    let (code, detail) = crate::upstream_rejection::details(status, "", raw);
+    let rejection = crate::upstream_rejection::details(status, "", raw);
     let failure = http_failure(HttpFailureInput {
         status,
         detail: &String::from_utf8_lossy(raw),
-        upstream_code: code.as_deref(),
+        upstream_code: rejection.classifier(),
         proxy_evidence: false,
         retry_after_seconds,
     });
@@ -199,7 +199,7 @@ pub fn upstream_error(status: u16, raw: &[u8], retry_after_seconds: Option<u64>)
         failure.error_class,
         failure.failure_reason,
         failure.retry_after_seconds,
-        detail,
+        rejection.detail,
     )
 }
 

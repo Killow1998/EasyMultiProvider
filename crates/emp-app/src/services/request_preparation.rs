@@ -1,7 +1,7 @@
 //! Freeze request, configuration and route before history replay or upstream I/O.
 
 use crate::app::ServerState;
-use crate::services::auto_review::{self, resolve_auto_review_route};
+use crate::services::auto_review;
 use crate::services::providers::hydrate_provider_keys;
 use emp_domain::{
     Dialect, OpaqueJson, Protocol, ResolvedRoute, RouteResolutionError, resolve_route,
@@ -73,7 +73,7 @@ pub(crate) fn prepare_with_config(
         && context
             .incoming
             .is_some_and(auto_review::is_guardian_request);
-    let prior = if guardian && auto_review::is_auto_review_model(model) {
+    let prior = if guardian && model == "codex-auto-review" {
         let prior =
             auto_review::conversation_route(state, context.incoming.expect("guardian headers"))
                 .map_err(RequestPreparationError::Route)?;
@@ -100,8 +100,10 @@ pub(crate) fn prepare_with_config(
     let mut context = context.reborrow().with_hooks(&hooks);
     modules.project_credentials(&mut config, &context);
     hydrate_provider_keys(&mut config, &state.backend.configuration.vault);
+    let native_api_key =
+        emp_codex::configuration::local_auth::mode(&state.backend.codex.auth_path) == "api_key";
     if let Some(config) = config.as_object_mut() {
-        if emp_codex::configuration::local_auth::mode(&state.backend.codex.auth_path) == "api_key" {
+        if native_api_key {
             let endpoint = config
                 .get("codex_base_url")
                 .and_then(Value::as_str)
@@ -116,14 +118,7 @@ pub(crate) fn prepare_with_config(
         );
     }
     let budget_owner = context.budget_owner(state);
-    let legacy_review_model = !guardian
-        && matches!(operation, RequestOperation::Responses)
-        && auto_review::is_auto_review_model(model);
     let resolve = |config: &Value| {
-        if legacy_review_model && let Some(result) = resolve_auto_review_route(state, config, model)
-        {
-            return result;
-        }
         resolve_route(config, model, |config, slug, account| {
             crate::services::catalog::subscription_model(state, config, slug, account)
         })
@@ -140,7 +135,6 @@ pub(crate) fn prepare_with_config(
             crate::modules::TeamRequestDenied::Deadline,
         ));
     }
-    let legacy_review = legacy_review_model && selected.is_none();
     let mut route = match selected {
         Some(result) => result?,
         None => resolve(&config).map_err(|error| {
@@ -162,29 +156,15 @@ pub(crate) fn prepare_with_config(
         )));
     }
     let tier = request.get("service_tier").and_then(Value::as_str);
-    let access = modules.check_route(&route, tier, &budget_owner);
-    let personal = || {
-        auto_review::review_route(state, &config, model, |candidate| {
-            !modules.route_needs_budget(candidate, &budget_owner)
-                && modules.check_route(candidate, tier, &budget_owner).is_ok()
-        })
-        .and_then(Result::ok)
-    };
-    match access {
-        Err(denial) if legacy_review => {
-            route = personal().ok_or(RequestPreparationError::TeamAccess(denial))?;
-        }
-        Err(denial) => return Err(RequestPreparationError::TeamAccess(denial)),
-        Ok(()) => {
-            if legacy_review
-                && context.team_owns_budget(state)
-                && modules.route_needs_budget(&route, &budget_owner)
-                && let Some(personal) = personal()
-                && !modules.review_budget_available(&route, tier, context)
-            {
-                route = personal;
-            }
-        }
+    modules
+        .check_route(&route, tier, &budget_owner)
+        .map_err(RequestPreparationError::TeamAccess)?;
+    if guardian
+        || (matches!(operation, RequestOperation::Responses)
+            && auto_review::is_auto_review_model(model))
+    {
+        route = auto_review::dedicated_route(route, native_api_key)
+            .map_err(RequestPreparationError::Route)?;
     }
     let pool_model = if route.provider.value().get("cpa").and_then(Value::as_str) == Some("codex") {
         crate::services::catalog::pool_reference(state, &config, &route.upstream_model)

@@ -14,6 +14,18 @@ pub(crate) fn flushed_journal(root: &Path, state: &crate::app::ServerState) -> V
     live_journal(root)
 }
 
+pub(crate) fn last_request_id(state: &crate::app::ServerState) -> String {
+    let root = state.backend.configuration.config_path.parent().unwrap();
+    flushed_journal(root, state)
+        .into_iter()
+        .rev()
+        .find(|row| row["event"] == "request_started")
+        .expect("local inference start")["fields"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 pub(super) fn final_journal(root: &Path) -> Vec<Value> {
     read_journal(root, false, None)
 }

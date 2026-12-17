@@ -17,6 +17,12 @@ mod response;
 pub use response::HttpResponse;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponseWait {
+    Policy,
+    Caller,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum RedirectMode {
     Reject,
     PreserveStatus,
@@ -224,8 +230,34 @@ impl HttpClient {
         body: Option<Vec<u8>>,
         stream: bool,
     ) -> Result<HttpResponse, HttpTransportError> {
-        self.open_with_redirects(method, url, headers, body, stream, RedirectMode::Reject)
-            .await
+        self.open_with_redirects(
+            method,
+            url,
+            headers,
+            body,
+            stream,
+            (RedirectMode::Reject, ResponseWait::Policy),
+        )
+        .await
+    }
+
+    pub async fn open_until_cancelled(
+        &self,
+        method: HttpMethod,
+        url: &str,
+        headers: BTreeMap<String, String>,
+        body: Option<Vec<u8>>,
+        stream: bool,
+    ) -> Result<HttpResponse, HttpTransportError> {
+        self.open_with_redirects(
+            method,
+            url,
+            headers,
+            body,
+            stream,
+            (RedirectMode::Reject, ResponseWait::Caller),
+        )
+        .await
     }
 
     /// Return redirects as ordinary upstream statuses, preserving protocols with 3xx handshakes.
@@ -243,7 +275,7 @@ impl HttpClient {
             headers,
             body,
             stream,
-            RedirectMode::PreserveStatus,
+            (RedirectMode::PreserveStatus, ResponseWait::Policy),
         )
         .await
     }
@@ -258,8 +290,15 @@ impl HttpClient {
         body: Option<Vec<u8>>,
         stream: bool,
     ) -> Result<HttpResponse, HttpTransportError> {
-        self.open_with_redirects(method, url, headers, body, stream, RedirectMode::Follow)
-            .await
+        self.open_with_redirects(
+            method,
+            url,
+            headers,
+            body,
+            stream,
+            (RedirectMode::Follow, ResponseWait::Policy),
+        )
+        .await
     }
 
     async fn open_with_redirects(
@@ -269,7 +308,7 @@ impl HttpClient {
         headers: BTreeMap<String, String>,
         body: Option<Vec<u8>>,
         stream: bool,
-        redirect_mode: RedirectMode,
+        (redirect_mode, wait): (RedirectMode, ResponseWait),
     ) -> Result<HttpResponse, HttpTransportError> {
         let plan = self.policy.plan(method, url, headers, stream)?;
         let client = self.client_for(&plan, redirect_mode)?;
@@ -285,22 +324,25 @@ impl HttpClient {
         } else {
             plan.timeout_policy.non_stream_wall_clock
         };
-        let response = tokio::time::timeout(send_timeout, request.send())
-            .await
-            .map_err(|_| HttpTransportError::new(HttpTransportErrorKind::ConnectTimeout))?
-            .map_err(|error| {
-                map_send_error(
-                    error,
-                    !matches!(plan.route.proxy_origin, crate::ProxyOrigin::Direct),
-                )
-            })?;
+        let response = match wait {
+            ResponseWait::Caller => request.send().await,
+            ResponseWait::Policy => tokio::time::timeout(send_timeout, request.send())
+                .await
+                .map_err(|_| HttpTransportError::new(HttpTransportErrorKind::ReadTimeout))?,
+        }
+        .map_err(|error| {
+            map_send_error(
+                error,
+                !matches!(plan.route.proxy_origin, crate::ProxyOrigin::Direct),
+            )
+        })?;
         if redirect_mode == RedirectMode::Reject && response.status().is_redirection() {
             drop(response);
             return Err(HttpTransportError::new(
                 HttpTransportErrorKind::RedirectDisabled,
             ));
         }
-        Ok(HttpResponse::new(response, plan, started_at))
+        Ok(HttpResponse::new(response, plan, started_at, wait))
     }
 
     #[cfg_attr(feature = "hotpath", hotpath::measure)]

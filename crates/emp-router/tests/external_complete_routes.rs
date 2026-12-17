@@ -370,12 +370,11 @@ async fn each_protocol_reaches_its_own_endpoint_with_its_own_credentials() {
             .map(String::as_str),
         Some("2023-06-01")
     );
-    assert!(requests.iter().all(|request| {
-        request
-            .headers
-            .get("x-emp-request-id")
-            .is_some_and(|value| value == "0123456789abcdef")
-    }));
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.headers.contains_key("x-emp-request-id"))
+    );
 
     for result in [&chat, &anthropic, &responses] {
         assert_eq!(result.status, 200);

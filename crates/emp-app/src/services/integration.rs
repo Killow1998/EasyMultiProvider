@@ -135,18 +135,14 @@ fn integration_summary_from_status(state: &ServerState, status: &IntegrationStat
     let action_required = configuration_unsettled
         || matches!(
             runtime_state.as_str(),
-            "catalog_unverified"
-                | "reload_required"
-                | "stop_failed"
-                | "verification_failed"
-                | "unsupported"
+            "catalog_unverified" | "reload_required" | "verification_failed" | "unsupported"
         );
     runtime["action_required"] = Value::Bool(action_required);
     let next_action = if let Some(action) = configuration_next_action {
         action
     } else {
         match runtime_state.as_str() {
-            "catalog_unverified" | "stopped_waiting_for_start" => {
+            "catalog_unverified" => {
                 "The shared model catalog is not yet verified; check the Codex model picker when convenient"
             }
             "reload_required" if runtime["target"] == "native" => {

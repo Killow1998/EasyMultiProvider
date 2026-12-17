@@ -393,10 +393,12 @@ fn serve_connection(
             }
             continue;
         }
-        if target.ends_with("/stream") || target.ends_with("/stall") {
-            if stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
-                .is_err()
+        let stall_headers = target.ends_with("/stall-headers");
+        if target.ends_with("/stream") || target.ends_with("/stall") || stall_headers {
+            if !stall_headers
+                && stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+                    .is_err()
             {
                 return;
             }
@@ -753,6 +755,18 @@ async fn first_event_timeout_is_reported_as_a_read_timeout() {
         .await
         .expect_err("first event must time out");
     assert_eq!(error.kind(), HttpTransportErrorKind::ReadTimeout);
+    let error = client
+        .open(
+            HttpMethod::Get,
+            &server.url("/stall-headers"),
+            BTreeMap::new(),
+            None,
+            true,
+        )
+        .await
+        .expect_err("headers must time out after connection");
+    assert_eq!(error.kind(), HttpTransportErrorKind::ReadTimeout);
+    assert!(error.may_have_dispatched());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -336,9 +336,6 @@ pub(crate) fn quota_owner_key_in(
 }
 
 pub(crate) fn notify_quota_update(state: &ServerState, account_id: &str, error: Option<&str>) {
-    if error.is_none_or(str::is_empty) {
-        state.backend.auto_review.clear(account_id);
-    }
     if let Ok(mut errors) = state.backend.accounts.quota_refresh_errors.lock() {
         match error {
             Some(error) => {

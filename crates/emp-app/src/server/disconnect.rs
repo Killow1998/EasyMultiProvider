@@ -128,10 +128,6 @@ impl DisconnectMonitor {
         self.reason.is_some()
     }
 
-    pub(crate) fn is_draining(&self) -> bool {
-        matches!(self.reason, Some(DisconnectReason::Draining))
-    }
-
     pub(crate) fn is_interrupted(&self) -> bool {
         self.interrupted
             .as_ref()

@@ -128,7 +128,7 @@ image-MCP override and otherwise version 3 for older EMP readers.
 | I05 | [Accounts](../crates/emp-app/src/services/accounts.rs), [quota commands](../crates/emp-app/src/services/quota/commands.rs) | Import / refresh / delete → identity and credential checks → persist → invalidate affected observations | I. Background results belong to the account that initiated them. |
 | I06 | [Catalog refresh queue](../crates/emp-app/src/services/catalog/accounts/refresh_state.rs) | Request → pending → running → publication → sleep; source change queues another pass | I. `pending` and `running` may both be true. Do not collapse them into one exclusive phase. |
 | I07 | [Catalog poll state](../crates/emp-app/src/services/catalog/accounts/refresh_state.rs) | Missing / expired → poll → fresh; failure → backoff; identity generation change → invalidate | I. Per-account freshness is separate from the global worker queue. |
-| I08 | [Auto Review feedback](../crates/emp-app/src/services/auto_review/state.rs) | Eligible → unavailable result → cooldown → expiry or success → eligible | I. Feedback owns routing eligibility; telemetry does not. |
+| I08 | [Auto Review](../crates/emp-app/src/services/auto_review.rs) | Resolve the conversation source → use its dedicated review model or report unavailable | I. No cross-account fallback or routing cooldown. |
 | I09 | [Aggregate routing](../crates/emp-app/src/modules/aggregate.rs), [affinity ledger](../crates/emp-storage/src/usage/ledger/affinity.rs) | Unbound conversation → select source → sticky account → unavailable → select replacement | I. Source policy applies at assignment; ordinary turns retain affinity. |
 | I10 | [Image routing](../crates/emp-app/src/services/native/images/routing.rs), [affinity](../crates/emp-app/src/services/native/images/routing/affinity.rs) | Select image account → bind turn → reuse / reject unavailable destination | I. The account supplying image quota is not necessarily the Runtime's login account. |
 
@@ -179,7 +179,7 @@ is best-effort. A deletion failure leaves the save successful.
 | Q01 | [Request observation](../crates/emp-app/src/services/observation/request.rs) | Authenticate → read → route → validate → prepare history/destination → execute → downstream receipt | E. Diagnostic phases describe execution; they must not become retry policy. |
 | Q02 | [Request outcome](../crates/emp-app/src/services/request_outcome.rs) | Attempt starts → first output / usage observations → finalize or interrupted drop | I. Upstream completion, downstream delivery and billing are not the same terminal event. |
 | Q03 | [Activity](../crates/emp-app/src/services/activity.rs) | Request / upstream work begins → counts active → finish/drop decrements | I. Preserve guard-owned cleanup rather than mirroring it in frontend flags. |
-| Q04 | [Native HTTP](../crates/emp-router/src/native_http.rs), [failure policy](../crates/emp-router/src/failure_policy.rs) | Send → retryable pre-output failure → bounded retry; output started → stream → terminal/failure | M. Do not replay generated output or tool activity as if nothing happened. |
+| Q04 | [Native HTTP](../crates/emp-router/src/native_http.rs) | Send → terminal/failure; only an eligible EMP login may refresh after a 401 | M. Codex owns inference retries. |
 | Q05 | [Native WebSocket](../crates/emp-app/src/api/websocket/native_socket.rs), [capability and transport notices](../crates/emp-app/src/services/native_connections.rs) | Connect → reuse continuation → transport failure → client retry over WebSocket or HTTP | I. Connection reuse, response identity and fallback eligibility are separate state axes. |
 | Q06 | [WebSocket control](../crates/emp-app/src/api/websocket/control.rs) | Response created → delivering → terminal; interruption → stop delivery → emit interruption once; next request retained | I. A completed upstream response does not imply interruption was delivered downstream. |
 | Q07 | [Disconnect monitor](../crates/emp-app/src/server/disconnect.rs) | Probe connection → execute upstream → disconnect/cancel → terminate owner and join worker | M. Keep cancellation at the I/O owner; adapters do not independently restart work. |
@@ -201,7 +201,7 @@ receipt, preserving the distinction between queued and delivered writes.
 
 | ID | Owner | Phases / transition triggers | Representation and boundary |
 |---|---|---|---|
-| H01 | [History scan](../crates/emp-codex/src/sessions/read/scan.rs), [replay](../crates/emp-codex/src/sessions/read/replay.rs) | Read records → identify turn/window/ordinal boundaries → materialize selected prefix or fail | I. Do not confuse complete file traversal with complete recoverable history. |
+| H01 | [History reader](../crates/emp-codex/src/sessions/read.rs), [tool timing](../crates/emp-codex/src/sessions/read/tool_timing.rs) | Locate the rollout → read matching tool activity → return timings | I. Tool timing does not supply history for inference. |
 | H02 | [History preparation](../crates/emp-context/src/preparation.rs), [tool pairs](../crates/emp-context/src/tool_pairs.rs) | Read the supplied window → project checkpoints and tool pairs → destination-ready input | I. Switching services does not load thread or parent archives. |
 | H03 | [Compaction](../crates/emp-context/src/context/compaction.rs), [service](../crates/emp-app/src/services/compaction.rs) | Budget context → choose complete units → compact → checkpoint / error | I. Context limits and legal tool-pair boundaries both constrain transition. |
 | H04 | [History repair transaction](../crates/emp-codex/src/sessions/repair/transaction.rs), [selection](../crates/emp-codex/src/sessions/repair/selection.rs) | Inspect → select → stage → prepare → commit / preserve original; unavailable writer → skip | M. File locks and staged records protect existing user history, not theoretical duplicate checks. |
@@ -210,14 +210,10 @@ receipt, preserving the distinction between queued and delivered writes.
 | H07 | [Model observations](../crates/emp-router/src/model_observation.rs) | Observe headers / first event → collect model, effort and timing → reconcile terminal metadata | I. Conflicting observations and missing observations are different results. |
 | H08 | [Chat text](../crates/emp-protocol/src/chat_text.rs) | Accumulate marker prefix / backticks → emit text, enter/leave code span, or reject tool markup | I. Stream chunk boundaries must not become user-visible content boundaries; code fences are parser state. |
 
-Paginated history replays ancestors oldest first within frozen byte and ordinal
-bounds; only the newest eligible compaction can seed reverse replay, which
-preserves prefix control/model state, checks ordinals through the anchor, and
-uses full replay for opaque checkpoints, missing anchors or invalid seed/suffix
-state, while legacy non-paginated histories may use visible summaries.
-Rollback precedes failed-turn filtering and clears the inherited active turn;
-exact checkpoint lookup and replay share fork bounds, and later segments check
-checkpoint ambiguity while the client supplies the post-checkpoint tail.
+Codex supplies the working window. EMP does not replay the parent conversation
+to fill an opaque checkpoint. The encrypted summary cache can reuse a matching
+prefix for the same conversation, destination and budget. Completed batches
+remain available until a usable checkpoint replaces them.
 
 History repair keeps replacement arrays empty in checkpoints and writes the
 canonical response items immediately afterward to bound checkpoint size.

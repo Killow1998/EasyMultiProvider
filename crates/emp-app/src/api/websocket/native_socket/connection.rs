@@ -29,7 +29,6 @@ pub(super) struct NativeUpstreamConnection {
     route: RouteKey,
     plaintext_collaboration: bool,
     pub(super) client: AsyncClientWebSocket,
-    pub(super) replay_inline_ids: bool,
     pub(super) stateless: bool,
     pub(super) last_response: Option<LastResponse>,
 }
@@ -133,12 +132,6 @@ impl NativeSession {
             return Ok((route_key, false));
         }
         NativeUpstreamConnection::close(&mut self.upstream).await;
-        if let Some((route, size)) = &self.size_rejection
-            && route == &route_key
-            && super::prefill::json_bytes(&plan.payload) >= *size
-        {
-            return Ok((route_key, false));
-        }
         let native_connections = &state.backend.native_websocket_connections;
         if !self.http_only_routes.contains(&route_key)
             && let Ok(selected_proxy) = &proxy
@@ -164,7 +157,6 @@ impl NativeSession {
                         route: route_key.clone(),
                         plaintext_collaboration: plan.plaintext_collaboration,
                         client,
-                        replay_inline_ids: false,
                         stateless: native_connections.requires_full_history(&route_key),
                         last_response: None,
                     });

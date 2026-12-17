@@ -79,6 +79,35 @@ impl Downstream {
         })
     }
 
+    pub(super) async fn with_keepalive<T>(
+        &self,
+        enabled: bool,
+        work: impl Future<Output = T>,
+    ) -> T {
+        if !enabled {
+            return work.await;
+        }
+        let writer = self.writer.clone();
+        let (done, mut stop) = tokio::sync::oneshot::channel::<()>();
+        let heartbeat = tokio::spawn(async move {
+            let event = serde_json::json!({"type":"keepalive"});
+            loop {
+                tokio::select! {
+                    _ = &mut stop => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                        if writer.send_json(&event).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let result = work.await;
+        drop(done);
+        let _ = heartbeat.await;
+        result
+    }
+
     pub(super) async fn read(&self) -> Result<WebSocketEvent, WebSocketError> {
         self.reader.lock().await.read().await
     }

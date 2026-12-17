@@ -142,7 +142,7 @@ EMP enables one `emp_images.imagegen` MCP tool when Native is Free or uses an
 EMP local key. The same tool generates images and edits local PNG, JPEG, WebP
 or GIF files. Paid Native subscriptions keep Codex's native image tools.
 
-In **Settings → Native services → Image, Auto Review and memory routing**, choose a subscription with image quota.
+In **Settings → Native services → Image and memory routing**, choose a subscription with image quota.
 Save and restart Codex Runtime to load the tool. Calls follow Codex's current
 MCP permission settings and use the selected subscription's quota. The first
 call can require authorization in Codex.

@@ -94,14 +94,12 @@ waiting for the matching request ID.
   model IDs. This does not verify that native routing has been restored.
 - `catalog_unverified`: the observed list cannot distinguish the saved target,
   including an empty list when checking native restoration.
-- `stopped_waiting_for_start`: the shared listener is absent or unavailable;
-  the backend owner must start it.
 - `verification_failed`: the listener answered, but the read-only query failed
   or returned malformed data.
 - `unsupported`: the platform or installed runtime cannot perform the supported
   read-only probe.
 
-`stopping` and `stop_failed` are legacy recovery values only. Current
+`stopping`, `stopped_waiting_for_start` and `stop_failed` are legacy recovery values only. Current
 enable/restore/reload flows do not produce them by controlling a process.
 
 The public API maps the persisted legacy values `emp_loaded` and

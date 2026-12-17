@@ -95,7 +95,7 @@ def first_observed_tool_output_sha256(
             request.get("phase") != "pre_restore_created_flow"
             or request.get("prompt") != prompt_key
             or request.get("source") != "emp_upstream"
-            or request.get("emp_request_id_present") is not True
+            or request.get("emp_request_id_present") is not False
             or request.get("http_status") != 200
         ):
             continue
@@ -191,7 +191,7 @@ def created_assertions(
         item for item in requests if item.get("phase") == "pre_restore_created_flow"
     ]
     assertions["codex_traffic_reached_live_emp"] = bool(upstream_created) and all(
-        item.get("source") == "emp_upstream" and item.get("emp_request_id_present") is True
+        item.get("source") == "emp_upstream" and item.get("emp_request_id_present") is False
         for item in upstream_created
     )
     compact_requests = by_prompt.get("external_compaction", [])

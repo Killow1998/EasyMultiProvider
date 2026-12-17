@@ -13,15 +13,17 @@ pub(super) const REDUCE_PROMPT: &str = "Merge the visible portable checkpoints a
 pub(super) fn map_reduce<F>(
     units: &[Vec<Value>],
     model: &str,
-    safe_budget: u64,
-    output_limit: u64,
+    limits: (u64, u64),
     cache: Option<(&SummaryCache, Fingerprint)>,
     stats: &mut SummaryStats,
+    fits: impl Fn(&str) -> bool,
     summarize: &mut F,
-) -> Result<String, &'static str>
+) -> Result<(String, Vec<Fingerprint>), &'static str>
 where
     F: FnMut(&Value) -> Result<String, ()>,
 {
+    let (safe_budget, output_limit) = limits;
+    let mut batches = Vec::new();
     let mut requests = 0_usize;
     let mut run = |chunks: Vec<Vec<Value>>, merge: bool| {
         let prompt = if merge { REDUCE_PROMPT } else { MAP_PROMPT };
@@ -39,7 +41,9 @@ where
                 hash.update(prefix);
                 hash.update((offset + index).to_le_bytes());
                 serde_json::to_writer(&mut hash, &request).expect("serialize summary request");
-                (cache, hash.finalize().into())
+                let key = hash.finalize().into();
+                batches.push(key);
+                (cache, key)
             });
             if let Some((cache, key)) = batch
                 && let Some(text) = cache.batch(key)
@@ -79,6 +83,10 @@ where
     )?;
     let mut summaries = run(chunks, false)?;
     while summaries.len() > 1 {
+        let joined = summaries.join("\n\n");
+        if fits(&joined) {
+            return Ok((joined, batches));
+        }
         let reduce_units = summaries
             .iter()
             .map(|summary| vec![message(summary)])
@@ -96,7 +104,8 @@ where
         }
         summaries = run(chunks, true)?;
     }
-    summaries.pop().ok_or("summary_result_missing")
+    let summary = summaries.pop().ok_or("summary_result_missing")?;
+    Ok((summary, batches))
 }
 
 fn pack(

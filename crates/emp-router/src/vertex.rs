@@ -193,9 +193,8 @@ pub(super) async fn headers(
     )]
     client: &HttpClient,
     provider: &Map<String, Value>,
-    incoming: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, RouterError> {
-    let mut headers = base_headers(incoming);
+    let mut headers = base_headers();
     let mode = provider["auth_mode"]
         .as_str()
         .expect("normalized Vertex authentication");

@@ -137,7 +137,8 @@ fn assert_native_sse_activity_settlement(subscription: bool) {
     let deadline = Deadline::after(response_timeout());
     let mut upstream = accept_before(&listener, &deadline);
     let observed = receive_native_request(&mut upstream);
-    let request_id = &observed.headers["x-emp-request-id"];
+    assert!(!observed.headers.contains_key("x-emp-request-id"));
+    let request_id = &crate::tests::internal_events_contract::last_request_id(&server.state);
     assert_eq!(observed.headers["chatgpt-account-id"], expected_account);
 
     db.busy_timeout(Duration::ZERO).unwrap();
@@ -276,6 +277,7 @@ fn native_sse_prewarm_preserves_activity_and_billing_boundaries() {
         let address = listener.local_addr().unwrap();
         let (directory, server) = native_alias_server(&format!("http://{address}/v1"));
         let cancelled = matches!(end, End::DisconnectBeforeHeaders);
+        let state = server.state.clone();
         assert_prewarm_outcome(
             &directory,
             server,
@@ -331,7 +333,7 @@ fn native_sse_prewarm_preserves_activity_and_billing_boundaries() {
                         assert!(upstream_closed_before(&upstream, deadline));
                     }
                 }
-                observed.headers["x-emp-request-id"].clone()
+                crate::tests::internal_events_contract::last_request_id(&state)
             },
         );
     }
@@ -352,6 +354,7 @@ fn external_sse_prewarm_disconnect_publishes_cancellation_without_billing() {
                 "protocol":"responses","auth_mode":"api_key","api_key":"fixture"
             }),
         );
+        let state = server.state.clone();
         assert_prewarm_outcome(
             &directory,
             server,
@@ -361,7 +364,8 @@ fn external_sse_prewarm_disconnect_publishes_cancellation_without_billing() {
             |downstream, deadline| {
                 let mut upstream = accept_before(&listener, deadline);
                 let observed = receive_native_request(&mut upstream);
-                let request_id = observed.headers["x-emp-request-id"].clone();
+                assert!(!observed.headers.contains_key("x-emp-request-id"));
+                let request_id = crate::tests::internal_events_contract::last_request_id(&state);
                 if retry {
                     let response = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     deadline.io(&upstream).write_all(response).unwrap();
