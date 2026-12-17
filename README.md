@@ -42,6 +42,9 @@ The prefixed names are examples; you choose the account, provider, and models. S
 
 ## Quick Start
 
+Install EMP, add a service in the local WebUI, then choose its model in Codex
+with `/model` or the App menu. You do not need any modules for this.
+
 ### 1. Download EMP
 
 Download the latest reviewed build from [GitHub Releases](https://github.com/Killow1998/EasyMultiProvider/releases/latest).
@@ -50,6 +53,7 @@ Download the latest reviewed build from [GitHub Releases](https://github.com/Kil
 | --- | --- | --- |
 | Windows x64 | `EMP.exe` | Double-click `EMP.exe` |
 | Ubuntu 22.04+ x64 | `EMP-linux-x86_64.tar.gz` | Use the user-install commands below, then open **EMP** from the application menu |
+| Ubuntu 22.04+ ARM64 | `EMP-linux-arm64.tar.gz` | Follow the same steps using the ARM64 archive |
 | macOS Apple Silicon | `.dmg` | Drag **EMP** to Applications |
 | macOS Intel | `.dmg` | Drag **EMP** to Applications |
 
@@ -60,15 +64,17 @@ No special launch command is needed. An already-open Codex client may need a
 normal restart after its current work finishes to load changed settings.
 
 You can use external models without a Codex subscription or OpenAI API key.
-If Codex is signed out, EMP creates an **EMP local key** for that connection.
-Existing subscription and API-key sign-ins are kept. Open **Change sign-in method**
+With file-based credentials, EMP creates an **EMP local key** if Codex is
+signed out. It preserves existing sign-ins. If Codex uses a system keychain,
+a missing login file does not trigger automatic key creation. Open **Change sign-in method**
 to sign in to a subscription with an official device code or browser, enter your
 own OpenAI API key, use an existing Other subscription, or switch to an EMP local
 key. Restart Codex Runtime after switching. Removing the local key restores the
 native connection while EMP keeps running.
 
 Open **Modules** beside **Settings** to install Device Gateway, Decision API,
-Aggregate Routing or Team Workspace. For API clients and port forwarding, open
+Aggregate Routing, Lead & Execute (Aero), or Team Workspace. Only the workspace
+operator needs to deploy `empt-server`. For API clients and port forwarding, open
 the Device Gateway settings to copy the **EMP Gateway Key**. Changing Native
 sign-in keeps this key valid. [Official modules](docs/official-modules.md) ·
 [Gateway API](docs/gateway.md).
@@ -190,9 +196,10 @@ in the **Claude Code** section. Both routes require the installed Claude Code CL
 
 ### 4. Apply EMP to Codex
 
-Click **Enable EMP**. The status line shows your Codex version and
-**EMP models loaded** once the model list is ready. If it asks you to reopen
-Codex, finish your current work and open Codex again.
+By default EMP tries to connect at startup when a model is visible. If the
+header says **EMP models loaded**, go straight to the picker. Otherwise,
+save at least one visible model and click **Enable EMP**. If asked to reopen
+Codex, finish your current work first.
 
 EMP writes its settings to the shared `~/.codex/config.toml`, so every Codex client (CLI, App, IDE extensions) picks them up. Multiple clients and workspaces can run concurrently.
 
@@ -218,7 +225,7 @@ model call verify different parts of the connection.
 ### Quick tutorials
 
 Select **Tutorials** in the WebUI header, then choose a task on the left to watch
-its demonstration on the right. The eleven GIFs are bundled for offline viewing.
+its demonstration on the right. The GIFs are available offline.
 
 [Watch the step-by-step GIF tutorials](docs/tutorials.md) for Native model settings,
 imported subscriptions, external API services, and shared import/export controls.
@@ -262,7 +269,12 @@ may need reloading; the UI reports when the observed catalog still differs.
 
 EMP is designed to keep provider changes from turning into a different coding client.
 
-EMP preserves native Codex sessions, `resume`, WebSockets, compression, and MCP where supported. Shared HTTP upstream requests negotiate gzip, Brotli, Zstandard and deflate responses with streaming decoding and decoded-body limits. During live provider switching, it reconstructs Codex-owned visible history instead of forwarding provider-private opaque state.
+EMP preserves native Codex sessions, `resume`, WebSockets, compression, and MCP where supported. Shared HTTP upstream requests negotiate gzip, Brotli, Zstandard and deflate responses with streaming decoding and decoded-body limits.
+
+When you switch services, EMP uses the current context sent by Codex, not the
+full session archive. External models can use visible messages and tool results,
+but cannot read details stored only in encrypted Codex checkpoints.
+[How context and summaries are reused](docs/sidechat-history.md)
 
 While EMP is active, it converts EMP-owned checkpoints in each request when
 switching to a native model. It does not migrate saved histories in the
@@ -339,14 +351,13 @@ confirmed imported aliases together; the local Native sign-in is preserved.
 
 EMP updates its catalog when services change. Native subscription integration uses
 Codex's online catalog: response version notifications refresh a running engine
-without restarting it. This is verified with Codex 0.162.1. That engine also
-refreshes its online catalog in the background every 4 minutes 30 seconds.
+without restarting it on supported clients.
 An already-open picker must query the updated list; an immediate idle-picker
 update is not guaranteed. API-only integration retains the static-file fallback,
 and an engine already started with that static catalog needs a restart to change
 catalog sources. `model/list` has no supported `forceReload` parameter.
 
-**Refresh model limits** retrieves the subscription catalog with that account's credentials. Configured values cannot exceed the upstream-advertised maximum. Codex's default 95% effective percentage is preserved, so an advertised 872,000-token window becomes 828,400 usable tokens.
+**Refresh model list** retrieves the subscription catalog with that account's credentials. Configured values cannot exceed the upstream-advertised maximum. Codex's default 95% effective percentage is preserved, so an advertised 872,000-token window becomes 828,400 usable tokens.
 
 External Provider models use the same 95% rule, so a 256,000-token window shows as 243K in the Codex model picker. The catalog display and EMP request checks use the same effective window.
 
