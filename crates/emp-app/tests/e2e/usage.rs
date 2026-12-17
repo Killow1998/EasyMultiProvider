@@ -301,7 +301,6 @@ fn reports_keep_account_service_session_and_unknown_usage_after_restart() {
             None,
         ),
     ];
-    let mut requests = Vec::new();
     for (route, _, _, session, upstream, token, owner, _) in &variants {
         let response = emp.responses(&json!({"model":route, "input":"usage fixture",
             "metadata":{"session_id":session}}));
@@ -320,22 +319,19 @@ fn reports_keep_account_service_session_and_unknown_usage_after_restart() {
             *owner
         );
         assert_eq!(forwarded.body.as_ref().unwrap()["model"], "billing-model");
-        requests.push(forwarded.headers["x-emp-request-id"].clone());
+        forwarded.assert_no_emp_headers();
     }
     let calls = report(&emp, "/api/calls?start=0&end=4102444800");
     assert_eq!(calls["total"], 4);
-    for ((_, provider, account, session, _, _, _, counts), request) in
-        variants.iter().zip(&requests)
-    {
+    for (_, provider, account, session, _, _, _, counts) in &variants {
         let row = calls["records"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["request_id"] == *request)
-            .expect("forwarded request in call report");
+            .find(|row| row["session_id"] == *session)
+            .expect("session in call report");
         assert_eq!(row["provider_id"], *provider, "{row}");
         assert_eq!(row["account_id"].as_str(), *account, "{row}");
-        assert_eq!(row["session_id"], *session, "{row}");
         assert_eq!(
             row["input_tokens"],
             counts.map_or(Value::Null, |(input, _)| json!(input))
@@ -383,9 +379,9 @@ fn reports_keep_account_service_session_and_unknown_usage_after_restart() {
     emp.stop();
     let restarted = workspace.start_without_path_cli();
     assert_eq!(billing_snapshot(&restarted), before);
-    for upstream in [&subscriptions, &known_api, &unknown_api] {
-        upstream.assert_idle();
-    }
+    subscriptions.assert_no_forwarded();
+    known_api.assert_idle();
+    unknown_api.assert_idle();
 }
 
 #[test]
@@ -400,18 +396,24 @@ fn repeated_upstream_response_usage_is_billed_once() {
         "models":[{"id":"billing-api/model", "provider":"billing-api", "upstream_id":"billing-model", "enabled":true}]}));
     seed_prices(&workspace);
     let emp = workspace.start_without_path_cli();
-    let mut requests = Vec::new();
     for _ in 0..2 {
         let response = emp.responses(
             &json!({"model":"billing-api/model", "input":"replay fixture",
             "metadata":{"session_id":"replay-session"}}),
         );
         assert_eq!(response.status, 200, "{}", response.text());
-        requests.push(upstream.next_forwarded().headers["x-emp-request-id"].clone());
+        upstream.next_forwarded().assert_no_emp_headers();
     }
-    assert_ne!(requests[0], requests[1]);
     let before = billing_snapshot(&emp);
     assert_eq!(before["call_count"], 2);
+    let calls = before["calls"].as_array().expect("call records");
+    assert_eq!(calls.len(), 2);
+    assert_ne!(calls[0]["request_id"], calls[1]["request_id"]);
+    assert!(
+        calls
+            .iter()
+            .all(|row| row["session_id"] == "replay-session")
+    );
     assert_eq!(before["totals"]["requests"], 1);
     assert_eq!(before["totals"]["input_tokens"], 7);
     assert_eq!(before["totals"]["output_tokens"], 3);

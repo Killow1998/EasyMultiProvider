@@ -27,7 +27,6 @@ const CONTEXT_HEADERS: &[(&str, &str)] = &[
     ("x-codex-turn-state", "x-codex-turn-state"),
     ("x-codex-turn-metadata", "x-codex-turn-metadata"),
     ("x-codex-window-id", "x-codex-window-id"),
-    ("x-oai-attestation", "x-oai-attestation"),
     ("x-openai-memgen-request", "x-openai-memgen-request"),
     (
         "x-openai-internal-codex-responses-lite",
@@ -59,14 +58,6 @@ pub fn request_headers(
         ),
         ("User-Agent".to_owned(), format!("EMP/{EMP_VERSION}")),
     ]);
-    if let Some(id) = incoming.get("X-EMP-Request-ID")
-        && id.len() == 16
-        && id
-            .bytes()
-            .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
-    {
-        headers.insert("X-EMP-Request-ID".to_owned(), id.clone());
-    }
     let lower: BTreeMap<_, _> = incoming
         .iter()
         .map(|(name, value)| (name.to_lowercase(), value))
@@ -101,6 +92,20 @@ pub fn request_headers(
                         "native Codex login credentials are unavailable"
                     },
                 ));
+            }
+        }
+    }
+    let same_identity = matches!(auth, NativeAuth::Implicit(_))
+        && headers.contains_key("Authorization")
+        && lower.get("authorization").copied() == headers.get("Authorization")
+        && lower.get("chatgpt-account-id").copied() == headers.get("chatgpt-account-id");
+    if same_identity {
+        for (source, target) in [
+            ("user-agent", "User-Agent"),
+            ("x-oai-attestation", "x-oai-attestation"),
+        ] {
+            if let Some(value) = lower.get(source).filter(|value| !value.is_empty()) {
+                headers.insert(target.into(), (*value).clone());
             }
         }
     }

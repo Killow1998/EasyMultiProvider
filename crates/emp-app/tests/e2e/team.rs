@@ -251,13 +251,9 @@ fn sync16b_preserves_account_and_classifies_shares() {
             .contains(&json!(old_id))
     );
     fixture.seed_subscription_catalog("kept");
-    let request = fixture.call(
-        1,
-        &old_route,
-        "resp_m03_preserved_route",
-        &fixture.subscription,
-    );
-    assert_eq!(fixture.local_call(1, &request)["account_id"], "kept");
+    let session = "resp_m03_preserved_route";
+    fixture.call(1, &old_route, session, &fixture.subscription);
+    assert_eq!(fixture.completed_call(1, session)["account_id"], "kept");
     fixture.usage(&fixture.member, 1);
     let profile = team(emp, "profile", json!({"member":fixture.member}), 200);
     let today = &profile["activity"][0];
@@ -327,7 +323,7 @@ fn sync16b_preserves_account_and_classifies_shares() {
     assert_eq!(rows()[0]["id"], "kept");
     assert_eq!(rows()[0]["route_names"], kept["route_names"]);
     assert!(auth_path.is_file());
-    assert_eq!(fixture.local_call(1, &request)["account_id"], "kept");
+    assert_eq!(fixture.completed_call(1, session)["account_id"], "kept");
     team(
         manager,
         "review_service",
@@ -435,11 +431,12 @@ fn two_devices_forward_shared_subscription_and_keep_personal_data_after_uninstal
         .as_str()
         .expect("account ID")
         .to_owned();
-    let first = fixture.call(1, &shared, "resp_m03_member", &fixture.subscription);
-    let call = fixture.local_call(1, &first);
+    let member_session = "resp_m03_member";
+    fixture.call(1, &shared, member_session, &fixture.subscription);
+    let call = fixture.completed_call(1, member_session);
     assert_eq!(call["account_id"], account);
     assert_eq!(call["provider_id"], account);
-    assert_eq!(call["session_id"], "resp_m03_member");
+    assert_eq!(call["session_id"], member_session);
     assert_eq!(call["output_tokens"], 3);
     let row = fixture.usage(&fixture.member, 1);
     assert_eq!(row["input_tokens"], 7);
@@ -459,13 +456,9 @@ fn two_devices_forward_shared_subscription_and_keep_personal_data_after_uninstal
         team(&fixture.devices[0], "sync", json!({}), 200)["skipped_native"],
         1
     );
-    let second = fixture.call(
-        0,
-        SHARED_MODEL,
-        "resp_m03_other_device",
-        &fixture.subscription,
-    );
-    fixture.local_call(0, &second);
+    let other_session = "resp_m03_other_device";
+    fixture.call(0, SHARED_MODEL, other_session, &fixture.subscription);
+    fixture.completed_call(0, other_session);
     let combined = fixture.usage(&fixture.member, 2);
     for emp in &fixture.devices {
         let usage = team(emp, "usage", json!({"period":"lifetime"}), 200);
@@ -486,9 +479,9 @@ fn two_devices_forward_shared_subscription_and_keep_personal_data_after_uninstal
     );
     assert_ne!(second_report.events[0]["id"], first_report.events[0]["id"]);
 
-    let personal_request =
-        fixture.call(1, "personal/model", "resp_m03_personal", &fixture.personal);
-    let personal_call = fixture.local_call(1, &personal_request);
+    let personal_session = "resp_m03_personal";
+    fixture.call(1, "personal/model", personal_session, &fixture.personal);
+    let personal_call = fixture.completed_call(1, personal_session);
     assert_eq!(personal_call["provider_id"], "personal");
     assert!(personal_call["account_id"].is_null());
     let before = report(&fixture.devices[1], "/api/usage?start=0&end=4102444800");
@@ -527,7 +520,7 @@ fn two_devices_forward_shared_subscription_and_keep_personal_data_after_uninstal
     );
     let after = report(&fixture.devices[1], "/api/usage?start=0&end=4102444800");
     assert_eq!(after["totals"], before["totals"]);
-    assert_eq!(fixture.local_call(1, &personal_request), personal_call);
+    assert_eq!(fixture.completed_call(1, personal_session), personal_call);
     fixture.call(
         1,
         "personal/model",
@@ -1282,10 +1275,12 @@ fn projects_the_credential_used_by_responses_and_images() {
         let mut ordinary = body.clone();
         ordinary["client_metadata"]["x-codex-turn-metadata"] =
             json!(json!({"turn_id":id}).to_string());
+        ordinary["metadata"] = json!({"session_id":id});
         ordinary["service_tier"] = json!("default");
         let response = emp.responses(&ordinary);
         assert_eq!(response.status, 200, "{}", response.text());
         let forwarded = fixture.subscription.next_forwarded();
+        forwarded.assert_no_emp_headers();
         assert_eq!(
             forwarded.headers["authorization"],
             format!("Bearer {}", fixture.token)
@@ -1294,10 +1289,7 @@ fn projects_the_credential_used_by_responses_and_images() {
         let payload = forwarded.body.unwrap();
         assert_eq!(payload["model"], SHARED_MODEL);
         assert_eq!(payload["service_tier"], "default");
-        assert_eq!(
-            fixture.local_call(1, &forwarded.headers["x-emp-request-id"])["account_id"],
-            "logical"
-        );
+        assert_eq!(fixture.completed_call(1, id)["account_id"], "logical");
         fixture
             .subscription
             .reply_json(&json!({"created":1,"data":[{"b64_json":"ZmFrZQ=="}]}));
@@ -1451,18 +1443,26 @@ fn rejects_both_catalog_collision_types_and_keeps_aero_sources() {
             "catalog accepted a projection conflicting with {collision}"
         );
     }
-    let completed = fixture.call(1, &shared, "resp_m03_finish", &fixture.subscription);
-    let local = fixture.local_call(1, &completed);
-    assert_eq!(local["account_id"], shared.split('/').next().unwrap());
+    let completed_session = "resp_m03_finish";
+    fixture.call(1, &shared, completed_session, &fixture.subscription);
+    let completed = fixture.completed_call(1, completed_session);
+    assert_eq!(completed["account_id"], shared.split('/').next().unwrap());
     fixture.subscription.configure(
         422,
         "application/json",
         br#"{"error":{"message":"M03 rejection"}}"#.to_vec(),
     );
-    let rejected = emp.responses(&json!({"model":shared,"input":"terminal error"}));
+    let failed_session = "m03_failed_finish";
+    let rejected = emp.responses(&json!({"model":shared,"input":"terminal error",
+        "metadata":{"session_id":failed_session}}));
     assert_eq!(rejected.status, 422, "{}", rejected.text());
-    let failed = fixture.subscription.next_forwarded().headers["x-emp-request-id"].clone();
+    fixture
+        .subscription
+        .next_forwarded()
+        .assert_no_emp_headers();
     fixture.subscription.assert_idle();
+    let failed = fixture.local_call(1, failed_session);
+    assert_ne!(completed["request_id"], failed["request_id"]);
     let path = workspace.root.join("call-finished.json");
     let events = || {
         fs::read(&path)
@@ -1477,14 +1477,16 @@ fn rejects_both_catalog_collision_types_and_keeps_aero_sources() {
     assert_eq!(events.len(), 2, "{events:?}");
     assert!(events[0]["pid"].as_u64().is_some());
     assert_eq!(events[0]["pid"], events[1]["pid"]);
-    for (row, (request, state, status)) in events
+    for (row, (receipt, state, status)) in events
         .iter()
         .zip([(completed, "completed", 200), (failed, "failed", 422)])
     {
-        assert_eq!(row["notification"]["operation_id"], request);
+        let request = &receipt["request_id"];
+        assert_eq!(&row["notification"]["operation_id"], request);
         let input = &row["notification"]["input"];
-        assert_eq!(input["operation_id"], request);
+        assert_eq!(&input["operation_id"], request);
         assert_eq!(input["recorded"], true);
+        assert_eq!(receipt["state"], state);
         assert_eq!(input["outcome"]["state"], state);
         assert_eq!(input["outcome"]["status"], status);
     }
@@ -1527,12 +1529,13 @@ fn guardian_reports_revoked_aggregate_source_as_permission_denied() {
     assert_eq!(reply.status, 200, "{}", reply.text());
     assert_eq!(reply.json()["id"], parent);
     let forwarded = fixture.subscription.next_forwarded();
+    forwarded.assert_no_emp_headers();
     assert_eq!(forwarded.body.unwrap()["model"], SHARED_MODEL);
     assert_eq!(
         forwarded.headers["authorization"],
         format!("Bearer {}", fixture.token)
     );
-    let call = fixture.local_call(1, &forwarded.headers["x-emp-request-id"]);
+    let call = fixture.completed_call(1, parent);
     assert_eq!(call["session_id"], parent);
     assert_eq!(call["aggregate_source"], shared);
 
@@ -1583,10 +1586,10 @@ fn guardian_preserves_personal_and_team_access_when_workspace_is_offline() {
     };
     let team_parent = "resp_m03_team_review_parent";
     let personal_parent = "resp_m03_personal_review_parent";
-    let team_id = fixture.call(1, &shared, team_parent, &fixture.subscription);
-    let personal_id = fixture.call(1, "personal/model", personal_parent, &fixture.personal);
-    fixture.local_call(1, &team_id);
-    fixture.local_call(1, &personal_id);
+    fixture.call(1, &shared, team_parent, &fixture.subscription);
+    fixture.call(1, "personal/model", personal_parent, &fixture.personal);
+    fixture.completed_call(1, team_parent);
+    fixture.completed_call(1, personal_parent);
 
     let rich = emp.codex("GET", "/v1/models?client_version=0.173.0", None);
     assert_eq!(rich.status, 200, "{}", rich.text());

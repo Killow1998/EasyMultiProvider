@@ -199,6 +199,18 @@ fn execute_inner(
             Err(crate::services::integration::enable::EnableError::Unavailable(status)) => {
                 return unavailable(status);
             }
+            Err(crate::services::integration::enable::EnableError::UnknownLogin) => {
+                return summary(
+                    state,
+                    Some(receipt),
+                    409,
+                    None,
+                    Some(json!({
+                        "code":"codex_login_unknown",
+                        "message":"无法确认 Codex 登录状态，未创建本机密钥。请检查 Codex 凭据存储设置。 Cannot verify Codex sign-in. Check credential storage before using a local key."
+                    })),
+                );
+            }
             Err(crate::services::integration::enable::EnableError::EmptyCatalog) => {
                 return summary(
                     state,

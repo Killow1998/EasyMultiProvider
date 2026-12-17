@@ -181,15 +181,21 @@ fn stalled_buffered_inference(quit: bool) {
     });
     let result = shutdown_with_stalled_response(fixture.server, slow, &clock);
     result.expect("shutdown completed successfully");
-    let id = &upstream.observed().1["x-emp-request-id"];
+    assert!(!upstream.observed().1.contains_key("x-emp-request-id"));
     let journal = live_journal(fixture.directory.path());
+    let id = journal
+        .iter()
+        .find(|row| row["event"] == "request_started")
+        .unwrap()["fields"]["request_id"]
+        .as_str()
+        .unwrap();
     for (event, status, delivery) in [
         ("http_request_completed", "status", "result"),
         ("request_finished", "response_status", "delivery"),
     ] {
         let records: Vec<_> = journal
             .iter()
-            .filter(|entry| entry["event"] == event && entry["fields"]["request_id"] == id.as_str())
+            .filter(|entry| entry["event"] == event && entry["fields"]["request_id"] == id)
             .map(|entry| (&entry["fields"][status], &entry["fields"][delivery]))
             .collect();
         assert_eq!(records, [(&json!(200), &json!("write_failed"))], "{event}");
@@ -577,12 +583,7 @@ fn assert_upstream_cancelled(socket: &std::net::TcpStream, deadline: &Deadline) 
     deadline.accept((), "upstream cancellation").unwrap();
 }
 
-async fn assert_settled(
-    fixture: &Fixture,
-    id: String,
-    terminal_written: bool,
-    token_reports: u64,
-) -> Value {
+async fn assert_settled(fixture: &Fixture, terminal_written: bool, token_reports: u64) -> Value {
     let root = fixture.directory.path().to_owned();
     let state = fixture.server.state.clone();
     let receipt = tokio::task::spawn_blocking(move || {
@@ -592,6 +593,7 @@ async fn assert_settled(
             .quiesce(0, wire_timeout().duration())
             .expect("inference connection settled");
         let records = flushed_journal(&root, &state);
+        let id = records.iter().find(|r| r["event"]=="request_started").unwrap()["fields"]["request_id"].as_str().unwrap();
         let mut finished = records
             .iter()
             .filter(|row| row["event"] == "request_finished" && row["fields"]["request_id"] == id);
@@ -692,8 +694,14 @@ fn inference_sse_first_output_precedes_upstream_release_and_settles_once() {
             assert_eq!(events[4]["text"], "answer");
             assert_eq!(events[5]["part"]["text"], "answer");
             assert_eq!(events[6]["item"]["content"][0]["text"], "answer");
-            let id = upstream.worker().observed().1["x-emp-request-id"].clone();
-            let receipt = assert_settled(fixture, id, true, 1).await;
+            assert!(
+                !upstream
+                    .worker()
+                    .observed()
+                    .1
+                    .contains_key("x-emp-request-id")
+            );
+            let receipt = assert_settled(fixture, true, 1).await;
             assert_eq!(receipt["delivery"], "terminal_written", "{receipt}");
             assert!(
                 receipt["writes_completed"]
@@ -746,8 +754,14 @@ fn inference_stream_disconnect_closes_upstream_and_settles_once() {
                 let closure = upstream.begin(deadline, "upstream was closed");
                 drop(downstream);
                 closure.wait().unwrap();
-                let id = upstream.worker().observed().1["x-emp-request-id"].clone();
-                assert_settled(fixture, id, false, 0).await
+                assert!(
+                    !upstream
+                        .worker()
+                        .observed()
+                        .1
+                        .contains_key("x-emp-request-id")
+                );
+                assert_settled(fixture, false, 0).await
             });
         assert_eq!(
             receipt.get("delivery"),
@@ -820,8 +834,14 @@ fn inference_buffered_disconnect_preserves_cancel_and_finish_policies() {
                     drop(downstream);
                     let closure = upstream.begin(deadline, "upstream finished");
                     closure.wait().unwrap();
-                    let id = upstream.worker().observed().1["x-emp-request-id"].clone();
-                    assert_settled(fixture, id, false, u64::from(!cancel)).await
+                    assert!(
+                        !upstream
+                            .worker()
+                            .observed()
+                            .1
+                            .contains_key("x-emp-request-id")
+                    );
+                    assert_settled(fixture, false, u64::from(!cancel)).await
                 });
             assert_eq!(
                 receipt.get("delivery"),

@@ -8,7 +8,16 @@ independent of the host application's version. This policy does not introduce a
 global version rejection: individual operations still check their interfaces.
 Older series leave routine maintenance; their dated acceptance records remain.
 
-## Current target and acceptance (2026-12-11)
+## Current target and acceptance (2026-12-16)
+
+The maintenance window is **0.174–0.178**. EMP suggests updating runtimes older
+than 0.174. [Codex 0.178.0](https://github.com/openai/codex/releases/tag/rust-v0.178.0)
+owns default model selection, resume and reconnect behavior. On Linux the installed
+0.178.0 CLI refreshed a changed catalog without restarting and resumed WebSocket
+after an interrupted native upload against isolated loopback servers.
+These checks do not establish desktop or cloud reconnect behavior.
+
+## Previous acceptance (2026-12-11)
 
 The maintenance window is **0.173–0.177**. The EMP candidate suggests updating
 selected runtimes older than 0.173. The boundary test covers 0.172.0, 0.173.0,

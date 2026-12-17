@@ -69,6 +69,7 @@ class FakeResponsesProvider:
                     body,
                     prompt,
                     has_emp_request_id=self.headers.get("X-EMP-Request-ID") is not None,
+                    emp_upstream=self.headers.get("Authorization") == "Bearer emp-acceptance-upstream-key-only",
                 )
                 record["http_method"] = "POST"
                 record["http_status"] = None
@@ -166,6 +167,7 @@ class FakeResponsesProvider:
         prompt: str,
         *,
         has_emp_request_id: bool = False,
+        emp_upstream: bool = False,
     ) -> dict[str, Any]:
         serialized = json.dumps(body, ensure_ascii=False)
         calls: list[dict[str, Any]] = []
@@ -265,7 +267,7 @@ class FakeResponsesProvider:
             "prompt": prompt,
             "phase": prompt_phase,
             "request_body_bytes": len(serialized.encode("utf-8")),
-            "source": "emp_upstream" if has_emp_request_id else "codex_direct",
+            "source": "emp_upstream" if emp_upstream else "codex_direct",
             "emp_request_id_present": has_emp_request_id,
             "has_emp1": bool(emp1_compaction_ids),
             "emp1_compaction_ids": sorted(emp1_compaction_ids),

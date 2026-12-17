@@ -64,6 +64,16 @@ impl IntegrationManager {
         &self.config_path
     }
 
+    pub fn uses_file_credentials(&self) -> Result<bool, IntegrationError> {
+        let (source, _) = self.read_config()?;
+        let document = source
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| IntegrationError("Codex configuration is invalid"))?;
+        Ok(document
+            .get("cli_auth_credentials_store")
+            .is_none_or(|store| store.as_str() == Some("file")))
+    }
+
     pub fn lease_path(&self) -> &Path {
         &self.lease_path
     }

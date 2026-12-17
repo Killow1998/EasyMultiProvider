@@ -422,9 +422,8 @@ fn endpoint(provider: &Map<String, Value>, protocol: Protocol) -> Result<String,
 pub fn upstream_headers(
     provider: &Map<String, Value>,
     protocol: Protocol,
-    incoming: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>, RouterError> {
-    let mut headers = base_headers(incoming);
+    let mut headers = base_headers();
     let auth_mode = provider
         .get("auth_mode")
         .and_then(Value::as_str)
@@ -467,26 +466,12 @@ pub fn upstream_headers(
     Ok(headers)
 }
 
-fn base_headers(incoming: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let mut headers = BTreeMap::from([
+fn base_headers() -> BTreeMap<String, String> {
+    BTreeMap::from([
         ("Content-Type".to_owned(), "application/json".to_owned()),
         ("Accept".to_owned(), "application/json".to_owned()),
         ("User-Agent".to_owned(), format!("EMP/{EMP_VERSION}")),
-    ]);
-    if let Some(request_id) = incoming
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("x-emp-request-id"))
-        .map(|(_, value)| value)
-        .filter(|value| {
-            value.len() == 16
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        })
-    {
-        headers.insert("X-EMP-Request-ID".to_owned(), request_id.clone());
-    }
-    headers
+    ])
 }
 
 fn custom_tool_names(body: &Value) -> Vec<String> {

@@ -1,6 +1,6 @@
 use crate::app::ServerState;
 use emp_domain::{
-    Dialect, Protocol, ResolvedRoute, RouteResolutionError, resolved_route_from_parts,
+    Protocol, ResolvedRoute, RouteResolutionError, RouteSource, resolved_route_from_parts,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -38,8 +38,8 @@ pub(crate) fn conversation_route(
 ) -> Result<Value, RouteResolutionError> {
     let unavailable = || {
         RouteResolutionError::ProviderUnavailable(
-        "Auto Review could not confirm the conversation's source. Refresh the Codex model list and retry the approval. 自动审查无法确认当前对话的来源，请刷新 Codex 模型列表后重试审批。".into(),
-    )
+            "Auto Review could not confirm the conversation's source. Retry the approval or switch to manual approval. 自动审查无法确认当前对话的来源，请重试或切换到手动审批。".into(),
+        )
     };
     let parent = incoming
         .get("x-codex-parent-thread-id")
@@ -57,9 +57,13 @@ pub(crate) fn conversation_route(
         .ok_or_else(unavailable)
 }
 
-pub(super) fn dedicated_route(route: ResolvedRoute) -> Result<ResolvedRoute, RouteResolutionError> {
+pub(super) fn dedicated_route(
+    route: ResolvedRoute,
+    native_api_key: bool,
+) -> Result<ResolvedRoute, RouteResolutionError> {
     let provider = route.provider.value();
-    let native = route.dialect == Dialect::CodexNative;
+    let native = route.source == RouteSource::SubscriptionAccount
+        || (route.source == RouteSource::ImplicitNative && !native_api_key);
     let pool = route.protocol == Protocol::Responses
         && provider.get("cpa").and_then(Value::as_str) == Some("codex");
     if !native && !pool {

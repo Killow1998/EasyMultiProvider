@@ -8,6 +8,7 @@ use crate::support::{NATIVE_TOKEN, http};
 use emp_test_support::{Deadline, test_timeout};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -292,6 +293,7 @@ fn packaged_transport_handoff(
     });
     let records = calls["records"].as_array().expect("call ledger records");
     assert_eq!(records.len(), 3, "{calls}");
+    let mut request_ids = BTreeSet::new();
     for (upstream, provider, model, role, count, input, output) in [
         (&planner, "planner-api", "planner-model", "planner", 2, 7, 3),
         (
@@ -307,9 +309,9 @@ fn packaged_transport_handoff(
         let source = format!("{provider}/model");
         let suffix = format!("{:x}", Sha256::digest(serde_json::to_vec(&source).unwrap()));
         let child_session = format!("{session}:{}", &suffix[..12]);
-        let mut request_ids = Vec::new();
         for role_call in 0..count {
             let request = upstream.next_forwarded();
+            request.assert_no_emp_headers();
             assert_eq!(request.method, "POST");
             assert_eq!(request.path, "/v1/responses");
             assert_eq!(
@@ -389,32 +391,29 @@ fn packaged_transport_handoff(
                     "{body}"
                 );
             }
-            let request_id = &request.headers["x-emp-request-id"];
-            let row = records
-                .iter()
-                .find(|row| row["request_id"] == *request_id)
-                .expect("role request in the public ledger");
+        }
+        let role_receipts: Vec<_> = records
+            .iter()
+            .filter(|row| row["session_id"] == child_session)
+            .collect();
+        assert_eq!(role_receipts.len(), count, "{role} receipts: {calls}");
+        for row in role_receipts {
             for (field, expected) in [
                 ("provider_id", provider),
                 ("model_id", source.as_str()),
                 ("client_kind", "aero"),
                 ("caller_id", "local"),
-                ("session_id", child_session.as_str()),
                 ("state", "completed"),
             ] {
                 assert_eq!(row[field], expected, "{row}");
             }
             assert_eq!(row["input_tokens"], input, "{row}");
             assert_eq!(row["output_tokens"], output, "{row}");
-            request_ids.push(request_id.clone());
+            assert!(
+                request_ids.insert(row["request_id"].as_str().expect("role request ID")),
+                "each role call needs its own receipt: {row}"
+            );
         }
-        request_ids.sort();
-        request_ids.dedup();
-        assert_eq!(
-            request_ids.len(),
-            count,
-            "each role call needs its own receipt"
-        );
         upstream.assert_idle();
     }
     let usage = report(&emp, "/api/usage?start=0&end=4102444800");

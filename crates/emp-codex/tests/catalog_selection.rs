@@ -69,7 +69,7 @@ fn rust_result(fixture: &Value) -> Value {
 }
 
 #[test]
-fn catalog_selection_resolves_context_windows_and_owner_fallbacks() {
+fn catalog_selection_resolves_context_windows_only_for_the_matching_owner_and_base() {
     let root = emp_test_support::fixture_dir().expect("temporary root");
     let native = root.path().join("models_cache.json");
     let preserved = root
@@ -178,14 +178,12 @@ fn catalog_selection_resolves_context_windows_and_owner_fallbacks() {
     let rust = rust_result(&fixture);
 
     // Direct user-facing expectations, previously only checked against the
-    // Python oracle: catalog context windows resolve native > manual account
-    // > preserved native fallback, and unsupported models stay unroutable.
     assert_ne!(rust["owners"][0], rust["owners"][1]);
     assert_eq!(rust["unsupported"], Value::Null);
     assert_eq!(rust["native_model"]["context_window"], 150);
     assert_eq!(rust["account_model"]["context_window"], 700);
-    assert_eq!(rust["wrong_owner_fallback"]["context_window"], 500);
-    assert_eq!(rust["wrong_base_fallback"]["context_window"], 500);
+    assert!(rust["wrong_owner_fallback"].is_null());
+    assert!(rust["wrong_base_fallback"].is_null());
     assert_eq!(
         rust["auth_headers"],
         json!({"Authorization": format!("Bearer {}", jwt("user-a", "auth")), "chatgpt-account-id": "workspace-a"})

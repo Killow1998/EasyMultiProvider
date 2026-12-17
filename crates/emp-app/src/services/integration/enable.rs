@@ -20,6 +20,7 @@ pub(crate) fn image_mcp_required(auth: &serde_json::Value) -> bool {
 pub(crate) enum EnableError {
     Unavailable(u16),
     EmptyCatalog,
+    UnknownLogin,
 }
 
 pub(crate) fn apply(state: &ServerState) -> Result<IntegrationResult, EnableError> {
@@ -102,6 +103,16 @@ pub(crate) fn with_local_auth(
     let signed_out = local_auth::read(auth_path)
         .map_err(|_| EnableError::Unavailable(409))?
         .is_none();
+    if signed_out
+        && !state
+            .backend
+            .integration
+            .manager
+            .uses_file_credentials()
+            .map_err(|_| EnableError::UnknownLogin)?
+    {
+        return Err(EnableError::UnknownLogin);
+    }
     let created = local_auth::ensure(auth_path, &state.backend.gateway_key)
         .map_err(|_| EnableError::Unavailable(409))?;
     let result = local_auth::read(auth_path)

@@ -79,13 +79,12 @@ fn agent_calls_keep_client_and_session_attribution_through_http_and_billing() {
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let count = cases.len();
     let worker = thread::spawn(move || {
-        let mut ids = Vec::new();
         for index in 0..count {
             let (mut stream, _) = listener.accept().unwrap();
             let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
             let (_, headers, payload) = receive_upstream_request(&stream, &deadline);
             assert_eq!(headers["authorization"], "Bearer upstream-secret");
-            ids.push(headers["x-emp-request-id"].clone());
+            assert!(!headers.contains_key("x-emp-request-id"));
             let body = json!({"id":format!("agent-response-{index}"),"object":"chat.completion",
                 "model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}});
@@ -108,7 +107,6 @@ fn agent_calls_keep_client_and_session_attribution_through_http_and_billing() {
                 ))
                 .unwrap();
         }
-        ids
     });
     let directory = emp_test_support::fixture_dir().unwrap();
     install_planners(directory.path(), &["gateway"]);
@@ -128,6 +126,7 @@ fn agent_calls_keep_client_and_session_attribution_through_http_and_billing() {
     );
     let unused_device = issue("Spare device");
     let shared_auth = format!("Authorization: Bearer {}", server.state.backend.gateway_key);
+    let mut ids = Vec::new();
     for (index, (headers, fields, _, _)) in cases.iter().enumerate() {
         let mut headers = headers.clone();
         headers.push(if matches!(index, 6 | 7) {
@@ -152,8 +151,11 @@ fn agent_calls_keep_client_and_session_attribution_through_http_and_billing() {
         );
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("done"), "{response}");
+        ids.push(super::internal_events_contract::last_request_id(
+            &server.state,
+        ));
     }
-    let ids = worker.join().unwrap();
+    worker.join().unwrap();
     let read = |path: &str| -> Value {
         let response = request(&server, path, &[&management]);
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");

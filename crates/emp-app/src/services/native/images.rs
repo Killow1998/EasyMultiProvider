@@ -88,7 +88,6 @@ pub(crate) fn execute(
                     headers: emp_router::upstream_headers(
                         route.provider.value(),
                         emp_domain::Protocol::Responses,
-                        &incoming,
                     )
                     .map_err(|error| NativeHttpError::router(error.status(), error.to_string()))?,
                     identity: None,

@@ -100,8 +100,10 @@ pub(crate) fn prepare_with_config(
     let mut context = context.reborrow().with_hooks(&hooks);
     modules.project_credentials(&mut config, &context);
     hydrate_provider_keys(&mut config, &state.backend.configuration.vault);
+    let native_api_key =
+        emp_codex::configuration::local_auth::mode(&state.backend.codex.auth_path) == "api_key";
     if let Some(config) = config.as_object_mut() {
-        if emp_codex::configuration::local_auth::mode(&state.backend.codex.auth_path) == "api_key" {
+        if native_api_key {
             let endpoint = config
                 .get("codex_base_url")
                 .and_then(Value::as_str)
@@ -161,7 +163,8 @@ pub(crate) fn prepare_with_config(
         || (matches!(operation, RequestOperation::Responses)
             && auto_review::is_auto_review_model(model))
     {
-        route = auto_review::dedicated_route(route).map_err(RequestPreparationError::Route)?;
+        route = auto_review::dedicated_route(route, native_api_key)
+            .map_err(RequestPreparationError::Route)?;
     }
     let pool_model = if route.provider.value().get("cpa").and_then(Value::as_str) == Some("codex") {
         crate::services::catalog::pool_reference(state, &config, &route.upstream_model)

@@ -39,7 +39,7 @@ def request(
         ],
     }
     if source == "emp_upstream":
-        value["emp_request_id_present"] = True
+        value["emp_request_id_present"] = False
     if phase == "external_compaction":
         value["compaction_prompt_present"] = True
     if source == "codex_direct":

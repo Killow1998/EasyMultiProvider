@@ -18,6 +18,7 @@ fn hostile_incoming() -> BTreeMap<String, String> {
         ("CHATGPT-ACCOUNT-ID".to_owned(), "caller-owner".to_owned()),
         ("Cookie".to_owned(), "private-cookie".to_owned()),
         ("Proxy-Authorization".to_owned(), "private-proxy".to_owned()),
+        ("x-oai-attestation".to_owned(), "caller-proof".to_owned()),
         ("User-Agent".to_owned(), "untrusted-agent".to_owned()),
         ("Accept".to_owned(), "application/untrusted".to_owned()),
         (
@@ -44,49 +45,42 @@ fn forward_mode_sends_caller_credentials_but_never_cookies_or_spoofed_basics() {
     assert_eq!(headers["Accept"], "application/json");
     assert!(!headers.contains_key("Cookie"));
     assert!(!headers.contains_key("Proxy-Authorization"));
-    // EMP identifies itself; the caller's User-Agent/Accept/Content-Type
-    // never reach the upstream, while context headers do.
-    assert_eq!(
-        headers["User-Agent"],
-        format!("EMP/{}", env!("CARGO_PKG_VERSION"))
-    );
+    assert!(!headers.contains_key("x-oai-attestation"));
+    assert_ne!(headers["User-Agent"], "untrusted-agent");
+    assert!(!headers.contains_key("X-EMP-Request-ID"));
     assert_eq!(headers["thread-id"], "thread-fixture");
     assert_eq!(headers["x-openai-subagent"], "subagent-fixture");
     assert_eq!(headers["OpenAI-Beta"], "beta-fixture");
 }
 
 #[test]
+fn only_the_same_native_login_carries_client_identity() {
+    let mut incoming = selected();
+    incoming.insert("User-Agent".into(), "codex-cli".into());
+    incoming.insert("x-oai-attestation".into(), "native-proof".into());
+    let headers =
+        request_headers(NativeAuth::Implicit(Some(&selected())), &incoming, true).unwrap();
+    assert_eq!(headers["x-oai-attestation"], "native-proof");
+    assert_eq!(headers["User-Agent"], "codex-cli");
+    let other = request_headers(
+        NativeAuth::Implicit(Some(&selected())),
+        &hostile_incoming(),
+        true,
+    )
+    .unwrap();
+    assert!(!other.contains_key("x-oai-attestation"));
+}
+
+#[test]
 fn account_mode_replaces_caller_credentials_with_the_selected_account() {
     let headers = request_headers(NativeAuth::Account(&selected()), &hostile_incoming(), true)
         .expect("account headers");
+    assert!(!headers.contains_key("x-oai-attestation"));
     assert_eq!(headers["Authorization"], "Bearer selected");
     assert_eq!(headers["chatgpt-account-id"], "selected-owner");
     assert_eq!(headers["thread-id"], "thread-fixture");
     assert_eq!(headers["Accept"], "text/event-stream");
     assert!(!headers.contains_key("Cookie"));
-}
-
-#[test]
-fn an_unparseable_request_id_is_never_forwarded() {
-    for id in [
-        "0123456789abcde",  // too short
-        "0123456789ABCDEF", // uppercase outside the hex allowlist
-        "0123456789abcdeg", // not hex
-        "",                 // empty
-    ] {
-        let incoming = BTreeMap::from([
-            ("Authorization".to_owned(), "Bearer caller".to_owned()),
-            ("X-EMP-Request-ID".to_owned(), id.to_owned()),
-        ]);
-        let headers = request_headers(NativeAuth::Forward, &incoming, false).expect("headers");
-        assert!(!headers.contains_key("X-EMP-Request-ID"), "{id}");
-    }
-    let incoming = BTreeMap::from([
-        ("Authorization".to_owned(), "Bearer caller".to_owned()),
-        ("X-EMP-Request-ID".to_owned(), "0123456789abcdef".to_owned()),
-    ]);
-    let headers = request_headers(NativeAuth::Forward, &incoming, false).expect("headers");
-    assert_eq!(headers["X-EMP-Request-ID"], "0123456789abcdef");
 }
 
 #[test]

@@ -155,9 +155,8 @@ pub(crate) fn websocket_plan(
     incoming: &BTreeMap<String, String>,
 ) -> Result<(NativeWebSocketPlan, Option<String>), NativeHttpError> {
     let headers = if route.can_try_cpa_websocket() {
-        let mut headers =
-            emp_router::upstream_headers(route.provider.value(), route.protocol, incoming)
-                .map_err(|error| NativeHttpError::router(error.status(), error.to_string()))?;
+        let mut headers = emp_router::upstream_headers(route.provider.value(), route.protocol)
+            .map_err(|error| NativeHttpError::router(error.status(), error.to_string()))?;
         headers.insert(
             "OpenAI-Beta".into(),
             "responses_websockets=2026-02-06".into(),

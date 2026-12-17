@@ -205,13 +205,12 @@ fn assert_sidechat_replay(protocol: &str, model: &str, expected_path: &str, repl
     let (path, headers, observed) = upstream.observed();
     assert_eq!(path, expected_path);
     assert_eq!(headers["authorization"], "Bearer destination-secret");
-    assert!(headers.get("x-emp-request-id").is_some_and(|request_id| {
-        request_id.len() == 16
-            && request_id
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    }));
-    for internal_header in ["cookie", "thread-id", "x-codex-turn-metadata"] {
+    for internal_header in [
+        "cookie",
+        "x-emp-request-id",
+        "thread-id",
+        "x-codex-turn-metadata",
+    ] {
         assert!(
             !headers.contains_key(internal_header),
             "external destination received internal header {internal_header}: {headers:?}"

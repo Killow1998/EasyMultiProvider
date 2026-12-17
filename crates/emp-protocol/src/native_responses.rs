@@ -120,9 +120,12 @@ fn native_input(source: &Value) -> Result<Value, NativeProjectionError> {
                 .get("encrypted_content")
                 .and_then(Value::as_str)
                 .is_none_or(str::is_empty)
-            && ["text", "reasoning_text", "thinking"]
+            && (["text", "reasoning_text", "thinking"]
                 .iter()
                 .any(|key| item.get(key).is_some())
+                || item["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| part["type"] == "reasoning_text")))
         {
             continue;
         } else {

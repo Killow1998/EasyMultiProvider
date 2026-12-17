@@ -76,6 +76,16 @@ impl StreamGate {
 }
 
 impl UpstreamRequest {
+    #[allow(dead_code, reason = "Only e2e checks model-upstream header isolation")]
+    pub fn assert_no_emp_headers(&self) {
+        for name in self.headers.keys() {
+            assert!(
+                !name.starts_with("x-emp-"),
+                "private upstream header: {name}"
+            );
+        }
+    }
+
     fn is_catalog_refresh(&self) -> bool {
         self.method == "GET" && self.path.split('?').next() == Some("/v1/models")
     }
@@ -292,6 +302,16 @@ impl Upstream {
             if !request.is_catalog_refresh() {
                 return request;
             }
+        }
+    }
+
+    pub fn assert_no_forwarded(&self) {
+        let deadline = Deadline::after(test_timeout(Duration::from_millis(100)));
+        while let Ok(request) = self.requests.recv_timeout(deadline.remaining()) {
+            assert!(
+                request.is_catalog_refresh(),
+                "unexpected upstream request: {request:?}"
+            );
         }
     }
 

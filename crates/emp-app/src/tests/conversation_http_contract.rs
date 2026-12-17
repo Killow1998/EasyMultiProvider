@@ -98,7 +98,7 @@ fn complete_chat_request_crosses_the_real_server_boundary() {
     let (path, headers, upstream_body) = upstream.observed();
     assert_eq!(path, "/v1/chat/completions");
     assert_eq!(headers["authorization"], "Bearer upstream-secret");
-    assert_eq!(headers["x-emp-request-id"].len(), 16);
+    assert!(!headers.contains_key("x-emp-request-id"));
     assert_eq!(upstream_body["model"], "upstream-model");
     assert_eq!(upstream_body["stream"], false);
     server.shutdown().expect("shutdown");

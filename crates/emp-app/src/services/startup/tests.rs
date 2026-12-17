@@ -186,6 +186,23 @@ fn failed_takeover_keeps_an_upgraded_legacy_local_auth() {
         auth.clone(),
     )
     .unwrap();
+    for store in ["keyring", "auto"] {
+        std::fs::write(
+            codex.join("config.toml"),
+            format!("cli_auth_credentials_store = {store:?}"),
+        )
+        .unwrap();
+        assert!(matches!(
+            with_local_auth(&server.state, |_, _| panic!("unconfirmed login")),
+            Err(EnableError::UnknownLogin)
+        ));
+        assert!(!auth.exists());
+    }
+    std::fs::write(
+        codex.join("config.toml"),
+        "cli_auth_credentials_store = \"file\"",
+    )
+    .unwrap();
     let key = server.state.backend.gateway_key.clone();
     emp_state::atomic_write_private_state(
         &auth,

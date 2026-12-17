@@ -8,7 +8,12 @@ use emp_test_support::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+    time::Duration,
+};
 
 const OLD_DEVICE_KEY: &str = "old-device-key";
 
@@ -777,7 +782,7 @@ fn m02_gateway_enforces_the_device_contract() {
     assert_eq!(device["name"], "Desktop");
     assert_eq!(remaining["name"], "Laptop");
     let device_key = device["api_key"].as_str().unwrap();
-    for (key, id, name) in [
+    let callers = [
         (SHARED_GATEWAY_KEY, "shared", ""),
         (device_key, device["id"].as_str().unwrap(), "Desktop"),
         (
@@ -785,10 +790,22 @@ fn m02_gateway_enforces_the_device_contract() {
             remaining["id"].as_str().unwrap(),
             "Laptop",
         ),
-    ] {
+    ];
+    for (key, _, _) in callers {
         assert_ok(&routed(&emp, key, "first/model", "gateway-http"), "first");
-        let forwarded = routes.assert_forwarded("first", "/v1/responses", "upstream-model");
-        assert_gateway_caller(&emp, &forwarded, id, name);
+        routes
+            .assert_forwarded("first", "/v1/responses", "upstream-model")
+            .assert_no_emp_headers();
+    }
+    let receipts = gateway_call_receipts(&emp, callers.len(), |row| {
+        row["session_id"] == "gateway-http"
+    });
+    for (_, id, name) in callers {
+        let row = receipts
+            .iter()
+            .find(|row| row["caller_id"] == id)
+            .expect("Gateway caller in call report");
+        assert_gateway_caller(row, id, name);
     }
     let usage = report(
         &emp,
@@ -933,27 +950,26 @@ fn gateway_client(emp: &Emp, body: &Value) -> Value {
     reply.json()
 }
 
-fn assert_gateway_caller(emp: &Emp, forwarded: &UpstreamRequest, id: &str, name: &str) {
-    let request = &forwarded.headers["x-emp-request-id"];
+fn gateway_call_receipts(emp: &Emp, count: usize, matches: impl Fn(&Value) -> bool) -> Vec<Value> {
     let deadline = Deadline::after(test_timeout(Duration::from_secs(5)));
-    let matching = eventually(&deadline, "Gateway call receipt", || {
+    eventually(&deadline, "Gateway call receipts", || {
         let calls = report(emp, REPORT_CALLS);
-        let records: Vec<_> = calls["records"]
+        let rows: Vec<_> = calls["records"]
             .as_array()
-            .unwrap()
+            .expect("call records")
             .iter()
-            .filter(|row| row["request_id"] == *request)
+            .filter(|row| matches(row))
             .cloned()
             .collect();
-        (!records.is_empty()).then_some(records)
-    });
-    assert_eq!(matching.len(), 1, "{matching:?}");
-    assert_eq!(matching[0]["caller_id"], id, "{matching:?}");
-    assert_eq!(matching[0]["provider_id"], "first", "{matching:?}");
-    assert_eq!(
-        matching[0]["caller_name"].as_str().unwrap_or_default(),
-        name
-    );
+        assert!(rows.len() <= count, "duplicate Gateway receipts: {rows:?}");
+        (rows.len() == count).then_some(rows)
+    })
+}
+
+fn assert_gateway_caller(row: &Value, id: &str, name: &str) {
+    assert_eq!(row["caller_id"], id, "{row}");
+    assert_eq!(row["provider_id"], "first", "{row}");
+    assert_eq!(row["caller_name"].as_str().unwrap_or_default(), name);
 }
 
 fn gateway_socket(emp: &Emp, key: &str, deadline: &Deadline) -> ClientWebSocket {
@@ -976,7 +992,6 @@ fn gateway_websocket(emp: &Emp, routes: &Routes, client: &Value) {
     let mut two_turns = connect();
     let mut revoked = connect();
     let body = json!({"type":"response.create","model":"first/model","input":"Gateway WS"});
-    let mut requests = Vec::new();
     for turn in 1..=3 {
         let socket = if turn == 3 {
             &mut revoked
@@ -1000,14 +1015,18 @@ fn gateway_websocket(emp: &Emp, routes: &Routes, client: &Value) {
             }
             deadline.accept((), "Gateway WS completion").unwrap();
         }
-        requests.push(routes.assert_forwarded("first", "/v1/responses", "upstream-model"));
+        routes
+            .assert_forwarded("first", "/v1/responses", "upstream-model")
+            .assert_no_emp_headers();
     }
-    assert_ne!(
-        requests[0].headers["x-emp-request-id"],
-        requests[1].headers["x-emp-request-id"]
-    );
-    for request in &requests {
-        assert_gateway_caller(emp, request, client["id"].as_str().unwrap(), "Desktop");
+    let receipts = gateway_call_receipts(emp, 3, |row| row["transport"] == "websocket");
+    let mut request_ids = BTreeSet::new();
+    for row in &receipts {
+        assert_gateway_caller(row, client["id"].as_str().unwrap(), "Desktop");
+        assert!(
+            request_ids.insert(row["request_id"].as_str().expect("Gateway request ID")),
+            "each WebSocket turn needs its own receipt: {row}"
+        );
     }
     let usage = report(
         emp,

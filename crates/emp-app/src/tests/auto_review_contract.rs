@@ -8,12 +8,13 @@ use std::net::{IpAddr, Ipv4Addr};
 fn guardian_never_sends_approval_to_an_ordinary_chat_model() {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let (_directory, server) = super::configured_protocol_server(
-        &format!("http://{}", listener.local_addr().unwrap()),
-        "responses",
-        "api_key",
-    );
-    let reply = post(
+    for mode in ["api_key", "forward"] {
+        let (_directory, server) = super::configured_protocol_server(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            "responses",
+            mode,
+        );
+        let reply = post(
         &server,
         "/v1/responses",
         json!({
@@ -24,15 +25,16 @@ fn guardian_never_sends_approval_to_an_ordinary_chat_model() {
         .as_bytes(),
         &[&session_header(&server)],
     );
-    assert!(
-        reply.starts_with("HTTP/1.1 403") && reply.contains("手动审批"),
-        "{reply}"
-    );
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
-    server.shutdown().unwrap();
+        assert!(
+            reply.starts_with("HTTP/1.1 403") && reply.contains("手动审批"),
+            "{reply}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        server.shutdown().unwrap();
+    }
 }
 
 #[test]

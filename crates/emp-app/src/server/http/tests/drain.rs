@@ -237,10 +237,10 @@ fn external_route_stays_busy_until_the_terminal_frame_is_written() {
                 receive(at_handoff, "SSE producer handed off the terminal frame").await;
             }
             let (_, headers, _) = upstream.observed();
-            let id = &headers["x-emp-request-id"];
+            assert!(!headers.contains_key("x-emp-request-id"));
             let blocked = publications.latest();
             assert_eq!(blocked["routes"][0]["in_flight"], 1, "{blocked}");
-            assert_eq!(blocked["requests"][0]["request_id"], *id);
+            let id = blocked["requests"][0]["request_id"].as_str().unwrap();
             assert_eq!(blocked["requests"][0]["state"], "completed", "{blocked}");
             release.send(()).unwrap();
 
@@ -1241,7 +1241,6 @@ fn drain_native_accounts_for_a_read_terminal_before_previous_frame_flush() {
 
     let (upstream, send_terminal) = terminal_after_delta();
     fixture(&upstream.base_url()).run_wire(async move |fixture, address| {
-        let configuration = &fixture.server.state.backend.configuration;
         let probe = Probe::arm(
             fixture,
             "/v1/responses",
@@ -1270,31 +1269,11 @@ fn drain_native_accounts_for_a_read_terminal_before_previous_frame_flush() {
             Some(NATIVE_DELTA)
         );
         let id = receive(probe.id, "request ID").await;
-        let (_, _, mut sent) = upstream.observed();
+        let (_, _, sent) = upstream.observed();
         assert_eq!(sent["tools"][0]["name"], "emp_collaboration");
-        let expected = {
-            let mut config = configuration.test_config().lock().unwrap();
-            let provider = config["providers"][0].as_object().unwrap();
-            let model = config["models"][1].as_object().unwrap();
-            let sent_estimate = emp_context::context::assess(provider, model, "responses", &sent)
-                .input_estimate
-                .unwrap();
-            sent["tools"] = body["tools"].clone();
-            assert_ne!(
-                emp_context::context::assess(provider, model, "responses", &sent).input_estimate,
-                Some(sent_estimate)
-            );
-            send_terminal.send(()).unwrap();
-            wait_for_diagnostic(fixture, &id, "route_observation", |fields| {
-                fields["terminal_event_observed"] == true
-            });
-            config["external_collaboration"] = json!("off");
-            sent_estimate
-        };
-        let deadline = Deadline::after(wire_timeout());
-        crate::tests::wait_for(&deadline, || {
-            configuration.read().unwrap()["models"][1]["context_calibrations"][0]
-                ["largest_success_estimate"] == expected
+        send_terminal.send(()).unwrap();
+        wait_for_diagnostic(fixture, &id, "route_observation", |fields| {
+            fields["terminal_event_observed"] == true
         });
         client.io.set_zero_linger().unwrap();
         drop(client);

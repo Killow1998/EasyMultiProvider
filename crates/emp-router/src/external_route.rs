@@ -46,14 +46,14 @@ impl<'a> ExternalRouter<'a> {
         &self,
         route: &ResolvedRoute,
         body: &Value,
-        incoming: &BTreeMap<String, String>,
+        _incoming: &BTreeMap<String, String>,
         ids: &ProjectionIds,
     ) -> Result<CompleteResponse, RouterError> {
         request_policy::validate(route, body, false)?;
         let mut tools = external_tools(route);
         let prepared = tools.prepare_or_borrow(body).map_err(tool_request_error)?;
         let body = prepared.as_ref();
-        let (endpoint, headers) = self.target(route, incoming, false).await?;
+        let (endpoint, headers) = self.target(route, false).await?;
         let mut payload = project_prepared_external_payload(route, body)?;
         let gemini = vertex::GeminiContext::for_route(route, self.gemini_signatures.as_ref())?;
         if let Some(context) = &gemini {
@@ -179,7 +179,7 @@ impl<'a> ExternalRouter<'a> {
         &self,
         route: &ResolvedRoute,
         body: &Value,
-        incoming: &BTreeMap<String, String>,
+        _incoming: &BTreeMap<String, String>,
         protocol_headers: &BTreeMap<String, String>,
         mut observe: impl FnMut(&Value),
     ) -> Result<PassthroughResponse, RouterError> {
@@ -211,7 +211,7 @@ impl<'a> ExternalRouter<'a> {
 
         let provider = route.provider.value();
         let target = endpoint(provider, Protocol::AnthropicMessages)?;
-        let mut headers = upstream_headers(provider, Protocol::AnthropicMessages, incoming)?;
+        let mut headers = upstream_headers(provider, Protocol::AnthropicMessages)?;
         headers.insert("Accept".to_owned(), "text/event-stream".to_owned());
         for name in ["anthropic-beta", "anthropic-version"] {
             if headers.contains_key(name) {
@@ -297,7 +297,7 @@ impl<'a> ExternalRouter<'a> {
         &self,
         route: &ResolvedRoute,
         body: &Value,
-        incoming: &BTreeMap<String, String>,
+        _incoming: &BTreeMap<String, String>,
         ids: &ProjectionIds,
     ) -> Result<ExternalStream, RouterError> {
         let request_started = std::time::Instant::now();
@@ -305,7 +305,7 @@ impl<'a> ExternalRouter<'a> {
         let mut tools = external_tools(route);
         let prepared = tools.prepare_or_borrow(body).map_err(tool_request_error)?;
         let body = prepared.as_ref();
-        let (endpoint, mut headers) = self.target(route, incoming, true).await?;
+        let (endpoint, mut headers) = self.target(route, true).await?;
         headers.insert("Accept".to_owned(), "text/event-stream".to_owned());
         let mut payload = project_prepared_external_payload(route, body)?;
         let gemini = vertex::GeminiContext::for_route(route, self.gemini_signatures.as_ref())?;
@@ -457,7 +457,6 @@ impl<'a> ExternalRouter<'a> {
     async fn target(
         &self,
         route: &ResolvedRoute,
-        incoming: &BTreeMap<String, String>,
         stream: bool,
     ) -> Result<(String, BTreeMap<String, String>), RouterError> {
         let provider = route.provider.value();
@@ -465,12 +464,12 @@ impl<'a> ExternalRouter<'a> {
             self.check_cancelled()?;
             Ok((
                 vertex::endpoint(route, stream)?,
-                vertex::headers(self.client, provider, incoming).await?,
+                vertex::headers(self.client, provider).await?,
             ))
         } else {
             Ok((
                 endpoint(provider, route.protocol)?,
-                upstream_headers(provider, route.protocol, incoming)?,
+                upstream_headers(provider, route.protocol)?,
             ))
         }
     }

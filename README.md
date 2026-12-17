@@ -433,9 +433,12 @@ launcher when your active work permits it. There is no background polling.
   Performance, Usage and Settings.
 
 The header **Settings** button groups automatic activation, Codex web search for
-external models, and routing. Open **Settings → Native services → Image, Auto Review and memory routing**. Auto Review can use another subscription
-when Native runs out of quota or uses Free/Go. Free and Go subscriptions are
-excluded from Auto Review; a missing eligible subscription produces an error.
+external models, and routing. Auto Review uses the dedicated review model on the conversation’s subscription
+or OpenAI CPA Responses service. If that service cannot review, switch to
+manual approval in Codex. EMP does not send the review to another account or
+the chat model.
+
+Open **Settings → Native services → Image and memory routing**.
 Image generation and editing can follow the
 conversation (the default), use a specific subscription, or automatically select
 an available account. Automatic image selection considers shared and image limits;

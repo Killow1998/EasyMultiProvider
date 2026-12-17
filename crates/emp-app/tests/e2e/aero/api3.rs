@@ -1098,14 +1098,13 @@ fn packaged_api3_isolates_callers_and_records_the_delegated_identity() {
         )
     };
     let model = "aero/Inference";
-    let mut receipts = Vec::new();
-    let upstream_receipt = || {
+    let assert_forwarded = || {
         let call = upstream.next_forwarded();
         assert_eq!(
             call.headers["authorization"],
             format!("Bearer {PROVIDER_KEY}")
         );
-        call.headers["x-emp-request-id"].clone()
+        call.assert_no_emp_headers();
     };
     upstream.reply_response_script(&[super::response(
         "resp_alice",
@@ -1118,7 +1117,7 @@ fn packaged_api3_isolates_callers_and_records_the_delegated_identity() {
         &json!({"model":model,"input":"Alice-private prompt"}),
     );
     assert_eq!(first.status, 200, "{}", first.text());
-    receipts.push((upstream_receipt(), &alice["id"]));
+    assert_forwarded();
     let cross = call(
         &bob,
         &json!({"model":model,"input":"Bob tries Alice continuation",
@@ -1140,7 +1139,7 @@ fn packaged_api3_isolates_callers_and_records_the_delegated_identity() {
         second.json()["output"][0]["content"][0]["text"],
         "Bob-private answer"
     );
-    receipts.push((upstream_receipt(), &bob["id"]));
+    assert_forwarded();
 
     let deadline = Deadline::after(io_timeout());
     let report = eventually(&deadline, "two Aero role receipts", || {
@@ -1152,11 +1151,15 @@ fn packaged_api3_isolates_callers_and_records_the_delegated_identity() {
     });
     let records = report["records"].as_array().unwrap();
     assert_eq!(records.len(), 2, "{report}");
-    for (id, caller) in receipts {
-        let record = records.iter().find(|row| row["request_id"] == id).unwrap();
-        assert_eq!(&record["caller_id"], caller, "{record}");
+    for (caller, input, output) in [(&alice["id"], 2, 3), (&bob["id"], 5, 7)] {
+        let record = records
+            .iter()
+            .find(|row| &row["caller_id"] == caller)
+            .expect("delegated caller in call report");
         assert_eq!(record["provider_id"], "responses", "{record}");
         assert_eq!(record["client_kind"], "aero", "{record}");
+        assert_eq!(record["input_tokens"], input, "{record}");
+        assert_eq!(record["output_tokens"], output, "{record}");
     }
     upstream.assert_idle();
     emp.stop();
