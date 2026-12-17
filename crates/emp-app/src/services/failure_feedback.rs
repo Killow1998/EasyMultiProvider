@@ -38,6 +38,11 @@ pub(crate) fn message(
         "No output was delivered."
     };
     let action = match (class, reason) {
+        _ if route.upstream_model == "codex-auto-review"
+            && (matches!(status, 403 | 404) || reason == Some("model_not_found")) =>
+        {
+            "Switch to manual approval in Codex permissions. 当前来源无法使用自动审查，请在 Codex 权限设置中切换为手动审批。"
+        }
         (_, Some("model_not_found")) => {
             "Refresh this source's model list or choose an available model."
         }

@@ -186,6 +186,7 @@ fn guardian_uses_the_parent_aggregate_binding_without_binding_the_review_thread(
     let configuration = server.state.backend.configuration.test_config();
     {
         let mut config = configuration.lock().unwrap();
+        config["providers"][0]["cpa"] = json!("codex");
         let mut second = config["models"][0].clone();
         second["id"] = json!("demo/another");
         second["upstream_id"] = json!("another-upstream-model");
@@ -221,7 +222,7 @@ fn guardian_uses_the_parent_aggregate_binding_without_binding_the_review_thread(
         }
     }));
     assert!(review.starts_with("HTTP/1.1 200 OK"), "{review}");
-    assert_eq!(upstream.observed().2["model"], "upstream-model");
+    assert_eq!(upstream.observed().2["model"], "codex-auto-review");
     let ledger = &server.state.backend.usage.ledger;
     assert!(
         ledger
@@ -238,23 +239,32 @@ fn guardian_explicit_aggregate_uses_parent_binding_before_completion() {
 }
 
 #[test]
-fn guardian_explicit_aggregate_selects_a_source_without_parent_binding() {
+fn guardian_does_not_select_a_source_without_parent_binding() {
     guardian_explicit_aggregate(false);
 }
 
 fn guardian_explicit_aggregate(bound: bool) {
     use super::{OneShotUpstream, configured_protocol_server_in, post, session_header};
 
-    let upstream = OneShotUpstream::start(json!({
-        "id":"resp_aggregate_approval","object":"response","status":"completed","output":[]
-    }));
+    let upstream = bound.then(|| {
+        OneShotUpstream::start(json!({
+            "id":"resp_aggregate_approval","object":"response","status":"completed","output":[]
+        }))
+    });
     let directory = emp_test_support::fixture_dir().unwrap();
     super::install_planners(directory.path(), &["aggregate"]);
-    let (_directory, server) =
-        configured_protocol_server_in(directory, &upstream.base_url(), "responses", "api_key");
+    let (_directory, server) = configured_protocol_server_in(
+        directory,
+        &upstream
+            .as_ref()
+            .map_or_else(|| "http://127.0.0.1:9".into(), OneShotUpstream::base_url),
+        "responses",
+        "api_key",
+    );
     let configuration = server.state.backend.configuration.test_config();
     {
         let mut config = configuration.lock().unwrap();
+        config["providers"][0]["cpa"] = json!("codex");
         let mut second = config["models"][0].clone();
         second["id"] = json!("demo/another");
         second["upstream_id"] = json!("another-upstream-model");
@@ -291,18 +301,25 @@ fn guardian_explicit_aggregate(bound: bool) {
         .as_bytes(),
         &[&session_header(&server)],
     );
+    if !bound {
+        assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+        assert!(
+            ledger
+                .bound_aggregate_owner("local", "aggregate-parent", "auto/group")
+                .unwrap()
+                .is_none()
+        );
+        server.shutdown().unwrap();
+        return;
+    }
     assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
-    let expected = if bound {
-        "upstream-model"
-    } else {
-        "another-upstream-model"
-    };
-    assert_eq!(upstream.observed().2["model"], expected);
+    assert_eq!(upstream.unwrap().observed().2["model"], "codex-auto-review");
     assert_eq!(
         ledger
             .bound_aggregate_owner("local", "aggregate-parent", "auto/group")
-            .unwrap(),
-        Some(format!("provider:demo:{expected}"))
+            .unwrap()
+            .as_deref(),
+        Some("provider:demo:upstream-model")
     );
     assert!(
         ledger
@@ -333,6 +350,7 @@ fn guardian_explicit_aggregate_keeps_the_parent_alias_on_a_shared_upstream() {
     let configuration = server.state.backend.configuration.test_config();
     {
         let mut config = configuration.lock().unwrap();
+        config["providers"][0]["cpa"] = json!("codex");
         let mut alias = config["models"][0].clone();
         alias["id"] = json!("demo/alias");
         config["models"].as_array_mut().unwrap().push(alias);

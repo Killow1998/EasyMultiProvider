@@ -1601,14 +1601,14 @@ fn guardian_preserves_personal_and_team_access_when_workspace_is_offline() {
 
     let review = guardian("codex-auto-review", team_parent);
     fixture.subscription.reply_json(&json!({
-        "id":"resp_team_review","object":"response","status":"completed","model":SHARED_MODEL,
+        "id":"resp_team_review","object":"response","status":"completed","model":"codex-auto-review",
         "output":[],"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}
     }));
     let allowed = emp.responses(&review);
     assert_eq!(allowed.status, 200, "{}", allowed.text());
     assert_eq!(allowed.json()["id"], "resp_team_review");
     let forwarded = fixture.subscription.next_forwarded();
-    assert_eq!(forwarded.body.unwrap()["model"], SHARED_MODEL);
+    assert_eq!(forwarded.body.unwrap()["model"], "codex-auto-review");
     assert_eq!(
         forwarded.headers["authorization"],
         format!("Bearer {}", fixture.token)
@@ -1745,11 +1745,6 @@ fn guardian_preserves_personal_and_team_access_when_workspace_is_offline() {
         503,
         "workspace_budget_unavailable",
     );
-    assert_legacy_review(&personal_token);
-    let mut config = report(owner, "/api/config");
-    config["auto_review_fallback"] = false.into();
-    let saved = owner.post("/api/config", &config);
-    assert_eq!(saved.status, 200, "{}", saved.text());
     denied(
         send_owner(&legacy_review),
         503,
@@ -1763,35 +1758,9 @@ fn guardian_preserves_personal_and_team_access_when_workspace_is_offline() {
     denied(emp.responses(&review), 503, "workspace_budget_unavailable");
     fixture.subscription.assert_idle();
 
-    fixture.personal.reply_response_script(&[json!({
-        "id":"resp_personal_review","object":"response","status":"completed",
-        "model":crate::support::team::PERSONAL_MODEL,
-        "output":[{"id":"msg_review","type":"message","status":"completed","role":"assistant",
-            "content":[{"type":"output_text","text":"FIXTURE_COMPLETE","annotations":[]}]}]
-    })]);
-    let mut review = guardian("codex-auto-review", personal_parent);
-    review["stream"] = true.into();
-    let approval = emp.responses(&review);
-    assert_eq!(approval.status, 200, "{}", approval.text());
-    assert!(
-        approval.text().contains("response.completed"),
-        "{}",
-        approval.text()
-    );
-    assert!(
-        approval.text().contains("FIXTURE_COMPLETE"),
-        "{}",
-        approval.text()
-    );
-    let forwarded = fixture.personal.next_forwarded();
-    assert_eq!(
-        forwarded.body.unwrap()["model"],
-        crate::support::team::PERSONAL_MODEL
-    );
-    assert_eq!(
-        forwarded.headers["authorization"],
-        "Bearer m03-personal-key"
-    );
+    let approval = emp.responses(&guardian("codex-auto-review", personal_parent));
+    assert_eq!(approval.status, 403, "{}", approval.text());
+    assert!(approval.text().contains("手动审批"));
     fixture.personal.assert_idle();
     fixture.subscription.assert_idle();
     fixture.server.restart();

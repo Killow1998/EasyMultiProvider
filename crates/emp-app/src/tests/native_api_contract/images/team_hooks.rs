@@ -585,20 +585,11 @@ fn auto_review_reports_only_projected_subscription_denials_as_permission_require
             br#"{"models":[{"slug":"codex-auto-review","supported_in_api":true}]}"#,
         )
         .unwrap();
-        assert!(
-            crate::services::auto_review::resolve_auto_review_route(
-                &case.server.state,
-                &config,
-                "codex-auto-review"
-            )
-            .unwrap()
-            .is_ok()
-        );
     }
     let review = || {
         case.post(
             "/v1/responses",
-            json!({"model":"codex-auto-review","input":"review"}),
+            json!({"model":"other/codex-auto-review","input":"review"}),
             &[],
         )
     };
@@ -610,7 +601,7 @@ fn auto_review_reports_only_projected_subscription_denials_as_permission_require
     configuration.test_config().lock().unwrap()["accounts"] = json!([]);
     let unavailable = review();
     assert!(
-        unavailable.starts_with("HTTP/1.1 503") && unavailable.contains("Free and Go are excluded"),
+        unavailable.starts_with("HTTP/1.1 404") && unavailable.contains("unknown model"),
         "{unavailable}"
     );
     assert!(case.upstream.observed.try_recv().is_err());

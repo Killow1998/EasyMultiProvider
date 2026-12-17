@@ -79,12 +79,10 @@ def main():
         browser.execute('document.getElementById("modal_back").click();document.querySelector("[data-settings-category=native]").click();document.querySelector("[data-ui-action=routing-settings]").click();')
         assert browser.execute('return document.getElementById("routing_image_mode").value==="follow" && document.getElementById("routing_image_account_row").hidden;')
         assert browser.execute('return [...document.querySelectorAll("#routing_image_account option")].some(option=>option.textContent==="Image fixture <safe>") && !document.querySelector("#routing_image_account safe");')
-        browser.execute('document.getElementById("routing_review").click();')
         for mode, account in [('account', 'image-fixture'), ('account', '@native'), ('auto', ''), ('follow', '')]:
             save(browser, mode, account)
             stored = json.loads((root / 'config.json').read_text())
             assert stored['image_routing'] == {'mode': mode, 'account_id': account}
-            assert stored['auto_review_fallback'] is False
             browser.execute('document.querySelector("[data-ui-action=routing-settings]").click();')
             assert browser.execute('return document.getElementById("routing_image_mode").value;', mode) == mode
         checks.append('All image modes persist through the configuration API and return to Settings after Save, including imported/Native selection; Auto Review remains independent')
@@ -158,7 +156,7 @@ def main():
                 browser.execute('document.getElementById("modal_back").click();document.querySelector("[data-settings-category=native]").click();document.querySelector("[data-ui-action=routing-settings]").click();')
                 change(browser, 'routing_image_mode', 'account')
                 assert browser.execute('return !!document.getElementById("routing_image_mode") && !document.getElementById("routing_image_account_row").hidden;')
-                assert browser.execute('const body=document.getElementById("modal_body"),bounds=body.getBoundingClientRect();return body.scrollWidth<=body.clientWidth+1 && [...document.querySelectorAll(".routing-settings select,.routing-settings label,#routing_review")].filter(node=>node.getClientRects().length).every(node=>{const box=node.getBoundingClientRect();return box.left>=bounds.left && box.right<=bounds.right+1;});')
+                assert browser.execute('const body=document.getElementById("modal_body"),bounds=body.getBoundingClientRect();return body.scrollWidth<=body.clientWidth+1 && [...document.querySelectorAll(".routing-settings select,.routing-settings label")].filter(node=>node.getClientRects().length).every(node=>{const box=node.getBoundingClientRect();return box.left>=bounds.left && box.right<=bounds.right+1;});')
                 if width == 1280:
                     status, png = request(browser.base + '/screenshot')
                     assert status == 200

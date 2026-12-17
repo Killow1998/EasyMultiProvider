@@ -169,7 +169,7 @@ fn upstream_refusals_are_classified_without_replay_across_sources_and_transports
                         .unwrap()["models"][0]["input_modalities"] = json!(["text", "image"]);
                 }
                 let model = if protocol == "native" {
-                    "codex-auto-review"
+                    "fixture-native"
                 } else {
                     "demo/model"
                 };
@@ -186,7 +186,15 @@ fn upstream_refusals_are_classified_without_replay_across_sources_and_transports
                 let (received_status, failure, _) =
                     client_failure(&server, &session, &mut body, delivery);
                 assert_eq!(received_status, status, "{protocol}/{delivery}: {failure}");
-                assert_eq!(failure["code"], code, "{protocol}/{delivery}: {failure}");
+                let wire_code = if protocol == "native" && code != "model_not_found" {
+                    "upstream_error"
+                } else {
+                    code
+                };
+                assert_eq!(
+                    failure["code"], wire_code,
+                    "{protocol}/{delivery}: {failure}"
+                );
                 assert!(
                     failure["message"].as_str().unwrap().contains(hint),
                     "{protocol}/{delivery}/{status}: {failure}"
@@ -297,7 +305,7 @@ fn streamed_refusals_keep_advice_and_never_replay_partial_output_or_tools() {
                         configured_protocol_server(&upstream.base_url(), protocol, "api_key")
                     };
                     let session = session_header(&server);
-                    let mut body = json!({"model":if protocol == "native" { "codex-auto-review" } else { "demo/model" },
+                    let mut body = json!({"model":if protocol == "native" { "fixture-native" } else { "demo/model" },
                         "input":"fixture","stream":true,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]});
                     let (_, failure, received) =
                         client_failure(&server, &session, &mut body, delivery);

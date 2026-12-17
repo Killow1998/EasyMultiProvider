@@ -102,7 +102,7 @@ test(`U06 Decision 面板保存所选服务和模型后真实请求切换上游`
   await dialog(page).getByRole('button', { name: 'Save', exact: true }).click();
   await expect(dialog(page).getByRole('heading', { name: 'Modules', exact: true })).toBeVisible();
   for (const config of [await emp.config(), await emp.storedConfig()]) {
-    expect(config.auto_review_fallback).toBe(false);
+    expect(config.image_routing.mode).toBe('auto');
     expect(config.decision_provider).toBe('second');
     expect(config.providers.find(row => row.id === 'second').decision_api)
       .toEqual({ protocol: 'openai', model: 'spare-model' });
@@ -1425,16 +1425,16 @@ async function openRouting(page) {
   await page.locator('button[onclick="openSettings()"]').click();
   await dialog(page).locator('[data-settings-category=native]').click();
   await dialog(page).locator('[data-ui-action=routing-settings]').click();
-  await expect(dialog(page).locator('#routing_review')).toBeVisible();
+  await expect(dialog(page).locator('#routing_image_mode')).toBeVisible();
 }
 
 async function changeOtherSetting(context, emp) {
   const tab = await secondTab(context, emp);
   try {
     await openRouting(tab);
-    await dialog(tab).locator('#routing_review').click();
+    await dialog(tab).locator('#routing_image_mode').selectOption('auto');
     await savePanel(tab);
-    await expect.poll(async () => (await emp.storedConfig()).auto_review_fallback).toBe(false);
+    await expect.poll(async () => (await emp.storedConfig()).image_routing.mode).toBe('auto');
   } finally { await tab.close(); }
 }
 
@@ -1448,24 +1448,24 @@ const aggregateOptions = upstreams => ({config:{
   models:['first','second'].map(id => ({id:id + '/fixture-model', provider:id, upstream_id:'fixture-model', context_window:64000, enabled:true}))
 }});
 
-test('S11c2 routing reopens after a conflict and keeps the first tab’s fallback', async ({page, context, empFactory}) => {
+test('S11c2 routing reopens after a conflict and keeps the first tab’s image route', async ({page, context, empFactory}) => {
   const emp = await empFactory({catalog:[{slug:'gpt-fixture', display_name:'Fixture GPT', context_window:64000, visibility:'list', supported_in_api:true}]});
   await emp.login(page);
   const other = await secondTab(context, emp);
   await openRouting(page);
   await openRouting(other);
-  const review = tab => dialog(tab).locator('#routing_review');
+  const imageMode = tab => dialog(tab).locator('#routing_image_mode');
   const model = dialog(other).locator('#routing_memory_model');
-  await review(page).click();
+  await imageMode(page).selectOption('auto');
   await savePanel(page);
-  await expect.poll(async () => (await emp.storedConfig()).auto_review_fallback).toBe(false);
+  await expect.poll(async () => (await emp.storedConfig()).image_routing.mode).toBe('auto');
   await model.selectOption('gpt-fixture');
   await savePanel(other);
   await expect(dialog(other).locator('#modal_status')).toContainText('Configuration changed elsewhere');
-  await expect(review(other)).toHaveAttribute('aria-checked', 'false');
+  await expect(imageMode(other)).toHaveValue('auto');
   await model.selectOption('gpt-fixture');
   await savePanel(other);
-  await expect.poll(() => emp.storedConfig()).toMatchObject({memory_model:'gpt-fixture', auto_review_fallback:false});
+  await expect.poll(() => emp.storedConfig()).toMatchObject({memory_model:'gpt-fixture', image_routing:{mode:'auto'}});
 });
 
 test('S11c2 routing reports the rejected write and the subsequent refresh failure', async ({page, context, emp}) => {
@@ -1476,7 +1476,7 @@ test('S11c2 routing reports the rejected write and the subsequent refresh failur
     ? route.fulfill({status:503, json:{error:{message:'Fixture refresh unavailable'}}}) : route.fallback());
   await savePanel(page);
   await expect(dialog(page).locator('#modal_status')).toContainText('The write was rejected. Refresh failed: Fixture refresh unavailable');
-  expect((await emp.storedConfig()).auto_review_fallback).toBe(false);
+  expect((await emp.storedConfig()).image_routing.mode).toBe('auto');
 });
 
 test('S11c2 a late same-revision snapshot cannot restore the previous Native sign-in', async ({page, emp, responseGates}) => {
@@ -1545,7 +1545,7 @@ test(`U06 Gateway creates, rotates and revokes working device keys`, async ({pag
   expect((await call(rotated)).status).toBe(200);
   await expect(dialog(page)).toHaveAccessibleName('Device connections');
   await expect(row('U06 desktop')).toHaveCount(0);
-  expect((await emp.storedConfig()).auto_review_fallback).toBe(false);
+  expect((await emp.storedConfig()).image_routing.mode).toBe('auto');
 });
 
 test(`U06 Aggregate creates, edits and deletes a group using its source order`, async ({page, context, panelDevice, decisionUpstreams}) => {
@@ -1570,7 +1570,7 @@ test(`U06 Aggregate creates, edits and deletes a group using its source order`, 
   await dialog(page).locator('#aggregate_prefix').fill('u06');
   await savePanel(page);
   await expect(edit).toHaveCount(1);
-  expect(await emp.storedConfig()).toMatchObject({auto_review_fallback:false, model_groups:[{name_prefix:'u06', sources:reversed}]});
+  expect(await emp.storedConfig()).toMatchObject({image_routing:{mode:'auto'}, model_groups:[{name_prefix:'u06', sources:reversed}]});
   await dialog(page).locator('[data-aggregate-remove]').click();
   await expect(edit).toHaveCount(0);
   expect((await emp.storedConfig()).model_groups).toEqual([]);

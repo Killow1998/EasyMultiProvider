@@ -8,6 +8,7 @@ const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteResolutionError {
+    AutoReviewUnavailable,
     ProviderUnavailable(String),
     UnknownModel(String),
     UnsupportedProtocol,
@@ -18,6 +19,7 @@ impl RouteResolutionError {
     pub const fn status(&self) -> u16 {
         match self {
             Self::UnknownModel(_) => 404,
+            Self::AutoReviewUnavailable => 403,
             Self::ProviderUnavailable(_) | Self::UnsupportedProtocol | Self::InvalidRoute(_) => 503,
         }
     }
@@ -30,6 +32,7 @@ impl fmt::Display for RouteResolutionError {
                 formatter,
                 "provider for model is missing or disabled: {model}"
             ),
+            Self::AutoReviewUnavailable => formatter.write_str("This source does not support Auto Review. Switch to manual approval in Codex permissions. 当前服务不支持自动审查，请在 Codex 权限设置中切换为手动审批。"),
             Self::UnknownModel(model) => write!(formatter, "unknown model: {model}"),
             Self::UnsupportedProtocol => formatter.write_str("provider protocol is unsupported"),
             Self::InvalidRoute(error) => write!(formatter, "invalid resolved route: {error}"),
