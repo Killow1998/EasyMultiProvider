@@ -11,6 +11,7 @@ pub(crate) fn asset_reply(path: &str) -> Option<HttpReply> {
     };
     let reply = match Resource::find(&path)? {
         Resource::Markdown(bytes) => render_doc(&path, bytes),
+        Resource::Png(bytes) => HttpReply::new(200, bytes).with_content_type("image/png"),
         Resource::Gif(bytes) => HttpReply::new(200, bytes).with_content_type("image/gif"),
     };
     Some(reply.with_header("Cache-Control", "no-store"))
@@ -18,6 +19,7 @@ pub(crate) fn asset_reply(path: &str) -> Option<HttpReply> {
 
 enum Resource {
     Markdown(&'static [u8]),
+    Png(&'static [u8]),
     Gif(&'static [u8]),
 }
 
@@ -32,6 +34,12 @@ impl Resource {
         Some(match path {
             "README.md" => embedded!(Markdown, "README.md"),
             "README.zh-CN.md" => embedded!(Markdown, "README.zh-CN.md"),
+            "docs/user-guide.md" => embedded!(Markdown, "docs/user-guide.md"),
+            "docs/user-guide.zh-CN.md" => embedded!(Markdown, "docs/user-guide.zh-CN.md"),
+            "docs/assets/overview/emp.png" => embedded!(Png, "docs/assets/overview/emp.png"),
+            "docs/assets/overview/emp.zh-CN.png" => {
+                embedded!(Png, "docs/assets/overview/emp.zh-CN.png")
+            }
             "docs/tutorials.md" => embedded!(Markdown, "docs/tutorials.md"),
             "docs/self-update.md" => embedded!(Markdown, "docs/self-update.md"),
             "docs/assets/tutorials/00-native-context.gif" => {
@@ -154,7 +162,7 @@ fn render_doc(path: &str, bytes: &[u8]) -> HttpReply {
     }
     let mut page = format!(
         r#"<!doctype html><html lang="{}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>EMP · {}</title><link rel="stylesheet" href="/assets/guide.css"><main>"#,
-        if path == "README.zh-CN.md" {
+        if path.ends_with(".zh-CN.md") {
             "zh-CN"
         } else {
             "en"
@@ -183,6 +191,7 @@ fn doc_link(base: &Url, target: &str, image: bool) -> String {
             && let Some(resource) = Resource::find(path)
         {
             return match resource {
+                Resource::Png(_) => format!("/guide/{path}"),
                 Resource::Gif(_) => format!(
                     "/assets/tutorial-{}",
                     path.rsplit('/').next().expect("known GIF")

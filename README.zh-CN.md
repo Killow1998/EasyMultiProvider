@@ -92,11 +92,14 @@ cd EMP
 安装后从应用菜单打开 **EMP**。Linux 也提供独立安装脚本：
 [x64](https://github.com/Killow1998/EasyMultiProvider/releases/latest/download/EMP-linux-x86_64-install.sh) ·
 [ARM64](https://github.com/Killow1998/EasyMultiProvider/releases/latest/download/EMP-linux-arm64-install.sh)。
-[命令行与源码构建](docs/user-guide.zh-CN.md#命令行) · [配置目录](docs/user-guide.zh-CN.md#设置位置与更新)
+
+### 命令行与配置恢复
+
+[从终端运行 EMP](docs/user-guide.zh-CN.md#命令行) · [查找配置目录](docs/user-guide.zh-CN.md#设置位置与更新) · [配置无法读取时如何恢复](docs/user-guide.zh-CN.md#配置恢复)
 
 ## 使用教程
 
-在管理页顶栏打开 **使用教程**，可以离线观看。也可以[在线浏览全部动图](docs/tutorials.md)。
+在管理页顶栏打开 **使用教程**，可以离线观看。[查看逐步操作 GIF](docs/tutorials.md)
 录屏使用示例数据和较早版本的界面，部分按钮名称可能不同。
 
 <details>

@@ -128,6 +128,15 @@ test('U05 中英文教程与演示离线可读，返回目录保留管理状态'
     const guide = await popupReady;
     await expect(guide).toHaveURL(emp.baseURL + `/guide/${chinese ? 'README.zh-CN.md' : 'README.md'}`);
     await expect(guide.getByRole('heading', { name: chinese ? '快速开始' : 'Quick Start', exact: true })).toBeVisible();
+    const overview = guide.locator('img[src^="/guide/docs/assets/overview/"]');
+    await expect.poll(() => overview.evaluate(image => image.naturalWidth)).toBeGreaterThan(0);
+    const recovery = guide.getByRole('link', { name: chinese ? '配置无法读取时如何恢复' : 'Recover unreadable settings' });
+    await expect(recovery).toHaveAttribute('href', /^\/guide\/docs\/user-guide(\.zh-CN)?\.md#/);
+    await recovery.click();
+    const language = chinese ? 'zh-CN' : 'en';
+    await expect(guide.locator('html')).toHaveAttribute('lang', language);
+    await expect(guide.locator(':target')).toHaveText(chinese ? '配置恢复' : 'Settings recovery');
+    await guide.goBack();
     await guide.getByRole('link', { name: chinese ? '查看逐步操作 GIF' : 'Watch the step-by-step GIF tutorials', exact: true }).click();
     await expect(guide).toHaveURL(emp.baseURL + '/guide/docs/tutorials.md');
     await expect(guide.getByRole('heading', { name: 'Quick Tutorials / 快速教程', exact: true })).toBeVisible();

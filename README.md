@@ -20,7 +20,7 @@ where to send the next turn. Codex still manages the conversation, tools and per
 
 *Sample data. Services and quotas are on the left. The right side shows which models appear in Codex.*
 
-## Quick start
+## Quick Start
 
 1. **[Install EMP](#installation)** on the computer running Codex. Open EMP to launch its local WebUI.
 2. **Choose a source.** No module is required. Pick one of these paths:
@@ -99,11 +99,14 @@ cd EMP
 Open **EMP** from the application menu. Linux also has one-step installers for
 [x64](https://github.com/Killow1998/EasyMultiProvider/releases/latest/download/EMP-linux-x86_64-install.sh) and
 [ARM64](https://github.com/Killow1998/EasyMultiProvider/releases/latest/download/EMP-linux-arm64-install.sh).
-[Command line and source builds](docs/user-guide.md#command-line) · [Configuration paths](docs/user-guide.md#settings-and-updates)
+
+### Command line and settings recovery
+
+[Run EMP from a terminal](docs/user-guide.md#command-line) · [Find your settings](docs/user-guide.md#settings-and-updates) · [Recover unreadable settings](docs/user-guide.md#settings-recovery)
 
 ## Tutorials
 
-Open **Tutorials** in the WebUI for offline demos, or [browse the GIFs](docs/tutorials.md).
+Open **Tutorials** in the WebUI for offline demos. [Watch the step-by-step GIF tutorials](docs/tutorials.md).
 The recordings use sample data and an earlier interface. Button labels may differ.
 
 <details>
