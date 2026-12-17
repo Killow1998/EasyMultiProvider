@@ -306,6 +306,7 @@ impl UpdateManager {
         )
         .expect("module update client configuration is valid");
         let inner = Arc::get_mut(&mut updater.0).unwrap();
+        inner.diagnostic_path.clone_from(&self.0.diagnostic_path);
         inner.observe = Arc::clone(&self.0.observe);
         inner.select_proxy = self.0.select_proxy.clone();
         inner.stop_background = Some(Box::new(stop));
@@ -378,6 +379,15 @@ impl UpdateManager {
 
     pub fn startup_confirmation_timed_out(&self) {
         (self.0.observe)("update_confirmation_timeout", &serde_json::json!({}));
+    }
+
+    pub(crate) fn partial_package_path(&self, asset: &Asset) -> Option<PathBuf> {
+        let state = self.0.diagnostic_path.as_ref()?.parent()?;
+        Some(
+            state
+                .join("update-partials")
+                .join(format!("{}.part", asset.name)),
+        )
     }
 
     pub fn snapshot(&self) -> Snapshot {

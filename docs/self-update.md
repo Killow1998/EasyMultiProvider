@@ -59,10 +59,21 @@ account credentials or conversation data are sent to GitHub.
 Release checks and package downloads retry temporary connection failures,
 timeouts, incomplete downloads, and HTTP 408/500/502/503/504 responses up to
 three additional times after the first attempt. Retries wait one, two, then
-four seconds; the update dialog displays the retry count. Each download starts
-from an empty staging file and must pass the same size and checksum checks.
-Permission failures, full disks, rejected requests, checksum failures and
-installation/replacement failures are not automatically retried.
+four seconds; the update dialog displays the retry count. Permission failures,
+full disks, checksum failures and installation failures are not retried.
+
+Core and module downloads request the remaining bytes after an interruption.
+EMP appends only a 206 response covering the requested suffix of the declared
+package. A full 200 response replaces the partial file. A refused range (416)
+or mismatched Content-Range discards the prefix and uses the remaining retry
+budget for a fresh download. The complete file must still match the release
+size and SHA-256 digest before installation.
+
+After network retries run out, EMP tries to save one partial file per asset
+name in `state/update-partials/`. Retrying the update, even after restarting EMP,
+reuses it only if the release digest matches and the saved bytes pass their
+own checksum. Successful downloads clear the partial file. This is not a
+checkpoint for a forced shutdown during an active download.
 
 The updater stages beside the installed file or app. Windows replaces `EMP.exe`,
 Linux reads only the regular `EMP/EMP` member of the tar archive, and macOS mounts
@@ -158,7 +169,9 @@ If the receipt cannot be saved, the
 same fixed fields remain in the process console and current management state.
 
 The ordinary rotating journal also records update start, stage start/end,
-stage duration, download bytes and rate, retries, and the operation outcome.
+stage duration, retries and the operation outcome. For each download attempt,
+`offset_bytes` is the reused prefix length and `received_bytes` counts only
+bytes received in that attempt. The transfer rate excludes the prefix.
 These records survive successful staging cleanup and process replacement.
 An `install` outcome of `handed_off` means the old process delegated replacement
 to the worker; startup acknowledgement or rollback is still owned by that worker.

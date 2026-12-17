@@ -1,4 +1,5 @@
 //! Last-good release metadata: local first, conditionally refreshed from its source.
+use super::operations::RequestKind;
 use super::*;
 use crate::release::{limit_release_notes, normalize_current_version, parse_version};
 use serde::{Deserialize, Serialize};
@@ -175,7 +176,7 @@ impl UpdateManager {
             "application/vnd.github+json",
             Duration::from_secs(20),
             "update_failed",
-            cached.as_ref().and_then(|value| value.etag.as_deref()),
+            RequestKind::Metadata(cached.as_ref().and_then(|value| value.etag.as_deref())),
         )?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return self.clear_release();
@@ -255,7 +256,7 @@ impl UpdateManager {
                     "application/vnd.github+json",
                     Duration::from_secs(8),
                     "check_failed",
-                    None,
+                    RequestKind::Metadata(None),
                 )?;
                 if !response.status().is_success() {
                     return Err(UpdateError("check_failed"));
