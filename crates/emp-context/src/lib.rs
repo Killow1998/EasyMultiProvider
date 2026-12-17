@@ -1,4 +1,3 @@
-use serde_json::{Map, Value};
 use std::fmt;
 
 pub mod context;
@@ -62,67 +61,6 @@ pub struct HistoryAnchor {
     pub turn_id: Option<String>,
     pub window_id: Option<String>,
     pub forked_from_thread_id: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct VisibleItem {
-    pub kind: String,
-    pub content: Value,
-    pub item_id: Option<String>,
-    pub turn_id: Option<String>,
-    pub call_id: Option<String>,
-    pub raw_type: Option<String>,
-}
-
-impl VisibleItem {
-    pub fn replay_key(&self) -> Option<(&str, &str)> {
-        Some((
-            self.raw_type.as_deref()?,
-            self.call_id.as_deref().or(self.item_id.as_deref())?,
-        ))
-    }
-
-    pub fn new(kind: impl Into<String>, content: Value) -> Self {
-        Self {
-            kind: kind.into(),
-            content,
-            item_id: None,
-            turn_id: None,
-            call_id: None,
-            raw_type: None,
-        }
-    }
-}
-
-pub fn wire_replay_key(item: &Map<String, Value>) -> Option<(&str, &str)> {
-    let kind = item
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("message");
-    let id = ["call_id", "callId", "id", "item_id", "itemId"]
-        .iter()
-        .find_map(|key| {
-            item.get(*key)?
-                .as_str()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-        })?;
-    Some((kind, id))
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct HistorySnapshot {
-    pub thread_id: String,
-    pub items: Vec<VisibleItem>,
-    pub source_model: Option<String>,
-}
-
-pub trait HistoryReader {
-    fn read_compaction_history(
-        &self,
-        anchor: &HistoryAnchor,
-        compaction: &Map<String, Value>,
-    ) -> Result<HistorySnapshot, HistoryError>;
 }
 
 mod anchor;

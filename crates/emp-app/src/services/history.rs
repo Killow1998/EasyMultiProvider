@@ -65,19 +65,6 @@ pub(crate) fn prepare_destination_context(
     mut monitor: Option<&mut crate::services::disconnect::UpstreamCancel<'_>>,
 ) -> Result<Value, DestinationPrepareError> {
     if route.dialect == emp_domain::Dialect::CodexNative {
-        if body.get("previous_response_id").is_none_or(Value::is_null)
-            && let Some(payload) = crate::services::context::payload(state, route, &body)
-        {
-            let assessment = emp_context::context::assess(
-                route.provider.value(),
-                route.model.value(),
-                route.protocol.as_config_str(),
-                &payload,
-            );
-            if assessment.blocked() {
-                return Err(DestinationPrepareError::Context(Box::new(assessment)));
-            }
-        }
         return Ok(body);
     }
     crate::services::collaboration::validate(state, &body, incoming)?;

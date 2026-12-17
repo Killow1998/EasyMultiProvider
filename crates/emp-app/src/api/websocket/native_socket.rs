@@ -365,13 +365,6 @@ impl NativeSession {
                     }
                 };
                 usage.observe_upstream(&event);
-                if request_body.get("generate") != Some(&Value::Bool(false))
-                    && crate::services::context::outcome(&event) == Some(true)
-                {
-                    tokio::task::block_in_place(|| {
-                        crate::services::context::record_payload(state, route, &plan.payload, true)
-                    });
-                }
                 terminal = terminal_stream_event(&event);
                 let sent = if upstream.stateless {
                     websocket.send_stateless_json(&mut event, true).await

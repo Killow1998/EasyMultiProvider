@@ -1,5 +1,5 @@
 //! Cached, bounded projection of client-recorded tool intervals. Never reads outputs into reports.
-use super::{CodexHomeHistoryReader, records::locate, visible::uuid_shape};
+use super::{CodexHomeHistoryReader, records::locate, uuid_shape};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -36,10 +36,10 @@ impl ToolTimings {
             return result;
         };
         for thread in threads.into_iter().filter(|id| uuid_shape(id)).take(16) {
-            let Ok(location) = locate(&database, thread) else {
+            let Some(location) = locate(&database, thread) else {
                 continue;
             };
-            let Ok(path) = reader.contained_rollout_path(&location.path) else {
+            let Ok(path) = reader.contained_rollout_path(&location) else {
                 continue;
             };
             if path.extension().is_none_or(|ext| ext != "jsonl") {

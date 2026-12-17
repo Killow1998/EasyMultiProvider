@@ -57,7 +57,7 @@ cargo +1.93.1 check --locked -p emp-app
 需要测试某个集成边界时，直接运行对应测试文件；Cargo 会编译其依赖：
 
 ```sh
-cargo +1.93.1 test --locked -p emp-codex --test history_contract
+cargo +1.93.1 test --locked -p emp-codex --lib sessions::repair
 ```
 
 `test_timeout` 管理的等待期限默认使用系数 `1`，设置 `EMP_TEST_TIME_SCALE=0.5` 可减半，设为 `2` 可加倍，经 `ajmy-cargo.sh` 运行时用 `--config 'env.EMP_TEST_TIME_SCALE="0.5"'` 将系数传给远程测试进程。

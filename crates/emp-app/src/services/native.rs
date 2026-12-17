@@ -135,28 +135,12 @@ pub(crate) fn buffered(
             usage.upstream_observation(&result.observation);
             if let Ok(value) = serde_json::from_slice::<Value>(&result.body) {
                 usage.observe(&value);
-                if !compact {
-                    crate::services::context::record_event(
-                        state,
-                        route,
-                        body,
-                        &serde_json::json!({"type":format!("response.{}",value["status"].as_str().unwrap_or("unknown")),"response":value}),
-                    );
-                }
             }
             replace_catalog_etag(state, &mut result.headers);
             Ok(result)
         }
         Err(mut error) => {
             usage.native_error(&error);
-            if !compact {
-                crate::services::context::record_event(
-                    state,
-                    route,
-                    body,
-                    &serde_json::json!({"type":"error","error":error.body["error"]}),
-                );
-            }
             crate::services::failure_feedback::annotate_native(&mut error, route);
             Err(error)
         }

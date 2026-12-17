@@ -312,16 +312,6 @@ pub(super) fn serve_native_stream<'a>(
         monitor,
         |usage, event| {
             usage.observe(event);
-            if let Some(success) = context::outcome(event)
-                && let Some(payload) = context::native_payload(
-                    state,
-                    route,
-                    body,
-                    native::plaintext_collaboration(config),
-                )
-            {
-                context::record_payload(state, route, &payload, success);
-            }
         },
     )
 }

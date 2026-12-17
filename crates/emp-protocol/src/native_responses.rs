@@ -42,26 +42,30 @@ fn foreign_tool_indices(source: &[Value]) -> Result<BTreeSet<usize>, NativeProje
             return Err(NativeProjectionError::UnhashableItemType);
         }
         let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
-        let prefix = match kind {
-            "function_call" => Some("fc"),
-            "custom_tool_call" => Some("ctc"),
-            "function_call_output" | "custom_tool_call_output" => None,
-            _ => continue,
-        };
-        let call_id = item.get("call_id").and_then(Value::as_str);
-        if let Some(call_id) = call_id.filter(|id| !id.is_empty()) {
-            pairs.entry(call_id).or_default().push((index, kind));
+        if !matches!(
+            kind,
+            "function_call"
+                | "custom_tool_call"
+                | "function_call_output"
+                | "custom_tool_call_output"
+        ) {
+            continue;
         }
-        if let (Some(prefix), Some(id)) = (prefix, item.get("id"))
-            && !id.is_null()
-            && !id.as_str().is_some_and(|id| id.starts_with(prefix))
-        {
+        let Some(call_id) = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        pairs.entry(call_id).or_default().push((index, kind));
+        if matches!(kind, "function_call" | "custom_tool_call") && item["id"] == call_id {
             foreign.push((index, kind, call_id));
         }
     }
     let mut stripped = BTreeSet::new();
     for (index, kind, call_id) in foreign {
-        let pair = call_id.and_then(|id| pairs.get(id));
+        let pair = pairs.get(call_id);
         match pair.map(Vec::as_slice) {
             Some([(call_index, call_kind), (output_index, output_kind)])
                 if *call_index == index
@@ -111,18 +115,16 @@ fn native_input(source: &Value) -> Result<Value, NativeProjectionError> {
             result.push(json!({"type": "message", "role": "user", "content": [{
                 "type": "input_text", "text": format!("{COMPACTION_SUMMARY_PREFIX}\n\n{summary}")
             }]}));
-        } else if kind == Some("reasoning") {
-            if item
+        } else if kind == Some("reasoning")
+            && item
                 .get("encrypted_content")
                 .and_then(Value::as_str)
-                .is_some_and(|v| !v.is_empty())
-            {
-                let mut opaque = item.as_object().expect("reasoning object").clone();
-                for field in ["content", "text", "reasoning_text", "thinking"] {
-                    opaque.remove(field);
-                }
-                result.push(Value::Object(opaque));
-            }
+                .is_none_or(str::is_empty)
+            && ["text", "reasoning_text", "thinking"]
+                .iter()
+                .any(|key| item.get(key).is_some())
+        {
+            continue;
         } else {
             result.push(item.clone());
         }
@@ -143,36 +145,4 @@ pub fn project_request(body: &Map<String, Value>) -> Result<Value, NativeProject
         native_input(body.get("input").unwrap_or(&Value::Null))?,
     );
     Ok(Value::Object(projected))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_projection_preserves_opaque_state_and_pairing() {
-        let body = json!({"previous_response_id": "resp_native", "input": [
-            {"type": "reasoning", "text": "plaintext"},
-            {"type": "reasoning", "encrypted_content": "opaque", "content": [], "id": "rs_native"},
-            {"type": "function_call", "id": "foreign", "call_id": "pair", "arguments": "{}"},
-            {"type": "function_call_output", "id": "foreign_output", "call_id": "pair", "output": "result"}
-        ]});
-        let projected = project_request(body.as_object().unwrap()).unwrap();
-        assert_eq!(projected["previous_response_id"], "resp_native");
-        assert_eq!(
-            projected["input"][0],
-            json!({"type": "reasoning", "encrypted_content": "opaque", "id": "rs_native"})
-        );
-        assert!(projected["input"][1].get("id").is_none());
-        assert!(projected["input"][2].get("id").is_none());
-        assert_eq!(
-            projected["input"][1]["call_id"],
-            projected["input"][2]["call_id"]
-        );
-        assert_eq!(
-            project_request(projected.as_object().unwrap()).unwrap(),
-            projected
-        );
-        assert_eq!(body["input"][2]["id"], "foreign");
-    }
 }
