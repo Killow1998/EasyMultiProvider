@@ -197,12 +197,12 @@ pub(super) fn upstream_http_error(
     retry: Option<u64>,
     mut selected: BTreeMap<String, String>,
 ) -> NativeHttpError {
-    let (code, detail) = crate::upstream_rejection::details(status, content_type, raw);
+    let rejection = crate::upstream_rejection::details(status, content_type, raw);
     let failure = http_failure(HttpFailureInput {
         status,
-        detail: &detail,
-        upstream_code: code.as_deref(),
-        proxy_evidence: proxy_evidence(proxy_headers, &detail),
+        detail: &rejection.detail,
+        upstream_code: rejection.classifier(),
+        proxy_evidence: proxy_evidence(proxy_headers, &rejection.detail),
         retry_after_seconds: retry,
     });
     let reason = failure.failure_reason.as_deref().map(|reason| {
@@ -216,7 +216,7 @@ pub(super) fn upstream_http_error(
         "upstream",
         status,
         failure.error_class,
-        detail,
+        rejection.detail,
         reason,
         if failure.error_class == FailureClass::ProxyUnavailable {
             None
@@ -224,7 +224,7 @@ pub(super) fn upstream_http_error(
             failure.retry_after_seconds
         },
     );
-    if let Some(code) = code {
+    if let Some(code) = rejection.code {
         error.body["error"]["code"] = code.clone().into();
         error.body["error"]["upstream_code"] = code.into();
     }
