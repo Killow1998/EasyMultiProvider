@@ -778,7 +778,7 @@ test(`S11bfix 03 finishes approval after changing views`, async ({page, teamDevi
   await expect(pending.getByRole('button', {name:'Approve', exact:true})).toHaveCount(0);
 });
 
-test(`S11bfix 06 retries the first failed background identity read`, async ({page, teamDevice, teamServer}) => {
+async function failInitialTeamIdentity(page, teamDevice, teamServer) {
   const emp = await teamReviewDevice(page, teamDevice, teamServer);
   await signInTeam(page, teamServer, 'manager');
   await addPendingMember(teamServer);
@@ -808,11 +808,12 @@ test(`S11bfix 06 retries the first failed background identity read`, async ({pag
     status:503, json:{error:{message:'Temporary identity read failure'}}
   }), {times:1});
   const first = teamResponse(page, 'status');
+  const initialNotices = teamResponse(page, 'notices');
   const updateCheck = page.waitForRequest(request => new URL(request.url()).pathname === '/api/modules'
     && request.method() === 'POST' && request.postDataJSON()?.action === 'check_updates');
   await page.goto(emp.baseURL);
   expect((await first).status()).toBe(503);
-  await updateCheck;
+  await Promise.all([updateCheck, initialNotices]);
   await expect.poll(() => page.evaluate(() => managementEvents.connected())).toBe(true);
   await page.evaluate(async () => {
     await moduleSettings.refresh();
@@ -821,6 +822,10 @@ test(`S11bfix 06 retries the first failed background identity read`, async ({pag
   });
   await expect(page.getByRole('heading', {name:'EMP', exact:true})).toBeVisible();
   await expect(approvalButtons(page)).toHaveCount(0);
+}
+
+test(`S11bfix 06 retries the first failed background identity read`, async ({page, teamDevice, teamServer}) => {
+  await failInitialTeamIdentity(page, teamDevice, teamServer);
   const retry = teamResponse(page, 'status');
   await signalModulesChanged(page);
   expect((await retry).status()).toBe(200);
@@ -1096,20 +1101,7 @@ test('S11d 05 an approval receipt removes the matching controls from a reopened 
 });
 
 test(`S11d 07 retries a failed first identity read on the minute refresh`, async ({page, teamDevice, teamServer}) => {
-  const emp = await teamReviewDevice(page, teamDevice, teamServer);
-  await signInTeam(page, teamServer, 'manager');
-  await addPendingMember(teamServer);
-  await page.goto('about:blank');
-  await page.route('**/api/team/status', route => route.fulfill({
-    status:503, json:{error:{message:'Temporary identity read failure'}}
-  }), {times:1});
-  const first = teamResponse(page, 'status');
-  await page.goto(emp.baseURL);
-  const rejected = await first;
-  expect(rejected.status()).toBe(503);
-  await rejected.finished();
-  await browserTurn(page);
-  await expect(approvalButtons(page)).toHaveCount(0);
+  await failInitialTeamIdentity(page, teamDevice, teamServer);
   const recovered = teamResponse(page, 'status');
   const budget = teamResponse(page, 'notices');
   await page.clock.runFor(60000);
