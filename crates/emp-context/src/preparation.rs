@@ -77,3 +77,23 @@ pub fn prepare_window(
     root.insert(ACTIVE_INPUT_START.to_owned(), Value::from(end));
     Ok(body)
 }
+
+pub fn take_effort_updates(input: &mut Value) -> Option<Value> {
+    let mut latest = None;
+    let mut keep = |item: &mut Value| {
+        if item["type"] == "configuration_update"
+            && let Some(effort) = item.pointer_mut("/reasoning/effort")
+            && (effort.is_string() || effort.is_number())
+        {
+            latest = Some(effort.take());
+            return false;
+        }
+        true
+    };
+    if let Some(items) = input.as_array_mut() {
+        items.retain_mut(keep);
+    } else if input.is_object() && !keep(input) {
+        *input = Value::Array(Vec::new());
+    }
+    latest
+}

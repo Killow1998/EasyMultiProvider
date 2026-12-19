@@ -148,6 +148,7 @@ fn update_in(
         copy(package, &initial_package)?;
         let app =
             extract_candidate(&initial_package, &initial).map_err(|error| error.to_string())?;
+        crate::package::verify_macos_app(&app)?;
         fs::rename(app, &installed_target).map_err(error)?;
         fs::remove_dir_all(&initial).map_err(error)?;
     }
@@ -348,8 +349,9 @@ fn update_in(
         return Err("installed binary differs from the packaged binary".to_owned());
     }
     if !relative.is_empty() {
-        if original != sha256_file(binary)? {
-            return Err("macOS bundle entry must be the native EMP binary".to_owned());
+        crate::package::verify_macos_app(&installed_target)?;
+        if binary_version(&installed)? != version {
+            return Err("macOS app and standalone EMP versions differ".into());
         }
         if hash_tree(&installed_target)? != bundle {
             return Err("installed app bundle differs from the packaged bundle".to_owned());

@@ -8,7 +8,18 @@ independent of the host application's version. This policy does not introduce a
 global version rejection: individual operations still check their interfaces.
 Older series leave routine maintenance; their dated acceptance records remain.
 
-## Current target and acceptance (2026-12-16)
+## Current target and acceptance (2026-12-18)
+
+The maintenance window is **0.175–0.179**. EMP suggests updating runtimes older
+than 0.175. With [Codex 0.179.0](https://github.com/openai/codex/releases/tag/rust-v0.179.0)
+on Linux and synthetic loopback providers, two steering messages submitted during
+foreground compaction reached the first resumed request once each, in order.
+During background compaction the CLI framed newer work, retained the tool call
+and its result, and omitted old reasoning from the next input. Both steering
+messages arrived once after the tool exchange. Failed and usage-free responses
+retained their output across compaction and process resume.
+
+## Previous acceptance (2026-12-16)
 
 The maintenance window is **0.174–0.178**. EMP suggests updating runtimes older
 than 0.174. [Codex 0.178.0](https://github.com/openai/codex/releases/tag/rust-v0.178.0)

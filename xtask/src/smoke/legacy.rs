@@ -103,6 +103,9 @@ fn scenario(
     let job = root.join(".emp-update-legacy");
     fs::create_dir(&job).map_err(io_error)?;
     let candidate = unpack(target, package, &job)?;
+    if relative.is_some() {
+        crate::package::verify_macos_app(&candidate)?;
+    }
     let candidate_digest = sha256_file(&entry(&candidate))?;
     let helper = job.join(format!("worker{}", target.executable_suffix()));
     copy(&installed, &helper)?;
@@ -197,6 +200,9 @@ fn scenario(
             ));
         }
     } else {
+        if relative.is_some() {
+            crate::package::verify_macos_app(&installed_target)?;
+        }
         if ready != json!({"version":version,"nonce":name})
             || sha256_file(&installed)? != candidate_digest
         {

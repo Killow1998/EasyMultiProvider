@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn active_turn_boundary(items: &[Value], checkpoint_end: usize) -> usize {
     let tail = &items[checkpoint_end..];
-    let mut cut = tail
+    let cut = tail
         .iter()
         .rposition(is_user_item)
         .and_then(|user| {
@@ -14,6 +14,10 @@ pub(super) fn active_turn_boundary(items: &[Value], checkpoint_end: usize) -> us
             })
         })
         .map_or(checkpoint_end, |answer| checkpoint_end + answer + 1);
+    tool_boundary(items, cut)
+}
+
+pub(super) fn tool_boundary(items: &[Value], mut cut: usize) -> usize {
     if cut == 0 || cut == items.len() {
         return cut;
     }

@@ -115,6 +115,7 @@ fn metadata_inner(
 pub(crate) struct ProviderDiscovery {
     provider_id: String,
     cached: bool,
+    cache_refresh: bool,
     refresh_configured: bool,
     selected: Option<Result<SelectedModels, emp_state::ConfigError>>,
 }
@@ -128,6 +129,7 @@ impl ProviderDiscovery {
         Ok(Self {
             provider_id: provider_id.to_owned(),
             cached: body["cached"] == true,
+            cache_refresh: body["cache_refresh"] == true,
             refresh_configured: body["refresh_configured"] == true,
             selected: body
                 .get("selected")
@@ -161,11 +163,15 @@ fn discover_inner(
     let ProviderDiscovery {
         provider_id,
         cached,
+        cache_refresh,
         refresh_configured,
         selected,
     } = operation;
     let provider_id = provider_id.as_str();
     let provider = configured_provider(state, provider_id)?;
+    let has_vertex_project = provider["vertex"]["project"]
+        .as_str()
+        .is_some_and(|project| !project.is_empty());
     let _guard = state
         .backend
         .configuration
@@ -179,13 +185,17 @@ fn discover_inner(
             })
         })?
     } else if provider["auth_mode"] == "vertex_api_key"
-        && provider["vertex"]["project"] == ""
+        && !has_vertex_project
         && let Some(saved) = super::provider_models::load(state, &provider)
             .filter(super::provider_models::SavedModels::fresh_vertex_verification)
     {
         receipt.check("reuse_verified_models", Some(true));
         saved
     } else {
+        if cache_refresh && provider["auth_mode"] == "vertex_api_key" && has_vertex_project {
+            let refreshed = crate::services::usage::refresh_prices(state, true);
+            receipt.check("refresh_litellm_catalog", Some(refreshed));
+        }
         let models = receipt.step("discover_models", || {
             discover_provider_models(state, &provider)
         })?;

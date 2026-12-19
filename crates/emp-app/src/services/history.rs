@@ -13,6 +13,15 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 mod checkpoints;
+mod usage;
+pub(crate) use usage::{Prefix, UsageWindows};
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct WindowBudget {
+    pub prior_estimate: Option<u64>,
+    pub websocket_collaboration: Option<bool>,
+}
+
 pub(crate) use checkpoints::Checkpoints;
 
 pub(crate) enum DestinationPrepareError {
@@ -22,6 +31,7 @@ pub(crate) enum DestinationPrepareError {
         message: &'static str,
     },
     Router(RouterError),
+    WebSocket(emp_router::native_http::NativeHttpError),
     ClaudeCli(crate::services::claude_cli::ClaudeCliError),
     Disconnected,
     History(&'static str),
@@ -42,13 +52,31 @@ fn context_guard_body(body: &Value) -> Cow<'_, Value> {
 fn assess_destination_context(
     candidate: &ResolvedRoute,
     body: &Value,
+    budget: WindowBudget,
 ) -> Result<emp_context::context::ContextAssessment, DestinationPrepareError> {
     if crate::services::claude_cli::selected(candidate) {
         return crate::services::claude_cli::assess_context(candidate, body)
             .map_err(DestinationPrepareError::ClaudeCli);
     }
-    let payload =
-        project_external_payload(candidate, body).map_err(DestinationPrepareError::Router)?;
+    let payload = if let Some(plaintext) = budget.websocket_collaboration {
+        emp_router::native_http::websocket_payload(
+            candidate,
+            body.as_object().expect("websocket request"),
+            plaintext,
+        )
+        .map_err(DestinationPrepareError::WebSocket)?
+    } else {
+        project_external_payload(candidate, body).map_err(DestinationPrepareError::Router)?
+    };
+    if budget.prior_estimate.is_some() {
+        return Ok(emp_context::context::assess_with_input_estimate(
+            candidate.provider.value(),
+            candidate.model.value(),
+            candidate.protocol.as_config_str(),
+            &payload,
+            budget.prior_estimate,
+        ));
+    }
     Ok(emp_context::context::assess(
         candidate.provider.value(),
         candidate.model.value(),
@@ -62,6 +90,7 @@ pub(crate) fn prepare_destination_context(
     route: &ResolvedRoute,
     body: Value,
     incoming: &BTreeMap<String, String>,
+    mut budget: WindowBudget,
     mut monitor: Option<&mut crate::services::disconnect::UpstreamCancel<'_>>,
 ) -> Result<Value, DestinationPrepareError> {
     if route.dialect == emp_domain::Dialect::CodexNative {
@@ -78,10 +107,12 @@ pub(crate) fn prepare_destination_context(
     let candidate = route
         .with_protocol(protocol)
         .map_err(|_| DestinationPrepareError::History("destination_protocol_invalid"))?;
-    let assessment = assess_destination_context(&candidate, context_guard_body(&body).as_ref())?;
+    let assessment =
+        assess_destination_context(&candidate, context_guard_body(&body).as_ref(), budget)?;
+    let reused_usage = budget.prior_estimate.take().is_some();
     if let Some(bytes) = assessment
         .input_estimate
-        .and_then(|tokens| tokens.checked_mul(2))
+        .and_then(|tokens| tokens.checked_mul(4))
         .and_then(|bytes| usize::try_from(bytes).ok())
     {
         crate::util::release_large_temporary_pages(bytes);
@@ -143,7 +174,7 @@ pub(crate) fn prepare_destination_context(
         }),
         &mut stats,
         |request| {
-            assess_destination_context(&candidate, context_guard_body(request).as_ref())
+            assess_destination_context(&candidate, context_guard_body(request).as_ref(), budget)
                 .is_ok_and(|assessment| !assessment.blocked())
         },
         |summary_body| {
@@ -216,7 +247,7 @@ pub(crate) fn prepare_destination_context(
         &serde_json::json!({
             "request_id": crate::services::observation::request::request_id(incoming),
             "summary": stats, "checkpoint_saved": saved, "reason": compacted.as_ref().err(),
-            "input_estimate": assessment.input_estimate, "safe_input_limit": safe_budget,
+            "reused_usage":reused_usage, "input_estimate": assessment.input_estimate, "safe_input_limit": safe_budget,
         }),
     );
     let compacted = compacted.map_err(|reason| {
@@ -228,7 +259,7 @@ pub(crate) fn prepare_destination_context(
             .unwrap_or(DestinationPrepareError::History(reason))
     })?;
     let final_assessment =
-        assess_destination_context(&candidate, context_guard_body(&compacted).as_ref())?;
+        assess_destination_context(&candidate, context_guard_body(&compacted).as_ref(), budget)?;
     if final_assessment.blocked() {
         return Err(DestinationPrepareError::Context(final_assessment.into()));
     }

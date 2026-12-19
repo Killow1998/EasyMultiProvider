@@ -20,6 +20,23 @@ An ephemeral thread can switch services without a local database record.
 
 ## Destination budget and reuse
 
+For compatible full Responses requests, EMP first checks the last completed
+response in memory against the thread, window, model, instructions, tools and
+input prefix. On a cold start it can instead use Codex's own per-response
+`token_usage_record`. It reads the current thread backwards from the end
+of its local rollout, up to the most recent checkpoint or session start
+(with a 64 MiB read limit). It never follows a parent or sends archived
+content to the destination. The checkpoint and the items covered by the
+record must match the request prefix; a later tool result is new input,
+even when Codex emits `token_count` after that result.
+
+The estimate adds the new items to the reported total, not to a cumulative
+session counter. An archive cannot prove an identical top-level tool list or
+exact tokenization at the destination. A known live scope mismatch, different
+model, rollback, missing file or unmatched prefix falls back to estimating
+the current request. Native requests and incremental continuations don't
+need this lookup. No extra model or token-count request is made.
+
 If the projected request fits, it needs no summary. Otherwise EMP summarizes
 older visible items in this window through the chosen service. A final
 assistant answer before new user input separates completed work from the
@@ -69,3 +86,6 @@ and [tool normalization](https://github.com/openai/codex/blob/rust-v0.171.0/code
 Codex pins and updates effort in [session reasoning settings](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/core/src/session/reasoning_effort.rs).
 The [request builder](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/core/src/client.rs#L1199-L1215)
 filters control items for unsupported models and deduplicates adjacent updates for supported ones.
+
+[Codex 0.179 context accounting](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/context_manager/history.rs#L1393-L1414)
+uses the last reported total plus an estimate for unreported items.

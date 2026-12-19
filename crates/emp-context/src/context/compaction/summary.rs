@@ -1,6 +1,6 @@
 use super::units::tool_role;
 use super::{SummaryCache, SummaryStats, cache::Fingerprint};
-use crate::context::estimate::{IncrementalEstimate, JsonCost, json_cost};
+use crate::context::estimate::{estimate, estimate_items};
 use crate::wire::message;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -10,10 +10,16 @@ pub(super) const MAX_SUMMARY_REQUESTS: usize = 256;
 pub(super) const MAP_PROMPT: &str = "Create a structured portable checkpoint from the visible history below.\nInclude only visible facts: objective, user constraints, decisions, completed work,\nfiles and code changed, relevant tool results, current state, failures, and remaining\nsteps. Preserve important identifiers and facts. Do not include hidden reasoning or\ninvented details. Return only the checkpoint text.";
 pub(super) const REDUCE_PROMPT: &str = "Merge the visible portable checkpoints and any visible history below\ninto one structured portable checkpoint. Preserve objective, user constraints,\ndecisions, completed work, files and code changed, relevant tool results, current\nstate, failures, and remaining steps. Do not include hidden reasoning or invented\ndetails. Return only the checkpoint text.";
 
+#[derive(Clone, Copy)]
+pub(super) struct SummaryBudget {
+    pub safe_budget: u64,
+    pub output_limit: Option<u64>,
+}
+
 pub(super) fn map_reduce<F>(
     units: &[Vec<Value>],
     model: &str,
-    limits: (u64, u64),
+    limits: SummaryBudget,
     cache: Option<(&SummaryCache, Fingerprint)>,
     stats: &mut SummaryStats,
     fits: impl Fn(&str) -> bool,
@@ -22,7 +28,6 @@ pub(super) fn map_reduce<F>(
 where
     F: FnMut(&Value) -> Result<String, ()>,
 {
-    let (safe_budget, output_limit) = limits;
     let mut batches = Vec::new();
     let mut requests = 0_usize;
     let mut run = |chunks: Vec<Vec<Value>>, merge: bool| {
@@ -35,7 +40,7 @@ where
         let mut summaries = Vec::with_capacity(chunks.len());
         let cache = cache.filter(|_| chunks.len() > 1);
         for (index, chunk) in chunks.into_iter().enumerate() {
-            let request = summary_body(model, chunk, prompt, output_limit);
+            let request = summary_body(model, chunk, prompt, limits.output_limit);
             let batch = cache.map(|(cache, prefix)| {
                 let mut hash = Sha256::new();
                 hash.update(prefix);
@@ -77,8 +82,7 @@ where
         units,
         model,
         MAP_PROMPT,
-        safe_budget,
-        output_limit,
+        limits,
         "compaction_unit_too_large",
     )?;
     let mut summaries = run(chunks, false)?;
@@ -95,8 +99,7 @@ where
             &reduce_units,
             model,
             REDUCE_PROMPT,
-            safe_budget,
-            output_limit,
+            limits,
             "summary_reduce_unit_too_large",
         )?;
         if chunks.len() >= summaries.len() {
@@ -112,60 +115,54 @@ fn pack(
     units: &[Vec<Value>],
     model: &str,
     prompt: &str,
-    safe_budget: u64,
-    output_limit: u64,
+    limits: SummaryBudget,
     oversize: &'static str,
 ) -> Result<Vec<Vec<Value>>, &'static str> {
-    let input_budget = safe_budget.saturating_sub(output_limit);
+    let prompt_only = summary_body(model, Vec::new(), prompt, limits.output_limit);
+    let input_budget = limits
+        .safe_budget
+        .saturating_sub(limits.output_limit.unwrap_or_default())
+        .saturating_sub(estimate(&prompt_only, "responses").ok_or(oversize)?);
     if input_budget == 0 {
         return Err(oversize);
     }
-    let prompt_only_estimate =
-        IncrementalEstimate::new(&summary_body(model, Vec::new(), prompt, output_limit), 1);
-    let fits = |estimate: &IncrementalEstimate, costs: &[JsonCost]| {
-        estimate
-            .tokens_with(costs)
-            .is_some_and(|tokens| tokens <= input_budget)
-    };
     let mut chunks = Vec::new();
     let mut current = Vec::new();
-    let mut estimate = prompt_only_estimate;
-    let mut append = |items: Vec<Value>, costs: &[JsonCost]| {
-        if !fits(&estimate, costs) {
+    let mut remaining = input_budget;
+    let mut append = |items: Vec<Value>, cost: u64| {
+        if cost > remaining {
             if chunks.len() + 1 >= MAX_SUMMARY_REQUESTS {
                 return Err(oversize);
             }
             chunks.push(std::mem::take(&mut current));
-            estimate = prompt_only_estimate;
+            remaining = input_budget;
         }
-        estimate.extend(costs);
+        remaining -= cost;
         current.extend(items);
         Ok(())
     };
     for unit in units {
         let projected = unit.iter().cloned().map(summary_item).collect::<Vec<_>>();
-        let costs = projected
-            .iter()
-            .map(|item| json_cost(item, 2).ok_or(oversize))
-            .collect::<Result<Vec<_>, _>>()?;
-        if fits(&prompt_only_estimate, &costs) {
-            append(projected, &costs)?;
+        let cost = estimate_items(&projected).ok_or(oversize)?;
+        if cost <= input_budget {
+            append(projected, cost)?;
             continue;
         }
         if !unit.iter().any(tool_record) {
             return Err(oversize);
         }
-        for ((source, item), cost) in unit.iter().zip(projected).zip(costs) {
-            if fits(&prompt_only_estimate, &[cost]) {
-                append(vec![item], &[cost])?;
+        for (source, item) in unit.iter().zip(projected) {
+            let cost = estimate_items(std::slice::from_ref(&item)).ok_or(oversize)?;
+            if cost <= input_budget {
+                append(vec![item], cost)?;
             } else if tool_record(source) {
                 let id = source.get("call_id").or_else(|| source.get("tool_call_id"));
                 split_record(item, id, |part| {
-                    let cost = json_cost(&part, 2).ok_or(oversize)?;
-                    if !fits(&prompt_only_estimate, &[cost]) {
+                    let cost = estimate_items(std::slice::from_ref(&part)).ok_or(oversize)?;
+                    if cost > input_budget {
                         return Ok(false);
                     }
-                    append(vec![part], &[cost])?;
+                    append(vec![part], cost)?;
                     Ok(true)
                 })?;
             } else {
@@ -231,8 +228,12 @@ pub(super) fn summary_body(
     model: &str,
     mut input: Vec<Value>,
     prompt: &str,
-    output_limit: u64,
+    output_limit: Option<u64>,
 ) -> Value {
     input.push(message(prompt));
-    json!({"model":model,"input":input,"stream":false,"tools":[],"max_output_tokens":output_limit})
+    let mut request = json!({"model":model,"input":input,"stream":false,"tools":[]});
+    if let Some(limit) = output_limit {
+        request["max_output_tokens"] = limit.into();
+    }
+    request
 }

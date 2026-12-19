@@ -1,12 +1,8 @@
 use super::budget::positive_integer;
-#[cfg(test)]
-use super::estimate::estimate_json_tokens;
-use super::estimate::{
-    IncrementalEstimate, estimate_protocol_payload_tokens, json_cost, payload_view,
-};
+use super::estimate::{estimate, estimate_items};
 use crate::wire::{message, visible_candidate};
 use serde_json::{Map, Value};
-use summary::map_reduce;
+use summary::{SummaryBudget, map_reduce};
 use units::{flatten, split_atomic_units};
 
 mod cache;
@@ -15,7 +11,6 @@ mod summary;
 mod units;
 
 const MAX_COMPACTION_UNITS: usize = 50_000;
-const DEFAULT_SUMMARY_OUTPUT_TOKENS: u64 = 4096;
 
 #[derive(Default, serde::Serialize)]
 pub struct SummaryStats {
@@ -37,6 +32,14 @@ pub fn compact_with<F>(
 where
     F: FnMut(&Value) -> Result<String, ()>,
 {
+    if safe_budget > 0 && estimate(body, "responses").is_some_and(|tokens| tokens <= safe_budget) {
+        let mut result = body.clone();
+        result
+            .as_object_mut()
+            .unwrap()
+            .remove(crate::ACTIVE_INPUT_START);
+        return Ok(result);
+    }
     compact_with_cache(
         body,
         model,
@@ -100,45 +103,52 @@ where
             }
         };
     let fits_budget = |request: &Value| {
-        estimate_protocol_payload_tokens(request, "responses")
-            .is_some_and(|tokens| tokens <= safe_budget)
+        estimate(request, "responses").is_some_and(|tokens| tokens <= safe_budget)
     };
-    if fits_budget(&final_body(
-        &projected,
-        None,
-        std::slice::from_ref(&candidate),
-        &active,
-        &suffix,
-    )) {
-        projected.insert(
-            "input".to_owned(),
-            Value::Array([candidate, active, suffix].concat()),
-        );
-        return Ok(Value::Object(projected));
-    }
-    if !fits_budget(&final_body(&projected, None, &[], &active, &suffix)) {
+    let base = final_body(&projected, "", &[], &active, &suffix);
+    let available = safe_budget
+        .saturating_sub(estimate(&base, "responses").ok_or("compaction_unit_too_large")?);
+    if available == 0 {
         return Err("compaction_unit_too_large");
     }
-    let mut units = split_atomic_units(
-        &candidate
-            .into_iter()
-            .filter(visible_candidate)
-            .collect::<Vec<_>>(),
-        true,
-    );
-    if units.len() > MAX_COMPACTION_UNITS {
+    let cut = units::tool_boundary(&candidate, active_start.unwrap_or(0).min(candidate.len()));
+    let split = |items: &[Value]| {
+        let visible = items
+            .iter()
+            .filter(|v| visible_candidate(v))
+            .cloned()
+            .collect::<Vec<_>>();
+        split_atomic_units(&visible, true)
+    };
+    let mut units = split(&candidate[..cut]);
+    let recent = split(&candidate[cut..]);
+    let mut keep_limit = recent.len();
+    units.extend(recent);
+    if units.is_empty() || units.len() > MAX_COMPACTION_UNITS {
         return Err("compaction_unit_too_large");
     }
-    let configured_output = positive_integer(projected.get("max_output_tokens"))
-        .or_else(|| positive_integer(projected.get("max_tokens")))
-        .or_else(|| positive_integer(model.get("max_output_tokens")))
-        .or_else(|| positive_integer(model.get("output_limit")))
-        .unwrap_or(DEFAULT_SUMMARY_OUTPUT_TOKENS);
-    let output_limit = configured_output.min((safe_budget / 8).max(1));
+    let output_limit = [
+        projected.get("max_output_tokens"),
+        projected.get("max_tokens"),
+        projected.get("max_completion_tokens"),
+        model.get("max_output_tokens"),
+        model.get("output_limit"),
+    ]
+    .into_iter()
+    .filter_map(positive_integer)
+    .min()
+    .map(|n| n.min(available));
+    if cut == candidate.len() || cut == 0 {
+        keep_limit = if output_limit.is_some() {
+            units.len()
+        } else {
+            0
+        };
+    }
     let prefixes = cache.map(|(cache, scope)| {
         (
             cache,
-            cache::prefixes(scope, safe_budget, output_limit, &units),
+            cache::prefixes(scope, safe_budget, output_limit.unwrap_or_default(), &units),
         )
     });
     if let Some((cache, keys)) = &prefixes
@@ -146,41 +156,23 @@ where
     {
         stats.prefix_hit = true;
         let remaining = units.split_off(covered);
-        let resumed = final_body(&projected, Some(&summary), &remaining, &active, &suffix);
+        let resumed = final_body(&projected, &summary, &remaining, &active, &suffix);
         if fits_budget(&resumed) && fits_destination(&resumed) {
             return Ok(resumed);
         }
+        keep_limit = keep_limit.min(remaining.len());
         units = vec![vec![checkpoint(&summary)]];
         units.extend(remaining);
     }
-    let placeholder = "x".repeat(usize::try_from(output_limit.saturating_mul(2)).unwrap_or(2048));
-    let mut tail = IncrementalEstimate::new(
-        &input_view_value(&final_body(
-            &projected,
-            Some(&placeholder),
-            &[],
-            &active,
-            &suffix,
-        )),
-        1 + active.len() + suffix.len(),
-    );
+    let mut remaining = available.saturating_sub(output_limit.unwrap_or_default());
     let mut kept = 0;
-    for unit in units.iter().rev() {
-        let costs = unit
-            .iter()
-            .map(|item| json_cost(item, 2))
-            .collect::<Option<Vec<_>>>();
-        let fits = costs.as_ref().is_some_and(|costs| {
-            tail.tokens_with(costs)
-                .is_some_and(|estimate| estimate <= safe_budget)
-        });
-        match costs {
-            Some(costs) if fits => {
-                tail.extend(&costs);
-                kept += 1;
-            }
-            _ => break,
+    for unit in units.iter().rev().take(keep_limit.min(units.len() - 1)) {
+        let tokens = estimate_items(unit).ok_or("compaction_unit_too_large")?;
+        if tokens > remaining {
+            break;
         }
+        remaining -= tokens;
+        kept += 1;
     }
     let (mapped, retained) = units.split_at(units.len() - kept);
     let prefix = prefixes.as_ref().and_then(|(cache, keys)| {
@@ -189,30 +181,28 @@ where
             .checked_sub(1)
             .map(|last| (*cache, keys[last], covered))
     });
-    let summary = if mapped.is_empty() {
-        None
-    } else {
-        Some(map_reduce(
-            mapped,
-            body.get("model")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown"),
-            (safe_budget, output_limit),
-            prefix.map(|(cache, key, _)| (cache, key)),
-            stats,
-            |joined| {
-                let request = final_body(&projected, Some(joined), retained, &active, &suffix);
-                fits_budget(&request) && fits_destination(&request)
-            },
-            &mut summarize,
-        )?)
-    };
-    let text = summary.as_ref().map(|(text, _)| text.as_str());
-    let result = final_body(&projected, text, retained, &active, &suffix);
+    let (summary, batches) = map_reduce(
+        mapped,
+        body.get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+        SummaryBudget {
+            safe_budget,
+            output_limit,
+        },
+        prefix.map(|(cache, key, _)| (cache, key)),
+        stats,
+        |joined| {
+            let request = final_body(&projected, joined, retained, &active, &suffix);
+            fits_budget(&request) && fits_destination(&request)
+        },
+        &mut summarize,
+    )?;
+    let result = final_body(&projected, &summary, retained, &active, &suffix);
     if !fits_budget(&result) {
         return Err("compaction_result_over_budget");
     }
-    if let (Some((cache, key, covered)), Some((summary, batches))) = (prefix, summary) {
+    if let Some((cache, key, covered)) = prefix {
         cache.insert(key, Some(covered), &summary);
         cache.remove_batches(&batches);
     }
@@ -225,25 +215,18 @@ fn checkpoint(summary: &str) -> Value {
 
 fn final_body(
     root: &Map<String, Value>,
-    summary: Option<&str>,
+    summary: &str,
     tail: &[Vec<Value>],
     active: &[Value],
     suffix: &[Value],
 ) -> Value {
-    let mut input = Vec::new();
-    if let Some(summary) = summary {
-        input.push(checkpoint(summary));
-    }
+    let mut input = vec![checkpoint(summary)];
     input.extend(flatten(tail));
     input.extend_from_slice(active);
     input.extend_from_slice(suffix);
     let mut result = root.clone();
     result.insert("input".to_owned(), Value::Array(input));
     Value::Object(result)
-}
-
-fn input_view_value(body: &Value) -> Value {
-    payload_view(body, "responses").expect("Responses request object")
 }
 
 #[cfg(test)]

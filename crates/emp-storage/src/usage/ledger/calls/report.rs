@@ -1,5 +1,9 @@
 use super::*;
 
+const CALL_MODEL: &str = "CASE WHEN json_extract(facts,'$.session_kind')='review'
+    OR json_extract(facts,'$.upstream_model')='codex-auto-review'
+    THEN 'codex-auto-review' ELSE model_id END";
+
 pub struct CallFilter {
     pub start: f64,
     pub end: f64,
@@ -45,7 +49,7 @@ impl UsageLedger {
         for (column, value) in [
             ("provider_id", &filter.provider),
             ("account_id", &filter.account),
-            ("model_id", &filter.model),
+            (CALL_MODEL, &filter.model),
             ("session_id", &filter.session),
             ("state", &filter.state),
             ("request_id", &filter.request),

@@ -440,18 +440,14 @@ fn long_to_short_external_switch_compacts_before_the_destination_request() {
         )
         .unwrap()
     };
+    let mut history = ["x", "s", "t", "y", "z", "w"].map(|letter| {
+        json!({"type":"message","role":"user","content":[{"type":"input_text","text":letter.repeat(1200)}]})
+    }).to_vec();
+    history.push(json!({"type":"message","role":"user","content":[{"type":"input_text","text":"active request"}]}));
     let body = serde_json::to_vec(&json!({
-            "model":"short/model","stream":false,"max_output_tokens":64,
-            "input":[
-                {"type":"message","role":"user","content":[{"type":"input_text","text":"x".repeat(500)}]},
-                {"type":"message","role":"user","content":[{"type":"input_text","text":"s".repeat(500)}]},
-                {"type":"message","role":"user","content":[{"type":"input_text","text":"t".repeat(500)}]},
-                {"type":"message","role":"user","content":[{"type":"input_text","text":"y".repeat(500)}]},
-                {"type":"message","role":"user","content":[{"type":"input_text","text":"z".repeat(500)}]},
-                {"type":"message","role":"user","content":[{"type":"input_text","text":"w".repeat(500)}]},
-                {"type":"message","role":"user","content":[{"type":"input_text","text":"active request"}]}
-            ]
-        })).unwrap();
+        "model":"short/model","stream":false,"max_output_tokens":64,"input":history
+    }))
+    .unwrap();
     let send = |server: &ServerHandle, id: &str| {
         post(
             server,
@@ -477,7 +473,7 @@ fn long_to_short_external_switch_compacts_before_the_destination_request() {
     let final_request = requests.last().unwrap().to_string();
     assert!(final_request.contains("checkpoint"));
     assert!(final_request.contains("active request"));
-    assert!(!final_request.contains(&"x".repeat(500)));
+    assert!(!final_request.contains(history[0]["content"][0]["text"].as_str().unwrap()));
     for summary in &requests[..requests.len() - 1] {
         assert_eq!(summary["stream"], false);
         assert!(!summary.to_string().contains("active request"));

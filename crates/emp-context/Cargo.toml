@@ -16,3 +16,4 @@ base64 = "0.22"
 serde_json = { workspace = true }
 serde.workspace = true
 sha2 = "0.10.9"
+imagesize = { version = "0.14", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

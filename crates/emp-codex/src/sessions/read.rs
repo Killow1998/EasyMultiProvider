@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 mod records;
 pub mod tool_timing;
+pub mod window;
 
 pub(crate) const MAX_LINEAGE_SEGMENTS: usize = 32;
 pub(crate) const MAX_ROLLOUT_LINE_BYTES: usize = 64 * 1024 * 1024;

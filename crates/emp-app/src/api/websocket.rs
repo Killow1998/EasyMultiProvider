@@ -42,6 +42,27 @@ pub(crate) struct ObservedWebSocket<'a> {
     codex: bool,
 }
 impl ObservedWebSocket<'_> {
+    async fn finish_preparation(
+        &mut self,
+        state: &ServerState,
+        result: Result<Value, PrepareFailure<'_>>,
+    ) -> Result<Value, TurnResult> {
+        match result {
+            Ok(body) => {
+                self.observation.phase(Phase::Execute);
+                Ok(body)
+            }
+            Err(error) => {
+                let event = prepare_websocket_error(state, error, self.observation)
+                    .ok_or(TurnResult::Closed)?;
+                self.send_json(&event)
+                    .await
+                    .map_err(|_| TurnResult::Closed)?;
+                Err(TurnResult::Finished)
+            }
+        }
+    }
+
     async fn warmup(&mut self) -> Result<(), emp_transport::WebSocketError> {
         let id = "";
         let usage = serde_json::json!({"input_tokens":0,"input_tokens_details":Value::Null,"output_tokens":0,"output_tokens_details":Value::Null,"total_tokens":0});
@@ -585,26 +606,24 @@ async fn responses_turns(
                 .await;
             continue;
         }
-        let preparation = context.prepare_websocket(request_body, websocket.observation, monitor);
+        let upstream_websocket = (stateful && !native)
+            .then(|| crate::services::native::plaintext_collaboration(&config));
+        let preparation = context.prepare_websocket(
+            request_body,
+            websocket.observation,
+            monitor,
+            upstream_websocket,
+        );
         let portable_codex = !native && websocket.codex;
         let prepared = websocket
             .inner
             .with_keepalive(portable_codex && !incremental, preparation)
             .await;
-        let request_body = match prepared {
+        let request_body = match websocket.finish_preparation(state, prepared).await {
             Ok(body) => body,
-            Err(error) => {
-                let Some(event) = prepare_websocket_error(state, error, websocket.observation)
-                else {
-                    return;
-                };
-                if websocket.send_json(&event).await.is_err() {
-                    return;
-                }
-                continue;
-            }
+            Err(TurnResult::Closed) => return,
+            Err(TurnResult::Finished) => continue,
         };
-        websocket.observation.phase(Phase::Execute);
         let mut turn = Turn {
             config,
             route,
@@ -625,6 +644,25 @@ async fn responses_turns(
             match result {
                 NativeTurnResult::Finished => continue,
                 NativeTurnResult::Closed => return,
+                NativeTurnResult::HttpFallback if !native => {
+                    let context = ContextPreparation::begin(
+                        state,
+                        &turn.route,
+                        &turn.headers,
+                        websocket.observation,
+                    );
+                    websocket.observation.phase(Phase::PrepareDestination);
+                    let preparation = context.stream_destination(turn.body, monitor);
+                    let prepared = websocket
+                        .inner
+                        .with_keepalive(portable_codex, preparation)
+                        .await;
+                    turn.body = match websocket.finish_preparation(state, prepared).await {
+                        Ok(body) => body,
+                        Err(TurnResult::Closed) => return,
+                        Err(TurnResult::Finished) => continue,
+                    };
+                }
                 NativeTurnResult::HttpFallback => {}
             }
         }
@@ -725,6 +763,9 @@ fn prepare_websocket_error(
                 code,
                 message,
             } => emp_websocket_error(status, code, message),
+            DestinationPrepareError::WebSocket(error) => {
+                serde_json::json!({"type":"error","status":error.status,"error":error.body["error"]})
+            }
             DestinationPrepareError::Router(error) => websocket_router_error(&error),
             DestinationPrepareError::ClaudeCli(error) => {
                 crate::api::claude_response::websocket_value_for_route(&error, route)

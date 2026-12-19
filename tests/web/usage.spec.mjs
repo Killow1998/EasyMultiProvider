@@ -172,3 +172,30 @@ test('U04 在编辑中关闭通知信箱保留草稿', async ({ page, emp, upstr
   await expect(inbox).toBeHidden();
   await expect(password).toHaveValue('unfinished-notification-draft');
 });
+
+test('Auto Review stays distinct from a conversation on the same CPA route', async ({ page, empFactory, upstream }) => {
+  const provider = {id:'pool', name:'Fixture CPA', base_url:upstream.url+'/v1',
+    protocol:'responses', cpa:'codex', auth_mode:'api_key', api_key:'fixture-upstream-key'};
+  const model = {id:'pool/chat', provider:'pool', upstream_id:'chat', enabled:true};
+  const emp = await empFactory({config:{providers:[provider],models:[model]}});
+  await emp.login(page);
+  const request = {model:model.id, input:'fixture', stream:false};
+  await emp.json('/v1/responses', request);
+  await emp.json('/v1/responses', {...request,client_metadata:{'x-openai-subagent':'guardian','x-codex-parent-thread-id':'fixture'}});
+  for (const id of [model.id,'codex-auto-review']) {
+    const query = new URLSearchParams({series:'true',start:'0',end:'4102444800',model:id});
+    await expect.poll(async () => (await emp.json('/api/usage?' + query)).totals.requests).toBe(1);
+  }
+  await page.getByRole('button', {name:'Statistics',exact:true}).click();
+  await page.locator('[data-stats-view="calls"]').click();
+  const rows = page.locator('#presentation_stats_calls .call-model');
+  await expect(rows).toHaveCount(2);
+  const filter = page.locator('[data-stats-filter="model"]');
+  await filter.selectOption('codex-auto-review');
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText('Auto Review');
+  await expect(rows.locator('small')).toContainText('Fixture CPA');
+  await filter.selectOption(model.id);
+  await expect(rows).toHaveCount(1);
+  await expect(rows).not.toContainText('Auto Review');
+});

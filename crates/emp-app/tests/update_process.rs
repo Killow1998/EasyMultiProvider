@@ -932,6 +932,7 @@ fn start_authenticated_emp_with_api(
         .save_litellm_snapshot(
             &serde_json::json!({"update-fixture":{"input_cost_per_token":0,"output_cost_per_token":0}}),
             now,
+            None,
         )
         .unwrap();
     let original_account_auth = std::fs::read(&account_auth).unwrap();

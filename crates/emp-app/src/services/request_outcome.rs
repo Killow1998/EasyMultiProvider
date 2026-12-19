@@ -41,6 +41,7 @@ impl RequestActivity<'_> {
 }
 
 struct PendingRequest {
+    window: Option<super::history::Prefix>,
     identity: Option<ActivityIdentity>,
     started: Instant,
     first_token: Option<Instant>,
@@ -161,13 +162,17 @@ impl<'a> RequestGuard<'a> {
         } else {
             operation
         };
-        if operation == "responses" && !super::auto_review::is_guardian_request(incoming) {
-            state
-                .backend
-                .transport
-                .image_routes
-                .remember(route, body, incoming);
-        }
+        let window =
+            if operation == "responses" && !super::auto_review::is_guardian_request(incoming) {
+                state
+                    .backend
+                    .transport
+                    .image_routes
+                    .remember(route, body, incoming);
+                state.backend.usage_windows.begin(route, body, incoming)
+            } else {
+                None
+            };
         let category = match route
             .provider
             .value()
@@ -268,6 +273,7 @@ impl<'a> RequestGuard<'a> {
             "provider_id":record["provider_id"], "model_id":record["model_id"], "route":operation,
         }));
         let pending = PendingRequest {
+            window,
             aggregate_owner: route
                 .model
                 .value()
@@ -328,10 +334,18 @@ impl<'a> RequestGuard<'a> {
         self.observe_event(event, Some("upstream"));
     }
     fn observe_event(&mut self, event: &Value, origin: Option<&str>) {
-        if let Some(pending) = &mut self.pending
-            && pending.observe_event(self.route_activity.as_ref(), event, origin)
-        {
-            self.finish();
+        if let Some(pending) = &mut self.pending {
+            if let Some(prefix) = &mut pending.window
+                && pending
+                    .models
+                    .model()
+                    .is_none_or(|model| pending.event["upstream_model"] == model)
+            {
+                self.state.backend.usage_windows.observe(prefix, event);
+            }
+            if pending.observe_event(self.route_activity.as_ref(), event, origin) {
+                self.finish();
+            }
         }
     }
 

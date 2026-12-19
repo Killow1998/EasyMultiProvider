@@ -203,7 +203,7 @@ fn assert_missing_summary_output(stream: bool) {
         root.join("auth.json"),
     )
     .unwrap();
-    let mut input = vec![json!({"role":"user", "content":"x".repeat(500)}); 4];
+    let mut input = vec![json!({"role":"user", "content":"x".repeat(1000)}); 4];
     input.push(json!({"role":"user", "content":"private-active-request"}));
     let mut body = json!({"model":"short/model", "max_output_tokens":64, "input":input});
     if stream {

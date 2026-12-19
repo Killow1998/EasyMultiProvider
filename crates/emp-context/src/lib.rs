@@ -71,4 +71,4 @@ mod tool_pairs;
 mod wire;
 
 pub use anchor::request_history_anchor;
-pub use preparation::prepare_window;
+pub use preparation::{prepare_window, take_effort_updates};

@@ -13,7 +13,6 @@ const BASELINE: &[(&str, usize)] = &[
     ("emp-app", 65),
     ("emp-codex", 13),
     ("emp-config", 3),
-    ("emp-context", 1),
     ("emp-protocol", 2),
     ("emp-router", 1),
     ("emp-storage", 3),

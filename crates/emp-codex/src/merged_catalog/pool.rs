@@ -154,7 +154,14 @@ pub(super) fn apply(entry: &mut Value, model: &Value, reference: &Value) {
     if has_default {
         entry["default_reasoning_level"] = reference["default_reasoning_level"].clone();
     }
-    if let Some(value) = reference.get("supports_reasoning_effort_updates") {
-        entry["supports_reasoning_effort_updates"] = value.clone();
+    for key in [
+        "supports_reasoning_effort_updates",
+        "defer_skill_tools",
+        "short_skill_tool_descriptions",
+        "defer_environment_context",
+    ] {
+        if let Some(value) = reference.get(key) {
+            entry[key] = value.clone();
+        }
     }
 }

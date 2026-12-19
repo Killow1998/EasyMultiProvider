@@ -87,7 +87,14 @@ Use an existing Codex installation. EMP does not bundle Codex.
 | Linux x64 | [x64 archive](https://github.com/Killow1998/EasyMultiProvider/releases/latest/download/EMP-linux-x86_64.tar.gz) | Run the user installer below. |
 | Linux ARM64 | [ARM64 archive](https://github.com/Killow1998/EasyMultiProvider/releases/latest/download/EMP-linux-arm64.tar.gz) | Replace the filename with `EMP-linux-arm64.tar.gz`. |
 
-macOS builds are unsigned and not notarized. Linux targets Ubuntu 22.04 or
+**First launch on macOS:** EMP does not yet have a Developer ID signature or
+Apple notarization. If macOS only says it cannot verify the developer, confirm
+that the DMG came from this project's Releases and matches its published SHA-256.
+Then follow [Apple's instructions](https://support.apple.com/en-us/102445) for
+System Settings → Privacy & Security → Open Anyway. If macOS says the app is
+**damaged**, do not force it open. Use a corrected build instead.
+
+Linux targets Ubuntu 22.04 or
 compatible distributions with glibc 2.35 or newer. From your download directory:
 
 ```bash

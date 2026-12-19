@@ -174,7 +174,7 @@ fn build(root: &Path, skip_service_smoke: bool) -> Result<Vec<PathBuf>> {
     let raw = artifacts.join(format!("{base}{}", target.executable_suffix()));
     copy(&executable, &raw)?;
     make_executable(&raw)?;
-    let mut outputs = vec![raw];
+    let mut outputs = vec![raw.clone()];
     if target.os == Os::Windows {
         let archive = artifacts.join(format!("{base}.zip"));
         write_zip(&build_root, &archive, &executable, target)?;
@@ -199,7 +199,7 @@ fn build(root: &Path, skip_service_smoke: bool) -> Result<Vec<PathBuf>> {
             root,
             &build_root,
             &dmg,
-            &executable,
+            &raw,
             &icons.join("easy-multi-provider.icns"),
         )?;
         outputs.push(dmg);
@@ -1326,7 +1326,25 @@ fn write_macos_app(destination: &Path, executable: &Path, icon: &Path) -> Result
     )
     .map_err(|error| error.to_string())?;
     make_executable(&legacy)?;
-    fs::write(contents.join("Info.plist"), info_plist(VERSION)).map_err(|error| error.to_string())
+    fs::write(contents.join("Info.plist"), info_plist(VERSION))
+        .map_err(|error| error.to_string())?;
+    if crate::sha256_file(&main)? != crate::sha256_file(executable)? {
+        return Err("macOS bundle entry must match the standalone EMP before signing".into());
+    }
+    run_command(
+        Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--timestamp=none"])
+            .arg(destination),
+    )?;
+    verify_macos_app(destination)
+}
+
+pub(crate) fn verify_macos_app(app: &Path) -> Result {
+    run_command(
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict", "--all-architectures"])
+            .arg(app),
+    )
 }
 
 const HDIUTIL_CREATE_MAX_ATTEMPTS: usize = 3;

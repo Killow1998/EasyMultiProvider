@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.16.8 (2026-12-19)
+
+### 中文
+
+- **修复 macOS 安装包的签名错误。** 旧版从 DMG 拖入“应用程序”后可能被提示“EMP.app 已损坏”。现在完整组装应用后再签名并校验。尚未通过 Apple 公证，首次打开仍可能提示无法验证开发者。
+- **长会话切换服务时减少不必要的等待。** 同一会话切到兼容的 Responses 服务时，若模型、工具、指令和历史前缀都匹配，EMP 沿用上一轮实际用量，只估算新增内容。重启后也会核对 Codex 保存的单次用量和当前历史，匹配不上时按可见内容估算。确需压缩时优先沿用 Codex 的检查点，不再给摘要设置固定比例的输出上限。
+- **Vertex AI 支持 Gemini Helium 的五档思考强度。** 使用 API Key 和项目 ID 时，点击「更新模型列表」会同时检查 LiteLLM 的最新目录，无需等待每日刷新。离线时仍可用上次保存的目录。
+- **调用列表可以单独查看自动审查。** 在「统计 → 调用」按「自动审查」筛选，能看到由哪个对话模型和服务发起，详情保留实际请求和上游回报的模型。
+- **适配 Codex CLI 0.179。** 维护范围调整为 0.175–0.179。OpenAI CPA 精确匹配订阅目录中的模型时，沿用该模型的工具延迟加载和后台压缩设置。
+
+### English
+
+- **Fixed a macOS packaging error that could make EMP appear damaged after installation.** EMP now signs and verifies the complete app bundle before creating the DMG. The app is not notarized, so macOS may still warn that it cannot verify the developer on first launch.
+- **Fewer unnecessary summaries when switching services.** For compatible Responses routes, EMP reuses the last reported token count when the thread, model, tools, instructions and history prefix match. After a restart, EMP checks Codex’s own per-response usage against the current history before falling back to a visible-window estimate. Compaction respects Codex checkpoint boundaries and no longer caps summary output at a fixed fraction of the window.
+- **Use all five Gemini Helium thinking levels on Vertex AI.** With an API key and project ID, updating the model list also checks LiteLLM for changes without waiting for the daily refresh. The last saved catalog remains available offline.
+- **Find Auto Review calls separately.** Filter by Auto Review in Statistics → Calls to see the originating conversation model and service. Details retain the model sent upstream and the one reported back.
+- **Codex CLI 0.179 compatibility.** The maintenance window is now 0.175–0.179. Exact OpenAI CPA model matches inherit tool deferral and background compaction settings from the Codex catalog.
+
 ## 0.16.7 (2026-12-16)
 
 ### 中文

@@ -312,6 +312,13 @@ pub fn normalize_context_calibrations(raw: Option<&Value>) -> ConfigResult<Value
         clean.insert("upstream_model".to_owned(), Value::String(upstream));
         clean.insert("protocol".to_owned(), Value::String(protocol));
         clean.insert("deployment_identity".to_owned(), Value::String(deployment));
+        if let Some(encoding) = item.get("token_encoding") {
+            let name = safe_capability_identity(
+                Some(encoding),
+                "model.context_calibrations.token_encoding",
+            )?;
+            clean.insert("token_encoding".to_owned(), Value::String(name));
+        }
         for (name, value) in [
             (
                 "largest_success_estimate",

@@ -80,7 +80,9 @@ EMP 在本机运行，配合 **Codex CLI、桌面 App 或 IDE 扩展** 使用。
 | Linux x64 | [x64 压缩包](https://github.com/Killow1998/EasyMultiProvider/releases/latest/download/EMP-linux-x86_64.tar.gz) | 按下方命令安装 |
 | Linux ARM64 | [ARM64 压缩包](https://github.com/Killow1998/EasyMultiProvider/releases/latest/download/EMP-linux-arm64.tar.gz) | 将下方文件名改为 `EMP-linux-arm64.tar.gz` |
 
-macOS 版本尚未签名和公证。Linux 面向 Ubuntu 22.04 或使用 glibc 2.35 及以上的兼容发行版。
+**macOS 首次打开：** EMP 尚无 Apple Developer ID 签名和公证。若系统仅提示无法验证开发者，请先确认下载自本项目的 Releases 且 DMG 的 SHA-256 与发布值一致，再按 [Apple 的说明](https://support.apple.com/zh-cn/102445)查看“系统设置 → 隐私与安全性 → 仍要打开”。若提示“已损坏”，请勿强行打开，改用修正后的安装包。
+
+Linux 面向 Ubuntu 22.04 或使用 glibc 2.35 及以上的兼容发行版。
 在下载目录中运行：
 
 ```bash

@@ -2567,6 +2567,23 @@
     },
     {
       "provider_key": "google_gemini",
+      "model_id": "gemini-helium",
+      "display_name": "Gemini Helium",
+      "reviewed_at": "2026-12-18",
+      "context_window": 1048576,
+      "max_input_tokens": 1048576,
+      "max_output_tokens": 65536,
+      "input_modalities": ["text", "image", "audio", "video", "file"],
+      "output_modalities": ["text"],
+      "supports_reasoning": true,
+      "reasoning_levels": ["minimal", "low", "medium", "high", "xhigh"],
+      "reasoning_control": "thinkingLevel: MINIMAL, LOW, MEDIUM, HIGH (default), XHIGH",
+      "aliases": ["google/gemini-helium"],
+      "notes": "Vertex Gemini platform regions: global and us (not eu). Input, thinking, and output share the context window. The output limit is for one standard request; long decodes require continuation support.",
+      "sources_by_field": {"all": ["https://docs.cloud.google.com/gemini/platform/models/guides/gemini-helium", "https://docs.cloud.google.com/gemini/platform/models/gemini/helium"]}
+    },
+    {
+      "provider_key": "google_gemini",
       "model_id": "gemini-4-neon",
       "display_name": "Gemini 4 Neon",
       "reviewed_at": "2026-11-22",
