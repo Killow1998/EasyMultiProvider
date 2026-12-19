@@ -16,7 +16,7 @@ built on its native operating system.
 Linux binaries target Ubuntu 22.04 or a compatible distribution with glibc 2.35
 or newer. For HTTPS requests and self-update, minimal Ubuntu containers need
 the `ca-certificates` package. macOS artifacts are architecture-specific,
-unsigned development builds; they are not universal binaries.
+not universal binaries.
 
 ## Local build
 
@@ -85,9 +85,13 @@ verified binary migrate an older configuration with
 The Rust Web UI embeds the existing HTML at compile time. Linux tarballs retain
 the updater-compatible `EMP/EMP` path and also include `EMP/install-user.sh`,
 the SVG icon, and documentation. The Windows archive keeps the `EMP/` root;
-macOS disk images contain `EMP.app` and an `Applications` link. macOS packaging
-uses the native `hdiutil` tool. No archive layout or release asset names are
-changed by the language rewrite.
+macOS disk images contain `EMP.app` and an `Applications` link. Packaging checks
+the bundle executable against the standalone binary **before** signing, since
+signing changes the Mach-O file. Once the plist and resources are in place,
+`codesign` ad hoc signs and verifies the entire app before `hdiutil` creates
+the DMG. Package smoke verifies the extracted app and the installed app after
+update or rollback. A rollback to a historical release checks its original
+files without requiring a signature it never had.
 
 The isolated package smoke does not enable Codex integration or use provider or
 subscription credentials. The package workflow
@@ -166,8 +170,8 @@ checksums without changing the latest EMP Core release. Server packages do not
 participate in desktop module installation or updates. The API2 assets in the Core
 release remain frozen for older installations. The workflow
 rejects missing or unexpected artifacts, bad checksums, and an existing tag
-that targets another commit. macOS downloads remain unsigned until Developer
-ID signing and notarization are configured.
+that targets another commit. The ad hoc signature checks bundle integrity;
+it does not identify a developer or provide Apple notarization.
 
 Current Core hosts API3 only. Legacy updaters may still fetch the frozen
 API2 binaries from the Core release. Build those binaries from the exact Git
