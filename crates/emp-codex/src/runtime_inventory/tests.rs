@@ -39,12 +39,9 @@ fn prepared_executable_reprobes_when_a_cached_runtime_is_replaced_or_removed() {
         Some("0.148.0")
     );
 
-    for (version, outside_window) in [
-        ("0.173.0", true),
-        ("0.174.0", false),
-        ("0.177.3", false),
-        ("0.178.0", false),
-    ] {
+    let first = super::FIRST_MAINTAINED_SERIES;
+    for (minor, outside_window) in [(first - 1, true), (first, false), (first + 4, false)] {
+        let version = format!("0.{minor}.1");
         script(
             root.path(),
             "replacement",

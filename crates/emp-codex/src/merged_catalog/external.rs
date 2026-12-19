@@ -64,7 +64,10 @@ pub(super) fn entry(
             Value::Object(
                 messages
                     .iter()
-                    .filter(|(key, _)| allowed.contains(&key.as_str()))
+                    .filter(|(key, _)| {
+                        allowed.contains(&key.as_str())
+                            || (reference.is_some() && *key == "async_compaction")
+                    })
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect(),
             ),

@@ -314,6 +314,7 @@ fn claude_default_stays_within_restricted_efforts_and_does_not_change_http_model
 #[test]
 fn external_catalog_keeps_coding_template_without_native_entitlements() {
     let config = json!({
+        "accounts":[{"id":"other","prefix":"other","auth_file":"fixture"}],
         "providers":[{"id":"demo","protocol":"chat_completions"}],
         "models":[{"id":"demo/model","provider":"demo","upstream_id":"model","context_window":256000,"reasoning_levels":[]}]
     });
@@ -322,11 +323,29 @@ fn external_catalog_keeps_coding_template_without_native_entitlements() {
             "history":{"read_item":{"description":"catalog history","parameters":"{}"}},
             "notes":{"read_file":{"description":"","parameters":"{}"}},
             "context_management":{"new_context":{"description":"catalog context"}}
-        },"unknown_future":"private"},
+        },"unknown_future":"private","async_compaction":{"before_suffix":"start","after_suffix":"end"}},
+        "defer_skill_tools":true,"short_skill_tool_descriptions":false,"defer_environment_context":true,
         "available_access_programs":["native entitlement"],"supports_reasoning_summary_parameter":true,
         "multi_agent_version":"orchestrator", "truncation_policy":{"mode":"tokens","limit":12000}
     }]});
-    let catalog = build_catalog(&config, &native, &BTreeMap::new(), &BTreeMap::new());
+    let accounts = BTreeMap::from([("other".into(), native.clone())]);
+    let catalog = build_catalog(&config, &native, &accounts, &BTreeMap::new());
+    for id in ["native", "other/native"] {
+        let entry = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["slug"] == id)
+            .unwrap();
+        for key in [
+            "model_messages",
+            "defer_skill_tools",
+            "short_skill_tool_descriptions",
+            "defer_environment_context",
+        ] {
+            assert_eq!(entry[key], native["models"][0][key], "{id}: {key}");
+        }
+    }
     let external = catalog["models"]
         .as_array()
         .expect("models")
@@ -687,6 +706,8 @@ fn retained_and_reference_models_keep_history_metadata_without_picker_recommenda
 #[test]
 fn codex_pool_uses_the_exact_picker_profile_without_adding_subscription_routes() {
     let reference = json!({"slug":"test-pool", "visibility":"list", "context_window":272000,
+        "defer_skill_tools":true,"short_skill_tool_descriptions":false,"defer_environment_context":true,
+        "model_messages":{"async_compaction":{"before_suffix":"before","after_suffix":"after"}},
         "max_context_window":872000,"effective_context_window_percent":95,
         "supported_reasoning_levels":[{"effort":"high"},{"effort":"max"},{"effort":"ultra"}],
         "default_reasoning_level":"high","multi_agent_reasoning_effort":"max","multi_agent_version":"v2",
@@ -725,6 +746,19 @@ fn codex_pool_uses_the_exact_picker_profile_without_adding_subscription_routes()
         .iter()
         .find(|entry| entry["slug"] == "pool/alias")
         .unwrap();
+    for key in [
+        "defer_skill_tools",
+        "short_skill_tool_descriptions",
+        "defer_environment_context",
+    ] {
+        assert_eq!(pool[key], reference[key]);
+        assert!(alias.get(key).is_none());
+    }
+    assert_eq!(
+        pool["model_messages"]["async_compaction"],
+        reference["model_messages"]["async_compaction"]
+    );
+    assert!(alias["model_messages"]["async_compaction"].is_null());
     assert_eq!(alias["service_tiers"], json!([]));
     assert!(alias.get("context_window").is_none());
 
