@@ -51,6 +51,7 @@ pub(crate) struct UsageState {
     events: Arc<ManagementEvents>,
     scan_wake: Condvar,
     price_wake: Condvar,
+    price_refresh_lock: Mutex<()>,
 }
 #[derive(Default)]
 struct ScanProgress {
@@ -73,6 +74,7 @@ impl UsageState {
             events,
             scan_wake: Condvar::new(),
             price_wake: Condvar::new(),
+            price_refresh_lock: Mutex::new(()),
         }
     }
     pub(crate) fn delivery_recorder(&self, diagnostics: &Arc<Diagnostics>) -> DeliveryRecorder {
@@ -255,10 +257,9 @@ pub(crate) fn workers(
                 usage.wait_for_prices(&price_state, delay);
                 continue;
             }
-            if refresh_prices(&price_state) {
-                usage.ledger.price_pending(&price_state.lifecycle.shutdown);
-            } else if !price_state.lifecycle.shutdown.load(Ordering::Acquire) {
-                usage.ledger.prices.refresh_failed();
+            if !refresh_prices(&price_state, false)
+                && !price_state.lifecycle.shutdown.load(Ordering::Acquire)
+            {
                 usage.wait_for_prices(&price_state, 3600.0);
             }
         }
@@ -281,20 +282,41 @@ pub(crate) fn workers(
     started.push(prices);
     Ok(())
 }
-fn refresh_prices(state: &ServerState) -> bool {
+pub(super) fn refresh_prices(state: &ServerState, explicitly_requested: bool) -> bool {
+    let usage = &state.backend.usage;
+    let guard = usage.price_refresh_lock.lock().expect("price refresh");
+    if !explicitly_requested && usage.ledger.prices.snapshot(system_now())["stale"] == false {
+        return true;
+    }
     let started = std::time::Instant::now();
     let journal = &state.backend.diagnostics.journal;
     journal.event("info", "price_refresh_started", &json!({}));
     let result = fetch_prices(state);
+    if result.is_err() && !state.lifecycle.shutdown.load(Ordering::Acquire) {
+        usage.ledger.prices.refresh_failed();
+    }
     journal.event(if result.is_ok() {"info"} else {"warning"}, "price_refresh_finished", &json!({
         "success":result.is_ok(), "model_count":result.as_ref().ok(),
-        "error_class":result.err().unwrap_or("none"), "duration_ms":started.elapsed().as_millis() as u64,
+        "error_class":result.as_ref().err().copied().unwrap_or("none"), "duration_ms":started.elapsed().as_millis() as u64,
     }));
+    drop(guard);
+    if matches!(result, Ok(Some(_))) {
+        usage.ledger.price_pending(&state.lifecycle.shutdown);
+    }
     result.is_ok()
 }
-fn fetch_prices(state: &ServerState) -> Result<usize, &'static str> {
+fn fetch_prices(state: &ServerState) -> Result<Option<usize>, &'static str> {
+    let prices = &state.backend.usage.ledger.prices;
+    let etag = prices.etag();
     let fetched = state.backend.transport.runtime.block_on(async {
         let operation = async {
+            let mut headers = BTreeMap::from([
+                ("User-Agent".into(), "EMP-price-catalog".into()),
+                ("Accept".into(), "application/json".into()),
+            ]);
+            if let Some(etag) = &etag {
+                headers.insert("If-None-Match".into(), etag.clone());
+            }
             let response = state
                 .backend
                 .transport
@@ -302,30 +324,31 @@ fn fetch_prices(state: &ServerState) -> Result<usize, &'static str> {
                 .open(
                     emp_transport::HttpMethod::Get,
                     PRICE_URL,
-                    BTreeMap::from([
-                        ("User-Agent".into(), "EMP-price-catalog".into()),
-                        ("Accept".into(), "application/json".into()),
-                    ]),
+                    headers,
                     None,
                     false,
                 )
                 .await
                 .map_err(|_| "transport_error")?;
+            if response.status() == 304 && etag.is_some() {
+                return Ok(None);
+            }
             if !(200..300).contains(&response.status()) {
                 return Err("upstream_rejected");
             }
+            let etag = response.header("etag").map(str::to_owned);
             let raw = response.read_limited(16 * 1024 * 1024).await.map_err(|_| "read_failed")?;
-            serde_json::from_slice::<Value>(&raw).map_err(|_| "invalid_json")
+            let payload = serde_json::from_slice::<Value>(&raw).map_err(|_| "invalid_json")?;
+            Ok(Some((payload, etag)))
         };
         tokio::select! {
             result=tokio::time::timeout(Duration::from_secs(20),operation)=>result.map_err(|_| "timeout")?,
             _=state.wait_for_shutdown()=>Err("cancelled"),
         }
     });
-    state
-        .backend
-        .usage
-        .ledger
-        .prices
-        .save_litellm_snapshot(&fetched?, system_now())
+    let now = system_now();
+    match fetched? {
+        Some((payload, etag)) => prices.save_litellm_snapshot(&payload, now, etag).map(Some),
+        None => prices.revalidate_snapshot(now).map(|()| None),
+    }
 }

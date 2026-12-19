@@ -21,6 +21,7 @@ struct PriceData {
     aliases: Map<String, Value>,
     fetched: f64,
     rate_format: u64,
+    etag: Option<String>,
     revision: String,
     error: Option<&'static str>,
 }
@@ -47,6 +48,7 @@ impl PriceCatalog {
                 aliases: Map::new(),
                 fetched: 0.0,
                 rate_format: 0,
+                etag: None,
                 revision: String::new(),
                 error: None,
             }),
@@ -71,7 +73,8 @@ impl PriceCatalog {
                     )])
                 });
             let format = value["rate_format"].as_u64().unwrap_or_default();
-            catalog.replace_snapshot(prices, models, fetched, format);
+            let etag = value["etag"].as_str().map(str::to_owned);
+            catalog.replace_snapshot(prices, models, fetched, format, etag);
         }
         catalog
     }
@@ -79,7 +82,7 @@ impl PriceCatalog {
         &self.path
     }
     pub fn replace(&self, prices: Value, fetched: f64) {
-        self.replace_snapshot(prices, catalog::Catalog::new(), fetched, RATE_FORMAT);
+        self.replace_snapshot(prices, catalog::Catalog::new(), fetched, RATE_FORMAT, None);
     }
     fn replace_snapshot(
         &self,
@@ -87,12 +90,14 @@ impl PriceCatalog {
         models: catalog::Catalog,
         fetched: f64,
         rate_format: u64,
+        etag: Option<String>,
     ) {
         let mut data = self.data.lock().expect("price catalog");
         data.prices = prices;
         data.models = models;
         data.fetched = fetched;
         data.rate_format = rate_format;
+        data.etag = etag;
         data.error = None;
         data.revise();
     }
@@ -100,21 +105,47 @@ impl PriceCatalog {
         &self,
         payload: &Value,
         fetched: f64,
+        etag: Option<String>,
     ) -> Result<usize, &'static str> {
         let entries = payload.as_object().ok_or("invalid_prices")?;
         let prices = rates::normalize_rates(entries).map_err(|_| "invalid_prices")?;
         let count = prices.len();
         let models = catalog::from_litellm(entries);
+        let prices = Value::Object(prices);
+        self.write_snapshot(&prices, &models, fetched, etag.as_deref())?;
+        self.replace_snapshot(prices, models, fetched, RATE_FORMAT, etag);
+        Ok(count)
+    }
+    pub fn etag(&self) -> Option<String> {
+        let data = self.data.lock().expect("price catalog");
+        if data.rate_format == RATE_FORMAT {
+            data.etag.clone()
+        } else {
+            None
+        }
+    }
+    pub fn revalidate_snapshot(&self, fetched: f64) -> Result<(), &'static str> {
+        let mut data = self.data.lock().expect("price catalog");
+        self.write_snapshot(&data.prices, &data.models, fetched, data.etag.as_deref())?;
+        data.fetched = fetched;
+        data.error = None;
+        Ok(())
+    }
+    fn write_snapshot(
+        &self,
+        prices: &Value,
+        models: &catalog::Catalog,
+        fetched: f64,
+        etag: Option<&str>,
+    ) -> Result<(), &'static str> {
         emp_files::atomic_write_private_state(
             self.path(),
             &serde_json::to_vec(&json!({
-                "prices":prices,"fetched_at":fetched,"model_catalog":models,"rate_format":RATE_FORMAT,
+                "prices":prices,"fetched_at":fetched,"model_catalog":models,"rate_format":RATE_FORMAT,"etag":etag,
             }))
             .expect("price JSON"),
         )
-        .map_err(|_| "storage_error")?;
-        self.replace_snapshot(Value::Object(prices), models, fetched, RATE_FORMAT);
-        Ok(count)
+        .map_err(|_| "storage_error")
     }
     pub fn vertex_models(&self) -> Vec<ModelMetadata> {
         let data = self.data.lock().expect("price catalog");
@@ -268,7 +299,9 @@ mod lookup_tests {
         let mut refreshed = prices;
         refreshed["gpt-6.2-sol"]["input_cost_per_token_ultrafast"] = json!(0.000006);
         refreshed["gpt-6.2-sol"]["output_cost_per_token_ultrafast"] = json!(0.00003);
-        catalog.save_litellm_snapshot(&refreshed, 2.0).unwrap();
+        catalog
+            .save_litellm_snapshot(&refreshed, 2.0, None)
+            .unwrap();
         let reloaded = PriceCatalog::new(path, 3.0);
         event["service_tier"] = json!("ultrafast");
         let quote = reloaded.quote(&event).unwrap();

@@ -72,6 +72,7 @@ impl VertexFixture {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let worker = thread::spawn(move || {
+            let mut price_requests = 0;
             while !stopped.load(Ordering::Acquire) {
                 let stream = match accept_blocking(&listener) {
                     Ok((stream, _)) => stream,
@@ -116,7 +117,27 @@ impl VertexFixture {
                     serde_json::from_slice(&bytes).unwrap()
                 };
                 let mut status = "200 OK";
-                let result = if first.contains(":countTokens") {
+                let mut etag = "";
+                let result = if first.starts_with("GET /BerriAI/litellm/") {
+                    price_requests += 1;
+                    match price_requests {
+                        1 => {
+                            etag = "ETag: \"fixture-prices\"\r\n";
+                            json!({"vertex_ai/gemini-updated-fixture":{
+                                "litellm_provider":"vertex_ai","mode":"chat",
+                                "input_cost_per_token":0.001,"output_cost_per_token":0.002
+                            }})
+                        }
+                        2 => {
+                            status = "304 Not Modified";
+                            Value::Null
+                        }
+                        _ => {
+                            status = "503 Service Unavailable";
+                            Value::Null
+                        }
+                    }
+                } else if first.contains(":countTokens") {
                     if ["gemini-2.5-flash", "gemini-future-fixture"]
                         .iter()
                         .any(|model| first.contains(&format!("/{model}:countTokens")))
@@ -193,6 +214,8 @@ impl VertexFixture {
                 let stream = first.contains("streamGenerateContent");
                 let payload = if stream {
                     format!("data: {result}\n\n")
+                } else if status == "304 Not Modified" {
+                    String::new()
                 } else {
                     result.to_string()
                 };
@@ -203,7 +226,7 @@ impl VertexFixture {
                     continue;
                 }
 
-                write!(output, "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                write!(output, "HTTP/1.1 {status}\r\n{etag}Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     if stream { "text/event-stream" } else { "application/json" }, payload.len(), payload).unwrap();
                 output.flush().unwrap();
             }
@@ -333,7 +356,8 @@ fn vertex_key_discovers_litellm_models_and_caches_express_count_tokens() {
                 "vertex_ai/gemini-future-fixture":{"litellm_provider":"vertex_ai","mode":"chat",
                     "input_cost_per_token":0.001,"output_cost_per_token":0.002,
                     "max_input_tokens":123456,"max_output_tokens":4096,
-                    "supports_vision":true,"supports_reasoning":true},
+                    "supports_vision":true,"supports_reasoning":true,
+                    "supports_minimal_reasoning_effort":true,"supports_xhigh_reasoning_effort":true},
                 "gemini-2.5-flash":{"litellm_provider":"vertex_ai-language-models","mode":"chat",
                     "max_input_tokens":123,"max_output_tokens":456,"supports_vision":false},
                 "gemini-unsupported-fixture":{"litellm_provider":"vertex_ai-language-models","mode":"chat"},
@@ -341,6 +365,7 @@ fn vertex_key_discovers_litellm_models_and_caches_express_count_tokens() {
                 "gemini/gemini-developer-fixture":{"litellm_provider":"gemini","mode":"chat"},
             }),
             now - 1.0,
+            None,
         )
         .unwrap();
     let upstream = VertexFixture::start();
@@ -360,6 +385,15 @@ fn vertex_key_discovers_litellm_models_and_caches_express_count_tokens() {
     let reference = discover(json!({"provider":"vertex-project"}));
     assert!(upstream.requests.try_recv().is_err());
     let reference = reference["models"].as_array().unwrap();
+    let helium = reference
+        .iter()
+        .find(|model| model["upstream_id"] == "gemini-helium")
+        .unwrap();
+    let helium_levels = ["minimal", "low", "medium", "high", "xhigh"];
+    assert_eq!(helium["availability"], "reference");
+    assert_eq!(helium["reasoning_levels"], json!(helium_levels));
+    assert_eq!(helium["context_window"], 1_048_576);
+    assert_eq!(helium["output_limit"], 65_536);
     assert!(
         reference
             .iter()
@@ -384,6 +418,8 @@ fn vertex_key_discovers_litellm_models_and_caches_express_count_tokens() {
     assert_eq!(future["context_window"], 123456);
     assert_eq!(future["output_limit"], 4096);
     assert_eq!(future["supports_reasoning"], true);
+    assert_eq!(future["catalog_efforts"], json!(["minimal", "xhigh"]));
+    assert!(future["reasoning_levels"].is_null());
     assert_eq!(future["input_modalities"], json!(["text", "image"]));
     let probes: Vec<_> = upstream.requests.try_iter().collect();
     assert!(probes.iter().any(|probe| probe["path"]
@@ -402,8 +438,92 @@ fn vertex_key_discovers_litellm_models_and_caches_express_count_tokens() {
         1
     );
     assert!(upstream.requests.try_recv().is_err());
+    for (effort, expected) in [("minimal", "MINIMAL"), ("xhigh", "XHIGH"), ("low", "")] {
+        let body = json!({"model":"vertex/gemini-future-fixture","input":"THOUGHT_ONLY",
+            "stream":false,"reasoning":{"effort":effort}})
+        .to_string();
+        let wire = post(&server, "/v1/responses", body.as_bytes(), &[&token]);
+        assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+        let sent = upstream.received();
+        assert_eq!(
+            sent["body"]["generationConfig"]["thinkingConfig"]["thinkingLevel"]
+                .as_str()
+                .unwrap_or_default(),
+            expected,
+        );
+    }
+    let selected =
+        discover(json!({"provider":"vertex-project","cached":true,"selected":["gemini-helium"]}));
+    assert_eq!(selected["added"], 1);
+    for effort in helium_levels {
+        let body = json!({"model":"vertex-project/gemini-helium","input":"THOUGHT_ONLY",
+            "stream":false,"reasoning":{"effort":effort}})
+        .to_string();
+        let wire = post(&server, "/v1/responses", body.as_bytes(), &[&token]);
+        assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+        let sent = upstream.received();
+        assert_eq!(
+            sent["path"],
+            "/v1/projects/fixture-project/locations/global/publishers/google/models/gemini-helium:generateContent"
+        );
+        assert_eq!(
+            sent["body"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            effort.to_ascii_uppercase(),
+        );
+    }
     server.shutdown().unwrap();
     upstream.finish().expect("Vertex fixture worker panicked");
+}
+
+#[test]
+fn vertex_project_explicit_discovery_revalidates_the_shared_litellm_catalog() {
+    let directory = emp_test_support::fixture_dir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    setup(&root);
+    let config_path = root.join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["providers"][0]["vertex"]["project"] = json!("fixture-project");
+    std::fs::write(&config_path, config.to_string()).unwrap();
+
+    let now = crate::util::system_now();
+    let prices =
+        emp_state::usage::pricing::PriceCatalog::new(root.join("state/api_prices.json"), now);
+    prices
+        .save_litellm_snapshot(
+            &json!({"vertex_ai/gemini-cached-fixture":{"litellm_provider":"vertex_ai","mode":"chat",
+                "input_cost_per_token":0.001,"output_cost_per_token":0.002}}),
+            now - 1.0,
+            None,
+        )
+        .unwrap();
+    let upstream = VertexFixture::start_for("raw.githubusercontent.com");
+    let server = server(&root, &upstream);
+    let token = format!("X-EMP-Session: {}", server.session_token());
+    let origin = format!("Origin: http://{}", server.local_addr());
+    let discover = |request: &[u8]| {
+        let wire = post(
+            &server,
+            "/api/providers/discover",
+            request,
+            &[&token, &origin],
+        );
+        assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+        wire
+    };
+    let cached = discover(br#"{"provider":"vertex"}"#);
+    assert!(cached.contains("gemini-cached-fixture"), "{cached}");
+    assert!(upstream.requests.try_recv().is_err());
+
+    for expected_etag in [None, Some("\"fixture-prices\""), Some("\"fixture-prices\"")] {
+        let updated = discover(br#"{"provider":"vertex","cache_refresh":true}"#);
+        assert!(updated.contains("gemini-updated-fixture"), "{updated}");
+        assert!(!updated.contains("gemini-cached-fixture"), "{updated}");
+        let sent = upstream.received();
+        assert_eq!(sent["headers"]["if-none-match"].as_str(), expected_etag);
+        assert!(sent["headers"]["x-goog-api-key"].is_null());
+    }
+    server.shutdown().unwrap();
+    upstream.finish().expect("LiteLLM fixture worker panicked");
 }
 
 #[test]
