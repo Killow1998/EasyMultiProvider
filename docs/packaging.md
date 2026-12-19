@@ -174,8 +174,12 @@ that targets another commit. The ad hoc signature checks bundle integrity;
 it does not identify a developer or provide Apple notarization.
 
 Current Core hosts API3 only. Legacy updaters may still fetch the frozen
-API2 binaries from the Core release. Build those binaries from the exact Git
-revision in `packaging/api2-freeze.json`; the release gate checks their hashes.
+API2 binaries from the Core release. CI sets `EMP_FROZEN_API2_RELEASE=v0.16.7`
+to reuse the original binaries across runner image changes. It checks each
+file's size and SHA-256 against `packaging/api2-freeze.json` before probing
+it, and checks both again before publication. Without that variable, local
+packaging builds from the pinned Git revision. Both paths check the protocol
+and module versions against the pinned source.
 The new Core keeps enabled settings but pauses any API2-only installation
 until it can download a compatible API3 module.
 

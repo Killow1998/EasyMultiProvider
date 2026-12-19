@@ -132,6 +132,10 @@ M01 的逐模组场景用真实 Core 和模组制品，按旧更新程序交付�
 
 Core 同标签发行包的四个 API2 资产使用 [`packaging/api2-freeze.json`](../packaging/api2-freeze.json) 指定的冻结源，只供尚未升级的旧版 Core 更新时下载。新 Core 不内嵌、不安装这些资产，发布清单只声明宿主接口 3。Core 和独立 API3 频道使用候选源码。
 
+日常发布时，CI 设置 `EMP_FROZEN_API2_RELEASE=v0.16.7`，复用已发布的兼容文件，避免构建环境变化导致同一源码产出不同文件。每个平台先核对文件大小和 SHA-256，再实测握手版本。下载或校验失败会停止打包，不改写冻结清单。发布前再次校验全部文件。
+
+只有重新建立冻结基线时才执行以下步骤，不设置 `EMP_FROZEN_API2_RELEASE`：
+
 1. R 发布前最后一次上游同步收口后，把 `commit` 改成该提交的完整 SHA，将二十项资产设为 `"pending"`，并确保原生打包环境的 Git 历史包含该提交。
 2. 在 Windows x64、Linux x64、Linux ARM64、macOS Intel 和 macOS Apple Silicon 上按 [打包工作流](../.github/workflows/package.yml) 的工具链及 release 环境分别执行 `cargo xtask package` 和 `cargo xtask package-smoke`。记录冻结提交、Rust 及链接器或 SDK 版本、打包参数，以及各平台四个资产的 `Hello.version`、`module_version`、字节数和 SHA-256。
 3. 用空的 `CARGO_TARGET_DIR` 和新的 `EMP_PACKAGE_OUTPUT_DIR` 再构建一次。每次打包都会创建干净的冻结构建目录。Windows 打包（原生 MSVC 工具链）自动给链接器加 `/Brepro`，不写入链接时间；参考摘要仍须在两次干净的原生构建得出一致结果后写入。确认两次资产逐项一致后，将 `assets` 中相应文件名的 `"pending"` 替换为 `{"ready":{"sha256":"完整的小写 SHA-256","size":字节数}}`。

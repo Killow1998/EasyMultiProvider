@@ -93,7 +93,29 @@ enum Api2Reference {
     Ready { sha256: String, size: u64 },
 }
 
+impl Api2Reference {
+    fn verify(&self, name: &str, path: &Path, digest: &str) -> Result {
+        match self {
+            Self::Pending => Err(format!(
+                "{API2_FREEZE}: {name} is pending; generate the frozen API2 reference digests first"
+            )),
+            Self::Ready { sha256, size } if sha256 != digest || *size != asset_size(path)? => Err(
+                format!("frozen API2 reference mismatch: {name} ({API2_FREEZE})"),
+            ),
+            Self::Ready { .. } => Ok(()),
+        }
+    }
+}
+
 impl FrozenApi2 {
+    pub(crate) fn fetch(&self, tag: &str, module: Module, directory: &Path) -> Result<PathBuf> {
+        let name = crate::api2::asset(module);
+        let path = directory.join(&name);
+        download_release_asset(tag, &name, &path)?;
+        self.assets[&name].verify(&name, &path, &sha256_file(&path)?)?;
+        Ok(path)
+    }
+
     pub(crate) fn read(root: &Path) -> Result<Self> {
         let input: Self = read_json(&root.join(API2_FREEZE))?;
         if input.commit.len() != 40 || !input.commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -132,6 +154,23 @@ pub(crate) const AERO_API3_BASELINE: FrozenAero = FrozenAero {
     sha256: "0cf091241aced527f7ed4709bd463d02be089e7579b903b5429b8b5f6771e136",
 };
 
+fn download_release_asset(tag: &str, name: &str, destination: &Path) -> Result {
+    let url =
+        format!("https://github.com/Killow1998/EasyMultiProvider/releases/download/{tag}/{name}");
+    crate::run_command(
+        std::process::Command::new("curl")
+            .args([
+                "--fail",
+                "--location",
+                "--silent",
+                "--show-error",
+                "--output",
+            ])
+            .arg(destination)
+            .arg(url),
+    )
+}
+
 impl FrozenAero {
     pub(crate) fn resolve(&self, output: &Path, supplied: Option<&str>) -> Result<PathBuf> {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -145,22 +184,7 @@ impl FrozenAero {
         let staging = crate::temporary_directory("emp-frozen-aero-")?;
         let candidate = staging.path().join(self.name);
         let tag = format!("emp-mod-aero-api{}-v{}", self.api, self.version);
-        let url = format!(
-            "https://github.com/Killow1998/EasyMultiProvider/releases/download/{tag}/{}",
-            self.name
-        );
-        crate::run_command(
-            std::process::Command::new("curl")
-                .args([
-                    "--fail",
-                    "--location",
-                    "--silent",
-                    "--show-error",
-                    "--output",
-                ])
-                .arg(&candidate)
-                .arg(url),
-        )?;
+        download_release_asset(&tag, self.name, &candidate)?;
         self.verify(&candidate)?;
         fs::create_dir_all(output).map_err(|error| format!("{}: {error}", output.display()))?;
         let path = output.join(self.name);
@@ -568,21 +592,7 @@ fn validate_assets(tag: &str, artifacts: &Path, release: &ReleaseAssets) -> Resu
             .as_ref()
             .and_then(|input| input.assets.get(&name))
         {
-            match reference {
-                Api2Reference::Pending => {
-                    return Err(format!(
-                        "{API2_FREEZE}: {name} is pending; generate the frozen API2 reference digests first"
-                    ));
-                }
-                Api2Reference::Ready { sha256, size }
-                    if sha256 != digest || *size != asset_size(&path)? =>
-                {
-                    return Err(format!(
-                        "frozen API2 reference mismatch: {name} ({API2_FREEZE})"
-                    ));
-                }
-                Api2Reference::Ready { .. } => {}
-            }
+            reference.verify(&name, &path, digest)?;
         }
         if let Some((module, version, os, arch)) = release.modules.get(&name) {
             let asset = &records[&name];
