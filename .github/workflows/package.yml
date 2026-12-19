@@ -90,6 +90,8 @@ jobs:
 
       - name: Build and smoke-test native package
         if: ${{ env.BUILD_CORE == 'true' }}
+        env:
+          EMP_FROZEN_API2_RELEASE: v0.16.7
         run: cargo +1.93.1 xtask package
 
       - name: Build and probe the standalone Team server

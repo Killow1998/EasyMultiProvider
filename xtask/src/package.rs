@@ -120,7 +120,8 @@ pub(crate) fn artifacts(root: &Path) -> PathBuf {
 
 fn build(root: &Path, skip_service_smoke: bool) -> Result<Vec<PathBuf>> {
     let target = Target::current()?;
-    let source = frozen_source(root)?;
+    let freeze = crate::release::FrozenApi2::read(root)?;
+    let source = frozen_source(root, &freeze.commit)?;
     let build_root = root.join("build/standalone").join(target.identity());
     let artifacts = artifacts(root);
     if build_root.exists() {
@@ -161,7 +162,7 @@ fn build(root: &Path, skip_service_smoke: bool) -> Result<Vec<PathBuf>> {
     let build_targets = build_root.join("target");
     fs::create_dir(&build_targets).map_err(|error| error.to_string())?;
     let frozen_target = tempfile::tempdir_in(build_targets).map_err(|error| error.to_string())?;
-    let modules = build_frozen_modules(source.path(), frozen_target.path(), &artifacts)?;
+    let modules = build_frozen_modules(source.path(), frozen_target.path(), &artifacts, &freeze)?;
     let executable = build_binary(root, target, resource.as_deref())?;
     if target.os == Os::Windows {
         windows::validate_executable(&executable, VERSION)?;
@@ -705,32 +706,31 @@ fn build_modules(root: &Path, artifacts: &Path, modules: &[Module]) -> Result<Ve
         .collect()
 }
 
-fn frozen_source(root: &Path) -> Result<tempfile::TempDir> {
-    let input = crate::release::FrozenApi2::read(root)?;
+fn frozen_source(root: &Path, commit: &str) -> Result<tempfile::TempDir> {
     let snapshot = crate::temporary_directory("emp-api2-source-")?;
     let archive = Command::new("git")
         .current_dir(root)
-        .args([
-            "archive",
-            "--format=tar",
-            &format!("{}^{{commit}}", input.commit),
-        ])
+        .args(["archive", "--format=tar", &format!("{commit}^{{commit}}")])
         .output()
-        .map_err(|error| format!("git archive API2 frozen commit {}: {error}", input.commit))?;
+        .map_err(|error| format!("git archive API2 frozen commit {commit}: {error}"))?;
     if !archive.status.success() {
         return Err(format!(
-            "cannot archive API2 frozen commit {}: {}",
-            input.commit,
+            "cannot archive API2 frozen commit {commit}: {}",
             String::from_utf8_lossy(&archive.stderr).trim()
         ));
     }
     tar::Archive::new(archive.stdout.as_slice())
         .unpack(snapshot.path())
-        .map_err(|error| format!("extract API2 frozen commit {}: {error}", input.commit))?;
+        .map_err(|error| format!("extract API2 frozen commit {commit}: {error}"))?;
     Ok(snapshot)
 }
 
-fn build_frozen_modules(root: &Path, target: &Path, artifacts: &Path) -> Result<Vec<PathBuf>> {
+fn build_frozen_modules(
+    root: &Path,
+    target: &Path,
+    artifacts: &Path,
+    freeze: &crate::release::FrozenApi2,
+) -> Result<Vec<PathBuf>> {
     let version_at = |path: PathBuf, key| {
         let source =
             fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -739,15 +739,21 @@ fn build_frozen_modules(root: &Path, target: &Path, artifacts: &Path) -> Result<
             .ok_or_else(|| format!("{}: missing {key}", path.display()))
     };
     let core = version_at(root.join("Cargo.toml"), "workspace.version")?;
-    let (mut command, _) =
-        module_build_command(root, &crate::api2::STANDARD, Some(&core), Some(target))?;
-    run_command(&mut command)?;
+    let release = std::env::var("EMP_FROZEN_API2_RELEASE").ok();
+    if release.is_none() {
+        let (mut command, _) =
+            module_build_command(root, &crate::api2::STANDARD, Some(&core), Some(target))?;
+        run_command(&mut command)?;
+    }
     let mut verified = Vec::new();
     for module in crate::api2::STANDARD {
         let name = module.id();
-        let binary = target
-            .join("release")
-            .join(format!("empmod-{name}{}", std::env::consts::EXE_SUFFIX));
+        let binary = match &release {
+            Some(tag) => freeze.fetch(tag, module, target)?,
+            None => target
+                .join("release")
+                .join(format!("empmod-{name}{}", std::env::consts::EXE_SUFFIX)),
+        };
         let asset = artifacts.join(crate::api2::asset(module));
         copy(&binary, &asset)?;
         make_executable(&asset)?;
