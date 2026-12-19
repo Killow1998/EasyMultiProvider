@@ -1,6 +1,8 @@
 use crate::app::ServerState;
 use crate::server::disconnect::{UpstreamCancel, WebSocketDisconnect};
-use crate::services::history::{DestinationPrepareError, prepare_destination_context};
+use crate::services::history::{
+    DestinationPrepareError, WindowBudget, prepare_destination_context,
+};
 use crate::services::observation::request::{Phase, RequestObservation};
 use crate::services::request_preparation::{
     PreparedRequest, RequestOperation, RequestPreparationError, prepare_request,
@@ -44,6 +46,7 @@ pub(crate) struct ContextPreparation<'a> {
     state: &'a ServerState,
     route: &'a ResolvedRoute,
     headers: &'a BTreeMap<String, String>,
+    budget: WindowBudget,
 }
 
 impl<'a> ContextPreparation<'a> {
@@ -58,11 +61,12 @@ impl<'a> ContextPreparation<'a> {
             state,
             route,
             headers,
+            budget: WindowBudget::default(),
         }
     }
 
     pub(crate) fn prepare(
-        self,
+        mut self,
         body: Value,
         observation: &mut RequestObservation,
         disconnect: impl FnOnce() -> Option<UpstreamCancel<'static>>,
@@ -73,12 +77,13 @@ impl<'a> ContextPreparation<'a> {
     }
 
     pub(crate) async fn prepare_websocket(
-        self,
+        mut self,
         body: Value,
         observation: &mut RequestObservation,
         disconnect: Option<&WebSocketDisconnect>,
+        upstream_websocket: Option<bool>,
     ) -> Result<Value, PrepareFailure<'a>> {
-        let mut body = websocket_object(self.history(body)?)?;
+        let mut body = websocket_object(block_in_place(|| self.history(body))?)?;
         observation.phase(Phase::PrepareDestination);
         if self.route.can_try_cpa_websocket() {
             if body["previous_response_id"].is_string() {
@@ -87,7 +92,16 @@ impl<'a> ContextPreparation<'a> {
                 return Ok(body);
             }
             body.as_object_mut().unwrap().remove("previous_response_id");
+            self.budget.websocket_collaboration = upstream_websocket;
         }
+        self.stream_destination(body, disconnect).await
+    }
+
+    pub(crate) async fn stream_destination(
+        self,
+        body: Value,
+        disconnect: Option<&WebSocketDisconnect>,
+    ) -> Result<Value, PrepareFailure<'a>> {
         let body = if let Some(disconnect) = disconnect {
             disconnect
                 .watch(|monitor| {
@@ -100,7 +114,13 @@ impl<'a> ContextPreparation<'a> {
         websocket_object(body)
     }
 
-    fn history(&self, body: Value) -> Result<Value, PrepareFailure<'a>> {
+    fn history(&mut self, body: Value) -> Result<Value, PrepareFailure<'a>> {
+        self.budget.prior_estimate = self.state.backend.usage_windows.estimate(
+            &self.state.backend.codex.home,
+            self.route,
+            &body,
+            self.headers,
+        );
         emp_context::prepare_window(
             body,
             self.headers,
@@ -114,8 +134,15 @@ impl<'a> ContextPreparation<'a> {
         body: Value,
         monitor: Option<&mut UpstreamCancel<'_>>,
     ) -> Result<Value, PrepareFailure<'a>> {
-        prepare_destination_context(self.state, self.route, body, self.headers, monitor)
-            .map_err(|error| PrepareFailure::Destination(error, self.route))
+        prepare_destination_context(
+            self.state,
+            self.route,
+            body,
+            self.headers,
+            self.budget,
+            monitor,
+        )
+        .map_err(|error| PrepareFailure::Destination(error, self.route))
     }
 }
 

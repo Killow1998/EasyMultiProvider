@@ -153,6 +153,10 @@ fn destination_error_response(
             code,
             message,
         } => HttpReply::error(status, message, Some(code)),
+        DestinationPrepareError::WebSocket(error) => HttpReply::new(
+            error.status,
+            serde_json::to_vec(&error.body).expect("websocket error"),
+        ),
         DestinationPrepareError::Router(error) => router_error_reply(error),
         DestinationPrepareError::ClaudeCli(error) => {
             return crate::api::claude_response::http_response(&error);

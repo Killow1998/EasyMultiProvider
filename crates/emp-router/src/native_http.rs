@@ -30,6 +30,51 @@ pub struct NativeCompleteResponse {
     pub observation: crate::model_observation::ModelObservation,
 }
 
+pub fn websocket_payload(
+    route: &ResolvedRoute,
+    body: &Map<String, Value>,
+    plaintext_collaboration: bool,
+) -> Result<Value, NativeHttpError> {
+    let cpa = route.can_try_cpa_websocket();
+    if !cpa && (route.dialect != Dialect::CodexNative || route.protocol != Protocol::Responses) {
+        return Err(NativeHttpError::router(
+            503,
+            "provider protocol is unsupported",
+        ));
+    }
+    let mut payload = project_request(body).map_err(projection_error)?;
+    if cpa {
+        payload.as_object_mut().unwrap().retain(|key, _| {
+            emp_protocol::portable_responses::PORTABLE_TOP_LEVEL.contains(&key.as_str())
+                || matches!(
+                    key.as_str(),
+                    "input"
+                        | "previous_response_id"
+                        | "generate"
+                        | "store"
+                        | "include"
+                        | "prompt_cache_key"
+                )
+        });
+        if let std::borrow::Cow::Owned(adjusted) =
+            crate::request_policy::body_with_supported_effort(route, &payload)
+        {
+            payload = adjusted;
+        }
+    }
+    payload["model"] = route.upstream_model.clone().into();
+    if plaintext_collaboration {
+        prepare_collaboration(payload.as_object_mut().expect("projected object"))
+            .map_err(collaboration_error)?;
+    }
+    payload["type"] = Value::String("response.create".to_owned());
+    payload
+        .as_object_mut()
+        .expect("projected object")
+        .remove("stream");
+    Ok(payload)
+}
+
 pub struct NativeWebSocketPlan {
     pub provider_id: String,
     pub url: String,
@@ -248,44 +293,7 @@ impl<'a> NativeRouter<'a> {
         plaintext_collaboration: bool,
         headers: BTreeMap<String, String>,
     ) -> Result<NativeWebSocketPlan, NativeHttpError> {
-        let cpa = route.can_try_cpa_websocket();
-        if !cpa && (route.dialect != Dialect::CodexNative || route.protocol != Protocol::Responses)
-        {
-            return Err(NativeHttpError::router(
-                503,
-                "provider protocol is unsupported",
-            ));
-        }
-        let mut payload = project_request(body).map_err(projection_error)?;
-        if cpa {
-            payload.as_object_mut().unwrap().retain(|key, _| {
-                emp_protocol::portable_responses::PORTABLE_TOP_LEVEL.contains(&key.as_str())
-                    || matches!(
-                        key.as_str(),
-                        "input"
-                            | "previous_response_id"
-                            | "generate"
-                            | "store"
-                            | "include"
-                            | "prompt_cache_key"
-                    )
-            });
-            if let std::borrow::Cow::Owned(adjusted) =
-                crate::request_policy::body_with_supported_effort(route, &payload)
-            {
-                payload = adjusted;
-            }
-        }
-        payload["model"] = route.upstream_model.clone().into();
-        if plaintext_collaboration {
-            prepare_collaboration(payload.as_object_mut().expect("projected object"))
-                .map_err(collaboration_error)?;
-        }
-        payload["type"] = Value::String("response.create".to_owned());
-        payload
-            .as_object_mut()
-            .expect("projected object")
-            .remove("stream");
+        let payload = websocket_payload(route, body, plaintext_collaboration)?;
         let endpoint = endpoint(route.provider.value(), Protocol::Responses)
             .map_err(|error| NativeHttpError::router(error.status(), error.to_string()))?;
         let mut parsed = url::Url::parse(&endpoint).map_err(|_| {

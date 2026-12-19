@@ -72,6 +72,7 @@ impl ServerState {
 }
 
 pub(crate) struct BackendState {
+    pub(crate) usage_windows: crate::services::history::UsageWindows,
     pub(crate) history_summaries: crate::services::history::Checkpoints,
     pub(crate) modules: Arc<crate::services::modules::Modules>,
     pub(crate) team: crate::modules::TeamStateHandle,
@@ -222,6 +223,7 @@ impl BackendState {
         config["port"] = Value::from(local_addr.port());
         let management_events = Arc::clone(&modules.registry.management_events);
         let backend = Self {
+            usage_windows: Default::default(),
             history_summaries: crate::services::history::Checkpoints::new(&state_root),
             modules: Arc::new(modules),
             team: crate::modules::TeamStateHandle::open(

@@ -17,7 +17,7 @@ fn identity(provider: &Map<String, Value>, model: &Map<String, Value>, protocol:
         .get("upstream_id")
         .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
         .or_else(|| model.get("id"));
-    json!({"endpoint_fingerprint":endpoint_fingerprint(provider.get("base_url").and_then(Value::as_str)),
+    json!({"token_encoding":"visible_v1","endpoint_fingerprint":endpoint_fingerprint(provider.get("base_url").and_then(Value::as_str)),
         "upstream_model":safe_id(upstream,"unknown"),
         "protocol":if matches!(protocol,"responses"|"chat_completions"|"anthropic_messages"){protocol}else{"unknown"},
         "deployment_identity":deployment_identity(provider,model)})

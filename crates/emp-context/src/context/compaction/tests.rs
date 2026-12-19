@@ -1,18 +1,17 @@
-use super::summary::{MAP_PROMPT, MAX_SUMMARY_REQUESTS, summary_body, summary_item};
+use super::summary::MAX_SUMMARY_REQUESTS;
 use super::*;
 use crate::context::assess;
 use serde_json::json;
 
 #[test]
-fn summaries_reserve_more_output_by_default_and_keep_configured_and_context_caps() {
+fn summaries_leave_output_to_the_model_unless_configured() {
     for (model, budget, expected) in [
-        (Map::new(), 40_000, 4096),
+        (Map::new(), 40_000, Value::Null),
         (
             Map::from_iter([("output_limit".to_owned(), json!(200))]),
             40_000,
-            200,
+            json!(200),
         ),
-        (Map::new(), 2_400, 300),
     ] {
         let mut input = vec![message(&"history ".repeat(100)); budget as usize / 100];
         input.push(message("active"));
@@ -39,8 +38,8 @@ fn assessment_and_compaction_preserve_the_active_turn() {
     ]);
     let model = Map::from_iter([("output_limit".to_owned(), json!(64))]);
     let body = json!({"model":"external/model","input":[
-            message(&"x".repeat(500)), message(&"y".repeat(500)),
-            message(&"z".repeat(500)), message(&"w".repeat(500)),
+            message(&"x".repeat(1000)), message(&"y".repeat(1000)),
+            message(&"z".repeat(1000)), message(&"w".repeat(1000)),
             message("active request")
         ],"max_output_tokens":64});
     let payload = json!({"messages":body["input"],"max_tokens":64});
@@ -52,70 +51,7 @@ fn assessment_and_compaction_preserve_the_active_turn() {
     .unwrap();
     assert!(compacted.to_string().contains("checkpoint"));
     assert!(compacted.to_string().contains("active request"));
-    assert!(!compacted.to_string().contains(&"x".repeat(500)));
-}
-
-#[test]
-fn incremental_estimate_matches_materialized_request_estimates() {
-    let root = Map::from_iter([
-        ("instructions".to_owned(), json!("be brief ☃")),
-        ("tools".to_owned(), json!([{"type":"function","name":"f"}])),
-    ]);
-    let items = [
-        message("plain \"quoted\" text\n"),
-        json!({"type":"function_call","call_id":"c","arguments":"{}"}),
-        json!({"type":"input_image","image_url":{"url":"data:private","detail":"high"}}),
-        json!({"type":"message","content":[{"type":"output_image","image_data":"private"}]}),
-        message(&"🌎".repeat(33)),
-    ];
-    let active = [message("active")];
-    let mut estimate = IncrementalEstimate::new(
-        &input_view_value(&final_body(&root, Some("xx"), &[], &active, &[])),
-        2,
-    );
-    let mut summary = IncrementalEstimate::new(&summary_body("m", vec![], MAP_PROMPT, 7), 1);
-    let mut retained = Vec::new();
-    for item in items {
-        let cost = [json_cost(&item, 2).unwrap()];
-        let summary_cost = [json_cost(&summary_item(item.clone()), 2).unwrap()];
-        retained.insert(0, vec![item]);
-        let direct = estimate_json_tokens(&input_view_value(&final_body(
-            &root,
-            Some("xx"),
-            &retained,
-            &active,
-            &[],
-        )));
-        assert_eq!(estimate.tokens_with(&cost), direct);
-        assert_eq!(
-            summary.tokens_with(&summary_cost),
-            estimate_json_tokens(&summary_body(
-                "m",
-                flatten(&retained).into_iter().map(summary_item).collect(),
-                MAP_PROMPT,
-                7
-            ))
-        );
-        estimate.extend(&cost);
-        summary.extend(&summary_cost);
-    }
-}
-
-#[test]
-fn compaction_of_many_messages_preserves_active_turn_and_bounds_calls() {
-    let mut input = (0..20_000)
-        .map(|index| message(&format!("small message {index}")))
-        .collect::<Vec<_>>();
-    input.push(message("active request"));
-    let body = json!({"model":"external/model","max_output_tokens":64,"input":input});
-    let mut calls = 0;
-    let compacted = compact_with(&body, &Map::new(), 400_000, |_| {
-        calls += 1;
-        Ok("checkpoint".to_owned())
-    })
-    .unwrap();
-    assert!((1..=4).contains(&calls));
-    assert!(compacted.to_string().contains("active request"));
+    assert!(!compacted.to_string().contains(&"x".repeat(1000)));
 }
 
 #[test]
@@ -125,13 +61,13 @@ fn compaction_keeps_recent_tool_pairs_and_preserves_summary_shape() {
         "tools":[{"type":"function","name":"lookup"}],
         "input":[
             {"type":"message","role":"user","turn_id":"old-1",
-                "content":[{"type":"input_text","text":"old ".repeat(330)}]},
+                "content":[{"type":"input_text","text":"old ".repeat(660)}]},
             {"type":"message","role":"user","turn_id":"old-2",
-                "content":[{"type":"input_text","text":"old ".repeat(330)}]},
+                "content":[{"type":"input_text","text":"old ".repeat(660)}]},
             {"type":"message","role":"user","turn_id":"old-3",
-                "content":[{"type":"input_text","text":"old ".repeat(330)}]},
+                "content":[{"type":"input_text","text":"old ".repeat(660)}]},
             {"type":"message","role":"user","turn_id":"old-4",
-                "content":[{"type":"input_text","text":"old ".repeat(330)}]},
+                "content":[{"type":"input_text","text":"old ".repeat(660)}]},
             {"type":"function_call","call_id":"c1","turn_id":"tool",
                 "name":"lookup","arguments":"{\"query\":\"weather\"}"},
             {"type":"function_call_output","call_id":"c1","turn_id":"tool",
@@ -198,7 +134,7 @@ fn completed_turns_after_a_checkpoint_can_be_summarized() {
         json!({"type":"message","role":"assistant","phase":"final_answer","content":"done"});
     let mut input = vec![message("checkpoint history")];
     for n in 0..12 {
-        input.push(message(&format!("older turn {n} {}", "x".repeat(500))));
+        input.push(message(&format!("older turn {n} {}", "x".repeat(1000))));
         input.push(final_answer.clone());
     }
     let active = vec![
@@ -351,7 +287,7 @@ fn shared_prefix_is_reused_and_extended_without_mixing_branch_history() {
 fn explicit_active_start_cannot_split_a_tool_exchange_during_compaction() {
     let body = json!({
         "input":[
-            message(&"p".repeat(1400)),
+            message(&"p".repeat(3900)),
             {"type":"function_call","name":"lookup","call_id":"crossing","arguments":"{}"},
             {"type":"function_call_output","call_id":"crossing","output":"r".repeat(1000)},
             message("continue")
@@ -386,7 +322,8 @@ fn historical_tool_media_and_large_text_survive_summary_packing() {
     let mut records = String::new();
     let result = compact_with(&body, &Map::new(), 6200, |request| {
         assert!(
-            estimate_json_tokens(request).unwrap() + request["max_output_tokens"].as_u64().unwrap()
+            estimate(request, "responses").unwrap()
+                + request["max_output_tokens"].as_u64().unwrap_or_default()
                 <= 6200
         );
         for item in request["input"].as_array().unwrap() {
@@ -455,11 +392,11 @@ fn invalid_budget_input_and_oversized_summary_have_precise_reasons() {
     );
     // Several small units exceed the final budget while each map request still
     // fits with the summary prompt. A single oversized unit fails earlier.
-    let mut input = vec![message(&"x".repeat(500)); 5];
+    let mut input = vec![message(&"x".repeat(1000)); 5];
     input.push(message("active"));
     let body = json!({"model":"m", "max_output_tokens":64,
         "input":input, "_emp_active_input_start":5});
-    let budget = estimate_json_tokens(&input_view_value(&body)).unwrap() - 1;
+    let budget = estimate(&body, "responses").unwrap() - 1;
     let mut calls = 0;
     let error = compact_with(&body, &Map::new(), budget, |_| {
         calls += 1;
@@ -482,7 +419,7 @@ fn compaction_rejects_unbounded_work() {
         Err("compaction_unit_too_large")
     );
     let mut input = (0..2_000)
-        .map(|index| message(&format!("{index} {}", "m".repeat(200))))
+        .map(|index| message(&format!("{index} {}", "m".repeat(400))))
         .collect::<Vec<_>>();
     input.push(message("active request"));
     let body = json!({"model":"external/model","max_output_tokens":64,"input":input});

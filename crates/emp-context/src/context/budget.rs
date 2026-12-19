@@ -1,4 +1,4 @@
-use super::estimate::estimate_protocol_payload_tokens;
+use super::estimate;
 use super::{SAFETY_RESERVE_TOKENS, calibration};
 use serde_json::{Map, Value};
 
@@ -29,7 +29,7 @@ pub fn assess(
     protocol: &str,
     payload: &Value,
 ) -> ContextAssessment {
-    let input_estimate = estimate_protocol_payload_tokens(payload, protocol);
+    let input_estimate = estimate::estimate(payload, protocol);
     assess_with_input_estimate(provider, model, protocol, payload, input_estimate)
 }
 

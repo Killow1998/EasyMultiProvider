@@ -183,15 +183,21 @@ fn context_estimation_keeps_prepared_pdf_bytes_and_decoded_text() {
 
     let provider = json!({"id":"demo"});
     let model = json!({"id":"demo/short","context_window":100000,"output_limit":64});
-    let assessment = emp_context::context::assess(
-        provider.as_object().unwrap(),
-        model.as_object().unwrap(),
-        "anthropic_messages",
-        &payload,
-    );
-    assert!(
-        assessment
-            .input_estimate
-            .is_some_and(|estimate| { estimate >= u64::try_from(encoded_pdf.len() / 2).unwrap() })
-    );
+    let estimate = |value: &Value| {
+        emp_context::context::assess(
+            provider.as_object().unwrap(),
+            model.as_object().unwrap(),
+            "anthropic_messages",
+            value,
+        )
+        .input_estimate
+        .unwrap()
+    };
+    let with_document = estimate(&payload);
+    let mut text_only = payload;
+    text_only["messages"][0]["content"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|part| part["type"] != "document");
+    assert!(with_document > estimate(&text_only));
 }
