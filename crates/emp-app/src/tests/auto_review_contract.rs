@@ -4,6 +4,19 @@ use emp_codex::{account_auth_headers, native_catalog_owner};
 use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr};
 
+fn post_guardian(server: &ServerHandle, model: &str) -> String {
+    let request = json!({
+        "model":model,"input":"approve","stream":false,
+        "client_metadata":{"x-openai-subagent":"guardian","x-codex-parent-thread-id":"first-turn"}
+    });
+    post(
+        server,
+        "/v1/responses",
+        request.to_string().as_bytes(),
+        &[&session_header(server)],
+    )
+}
+
 #[test]
 fn guardian_never_sends_approval_to_an_ordinary_chat_model() {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -14,17 +27,7 @@ fn guardian_never_sends_approval_to_an_ordinary_chat_model() {
             "responses",
             mode,
         );
-        let reply = post(
-        &server,
-        "/v1/responses",
-        json!({
-            "model":"Demo/model","input":"approve","stream":false,
-            "client_metadata":{"x-openai-subagent":"guardian","x-codex-parent-thread-id":"first-turn"}
-        })
-        .to_string()
-        .as_bytes(),
-        &[&session_header(&server)],
-    );
+        let reply = post_guardian(&server, "Demo/model");
         assert!(
             reply.starts_with("HTTP/1.1 403") && reply.contains("手动审批"),
             "{reply}"
@@ -38,19 +41,40 @@ fn guardian_never_sends_approval_to_an_ordinary_chat_model() {
 }
 
 #[test]
-fn guardian_uses_the_selected_subscription_not_the_native_or_a_spare() {
-    let upstream = OneShotUpstream::start(json!({
-        "id":"resp_approval","object":"response","status":"completed","output":[]
-    }));
-    let accounts = ["spare", "selected"].map(|id| json!({"id":id,"prefix":id,"enabled":true}));
-    let (_directory, server, _) =
-        make_review_server(&upstream.base_url(), &accounts, Some("regular"));
-    let reply = post(&server, "/v1/responses", br#"{"model":"selected/chat","input":"approve","stream":false,"client_metadata":{"x-openai-subagent":"guardian","x-codex-parent-thread-id":"first-turn"}}"#, &[&session_header(&server)]);
-    assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
-    let (_, headers, body) = upstream.observed();
-    assert_eq!(body["model"], "codex-auto-review");
-    assert_eq!(headers["authorization"], "Bearer selected-token");
-    server.shutdown().unwrap();
+fn guardian_uses_the_dedicated_model_with_the_conversations_credentials() {
+    for (model, token) in [
+        ("fixture-native", "native-secret"),
+        ("selected/chat", "selected-token"),
+        ("demo/model", "upstream-secret"),
+    ] {
+        let upstream = OneShotUpstream::start(json!({
+            "id":"resp_approval","object":"response","status":"completed","output":[]
+        }));
+        let (_directory, server) = if model == "demo/model" {
+            let (directory, server) =
+                super::configured_protocol_server(&upstream.base_url(), "responses", "api_key");
+            server
+                .state
+                .backend
+                .configuration
+                .test_config()
+                .lock()
+                .unwrap()["providers"][0]["cpa"] = json!("codex");
+            (directory, server)
+        } else {
+            let accounts =
+                ["spare", "selected"].map(|id| json!({"id":id,"prefix":id,"enabled":true}));
+            let (directory, server, _) =
+                make_review_server(&upstream.base_url(), &accounts, Some("regular"));
+            (directory, server)
+        };
+        let reply = post_guardian(&server, model);
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{model}: {reply}");
+        let (_, headers, body) = upstream.observed();
+        assert_eq!(body["model"], "codex-auto-review");
+        assert_eq!(headers["authorization"], format!("Bearer {token}"));
+        server.shutdown().unwrap();
+    }
 }
 
 pub(super) fn make_review_server(

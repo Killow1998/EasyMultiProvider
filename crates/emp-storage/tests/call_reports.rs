@@ -805,3 +805,41 @@ fn durable_reports_share_accounting_and_keep_delivery_distinct() {
         1
     );
 }
+
+#[test]
+fn review_filter_separates_calls_before_paging_without_changing_the_selected_model() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let prices = Arc::new(PriceCatalog::new(root.path().join("prices.json"), 1000.0));
+    let ledger = UsageLedger::new(root.path().join("usage.sqlite3"), prices);
+    for (kind, upstream, started) in [
+        ("review", "codex-auto-review", 10.0),
+        ("conversation", "chat", 20.0),
+    ] {
+        ledger
+            .record_call(
+                &json!({
+                    "request_id":kind, "session_kind":kind, "route":"responses",
+                    "model_id":"selected/chat", "upstream_model":upstream,
+                    "success":true, "status":200, "attempts":1,
+                }),
+                started,
+                started + 1.0,
+            )
+            .unwrap();
+    }
+    for (model, kind) in [
+        ("codex-auto-review", "review"),
+        ("selected/chat", "conversation"),
+    ] {
+        let report = ledger
+            .query_calls(&CallFilter {
+                model: Some(model.into()),
+                limit: 1,
+                ..filter()
+            })
+            .unwrap();
+        assert_eq!(report["summary"]["completed"], 1);
+        assert_eq!(report["records"][0]["session_kind"], kind);
+        assert_eq!(report["records"][0]["model_id"], "selected/chat");
+    }
+}

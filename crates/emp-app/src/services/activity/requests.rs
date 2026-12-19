@@ -69,6 +69,8 @@ impl Requests {
             "error_origin",
             "error_code",
             "failure_reason",
+            "session_kind",
+            "usage_category",
             "session_id",
             "thread_id",
             "parent_thread_id",

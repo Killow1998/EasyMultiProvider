@@ -70,7 +70,7 @@ pub(super) fn selection(
         }
     }
     if let Some(model) = &filter.model {
-        conditions.push("(u.model = ? OR u.route_model = ?)");
+        conditions.push("(u.model = ? OR (u.route_model = ? AND u.model != 'codex-auto-review'))");
         args.extend([SqlValue::Text(model.clone()), SqlValue::Text(model.clone())]);
     }
     if let Some(session) = &filter.session {
