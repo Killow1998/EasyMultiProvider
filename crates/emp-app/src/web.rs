@@ -59,6 +59,7 @@ pub(crate) fn asset_reply(path: &str) -> Option<HttpReply> {
         "/assets/copy-modules.js" => include_bytes!("../web/copy-modules.js"),
         "/assets/module-panel.js" => include_bytes!("../web/module-panel.js"),
         "/assets/module-settings.js" => include_bytes!("../web/module-settings.js"),
+        "/assets/config-draft.js" => include_bytes!("../web/config-draft.js"),
         "/assets/settings.js" => include_bytes!("../web/settings.js"),
         "/assets/collaboration-comparison.js" => {
             include_bytes!("../web/collaboration-comparison.js")

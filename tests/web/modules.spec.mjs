@@ -1154,24 +1154,28 @@ test('S11e an accounts response from before logout cannot restore the old subscr
   await expect(serviceCard(page, account.name)).toHaveCount(0);
 });
 
-test('S11efix a stale tab refreshes on conflict and can save without losing the first tab’s change', async ({page, context, emp}) => {
+test('S11efix independent settings from stale tabs commit without a second click', async ({page, context, emp}) => {
   await emp.login(page);
   const other = await context.newPage();
   await other.goto(emp.baseURL);
   await expect(other.locator('#emp_version')).not.toBeEmpty();
-  const save = (tab, field, value) => tab.evaluate(([field, value]) => {
+  const save = (tab, field, value, alias) => tab.evaluate(([field, value, alias]) => {
     const config = draftFor();
-    return config.save('', {...config.copy(), [field]:value});
-  }, [field, value]);
-  await save(page, 'auto_enable_on_start', true);
-  const rejected = other.waitForResponse(response => new URL(response.url()).pathname === '/api/config'
+    const candidate = config.copy();
+    candidate[field] = value;
+    candidate.pricing_aliases[alias] = 'gpt-4o';
+    return config.save('', candidate);
+  }, [field, value, alias]);
+  await save(page, 'auto_enable_on_start', true, 'first-route');
+  const saved = other.waitForResponse(response => new URL(response.url()).pathname === '/api/config'
     && response.request().method() === 'POST');
-  await expect(save(other, 'auto_review_fallback', false)).rejects.toThrow('Configuration changed elsewhere');
-  expect((await rejected).status()).toBe(409);
+  await save(other, 'auto_review_fallback', false, 'second-route');
+  expect((await saved).status()).toBe(200);
   expect(await other.evaluate(() => state.auto_enable_on_start)).toBe(true);
-  expect((await emp.storedConfig()).auto_review_fallback).toBe(true);
-  await save(other, 'auto_review_fallback', false);
-  expect(await emp.storedConfig()).toMatchObject({auto_enable_on_start:true, auto_review_fallback:false});
+  expect(await emp.storedConfig()).toMatchObject({
+    auto_enable_on_start:true, auto_review_fallback:false,
+    pricing_aliases:{'first-route':'gpt-4o', 'second-route':'gpt-4o'}
+  });
 });
 
 test('S11efix a late quota receipt cannot restore the name from before a rename', async ({page, empFactory}) => {
@@ -1440,7 +1444,7 @@ const aggregateOptions = upstreams => ({config:{
   models:['first','second'].map(id => ({id:id + '/fixture-model', provider:id, upstream_id:'fixture-model', context_window:64000, enabled:true}))
 }});
 
-test('S11c2 routing reopens after a conflict and keeps the first tab’s image route', async ({page, context, empFactory}) => {
+test('S11c2 saving memory routing preserves another tab’s image route', async ({page, context, empFactory}) => {
   const emp = await empFactory({catalog:[{slug:'gpt-fixture', display_name:'Fixture GPT', context_window:64000, visibility:'list', supported_in_api:true}]});
   await emp.login(page);
   const other = await secondTab(context, emp);
@@ -1453,10 +1457,6 @@ test('S11c2 routing reopens after a conflict and keeps the first tab’s image r
   await expect.poll(async () => (await emp.storedConfig()).image_routing.mode).toBe('auto');
   await model.selectOption('gpt-fixture');
   await savePanel(other);
-  await expect(dialog(other).locator('#modal_status')).toContainText('Configuration changed elsewhere');
-  await expect(imageMode(other)).toHaveValue('auto');
-  await model.selectOption('gpt-fixture');
-  await savePanel(other);
   await expect.poll(() => emp.storedConfig()).toMatchObject({memory_model:'gpt-fixture', image_routing:{mode:'auto'}});
 });
 
@@ -1464,6 +1464,7 @@ test('S11c2 routing reports the rejected write and the subsequent refresh failur
   await emp.login(page);
   await openRouting(page);
   await changeOtherSetting(context, emp);
+  await dialog(page).locator('#routing_image_mode').selectOption('auto');
   await page.route('**/api/config', route => route.request().method() === 'GET'
     ? route.fulfill({status:503, json:{error:{message:'Fixture refresh unavailable'}}}) : route.fallback());
   await savePanel(page);
@@ -1785,9 +1786,10 @@ test('S11c2fix2 a model editor conflict keeps the service locked to the managed 
   await expect(dialog(page).locator('#modal_model_provider')).toBeDisabled();
   await other.evaluate(() => {
     const config = draftFor(), candidate = config.copy();
-    candidate.auto_enable_on_start = !candidate.auto_enable_on_start;
+    candidate.providers.find(item => item.id === 'first').api_key = 'replacement-key';
     return config.save('', candidate);
   });
+  await dialog(page).locator('#modal_model_context').fill('48000');
   await dialog(page).getByRole('button', {name:'Save model', exact:true}).click();
   await expect(dialog(page).locator('#modal_status')).toContainText('Configuration changed elsewhere');
   await expect(dialog(page).locator('#modal_model_provider')).toBeDisabled();

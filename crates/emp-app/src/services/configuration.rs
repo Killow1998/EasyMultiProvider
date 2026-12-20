@@ -173,6 +173,19 @@ mod test_access {
     }
 }
 
+fn replaced_keys(candidate: &Value) -> impl Iterator<Item = &str> {
+    candidate["providers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|provider| {
+            provider["api_key"]
+                .as_str()
+                .is_some_and(|key| !key.is_empty())
+        })
+        .filter_map(|provider| provider["id"].as_str())
+}
+
 impl<'a> ConfigurationEdit<'a> {
     pub(crate) fn published(&self) -> &Arc<Value> {
         self.current.published()
@@ -215,7 +228,7 @@ impl<'a> ConfigurationEdit<'a> {
             let result = derived(&saved, files)?;
             Ok::<_, E>((saved, result))
         })?;
-        self.current.0.publish(saved);
+        self.current.0.publish(saved, replaced_keys(candidate));
         Ok(result)
     }
 
@@ -233,7 +246,9 @@ impl<'a> ConfigurationEdit<'a> {
             activate(&mut || {
                 files.commit();
                 if let Some(saved) = saved.take() {
-                    self.current.0.publish(saved);
+                    self.current
+                        .0
+                        .publish(saved, candidate.into_iter().flat_map(replaced_keys));
                 }
             })
         })
@@ -249,7 +264,7 @@ impl<'a> ConfigurationEdit<'a> {
         match self.persist(candidate, &mut files) {
             Ok(saved) => {
                 files.commit();
-                self.current.0.publish(saved);
+                self.current.0.publish(saved, replaced_keys(candidate));
                 Ok(())
             }
             Err(error) => {
@@ -271,7 +286,10 @@ impl<'a> ConfigurationEdit<'a> {
             &self.store.vault,
             self.store.official_models,
         )?;
-        self.current.0.publish(saved);
+        self.current.0.publish(
+            saved,
+            summary.overwritten_providers.iter().map(String::as_str),
+        );
         Ok(summary)
     }
 
@@ -287,7 +305,7 @@ impl<'a> ConfigurationEdit<'a> {
             &self.store.vault,
             self.store.official_models,
         )?;
-        self.current.0.publish(saved);
+        self.current.0.publish(saved, replaced_keys(target));
         Ok(())
     }
 }

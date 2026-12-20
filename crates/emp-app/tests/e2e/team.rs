@@ -1709,17 +1709,17 @@ fn guardian_preserves_personal_and_team_access_when_workspace_is_offline() {
     }));
     assert_eq!(imported.status, 200, "{}", imported.text());
 
-    let assert_legacy_review = |token: &str| {
+    let assert_review = |request: &Value, token: &str| {
         fixture.subscription.reply_response_script(&[json!({
             "id":"resp_legacy_review","object":"response","status":"completed","model":"codex-auto-review",
             "output":[{"id":"msg_review","type":"message","status":"completed","role":"assistant",
                 "content":[{"type":"output_text","text":"FIXTURE_COMPLETE","annotations":[]}]}]
         })]);
-        let reply = send_owner(&legacy_review);
+        let reply = send_owner(request);
         assert_eq!(
             reply.status,
             200,
-            "legacy review, personal={}: {}",
+            "review, personal={}: {}",
             token == personal_token,
             reply.text()
         );
@@ -1741,8 +1741,14 @@ fn guardian_preserves_personal_and_team_access_when_workspace_is_offline() {
         );
         fixture.subscription.assert_idle();
     };
-    assert_legacy_review(&fixture.token);
+    assert_review(&legacy_review, &fixture.token);
     fixture.server.stop();
+    let mut private_review = guardian(
+        &format!("personal-review/{SHARED_MODEL}"),
+        "offline-private",
+    );
+    private_review["stream"] = json!(true);
+    assert_review(&private_review, &personal_token);
     denied(
         send_owner(&json!({"model":SHARED_MODEL,"input":"Protected native Team request"})),
         503,

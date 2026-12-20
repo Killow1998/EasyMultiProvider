@@ -126,7 +126,8 @@
 <script src="/assets/management-client.js"></script>
 <script src="/assets/management-events.js"></script>
 <script src="/assets/quota-display.js"></script>
-<script src="/assets/context-help.js"></script><script src="/assets/settings.js"></script><script src="/assets/copy-modules.js"></script><script src="/assets/module-settings.js"></script>
+<script src="/assets/context-help.js"></script><script src="/assets/config-draft.js"></script>
+<script src="/assets/settings.js"></script><script src="/assets/copy-modules.js"></script><script src="/assets/module-settings.js"></script>
 <script src="/assets/collaboration-comparison.js"></script>
 <script src="/assets/module-panel.js"></script>
 <script src="/assets/routing-settings.js"></script>
@@ -740,38 +741,6 @@ function syncSavedCatalog() {
   });
   return catalogSync;
 }
-function draftFor(rebuild, source = state) {
-  const snapshot = structuredClone(source);
-  const {instance, revision} = snapshot;
-  return {
-    snapshot,
-    copy:() => structuredClone(snapshot),
-    async save(message, candidate, {current, reopen = rebuild} = {}) {
-      const view = modalNavigation;
-      const visible = current ?? (() => modalNavigation === view);
-      try {
-        await refreshConfiguration({method:'POST', body:JSON.stringify({...candidate, instance, revision})});
-      } catch (error) {
-        if (error.payload?.error?.code !== 'config_revision_conflict') throw error;
-        try { await refreshConfiguration(); }
-        catch (refreshError) {
-          throw new Error(tr('core.config_revision_conflict_refresh_failed', {error:refreshError.message}), {cause:error});
-        }
-        const conflict = tr('core.config_revision_conflict');
-        if (visible() && reopen) {
-          if (await reopen() === false) {
-            closeModal();
-            notice(tr('core.config_object_removed'), true);
-          } else $('modal_status').textContent = conflict;
-        }
-        throw new Error(conflict, {cause:error});
-      }
-      if (message) notice(message);
-      void syncSavedCatalog();
-    }
-  };
-}
-
 function subscriptionPlanKey(value) {
   const normalized = String(value || '').trim().toLowerCase().replace(/[\s-]+/g,'_');
   const aliases = {prolite:'prolite',pro_lite:'prolite',lite_pro:'prolite',promax:'promax',pro_max:'promax',chatgpt_plus:'plus',chatgpt_pro:'pro',team:'business',enterprise:'business',edu:'business'};

@@ -240,7 +240,7 @@ test('reports removed pairings once and keeps a new same-model pairing after res
 });
 
 test.describe('S11cdfix Aero configuration ordering and receipts', () => {
-  test(`removes a committed pairing while refresh is pending and reports refresh failure`, async ({page, empFactory, responseGates}) => {
+  test('keeps a pairing deletion and a concurrent preference when saving after a failed refresh', async ({page, empFactory, responseGates}) => {
     test.skip(!aeroPackage, 'Set the Aero package path from the module packager');
     const emp = await startAero(page, empFactory);
     await aeroEntry(page).click();
@@ -284,11 +284,11 @@ test.describe('S11cdfix Aero configuration ordering and receipts', () => {
     const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/config'
       && response.request().method() === 'POST');
     await autostart.click();
-    expect((await saved).status()).toBe(409);
-    await expect(dialog(page).locator('#modal_status')).toContainText('Configuration changed elsewhere');
+    expect((await saved).status()).toBe(200);
     const config = await emp.storedConfig();
     expect(config.aero_profiles).toEqual([]);
-    expect(config.auto_enable_on_start).toBe(false);
+    expect(config.catalog_show_context).toBe(false);
+    expect(config.auto_enable_on_start).toBe(true);
   });
 
   test('keeps a pairing saved in another tab through a visibility refresh', async ({page, context, empFactory}) => {

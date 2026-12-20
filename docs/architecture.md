@@ -253,6 +253,17 @@ credential locking and account-state settlement. HTTP handlers receive results
 without orchestrating transactions. CLI listener overrides are an explicit,
 non-persistent startup operation. Raw mutation is available only to test fixtures.
 
+The instance and revision on a configuration snapshot order replies. WebUI
+drafts also send `draft_changes`: changed settings and the keys added, edited
+or removed in each collection. For an older draft from this instance, the
+server applies only those edits to the latest snapshot, then runs the usual
+validation and commit. In-memory last-edit revisions track user settings,
+not quota or protocol observations. Replacing a provider key also invalidates
+pending edits to its models. An overlapping edit, a different instance, or
+a stale request without a change list still returns 409. If the configuration
+changes during out-of-lock module validation, that validation cannot authorize
+a commit against a different snapshot.
+
 Preserve refresh-lock -> configuration-lock -> history-store-lock ordering,
 transaction rollback and credential-rotation draining. A failed validation or
 commit must not publish success. Keep flexible stored JSON and opaque upstream
@@ -980,10 +991,10 @@ never sends it upstream. Existing subscription/API authentication is retained.
 Native subscription consumers share one validated credential-header reader.
 Auto Review follows the conversation’s subscription or OpenAI CPA Responses
 source. Guardian classification and review retain their distinct models.
-For a classifier, EMP looks up the authenticated caller and parent thread,
-including the parent turn when supplied. A later turn cannot redirect an
-earlier approval. If the original route cannot be verified, EMP requests
-manual approval instead of choosing another account or a chat model.
+Both stages use the authenticated caller, parent thread and parent turn
+when Codex supplies a turn ID. A later turn cannot redirect an earlier
+approval. If the original route cannot be verified, EMP returns an error
+with a manual approval hint. Only Codex selects the effective reviewer.
 
 `emp-codex::quota::DeviceLogin` reuses the verified executable, isolated home,
 bounded pipes and child-tree cleanup of the quota helper. Official app-server

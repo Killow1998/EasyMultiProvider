@@ -253,7 +253,7 @@ impl QuotaSnapshot {
 }
 
 fn save_native_quota(state: &ServerState, quota: &Value) -> Result<(), QuotaError> {
-    let previous = catalog::native_plan(state);
+    let previous = catalog::native_quota_plan(state);
     state.backend.quota.set_native_quota(Some(quota.clone()))?;
     if previous != catalog::subscription_plan(quota) {
         catalog::account_source_changed(state, "@native");
