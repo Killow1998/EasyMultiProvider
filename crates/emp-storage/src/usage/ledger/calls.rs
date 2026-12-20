@@ -244,13 +244,14 @@ impl UsageLedger {
     /// The last completed conversation turn identifies its account across restarts.
     /// Auxiliary jobs must never replace the conversation's selected route.
     pub fn latest_conversation_call(&self, thread: &str) -> Result<Option<Value>> {
-        self.latest_conversation_call_for(thread, None)
+        self.latest_conversation_call_for(thread, None, None)
     }
 
     pub fn latest_conversation_call_for(
         &self,
         thread: &str,
         caller: Option<&str>,
+        turn: Option<&str>,
     ) -> Result<Option<Value>> {
         let _guard = self.lock.lock().map_err(|_| UsageError)?;
         rows(
@@ -259,10 +260,12 @@ impl UsageLedger {
              AND state='completed' AND COALESCE(json_extract(facts,'$.session_kind'),'')
              NOT IN ('review','memory','memory_extraction','memory_consolidation')
              AND (?2 IS NULL OR COALESCE(json_extract(facts,'$.caller_id'),'local')=?2)
+             AND (?3 IS NULL OR json_extract(facts,'$.turn_id')=?3)
              ORDER BY finished_at DESC,request_id DESC LIMIT 1",
             &[
                 SqlValue::Text(thread.into()),
                 caller.map_or(SqlValue::Null, |caller| SqlValue::Text(caller.into())),
+                turn.map_or(SqlValue::Null, |turn| SqlValue::Text(turn.into())),
             ],
         )?
         .first()

@@ -77,6 +77,129 @@ fn guardian_uses_the_dedicated_model_with_the_conversations_credentials() {
     }
 }
 
+#[test]
+fn guardian_classifier_keeps_luna_on_the_parent_cpa_and_rejects_unbound_turns() {
+    let upstream = OneShotUpstream::start_repeated_wire(
+        200,
+        "application/json",
+        None,
+        7,
+        vec![br#"{"id":"upstream","object":"response","status":"completed","output":[]}"#.to_vec()],
+    );
+    let (_directory, server, config) =
+        make_review_server(&upstream.base_url(), &[], Some("regular"));
+    std::fs::write(
+        config["native_catalog_path"].as_str().unwrap(),
+        br#"{"models":[{"slug":"gpt-5.6-luna","supported_in_api":true}]}"#,
+    )
+    .unwrap();
+    {
+        let mut config = server
+            .state
+            .backend
+            .configuration
+            .test_config()
+            .lock()
+            .unwrap();
+        config["providers"] = json!([{"id":"pool","name":"CPA","cpa":"codex",
+            "base_url":upstream.base_url(),"protocol":"responses","auth_mode":"api_key",
+            "api_key":"cpa-secret","enabled":true}]);
+        config["models"] = json!([{"id":"pool/chat","provider":"pool",
+            "upstream_id":"gpt-6.3-astra","enabled":true}]);
+    }
+    let send = |body: Value| {
+        post(
+            &server,
+            "/v1/responses",
+            body.to_string().as_bytes(),
+            &[&session_header(&server)],
+        )
+    };
+    let parent = send(json!({"model":"pool/chat","input":"parent","stream":false,
+        "client_metadata":{"x-codex-turn-metadata":json!({
+            "thread_id":"source","turn_id":"current"
+        }).to_string()}
+    }));
+    assert!(parent.starts_with("HTTP/1.1 200"), "{parent}");
+    assert_eq!(upstream.observed().2["model"], "gpt-6.3-astra");
+    let classify = |source: Option<&str>, turn: &str| {
+        json!({"model":"gpt-5.6-luna","input":"classify","stream":false,
+            "client_metadata":{"x-openai-subagent":"guardian","x-codex-turn-metadata":json!({
+                "thread_id":"classifier","turn_id":"classification","parent_turn_id":turn,
+                "guardian_classifier_source_thread_id":source,
+                "thread_source":"guardian_classifier","turn_trigger":"guardian_classifier"
+            }).to_string()}
+        })
+    };
+    let reply = send(classify(Some("source"), "current"));
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let (_, headers, body) = upstream.observed();
+    assert_eq!(headers["authorization"], "Bearer cpa-secret");
+    assert_eq!(body["model"], "gpt-5.6-luna");
+    for (header, metadata) in [
+        ("x-codex-guardian: reviewer", json!({})),
+        (
+            "x-codex-guardian: classifier",
+            json!({"x-codex-guardian":"reviewer"}),
+        ),
+    ] {
+        let request = json!({"model":"codex-auto-review","input":"review",
+            "stream":false,"client_metadata":metadata});
+        let reviewer = post(
+            &server,
+            "/v1/responses",
+            request.to_string().as_bytes(),
+            &[
+                &session_header(&server),
+                header,
+                "x-codex-parent-thread-id: source",
+            ],
+        );
+        assert!(reviewer.starts_with("HTTP/1.1 200"), "{reviewer}");
+        let (_, headers, body) = upstream.observed();
+        assert_eq!(headers["authorization"], "Bearer cpa-secret");
+        assert_eq!(body["model"], "codex-auto-review");
+    }
+    let reply = send(json!({
+        "model":"gpt-5.6-luna","input":"classify","stream":false,
+        "client_metadata":{"x-codex-guardian":"classifier","x-codex-parent-thread-id":"source"}
+    }));
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert_eq!(upstream.observed().1["authorization"], "Bearer cpa-secret");
+    let next = send(
+        json!({"model":"gpt-5.6-luna","input":"ordinary","stream":false,
+            "client_metadata":{"x-codex-turn-metadata":json!({
+                "thread_id":"source","turn_id":"later","guardian_classifier_source_thread_id":null
+            }).to_string()}
+        }),
+    );
+    assert!(next.starts_with("HTTP/1.1 200"), "{next}");
+    assert_eq!(
+        upstream.observed().1["authorization"],
+        "Bearer native-secret"
+    );
+    let mut delayed = classify(Some("source"), "current");
+    delayed["client_metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("x-openai-subagent");
+    let reply = send(delayed);
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert_eq!(upstream.observed().1["authorization"], "Bearer cpa-secret");
+    for body in [classify(None, "current"), classify(Some("source"), "next")] {
+        let reply = send(body);
+        assert!(
+            reply.starts_with("HTTP/1.1 503") && reply.contains("手动审批"),
+            "{reply}"
+        );
+    }
+    let mut unsupported = classify(Some("source"), "current");
+    unsupported["model"] = json!("other");
+    let reply = send(unsupported);
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    server.shutdown().unwrap();
+}
+
 pub(super) fn make_review_server(
     base_url: &str,
     accounts: &[Value],
