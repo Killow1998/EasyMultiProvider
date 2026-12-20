@@ -197,7 +197,14 @@ The header **Settings** button groups automatic activation, Codex web search for
 external models, and routing. Auto Review uses the dedicated review model on the conversation’s subscription
 or OpenAI CPA Responses service. If that service cannot review, switch to
 manual approval in Codex. EMP does not send the review to another account or
-the chat model.
+the chat model. Codex decides whether to prompt you or request automatic
+review. A team server outage blocks requests that need a team budget check,
+not reviews on an independent subscription or CPA service.
+
+The legacy `auto_review_fallback` setting no longer selects a route. You
+do not need to change it. `background_compaction` controls whether Codex
+can start summarizing a long conversation in the background. Turning it
+off may leave more work for the next turn; it does not select an account.
 
 Open **Settings → Native services → Image and memory routing**.
 Image generation and editing can follow the
@@ -291,9 +298,12 @@ icon in color or monochrome, or a square SVG up to 1 MB. The selection is saved
 on this device and updates the browser tab, tray, desktop shortcuts and
 macOS application/Dock icon.
 
-On Windows, normal startup connects Codex through `localhost` so local proxy
+On Windows and macOS, normal startup connects Codex through `localhost` so local proxy
 exceptions apply. EMP automatically upgrades its previous numeric loopback
 setting on the same port and preserves the original settings for restoration.
+If only built-in models appear and Codex reports a 502 fetching `/v1/models`,
+check that the proxy bypasses both `localhost` and `127.0.0.1`. A Native
+login fetches the live list, while EMP Local Key uses a local catalog file.
 No special launch command is needed. An already-open Codex client may need a
 normal restart after its current work finishes to load changed settings.
 

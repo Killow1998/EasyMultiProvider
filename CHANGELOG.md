@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.16.10 (2026-12-20)
+
+### 中文
+
+- **添加服务时不再因无关的配置变化而要求重填。** 后台刷新额度、另一个窗口修改其他设置时，仍可直接保存。两边修改同一个服务时，EMP 仍会提示冲突，避免覆盖已保存的改动。
+- **切换账号后，之前的自动审查仍使用原来的账号。** Codex 提供原回合编号时，即使审查迟到，也不会误用刚切换到的 Native 或团队订阅。无法核对来源时会提示重试或手动审批。
+- **刚登录时，模型列表也会按订阅方案筛选。** 在首次读取额度之前，EMP 先参考 Native 登录中的方案，隐藏目录明确标注当前方案不可用的模型。其他服务的模型不受影响。
+
+### English
+
+- **Adding a service no longer requires starting over after an unrelated change.** You can save while quota refreshes or another tab changes a different setting. EMP still flags conflicting edits to the same service instead of overwriting them.
+- **Pending reviews stay with the original account.** When Codex identifies the originating turn, switching to Native or a team subscription no longer redirects its review. If EMP cannot verify the source, it suggests retrying or switching to manual approval.
+- **The model picker respects your plan before the first quota check.** EMP uses the plan from your Native sign-in to hide models explicitly unavailable on that plan. Models from other services are unaffected.
+
 ## 0.16.9 (2026-12-19)
 
 ### 中文
