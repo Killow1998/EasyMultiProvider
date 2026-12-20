@@ -872,6 +872,13 @@ fn directory_and_profile_share_rolling_windows_and_visibility() {
             )
             .unwrap();
     }
+    let manager = workspace.authenticate(token).unwrap();
+    let overview = workspace.overview(&manager).unwrap();
+    assert_eq!(overview["mine"]["lifetime"]["spend_nanos"], 500);
+    assert_eq!(overview["mine"]["today"], overview["today"]);
+    let own = workspace.overview(&viewer).unwrap();
+    assert_eq!(own["lifetime"]["requests"], 0);
+    assert!(own.get("mine").is_none());
     let list = workspace.profiles(&viewer).unwrap();
     let owner = &list["members"][0];
     assert_eq!(owner["member"], admin);

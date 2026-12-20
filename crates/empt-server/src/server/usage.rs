@@ -187,19 +187,39 @@ impl Workspace {
         } else {
             None
         };
-        let mut query = self.db.prepare(
-            "SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens),
+        let totals = |personal: bool| -> Result<Value> {
+            let scope = if personal { "AND member=?3" } else { "" };
+            let sql = format!(
+                "SELECT COUNT(*),SUM(input_tokens),SUM(output_tokens),
                     SUM(COALESCE(actual_nanos,estimate_nanos)),
-                    COUNT(CASE WHEN actual_nanos IS NULL AND estimate_nanos IS NULL THEN 1 END)
-             FROM usage WHERE (member=? OR ?) AND finished_at>=? AND finished_at<=?",
-        )?;
-        let mut period = |start| {
-            query.query_row(params![who.member,who.role.can_manage(),start,at], |row| {
-                Ok(json!({"requests":row.get::<_,i64>(0)?,
-                    "input_tokens":row.get::<_,Option<i64>>(1)?,"output_tokens":row.get::<_,Option<i64>>(2)?,
-                    "spend_nanos":row.get::<_,Option<i64>>(3)?,"unknown_cost_requests":row.get::<_,i64>(4)?}))
-            })
+                    COUNT(*) FILTER (WHERE actual_nanos IS NULL AND estimate_nanos IS NULL),
+                    COUNT(*) FILTER (WHERE finished_at>=?1),
+                    SUM(input_tokens) FILTER (WHERE finished_at>=?1),
+                    SUM(output_tokens) FILTER (WHERE finished_at>=?1),
+                    SUM(COALESCE(actual_nanos,estimate_nanos)) FILTER (WHERE finished_at>=?1),
+                    COUNT(*) FILTER (WHERE finished_at>=?1 AND actual_nanos IS NULL AND estimate_nanos IS NULL)
+                 FROM usage WHERE finished_at BETWEEN 0 AND ?2 {scope}"
+            );
+            let mut query = self.db.prepare(&sql)?;
+            let mut args = params![day, at, who.member];
+            if !personal {
+                args = &args[..2];
+            }
+            Ok(query.query_row(args, |row| {
+                let period = |col: usize| -> rusqlite::Result<Value> {
+                    Ok(json!({"requests":row.get::<_,i64>(col)?,
+                        "input_tokens":row.get::<_,Option<i64>>(col+1)?,
+                        "output_tokens":row.get::<_,Option<i64>>(col+2)?,
+                        "spend_nanos":row.get::<_,Option<i64>>(col+3)?,
+                        "unknown_cost_requests":row.get::<_,i64>(col+4)?}))
+                };
+                Ok(json!({"today":period(5)?,"lifetime":period(0)?}))
+            })?)
         };
+        let mut summary = totals(!who.role.can_manage())?;
+        if who.role.can_manage() {
+            summary["mine"] = totals(true)?;
+        }
         let mode = self.budget_mode()?;
         let reset = self.weekly_reset()?;
         let weekly = match (&reset, mode) {
@@ -210,11 +230,14 @@ impl Workspace {
             }
             _ => Value::Null,
         };
-        Ok(
-            json!({"created_at":created,"joined_at":joined,"members":members,
-            "budget_nanos":limit,"today":period(day)?,"lifetime":period(0)?,"weekly_budget":weekly,
-            "weekly_reset":reset,"budget_mode":mode}),
-        )
+        summary["created_at"] = json!(created);
+        summary["joined_at"] = json!(joined);
+        summary["members"] = json!(members);
+        summary["budget_nanos"] = json!(limit);
+        summary["weekly_budget"] = weekly;
+        summary["weekly_reset"] = json!(reset);
+        summary["budget_mode"] = json!(mode);
+        Ok(summary)
     }
 
     pub(super) fn usage(&self, who: &Identity, period: Period) -> Result<Value> {
