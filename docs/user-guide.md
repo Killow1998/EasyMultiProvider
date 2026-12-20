@@ -201,8 +201,8 @@ the chat model. Codex decides whether to prompt you or request automatic
 review. A team server outage blocks requests that need a team budget check,
 not reviews on an independent subscription or CPA service.
 
-The legacy `auto_review_fallback` setting no longer selects a route. You
-do not need to change it. `background_compaction` controls whether Codex
+The `auto_review_fallback` setting has no effect on routing.
+`background_compaction` controls whether Codex
 can start summarizing a long conversation in the background. Turning it
 off may leave more work for the next turn; it does not select an account.
 
