@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.16.9 (2026-12-19)
+
+### 中文
+
+- **修复长对话压缩后又反复压缩的问题。** 部分网关会把旧历史和压缩指令拼回新对话。现在 Codex 替换整段上下文时，EMP 会为这类外部服务重新建立连接。普通追问仍沿用原连接，Native 不变。
+- **修复自动审查选错服务的问题。** 分类请求跟随原对话的服务，保留 Codex 指定的分类模型。无法确认来源时提示切换为手动审批，不改用本机账号。
+- **大账本查询更快。** 有新调用时只重算受影响的时段，自动刷新不再反复打断正在加载的报表。调用明细和汇总显示同一时刻的数据。
+- **强制退出或重启后也能继续下载。** 重新打开 EMP，再次点击同一版本的更新即可复用已校验的部分。模组下载进度直接显示在对应行，安装结束后恢复介绍。
+- **团队空间看板加载更快。** 团队模组 0.11.3 搭配服务端 0.1.1，管理员一次请求即可查看团队和个人的用量汇总。仍可连接旧版服务端。
+- **改善 macOS 代理环境下的模型发现。** 本机接入地址改用 localhost，兼容只为该主机名设置代理例外的环境。
+
+### English
+
+- **Fixed repeated compaction on some gateways.** When Codex replaces its context, EMP opens a fresh WebSocket to the stateful external service so the gateway cannot append the old history and compaction prompt. Follow-ups still reuse the connection. Native is unchanged.
+- **Fixed Auto Review classification going to the wrong service.** EMP keeps the classifier selected by Codex on the original conversation’s service. If EMP cannot identify the source, it asks for manual approval instead of switching to the local account.
+- **Faster reports on large ledgers.** New calls invalidate only the affected periods. Automatic refresh no longer interrupts reports in progress, and call details and totals use the same snapshot.
+- **Resume downloads after a forced exit or reboot.** Retry the same update to reuse verified data. Module progress now appears in the module row, with the description restored after installation.
+- **Faster team dashboards.** Team module 0.11.3 and server 0.1.1 fetch team and personal totals for administrators in one request. The module also works with older servers.
+- **Improved model discovery on macOS** for proxies that bypass localhost but not numeric loopback addresses.
+
 ## 0.16.8 (2026-12-19)
 
 ### 中文
