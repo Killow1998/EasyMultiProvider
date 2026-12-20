@@ -36,26 +36,34 @@ pub(crate) fn with_guardian_metadata(
     let source = turn["guardian_classifier_source_thread_id"]
         .as_str()
         .filter(|id| !id.is_empty());
-    let role = metadata["x-codex-guardian"]
-        .as_str()
-        .or_else(|| incoming.get("x-codex-guardian").map(String::as_str));
-    let classifier = role == Some("classifier")
-        || turn["thread_source"] == "guardian_classifier"
-        || turn["turn_trigger"] == "guardian_classifier"
-        || source.is_some();
-    if classifier {
-        incoming.insert("x-codex-guardian".into(), "classifier".into());
-        if let Some(id) = turn["parent_turn_id"]
-            .as_str()
-            .or_else(|| metadata["x-codex-parent-turn-id"].as_str())
-            .or_else(|| metadata["parent_turn_id"].as_str())
+    let role = metadata["x-codex-guardian"].as_str().or_else(|| {
+        if turn["thread_source"] == "guardian_review" || turn["turn_trigger"] == "guardian_review" {
+            Some("reviewer")
+        } else if source.is_some()
+            || turn["thread_source"] == "guardian_classifier"
+            || turn["turn_trigger"] == "guardian_classifier"
         {
-            incoming.insert("x-codex-parent-turn-id".into(), id.into());
+            Some("classifier")
+        } else {
+            incoming.get("x-codex-guardian").map(String::as_str)
         }
-    } else if role == Some("reviewer") {
-        incoming.insert("x-codex-guardian".into(), "reviewer".into());
-    } else if metadata["x-openai-subagent"] != "guardian" && !is_guardian_request(&incoming) {
-        return incoming;
+    });
+    match role {
+        Some(role @ ("classifier" | "reviewer")) => {
+            incoming.insert("x-codex-guardian".into(), role.into());
+        }
+        _ if metadata["x-openai-subagent"] != "guardian" && !is_guardian_request(&incoming) => {
+            return incoming;
+        }
+        _ => {}
+    }
+    if let Some(id) = turn["parent_turn_id"]
+        .as_str()
+        .or_else(|| metadata["x-codex-parent-turn-id"].as_str())
+        .or_else(|| metadata["parent_turn_id"].as_str())
+        .filter(|id| !id.is_empty())
+    {
+        incoming.insert("x-codex-parent-turn-id".into(), id.into());
     }
     incoming.insert("x-openai-subagent".into(), "guardian".into());
     if let Some(parent) = source.or_else(|| metadata["x-codex-parent-thread-id"].as_str()) {
@@ -80,10 +88,7 @@ pub(crate) fn conversation_route(
     let caller = incoming
         .get("x-emp-caller-id")
         .map_or("local", String::as_str);
-    let parent_turn = incoming
-        .get("x-codex-parent-turn-id")
-        .filter(|_| is_classifier(incoming))
-        .map(String::as_str);
+    let parent_turn = incoming.get("x-codex-parent-turn-id").map(String::as_str);
     state
         .backend
         .usage

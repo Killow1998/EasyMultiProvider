@@ -69,20 +69,21 @@ pub(crate) fn prepare_with_config(
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or(RequestPreparationError::ModelRequired)?;
-    let guardian = matches!(operation, RequestOperation::Responses)
-        && context
-            .incoming
-            .is_some_and(auto_review::is_guardian_request);
-    let classifier = guardian && context.incoming.is_some_and(auto_review::is_classifier);
+    let guardian = context.incoming.filter(|headers| {
+        matches!(operation, RequestOperation::Responses)
+            && auto_review::is_guardian_request(headers)
+    });
+    let classifier = guardian.is_some_and(auto_review::is_classifier);
     if classifier && model != auto_review::CLASSIFIER_MODEL_ID {
         return Err(RequestPreparationError::Route(
             RouteResolutionError::AutoReviewUnavailable,
         ));
     }
-    let prior = if classifier || (guardian && model == "codex-auto-review") {
-        let prior =
-            auto_review::conversation_route(state, context.incoming.expect("guardian headers"))
-                .map_err(RequestPreparationError::Route)?;
+    let prior = if let Some(headers) = guardian.filter(|headers| {
+        classifier || model == "codex-auto-review" || headers.contains_key("x-codex-parent-turn-id")
+    }) {
+        let prior = auto_review::conversation_route(state, headers)
+            .map_err(RequestPreparationError::Route)?;
         request.insert("model".into(), prior["route_model"].clone());
         Some(prior)
     } else {
@@ -165,7 +166,7 @@ pub(crate) fn prepare_with_config(
     modules
         .check_route(&route, tier, &budget_owner)
         .map_err(RequestPreparationError::TeamAccess)?;
-    if guardian
+    if guardian.is_some()
         || (matches!(operation, RequestOperation::Responses)
             && auto_review::is_auto_review_model(model))
     {

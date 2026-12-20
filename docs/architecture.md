@@ -991,10 +991,10 @@ never sends it upstream. Existing subscription/API authentication is retained.
 Native subscription consumers share one validated credential-header reader.
 Auto Review follows the conversation’s subscription or OpenAI CPA Responses
 source. Guardian classification and review retain their distinct models.
-For a classifier, EMP looks up the authenticated caller and parent thread,
-including the parent turn when supplied. A later turn cannot redirect an
-earlier approval. If the original route cannot be verified, EMP requests
-manual approval instead of choosing another account or a chat model.
+Both stages use the authenticated caller, parent thread and parent turn
+when Codex supplies a turn ID. A later turn cannot redirect an earlier
+approval. If the original route cannot be verified, EMP returns an error
+with a manual approval hint. Only Codex selects the effective reviewer.
 
 `emp-codex::quota::DeviceLogin` reuses the verified executable, isolated home,
 bounded pipes and child-tree cleanup of the quota helper. Official app-server

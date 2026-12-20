@@ -78,12 +78,12 @@ fn guardian_uses_the_dedicated_model_with_the_conversations_credentials() {
 }
 
 #[test]
-fn guardian_classifier_keeps_luna_on_the_parent_cpa_and_rejects_unbound_turns() {
+fn guardian_keeps_classifier_and_reviewer_on_the_originating_cpa_turn() {
     let upstream = OneShotUpstream::start_repeated_wire(
         200,
         "application/json",
         None,
-        7,
+        9,
         vec![br#"{"id":"upstream","object":"response","status":"completed","output":[]}"#.to_vec()],
     );
     let (_directory, server, config) =
@@ -186,7 +186,25 @@ fn guardian_classifier_keeps_luna_on_the_parent_cpa_and_rejects_unbound_turns() 
     let reply = send(delayed);
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     assert_eq!(upstream.observed().1["authorization"], "Bearer cpa-secret");
-    for body in [classify(None, "current"), classify(Some("source"), "next")] {
+    let review = |model: &str, turn: &str| {
+        json!({"model":model,"input":"review","stream":false,
+            "client_metadata":{"x-openai-subagent":"guardian","x-codex-parent-thread-id":"source",
+                "x-codex-turn-metadata":json!({"thread_source":"guardian_review",
+                    "turn_trigger":"guardian_review","parent_turn_id":turn}).to_string()}
+        })
+    };
+    for model in ["codex-auto-review", "gpt-5.6-luna"] {
+        let reply = send(review(model, "current"));
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let (_, headers, body) = upstream.observed();
+        assert_eq!(headers["authorization"], "Bearer cpa-secret");
+        assert_eq!(body["model"], "codex-auto-review");
+    }
+    for body in [
+        classify(None, "current"),
+        classify(Some("source"), "next"),
+        review("codex-auto-review", "missing"),
+    ] {
         let reply = send(body);
         assert!(
             reply.starts_with("HTTP/1.1 503") && reply.contains("手动审批"),
