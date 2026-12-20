@@ -437,9 +437,11 @@ pub(crate) fn refresh_subscription(
                     "Codex engine version is unavailable; model refresh was not started",
                 ))?;
             let (source, plan) = if id == "@native" {
+                let auth =
+                    crate::services::accounts::native_auth_document(&state.backend.codex.auth_path);
                 (
                     RefreshSource::native(state, config, base, client_version),
-                    super::sources::native_plan(state),
+                    super::sources::native_plan(state, auth.as_ref()),
                 )
             } else {
                 let account = config["accounts"]

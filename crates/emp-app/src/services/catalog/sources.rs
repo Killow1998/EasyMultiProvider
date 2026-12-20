@@ -45,12 +45,23 @@ pub(super) fn apply_plan(catalog: &mut Value, plan: Option<String>) {
     }
 }
 
-pub(crate) fn native_plan(state: &ServerState) -> Option<String> {
+pub(crate) fn native_quota_plan(state: &ServerState) -> Option<String> {
     state
         .backend
         .quota
         .with_native_quota(subscription_plan)
         .flatten()
+}
+
+pub(super) fn native_plan(state: &ServerState, auth: Option<&Value>) -> Option<String> {
+    native_quota_plan(state).or_else(|| {
+        let auth = auth?;
+        let tokens = auth.get("tokens").unwrap_or(auth);
+        ["id_token", "access_token"].into_iter().find_map(|field| {
+            let claims = emp_state::accounts::local_token_claims(tokens[field].as_str()?)?;
+            plan_key(&claims["https://api.openai.com/auth"]["chatgpt_plan_type"])
+        })
+    })
 }
 
 pub(crate) struct CatalogSources {
@@ -107,8 +118,8 @@ impl CatalogSources {
             apply_plan(&mut catalog, subscription_plan(&record["quota"]));
             accounts.insert(id.to_owned(), catalog);
         }
-        apply_plan(&mut native, native_plan(state));
         let native_auth = native_auth_document(&state.backend.codex.auth_path);
+        apply_plan(&mut native, native_plan(state, native_auth.as_ref()));
         let duplicates = emp_state::duplicate_account_status(native_auth.as_ref(), &credentials);
         let native_is_local_key = native_auth
             .as_ref()

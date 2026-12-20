@@ -1,5 +1,5 @@
 use crate::app::ServerState;
-use crate::services::accounts::subscription_auth_headers;
+use crate::services::accounts::{native_auth_document, subscription_auth_headers};
 use serde_json::Value;
 use std::path::Path;
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ pub(crate) use discovery::{
     DiscoveryError, ProviderDiscovery, discover, metadata as model_metadata,
     saved_models as saved_provider_models,
 };
-pub(crate) use sources::{CatalogSources, native_plan, subscription_plan};
+pub(crate) use sources::{CatalogSources, native_quota_plan, subscription_plan};
 pub(super) use validation::validate_update;
 
 pub(crate) fn generated_catalog_path(state: &ServerState) -> PathBuf {
@@ -103,9 +103,10 @@ pub(crate) fn subscription_options(
         .as_ref()
         .map_or(config, |projection| &projection.effective);
     let (catalog, plan) = if id == "@native" {
+        let auth = native_auth_document(&state.backend.codex.auth_path);
         (
             Some(emp_codex::load_native_catalog(config)),
-            sources::native_plan(state),
+            sources::native_plan(state, auth.as_ref()),
         )
     } else {
         let account = config["accounts"]

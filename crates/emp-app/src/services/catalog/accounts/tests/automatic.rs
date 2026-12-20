@@ -264,6 +264,91 @@ fn http_json(wire: &str) -> Value {
 }
 
 #[test]
+fn native_picker_uses_sign_in_plan_until_quota_plan_is_known() {
+    let directory = emp_test_support::fixture_dir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let config = root.join("config.json");
+    let native_catalog = root.join("native.json");
+    let auth = root.join("codex/auth.json");
+    std::fs::create_dir(auth.parent().unwrap()).unwrap();
+    let claims = json!({"https://api.openai.com/auth":{"chatgpt_plan_type":"free"}});
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+    std::fs::write(
+        &auth,
+        json!({"auth_mode":"chatgpt","tokens":{
+            "id_token":format!("fixture.{payload}.fixture"),
+            "access_token":"fixture-only","account_id":"native-fixture"
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &native_catalog,
+        json!({"models":[
+            {"slug":"free-fixture","visibility":"list","available_in_plans":["free","pro"]},
+            {"slug":"paid-fixture","visibility":"list","available_in_plans":["pro"]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &config,
+        json!({
+            "native_catalog_path":native_catalog,
+            "codex_base_url":"http://127.0.0.1:1/v1",
+            "providers":[{"id":"cpa","name":"OpenAI CPA","base_url":"http://127.0.0.1:1/v1",
+                "protocol":"responses","cpa":"codex","api_key":"fixture-only"}],
+            "models":[{"id":"cpa/model","provider":"cpa","upstream_id":"model","enabled":true}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let server = ServerHandle::start_with_config_options(
+        Ipv4Addr::LOCALHOST.into(),
+        0,
+        &config,
+        "missing-test-codex",
+        auth,
+    )
+    .unwrap();
+    let picker = || {
+        let wire = http_request(
+            &server,
+            "GET",
+            "/v1/models?client_version=0.179.0",
+            &[],
+            false,
+        );
+        assert!(wire.starts_with("HTTP/1.1 200"), "{wire}");
+        http_json(&wire)
+    };
+    let visibility = |catalog: &Value, slug: &str| {
+        catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["slug"] == slug)
+            .unwrap_or_else(|| panic!("missing {slug}: {catalog}"))["visibility"]
+            .clone()
+    };
+    let catalog = picker();
+    assert_eq!(visibility(&catalog, "free-fixture"), "list");
+    assert_eq!(visibility(&catalog, "paid-fixture"), "hide");
+    assert_eq!(visibility(&catalog, "OpenAI CPA/model"), "list");
+
+    server
+        .state
+        .backend
+        .quota
+        .set_native_quota(Some(json!({"plan_type":"pro"})))
+        .unwrap();
+    let catalog = picker();
+    assert_eq!(visibility(&catalog, "paid-fixture"), "list");
+    assert_eq!(visibility(&catalog, "OpenAI CPA/model"), "list");
+    server.shutdown().unwrap();
+}
+
+#[test]
 fn subscription_picker_tracks_plan_changes_and_upstream_rejections() {
     let upstream = RefreshCatalogFixture::start(false);
     let directory = emp_test_support::fixture_dir().unwrap();
