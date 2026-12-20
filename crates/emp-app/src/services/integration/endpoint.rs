@@ -2,11 +2,11 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 pub(crate) fn codex_base_url(address: SocketAddr) -> String {
-    base_url_for_platform(address, cfg!(windows))
+    base_url_for_platform(address, cfg!(any(windows, target_os = "macos")))
 }
 
-fn base_url_for_platform(address: SocketAddr, windows: bool) -> String {
-    if windows && address.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) {
+fn base_url_for_platform(address: SocketAddr, use_hostname: bool) -> String {
+    if use_hostname && address.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) {
         format!("http://localhost:{}/v1", address.port())
     } else {
         format!("http://{address}/v1")
@@ -29,7 +29,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_advertises_localhost_without_changing_other_platforms() {
+    fn hostname_only_replaces_the_ipv4_loopback() {
         let address = "127.0.0.1:4200".parse().unwrap();
         assert_eq!(
             base_url_for_platform(address, true),
