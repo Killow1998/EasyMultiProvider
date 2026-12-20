@@ -112,6 +112,14 @@ protocols. A peer generating during prefill ends that attempt without replay,
 repeated tool execution or success attribution; only the final generated turn
 reaches the client and inference accounting.
 
+On stateful external Responses WebSockets, a valid previous response ID
+continues on its original connection. A full replacement window, including
+the first request after portable compaction, starts on a fresh upstream socket.
+This prevents a gateway that translates WebSocket turns into HTTP requests
+from appending the replacement to the previous transcript and replaying
+the compaction prompt. The Codex-facing socket stays open. Native connection
+reuse is unchanged.
+
 Stateless adapters send completions without a resumable ID so Codex sends full
 input, retaining the original ID for accounting and late interrupts. Claude
 stream completion includes each public message once when the CLI repeats its

@@ -73,6 +73,7 @@ impl NativeSession {
         &mut self,
         state: &ServerState,
         plan: &NativeWebSocketPlan,
+        native: bool,
         previous: Option<&str>,
         facts: &mut NativeContinuation,
     ) -> Result<(RouteKey, bool), ContinuationReason> {
@@ -128,7 +129,12 @@ impl NativeSession {
             facts.reason = Some(reason);
             return Err(reason);
         }
-        if route_matches {
+        let stateless = self
+            .upstream
+            .as_ref()
+            .is_some_and(|socket| socket.stateless);
+        let can_reuse_for_full_input = native || stateless;
+        if route_matches && can_reuse_for_full_input {
             return Ok((route_key, false));
         }
         NativeUpstreamConnection::close(&mut self.upstream).await;
