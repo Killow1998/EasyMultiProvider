@@ -1,3 +1,25 @@
+function renderDownloadProgress(meter, download, tr, track = meter) {
+  meter.hidden = !download;
+  if (!download) return;
+  const {received_bytes:received, total_bytes:total, resumed_bytes:resumed} = download;
+  const percent = Math.floor(received * 100 / total);
+  const size = bytes => bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MiB'
+    : bytes >= 1024 ? (bytes / 1024).toFixed(1) + ' KiB' : bytes + ' B';
+  const label = resumed ? tr('transfers.resuming_download', {size:size(resumed)}) : tr('transfers.downloading');
+  const amount = size(received) + ' / ' + size(total) + ' · ' + percent + '%';
+  if (!meter.firstElementChild) {
+    meter.replaceChildren(document.createElement('strong'));
+    if (track === meter) meter.prepend(document.createElement('span'));
+    meter.setAttribute('role', 'progressbar');
+  }
+  if (track === meter) meter.firstElementChild.textContent = label;
+  meter.lastElementChild.textContent = amount;
+  track.style.setProperty('--received', percent + '%');
+  meter.setAttribute('aria-label', label);
+  meter.setAttribute('aria-valuenow', percent);
+  meter.setAttribute('aria-valuetext', amount);
+}
+
 function createUpdates({api,$,tr,t,esc,openModal,notice,getLanguage,releaseHistoryText,showNotes=(node,text)=>{node.textContent=text;},visible,openLink,copyText,isPreview,reload}) {
 let updatePollTimer = null;
 let updatePollGeneration = 0;
@@ -103,12 +125,14 @@ async function checkUpdateHint() {
 }
 function renderUpdate(info) {
   renderUpdateHint(info);
+  const downloads = info.downloads || {};
+  const active = info.state === 'downloading' && (downloads.core || Object.values(downloads)[0]);
   const labels = {
     idle:tr("transfers.check_for_an_available_version"), checking:tr("transfers.checking"),
     no_release:tr("transfers.no_stable_release_is_available"), current:tr("transfers.you_are_up_to_date"),
     available:tr("transfers.version_is_available", {latestVersion:info.latest_version}),
     migration_required:tr("transfers.a_legacy_system_wide_linux_installation_was_detected_exit"),
-    downloading:tr("transfers.downloading_in_the_background", {progress:info.progress}),
+    downloading:tr(active && !downloads.core ? "transfers.preparing_modules" : "transfers.downloading_in_the_background"),
     verifying:tr("transfers.verifying_the_package"), waiting:tr("transfers.download_complete_waiting_for_current_requests_to_finish"),
     installing:tr("transfers.installing_and_restarting_emp_this_page_will_refresh_when"),
     error:updateFailureLabel(info),
@@ -120,8 +144,7 @@ function renderUpdate(info) {
     : tr("transfers.current_version_v", {currentVersion:info.current_version});
   const notes=$('update_notes');
   if(notes)showNotes(notes, releaseHistoryText(info,getLanguage(),tr) || tr(!info.latest_version && ['idle','checking'].includes(info.state) ? "transfers.loading_release_notes" : "transfers.english_release_notes_were_not_provided_see_the_official"));
-  $('update_progress').hidden = !['downloading','verifying'].includes(info.state);
-  $('update_progress').value = Number(info.progress) || 0;
+  renderDownloadProgress($('update_progress'), active, tr);
   const install = $('update_install'); install.disabled=isPreview();if(isPreview())install.title=tr("transfers.preview_only_install_from_the_main_page"); install.hidden = info.state !== 'available' || !info.supported;
   const release = $('update_release'); release.hidden = !info.latest_version && info.manual_update !== 'linux_system_migration';
   const commands = $('update_commands'); commands.hidden = info.manual_update !== 'linux_system_migration';
@@ -176,7 +199,7 @@ async function requestUpdate(operation) {
   finally { if (generation === updatePollGeneration) $('update_install').disabled = isPreview(); }
 }
 async function openUpdate() {
-  openModal(tr("transfers.update_emp"), `<p id="update_version" class="muted"></p><div id="update_status" role="status" aria-live="polite">${tr("transfers.checking")}</div><progress id="update_progress" class="update-progress" max="100" hidden></progress><div class="update-notes"><h3>${tr("transfers.what_changed")}</h3><div id="update_notes" class="update-notes-content">${tr("transfers.loading_release_notes")}</div></div><div id="update_manual" class="muted" hidden><p>${tr("transfers.recommended_download_the_bilingual_linux_installer_exit_emp_then")}</p><p>${tr("transfers.existing_system_install_user_settings_are_kept_source_settings")}</p></div><div class="modal-actions"><button id="update_release" type="button" class="secondary" hidden onclick="openLatestRelease()">${tr("transfers.open_latest_release")}</button><button id="update_commands" type="button" class="secondary" hidden onclick="copyLinuxMigrationCommands()">${tr("transfers.copy_installer_command")}</button><button id="update_install" type="button" data-icon="update" hidden onclick="requestUpdate('install')">${tr("transfers.update_in_background")}</button></div>`, '', null);
+  openModal(tr("transfers.update_emp"), `<p id="update_version" class="muted"></p><div id="update_status" role="status" aria-live="polite">${tr("transfers.checking")}</div><div id="update_progress" class="update-progress" hidden></div><div class="update-notes"><h3>${tr("transfers.what_changed")}</h3><div id="update_notes" class="update-notes-content">${tr("transfers.loading_release_notes")}</div></div><div id="update_manual" class="muted" hidden><p>${tr("transfers.recommended_download_the_bilingual_linux_installer_exit_emp_then")}</p><p>${tr("transfers.existing_system_install_user_settings_are_kept_source_settings")}</p></div><div class="modal-actions"><button id="update_release" type="button" class="secondary" hidden onclick="openLatestRelease()">${tr("transfers.open_latest_release")}</button><button id="update_commands" type="button" class="secondary" hidden onclick="copyLinuxMigrationCommands()">${tr("transfers.copy_installer_command")}</button><button id="update_install" type="button" data-icon="update" hidden onclick="requestUpdate('install')">${tr("transfers.update_in_background")}</button></div>`, '', null);
   if(latestUpdateInfo)renderUpdate(latestUpdateInfo);
   await requestUpdate('check');
 }

@@ -108,15 +108,21 @@ test('usage owns scan cancellation, fallback timers and pricing-save navigation'
   report.stop(); nodes={}; saving.resolve(); await tick();
   assert.equal(timers.size,0,'a late save must not restart polling in another window');
   report.open();
-  const stale=q.calls[1]; report.refresh();
+  const stale=q.calls[1];
+  nodes.usage_report.onchange({target:{dataset:{usageChange:'load'}}});
   assert.equal(stale.options.signal.aborted,true);
   stale.resolve(data); await tick(); assert.equal(nodes.usage_result.innerHTML,'');
+  report.refresh(); report.refresh();
+  assert.equal(q.calls[2].options.signal.aborted,false);
+  assert.equal(q.calls.length,3);
   q.calls[2].resolve({...data,history:{}}); await tick();
   assert.match(nodes.usage_result.innerHTML,/No usage recorded/);
+  assert.equal(q.calls.length,4);
+  q.calls[3].resolve({...data,history:{}}); await tick();
   nodes.usage_report.onclick({target:{closest:() => ({dataset:{usageAction:'scan'}})}});
-  const scan=q.calls[3]; assert.equal(scan.path,'/api/usage/scan');
+  const scan=q.calls[4]; assert.equal(scan.path,'/api/usage/scan');
   report.stop(); nodes={}; assert.equal(scan.options.signal.aborted,true);
-  scan.resolve({}); await tick(); assert.equal(q.calls.length,4);
+  scan.resolve({}); await tick(); assert.equal(q.calls.length,5);
 });
 
 test('account details retain shared reads without updating another service after a save', async () => {

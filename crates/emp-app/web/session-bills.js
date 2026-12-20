@@ -87,5 +87,5 @@ function createSessionBills({api,tr,esc,number,getLanguage}) {
     root.onclick=event=>{const button=event.target.closest('[data-bill-page]');if (!button || button.disabled) return;selected.offset=Math.max(0,selected.offset+(button.dataset.billPage==='next'?20:-20));void load();};
     return load();
   }
-  return {mount,stop};
+  return {mount,stop,whenIdle:callback=>current?.query.whenIdle(callback)};
 }

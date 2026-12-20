@@ -40,6 +40,7 @@ pub struct Snapshot {
     pub release_history: Vec<serde_json::Value>,
     pub release_history_complete: bool,
     pub progress: u8,
+    pub downloads: std::collections::BTreeMap<&'static str, crate::DownloadProgress>,
     pub retry_count: u8,
     pub retry_limit: u8,
     pub error: String,
@@ -249,6 +250,7 @@ impl UpdateManager {
                 .as_ref()
                 .is_none_or(|cached| cached.history_complete(version)),
             progress: 0,
+            downloads: Default::default(),
             retry_count: 0,
             retry_limit: retry::MAX_RETRIES,
             error: if installation_rolled_back {
@@ -404,6 +406,7 @@ impl UpdateManager {
                 release_history: Vec::new(),
                 release_history_complete: true,
                 progress: 0,
+                downloads: Default::default(),
                 retry_count: 0,
                 retry_limit: retry::MAX_RETRIES,
                 error: "update_failed".to_owned(),

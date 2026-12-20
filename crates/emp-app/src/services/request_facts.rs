@@ -11,6 +11,15 @@ fn kind(value: &Value, default: &str) -> String {
         value
     }
 }
+pub(super) fn turn_metadata(body: &Value, from_header: Option<&str>) -> Value {
+    body["client_metadata"]["x-codex-turn-metadata"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or(from_header)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .unwrap_or_default()
+}
+
 pub(super) fn facts(
     body: &Value,
     headers: &BTreeMap<String, String>,
@@ -101,12 +110,7 @@ pub(super) fn facts(
             .find(|(key, _)| key.eq_ignore_ascii_case(wanted))
             .map(|(_, value)| value.as_str())
     };
-    let metadata = body["client_metadata"]["x-codex-turn-metadata"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| header("x-codex-turn-metadata"))
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .unwrap_or(Value::Null);
+    let metadata = turn_metadata(body, header("x-codex-turn-metadata"));
     let text = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     let thread = header("thread-id")
         .map(str::to_owned)
@@ -202,11 +206,7 @@ pub(super) fn memory_kind(
         Some("memory" | "memory_extraction") => return Some("memory_extraction"),
         _ => {}
     }
-    let metadata = body["client_metadata"]["x-codex-turn-metadata"]
-        .as_str()
-        .or_else(|| header("x-codex-turn-metadata"))
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .unwrap_or_default();
+    let metadata = turn_metadata(body, header("x-codex-turn-metadata"));
     match metadata["request_kind"]
         .as_str()
         .or_else(|| metadata["kind"].as_str())

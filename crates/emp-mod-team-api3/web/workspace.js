@@ -226,13 +226,17 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
       }
 
       if (member.role !== 'member') {
-        const [day, all] = await Promise.all([action('usage',{period:'today'}), action('usage',{period:'lifetime'})]);
-        if (!view.isConnected) return;
-        const mine = report => report.rows.find(row => row.member === member.id) || idle;
-        renderBudget(view.querySelector('[data-team-mine-today]'),mine(day));
-        view.querySelector('[data-team-mine-today-tokens]').innerHTML = compact(mine(day));
-        view.querySelector('[data-team-mine-lifetime-tokens]').innerHTML = compact(mine(all));
-        view.querySelector('[data-team-mine-lifetime-usd]').innerHTML = compactSpend(mine(all));
+        let mine = summary.mine;
+        if (!mine) {
+          const own = async period => (await action('usage',{period})).rows.find(row => row.member === member.id) || idle;
+          const [today, lifetime] = await Promise.all([own('today'), own('lifetime')]);
+          if (!view.isConnected) return;
+          mine = {today,lifetime};
+        }
+        renderBudget(view.querySelector('[data-team-mine-today]'),mine.today);
+        view.querySelector('[data-team-mine-today-tokens]').innerHTML = compact(mine.today);
+        view.querySelector('[data-team-mine-lifetime-tokens]').innerHTML = compact(mine.lifetime);
+        view.querySelector('[data-team-mine-lifetime-usd]').innerHTML = compactSpend(mine.lifetime);
       }
     } catch (error) {
       showError(view,error);

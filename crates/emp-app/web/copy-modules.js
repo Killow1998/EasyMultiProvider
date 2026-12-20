@@ -277,6 +277,7 @@ registerUiCopy({
   "modules.workspace_subscription_selection_invalid": ["该订阅不可选，请重新打开上传窗口。", "This subscription is unavailable. Reopen the upload dialog."],
   "modules.username": ["账号", "Username"],
   "modules.vps_administrator": ["VPS 维护者", "VPS maintainer"],
+  "modules.installing": ["正在安装…", "Installing…"],
   "modules.working": ["正在处理…", "Working…"],
   "modules.workspace_management": ["团队管理", "Workspace management"],
   "modules.workspace_url": ["团队地址", "Workspace address"],

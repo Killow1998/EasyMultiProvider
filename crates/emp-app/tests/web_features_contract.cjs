@@ -173,6 +173,9 @@ test('call queries coalesce events and discard stale filters and closed windows'
   outcomeDialogOpen=false; reports.live(); assert.match(content.innerHTML,/fresh/);
   reports.refresh(); reports.refresh(); reports.refresh(); assert.equal(timers.size,1);
   await runTimer(); assert.equal(requests.length,3);
+  reports.refresh(); await runTimer();
+  assert.equal(requests.length,3);
+  assert.equal(requests[2].options.signal.aborted,false);
   reports.stop(); requests[2].resolve(report('after-close')); await tick();
   assert.doesNotMatch(content.innerHTML,/after-close/); assert.equal(timers.size,0);
   reports.openActivity({dataset:{activityKind:'models',activityModels:'[\"service/model\",\"account/model\"]'}});

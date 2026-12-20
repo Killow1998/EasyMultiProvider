@@ -73,7 +73,13 @@ pub(crate) fn prepare_with_config(
         && context
             .incoming
             .is_some_and(auto_review::is_guardian_request);
-    let prior = if guardian && model == "codex-auto-review" {
+    let classifier = guardian && context.incoming.is_some_and(auto_review::is_classifier);
+    if classifier && model != auto_review::CLASSIFIER_MODEL_ID {
+        return Err(RequestPreparationError::Route(
+            RouteResolutionError::AutoReviewUnavailable,
+        ));
+    }
+    let prior = if classifier || (guardian && model == "codex-auto-review") {
         let prior =
             auto_review::conversation_route(state, context.incoming.expect("guardian headers"))
                 .map_err(RequestPreparationError::Route)?;
@@ -163,7 +169,7 @@ pub(crate) fn prepare_with_config(
         || (matches!(operation, RequestOperation::Responses)
             && auto_review::is_auto_review_model(model))
     {
-        route = auto_review::dedicated_route(route, native_api_key)
+        route = auto_review::dedicated_route(route, native_api_key, classifier)
             .map_err(RequestPreparationError::Route)?;
     }
     let pool_model = if route.provider.value().get("cpa").and_then(Value::as_str) == Some("codex") {

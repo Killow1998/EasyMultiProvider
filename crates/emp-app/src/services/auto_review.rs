@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 const AUTO_REVIEW_MODEL_ID: &str = "codex-auto-review";
+pub(super) const CLASSIFIER_MODEL_ID: &str = "gpt-5.6-luna";
 
 pub(crate) fn is_auto_review_model(model: &str) -> bool {
     model == AUTO_REVIEW_MODEL_ID || model.ends_with("/codex-auto-review")
@@ -17,17 +18,48 @@ pub(crate) fn is_guardian_request(incoming: &BTreeMap<String, String>) -> bool {
         .is_some_and(|kind| kind == "guardian")
 }
 
+pub(super) fn is_classifier(incoming: &BTreeMap<String, String>) -> bool {
+    incoming
+        .get("x-codex-guardian")
+        .is_some_and(|kind| kind == "classifier")
+}
+
 pub(crate) fn with_guardian_metadata(
     mut incoming: BTreeMap<String, String>,
     body: &Value,
 ) -> BTreeMap<String, String> {
     let metadata = &body["client_metadata"];
-    if metadata["x-openai-subagent"] == "guardian" || is_guardian_request(&incoming) {
-        for name in ["x-openai-subagent", "x-codex-parent-thread-id"] {
-            if let Some(value) = metadata[name].as_str() {
-                incoming.entry(name.into()).or_insert_with(|| value.into());
-            }
+    let turn = super::request_facts::turn_metadata(
+        body,
+        incoming.get("x-codex-turn-metadata").map(String::as_str),
+    );
+    let source = turn["guardian_classifier_source_thread_id"]
+        .as_str()
+        .filter(|id| !id.is_empty());
+    let role = metadata["x-codex-guardian"]
+        .as_str()
+        .or_else(|| incoming.get("x-codex-guardian").map(String::as_str));
+    let classifier = role == Some("classifier")
+        || turn["thread_source"] == "guardian_classifier"
+        || turn["turn_trigger"] == "guardian_classifier"
+        || source.is_some();
+    if classifier {
+        incoming.insert("x-codex-guardian".into(), "classifier".into());
+        if let Some(id) = turn["parent_turn_id"]
+            .as_str()
+            .or_else(|| metadata["x-codex-parent-turn-id"].as_str())
+            .or_else(|| metadata["parent_turn_id"].as_str())
+        {
+            incoming.insert("x-codex-parent-turn-id".into(), id.into());
         }
+    } else if role == Some("reviewer") {
+        incoming.insert("x-codex-guardian".into(), "reviewer".into());
+    } else if metadata["x-openai-subagent"] != "guardian" && !is_guardian_request(&incoming) {
+        return incoming;
+    }
+    incoming.insert("x-openai-subagent".into(), "guardian".into());
+    if let Some(parent) = source.or_else(|| metadata["x-codex-parent-thread-id"].as_str()) {
+        incoming.insert("x-codex-parent-thread-id".into(), parent.into());
     }
     incoming
 }
@@ -43,15 +75,20 @@ pub(crate) fn conversation_route(
     };
     let parent = incoming
         .get("x-codex-parent-thread-id")
+        .filter(|parent| !parent.is_empty())
         .ok_or_else(unavailable)?;
     let caller = incoming
         .get("x-emp-caller-id")
         .map_or("local", String::as_str);
+    let parent_turn = incoming
+        .get("x-codex-parent-turn-id")
+        .filter(|_| is_classifier(incoming))
+        .map(String::as_str);
     state
         .backend
         .usage
         .ledger
-        .latest_conversation_call_for(parent, Some(caller))
+        .latest_conversation_call_for(parent, Some(caller), parent_turn)
         .map_err(|_| unavailable())?
         .filter(|prior| prior["route_model"].is_string())
         .ok_or_else(unavailable)
@@ -60,6 +97,7 @@ pub(crate) fn conversation_route(
 pub(super) fn dedicated_route(
     route: ResolvedRoute,
     native_api_key: bool,
+    classifier: bool,
 ) -> Result<ResolvedRoute, RouteResolutionError> {
     let provider = route.provider.value();
     let native = route.source == RouteSource::SubscriptionAccount
@@ -70,7 +108,12 @@ pub(super) fn dedicated_route(
         return Err(RouteResolutionError::AutoReviewUnavailable);
     }
     let mut model = route.model.value().clone();
-    model.insert("upstream_id".into(), AUTO_REVIEW_MODEL_ID.into());
+    let upstream = if classifier {
+        CLASSIFIER_MODEL_ID
+    } else {
+        AUTO_REVIEW_MODEL_ID
+    };
+    model.insert("upstream_id".into(), upstream.into());
     resolved_route_from_parts(
         &route.requested_model,
         provider.clone(),

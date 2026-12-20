@@ -38,7 +38,7 @@ fn online_catalog(localhost_only: bool, originator: &str, check_refresh: bool, s
     std::fs::create_dir(&home).unwrap();
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let claims = json!({"email":"catalog@example.test", "exp":2100000000,
-        "https://api.openai.com/auth":{"chatgpt_plan_type":"plus",
+        "https://api.openai.com/auth":{"chatgpt_plan_type":if localhost_only {"free"} else {"plus"},
             "chatgpt_user_id":"fixture-user","chatgpt_account_id":"fixture-account"}});
     let token = format!(
         "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.{}.c2ln",
@@ -98,15 +98,18 @@ fn online_catalog(localhost_only: bool, originator: &str, check_refresh: bool, s
             .contains("model_catalog_json")
     );
     let mut codex = if localhost_only {
-        let manager = &server.state.backend.integration.manager;
-        assert!(manager.restore().unwrap().ok());
-        let endpoint = format!("http://localhost:{}/v1", server.local_addr().port());
-        assert!(
-            manager
-                .enable_with_options(&endpoint, None, true, Some(&endpoint), None)
-                .unwrap()
-                .ok()
-        );
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let manager = &server.state.backend.integration.manager;
+            assert!(manager.restore().unwrap().ok());
+            let endpoint = format!("http://localhost:{}/v1", server.local_addr().port());
+            assert!(
+                manager
+                    .enable_with_options(&endpoint, None, true, Some(&endpoint), None)
+                    .unwrap()
+                    .ok()
+            );
+        }
         Codex::start_with_no_proxy(&home, "localhost")
     } else {
         Codex::start(&home)

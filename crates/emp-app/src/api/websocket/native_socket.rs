@@ -83,8 +83,8 @@ impl NativeSession {
             hooks,
             ..
         } = turn;
-        let portable = route.dialect != emp_domain::Dialect::CodexNative
-            && compaction::has_trailing_compaction_trigger(request_body);
+        let native = route.dialect == emp_domain::Dialect::CodexNative;
+        let portable = !native && compaction::has_trailing_compaction_trigger(request_body);
         let summary = portable.then(|| {
             let mut summary = compaction::compaction_summary_body(request_body);
             summary["previous_response_id"] = request_body["previous_response_id"].clone();
@@ -178,6 +178,7 @@ impl NativeSession {
             .prepare_connection(
                 state,
                 &plan,
+                native,
                 previous,
                 websocket.observation.native_continuation(),
             )
@@ -232,7 +233,6 @@ impl NativeSession {
             )
             .started_at(websocket.observation.execution_started())
             .transport("websocket");
-            let native = route.dialect == emp_domain::Dialect::CodexNative;
             if native {
                 usage.native_credentials(route, &plan.headers, identity.as_deref());
             }

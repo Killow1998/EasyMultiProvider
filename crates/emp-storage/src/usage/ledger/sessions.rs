@@ -9,8 +9,12 @@ pub struct SessionBillPage {
 }
 
 pub(super) fn initialize(connection: &Connection) -> Result<()> {
-    connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS usage_sessions (
+    if connection.table_exists(None, "usage_sessions")? {
+        return Ok(());
+    }
+    let transaction = connection.unchecked_transaction()?;
+    transaction.execute_batch(
+        "CREATE TABLE usage_sessions (
             event_id TEXT NOT NULL, session_id TEXT NOT NULL,
             PRIMARY KEY(event_id,session_id));
          CREATE INDEX IF NOT EXISTS usage_session ON usage_sessions(session_id,event_id);
@@ -22,17 +26,48 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
                AND length(json_extract(facts,'$.usage_event_id')) BETWEEN 1 AND 256
            END;",
     )?;
+    transaction.commit()?;
     Ok(())
 }
 
 pub(super) fn remember(connection: &Connection, id: &str, session: &str) -> Result<()> {
     if !session.is_empty() && session.len() <= 256 && !session.chars().any(char::is_control) {
-        connection.execute(
-            "INSERT OR IGNORE INTO usage_sessions VALUES (?,?)",
-            params![id, session],
-        )?;
+        connection
+            .prepare_cached("INSERT OR IGNORE INTO usage_sessions VALUES (?,?)")?
+            .execute(params![id, session])?;
     }
     Ok(())
+}
+
+pub(super) fn cached_usage<'a>(
+    cache: &'a mut Option<read_cache::CachedRows>,
+    ledger: &UsageLedger,
+    filter: &UsageSeriesFilter,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> Result<read_cache::QueryConnection<'a>> {
+    let events = format!(
+        "SELECT * FROM {} WHERE observed_at>=?1 AND observed_at<?2",
+        source()
+    );
+    let minutes = format!(
+        "SELECT CAST(u.observed_at/60 AS INTEGER)*60 AS observed_at,
+            u.category,u.owner,u.model,{}
+         FROM cached_rows u WHERE u.observed_at>=?1 AND u.observed_at<?2
+         GROUP BY 1,2,3,4",
+        series::aggregate()
+    );
+    let start = (filter.start / 60.).floor() * 60.;
+    let end = (filter.end / 60.).ceil() * 60.;
+    let (connection, ()) = read_cache::CachedRows::select(
+        cache,
+        ledger,
+        &[("cached_rows", &events), ("cached_minutes", &minutes)],
+        "observed_at",
+        start..end,
+        cancelled,
+        |_| Ok(()),
+    )?;
+    Ok(connection)
 }
 
 pub(super) fn source() -> String {
@@ -92,15 +127,8 @@ impl UsageLedger {
             ));
             args.push(SqlValue::Text(json!(ids).to_string()));
         }
-        let mut cache = self.lock.lock().map_err(|_| UsageError)?;
-        let connection = read_cache::CachedRows::select(
-            &mut cache.usage,
-            self,
-            &source(),
-            "observed_at",
-            filter.start..filter.end,
-            cancelled,
-        )?;
+        let mut cache = self.reports.usage.lock().map_err(|_| UsageError)?;
+        let connection = cached_usage(&mut cache, self, filter, cancelled)?;
         connection.execute_batch("DROP TABLE IF EXISTS session_bills")?;
         let source = scoped_source(&connection, scope, "cached_rows")?;
         connection.execute(

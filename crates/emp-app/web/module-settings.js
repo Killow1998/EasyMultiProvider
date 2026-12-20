@@ -110,6 +110,40 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
     return Promise.all([refresh(), onCommitted(row.ui, action)]);
   }
 
+  async function changeModule(payload, row) {
+    const request = api('/api/modules', {method:'POST', body:JSON.stringify(payload)});
+    if (!['install','update'].includes(payload.action)) return request;
+    const meter = document.createElement('div');
+    meter.className = 'module-progress';
+    meter.textContent = tr('modules.working');
+    row.querySelector('.module-description').append(meter);
+    let timer;
+    async function readProgress() {
+      if (!meter.isConnected) return;
+      const info = await api('/api/updates').catch(() => null);
+      if (!meter.isConnected) return;
+      const download = info?.downloads?.[payload.id];
+      if (download) {
+        renderDownloadProgress(meter, download, tr, row);
+      } else if (info && meter.firstElementChild) {
+        row.style.setProperty('--received', '100%');
+        meter.removeAttribute('role');
+        meter.removeAttribute('aria-label');
+        meter.removeAttribute('aria-valuenow');
+        meter.removeAttribute('aria-valuetext');
+        meter.textContent = tr('modules.installing');
+      }
+      timer = setTimeout(readProgress, 500);
+    }
+    timer = setTimeout(readProgress, 250);
+    try { return await request; }
+    finally {
+      clearTimeout(timer);
+      meter.remove();
+      row.style.removeProperty('--received');
+    }
+  }
+
   async function openUpdates(id) {
     const title = tr('modules.check_updates') + ' · ' + moduleText(id);
     const navigation = {back:open};
@@ -133,12 +167,13 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
       return;
     }
     const notes = releaseHistoryText(offer, getLanguage(), tr) || offer.release_notes.trim() || tr('modules.no_release_notes');
-    openModal(title, `<p class="muted">${repair ? '' : current + ' → '}<strong>${esc(offer.latest_version)}</strong></p>
+    openModal(title, `<div id="module_update" class="module-update">
+      <div class="module-description"><p>${repair ? '' : current + ' → '}<strong>${esc(offer.latest_version)}</strong></p></div></div>
       <div class="update-notes"><h3>${tr('transfers.what_changed')}</h3><div class="update-notes-content" id="module_release_notes"></div></div>`,
       tr(repair ? 'modules.reinstall' : 'modules.install_update'), async () => {
         const owner = $('module_release_notes');
         try {
-          await api('/api/modules', {method:'POST', body:JSON.stringify({id,action:'update',revision:offer.revision})});
+          await changeModule({id,action:'update',revision:offer.revision}, $('module_update'));
           offers.delete(id);
           renderUpdateHints();
           await committed(rowFor(id), 'update');
@@ -243,11 +278,9 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
     const change = async button => {
       const actions = button.parentElement.querySelectorAll('button:not(:disabled)');
       actions.forEach(control => control.disabled = true);
-      $('modal_status').textContent = tr('modules.working');
+      $('modal_status').textContent = button.dataset.moduleAction === 'install' ? '' : tr('modules.working');
       try {
-        await api('/api/modules', {method:'POST',body:JSON.stringify({
-          id:button.dataset.moduleId,action:button.dataset.moduleAction
-        })});
+        await changeModule({id:button.dataset.moduleId, action:button.dataset.moduleAction}, button.closest('.module-row'));
         await committed(rowFor(button.dataset.moduleId), button.dataset.moduleAction);
         if (form.isConnected) open();
       } catch (error) {

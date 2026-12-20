@@ -523,22 +523,20 @@ fn cancel_held_migration_during_core_update(hold_package: bool) {
     let deadline = deadline();
     let mut held = held.recv_timeout(deadline.remaining()).unwrap();
     if hold_package {
+        let asset = emp_updater::release::api3_asset(
+            &gateway.id,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        );
+        let checkpoint = fixture
+            .workspace
+            .root
+            .join("state/update-partials")
+            .join(format!("{asset}.part.checkpoint"));
         eventually(
             &deadline,
-            "background downloader wrote the incomplete body",
-            || {
-                fs::read_dir(&fixture.modules)
-                    .ok()?
-                    .filter_map(Result::ok)
-                    .any(|entry| {
-                        entry
-                            .path()
-                            .join("module")
-                            .metadata()
-                            .is_ok_and(|file| file.len() > 0)
-                    })
-                    .then_some(())
-            },
+            "background downloader checkpointed the incomplete body",
+            || checkpoint.is_file().then_some(()),
         );
     }
     start_update(&old, &deadline);

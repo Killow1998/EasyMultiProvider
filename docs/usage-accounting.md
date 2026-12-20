@@ -433,7 +433,11 @@ markups. It does not prove that EMP changes cache hit rates versus native use.
 checkpoints skip unchanged files. Account identity and compatible turn metadata
 determine whether historical and live records describe one call.
 Each report projection reuses one disk-backed row window rather than retaining
-an in-memory copy for each filter.
+an in-memory copy for each filter. Writes mark affected hours, including earlier
+history whose attribution changes when a live receipt arrives. Queries refresh
+those hours and any newly requested time range. A call report reads the page of
+details in the same SQLite snapshot as its summary inputs. Aggregation then
+uses temporary tables, so later receipts can be written while the report runs.
 
 `state/usage.sqlite3` and `state/api_prices.json` live beside the EMP config.
 The ledger survives restarts and does not expire with the diagnostic ring or

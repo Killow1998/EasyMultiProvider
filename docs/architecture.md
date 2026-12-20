@@ -978,8 +978,12 @@ an existing file. Restore removes only an unchanged, owned credential. Caller
 authentication accepts the local key, while native forwarding rejects it and
 never sends it upstream. Existing subscription/API authentication is retained.
 Native subscription consumers share one validated credential-header reader.
-Auto Review follows the actual subscription or OpenAI CPA Responses source.
-It never selects a spare subscription or substitutes a chat model.
+Auto Review follows the conversation’s subscription or OpenAI CPA Responses
+source. Guardian classification and review retain their distinct models.
+For a classifier, EMP looks up the authenticated caller and parent thread,
+including the parent turn when supplied. A later turn cannot redirect an
+earlier approval. If the original route cannot be verified, EMP requests
+manual approval instead of choosing another account or a chat model.
 
 `emp-codex::quota::DeviceLogin` reuses the verified executable, isolated home,
 bounded pipes and child-tree cleanup of the quota helper. Official app-server

@@ -524,6 +524,23 @@ fn cpa_websocket_continues_across_models_and_tools_only_with_the_same_provider_a
     let traffic = upstream.traffic.lock().unwrap();
     assert_eq!((traffic.ws_connections, traffic.http_requests), (1, 0));
     assert!(traffic.application_bytes < tag.len() + 4096);
+    drop(traffic);
+
+    let mut replacement = small_request("pool/first", None, "window-two");
+    replacement["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(checkpoint["response"]["output"][0].clone());
+    let fresh = completed(turn(&mut client, &replacement));
+    second["previous_response_id"] = json!(fresh);
+    second["client_metadata"] = replacement["client_metadata"].clone();
+    let response = turn(&mut client, &second);
+    assert_eq!(
+        response["response"]["output"][0]["content"][0]["text"],
+        "small synthetic input"
+    );
+    let traffic = upstream.traffic.lock().unwrap();
+    assert_eq!((traffic.ws_connections, traffic.http_requests), (2, 0));
 }
 
 #[test]

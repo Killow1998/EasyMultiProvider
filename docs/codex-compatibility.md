@@ -1120,7 +1120,7 @@ alphabets and nonzero unused padding bits while preserving existing checkpoints.
 
 ## Protocol decisions
 
-- **Windows loopback discovery:** the development candidate advertises
+- **Windows and macOS loopback discovery:** the development candidate advertises
   `http://localhost:<port>/v1` to Codex while retaining the numeric loopback
   listener. The reported installed Windows engine `0.162.0-alpha.17.2` failed
   discovery through `127.0.0.1` under its existing proxy settings but succeeded
@@ -1131,9 +1131,10 @@ alphabets and nonzero unused padding bits while preserving existing checkpoints.
   and shutdown. No system proxy, registry, environment or client process changes
   are made by this product fix. Linux Codex 0.162.1 passes live catalog discovery,
   synthetic response routing and same-process ETag refresh with an unreachable
-  proxy and a `localhost`-only exception. This does not cover proxy policies
-  that explicitly proxy localhost, modified localhost resolution or a packaged
-  Windows build; candidate-binary acceptance remains pending.
+  proxy and a `localhost`-only exception. The same exception was tested with
+  Linux Codex 0.179.0 and a synthetic Free account. These checks do not cover
+  proxies that intercept localhost, modified hostname resolution or the
+  original macOS setup in [#115](https://github.com/Killow1998/EasyMultiProvider/issues/115).
 - **Provider capabilities:** EMP's normal integration changes the existing
   Codex endpoint and catalog settings. It does not replace them with a new
   custom provider. In 0.162, omitted capability overrides retain provider

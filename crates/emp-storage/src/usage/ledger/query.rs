@@ -76,8 +76,21 @@ impl UsageLedger {
             parameters.push(SqlValue::Text(category.into()));
         }
         if let Some(owner) = owner {
-            selection.push_str(" AND owner = ?");
+            let slot = parameters.len() + 1;
             parameters.push(SqlValue::Text(owner.into()));
+            if owner
+                .get(.."account:".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("account:"))
+            {
+                selection.push_str(&format!(
+                    " AND (stored_owner = ?{slot} OR (stored_owner LIKE 'history:%'
+                        AND (usage_turn,route_model) IN (SELECT usage_turn,route_model FROM usage_events
+                            WHERE owner=?{slot} AND origin='realtime')))
+                      AND owner=?{slot}"
+                ));
+            } else {
+                selection.push_str(&format!(" AND stored_owner=?{slot} AND owner=?{slot}"));
+            }
         }
         let mut aggregate = TOKEN_FIELDS
             .iter()
@@ -85,13 +98,39 @@ impl UsageLedger {
             .collect::<Vec<_>>()
             .join(",")
             + ", COUNT(*) AS requests, SUM(input_tokens IS NOT NULL AND output_tokens IS NOT NULL) AS reported_requests, SUM(input_tokens IS NOT NULL) AS input_reports, SUM(output_tokens IS NOT NULL) AS output_reports, SUM(cached_input_tokens IS NOT NULL) AS cache_reports, SUM(reasoning_tokens IS NOT NULL) AS reasoning_reports, SUM(cost_nanos IS NOT NULL AND price_issue IS NULL) AS priced_requests, SUM(cost_nanos IS NULL OR price_issue IS NOT NULL) AS unpriced_requests, SUM(COALESCE(cost_nanos,0)) AS cost_nanos";
-        let _guard = self.lock.lock().map_err(|_| UsageError)?;
+        let guard = self.lock.lock().map_err(|_| UsageError)?;
         let connection = self.connect()?;
         let connection = read_cache::QueryConnection::new(&connection, cancelled)?;
         connection.execute_batch("PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-2048")?;
-        connection.execute(&format!("CREATE TEMP TABLE selected_usage AS SELECT observed_at,category,owner,model,service_tier,origin,usage_turn,route_model,price_issue,cost_nanos,{} FROM {RESOLVED_USAGE} WHERE {selection}",TOKEN_FIELDS.join(",")),params_from_iter(&parameters))?;
         let lifetime = progress.is_some();
+        let details = if lifetime {
+            ""
+        } else {
+            "observed_at,origin,usage_turn,route_model,"
+        };
+        connection.execute(
+            &format!(
+                "CREATE TEMP TABLE selected_usage AS
+                      SELECT {details}category,owner,model,service_tier,price_issue,cost_nanos,{}
+                      FROM {RESOLVED_USAGE} WHERE {selection}",
+                TOKEN_FIELDS.join(",")
+            ),
+            params_from_iter(&parameters),
+        )?;
+        let first: Option<f64> = match owner {
+            Some(owner) => connection.query_row(
+                "SELECT MIN(observed_at) FROM usage_events WHERE owner = ?",
+                params![owner],
+                |row| row.get(0),
+            )?,
+            None => {
+                connection.query_row("SELECT MIN(observed_at) FROM usage_events", [], |row| {
+                    row.get(0)
+                })?
+            }
+        };
         if let Some(progress) = progress {
+            drop(guard);
             let count: i64 =
                 connection
                     .query_row("SELECT COUNT(*) FROM selected_usage", [], |row| row.get(0))?;
@@ -123,11 +162,6 @@ impl UsageLedger {
         };
         let groups = grouped("category,owner,model,service_tier")?;
         if lifetime {
-            let first: Option<f64> = connection.query_row(
-                "SELECT MIN(observed_at) FROM usage_events WHERE owner = ?",
-                params![owner],
-                |row| row.get(0),
-            )?;
             return Ok(json!({"groups":groups,"first_record_at":first}));
         }
         let sources = grouped("origin")?;
@@ -146,18 +180,6 @@ impl UsageLedger {
             "SELECT route_model,COUNT(*) AS requests FROM selected_usage WHERE price_issue='unknown_model' GROUP BY route_model ORDER BY requests DESC LIMIT 50",
             &[],
         )?;
-        let first: Option<f64> = match owner {
-            Some(owner) => connection.query_row(
-                "SELECT MIN(observed_at) FROM usage_events WHERE owner = ?",
-                params![owner],
-                |row| row.get(0),
-            )?,
-            None => {
-                connection.query_row("SELECT MIN(observed_at) FROM usage_events", [], |row| {
-                    row.get(0)
-                })?
-            }
-        };
         let uncorrelated: i64 = connection.query_row(
             "SELECT COUNT(*) FROM selected_usage WHERE origin='realtime' AND usage_turn=''",
             [],

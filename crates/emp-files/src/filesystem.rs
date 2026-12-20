@@ -136,6 +136,17 @@ impl From<OpenRegularError> for std::io::Error {
 }
 
 pub fn open_regular(path: &Path) -> Result<Option<(fs::File, fs::Metadata)>, OpenRegularError> {
+    open_existing_regular(path, false)
+}
+
+pub fn open_regular_for_update(path: &Path) -> Result<Option<fs::File>, OpenRegularError> {
+    Ok(open_existing_regular(path, true)?.map(|(file, _)| file))
+}
+
+fn open_existing_regular(
+    path: &Path,
+    writable: bool,
+) -> Result<Option<(fs::File, fs::Metadata)>, OpenRegularError> {
     let regular =
         |metadata: &fs::Metadata| metadata.is_file() && !metadata_is_link_or_reparse(metadata);
     match fs::symlink_metadata(path) {
@@ -145,7 +156,7 @@ pub fn open_regular(path: &Path) -> Result<Option<(fs::File, fs::Metadata)>, Ope
         Ok(_) => {}
     }
     let mut options = fs::OpenOptions::new();
-    options.read(true);
+    options.read(true).write(writable);
     #[cfg(unix)]
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(windows)]

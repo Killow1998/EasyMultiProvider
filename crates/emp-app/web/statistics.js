@@ -65,7 +65,11 @@ function createStatistics({api,$,tr,esc,getState,getLanguage,openModal,callRepor
   }
   function refresh() {
     if (!root) return false;
-    if (timer === null) timer=setTimeout(()=>{timer=null; if (root) void refreshPeriod('presentation_stats',false);},200);
+    if (timer === null) timer=setTimeout(()=>{
+      timer=null;
+      const active = view === 'sessions' ? bills : query;
+      active.whenIdle(()=>refreshPeriod('presentation_stats',false));
+    },200);
     return true;
   }
   function open() {

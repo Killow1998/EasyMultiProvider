@@ -8,6 +8,13 @@ mod process;
 pub mod release;
 pub mod worker;
 pub use process::{OwnedChild, created, spawn};
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct DownloadProgress {
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub resumed_bytes: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpdateError(pub &'static str);
 impl std::fmt::Display for UpdateError {

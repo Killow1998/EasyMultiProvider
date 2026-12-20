@@ -126,7 +126,7 @@ function createCallReports({api, getActivity, getState, openModal, $, esc, tr, m
   }
   function refresh() {
     if (!current || !$(current.id) || timer !== null) return;
-    timer = setTimeout(() => { timer = null; void load(); },200);
+    timer = setTimeout(() => { timer = null; current?.query.whenIdle(load); },200);
   }
   function live() { if (current?.report && $(current.id)) render($(current.id).querySelector('[data-call-content]'),current.report); }
   function stop() { performance.stop(); disposeOutcomes(); disposeOutcomes = () => {}; current?.query.cancel(); current = null; if (timer !== null) clearTimeout(timer); timer = null; }
@@ -139,7 +139,7 @@ function createCallReports({api, getActivity, getState, openModal, $, esc, tr, m
       if (current.offset === 0) {
         current.report = report;
         render($(id).querySelector('[data-call-content]'),report);
-      } else if (current.seedReport !== report) void load();
+      } else if (current.seedReport !== report) current.query.whenIdle(load);
       current.seedReport = report;
       return;
     }

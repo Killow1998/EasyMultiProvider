@@ -15,7 +15,7 @@ fn nested_periods_match_fresh_reports_and_database_writes_invalidate_both_projec
         1.0,
     );
     let ledger = UsageLedger::new(path.clone(), prices.clone());
-    let end = 4_000_000.0;
+    let end = 3_999_960.0;
     for (index, seconds) in [30. * 86400., 7. * 86400., 86400., 3600., 3599., 1., 0.]
         .into_iter()
         .enumerate()
@@ -122,4 +122,53 @@ fn nested_periods_match_fresh_reports_and_database_writes_invalidate_both_projec
     // A request arriving inside a previously loaded window must also become visible.
     ledger.record_call(&json!({"request_id":"new","route":"responses","provider_id":"a","model_id":"model","success":true}),end-2.,end-1.).unwrap();
     assert_eq!(ledger.query_calls(&calls).unwrap()["total"], 2);
+}
+
+#[test]
+fn minute_summary_reconciles_previous_hours_and_rolls_back_with_the_ledger() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let path = root.path().join("usage.db");
+    let prices = Arc::new(PriceCatalog::new(root.path().join("prices.json"), 0.0));
+    let ledger = UsageLedger::new(path.clone(), prices);
+    let filter = UsageSeriesFilter {
+        start: 0.,
+        end: 3600.,
+        category: "all".into(),
+        owner: Some("account:a".into()),
+        provider: None,
+        model: None,
+        session: None,
+        state: None,
+    };
+    let inputs = || {
+        ledger.query_series(&filter, None, 9000., None).unwrap()["totals"]["input_tokens"]
+            .as_i64()
+            .unwrap()
+    };
+    let receipt = |id: &str, owner: &str, origin: &str, count: i64, time: f64| {
+        ledger.record(&json!({
+            "observation_id":id, "route":"responses", "usage_owner":owner, "origin":origin,
+            "usage_category":"subscription", "usage_turn":"parent", "route_model":"shared/model",
+            "upstream_model":"model", "input_tokens":count, "output_tokens":5, "cached_input_tokens":0
+        }),time);
+    };
+    receipt("history", "history:test", "history", 30, 60.);
+    assert_eq!(inputs(), 0);
+    receipt("earlier", "account:a", "realtime", 10, 7200.);
+    assert_eq!(inputs(), 30);
+    receipt("duplicate", "account:a", "realtime", 30, 7300.);
+    assert_eq!(inputs(), 0);
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch("BEGIN; DELETE FROM usage_events WHERE id='duplicate'; ROLLBACK;")
+        .unwrap();
+    assert_eq!(inputs(), 0);
+    db.execute("DELETE FROM usage_events WHERE id='duplicate'", [])
+        .unwrap();
+    assert_eq!(inputs(), 30);
+    db.execute(
+        "UPDATE usage_events SET observed_at=3700 WHERE id='history'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(inputs(), 0);
 }
