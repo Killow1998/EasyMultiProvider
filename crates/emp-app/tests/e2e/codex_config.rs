@@ -20,18 +20,7 @@ fn codex_integration_enable_and_restore_preserve_user_toml() {
     let enabled = emp.post("/api/integration/enable", &json!({"confirm_reload": true}));
     assert_eq!(enabled.status, 200, "{}", enabled.text());
     let applied = workspace.read_codex_config();
-    assert!(
-        applied.contains(&format!(
-            "\"http://{}:{}/v1\"",
-            if cfg!(windows) {
-                "localhost"
-            } else {
-                "127.0.0.1"
-            },
-            emp.port
-        )),
-        "{applied}"
-    );
+    emp.assert_codex_endpoint(&applied);
     assert!(applied.contains("openai_base_url = \"this is instruction text\""));
     assert!(applied.contains("[nested]\nopenai_base_url = \"nested-value\"\nenabled = true"));
     assert!(workspace.integration_dir().join("lease.json").is_file());
@@ -159,11 +148,7 @@ fn sigterm_restores_the_owned_codex_integration() {
     let mut emp = workspace.start();
     let enabled = emp.post("/api/integration/enable", &json!({"confirm_reload": true}));
     assert_eq!(enabled.status, 200, "{}", enabled.text());
-    assert!(
-        workspace
-            .read_codex_config()
-            .contains(&format!("http://127.0.0.1:{}/v1", emp.port))
-    );
+    emp.assert_codex_endpoint(&workspace.read_codex_config());
 
     emp.signal(libc::SIGTERM);
     assert_eq!(emp.wait_exit(), Some(0));
@@ -180,7 +165,6 @@ fn sigterm_restores_the_owned_codex_integration() {
         content_lines(ORIGINAL_CODEX_CONFIG),
         "{restored}"
     );
-    assert!(!restored.contains("127.0.0.1"), "{restored}");
 }
 
 #[test]
@@ -190,15 +174,7 @@ fn quit_from_the_page_stops_the_process() {
     let mut emp = workspace.start();
     let enabled = emp.post("/api/integration/enable", &json!({"confirm_reload": true}));
     assert_eq!(enabled.status, 200, "{}", enabled.text());
-    assert!(workspace.read_codex_config().contains(&format!(
-        "http://{}:{}/v1",
-        if cfg!(windows) {
-            "localhost"
-        } else {
-            "127.0.0.1"
-        },
-        emp.port
-    )));
+    emp.assert_codex_endpoint(&workspace.read_codex_config());
     let response = emp.post("/api/quit", &json!({}));
     assert_eq!(response.status, 200, "{}", response.text());
     assert_eq!(response.json(), json!({"status": "stopping"}));
