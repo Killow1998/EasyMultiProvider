@@ -108,7 +108,10 @@ fn interrupted_download_resumes_through_redirects_and_verifies_all_bytes() {
     let root = emp_test_support::fixture_dir().unwrap();
     let destination = root.path().join("package");
     let mut progress = Vec::new();
-    download_package(&manager, &asset, &destination, |value| progress.push(value)).unwrap();
+    download_package(&manager, &asset, &destination, |value| {
+        progress.push(value.received_bytes);
+    })
+    .unwrap();
     assert_eq!(server.join().unwrap(), 4);
     assert!(progress.is_sorted());
     assert_eq!(std::fs::read(destination).unwrap(), b"complete");
@@ -134,8 +137,14 @@ fn ignored_range_replaces_the_incomplete_file_and_digest() {
         );
         let root = emp_test_support::fixture_dir().unwrap();
         let destination = root.path().join("package");
-        download_package(&manager, &asset, &destination, |_| {}).unwrap();
+        let mut progress = Vec::new();
+        download_package(&manager, &asset, &destination, |value| {
+            progress.push((value.received_bytes, value.resumed_bytes));
+        })
+        .unwrap();
         assert_eq!(server.join().unwrap(), 2);
+        assert!(progress.contains(&(0, 0)));
+        assert!(progress.iter().all(|value| value.1 == 0));
         assert_eq!(std::fs::read(destination).unwrap(), b"complete");
         assert_eq!(manager.snapshot().retry_count, 1);
     }

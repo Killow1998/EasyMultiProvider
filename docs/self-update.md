@@ -69,11 +69,16 @@ or mismatched Content-Range discards the prefix and uses the remaining retry
 budget for a fresh download. The complete file must still match the release
 size and SHA-256 digest before installation.
 
-After network retries run out, EMP tries to save one partial file per asset
-name in `state/update-partials/`. Retrying the update, even after restarting EMP,
-reuses it only if the release digest matches and the saved bytes pass their
-own checksum. Successful downloads clear the partial file. This is not a
-checkpoint for a forced shutdown during an active download.
+Core and modules write partial packages under `state/update-partials/` in the
+configuration directory, independently of the installation staging directory.
+After the first chunk, roughly every MiB and on a network interruption, EMP
+syncs the bytes and atomically records their length and checksum. Retrying
+the same package after a forced exit or reboot verifies the release digest
+and the saved prefix, discards any uncommitted tail and requests the suffix.
+Only a matching 206 counts as a resumed download. The Core update window
+shows the reused byte count; module rows show cumulative progress. A successful download
+clears the partial package and checkpoint. Restarting EMP alone does not
+authorize an installation.
 
 The updater stages beside the installed file or app. Windows replaces `EMP.exe`,
 Linux reads only the regular `EMP/EMP` member of the tar archive, and macOS mounts

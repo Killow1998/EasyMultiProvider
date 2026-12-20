@@ -314,8 +314,11 @@ version exits during an update without reopening, download `EMP.exe` from
 [Releases](https://github.com/Killow1998/EasyMultiProvider/releases/latest),
 replace the closed executable and open it. Your accounts and settings stay in the user configuration directory.
 
-If a download is interrupted, retry it. EMP can resume partial downloads when
-the source supports it. [How updates work](self-update.md)
+After an interruption, even a forced quit or a reboot, reopen EMP and select
+the same Core or module update or installation again. When the source supports
+resuming, the Core update window shows how many bytes EMP reused. For a
+separate module download, the module row continues from the saved progress.
+The last unsaved part downloads again. [How updates work](self-update.md)
 
 ### Restore Native and resume a conversation
 

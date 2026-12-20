@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 mod catalog;
+mod download_resume;
 mod retry;
 
 #[cfg(unix)]
@@ -304,12 +305,14 @@ fn failed_download_receipt_survives_staging_cleanup_and_restart_without_secrets(
         let responses = std::iter::once((budget, first))
             .chain(failures)
             .chain([(budget, suffix.to_vec())])
-            .chain(replacements);
+            .chain(replacements)
+            .chain([(budget, suffix.to_vec())]);
         retry::serve_checked(listener, responses, |index, request| {
             let range = request
                 .lines()
                 .find_map(|line| line.strip_prefix("range: "));
-            let resume = (1..=NETWORK_RETRY_BACKOFF.len() + 1).contains(&index);
+            let resume = (1..=NETWORK_RETRY_BACKOFF.len() + 1).contains(&index)
+                || index == NETWORK_RETRY_BACKOFF.len() + 4;
             assert_eq!(range, resume.then_some("bytes=3-"));
         })
     });
@@ -367,16 +370,20 @@ fn failed_download_receipt_survives_staging_cleanup_and_restart_without_secrets(
     assert_eq!(receipt.retry_limit, 3);
 
     let cache = reopened.partial_package_path(&asset).unwrap();
+    let checkpoint = cache.with_extension("part.checkpoint");
     let mut saved = std::fs::read(&cache).unwrap();
+    let saved_checkpoint = std::fs::read(&checkpoint).unwrap();
     let download = |asset: &super::Asset, name: &str| {
         let destination = root.path().join(name);
         crate::download::download_package(&reopened, asset, &destination, |_| {}).unwrap();
         assert!(!cache.exists());
+        assert!(!checkpoint.exists());
         std::fs::read(destination).unwrap()
     };
     assert_eq!(download(&asset, "resumed"), b"package");
 
     std::fs::write(&cache, &saved).unwrap();
+    std::fs::write(&checkpoint, &saved_checkpoint).unwrap();
     let changed = super::Asset {
         digest: format!("{:x}", Sha256::digest(b"changed")),
         ..asset.clone()
@@ -384,9 +391,14 @@ fn failed_download_receipt_survives_staging_cleanup_and_restart_without_secrets(
     assert_eq!(download(&changed, "replacement"), b"changed");
 
     *saved.last_mut().unwrap() ^= 1;
-    std::fs::write(&cache, saved).unwrap();
+    std::fs::write(&cache, &saved).unwrap();
+    std::fs::write(&checkpoint, saved_checkpoint).unwrap();
     assert_eq!(download(&asset, "uncorrupted"), b"package");
-    assert_eq!(server.join().unwrap(), 7);
+
+    let legacy = [asset.digest.as_bytes(), &Sha256::digest(b"pac"), b"pac"].concat();
+    std::fs::write(&cache, legacy).unwrap();
+    assert_eq!(download(&asset, "legacy"), b"package");
+    assert_eq!(server.join().unwrap(), 8);
 }
 
 #[cfg(unix)]

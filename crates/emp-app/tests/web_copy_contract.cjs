@@ -45,12 +45,14 @@ test('module file loss shows availability and offers to reinstall the quoted ver
     for (const active of [false, true]) {
       const tr = translate(language), actions = [{dataset:{moduleAction:'check_updates',moduleId:'gateway'}}];
       const form = {querySelectorAll: selector => selector === '[data-module-action]' ? actions : []};
-      const nodes = {emp_modules:form, modules_open:{classList:{toggle(){}}},module_release_notes:{}};
+      const nodes = {emp_modules:form, modules_open:{classList:{toggle(){}}},module_release_notes:{},
+        module_update:{querySelector:() => ({append(){}}),style:{removeProperty(){}}}};
       const row = {id:'gateway',enabled:true,active,installed_version:'3.1.0',api3_version:'3.1.0',
         error:'module_artifact_missing',ui:{copy_key:'modules.gateway',icon:'gateway'}};
       const offer = {current_version:'3.1.0',latest_version:'3.1.0',revision:'emp-mod-gateway-api3-v3.1.0:digest',release_notes:''};
       const create = feature('module-settings.js','createModuleSettings',{
-        document:{querySelectorAll:() => []},releaseHistoryText:() => '',renderReleaseNotes(){},
+        setTimeout,clearTimeout,document:{querySelectorAll:() => [],createElement:() => ({remove(){}})},
+        releaseHistoryText:() => '',renderReleaseNotes(){},
       });
       let modal, submitted;
       const settings = create({$:id => nodes[id],tr,esc,icon:() => '',getLanguage:() => language,onChange(){},onCommitted(){},

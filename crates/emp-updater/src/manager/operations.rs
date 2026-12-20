@@ -460,8 +460,29 @@ impl UpdateManager {
         probe(release)
     }
 
-    pub fn download_module(&self, release: &ModuleRelease, path: &Path) -> Result<()> {
-        download_package(self, &release.asset, path, |_| {})
+    pub fn download_module(
+        &self,
+        id: &'static str,
+        release: &ModuleRelease,
+        path: &Path,
+    ) -> Result<()> {
+        self.download(id, &release.asset, path)
+    }
+
+    fn download(&self, id: &'static str, asset: &Asset, path: &Path) -> Result<()> {
+        let result = download_package(self, asset, path, |progress| {
+            if let Ok(mut snapshot) = self.0.snapshot.lock() {
+                if id == "core" {
+                    snapshot.progress =
+                        (progress.received_bytes * 100 / progress.total_bytes).min(99) as u8;
+                }
+                snapshot.downloads.insert(id, progress);
+            }
+        });
+        if let Ok(mut snapshot) = self.0.snapshot.lock() {
+            snapshot.downloads.remove(id);
+        }
+        result
     }
 
     fn release_tag(&self, version: &str, read: ReleaseRead) -> Result<Release> {
@@ -606,9 +627,7 @@ impl UpdateManager {
             None
         };
         let package = job.join(&asset.name);
-        download_package(self, asset, &package, |progress| {
-            self.set("downloading", "", Some(asset.version.clone()), progress);
-        })?;
+        self.download("core", asset, &package)?;
         self.set("verifying", "", Some(asset.version.clone()), 100);
         self.stage("extract_package");
         let candidate = extract_candidate(&package, job)?;

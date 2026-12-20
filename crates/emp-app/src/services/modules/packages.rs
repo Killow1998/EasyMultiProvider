@@ -333,7 +333,7 @@ impl Packages {
             .path()
             .join(format!("module{}", std::env::consts::EXE_SUFFIX));
         updater
-            .download_module(&release, &downloaded)
+            .download_module(id, &release, &downloaded)
             .inspect_err(|error| {
                 if error.0 == "checksum_mismatch" {
                     self.rejected_v3
