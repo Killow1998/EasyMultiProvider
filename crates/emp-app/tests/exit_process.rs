@@ -61,15 +61,7 @@ fn enable(emp: &Emp, workspace: &Workspace) {
         &serde_json::json!({"confirm_reload":true}),
     );
     assert_eq!(response.status, 200, "{}", response.text());
-    assert!(workspace.read_codex_config().contains(&format!(
-        "http://{}:{}/v1",
-        if cfg!(windows) {
-            "localhost"
-        } else {
-            "127.0.0.1"
-        },
-        emp.port
-    )));
+    emp.assert_codex_endpoint(&workspace.read_codex_config());
 }
 
 #[cfg(unix)]

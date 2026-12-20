@@ -317,6 +317,19 @@ impl Emp {
         i32::try_from(self.child.id()).expect("pid")
     }
 
+    pub fn assert_codex_endpoint(&self, config: &str) {
+        let host = if cfg!(any(windows, target_os = "macos")) {
+            "localhost"
+        } else {
+            "127.0.0.1"
+        };
+        let expected = format!("\"http://{host}:{}/v1\"", self.port);
+        assert!(
+            config.contains(&expected),
+            "expected {expected} in {config}"
+        );
+    }
+
     /// Management request carrying the browser session.
     pub fn api(&self, method: &str, path: &str, body: Option<&Value>) -> Response {
         self.api_before(method, path, body, &Deadline::after(super::io_timeout()))
