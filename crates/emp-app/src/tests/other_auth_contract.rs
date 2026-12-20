@@ -125,6 +125,35 @@ for line in sys.stdin:
     }
 }
 
+#[test]
+fn pending_account_edit_keeps_refreshed_quota_and_rejects_a_competing_edit() {
+    let fixture = QuotaFixture::start(None);
+    let server = &fixture.server;
+    let cookie = session_header(server);
+    let mut draft =
+        super::catalog_api_contract::parsed_body(&request(server, "/api/config", &[&cookie]));
+    draft["draft_changes"] = json!({"accounts":{"demo":"edit"}});
+    let save = |body: &Value| {
+        post(
+            server,
+            "/api/config",
+            &serde_json::to_vec(body).unwrap(),
+            &[&cookie],
+        )
+    };
+    let refreshed = refresh_account_serialized(&server.state, "demo").unwrap();
+    assert_ne!(refreshed["quota"], draft["accounts"][0]["quota"]);
+    draft["accounts"][0]["name"] = json!("Renamed");
+    let saved = save(&draft);
+    assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+    assert_eq!(fixture.account()["quota"], refreshed["quota"]);
+    assert_eq!(fixture.account()["credential_status"], "valid");
+    draft["accounts"][0]["name"] = json!("Stale");
+    assert!(save(&draft).starts_with("HTTP/1.1 409"));
+    assert_eq!(fixture.account()["name"], "Renamed");
+    fixture.server.shutdown().unwrap();
+}
+
 /// Fails if a shared quota read/reset exposes a refresh credential or saves a helper mutation.
 #[test]
 fn shared_quota_reads_and_resets_use_snapshots_without_persisting() {

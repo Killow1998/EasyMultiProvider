@@ -253,6 +253,17 @@ credential locking and account-state settlement. HTTP handlers receive results
 without orchestrating transactions. CLI listener overrides are an explicit,
 non-persistent startup operation. Raw mutation is available only to test fixtures.
 
+The instance and revision on a configuration snapshot order replies. WebUI
+drafts also send `draft_changes`: changed settings and the keys added, edited
+or removed in each collection. For an older draft from this instance, the
+server applies only those edits to the latest snapshot, then runs the usual
+validation and commit. In-memory last-edit revisions track user settings,
+not quota or protocol observations. Replacing a provider key also invalidates
+pending edits to its models. An overlapping edit, a different instance, or
+a stale request without a change list still returns 409. If the configuration
+changes during out-of-lock module validation, that validation cannot authorize
+a commit against a different snapshot.
+
 Preserve refresh-lock -> configuration-lock -> history-store-lock ordering,
 transaction rollback and credential-rotation draining. A failed validation or
 commit must not publish success. Keep flexible stored JSON and opaque upstream

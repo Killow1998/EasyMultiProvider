@@ -223,13 +223,17 @@ async function saveAndClose(config, provider, done) {
 }
 async function saveProvider(config, provider) {
   const candidate = config.copy();
-  const old = candidate.providers.find(p => p.id === provider.id); const localLogin = provider.execution_backend === 'claude_cli' && provider.auth_mode === 'claude_login';
+  const index = candidate.providers.findIndex(p => p.id === provider.id);
+  const old = candidate.providers[index];
+  const localLogin = provider.execution_backend === 'claude_cli' && provider.auth_mode === 'claude_login';
   const vertexAdc = provider.auth_mode === 'vertex_adc';
   const authChanged = old && (old.vertex || provider.vertex) && old.auth_mode !== provider.auth_mode;
   const apiKey = localLogin || vertexAdc ? '' : provider.api_key || (old && old.api_key_set && !authChanged ? '••••••••' : '');
   const next = Object.assign({}, old || {}, provider, {api_key:apiKey, enabled:true});
   if (localLogin) { next.base_url = ''; next.api_key = ''; next.api_key_file = ''; delete next.api_key_set; }
-  const index = candidate.providers.findIndex(p => p.id === next.id); if (index >= 0) candidate.providers[index] = next; else candidate.providers.push(next); await config.save('', candidate);
+  if (old) candidate.providers[index] = next;
+  else candidate.providers.push(next);
+  await config.save('', candidate);
   const saved = (getState().providers || []).find(p => p.id === provider.id);
   if (!saved || (!['forward', 'claude_login', 'vertex_adc'].includes(saved.auth_mode) && !saved.api_key_set)) throw new Error(tr("services.the_api_key_was_not_saved_enter_it_again"));
   notice(tr("services.service_saved"));

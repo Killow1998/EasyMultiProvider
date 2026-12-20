@@ -238,6 +238,32 @@ test.describe('U01 订阅导入与偏好', () => {
   }
 });
 
+test('Adding a service preserves a concurrent preference change but cannot replace another tab’s service', async ({ page, context, emp, upstream }) => {
+  await emp.login(page);
+  const other = await context.newPage();
+  await other.goto(emp.baseURL);
+  for (const tab of [page, other]) {
+    await tab.getByRole('button', { name: 'Add service', exact: true }).click();
+    await dialog(tab).getByRole('button', { name: /^OpenAI CPA/ }).click();
+    await dialog(tab).locator('#modal_cpa_base').fill(upstream.url + '/v1');
+    await dialog(tab).locator('#modal_cpa_key').fill(tab === page ? 'first-key' : 'other-key');
+  }
+  const showContext = !(await emp.config()).catalog_show_context;
+  await emp.json('/api/catalog/context-preference', { catalog_show_context: showContext });
+  await dialog(page).getByRole('button', { name: 'Save service', exact: true }).click();
+  await expect(dialog(page)).toBeHidden();
+  const saved = await emp.config();
+  expect(saved.catalog_show_context).toBe(showContext);
+  expect(saved.providers).toMatchObject([{ id: 'openai-cpa', api_key_set: true }]);
+
+  await dialog(other).locator('#modal_cpa_name').fill('Different name, same ID');
+  await dialog(other).getByRole('button', { name: 'Save service', exact: true }).click();
+  await expect(dialog(other).locator('#modal_status')).not.toBeEmpty();
+  expect((await emp.config()).providers).toEqual(saved.providers);
+  await emp.json('/api/providers/discover', { provider: 'openai-cpa', cache_refresh: true });
+  expect(upstream.requests.findLast(request => request.path === '/v1/models')?.authorization).toBe('Bearer first-key');
+});
+
 test('SYNC16c OpenAI CPA routes model calls without a quota endpoint', async ({ page, emp, upstream }) => {
   upstream.models = ['fixture-model'];
   await emp.login(page);

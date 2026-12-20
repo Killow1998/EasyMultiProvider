@@ -120,10 +120,9 @@ impl AccountWrite {
             Self::EditConfiguration(body) => {
                 let body = Value::Object(body);
                 return match settings::update(id, state, true, |current| {
-                    if !current.matches(&body) {
-                        return Err(ChangeError::Conflict(settings::REVISION_CONFLICT.into()));
-                    }
-                    Ok(body)
+                    current
+                        .web_update(body)
+                        .ok_or_else(|| ChangeError::Conflict(settings::REVISION_CONFLICT.into()))
                 }) {
                     Ok(saved) => super::catalog::configuration_reply(state, saved),
                     Err(ChangeError::Invalid(message)) => JsonReply::error(400, &message, None),
