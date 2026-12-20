@@ -1,6 +1,11 @@
 function createReportQuery({api, onState, onResult}) {
-  let revision = 0, controller = null;
+  let revision = 0, controller = null, deferred = null;
+  function whenIdle(callback) {
+    if (controller) deferred = callback;
+    else callback();
+  }
   async function run(path, options = {}) {
+    deferred = null;
     const selected = ++revision;
     controller?.abort();
     controller = new AbortController();
@@ -15,11 +20,17 @@ function createReportQuery({api, onState, onResult}) {
     } catch (failure) {
       if (selected === revision && failure.name !== 'AbortError') error = failure.message;
     } finally {
-      if (selected === revision) { controller = null; onState(false, error); }
+      if (selected === revision) {
+        controller = null;
+        onState(false, error);
+        const next = deferred;
+        deferred = null;
+        next?.();
+      }
     }
   }
-  function cancel() { revision++; controller?.abort(); controller = null; onState(false, ''); }
-  return {run, cancel};
+  function cancel() { deferred = null; revision++; controller?.abort(); controller = null; onState(false, ''); }
+  return {run, cancel, whenIdle};
 }
 
 function setReportState(root, loading, error, tr, progress) {

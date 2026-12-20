@@ -1,4 +1,4 @@
-(SELECT u.id,u.observed_at,u.category,
+(SELECT u.id,u.owner AS stored_owner,u.observed_at,u.category,
  CASE WHEN u.owner LIKE 'history:%' AND u.usage_turn!='' AND u.route_model!=''
  THEN COALESCE((SELECT MIN(r.owner) FROM usage_events r
    WHERE r.origin='realtime' AND r.usage_turn=u.usage_turn AND r.route_model=u.route_model

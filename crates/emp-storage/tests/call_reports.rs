@@ -143,13 +143,18 @@ fn upgrading_call_receipts_indexes_recovery_without_changing_reports() {
     let upgraded = UsageLedger::new(path, prices);
     assert_eq!(upgraded.query_calls(&filter).unwrap(), before);
     db.execute_batch(
-        "CREATE TEMP TABLE report_calls AS SELECT * FROM main.call_records WHERE started_at<20",
+        "CREATE TEMP TABLE cached_rows AS SELECT * FROM main.call_records;
+         CREATE INDEX temp.cached_rows_time ON cached_rows(started_at);",
     )
     .unwrap();
     let plan = db
         .prepare(&format!(
-            "EXPLAIN QUERY PLAN {}",
-            include_str!("../src/usage/ledger/calls/report_page.sql")
+            concat!(
+                "EXPLAIN QUERY PLAN ",
+                include_str!("../src/usage/ledger/calls/report_page.sql")
+            ),
+            predicate = "started_at<20",
+            details = "main.call_records",
         ))
         .unwrap()
         .query_map([50, 0], |row| row.get::<_, String>(3))
@@ -434,6 +439,48 @@ fn team_replay_backfills_pending_from_the_existing_usage() {
             "stored price issue: {prior_issue:?}"
         );
     }
+}
+
+#[test]
+fn delivery_during_aggregation_is_visible_on_the_next_report_only() {
+    let root = emp_test_support::fixture_dir().unwrap();
+    let prices = Arc::new(PriceCatalog::new(root.path().join("prices.json"), 0.));
+    let ledger = Arc::new(UsageLedger::new(root.path().join("usage.sqlite3"), prices));
+    ledger
+        .record_call(
+            &json!({"request_id":"late","route":"responses","model_id":"model"}),
+            1.,
+            2.,
+        )
+        .unwrap();
+    let before = ledger.query_calls(&filter()).unwrap();
+    let writer = Arc::clone(&ledger);
+    let during = ledger
+        .query_calls_with_progress(
+            &filter(),
+            move |completed, total| {
+                if completed == total {
+                    writer
+                        .record_call_delivery(
+                            "late",
+                            "responses",
+                            &json!({"downstream_terminal":"failed"}),
+                        )
+                        .unwrap();
+                }
+                Ok(())
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(during["records"], before["records"]);
+    let after = ledger.query_calls(&filter()).unwrap();
+    assert_eq!(after["summary"]["failed"], 1);
+    assert_eq!(after["records"][0]["state"], "failed");
+    assert_eq!(
+        after["records"][0]["delivery"]["downstream_terminal"],
+        "failed"
+    );
 }
 
 #[test]

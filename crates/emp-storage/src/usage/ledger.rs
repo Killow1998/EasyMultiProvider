@@ -38,6 +38,7 @@ pub use calls::CallFilter;
 mod identities;
 mod query;
 mod read_cache;
+mod report_hours;
 mod series;
 pub use series::UsageSeriesFilter;
 mod sessions;
@@ -62,7 +63,8 @@ fn chart_bucket(span: f64) -> f64 {
 pub struct UsageLedger {
     path: PathBuf,
     pub prices: Arc<PriceCatalog>,
-    lock: Mutex<read_cache::ReadCache>,
+    lock: Mutex<()>,
+    reports: read_cache::ReadCache,
     initialized: AtomicBool,
     write_error: AtomicBool,
 }
@@ -79,6 +81,7 @@ const CREATE:&str="CREATE TABLE IF NOT EXISTS usage_events (
     price_key TEXT, price_fetched_at REAL, price_revision TEXT, rates TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS usage_period ON usage_events(observed_at);";
 const INDEXES:&str="CREATE INDEX IF NOT EXISTS usage_match ON usage_events(match_key,origin);
+    CREATE INDEX IF NOT EXISTS usage_owner_period ON usage_events(owner,observed_at);
     CREATE INDEX IF NOT EXISTS usage_turn ON usage_events(usage_turn,route_model,origin);
     CREATE TABLE IF NOT EXISTS usage_files(path TEXT PRIMARY KEY,checkpoint TEXT NOT NULL);
     DROP VIEW IF EXISTS accounted_usage;
@@ -142,7 +145,8 @@ impl UsageLedger {
         Self {
             path,
             prices,
-            lock: Mutex::new(read_cache::ReadCache::default()),
+            lock: Mutex::default(),
+            reports: read_cache::ReadCache::default(),
             initialized: AtomicBool::new(false),
             write_error: AtomicBool::new(false),
         }
@@ -198,6 +202,7 @@ impl UsageLedger {
         identities::initialize(&connection)?;
         sessions::initialize(&connection)?;
         calls::restore_memory_usage(self, &mut connection)?;
+        report_hours::initialize(&connection)?;
         private(&self.path)?;
         self.initialized.store(true, Ordering::Release);
         Ok(connection)
@@ -369,7 +374,11 @@ impl UsageLedger {
                 .to_vec();
                 values.push(SqlValue::Text(python_json(&quote["rates"], true)));
                 values.push(sql(&event["id"]));
-                tx.execute("UPDATE usage_events SET cost_nanos=?,price_issue=?,price_key=?,price_fetched_at=?,price_revision=?,rates=? WHERE id=? AND (cost_nanos IS NULL OR price_issue IN ('unknown_model','missing_rate'))",params_from_iter(values))?;
+                tx.prepare_cached(
+                    "UPDATE usage_events SET cost_nanos=?,price_issue=?,price_key=?,
+                        price_fetched_at=?,price_revision=?,rates=?
+                     WHERE id=? AND (cost_nanos IS NULL OR price_issue IN ('unknown_model','missing_rate'))"
+                )?.execute(params_from_iter(values))?;
             }
             tx.commit()?;
         }
@@ -423,13 +432,12 @@ fn insert_usage(
         SqlValue::Text(route_model.into()),
         SqlValue::Text(match_key),
     ]);
-    transaction.execute(
-        &format!(
-            "INSERT OR IGNORE INTO usage_events VALUES ({})",
-            vec!["?"; values.len()].join(",")
-        ),
-        params_from_iter(values),
-    )?;
+    let fields = vec!["?"; values.len()].join(",");
+    transaction
+        .prepare_cached(&format!(
+            "INSERT OR IGNORE INTO usage_events VALUES ({fields})"
+        ))?
+        .execute(params_from_iter(values))?;
     sessions::remember(
         transaction,
         &usage.id,

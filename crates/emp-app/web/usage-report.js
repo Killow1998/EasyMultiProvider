@@ -144,5 +144,5 @@ function createUsageReport({api, $, tr, esc, getState, getLanguage, draftFor, op
       <details class="usage-notice"><summary>${tr("reports.pricing_basis_updates")}</summary><p>${tr("reports.uses_local_api_rates_at_request_completion_or_the")}</p><p><a href="${esc(price.url)}" target="_blank" rel="noopener noreferrer">LiteLLM</a> · ${tr("reports.updated_in_the_background_every_24_hours")} · ${price.fetched_at ? esc(new Date(price.fetched_at*1000).toLocaleString()) : tr("reports.prices_not_downloaded")}</p>${price.stale || price.error ? `<p class="usage-warning">${tr("reports.prices_are_not_up_to_date_saved_rates_are_2")}</p>` : ''}</details>`;
   }
 
-  return {open:openUsage, refresh:loadUsage, stop:stopUsage};
+  return {open:openUsage, refresh:() => usageQuery?.whenIdle(loadUsage), stop:stopUsage};
 }

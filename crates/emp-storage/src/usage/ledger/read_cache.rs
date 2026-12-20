@@ -1,83 +1,119 @@
 //! Reusable timestamped report facts, independent of filters and chart buckets.
 use super::*;
+use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct ReadCache {
-    pub calls: Option<CachedRows>,
-    pub usage: Option<CachedRows>,
+    pub calls: Mutex<Option<CachedRows>>,
+    pub usage: Mutex<Option<CachedRows>>,
 }
 
 pub(super) struct CachedRows {
     connection: Connection,
     range: Option<(f64, f64)>,
-    version: i64,
+    hours: BTreeMap<i64, i64>,
 }
 
 impl CachedRows {
-    pub fn select<'a>(
+    pub fn select<'a, T>(
         slot: &'a mut Option<Self>,
         ledger: &UsageLedger,
-        source: &str,
+        tables: &[(&str, &str)],
         timestamp: &str,
         range: std::ops::Range<f64>,
         cancelled: Option<Arc<AtomicBool>>,
-    ) -> Result<QueryConnection<'a>> {
+        snapshot: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<(QueryConnection<'a>, T)> {
         let std::ops::Range { start, end } = range;
+        let _guard = ledger.lock.lock().map_err(|_| UsageError)?;
         if slot.is_none() {
             let connection = ledger.connect()?;
             connection.execute_batch("PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-2048")?;
             *slot = Some(Self {
                 connection,
                 range: None,
-                version: 0,
+                hours: BTreeMap::new(),
             });
         }
         let cached = slot.as_mut().unwrap();
         let connection = QueryConnection::new(&cached.connection, cancelled)?;
-        let version = connection.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-        let range = cached.range.filter(|_| version == cached.version);
-        if let Some((from, until)) = range
-            && from <= start
-            && end <= until
-        {
-            return Ok(connection);
-        }
-        cached.range = None;
         let transaction = connection.unchecked_transaction()?;
-        let range = match range.filter(|(from, until)| start <= *until && *from <= end) {
+        let previous = cached
+            .range
+            .filter(|(from, until)| start <= *until && *from <= end);
+        let (from, until) = match previous {
+            Some((from, until)) if from <= start && end <= until => (from, until),
             Some((from, until)) => {
                 let width = (until - from).max(end - start);
-                let range = if end > until {
+                if end > until {
                     (end - width, end)
                 } else {
                     (start, start + width)
-                };
-                transaction.execute(
-                    &format!("DELETE FROM cached_rows WHERE {timestamp} < ? OR {timestamp} >= ?"),
-                    params![range.0, range.1],
-                )?;
-                transaction.execute(
-                    &format!("INSERT INTO cached_rows SELECT * FROM {source} WHERE {timestamp} >= ? AND {timestamp} < ? AND ({timestamp} < ? OR {timestamp} >= ?)"),
-                    params![range.0, range.1, from, until],
-                )?;
-                range
+                }
             }
-            None => {
-                transaction.execute_batch("DROP TABLE IF EXISTS cached_rows")?;
+            None => (start, end),
+        };
+        let hours = transaction
+            .prepare("SELECT hour,revision FROM report_hours WHERE hour BETWEEN ?1 AND ?2")?
+            .query_map(
+                params![(from / 3600.) as i64, (until / 3600.) as i64],
+                |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        if let Some((left, right)) = previous {
+            if left != from || right != until {
+                for (table, _) in tables {
+                    transaction.execute(
+                        &format!(
+                            "DELETE FROM temp.{table} WHERE {timestamp} < ? OR {timestamp} >= ?"
+                        ),
+                        params![from, until],
+                    )?;
+                }
+            }
+            let mut ranges = vec![(from, left), (right, until)];
+            for (&hour, revision) in &hours {
+                if cached.hours.get(&hour) != Some(revision) {
+                    let at = hour as f64 * 3600.;
+                    ranges.push((at.max(from), (at + 3600.).min(until)));
+                }
+            }
+            ranges.retain(|(start, end)| start < end);
+            ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut ranges = ranges.into_iter().peekable();
+            while let Some((start, mut end)) = ranges.next() {
+                while let Some((_, next_end)) = ranges.next_if(|(next_start, _)| *next_start <= end)
+                {
+                    end = end.max(next_end);
+                }
+                for (table, source) in tables {
+                    transaction.execute(
+                        &format!("DELETE FROM temp.{table} WHERE {timestamp}>=? AND {timestamp}<?"),
+                        params![start, end],
+                    )?;
+                    transaction.execute(
+                        &format!("INSERT INTO temp.{table} {source}"),
+                        params![start, end],
+                    )?;
+                }
+            }
+        } else {
+            for (table, source) in tables {
+                transaction.execute_batch(&format!("DROP TABLE IF EXISTS temp.{table}"))?;
                 transaction.execute(
-                    &format!("CREATE TEMP TABLE cached_rows AS SELECT * FROM {source} WHERE {timestamp} >= ? AND {timestamp} < ?"),
-                    params![start, end],
+                    &format!("CREATE TEMP TABLE {table} AS {source}"),
+                    params![from, until],
                 )?;
                 transaction.execute_batch(&format!(
-                    "CREATE INDEX cached_rows_time ON cached_rows({timestamp})"
+                    "CREATE INDEX temp.{table}_time ON {table}({timestamp})"
                 ))?;
-                (start, end)
             }
-        };
+        }
+        let result = snapshot(&transaction)?;
         transaction.commit()?;
-        cached.range = Some(range);
-        cached.version = version;
-        Ok(connection)
+        cached.range = Some((from, until));
+        cached.hours = hours;
+        Ok((connection, result))
     }
 }
 
@@ -120,7 +156,7 @@ mod tests {
             root.path().join("usage.db"),
             Arc::new(PriceCatalog::new(root.path().join("prices.json"), 0.0)),
         );
-        let connection = Connection::open_in_memory().unwrap();
+        let connection = ledger.connect().unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stop = cancelled.clone();
@@ -141,9 +177,12 @@ mod tests {
         let mut cache = Some(CachedRows {
             connection,
             range: None,
-            version: 0,
+            hours: BTreeMap::new(),
         });
-        let source = "(WITH RECURSIVE data(at) AS (VALUES(1) UNION ALL SELECT at+1 FROM data WHERE at<100000) SELECT at,read_row() AS value FROM data)";
+        let source = &[(
+            "cached_rows",
+            "WITH RECURSIVE data(at) AS (VALUES(1) UNION ALL SELECT at+1 FROM data WHERE at<100000) SELECT at,read_row() AS value FROM data WHERE at>=?1 AND at<?2",
+        )];
         assert!(
             CachedRows::select(
                 &mut cache,
@@ -151,7 +190,8 @@ mod tests {
                 source,
                 "at",
                 0.0..100001.0,
-                Some(cancelled)
+                Some(cancelled),
+                |_| Ok(()),
             )
             .is_err()
         );
@@ -160,8 +200,16 @@ mod tests {
             "cancelled queries must stop reading, not just discard their result"
         );
         assert!(cache.as_ref().unwrap().range.is_none());
-        let connection =
-            CachedRows::select(&mut cache, &ledger, source, "at", 0.0..100001.0, None).unwrap();
+        let (connection, ()) = CachedRows::select(
+            &mut cache,
+            &ledger,
+            source,
+            "at",
+            0.0..100001.0,
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
         assert_eq!(
             connection
                 .query_row("SELECT COUNT(*) FROM cached_rows", [], |row| row
@@ -178,7 +226,7 @@ mod tests {
             root.path().join("usage.db"),
             Arc::new(PriceCatalog::new(root.path().join("prices.json"), 0.0)),
         );
-        let connection = Connection::open_in_memory().unwrap();
+        let connection = ledger.connect().unwrap();
         connection
             .execute_batch(
                 "CREATE TABLE source(at REAL); INSERT INTO source VALUES (1),(10),(29),(30),(39)",
@@ -200,9 +248,12 @@ mod tests {
         let mut cache = Some(CachedRows {
             connection,
             range: None,
-            version: 0,
+            hours: BTreeMap::new(),
         });
-        let source = "(SELECT at,read_row() AS value FROM source)";
+        let source = &[(
+            "cached_rows",
+            "SELECT at,read_row() AS value FROM source WHERE at>=?1 AND at<?2",
+        )];
         for (start, end, expected) in [
             (0.0, 30.0, 3),
             (23.0, 30.0, 3),
@@ -211,7 +262,19 @@ mod tests {
             (29.0, 40.0, 5),
             (0.0, 40.0, 6),
         ] {
-            CachedRows::select(&mut cache, &ledger, source, "at", start..end, None).unwrap();
+            CachedRows::select(&mut cache, &ledger, source, "at", start..end, None, |_| {
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(reads.load(Ordering::Relaxed), expected);
+        }
+        for (time, expected) in [(7200_f64, 6), (10., 11)] {
+            let receipt = json!({"request_id":time.to_string(),"route":"responses","success":true});
+            ledger.record_call(&receipt, time, time + 1.).unwrap();
+            CachedRows::select(&mut cache, &ledger, source, "at", 0.0..40.0, None, |_| {
+                Ok(())
+            })
+            .unwrap();
             assert_eq!(reads.load(Ordering::Relaxed), expected);
         }
         let count: i64 = cache

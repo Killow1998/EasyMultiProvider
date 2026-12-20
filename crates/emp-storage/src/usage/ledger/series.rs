@@ -101,26 +101,31 @@ impl UsageLedger {
     ) -> Result<Value> {
         let (selection, args) = selection(filter, scope.is_some())?;
         let bucket = chart_bucket(filter.end - filter.start);
-        let mut cache = self.lock.lock().map_err(|_| UsageError)?;
-        let connection = read_cache::CachedRows::select(
-            &mut cache.usage,
-            self,
-            &sessions::source(),
-            "observed_at",
-            filter.start..filter.end,
-            cancelled,
-        )?;
-        let source = sessions::scoped_source(&connection, scope, "cached_rows")?;
+        let by_minute = scope.is_none()
+            && filter.session.is_none()
+            && filter.model.is_none()
+            && filter.state.is_none()
+            && filter.start % 60. == 0.
+            && filter.end % 60. == 0.;
+        let mut cache = self.reports.usage.lock().map_err(|_| UsageError)?;
+        let connection = sessions::cached_usage(&mut cache, self, filter, cancelled)?;
+        let (source, fields) = if by_minute {
+            ("cached_minutes".to_owned(), sum_fields())
+        } else {
+            (
+                sessions::scoped_source(&connection, scope, "cached_rows")?,
+                aggregate(),
+            )
+        };
         let mut query_args = vec![SqlValue::Real(filter.start), SqlValue::Real(bucket)];
         query_args.extend(args.iter().cloned());
         let series = rows(
             &connection,
             &format!(
                 "SELECT CAST((u.observed_at-?)/? AS INTEGER) AS bucket,
-             u.category,u.owner,u.model,{}
+             u.category,u.owner,u.model,{fields}
              FROM {source} u WHERE {selection}
-             GROUP BY bucket,u.category,u.owner,u.model ORDER BY bucket,u.category,u.owner,u.model",
-                aggregate()
+             GROUP BY bucket,u.category,u.owner,u.model ORDER BY bucket,u.category,u.owner,u.model"
             ),
             &query_args,
         )?;
