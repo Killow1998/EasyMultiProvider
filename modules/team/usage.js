@@ -3,10 +3,10 @@ const teamCopy = {
   "modules.profile_legacy": ["当前服务器只提供近 30 个 PST 自然日的活动。更新团队服务器后，可按时段比较用量。", "This server shows 30 PST calendar days. Update the workspace server to compare rolling periods."],
   "modules.team_sign_in_required": ["此设备的团队登录已过期，请重新登录。", "Team sign-in on this device has expired. Sign in again."],
   "modules.team_sign_in_validity": ["在这台设备上使用 Native、调用团队订阅或打开团队空间即可续期。连续 30 天未使用才需重新登录。", "Using Native or a team subscription, or opening Team Workspace, keeps this device signed in. Sign in again after 30 days of inactivity."],
-  "modules.sync_removed": ["{count} 个订阅已停止共享。", "{count} subscriptions are no longer shared."],
-  "modules.sync_expired": ["{count} 个共享登录已过期，请联系订阅持有者更新。", "{count} shared logins have expired. Ask their owners to update them."],
-  "modules.sync_invalid": ["{count} 个共享登录无法读取，请联系订阅持有者。", "{count} shared logins could not be read. Contact their owners."],
-  "modules.sync_conflicts": ["{count} 个订阅因本机账号或版本冲突未更新。", "{count} subscriptions could not be updated because of a local account or version conflict."],
+  "modules.sync_removed": ["{count} 个订阅已停止共享。", "Subscriptions no longer shared: {count}."],
+  "modules.sync_expired": ["{count} 个共享登录已过期，请联系订阅持有者更新。", "Expired shared logins: {count}. Ask the subscription owners to update them."],
+  "modules.sync_invalid": ["{count} 个共享登录无法读取，请联系订阅持有者。", "Unreadable shared logins: {count}. Contact the subscription owners."],
+  "modules.sync_conflicts": ["{count} 个订阅因本机账号或版本冲突未更新。", "Updates skipped due to local account or version conflicts: {count}."],
   "modules.sync_connection": ["无法连接团队服务器。请检查网络后重试。", "Could not reach the team server. Check your connection and try again."],
   "modules.sync_sign_in": ["团队登录已失效。请重新登录，或联系管理员确认成员资格。", "Sign in to Team Workspace again or ask an administrator to confirm your membership."],
   "modules.sync_permission": ["管理员尚未授予同步权限。", "A team administrator has not enabled syncing for you."],
@@ -153,18 +153,20 @@ function createTeamProfiles({
     const panel = element('team_profile');
     const filters = panel.querySelectorAll('[data-team-period]');
     const activity = panel.querySelector('[data-activity]');
+    let generation = 0;
     async function load(selected) {
+      const request = ++generation;
       period = selected;
       pressPeriod(filters,period);
       activity.textContent = tr('modules.loading');
       try {
         const data = await action('profile',{member:member.member,period});
-        if (!panel.isConnected || selected !== period) return;
+        if (!panel.isConnected || request !== generation) return;
         panel.querySelector('[data-lifetime-tokens]').innerHTML = formatTeamTokens(teamTokenTotal(data.lifetime)).html;
         panel.querySelector('[data-lifetime-spend]').innerHTML = compactSpend(data.lifetime);
         activity.innerHTML = chart(data, period);
       } catch (reason) {
-        if (panel.isConnected && selected === period) activity.textContent = failure(reason);
+        if (panel.isConnected && request === generation) activity.textContent = failure(reason);
       }
     }
     filters.forEach(button => button.onclick = () => load(button.dataset.teamPeriod));

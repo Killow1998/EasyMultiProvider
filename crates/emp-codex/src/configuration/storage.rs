@@ -31,6 +31,9 @@ impl IntegrationManager {
     }
 
     pub(super) fn assert_safe_paths(&self) -> Result<(), IntegrationError> {
+        if !self.pinned_home_available() {
+            return Err(IntegrationError("Codex home is unavailable"));
+        }
         for path in [&self.config_path, &self.lease_path, &self.lock_path] {
             if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
                 return Err(IntegrationError("integration path must not be a symlink"));
@@ -70,7 +73,6 @@ impl IntegrationManager {
                 lease.version,
                 LEGACY_LEASE_VERSION | SIDEBAND_LEASE_VERSION | LEASE_VERSION
             )
-            && lease.config_path == absolute(&self.config_path)?.to_string_lossy()
             && matches!(
                 lease.status.as_str(),
                 "prepared" | "active" | "restoring" | "restored"
@@ -81,14 +83,31 @@ impl IntegrationManager {
         if !known_shape || lease.fields.len() != lease_fields.len() || !managed_fields_complete {
             return Err(IntegrationError("unsupported integration lease"));
         }
+        let same_config = super::files::targets_config(&lease.config_path, &self.config_path)?;
+        if lease.status == "restored"
+            && (!same_config
+                || lease
+                    .fields
+                    .iter()
+                    .any(|(name, field)| current[name] != field.original))
+        {
+            return Ok(None);
+        }
+        if !same_config {
+            return Err(IntegrationError("integration lease targets another config"));
+        }
         for name in MANAGED_FIELDS {
-            lease
+            let field = lease
                 .fields
                 .entry(name.to_owned())
                 .or_insert_with(|| FieldRecovery {
                     original: current[name].clone(),
                     applied: current[name].clone(),
                 });
+            if name == REALTIME_SIDEBAND_FIELD && field.applied == field.original {
+                field.original = current[name].clone();
+                field.applied = current[name].clone();
+            }
         }
         lease.version = LEASE_VERSION;
         Ok(Some(lease))

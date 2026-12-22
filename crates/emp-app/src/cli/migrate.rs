@@ -48,10 +48,7 @@ impl Migration {
         let Some(text) = value.as_str().filter(|text| !text.trim().is_empty()) else {
             return Ok(value.clone());
         };
-        let raw = match (text.strip_prefix("~/"), std::env::var_os("HOME")) {
-            (Some(rest), Some(home)) => Path::new(&home).join(rest),
-            _ => PathBuf::from(text),
-        };
+        let raw = emp_state::filesystem::expand_user(Path::new(text));
         let source = if raw.is_absolute() {
             raw.clone()
         } else {

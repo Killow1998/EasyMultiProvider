@@ -155,7 +155,7 @@ function modulePanelContext(row, reads, current, host, onAction, onSaved) {
           const id = host.showNotice(payload.message, payload.error, {
             persist:payload.persist, group:payload.group, actions
           });
-          notices.add(id);
+          if (payload.persist || actions.length) notices.add(id);
           return id;
         }
         case 'notification.withdraw':

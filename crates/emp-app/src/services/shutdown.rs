@@ -56,16 +56,17 @@ pub(crate) fn prepare_quit(
             };
             return Err(ShutdownError { code, message });
         }
-        let native = receipt
-            .step("verify_native_configuration", || {
-                state.backend.integration.manager.status()
-            })
-            .is_ok_and(|status| {
-                matches!(status.state.as_str(), "native" | "restored")
-                    && matches!(status.relation.as_str(), "unleased" | "original")
-            });
-        receipt.check("native_configuration_restored", Some(native));
-        if !native {
+        let manager = &state.backend.integration.manager;
+        let native = manager.pinned_home_available().then(|| {
+            receipt
+                .step("verify_native_configuration", || manager.status())
+                .is_ok_and(|status| {
+                    matches!(status.state.as_str(), "native" | "restored")
+                        && matches!(status.relation.as_str(), "unleased" | "original")
+                })
+        });
+        receipt.check("native_configuration_restored", native);
+        if native == Some(false) {
             return Err(ShutdownError {
                 code: Some("native_restore_unresolved"),
                 message: "Codex integration is still applied or unresolved. Use Restore Native or resolve the configuration conflict before exiting EMP",

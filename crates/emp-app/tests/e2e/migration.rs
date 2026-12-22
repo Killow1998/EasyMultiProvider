@@ -135,7 +135,7 @@ fn assert_selected_import(emp: &Emp, upstream: &Upstream) {
     ] {
         forward(emp, upstream, route, token, owner);
     }
-    upstream.assert_idle();
+    upstream.assert_no_forwarded();
 }
 
 fn upstream() -> Upstream {
@@ -234,7 +234,7 @@ fn rejected_file_import_leaves_destination_configuration_and_credentials_intact(
     for field in ["providers", "accounts", "models"] {
         assert_eq!(after[field], config[field]);
     }
-    upstream.assert_idle();
+    upstream.assert_no_forwarded();
 }
 
 #[test]

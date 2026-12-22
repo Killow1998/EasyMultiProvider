@@ -20,7 +20,7 @@ function renderDownloadProgress(meter, download, tr, track = meter) {
   meter.setAttribute('aria-valuetext', amount);
 }
 
-function createUpdates({api,$,tr,t,esc,openModal,notice,getLanguage,releaseHistoryText,showNotes=(node,text)=>{node.textContent=text;},visible,openLink,copyText,isPreview,reload}) {
+function createUpdates({api,$,tr,t,esc,openModal,getLanguage,releaseHistoryText,showNotes=(node,text)=>{node.textContent=text;},visible,openLink,copyText,isPreview,reload}) {
 let updatePollTimer = null;
 let updatePollGeneration = 0;
 let latestUpdateInfo = null;
@@ -161,8 +161,7 @@ async function copyLinuxMigrationCommands() {
   *) installer=EMP-linux-x86_64-install.sh ;;
 esac
 curl -fL -o "$installer" "https://github.com/Killow1998/EasyMultiProvider/releases/latest/download/$installer" && sh "$installer"`;
-  try { await copyText(commands); notice(tr("transfers.migration_commands_copied")); }
-  catch (_) { $('update_status').textContent = commands; }
+  await copyText(commands, tr("transfers.migration_commands_copied"), $('update_manual_commands'));
 }
 async function pollUpdate(generation) {
   if(generation!==updatePollGeneration)return;
@@ -199,7 +198,7 @@ async function requestUpdate(operation) {
   finally { if (generation === updatePollGeneration) $('update_install').disabled = isPreview(); }
 }
 async function openUpdate() {
-  openModal(tr("transfers.update_emp"), `<p id="update_version" class="muted"></p><div id="update_status" role="status" aria-live="polite">${tr("transfers.checking")}</div><div id="update_progress" class="update-progress" hidden></div><div class="update-notes"><h3>${tr("transfers.what_changed")}</h3><div id="update_notes" class="update-notes-content">${tr("transfers.loading_release_notes")}</div></div><div id="update_manual" class="muted" hidden><p>${tr("transfers.recommended_download_the_bilingual_linux_installer_exit_emp_then")}</p><p>${tr("transfers.existing_system_install_user_settings_are_kept_source_settings")}</p></div><div class="modal-actions"><button id="update_release" type="button" class="secondary" hidden onclick="openLatestRelease()">${tr("transfers.open_latest_release")}</button><button id="update_commands" type="button" class="secondary" hidden onclick="copyLinuxMigrationCommands()">${tr("transfers.copy_installer_command")}</button><button id="update_install" type="button" data-icon="update" hidden onclick="requestUpdate('install')">${tr("transfers.update_in_background")}</button></div>`, '', null);
+  openModal(tr("transfers.update_emp"), `<p id="update_version" class="muted"></p><div id="update_status" role="status" aria-live="polite">${tr("transfers.checking")}</div><div id="update_progress" class="update-progress" hidden></div><div class="update-notes"><h3>${tr("transfers.what_changed")}</h3><div id="update_notes" class="update-notes-content">${tr("transfers.loading_release_notes")}</div></div><div id="update_manual" class="muted" hidden><p>${tr("transfers.recommended_download_the_bilingual_linux_installer_exit_emp_then")}</p><p>${tr("transfers.existing_system_install_user_settings_are_kept_source_settings")}</p><textarea id="update_manual_commands" aria-label="${esc(tr("transfers.copy_installer_command"))}" rows="6" readonly hidden></textarea></div><div class="modal-actions"><button id="update_release" type="button" class="secondary" hidden onclick="openLatestRelease()">${tr("transfers.open_latest_release")}</button><button id="update_commands" type="button" class="secondary" hidden onclick="copyLinuxMigrationCommands()">${tr("transfers.copy_installer_command")}</button><button id="update_install" type="button" data-icon="update" hidden onclick="requestUpdate('install')">${tr("transfers.update_in_background")}</button></div>`, '', null);
   if(latestUpdateInfo)renderUpdate(latestUpdateInfo);
   await requestUpdate('check');
 }

@@ -68,7 +68,9 @@ function createTutorials({openModal, $, tr, esc, getLanguage}) {
     openModal(tr('tutorials.title'), `<div id="tutorials"><nav id="tutorial_list" aria-label="${esc(tr('tutorials.title'))}">${list}${links}</nav><div id="tutorial_demo"><div class="tutorial-heading"><h3 id="tutorial_title"></h3><a id="tutorial_full_size" target="_blank" rel="noopener">${esc(tr('tutorials.full_size'))}</a></div><ol id="tutorial_join_steps" hidden>${joinItems}</ol><div id="tutorial_stage" class="tutorial-stage"><div id="tutorial_media" aria-busy="true"></div></div></div></div>`, '', null, null, navigation);
     $('tutorial_list').onclick = event => {
       const button = event.target.closest('[data-tutorial]');
-      if (button) select(button.dataset.tutorial);
+      if (!button) return;
+      select(button.dataset.tutorial);
+      if (matchMedia('(max-width:650px)').matches) $('tutorial_demo').scrollIntoView({block:'start'});
     };
     $('tutorial_list').onkeydown = event => {
       const buttons = [...$('tutorial_list').querySelectorAll('[data-tutorial]')];

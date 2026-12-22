@@ -6,6 +6,7 @@ use emp_transport::RequestLimitsError;
 #[derive(Debug)]
 pub(crate) enum AppError {
     HostNotLoopback,
+    CodexHomeUnavailable,
     Io(std::io::Error),
     ServerStopped,
     NativeRestoreBlocked(&'static str),
@@ -25,6 +26,9 @@ pub(crate) enum AppError {
 impl std::fmt::Display for AppError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::CodexHomeUnavailable => formatter.write_str(
+                "Codex home is unavailable; check the directory link or reconnect its drive and restart EMP",
+            ),
             Self::HostNotLoopback => {
                 formatter.write_str("host must be 127.0.0.1 for local-only management")
             }

@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+## 0.16.11 (2026-12-21)
+
+### 中文
+
+**配置与退出**
+
+- **把 Codex 数据目录移到其他磁盘后，仍能看到添加的模型。** 修复 Windows 使用目录联接（Junction）时模型列表读取失败的问题，同时支持 macOS 和 Linux 的符号链接。若目录暂时离线，EMP 会提示检查路径，不再新建空目录。
+- **退出时保留你在 Codex 改过的设置。** 空的 `[features]` 不再挡住退出。恢复搜索、后台压缩和记忆设置时，只还原 EMP 接管的部分，保留其他选项、注释和文件格式。
+- **模型目录保存失败时有明确提示。** WebUI 会告诉你该检查哪个目录。修复写入权限并成功刷新后，提示会清除。
+
+**界面与模组**
+
+- **长列表只需滚动一次。** 订阅用量不再内外各有一条滚动条。小窗口和放大显示时，长名称、帮助文字和操作按钮不再互相遮挡。
+- **旧请求不再盖过新结果。** 切换账号、查询时段或关闭窗口后，迟到的结果不再改写当前页面。同步、登录和迁移提示统一显示在灵动岛。
+- **同步更新三个模组：** 团队空间 0.11.4 改善审批和用量查看，多设备网关 0.11.2 和 Aero 0.11.1-beta 改善长名称和窄窗口下的排版。无需更新团队服务端。
+
+### English
+
+**Configuration and exit**
+
+- **Keep added models visible after moving your Codex home.** Model discovery now works with Windows directory junctions and macOS or Linux symlinks. If the directory goes offline during use, EMP asks you to check the path instead of creating an empty profile.
+- **Keep your Codex edits when quitting.** An empty `[features]` table no longer blocks exit. EMP restores only the search, background compaction and memory settings it managed, preserving other options, comments and file formatting.
+- **See why saving the model list failed.** The WebUI identifies the folder to check. The warning clears after you fix write access and successfully refresh the list.
+
+**Interface and modules**
+
+- **One scrollbar for subscription usage.** Long names, help text and actions fit better in narrow windows and at higher zoom levels.
+- **Late replies no longer overwrite newer results** after you switch accounts or date ranges, or close a dialog. Sync, login and migration messages now use the notification island.
+- **Three module updates:** Team 0.11.4 improves approvals and usage views. Gateway 0.11.2 and Aero 0.11.1-beta improve long names and narrow layouts. No team server update is required.
+
 ## 0.16.10 (2026-12-20)
 
 ### 中文

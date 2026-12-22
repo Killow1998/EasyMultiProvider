@@ -115,7 +115,6 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
         </div>
         <div class="team-overview-actions">${actions.join('')}</div>
       </div>
-      <p class="setting-help" data-team-sync-result role="status" hidden></p>
       <section class="team-card team-home-usage" aria-labelledby="team_usage_title">
         <div class="team-card-heading">
           <h3 id="team_usage_title">${tr(manage ? 'modules.team_usage' : 'modules.my_usage')}</h3>
@@ -271,23 +270,24 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
     const data = detail.querySelector('[data-team-breakdown]');
     const filters = [...detail.querySelectorAll('[data-team-period]')];
     const scopes = [...detail.querySelectorAll('[data-team-scope]')];
-    let selected = 'today', mineOnly = false;
+    let selected = 'today', mineOnly = false, generation = 0;
     scopes.forEach(control => control.onclick = () => {
       mineOnly = control.dataset.teamScope === 'mine';
       scopes.forEach(other => { const on = other === control; other.classList.toggle('active',on); other.setAttribute('aria-pressed',String(on)); });
       void load(selected);
     });
     async function load(period) {
+      const request = ++generation;
       selected = period;
       pressPeriod(filters,period);
       data.textContent = tr('modules.loading');
       try {
         const report = await action('usage',{period});
-        if (!data.isConnected || selected !== period) return;
+        if (!data.isConnected || request !== generation) return;
         const row = usageFor(report.rows,member,mineOnly);
         data.innerHTML = row?.models.length ? modelUsage(row) : escapeHtml(tr('modules.no_usage'));
       } catch (error) {
-        if (data.isConnected && selected === period) data.textContent = failure(error);
+        if (data.isConnected && request === generation) data.textContent = failure(error);
       }
     }
     filters.forEach(control => control.onclick = () => load(control.dataset.teamPeriod));
@@ -437,7 +437,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
     const status = element('team_origin_status');
     const discoverButton = element('team_discover');
     const settingsButton = element('team_origin_settings');
-    let pastedLogin = false;
+    let originSelection = 0;
     form.onsubmit = event => { event.preventDefault(); element('modal_submit').click(); };
     element('team_switch_entry').onclick = () => join(back, !signingIn, {base:input.value.trim(),workspace:selectedName(),name:element('team_name').value.trim()});
     function selectedName() {
@@ -461,17 +461,19 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
       status.innerHTML = `<span>${tr('modules.no_nearby_workspace')}</span>${shadowHelp(tr('modules.no_nearby_workspace_auto'))}`;
     }
     function choose(origin) {
+      originSelection++;
       input.value = origin;
       choices.querySelectorAll('[data-team-origin]').forEach(choice => choice.setAttribute('aria-pressed',String(choice.dataset.teamOrigin === origin)));
       status.textContent = '';
     }
     async function discover(automatic) {
+      const selection = originSelection;
       status.dataset.busy = '';
       status.textContent = tr('modules.searching_nearby');
       discoverButton.disabled = true;
       try {
         const {workspaces} = await action('discover');
-        if (!form.isConnected || (automatic && pastedLogin)) return;
+        if (!form.isConnected || selection !== originSelection) return;
         if (!workspaces.length) {
           if (!choices.children.length) missing();
           else if (automatic) status.textContent = ''; else missing();
@@ -483,7 +485,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
         if (!automatic || !input.value.trim()) choose(workspaces[0].base);
         status.textContent = '';
       } catch (error) {
-        if (!form.isConnected || (automatic && pastedLogin)) return;
+        if (!form.isConnected || selection !== originSelection) return;
         if (choices.children.length && automatic) status.textContent = ''; else if (automatic) missing(); else status.textContent = failure(error);
       } finally {
         delete status.dataset.busy;
@@ -496,12 +498,15 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
       manual(open);
       if (open) input.focus();
     };
-    input.oninput = () => choices.querySelectorAll('[data-team-origin]').forEach(choice => choice.setAttribute('aria-pressed',String(choice.dataset.teamOrigin === input.value.trim())));
+    input.oninput = () => {
+      originSelection++;
+      status.textContent = '';
+      choices.querySelectorAll('[data-team-origin]').forEach(choice => choice.setAttribute('aria-pressed',String(choice.dataset.teamOrigin === input.value.trim())));
+    };
     if (signingIn) element('team_name').onpaste = event => {
       const info = parseLoginInfo(event.clipboardData?.getData('text/plain') || '');
       if (!info) return;
       event.preventDefault();
-      pastedLogin = true;
       delete status.dataset.busy;
       element('modal_status').textContent = '';
       render([{base:info.base,name:info.workspace,source:'login'}], info.base);
@@ -624,14 +629,6 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
 
   async function sync(button) {
     const label = button.textContent;
-    const summary = button.closest('#team_home').querySelector('[data-team-sync-result]');
-    const show = (message, important, error = false) => {
-      if (summary.isConnected) {
-        summary.hidden = false;
-        summary.textContent = message;
-      } else if (important) notice(message,error);
-    };
-    summary.hidden = true;
     button.disabled = true;
     button.textContent = tr('modules.working');
     element('modal_status').textContent = '';
@@ -643,7 +640,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
         ['invalid','sync_invalid'], ['conflicts','sync_conflicts']]) {
         if (result[field] > 0) details.push(tr('modules.' + key,{count:number(result[field])}));
       }
-      show(details.join(' ') || tr('modules.synced_count.zero'),details.length > 0);
+      notice(details.join(' ') || tr('modules.synced_count.zero'));
     } catch (error) {
       if (error.name === 'AbortError') return;
       const code = error.payload?.error?.code;
@@ -651,7 +648,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
         workspace_login_required:'sync_sign_in',workspace_authentication_required:'sync_sign_in',
         workspace_permission_required:'sync_permission',invalid_workspace_reply:'sync_snapshot',
         workspace_share_unavailable:'sync_snapshot'}[code];
-      show(key ? tr('modules.' + key) : failure(error),true,true);
+      notice(key ? tr('modules.' + key) : failure(error), true);
     } finally {
       button.textContent = label;
       button.disabled = false;
@@ -670,7 +667,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
 
   function modelUsage(row) {
     const models = [...row.models].sort((left, right) => (teamTokenTotal(right) ?? 0) - (teamTokenTotal(left) ?? 0));
-    return `<table>
+    return `<table class="team-model-usage">
       <thead><tr><th scope="col">${tr('modules.model')}</th><th scope="col">Token</th><th scope="col">${tr('modules.spend')}</th></tr></thead>
       <tbody>${models.map(model => `<tr><th scope="row">${escapeHtml(model.model)}</th><td>${compact(model)}</td><td>${escapeHtml(money(spend(model)))}</td></tr>`).join('')}</tbody>
       <tfoot><tr><th scope="row">${tr('modules.total')}</th><td>${compact(row)}</td><td>${escapeHtml(money(spend(row)))}</td></tr></tfoot>
@@ -689,7 +686,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
   }
 
   function management(home, tab, body) {
-    renderView(tr('modules.workspace_management'), `<div class="tabs" role="tablist" aria-label="${escapeHtml(tr('modules.workspace_management'))}">${managementTabs.map(([id,attribute,label]) =>
+    renderView(tr('modules.workspace_management'), `<div class="tabs team-management-tabs" role="tablist" aria-label="${escapeHtml(tr('modules.workspace_management'))}">${managementTabs.map(([id,attribute,label]) =>
       `<button type="button" role="tab" ${attribute} aria-selected="${id === tab}" tabindex="${id === tab ? 0 : -1}">${escapeHtml(tr(label))}</button>`).join('')}</div>
       <div role="tabpanel">${body}</div>`, '', null, {back:home});
     const tabs = [...element('modal_body').querySelectorAll('.tabs [role=tab]')];
@@ -790,6 +787,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
         const columns = [tr('modules.member'),budgetLabel + ' ' + shadowHelp(budgetHelp),
           tr('modules.permissions') + ' ' + shadowHelp(tr('modules.member_permissions_help')),tr('modules.account_enabled') + ' ' + shadowHelp(tr('modules.account_enabled_help')),tr('modules.token_spend')];
         if (hasRemoval) columns.push(tr('modules.action_column'));
+        const fieldLabel = label => `<span class="team-member-field-label" aria-hidden="true">${escapeHtml(label)}</span>`;
         const rows = members.map(member => {
           const name = member.nickname || member.name;
           const editable = member.can_manage && !member.pending;
@@ -798,10 +796,10 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
           const changeRole = editRole ? tr('modules.change_role') + ' · ' + role : role;
           const rolePicker = editRole
             ? `<select class="team-role-select" data-team-member-role title="${escapeHtml(changeRole)}" aria-label="${escapeHtml(tr('modules.change_role') + ' · ' + name)}">${['member','team_admin'].map(option => `<option value="${option}" ${option === member.role ? 'selected' : ''}>${roleName(option)}</option>`).join('')}</select>` : '';
-          const identity = `<div class="team-member-name"><span class="team-role-icon team-role-${escapeHtml(member.role)}" title="${escapeHtml(changeRole)}" ${editRole ? 'data-editable-role' : `role="img" aria-label="${escapeHtml(role)}"`}>${roleSvg(member.role)}${rolePicker}</span><span>${escapeHtml(name)}</span></div>`;
+          const identity = `<th scope="row" role="rowheader"><div class="team-member-name"><span class="team-role-icon team-role-${escapeHtml(member.role)}" title="${escapeHtml(changeRole)}" ${editRole ? 'data-editable-role' : `role="img" aria-label="${escapeHtml(role)}"`}>${roleSvg(member.role)}${rolePicker}</span><span>${escapeHtml(name)}</span></div></th>`;
           if (member.pending) {
-            return `<tr data-team-member="${escapeHtml(member.id)}"><th scope="row">${identity}</th><td></td>
-              <td><span class="team-pending-actions"><span>${tr('modules.join_request_label')}</span><button type="button" data-member-approve="${escapeHtml(member.id)}">${tr('modules.accept_member')}</button><button type="button" class="secondary" data-member-decline="${escapeHtml(member.id)}">${tr('modules.decline_member')}</button></span></td><td></td><td data-member-usage>—</td>${hasRemoval ? '<td></td>' : ''}</tr>`;
+            return `<tr role="row" data-team-member="${escapeHtml(member.id)}" class="team-member-pending">${identity}<td role="cell"></td>
+              <td role="cell" class="team-member-permissions"><span class="team-pending-actions"><span>${tr('modules.join_request_label')}</span><button type="button" data-member-approve="${escapeHtml(member.id)}">${tr('modules.accept_member')}</button><button type="button" class="secondary" data-member-decline="${escapeHtml(member.id)}">${tr('modules.decline_member')}</button></span></td><td role="cell"></td><td role="cell" data-member-usage>—</td>${hasRemoval ? '<td role="cell"></td>' : ''}</tr>`;
           }
           const nanos = finite(weeklyMode ? member.weekly_usd_limit : member.budget_nanos);
           const budget = member.can_budget
@@ -811,16 +809,16 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
           const chips = [chip(member,'fast','Fast',editable),chip(member,'ultrafast','Ultrafast',editable),
             chip(member,'publish',tr('modules.upload'),editable),chip(member,'sync',tr('modules.sync'),editable),
             `<label class="team-chip team-chip-static" title="${escapeHtml(tr('modules.reset_policy'))}"><input type="checkbox" ${reset ? 'checked' : ''} disabled aria-label="${escapeHtml(tr('modules.reset_permission') + ' · ' + tr(reset ? 'modules.reset_can_use' : 'modules.reset_view_only'))}">${tr('modules.reset_short')}</label>`].join('');
-          return `<tr data-team-member="${escapeHtml(member.id)}"><th scope="row">${identity}</th>
-            <td>${budget}</td>
-            <td><div class="team-chips">${chips}</div></td>
-            <td><label class="team-switch" title="${escapeHtml(tr('modules.account_enabled_help'))}"><input type="checkbox" role="switch" data-team-permission="enabled" ${member.enabled ? 'checked' : ''} ${editable ? '' : 'disabled'} aria-label="${escapeHtml(tr('modules.account_enabled') + ' · ' + name)}"><span></span></label></td>
-            <td data-member-usage>${tokenDetails(byId.get(member.id))}</td>
-            ${hasRemoval ? `<td>${member.can_remove ? `<button type="button" class="secondary danger team-member-remove" data-member-remove="${escapeHtml(member.id)}" aria-label="${escapeHtml(tr('modules.remove_member') + ' · ' + name)}">${tr('modules.remove_member')}</button>` : ''}</td>` : ''}</tr>`;
+          return `<tr role="row" data-team-member="${escapeHtml(member.id)}">${identity}
+            <td role="cell" class="team-member-budget">${fieldLabel(budgetLabel)}${budget}</td>
+            <td role="cell" class="team-member-permissions">${fieldLabel(tr('modules.permissions'))}<div class="team-chips">${chips}</div></td>
+            <td role="cell">${fieldLabel(tr('modules.account_enabled'))}<label class="team-switch" title="${escapeHtml(tr('modules.account_enabled_help'))}"><input type="checkbox" role="switch" data-team-permission="enabled" ${member.enabled ? 'checked' : ''} ${editable ? '' : 'disabled'} aria-label="${escapeHtml(tr('modules.account_enabled') + ' · ' + name)}"><span></span></label></td>
+            <td role="cell" data-member-usage>${fieldLabel(tr('modules.token_spend'))}${tokenDetails(byId.get(member.id))}</td>
+            ${hasRemoval ? `<td role="cell" class="team-member-actions">${member.can_remove ? `<button type="button" class="secondary danger team-member-remove" data-member-remove="${escapeHtml(member.id)}" aria-label="${escapeHtml(tr('modules.remove_member') + ' · ' + name)}">${tr('modules.remove_member')}</button>` : ''}</td>` : ''}</tr>`;
         }).join('');
-        table.innerHTML = `<div class="model-table-wrap"><table class="model-table team-usage-table">
-          <thead><tr>${columns.map(label => `<th scope="col">${label}</th>`).join('')}</tr></thead>
-          <tbody>${rows}</tbody></table></div>`;
+        table.innerHTML = `<div class="team-members-scroll"><table class="team-usage-table" role="table">
+          <thead role="rowgroup"><tr role="row">${columns.map(label => `<th scope="col" role="columnheader">${label}</th>`).join('')}</tr></thead>
+          <tbody role="rowgroup">${rows}</tbody></table></div>`;
       } catch (error) {
         if (table.isConnected && request === generation && error.name !== 'AbortError') {
           if (members) showError(table,error);
@@ -934,7 +932,7 @@ function createWorkspaceView({read, write, renderView, notice, element, tr, writ
 
   function openAudit(home) {
     const columns = ['time','actor','action','target'].map(key => `<th scope="col">${tr('modules.audit_' + key)}</th>`).join('');
-    management(home, 'audit', `<div id="team_audit"><div class="model-table-wrap"><table class="model-table team-audit-table" hidden><thead><tr>${columns}</tr></thead><tbody></tbody></table></div>
+    management(home, 'audit', `<div id="team_audit"><table class="team-audit-table" hidden><thead><tr>${columns}</tr></thead><tbody></tbody></table>
       <p class="setting-help" data-audit-status role="status"></p><button type="button" class="secondary" data-audit-more hidden>${tr('modules.audit_more')}</button></div>`, () => openAudit(home));
     const panel = element('team_audit');
     const table = panel.querySelector('table');

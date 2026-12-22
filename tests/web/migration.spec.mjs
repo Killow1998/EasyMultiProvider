@@ -79,6 +79,36 @@ test('U02 迁移模式返回直接父层并保留各自草稿和选择', async (
   expect(upstream.requests.filter(request => request.method === 'POST')).toHaveLength(0);
 });
 
+test('U02 隧道接收结果不被预览进度覆盖，返回再预览不重复接收', async ({page, emp, upstream}) => {
+  await emp.login(page);
+  const config = {providers:providers(upstream.url), accounts:[], models:models()};
+  let receives = 0;
+  await page.route('**/api/migration/lan/receive', route => {
+    receives++;
+    return route.fulfill({json:{token:'fixture-receipt', payload:{config}, credential_providers:['first','second']}});
+  });
+  await page.route('**/api/migration/preview', route => route.fulfill({json:{config}}));
+  await page.locator('#shadow_migration_open').click();
+  await dialog(page).locator('[data-migration-mode=tunnel]').click();
+  await dialog(page).locator('#lan_tab_receive').click();
+  await dialog(page).locator('#lan_code').fill('E' + 'f'.repeat(48));
+  const preview = async () => {
+    const response = page.waitForResponse('**/api/migration/preview');
+    await dialog(page).locator('[data-lan-receive]').click();
+    await response;
+    await expect(dialog(page).locator('#shadow_migration')).toHaveAttribute('aria-busy', 'false');
+  };
+  await preview();
+  await expect(page.locator('#notification')).toBeVisible();
+  const received = await page.locator('#status').innerText();
+  await page.keyboard.press('Escape');
+  await preview();
+  expect(receives).toBe(1);
+  await page.locator('#notification_mailbox').click();
+  await expect(page.locator('#notification_history li')).toHaveCount(1);
+  await expect(page.locator('#notification_history p')).toHaveText(received);
+});
+
 test('U02 加密文件预览只导入所选服务；提交时禁用 Back 和选择', async ({ page, empFactory, upstream, responseGates }) => {
   const source = await empFactory({ config: { providers: providers(upstream.url), models: models() } });
   await source.authenticate();

@@ -19,6 +19,18 @@ const CONFIG_FILE_MODE: u32 = 0o600;
 
 static FILE_TRANSACTION_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+pub fn expand_user(path: &Path) -> PathBuf {
+    let Some(rest) = path
+        .to_str()
+        .and_then(|text| text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")))
+    else {
+        return path.to_path_buf();
+    };
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(|| path.to_path_buf(), |home| PathBuf::from(home).join(rest))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilesystemError {
     ManagedFileUnavailable,
@@ -317,11 +329,22 @@ pub fn atomic_write_private_state(path: &Path, data: &[u8]) -> Result<(), Filesy
     atomic_write(path, data, CONFIG_FILE_MODE, true)
 }
 
-/// Atomically write a private catalog; the caller owns any enclosing transaction.
 pub fn write_catalog_json(path: &Path, value: &Value) -> Result<(), FilesystemError> {
     let mut bytes = serde_json::to_vec_pretty(value).map_err(|_| FilesystemError::InvalidJson)?;
     bytes.push(b'\n');
-    atomic_write_config(path, &bytes)
+    ensure_managed_write_path(path)?;
+    let parent = path
+        .parent()
+        .ok_or(FilesystemError::ManagedFileUnavailable)?;
+    if !parent.is_dir() {
+        if let Err(error) = fs::create_dir(parent)
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(FilesystemError::ManagedFileUnavailable);
+        }
+        ensure_managed_write_path(path)?;
+    }
+    replace_file(path, &bytes, CONFIG_FILE_MODE)
 }
 
 #[doc(hidden)]
@@ -340,7 +363,10 @@ pub fn atomic_write(
     if private_parent {
         set_private_directory(parent).map_err(|_| FilesystemError::ManagedFileUnavailable)?;
     }
+    replace_file(path, data, mode)
+}
 
+fn replace_file(path: &Path, data: &[u8], mode: u32) -> Result<(), FilesystemError> {
     let mut file =
         AtomicWriteFile::open(path).map_err(|_| FilesystemError::ManagedFileUnavailable)?;
     set_private_file_mode(file.as_file(), mode)?;
@@ -586,6 +612,19 @@ where
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn catalog_refresh_cannot_recreate_a_disconnected_profile() {
+        let fixture = emp_test_support::fixture_dir().unwrap();
+        let home = fixture.path().join("profile");
+        let catalog = home.join("easy-multi-provider/native-catalog.json");
+        let snapshot = serde_json::json!({"models":[]});
+        fs::create_dir(&home).unwrap();
+        write_catalog_json(&catalog, &snapshot).unwrap();
+        fs::rename(&home, fixture.path().join("offline")).unwrap();
+        assert!(write_catalog_json(&catalog, &snapshot).is_err());
+        assert!(!home.exists());
+    }
 
     #[test]
     fn private_subdirectories_reject_links_at_ancestor_and_leaf() {

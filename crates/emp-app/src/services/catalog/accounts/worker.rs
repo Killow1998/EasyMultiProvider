@@ -70,7 +70,9 @@ fn refresh_due_sources(state: &ServerState, force: bool) {
             FetchAndPersistOutcome::PersistenceError(
                 PersistError::RuntimeChanged | PersistError::SourceChanged,
             ) => {}
-            FetchAndPersistOutcome::PersistenceError(PersistError::Internal) => {
+            FetchAndPersistOutcome::PersistenceError(
+                PersistError::Internal | PersistError::NativeSave,
+            ) => {
                 state
                     .catalog
                     .refresh

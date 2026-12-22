@@ -1,6 +1,5 @@
 //! Explicit migration of one closed legacy conversation; no model calls.
 use super::Cli;
-use std::path::Path;
 use std::process::ExitCode;
 
 pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Cli, String> {
@@ -22,10 +21,9 @@ pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Cli, Strin
 }
 
 pub(super) fn run(thread_id: &str, as_json: bool) -> Result<ExitCode, String> {
-    let auth = crate::http::auth::codex_auth_path();
-    let home = auth.parent().unwrap_or_else(|| Path::new("."));
     let (lock, report) = emp_codex::history::repair::repair_thread_before_native_resume(
-        home, thread_id,
+        &super::codex_home()?,
+        thread_id,
     )
     .map_err(|error| {
         if error.reason() == "active_codex_writer" {

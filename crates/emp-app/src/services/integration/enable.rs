@@ -62,7 +62,13 @@ pub(crate) fn apply(state: &ServerState) -> Result<IntegrationResult, EnableErro
         if status.relation == "applied"
             && let Some(lease) = &status.lease
             && lease.fields["openai_base_url"].applied.value.as_deref() == Some(base_url)
-            && (lease.fields["model_catalog_json"].applied.value.as_deref() == Some(path.as_ref())
+            && (lease.fields["model_catalog_json"]
+                .applied
+                .value
+                .as_deref()
+                .is_some_and(|recorded| {
+                    emp_state::config::same_generated_catalog(recorded, &catalog_path)
+                })
                 || (!lease.fields["model_catalog_json"].applied.present
                     && lease.fields[emp_codex::configuration::REALTIME_SIDEBAND_FIELD]
                         .applied

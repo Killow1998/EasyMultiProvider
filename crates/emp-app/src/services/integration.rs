@@ -4,7 +4,7 @@ pub(crate) mod endpoint;
 mod restore;
 use emp_codex::configuration::IntegrationManager;
 pub(crate) use restore::restore_native_configuration;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::app::ServerState;
 use crate::services::runtime::RuntimeState;
@@ -183,6 +183,7 @@ fn integration_summary_from_status(state: &ServerState, status: &IntegrationStat
             "conflicts":status.conflicts,
         },
         "runtime":runtime,
+        "native_catalog_save_failed":state.catalog.native_save_failed(),
         "service_health":"ready",
         "next_action":next_action,
     })
@@ -247,11 +248,27 @@ pub(crate) struct IntegrationState {
     pub(crate) inventory: emp_codex::runtime_inventory::RuntimeInventory,
 }
 
-pub(crate) fn restore_error_message(_reason: &str) -> &'static str {
+pub(crate) fn restore_error_message(reason: &str) -> &'static str {
+    if reason == "codex_home_unavailable" {
+        return "Codex home is unavailable. Reconnect the original drive before exiting EMP.";
+    }
     "Codex configuration could not be restored; check the integration status and retry"
 }
 
 impl IntegrationState {
+    pub(super) fn apply_preferences(
+        &self,
+        config: &Value,
+    ) -> Result<(), emp_codex::configuration::IntegrationError> {
+        self.preferences.apply(
+            config["background_compaction"].as_bool(),
+            config["memory_extraction_model"]
+                .as_str()
+                .unwrap_or_default(),
+            config["memory_model"].as_str().unwrap_or_default(),
+        )
+    }
+
     pub(crate) fn new(
         manager: IntegrationManager,
         codex_home: std::path::PathBuf,
@@ -284,27 +301,20 @@ impl IntegrationState {
     }
 }
 
-pub(crate) fn sync_features(state: &ServerState) -> Result<(), ()> {
-    let config = state.backend.configuration.read().map_err(|_| ())?.clone();
-    let enabled = config["subscription_search"]["enabled"] == true;
-    state
-        .backend
-        .integration
-        .search
-        .apply(enabled)
-        .map_err(|_| ())?;
-    state
-        .backend
-        .integration
-        .preferences
-        .apply(
-            config["background_compaction"].as_bool(),
-            config["memory_extraction_model"]
-                .as_str()
-                .unwrap_or_default(),
-            config["memory_model"].as_str().unwrap_or_default(),
-        )
-        .map_err(|_| ())
+pub(crate) fn activate(state: &ServerState) -> Result<(), ()> {
+    let integration = &state.backend.integration;
+    integration.owned.store(true, Ordering::Release);
+    let applied = state.backend.configuration.snapshot().and_then(|config| {
+        integration
+            .search
+            .apply(config["subscription_search"]["enabled"] == true)
+            .map_err(|_| ())?;
+        integration.apply_preferences(&config).map_err(|_| ())
+    });
+    if applied.is_err() {
+        let _ = integration.release_overrides(&integration.manager);
+    }
+    applied
 }
 
 #[cfg(test)]

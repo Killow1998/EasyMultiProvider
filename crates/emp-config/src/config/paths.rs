@@ -1,24 +1,89 @@
-use super::{CONFIG_PATH_ENV, ConfigError, ConfigResult, Value, default_native_catalog_path};
+use super::{CONFIG_PATH_ENV, ConfigError, ConfigResult, Map, Value};
+use emp_files::filesystem::expand_user;
 use std::env;
 use std::path::{Path, PathBuf, absolute};
 
-/// Stable generated catalog location inside the expanded, resolved Codex home.
-pub fn generated_catalog_path(codex_home: Option<&Path>) -> PathBuf {
-    let home = codex_home.map(Path::to_path_buf).unwrap_or_else(|| {
-        env::var("CODEX_HOME")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .map(|value| PathBuf::from(value.trim()))
-            .unwrap_or_else(|| expand_user(Path::new("~/.codex")))
-    });
-    let home = if home.as_os_str().is_empty() {
-        Path::new(".")
+fn profile_codex_home() -> PathBuf {
+    let profile = if cfg!(windows) {
+        env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))
     } else {
-        &home
+        env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))
     };
-    path_python_resolve(&expand_user(home))
-        .join("easy-multi-provider")
-        .join("catalog.json")
+    profile
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join(".codex")
+}
+
+pub fn configured_codex_home() -> PathBuf {
+    env::var("CODEX_HOME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| expand_user(Path::new(value.trim())))
+        .unwrap_or_else(profile_codex_home)
+}
+
+pub fn codex_home() -> PathBuf {
+    path_python_resolve(&configured_codex_home())
+}
+
+pub fn resolve_codex_home(path: &Path) -> Option<PathBuf> {
+    let path = absolute(path).ok()?;
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(_) if ancestor.is_dir() => return Some(path_python_resolve(&path)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+pub fn native_catalog_path(config: &Map<String, Value>) -> PathBuf {
+    let home = configured_codex_home();
+    let path = config
+        .get("native_catalog_path")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if path.is_empty() || Path::new(path) == Path::new(super::DEFAULT_NATIVE_CATALOG) {
+        return path_python_resolve(&home).join("models_cache.json");
+    }
+    let path = expand_user(Path::new(path));
+    if path == profile_codex_home().join("models_cache.json") {
+        return path_python_resolve(&home).join("models_cache.json");
+    }
+    match path.strip_prefix(&home) {
+        Ok(relative) => path_python_resolve(&home).join(relative),
+        Err(_) => path,
+    }
+}
+
+pub fn native_snapshot_path(cache: &Path) -> PathBuf {
+    cache
+        .with_file_name("easy-multi-provider")
+        .join("native-catalog.json")
+}
+
+pub fn generated_catalog_path(home: Option<&Path>) -> PathBuf {
+    let home = match home {
+        Some(path) if path.as_os_str().is_empty() => resolve_user_path(Path::new(".")),
+        Some(path) => resolve_user_path(path),
+        None => codex_home(),
+    };
+    home.join("easy-multi-provider").join("catalog.json")
+}
+
+pub fn same_generated_catalog(recorded: &str, catalog: &Path) -> bool {
+    let path = Path::new(recorded);
+    if path == catalog {
+        return true;
+    }
+    let Some(home) = path.ancestors().nth(2) else {
+        return false;
+    };
+    path.is_absolute()
+        && path.ends_with("easy-multi-provider/catalog.json")
+        && generated_catalog_path(Some(home)) == catalog
 }
 
 /// Resolve a user-selected path as an expanded, fully resolved absolute path,
@@ -74,30 +139,6 @@ pub(crate) fn account_root(config: &Value) -> PathBuf {
             .and_then(Value::as_str)
             .unwrap_or("state/accounts"),
     ))
-}
-
-pub(crate) fn expand_home(path: &Path) -> PathBuf {
-    expand_user(path)
-}
-
-/// Return the default native catalog fallback, expanded in the caller's home.
-pub(crate) fn expand_home_default_native_catalog_path() -> PathBuf {
-    expand_user(Path::new(&default_native_catalog_path()))
-}
-
-fn expand_user(path: &Path) -> PathBuf {
-    let Some(value) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    let Some(rest) = value
-        .strip_prefix("~/")
-        .or_else(|| value.strip_prefix("~\\"))
-    else {
-        return path.to_path_buf();
-    };
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(|| path.to_path_buf(), |home| PathBuf::from(home).join(rest))
 }
 
 pub(super) fn percent_encode(value: &str) -> String {

@@ -12,7 +12,6 @@ use emp_files::filesystem::{
 use emp_storage::VaultStore;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -107,24 +106,12 @@ const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: i64 = 4200;
 const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 
-fn default_native_catalog_path() -> String {
-    let home = if cfg!(windows) {
-        env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))
-    } else {
-        env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))
-    };
-    let mut path = home.map_or_else(PathBuf::new, PathBuf::from);
-    path.push(".codex");
-    path.push("models_cache.json");
-    path.to_string_lossy().into_owned()
-}
-
 fn default_configuration() -> Value {
     serde_json::json!({
         "language": "zh-CN",
         "host": DEFAULT_HOST,
         "port": DEFAULT_PORT,
-        "native_catalog_path": default_native_catalog_path(),
+        "native_catalog_path": DEFAULT_NATIVE_CATALOG,
         "account_store_path": "state/accounts",
         "secret_store_path": "state/secrets",
         "codex_base_url": DEFAULT_CODEX_BASE_URL,
@@ -230,13 +217,13 @@ fn account_error(error: impl fmt::Display) -> ConfigError {
 }
 
 mod paths;
-pub(crate) use paths::{
-    account_root, expand_home, expand_home_default_native_catalog_path, path_python_resolve,
-};
+pub(crate) use paths::{account_root, path_python_resolve};
 use paths::{canonical_secret_root, percent_encode};
+pub(crate) const DEFAULT_NATIVE_CATALOG: &str = "~/.codex/models_cache.json";
 pub use paths::{
-    canonicalize_account_paths, canonicalize_private_paths, config_path, generated_catalog_path,
-    resolve_user_path,
+    canonicalize_account_paths, canonicalize_private_paths, codex_home, config_path,
+    configured_codex_home, generated_catalog_path, native_catalog_path, native_snapshot_path,
+    resolve_codex_home, resolve_user_path, same_generated_catalog,
 };
 
 use crate::official_registry::{self, RegistrySource};
@@ -496,7 +483,7 @@ pub fn normalize_configuration_with_registry(
     let port = python_int(&port_raw).map_err(|_| python_int_conversion_error(&port_raw))?;
     let native_catalog_path = configuration_string(
         raw.get("native_catalog_path"),
-        &default_native_catalog_path(),
+        DEFAULT_NATIVE_CATALOG,
         "value",
     )?;
     let account_store_path =

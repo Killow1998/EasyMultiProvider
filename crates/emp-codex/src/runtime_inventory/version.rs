@@ -111,8 +111,9 @@ fn probe(
     inherited_path: Option<OsString>,
 ) -> std::io::Result<Value> {
     let launch_directory = super::launcher::launcher_directory(selector);
-    let mut output = tempfile::tempfile()?;
-    let errors = tempfile::tempfile()?;
+    let probe_home = tempfile::tempdir()?;
+    let mut output = tempfile::tempfile_in(probe_home.path())?;
+    let errors = tempfile::tempfile_in(probe_home.path())?;
     let mut command = Command::new(prepared.path());
     #[cfg(windows)]
     {
@@ -138,6 +139,7 @@ fn probe(
         command.env("PATH", inherited_path);
     }
     let mut child = match command
+        .env("CODEX_HOME", probe_home.path())
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)

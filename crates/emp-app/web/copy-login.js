@@ -59,6 +59,7 @@ registerUiCopy({
   'login.removed':['本地 Key 已取消，原生连接已恢复。请重启 Codex Runtime。','Local key removed and native connection restored. Restart Codex Runtime.'],
   'login.enter_code':['打开官方登录页，输入以下设备码：','Open the official sign-in page and enter this device code:'],
   'login.copy_code':['复制设备码','Copy device code'],
+  'login.code_copied':['设备码已复制。','Device code copied.'],
   'login.open_page':['打开 OpenAI 登录页','Open OpenAI sign-in'],
   'login.expires':['有效至 {time}；完成前保留当前登录。','Valid until {time}. Your current login is kept until completion.'],
   'login.cancel':['取消登录','Cancel sign-in'],

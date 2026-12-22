@@ -2,6 +2,17 @@ const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character =>
   '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
 })[character]);
 
+const styles = `
+  .gateway-device-row > strong { min-width:0; overflow-wrap:anywhere; }
+  .gateway-usage-table table { display:table; min-width:0; overflow:visible; white-space:normal; }
+  .gateway-usage-table :is(th,td) { overflow-wrap:anywhere; }
+  .gateway-usage-table .gateway-device-toggle { height:auto; min-height:32px; white-space:normal; text-align:start; }
+  @media (max-width:540px) {
+    #gateway_usage_days { flex-wrap:wrap; gap:4px; border:0; overflow:visible; }
+    #gateway_usage_days button { border:1px solid var(--border-strong); border-radius:6px; }
+  }
+`;
+
 function formatUsage(value, usd = false) {
   if (value === null) return '—';
   const amount = Math.abs(value);
@@ -13,8 +24,9 @@ function formatUsage(value, usd = false) {
 
 export function mount(root, context) {
   const stylesheet = Object.assign(document.createElement('link'), {rel:'stylesheet', href:'/assets/style.css'});
+  const style = Object.assign(document.createElement('style'), {textContent:styles});
   const body = document.createElement('div');
-  root.append(stylesheet, body);
+  root.append(stylesheet, style, body);
   const emit = (type, detail) => root.dispatchEvent(new CustomEvent('emp-panel-' + type, {detail}));
   const select = selector => body.querySelector(selector);
   const {signal, request} = context;
@@ -72,7 +84,7 @@ export function mount(root, context) {
   function devices() {
     show(tr('gateway.devices'), '', {back:connection});
     return load('clients', undefined, ({clients}) => {
-      show(tr('gateway.devices'), `<div class="section-tools"><span class="spacer"></span><button type="button" data-icon="plus" data-gateway-add>${tr('gateway.add_client')}</button></div><div class="settings-list">${clients.map(client => `<div class="setting-row"><strong>${escapeHtml(client.name)}</strong><div class="aggregate-actions"><button type="button" class="secondary" data-icon="chevron-right" data-gateway-view="${escapeHtml(client.id)}" aria-label="${escapeHtml(tr('gateway.view_key'))}"></button><button type="button" class="secondary danger" data-icon="trash" data-gateway-remove="${escapeHtml(client.id)}" aria-label="${escapeHtml(tr('gateway.revoke'))}"></button></div></div>`).join('') || `<p class="muted">${tr('gateway.no_clients')}</p>`}</div>`,
+      show(tr('gateway.devices'), `<div class="section-tools"><span class="spacer"></span><button type="button" data-icon="plus" data-gateway-add>${tr('gateway.add_client')}</button></div><div class="settings-list">${clients.map(client => `<div class="setting-row gateway-device-row"><strong>${escapeHtml(client.name)}</strong><div class="aggregate-actions"><button type="button" class="secondary" data-icon="chevron-right" data-gateway-view="${escapeHtml(client.id)}" aria-label="${escapeHtml(tr('gateway.view_key'))}"></button><button type="button" class="secondary danger" data-icon="trash" data-gateway-remove="${escapeHtml(client.id)}" aria-label="${escapeHtml(tr('gateway.revoke'))}"></button></div></div>`).join('') || `<p class="muted">${tr('gateway.no_clients')}</p>`}</div>`,
         {back:connection});
       select('[data-gateway-add]').onclick = () => {
         show(tr('gateway.add_client'), `<div class="routing-settings"><div class="setting-row routing-mode"><label class="setting-title" for="gateway_client_name">${tr('gateway.client_name')}</label><input id="gateway_client_name" maxlength="64" autocomplete="off"></div></div>`, {

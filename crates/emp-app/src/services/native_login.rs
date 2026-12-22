@@ -43,7 +43,7 @@ pub(crate) struct LoginOperation {
 enum LoginCommand {
     Start(Result<LoginStart, &'static str>),
     Status(Option<String>, bool),
-    Cancel,
+    Cancel(Option<String>),
     UseCredentials(Result<credentials::Source, &'static str>),
     Unknown,
 }
@@ -61,7 +61,9 @@ impl LoginOperation {
                 body["attempt_id"].as_str().map(str::to_owned),
                 body["confirm"] == true,
             ),
-            "cancel" => LoginCommand::Cancel,
+            "cancel" if body["attempt_id"].is_null() || body["attempt_id"].is_string() => {
+                LoginCommand::Cancel(body["attempt_id"].as_str().map(str::to_owned))
+            }
             "use-api-key" if !importing => LoginCommand::UseCredentials(
                 body["api_key"]
                     .as_str()
@@ -156,16 +158,29 @@ pub(crate) fn execute(
             });
             Some(id)
         }
-        LoginCommand::Cancel => {
+        LoginCommand::Cancel(Some(id)) if attempt_id.as_ref() != Some(&id) => {
+            return Ok(json!({"status":"idle","attempt_id":id}));
+        }
+        LoginCommand::Cancel(_) => {
             *login = LoginState::Cancelled;
             None
         }
         LoginCommand::Start(_) => None,
-        LoginCommand::Status(Some(id), true) => {
-            completed.retain(|(_, value)| value["attempt_id"] != id);
-            None
+        LoginCommand::Status(Some(id), confirm) => {
+            if confirm {
+                completed.retain(|(_, value)| value["attempt_id"] != id);
+            } else if let Some((_, receipt)) = completed
+                .iter()
+                .find(|(_, value)| value["attempt_id"] == id)
+            {
+                return Ok(receipt.clone());
+            }
+            if attempt_id.as_ref() != Some(&id) {
+                return Ok(json!({"status":"idle","attempt_id":id}));
+            }
+            Some(id)
         }
-        LoginCommand::Status(id, _) => id,
+        LoginCommand::Status(None, _) => None,
         LoginCommand::Unknown => return Err("login_unknown_operation"),
     };
     if let LoginState::Pending(pending) = &*login {
@@ -405,6 +420,11 @@ mod tests {
             )
             .unwrap();
             assert_eq!(second["started"], true);
+            execute(
+                &server.state,
+                LoginOperation::parse("cancel", &json!({"attempt_id":started["attempt_id"]}), true),
+            )
+            .unwrap();
             let claim = |attempt: &Value| {
                 execute(
                     &server.state,
@@ -427,7 +447,7 @@ mod tests {
                 ),
             )
             .unwrap();
-            assert!(claim(&started).get("account_id").is_none());
+            assert_eq!(claim(&started)["status"], "idle");
             assert!(completed(&second["attempt_id"]).get("account_id").is_none());
             let second_account = claim(&second)["account_id"].clone();
             assert_ne!(second_account, owned["id"]);

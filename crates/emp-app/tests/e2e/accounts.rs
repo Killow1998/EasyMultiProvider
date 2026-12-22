@@ -20,14 +20,14 @@ fn assert_removed(emp: &Emp, workspace: &Workspace, upstream: &Upstream) {
     );
     let rejected = emp.responses(&json!({"model":"removed/model", "input":"deleted route"}));
     assert_ne!(rejected.status, 200, "{}", rejected.text());
-    upstream.assert_idle();
+    upstream.assert_no_forwarded();
     let response = emp.responses(&json!({"model":"retained/model", "input":"retained route"}));
     assert_eq!(response.status, 200, "{}", response.text());
-    let request = upstream.next_request();
+    let request = upstream.next_forwarded();
     assert_eq!(request.path, "/v1/responses");
     assert_eq!(request.headers["authorization"], "Bearer retained-token");
     assert_eq!(request.headers["chatgpt-account-id"], "retained-owner");
-    upstream.assert_idle();
+    upstream.assert_no_forwarded();
 }
 
 #[test]

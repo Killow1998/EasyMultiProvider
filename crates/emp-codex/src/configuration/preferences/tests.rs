@@ -50,6 +50,42 @@ fn restore_preserves_external_edits_and_unrelated_settings() {
 }
 
 #[test]
+fn an_unchanged_compaction_switch_stays_under_user_control() {
+    let temp = emp_test_support::fixture_dir().unwrap();
+    let config = temp.path().join("config.toml");
+    let manager = CodexPreferences::new(config.clone(), temp.path().join("lease.json"));
+    std::fs::write(&config, "[features]\nasync_compaction = true\n").unwrap();
+    manager.apply(Some(true), "", "").unwrap();
+    let edited = "[features]\nasync_compaction = false\n";
+    std::fs::write(&config, edited).unwrap();
+    manager.restore().unwrap();
+    assert_eq!(std::fs::read_to_string(config).unwrap(), edited);
+}
+
+#[test]
+fn preference_changes_only_restore_the_keys_emp_overrode() {
+    let temp = emp_test_support::fixture_dir().unwrap();
+    let config = temp.path().join("config.toml");
+    let manager = CodexPreferences::new(config.clone(), temp.path().join("lease.json"));
+    std::fs::write(&config, "[features.async_compaction]\nenabled = false\nmodel_async_compact_threshold_percent = 80\n[memories]\nconsolidation_model = 'old'\n").unwrap();
+    manager.apply(Some(true), "custom", "").unwrap();
+    let edited = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("80", "72")
+        .replace("'old'", "'new'");
+    std::fs::write(&config, edited).unwrap();
+    manager.apply(Some(true), "new-extract", "").unwrap();
+    manager.restore().unwrap();
+    let snapshot = manager.snapshot(None).unwrap();
+    assert_eq!(snapshot["background_enabled"], false);
+    assert_eq!(snapshot["background_threshold_percent"], 72);
+    assert_eq!(
+        snapshot["memory_default_models"],
+        json!({"extract_model":null,"consolidation_model":"new"})
+    );
+}
+
+#[test]
 fn memory_defaults_follow_the_runtime_without_replacing_original_choices() {
     let temp = emp_test_support::fixture_dir().unwrap();
     let config = temp.path().join("config.toml");
@@ -123,7 +159,7 @@ fn memory_model_overrides_preserve_permissions_and_restore_both_original_models(
                 .apply(Some(false), "gpt-6-luna", "gpt-6-luna")
                 .is_err()
         );
-        let document = manager.read().unwrap();
+        let document: DocumentMut = std::fs::read_to_string(&config).unwrap().parse().unwrap();
         assert_eq!(
             document["memories"]["extract_model"].as_str(),
             Some("gpt-6.1-sol")
@@ -133,7 +169,7 @@ fn memory_model_overrides_preserve_permissions_and_restore_both_original_models(
                 .rollback(Some(false), "gpt-6-luna", "gpt-6-luna")
                 .is_err()
         );
-        let document = manager.read().unwrap();
+        let document: DocumentMut = std::fs::read_to_string(&config).unwrap().parse().unwrap();
         for key in MEMORY_KEYS {
             assert_eq!(document["memories"][key].as_str(), Some("gpt-6-luna"));
         }
@@ -170,7 +206,7 @@ fn memory_stages_reset_independently_to_original_values_or_absence() {
         let config = temp.path().join("config.toml");
         std::fs::write(&config, original).unwrap();
         let manager = CodexPreferences::new(config.clone(), temp.path().join("preferences.json"));
-        let before = manager.read().unwrap();
+        let before: DocumentMut = original.parse().unwrap();
         let defaults = manager.snapshot(None).unwrap();
         for (extraction, consolidation) in [
             ("gpt-6-luna", "gpt-6.1-sol"),
@@ -179,7 +215,7 @@ fn memory_stages_reset_independently_to_original_values_or_absence() {
             ("", ""),
         ] {
             manager.apply(None, extraction, consolidation).unwrap();
-            let document = manager.read().unwrap();
+            let document: DocumentMut = std::fs::read_to_string(&config).unwrap().parse().unwrap();
             for (key, selected) in MEMORY_KEYS.into_iter().zip([extraction, consolidation]) {
                 let actual = document
                     .get("memories")

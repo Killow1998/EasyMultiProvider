@@ -14,6 +14,87 @@ fn manager(directory: &std::path::Path) -> IntegrationManager {
 }
 
 #[test]
+#[cfg(unix)]
+fn an_active_lease_follows_an_alias_but_not_a_different_home() {
+    let directory = emp_test_support::fixture_dir().unwrap();
+    let home = directory.path().join("home");
+    let relocated = directory.path().join("relocated");
+    fs::create_dir(&home).unwrap();
+    let native = "model = 'original'\n";
+    fs::write(home.join("config.toml"), native).unwrap();
+    assert!(
+        manager(&home)
+            .enable("http://127.0.0.1:123/v1", None, true)
+            .unwrap()
+            .ok()
+    );
+    fs::rename(&home, &relocated).unwrap();
+    let moved = manager(&relocated);
+    assert!(moved.restore().is_err());
+    std::os::unix::fs::symlink(&relocated, &home).unwrap();
+    assert!(moved.restore().unwrap().ok());
+    assert_eq!(
+        fs::read_to_string(home.join("config.toml")).unwrap(),
+        native
+    );
+}
+
+#[test]
+fn a_released_lease_does_not_own_subsequent_user_changes() {
+    let directory = emp_test_support::fixture_dir().unwrap();
+    let manager = manager(directory.path());
+    let endpoint = "http://127.0.0.1:123/v1";
+    assert!(manager.enable(endpoint, None, true).unwrap().ok());
+    assert!(manager.restore().unwrap().ok());
+    let new_config = "openai_base_url = \"https://user.example/v1\"\n";
+    fs::write(manager.config_path(), new_config).unwrap();
+    assert!(manager.recover(true, true).unwrap().ok());
+    assert!(manager.enable(endpoint, None, true).unwrap().ok());
+    assert!(manager.restore().unwrap().ok());
+    assert_eq!(
+        fs::read_to_string(manager.config_path()).unwrap(),
+        new_config
+    );
+}
+
+#[test]
+fn managed_edits_preserve_the_codex_files_text_format() {
+    let directory = emp_test_support::fixture_dir().unwrap();
+    let root = directory.path();
+    let manager = manager(root);
+    let config = manager.config_path();
+    let search = emp_codex::configuration::search::SearchFeatureManager::new(
+        config.to_owned(),
+        root.join("state/search.json"),
+    );
+    let preferences = emp_codex::configuration::preferences::CodexPreferences::new(
+        config.to_owned(),
+        root.join("state/compaction.json"),
+    );
+    for original in [
+        "\u{feff}# 个人配置\r\nmodel = 'fixture'\r\n",
+        "model = 'fixture'\r\n[features]\r\nunified_exec = true",
+    ] {
+        fs::write(config, original).unwrap();
+        assert!(
+            manager
+                .enable("http://localhost:123/v1", None, true)
+                .unwrap()
+                .ok()
+        );
+        search.apply(true).unwrap();
+        preferences.apply(Some(true), "test-model", "").unwrap();
+        let active = fs::read_to_string(config).unwrap();
+        assert!(!active.replace("\r\n", "").contains('\n'));
+        assert_eq!(active.ends_with('\n'), original.ends_with('\n'));
+        preferences.restore().unwrap();
+        search.restore().unwrap();
+        assert!(manager.restore().unwrap().ok());
+        assert_eq!(fs::read_to_string(config).unwrap(), original);
+    }
+}
+
+#[test]
 fn enable_writes_managed_fields_and_restore_returns_the_original_config() {
     let directory = emp_test_support::fixture_dir().unwrap();
     let config = directory.path().join("config.toml");
@@ -201,24 +282,43 @@ fn search_feature_toggle_and_restore_round_trips_both_field_shapes() {
     let directory = emp_test_support::fixture_dir().unwrap();
     let config = directory.path().join("config.toml");
     fs::write(&config, "model = \"work/gpt-5\"\n").unwrap();
-    let search = emp_codex::configuration::search::SearchFeatureManager::new(
-        config.clone(),
-        directory.path().join("state/search-lease.json"),
-    );
+    let lease = directory.path().join("state/search-lease.json");
+    let search =
+        emp_codex::configuration::search::SearchFeatureManager::new(config.clone(), lease.clone());
 
     search.apply(true).expect("enable search");
     let applied = fs::read_to_string(&config).unwrap();
     assert!(applied.contains("web_search"));
     assert!(applied.contains("standalone_web_search = true"));
-    // Idempotent re-apply does not corrupt the config.
     search.apply(true).expect("re-apply");
 
     search.restore().expect("restore search");
     let restored = fs::read_to_string(&config).unwrap();
     assert!(!restored.contains("web_search"));
     assert!(restored.contains("model = \"work/gpt-5\""));
-    // Restore without an active lease is a no-op.
+    assert!(!restored.contains("[features]"));
     search.restore().expect("second restore");
+
+    search.apply(true).unwrap();
+    let with_empty_section = format!("{restored}\n[features]\n");
+    fs::write(&config, &with_empty_section).unwrap();
+    search
+        .restore()
+        .expect("recognize already restored search fields");
+    assert_eq!(fs::read_to_string(&config).unwrap(), with_empty_section);
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(&lease).unwrap()).unwrap();
+    assert_eq!(record["status"], "restored");
+
+    fs::write(&config, restored).unwrap();
+    search.apply(true).unwrap();
+    let applied = fs::read_to_string(&config).unwrap();
+    let updated = applied.replace("[features]", "[features]\nunified_exec = true");
+    fs::write(&config, updated).unwrap();
+    search.restore().expect("keep the feature added by Codex");
+    let restored = fs::read_to_string(&config).unwrap();
+    assert!(restored.contains("[features]"));
+    assert!(restored.contains("unified_exec = true"));
+    assert!(!restored.contains("web_search"));
 }
 
 #[test]

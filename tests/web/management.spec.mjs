@@ -325,8 +325,16 @@ test('SYNC16c CPA quota and history stay separate when the same connection chang
 
   await saveProvider(codexProvider);
   expect((await emp.json(historyPath)).series).toEqual([]);
+  const delayed = upstream.gate('GET', '/v1/quota');
+  const earlier = emp.json(quotaPath, {force:true});
+  await delayed.entered;
   upstream.poolQuota = quotaReply('codex','codex-fixture',40);
   const codex = await emp.json(quotaPath, {force:true});
+  upstream.poolQuota = quotaReply('codex','codex-fixture',70);
+  delayed.release();
+  expect((await earlier).observation).toEqual(codex.observation);
+  expect((await emp.json(quotaPath, {force:false})).observation).toEqual(codex.observation);
+  upstream.poolQuota = quotaReply('codex','codex-fixture',40);
   expect(codex.identity).not.toBe(claude.identity);
   expect(codex.observation.quota.rate_limits_by_limit_id.codex.primary).toMatchObject({
     used_percent:60, resets_at:Math.floor(Date.parse(resets)/1000),

@@ -76,7 +76,7 @@ export function mount(root, context) {
   };
   const workspace = createWorkspaceView({
     read, write, element, tr:(...args) => tr(...args),
-    notice:(message, error) => { void context.request('notification.show', {message,error}).catch(() => {}); },
+    notice:generation.notice,
     writeForGeneration: generation.write,
     approveMember: generation.approveMember,
     recentlyAnswered: generation.recentlyAnswered,
@@ -292,6 +292,7 @@ export function startBackground(context, initialProps) {
       });
     },
     approveMember, recentlyAnswered, checkIdentity, setStatus, write, refreshStatus,
+    notice(message, error) { void notify('show', {message,error}).catch(() => {}); },
     action:action => void decide(action),
     refresh,
     written(operation, value) {

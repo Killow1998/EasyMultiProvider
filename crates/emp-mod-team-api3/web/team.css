@@ -1,5 +1,6 @@
 .team-overview-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:14px;margin-bottom:16px}
 .team-identity{display:flex;align-items:center;gap:12px;min-width:0;overflow-wrap:anywhere}
+.team-identity>div{min-width:0}
 .team-identity h3,.team-card-heading h3{margin:0}
 .team-identity h3{font-size:16px}
 .team-identity .setting-help{margin-top:2px}
@@ -30,7 +31,6 @@
 .team-usage-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:8px 0 0}
 .team-usage-summary dt{font-size:12px;color:var(--muted)}
 .team-usage-summary dd{margin:4px 0 0;font-size:17px;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.team-usage-summary :is([data-team-today],[data-team-mine-today]){white-space:nowrap}
 .team-usage-detail{margin-top:14px;padding-top:12px;border-top:1px solid var(--border)}
 .team-usage-detail .period-presets{margin:0}
 .team-usage-mine{margin-top:14px;padding-top:12px;border-top:1px dashed var(--border)}
@@ -41,6 +41,7 @@
 .team-reset-fields select{width:100%}
 .team-usage-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .team-usage-detail [data-team-breakdown]{margin-top:10px;min-height:24px}
+.team-model-usage{display:table;overflow:visible;white-space:normal;overflow-wrap:anywhere}
 @media(max-width:640px){.team-usage-summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:420px){.team-identity{flex-wrap:wrap}.team-meta{margin:2px 0 0;flex-basis:100%}}
 
@@ -51,14 +52,15 @@
 .team-members-actions>button{margin:0}
 .team-members-actions select{width:auto;margin:0}
 
-.team-usage-table .team-chips{flex-wrap:nowrap}
-@media(max-width:900px){.team-usage-table .team-chips{flex-wrap:wrap}}
-.team-usage-table th:first-child{min-width:118px}
+.team-members-scroll{overflow-x:auto}
+.team-usage-table,.team-audit-table{display:table;overflow:visible;white-space:normal}
+.team-usage-table th:first-child{min-width:118px;width:25%}
 .team-usage-table tbody :is(th,td){vertical-align:middle}
 .team-usage-table td:last-child,.team-usage-table th:last-child{white-space:nowrap;text-align:right}
-.team-usage-table td[data-member-usage]{white-space:nowrap;text-align:right}
+.team-usage-table td[data-member-usage]{white-space:normal;text-align:right;overflow-wrap:anywhere}
+.team-member-field-label{display:none}
 .team-member-remove.secondary{height:32px;margin:0;white-space:nowrap}
-.team-member-name{display:flex;align-items:center;gap:8px;white-space:nowrap}
+.team-member-name{display:flex;align-items:center;gap:8px;overflow-wrap:anywhere}
 .team-member-name .team-role-icon{position:relative;width:26px;height:26px}
 .team-member-name .team-role-icon svg{width:15px;height:15px}
 .team-member-name [data-editable-role]{cursor:pointer}
@@ -96,9 +98,9 @@
 .team-switch input:disabled{cursor:default}
 .team-switch input:disabled+span{opacity:.55}
 @media(prefers-reduced-motion:reduce){.team-chip,.team-switch span,.team-switch span::after{transition:none}}
-.team-token-detail.secondary{height:auto;min-height:unset;margin:0;padding:2px 4px;border-color:transparent;background:transparent;font-size:inherit;font-weight:inherit;font-variant-numeric:tabular-nums;text-decoration:underline dotted;text-underline-offset:3px}
+.team-token-detail.secondary{display:inline-block;height:auto;min-height:unset;margin:0;padding:2px 4px;border-color:transparent;background:transparent;font-size:inherit;font-weight:inherit;line-height:1.5;font-variant-numeric:tabular-nums;text-decoration:underline dotted;text-underline-offset:3px;white-space:normal;overflow-wrap:anywhere}
 .team-token-detail.secondary[aria-expanded="true"]{color:var(--accent)}
-.team-audit-table th:first-child,.team-audit-table td:first-child{white-space:nowrap}
+.team-audit-table td{overflow-wrap:anywhere}
 .team-audit-table td:first-child{color:var(--muted);font-variant-numeric:tabular-nums}
 
 .team-invite-active{display:inline-grid;grid-template-columns:auto 2.25rem;align-items:center;gap:12px;padding-inline-end:5px;overflow:hidden}
@@ -176,4 +178,18 @@
 .team-form-warning{margin:0;color:var(--warning);font-size:13px}
 
 .team-handover{display:grid;gap:6px;margin-top:10px}
-.team-pending-actions{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.team-pending-actions>span{color:var(--muted);font-size:12px}.team-pending-actions button{margin:0}
+.team-pending-actions{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px}.team-pending-actions>span{color:var(--muted);font-size:12px}.team-pending-actions button{margin:0}
+
+@media(max-width:760px){
+  .team-members-scroll{overflow:visible}
+  .team-usage-table,.team-usage-table tbody{display:block}
+  .team-usage-table thead,.team-usage-table td:empty,.team-member-pending td[data-member-usage]{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .team-usage-table thead .shadow-help{display:none}
+  .team-usage-table tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:10px 12px;padding:12px 0;border-bottom:1px solid var(--border)}
+  .team-usage-table tbody :is(th,td){padding:0;border:0}
+  .team-usage-table tbody th:first-child,.team-member-permissions,.team-member-actions{grid-column:1/-1}
+  .team-usage-table tbody th:first-child{width:auto;color:var(--text);font-size:14px}
+  .team-usage-table td[data-member-usage]{text-align:start}
+  .team-member-field-label{display:block;margin-bottom:4px;color:var(--muted);font-size:12px}
+  .team-token-detail.secondary{padding-inline:0;text-align:start}
+}

@@ -1,4 +1,4 @@
-function createRoutingSettings({api, getState, draftFor, openModal, closeModal, $, esc, tr}) {
+function createRoutingSettings({api, getState, draftFor, openModal, closeModal, $, esc, tr, copyText}) {
   const memoryStages = [
     {field:'memory_extraction_model', effort:'memory_extraction_effort', defaultEffort:'low', id:'routing_memory_extraction_model', kind:'memory_extraction', defaultKey:'extract_model', label:'models.memory_extraction_model', help:'models.memory_extraction_help'},
     {field:'memory_model', effort:'memory_consolidation_effort', defaultEffort:'medium', id:'routing_memory_model', kind:'memory_consolidation', defaultKey:'consolidation_model', label:'models.memory_model', help:'models.memory_routing_help'},
@@ -38,6 +38,7 @@ function createRoutingSettings({api, getState, draftFor, openModal, closeModal, 
     openModal(tr('models.credit_service'), `<div class="settings-list" id="credit_connect_form">
       <div class="form-links"><a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener">${tr('models.credit_create_key')}</a>
       <button type="button" class="secondary" id="credit_copy_prompt">${tr('models.credit_copy_prompt')}</button></div>
+      <textarea id="credit_manual_prompt" aria-label="${esc(tr('models.credit_copy_prompt'))}" rows="4" readonly hidden></textarea>
       <div class="setting-row routing-mode"><label for="credit_key">API Key</label><input id="credit_key" type="password" autocomplete="off" ${provider?.api_key_set ? '' : 'required'}></div>
       <div class="setting-row routing-mode"><label for="credit_connect_budget">${tr('models.credit_budget')}</label><input type="number" id="credit_connect_budget" min="0.01" max="1000000" step="0.01" value="${current?.budget_cents ? current.budget_cents/100 : ''}" required></div>
       <div class="setting-row routing-mode"><label for="credit_connect_expiry">${tr('models.credit_expiry')}</label><input type="datetime-local" id="credit_connect_expiry" value="${localDate(current?.expires_at)}" required></div>
@@ -67,15 +68,8 @@ function createRoutingSettings({api, getState, draftFor, openModal, closeModal, 
       await config.save(tr('models.settings_saved'), candidate);
       if (form.isConnected) done ? done(id) : open({back});
     }, null, {back,reopen});
-    $('credit_copy_prompt').onclick = async event => {
-      const button = event.currentTarget;
-      try {
-        await navigator.clipboard.writeText(tr('models.credit_setup_prompt'));
-        button.textContent = tr('models.credit_prompt_copied');
-      } catch (_) {
-        $('modal_status').textContent = tr('models.credit_setup_prompt');
-      }
-    };
+    $('credit_copy_prompt').onclick = () => copyText(
+      tr('models.credit_setup_prompt'), tr('models.credit_prompt_copied'), $('credit_manual_prompt'));
   }
   function open({back} = {}, draft, source) {
     const config = draftFor(() => open({back}), source), state = config.snapshot;

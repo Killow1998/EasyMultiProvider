@@ -163,6 +163,7 @@ function openVertexProvider(existing = {}, serviceContext = null, navigation = {
   const form = $('modal_body').firstElementChild;
   const credentialsInput = $('modal_vertex_json');
   const projectInput = $('modal_vertex_project');
+  let fileRead = 0;
   auth.value = existing.auth_mode?.startsWith('vertex_') ? existing.auth_mode : 'vertex_api_key';
   function updateFields() {
     const mode = auth.value;
@@ -174,18 +175,19 @@ function openVertexProvider(existing = {}, serviceContext = null, navigation = {
     $('modal_vertex_json_group').hidden = mode !== 'vertex_service_account';
     $('modal_vertex_help').textContent = tr(mode === 'vertex_adc' ? 'services.vertex_adc_help' : mode === 'vertex_api_key' ? 'services.vertex_key_help' : 'services.vertex_json_help');
   }
-  auth.addEventListener('change', updateFields);
+  auth.addEventListener('change', () => { fileRead++; updateFields(); });
   $('modal_vertex_project').addEventListener('input', updateFields); updateFields();
   function fillProjectFromJson() {
     if (projectInput.value.trim()) return;
     try { const project = JSON.parse(credentialsInput.value).project_id; if (project) { projectInput.value = project; updateFields(); } } catch (_) {}
   }
-  credentialsInput.addEventListener('input', fillProjectFromJson);
+  credentialsInput.addEventListener('input', () => { fileRead++; fillProjectFromJson(); });
   $('modal_vertex_file').addEventListener('change', async event => {
     const file = event.target.files[0];
+    const request = ++fileRead;
     if (file) {
       const content = await file.text();
-      if ($('modal_body').firstElementChild !== form) return;
+      if (!form.isConnected || request !== fileRead) return;
       credentialsInput.value = content;
       fillProjectFromJson();
     }

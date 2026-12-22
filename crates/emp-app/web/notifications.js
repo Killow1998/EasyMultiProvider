@@ -83,6 +83,11 @@ function createNotifications({$, tr, getLanguage}) {
     return button;
   });
   const stacked = () => stickies.length > 1 || stickies.some(item => item.group);
+  function placePending() {
+    if (!showingSticky()) return;
+    const target = $('modal_backdrop').classList.contains('hidden') ? $('native_history_notice') : $('modal_body');
+    if (island.nextElementSibling !== target) target.before(island);
+  }
   function displayStack() {
     const fresh = island.dataset.stack !== 'true' || island.hidden;
     if (fresh) hide();
@@ -111,10 +116,8 @@ function createNotifications({$, tr, getLanguage}) {
     }
     list.hidden = false;
     if (fresh) {
-      island.hidden = false; island.showPopover();
-      if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
-        entrance = island.animate([{opacity:0,transform:'translate(-50%, -8px) scale(.97)'},{opacity:1,transform:'translate(-50%, 0) scale(1)'}],{duration:250,easing:'ease-out'});
-      }
+      placePending();
+      island.hidden = false;
     }
   }
   function hide() {
@@ -122,6 +125,7 @@ function createNotifications({$, tr, getLanguage}) {
     island.dataset.stack = 'false'; $('notification_stack').replaceChildren(); $('notification_stack').hidden = true;
     if (island.contains(document.activeElement)) mailbox.focus({preventScroll:true});
     if (island.matches(':popover-open')) island.hidePopover();
+    if (island.dataset.persist === 'true') inbox.before(island);
     island.hidden = true; $('status').textContent = ''; $('notification_actions').replaceChildren(); currentId = null;
   }
   function restore() { if (top() && !currentId) display(top()); }
@@ -142,24 +146,27 @@ function createNotifications({$, tr, getLanguage}) {
     if (item.persist && stacked()) return displayStack();
     hide();
     currentId = item.id;
-    island.dataset.kind = item.error ? 'error' : 'message';
+    island.dataset.kind = item.progress ? 'progress' : item.error ? 'error' : 'message';
     island.dataset.persist = String(Boolean(item.persist));
     $('notification_symbol').innerHTML = icon(item.error);
     $('status').setAttribute('role', item.quiet ? 'none' : item.error ? 'alert' : 'status');
     $('status').setAttribute('aria-live', item.quiet ? 'off' : item.error ? 'assertive' : 'polite');
     $('notification_close').hidden = Boolean(item.persist);
     $('notification_actions').append(...actionButtons(item));
-    island.hidden = false; island.showPopover(); $('status').textContent = item.message;
+    $('status').textContent = item.message;
+    island.hidden = false;
+    if (item.persist) return placePending();
+    island.showPopover();
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
       entrance = island.animate([{opacity:0,transform:'translate(-50%, -8px) scale(.97)'},{opacity:1,transform:'translate(-50%, 0) scale(1)'}],{duration:250,easing:'ease-out'});
     }
-    if (item.persist) return;
     countdown = $('notification_progress').animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],{duration:item.error ? 10000 : 5000,fill:'forwards'});
     countdown.onfinish = () => { hide(); restore(); };
     pauseWhenReading();
   }
-  function show(message, error = false, {quiet = false, actions = null, persist = false, group = null} = {}) {
+  function show(message, error = false, {quiet = false, actions = null, persist = false, group = null, progress = false} = {}) {
     if (!message) return null;
+    if (progress && currentId && island.dataset.kind !== 'progress') return null;
     const item = {id:`${Date.now()}-${Math.random().toString(36).slice(2)}`, message:String(message).slice(0,10000), time:Date.now(), error:Boolean(error), read:isOpen()};
     if (persist) {
       const entry = {...item, quiet, actions, persist:true, group};
@@ -168,8 +175,12 @@ function createNotifications({$, tr, getLanguage}) {
       display(entry);
       return item.id;
     }
-    items = [...read(),item].slice(-limit); save(); refresh();
-    display({...item, quiet, actions});
+    if (!progress) {
+      items = [...read(),item].slice(-limit);
+      save();
+      refresh();
+    }
+    display({...item, quiet, actions, progress});
     return item.id;
   }
   function update(id, message) {
@@ -203,5 +214,5 @@ function createNotifications({$, tr, getLanguage}) {
   window.addEventListener('pagehide',() => { stickies = []; hide(); });
   window.addEventListener('storage', event => { if (event.key === storageKey) { items = read(); refresh(); } });
   items = read(); refresh();
-  return {show,update,withdraw,dismiss,refresh,isOpen,remember};
+  return {show,update,withdraw,dismiss,refresh,isOpen,remember,placePending};
 }

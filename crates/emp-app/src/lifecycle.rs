@@ -9,7 +9,6 @@ mod windows;
 
 use crate::app::ServerState;
 use crate::error::AppError;
-use crate::http::auth::codex_auth_path;
 use emp_storage::diagnostics::ServiceOwner;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -114,7 +113,7 @@ pub(crate) fn run_server(
         port,
         &config_path,
         "codex",
-        codex_auth_path(),
+        emp_state::config::configured_codex_home().join("auth.json"),
         open_browser,
         markers.clone(),
     )?;

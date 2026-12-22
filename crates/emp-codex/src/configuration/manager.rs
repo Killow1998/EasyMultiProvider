@@ -14,6 +14,7 @@ use std::time::Duration;
 #[derive(Clone)]
 pub struct IntegrationManager {
     pub(super) config_path: PathBuf,
+    home_source: Option<PathBuf>,
     pub(super) lease_path: PathBuf,
     pub(super) lock_path: PathBuf,
     pub instance_id: String,
@@ -33,6 +34,7 @@ impl IntegrationManager {
         }
         Ok(Self {
             config_path,
+            home_source: None,
             lock_path: PathBuf::from(format!("{}.lock", lease_path.display())),
             lease_path,
             instance_id: instance_id.unwrap_or_else(|| format!("instance-{}", random_hex(16))),
@@ -45,6 +47,26 @@ impl IntegrationManager {
         self
     }
 
+    pub fn with_home_source(mut self, home: &Path) -> Self {
+        self.home_source = Some(home.to_owned());
+        self
+    }
+
+    pub fn home_is_current(&self) -> bool {
+        self.home_source.as_deref().is_none_or(|source| {
+            source.is_dir()
+                && self.config_path.parent()
+                    == Some(emp_state::config::resolve_user_path(source).as_path())
+        })
+    }
+
+    pub fn pinned_home_available(&self) -> bool {
+        self.home_source.is_none()
+            || self.config_path.parent().is_some_and(|home| {
+                home.is_dir() && emp_state::config::resolve_user_path(home) == home
+            })
+    }
+
     /// Set the lock-acquisition wait timeout without changing lock ownership.
     pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
         self.lock_timeout = timeout;
@@ -52,6 +74,16 @@ impl IntegrationManager {
     }
 
     pub fn operation_lock(&self) -> Result<IntegrationFileLock, IntegrationError> {
+        if !self.home_is_current() {
+            return Err(IntegrationError("Codex home changed; restart EMP"));
+        }
+        self.restore_lock()
+    }
+
+    pub fn restore_lock(&self) -> Result<IntegrationFileLock, IntegrationError> {
+        if !self.pinned_home_available() {
+            return Err(IntegrationError("Codex home is unavailable"));
+        }
         IntegrationFileLock::acquire(
             &self.lease_path.with_file_name("operation.lock"),
             self.lock_timeout,
@@ -98,7 +130,7 @@ impl IntegrationManager {
         };
         let relation = relation(&fields, &lease);
         let mut conflicts = Vec::new();
-        if relation == "other" || lease.status == "restored" && relation != "original" {
+        if relation == "other" {
             conflicts.push("lease_state_mismatch".to_owned());
             conflicts.extend(conflict_names(&fields, &lease));
             conflicts.sort();
@@ -295,26 +327,14 @@ impl IntegrationManager {
         }
         let current_relation = relation(&current, &lease);
         if lease.status == "restored" {
-            return if current_relation == "original" {
-                Ok(result(
-                    "noop",
-                    "restored",
-                    &current_relation,
-                    current,
-                    Some(lease),
-                    Vec::new(),
-                ))
-            } else {
-                let conflicts = conflict_names(&current, &lease);
-                Ok(result(
-                    "conflict",
-                    "conflict",
-                    &current_relation,
-                    current,
-                    Some(lease),
-                    conflicts,
-                ))
-            };
+            return Ok(result(
+                "noop",
+                "restored",
+                &current_relation,
+                current,
+                Some(lease),
+                Vec::new(),
+            ));
         }
         if current_relation == "other" && !owned_fields_only {
             let conflicts = conflict_names(&current, &lease);

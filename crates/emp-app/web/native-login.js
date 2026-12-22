@@ -74,7 +74,7 @@ function createNativeLogin({getState,onImported}) {
     selectDestination();
     if(importing)$('device_account_name').focus();
   }
-  async function run(owner,operation) {
+  async function run(owner,operation,attemptId=owner.attemptId) {
     if(!active(owner))return;
     clearTimeout(timer);
     const request=owner.request=(owner.request||0)+1;
@@ -87,8 +87,9 @@ function createNativeLogin({getState,onImported}) {
     try {
       const name=owner.node.querySelector('#device_account_name');
       if(operation==='start'&&owner.importing&&!name.value.trim())throw new Error(tr('login.login_name_required'));
-      const result=await api(endpoint+operation,{method:'POST',body:JSON.stringify(operation==='start'?{method:method.querySelector(':checked').value,...(owner.importing?{name:name.value.trim()}:{})}:{attempt_id:owner.attemptId ?? undefined})});
+      const result=await api(endpoint+operation,{method:'POST',body:JSON.stringify(operation==='start'?{method:method.querySelector(':checked').value,...(owner.importing?{name:name.value.trim()}:{})}:{attempt_id:attemptId ?? undefined})});
       if(!active(owner)||owner.request!==request)return;
+      owner.pollError = null;
       const pending=['starting','pending'].includes(result.status);
       if(operation==='start'&&result.started)owner.attemptId=result.attempt_id;
       const owned=result.attempt_id!=null&&owner.attemptId===result.attempt_id;
@@ -106,18 +107,21 @@ function createNativeLogin({getState,onImported}) {
       if(result.status==='completed'&&!completed)return;
       if(result.status==='pending') {
         box.innerHTML=`${result.method==='browser'?`<p>${tr('login.browser_help')}</p>`:`<p>${tr('login.enter_code')}</p><p><strong class="device-code">${esc(result.user_code)}</strong> <button type="button" class="secondary" data-login-copy aria-label="${esc(tr('login.copy_code'))}">${uiIcon('copy')}</button></p>`}<p><a target="_blank" rel="noopener noreferrer" href="${esc(result.verification_url)}">${tr('login.open_page')}</a></p><p class="muted">${tr('login.expires',{time:new Date(result.expires_at*1000).toLocaleTimeString()})}</p><button type="button" class="secondary" data-login-cancel>${tr('login.cancel')}</button>`;
-        box.querySelector('[data-login-copy]')?.addEventListener('click',()=>navigator.clipboard.writeText(result.user_code).catch(error=>notice(error.message,true)));
+        box.querySelector('[data-login-copy]')?.addEventListener('click', () => copyText(result.user_code, tr('login.code_copied')));
       } else if(result.status==='starting') {
         box.innerHTML=`<p>${tr('login.starting')}</p><button type="button" class="secondary" data-login-cancel>${tr('login.cancel')}</button>`;
-      } else if(result.status==='failed') box.textContent=tr('login.'+result.code);
-      else if(result.status!=='idle') box.textContent=tr('login.'+(result.status==='completed'?(owner.importing?'import_completed':result.integration_updated===false?'credential_integration_failed':'completed'):result.status));
+      } else if (result.status === 'failed' && owned) {
+        notice(tr('login.' + result.code), true);
+      } else if (result.status === 'cancelled' && (owned || operation === 'cancel')) {
+        notice(tr('login.cancelled'));
+      }
       if(pending&&!owned){
         const resume=document.createElement('button');
         resume.type='button';resume.className='secondary';resume.textContent=tr('login.continue_waiting');
         resume.onclick=()=>{owner.attemptId=result.attempt_id;void run(owner,'status');};
         box.append(resume);
       }
-      box.querySelector('[data-login-cancel]')?.addEventListener('click',()=>run(owner,'cancel'));
+      box.querySelector('[data-login-cancel]')?.addEventListener('click',()=>run(owner,'cancel',result.attempt_id));
       if(completed){
         if (owner.importing) {
           await owner.done?.(result.account_id);
@@ -129,11 +133,21 @@ function createNativeLogin({getState,onImported}) {
           await owner.done?.('@native');
         }
         void api(endpoint+'status',{method:'POST',body:JSON.stringify({attempt_id:result.attempt_id,confirm:true})}).catch(()=>{});
+        const integrationFailed = !owner.importing && result.integration_updated === false;
+        const key = owner.importing ? 'import_completed' : integrationFailed ? 'credential_integration_failed' : 'completed';
+        notice(tr('login.' + key), integrationFailed);
       }
-    } catch(error){if(active(owner)&&owner.request===request){
-      if(operation==='status'&&owner.attemptId&&!error.status)timer=setTimeout(()=>run(owner,'status'),1000);
-      const key='login.'+(error.payload?.error?.code||error.message);$('modal_status').textContent=tr(key)===key?error.message:tr(key);button.disabled=false;destination.disabled=false;method.disabled=false;if(remove)remove.disabled=false;
-    }}
+    } catch (error) {
+      if (!active(owner) || owner.request !== request) return;
+      const retrying = operation === 'status' && owner.attemptId && !error.status;
+      if (retrying) timer = setTimeout(() => run(owner,'status'), 1000);
+      const key = 'login.' + (error.payload?.error?.code || error.message);
+      const message = tr(key) === key ? error.message : tr(key);
+      if (!retrying || owner.pollError !== message) notice(message, true);
+      owner.pollError = retrying ? message : null;
+      button.disabled = destination.disabled = method.disabled = false;
+      if (remove) remove.disabled = false;
+    }
   }
   return {open,manage,openLocalKey,stop};
 }

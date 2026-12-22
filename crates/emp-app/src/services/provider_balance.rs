@@ -6,10 +6,16 @@ use emp_state::provider_api_key;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Serialize)]
 struct Observation {
+    #[serde(skip)]
+    started: Instant,
     observed_at: f64,
     balance: Option<Balance>,
     error_code: Option<&'static str>,
@@ -62,6 +68,7 @@ pub(crate) fn snapshot(state: &ServerState, config: &Value) -> Value {
 }
 
 pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Value> {
+    let started = Instant::now();
     let provider = {
         let config = state.backend.configuration.read().ok()?;
         config["providers"]
@@ -104,10 +111,25 @@ pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Valu
         })
     };
     let observation = Observation {
+        started,
         observed_at: crate::util::system_now(),
         balance: result.as_ref().ok().cloned(),
         error_code: result.err(),
     };
+    {
+        let mut cache = state
+            .backend
+            .provider_balances
+            .0
+            .lock()
+            .expect("balance cache");
+        if let Some(newer) = cache.get(&identity)
+            && newer.started > started
+        {
+            return Some(json!({"identity":identity,"observation":newer}));
+        }
+        cache.insert(identity.clone(), observation.clone());
+    }
     state.backend.diagnostics.journal.event(
         if observation.error_code.is_some() {
             "warning"
@@ -117,12 +139,5 @@ pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Valu
         "provider_balance_refresh",
         &json!({"provider_id":id,"error_code":observation.error_code}),
     );
-    state
-        .backend
-        .provider_balances
-        .0
-        .lock()
-        .expect("balance cache")
-        .insert(identity.clone(), observation.clone());
     Some(json!({"identity":identity,"observation":observation}))
 }

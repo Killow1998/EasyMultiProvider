@@ -92,7 +92,7 @@ function createMigration() {
     if(failed)render();
     clearTimeout(previewTimer);candidate.controller.abort();candidate.controller=new AbortController();
     const controller=candidate.controller;
-    $('modal_status').textContent=tr("transfers.updating_preview");
+    modalProgress(tr("transfers.updating_preview"));
     previewTimer=setTimeout(async()=>{
       if(!active(candidate))return;
       let timedOut=false;
@@ -127,7 +127,7 @@ function createMigration() {
     const file=$('shadow_migration_file').files[0], password=$('shadow_import_password').value;
     if(!file||!password){$('modal_status').textContent=tr("transfers.select_a_file_and_enter_its_password");return;}
     if(file.size>32*1024*1024){$('modal_status').textContent=tr("transfers.migration_packages_cannot_exceed_32_mib");return;}
-    candidate.busy=true;updatePreview();$('modal_status').textContent=tr("transfers.opening_package");
+    candidate.busy=true;updatePreview();modalProgress(tr("transfers.opening_package"));
     try{
       const bundle=bytesToBase64(new Uint8Array(await file.arrayBuffer()));
       if(controller.signal.aborted)return;
@@ -156,9 +156,15 @@ function createMigration() {
       $('shadow_migration').setAttribute('aria-busy','true');
       try {
         await api('/api/migration/import',{method:'POST',body:JSON.stringify({token:candidate.token,selections:selected,...options(candidate)})});
-        await refreshConfiguration();
+        const imported=tr("transfers.selected_services_imported");
+        let refreshError;
+        try {
+          await refreshConfiguration();
+        } catch(error) {
+          refreshError=error;
+        }
         if(active(candidate))closeModal();
-        notice(tr("transfers.selected_services_imported"));
+        notice(refreshError?`${imported} · ${tr("core.refresh_failed")}: ${refreshError.message}`:imported,Boolean(refreshError));
       } finally {
         candidate.committing=false;candidate.busy=false;
         controls.forEach(([control,disabled])=>control.disabled=disabled);
@@ -173,7 +179,7 @@ function createMigration() {
     if(passwordBytes<12)throw new Error(tr("transfers.password_requires_at_least_12_utf_8_bytes"));
     candidate.busy=true;updatePreview();
     const controls=[...$('shadow_migration').querySelectorAll('input,button')].map(control=>[control,control.disabled]);controls.forEach(([control])=>control.disabled=true);
-    $('modal_status').textContent=tr("transfers.encrypting_selected_services");
+    modalProgress(tr("transfers.encrypting_selected_services"));
     let result;try{const authorization=await api('/api/migration/export/confirm',{method:'POST',body:'{}',signal:controller.signal});result=await api('/api/migration/export',{method:'POST',body:JSON.stringify({confirmation:authorization.confirmation,password,selections:selections(candidate),...options(candidate)}),signal:controller.signal});}finally{controls.forEach(([control,disabled])=>control.disabled=disabled);if(candidate.controller===controller){candidate.busy=false;if(active(candidate))updatePreview();}}
     if(!active(candidate)||controller.signal.aborted)return;
     const bytes=Uint8Array.from(atob(result.bundle),c=>c.charCodeAt(0));const url=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));

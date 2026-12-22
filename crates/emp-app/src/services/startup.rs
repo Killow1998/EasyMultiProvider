@@ -23,7 +23,6 @@ pub(crate) fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Re
     }
     let status = manager.status().map_err(|_| ())?;
     let catalog = generated_catalog_path(state);
-    let catalog = emp_state::config::resolve_user_path(&catalog);
     if let Some(lease) = &status.lease
         && lease.status != "restored"
         && status.relation == "applied"
@@ -37,7 +36,7 @@ pub(crate) fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Re
             .applied
             .value
             .as_deref()
-            .is_some_and(|path| path != catalog.to_string_lossy())
+            .is_some_and(|path| !emp_state::config::same_generated_catalog(path, &catalog))
         {
             conflicts.push("catalog_mismatch".to_owned());
         }
@@ -50,8 +49,7 @@ pub(crate) fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Re
     if result.action == "re_adopted"
         && let Some(lease) = result.lease.as_ref()
     {
-        integration.owned.store(true, Ordering::Release);
-        crate::services::integration::sync_features(state)?;
+        super::integration::activate(state)?;
         integration
             .startup_conflicts
             .lock()
@@ -72,7 +70,7 @@ pub(crate) fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Re
                 || if dynamic {
                     previous_catalog.present || previous_sideband.value.as_deref() != Some(base_url)
                 } else {
-                    !previous_catalog.present
+                    previous_catalog.value.as_deref() != Some(catalog.to_string_lossy().as_ref())
                 };
             let unavailable = |_| EnableError::Unavailable(409);
             if migrate {
@@ -82,13 +80,7 @@ pub(crate) fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Re
                 }
             }
             if migrate || image_mcp.is_some() || lease.fields[IMAGE_MCP_FIELD].applied.present {
-                let catalog = (!dynamic).then(|| {
-                    previous_catalog
-                        .value
-                        .as_deref()
-                        .unwrap_or(&catalog.to_string_lossy())
-                        .to_owned()
-                });
+                let catalog = (!dynamic).then(|| catalog.to_string_lossy());
                 let sideband = (dynamic
                     || is_previous_loopback_url(previous_sideband.value.as_deref(), base_url))
                 .then_some(base_url);
@@ -130,14 +122,7 @@ pub(crate) fn reconcile_with_base_url(state: &ServerState, base_url: &str) -> Re
         if !enabled.ok() {
             return Err(());
         }
-        integration.owned.store(true, Ordering::Release);
-        if super::integration::sync_features(state).is_err() {
-            if manager.restore().is_ok_and(|result| result.ok()) {
-                let _ =
-                    emp_codex::configuration::local_auth::restore(&state.backend.codex.auth_path);
-            }
-            return Err(());
-        }
+        super::integration::activate(state)?;
         mark_pending(state, "emp", "EMP configuration applied")?;
     }
     Ok(())

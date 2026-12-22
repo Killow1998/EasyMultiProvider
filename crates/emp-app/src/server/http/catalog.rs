@@ -184,7 +184,7 @@ impl CatalogWrite {
                 Ok((path, count)) => JsonReply::ok_json(
                     &json!({"status":"ok","catalog_path":path,"model_count":count}),
                 ),
-                Err(()) => EntryError::internal().reply(),
+                Err(error) => catalog::refresh_error(error),
             },
             Self::ContextPreference(show_context) => {
                 match settings::context_preference(request_id, state, show_context) {

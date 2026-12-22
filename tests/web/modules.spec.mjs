@@ -265,25 +265,30 @@ test(`U06 Team 加入、管理员审核入口与成员同步获批共享订阅`,
     expect((await syncedCatalog).status()).toBe(200);
     const shownCatalog = () => memberPage.evaluate(() => state.catalog_models);
     await expect.poll(shownCatalog).toEqual((await member.config()).catalog_models);
-    const syncResult = () => dialog(memberPage).locator('[data-team-sync-result]');
     const syncButton = () => dialog(memberPage).getByRole('button', { name: 'Sync', exact: true });
+    const inbox = () => memberPage.evaluate(() => JSON.parse(localStorage.getItem('emp.notifications.v1') || '[]'));
+    const beforeSync = (await inbox()).length;
     await syncButton().click();
-    await expect(syncResult()).toHaveText('Sync complete. No shared subscriptions need updating.');
-    await expect(memberPage.getByText('Sync complete. No shared subscriptions need updating.', {exact:true})).toHaveCount(1);
+    await expect(syncButton()).toBeEnabled();
+    await expect(memberPage.locator('#notification')).toBeVisible();
+    const unchanged = await inbox();
+    expect(unchanged).toHaveLength(beforeSync + 1);
+    expect(unchanged.at(-1)).toMatchObject({error:false, message:await memberPage.locator('#status').innerText()});
 
-    const partial = async route => {
-      const response = await route.fetch();
-      await route.fulfill({ response, json: { ...await response.json(), invalid: 1 } });
-    };
-    await memberPage.route('**/api/team/sync', partial);
+    const partial = await responseGates('/api/team/sync', 'POST', memberPage, {expired:1, invalid:2});
     await syncButton().click();
-    await expect(syncResult()).toContainText('shared logins could not be read');
-    await memberPage.unroute('**/api/team/sync', partial);
+    expect((await partial.arrived).response.status()).toBe(200);
     await memberPage.keyboard.press('Escape');
     await expect(dialog(memberPage)).toHaveAccessibleName('Modules');
+    partial.release();
+    await expect.poll(inbox).toHaveLength(beforeSync + 2);
+    const summary = (await inbox()).at(-1);
+    expect(summary.error).toBe(false);
+    expect(summary.message).not.toEqual(unchanged.at(-1).message);
+    await expect(memberPage.locator('#status')).toHaveText(summary.message);
     await teamGear(memberPage).click();
-    await expect(syncResult()).toBeHidden();
-    await expect(syncResult()).toBeEmpty();
+    await expect(syncButton()).toBeEnabled();
+    expect(await inbox()).toHaveLength(beforeSync + 2);
 
     const openProfile = async () => {
       await dialog(memberPage).getByRole('button', {name:'Profiles', exact:true}).click();
@@ -908,6 +913,82 @@ test('S11bfix 10 API3 model usage keeps model, token and spend values aligned in
   }
 });
 
+test('Team 忽略统计时段切回原值后的旧请求', async ({page, teamDevice, teamServer, responseGates}) => {
+  const emp = await teamReviewDevice(page, teamDevice, teamServer);
+  await signInTeam(page, teamServer, 'manager');
+  const member = (await emp.json('/api/team/status')).identity.member.id;
+  const report = model => ({rows:[{member, models:[{model, input_tokens:42}]}]});
+  await page.route('**/api/team/usage', route => route.fulfill({json:report('latest-model')}));
+  const old = await responseGates('/api/team/usage', 'POST', page, report('old-model'));
+  await dialog(page).locator('[data-team-usage-toggle]').click();
+  const {request, response} = await old.arrived;
+  expect(response.status()).toBe(200);
+  expect(request.postDataJSON().period).toBe('today');
+
+  const details = dialog(page).locator('#team_usage_detail');
+  await details.locator('[data-team-period="1d"]').click();
+  await details.locator('[data-team-period="today"]').click();
+  await expect(details.getByRole('rowheader', {name:'latest-model'})).toBeVisible();
+  old.release();
+  await old.finished;
+  await browserTurn(page);
+  await expect(details.getByRole('rowheader', {name:'latest-model'})).toBeVisible();
+  await expect(details.getByRole('rowheader', {name:'old-model'})).toHaveCount(0);
+});
+
+test('Team 忽略成员用量时段切回原值后的旧请求', async ({page, teamDevice, teamServer, responseGates}) => {
+  await teamReviewDevice(page, teamDevice, teamServer);
+  await signInTeam(page, teamServer, 'manager');
+  await dialog(page).getByRole('button', {name:'Profiles', exact:true}).click();
+  const profile = tokens => ({lifetime:{input_tokens:tokens},activity:[],day:1800000000});
+  await page.route('**/api/team/profile', route => route.fulfill({json:profile(42)}));
+  const old = await responseGates('/api/team/profile', 'POST', page, profile(19));
+  await dialog(page).locator('[data-team-profile-member]').first().click();
+  const {request, response} = await old.arrived;
+  expect(response.status()).toBe(200);
+  expect(request.postDataJSON().period).toBe('30d');
+
+  const details = dialog(page).locator('#team_profile');
+  await details.locator('[data-team-period="1d"]').click();
+  await details.locator('[data-team-period="30d"]').click();
+  const total = details.locator('[data-lifetime-tokens]');
+  await expect(total).toHaveText('42');
+  old.release();
+  await old.finished;
+  await browserTurn(page);
+  await expect(total).toHaveText('42');
+});
+
+test('Team 的旧搜索结果不能改掉已粘贴的登录目标', async ({page, teamDevice, teamServer}) => {
+  await teamReviewDevice(page, teamDevice, teamServer);
+  await dialog(page).getByRole('button', {name:'Sign in', exact:true}).click();
+  const discover = dialog(page).locator('#team_discover');
+  await expect(discover).toBeEnabled();
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/team/discover', async route => {
+    await held;
+    await route.fulfill({json:{workspaces:[{name:'Nearby workspace',base:'http://127.0.0.1:4401'}]}});
+  });
+  await discover.click();
+  await expect(discover).toBeDisabled();
+  const selection = {workspace:'Selected workspace',base:'http://127.0.0.1:4402',name:'fixture-user'};
+  await dialog(page).getByLabel('Username', {exact:true}).evaluate((input, selection) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', JSON.stringify(selection));
+    input.dispatchEvent(new ClipboardEvent('paste', {bubbles:true, cancelable:true, clipboardData}));
+  }, selection);
+  const password = dialog(page).getByLabel('Password', {exact:true});
+  await password.fill('isolated-fixture-password');
+  release();
+  await expect(discover).toBeEnabled();
+
+  await page.route('**/api/team/login', route => route.fulfill({status:401, json:{error:{message:'Synthetic login'}}}));
+  const login = page.waitForRequest(request => new URL(request.url()).pathname === '/api/team/login');
+  await dialog(page).getByRole('button', {name:'Sign in', exact:true}).click();
+  expect((await login).postDataJSON()).toMatchObject({base:selection.base,name:selection.name});
+});
+
 test('S11bfix 04 device login ignores a prior completion and returns the current receipt account', async ({page, emp}) => {
   await emp.login(page);
   let completed = {status:'idle'};
@@ -1254,7 +1335,7 @@ test('S11efix a retried device receipt reaches the parent even when configuratio
   await dialog(page).getByRole('button', {name:'Sign in to a subscription', exact:true}).click();
   await expect(dialog(page).getByText('TEST-CODE')).toBeVisible();
   await page.clock.runFor(1000);
-  await expect(dialog(page).locator('#modal_status')).toContainText('Failed to fetch');
+  await expect(page.locator('#notification #status')).toContainText('Failed to fetch');
   await page.route('**/api/config', route => route.fulfill({
     status:503, json:{error:{message:'Imported account configuration unavailable'}}
   }), {times:1});

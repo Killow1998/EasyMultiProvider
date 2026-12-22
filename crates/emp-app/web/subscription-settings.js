@@ -128,7 +128,7 @@ function createSubscriptionSettings({draftFor,$,tr,esc,api,services,closeModal,n
       candidate.models=result.models;
     }
     if(!refresh||result)render(candidate);
-    if(refresh&&result)$('modal_status').textContent=tr("models.model_list_refreshed");
+    if(refresh&&result)notice(tr("models.model_list_refreshed"));
   }
   function open(id,navigation={}){
     const config=draftFor(()=>open(id,navigation)),state=config.snapshot,account=state.native_account?.id===id?state.native_account:(state.accounts||[]).find(a=>a.id===id);if(!account)return false;

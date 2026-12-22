@@ -26,6 +26,7 @@ registerUiCopy({
   'lan.wait_source':['已连接，请在发送端允许发送。','Connected. Approve the transfer on the sender.'],
   'lan.sending':['正在发送加密配置…','Sending encrypted configuration…'],
   'lan.sent':['已发送，代码已失效。接收端可继续预览导入。','Sent. The code is now invalid. Continue reviewing the import on the receiver.'],
+  'lan.received':['已接收，请确认要导入的服务。','Received. Review the services before importing.'],
   'lan.failed':['传输中断，请重新生成代码。','Transfer interrupted. Create a new code.'],
   'lan.expired':['代码已过期，请重新生成。','The code expired. Create a new one.'],
   'lan.cancelled':['传输已取消。','Transfer cancelled.'],

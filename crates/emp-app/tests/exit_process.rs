@@ -64,6 +64,67 @@ fn enable(emp: &Emp, workspace: &Workspace) {
     emp.assert_codex_endpoint(&workspace.read_codex_config());
 }
 
+#[test]
+fn a_missing_codex_home_is_not_recreated_during_enable_or_quit() {
+    let upstream = Upstream::start();
+    let workspace = Workspace::with_routes(&upstream);
+    let mut emp = workspace.start();
+    enable(&emp, &workspace);
+    let offline = workspace.root.join("offline");
+    std::fs::rename(&workspace.codex_home, &offline).unwrap();
+
+    let rejected = emp.post(
+        "/api/integration/enable",
+        &serde_json::json!({"confirm_reload":true}),
+    );
+    assert_eq!(rejected.status, 409);
+    assert_eq!(rejected.json()["error"]["code"], "codex_home_changed");
+    assert_eq!(emp.post("/api/quit", &serde_json::json!({})).status, 409);
+    assert!(!workspace.codex_home.exists());
+
+    std::fs::rename(offline, &workspace.codex_home).unwrap();
+    assert_eq!(emp.post("/api/quit", &serde_json::json!({})).status, 200);
+    assert_eq!(emp.wait_exit(), Some(0));
+    assert_native(&workspace);
+}
+
+#[cfg(unix)]
+#[test]
+fn changing_the_home_link_does_not_transfer_an_active_lease() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let upstream = Upstream::start();
+    let workspace = Workspace::with_routes(&upstream);
+    let original = workspace.root.join("original");
+    let replacement = workspace.root.join("replacement");
+    fs::set_permissions(workspace.codex_config(), fs::Permissions::from_mode(0o640)).unwrap();
+    fs::rename(&workspace.codex_home, &original).unwrap();
+    fs::create_dir(&replacement).unwrap();
+    symlink(&original, &workspace.codex_home).unwrap();
+    let mut emp = workspace.start();
+    enable(&emp, &workspace);
+    let new_link = workspace.root.join("new-link");
+    symlink(&replacement, &new_link).unwrap();
+    fs::rename(new_link, &workspace.codex_home).unwrap();
+
+    let rejected = emp.post(
+        "/api/integration/enable",
+        &serde_json::json!({"confirm_reload":true}),
+    );
+    assert_eq!(rejected.status, 409);
+    assert_eq!(rejected.json()["error"]["code"], "codex_home_changed");
+    assert_eq!(emp.post("/api/quit", &serde_json::json!({})).status, 200);
+    assert_eq!(emp.wait_exit(), Some(0));
+    let config = original.join("config.toml");
+    assert_eq!(fs::read_to_string(&config).unwrap(), ORIGINAL_CODEX_CONFIG);
+    assert_eq!(
+        fs::metadata(config).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert!(fs::read_dir(replacement).unwrap().next().is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn terminal_signals_restore_native_with_an_unfinished_request() {

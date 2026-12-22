@@ -135,40 +135,44 @@ fn commit(
     updated: &Value,
     receipt: &mut crate::services::observation::operation::OperationObservation,
 ) -> Result<(), ChangeError> {
-    let preferences = &state.backend.integration.preferences;
-    let preferences_changed = (before["background_compaction"] != updated["background_compaction"]
-        || before["memory_model"] != updated["memory_model"]
-        || before["memory_extraction_model"] != updated["memory_extraction_model"])
-        && state
-            .backend
-            .integration
-            .owned
-            .load(std::sync::atomic::Ordering::Acquire);
-    if preferences_changed {
-        let applied = preferences.apply(
-            updated["background_compaction"].as_bool(),
-            updated["memory_extraction_model"]
-                .as_str()
-                .unwrap_or_default(),
-            updated["memory_model"].as_str().unwrap_or_default(),
-        );
-        if let Err(error) = applied {
-            let _ = preferences.rollback(
-                before["background_compaction"].as_bool(),
-                before["memory_extraction_model"]
-                    .as_str()
-                    .unwrap_or_default(),
-                before["memory_model"].as_str().unwrap_or_default(),
-            );
-            return Err(ChangeError::invalid(error));
+    let integration = &state.backend.integration;
+    let active = integration.owned.load(std::sync::atomic::Ordering::Acquire);
+    let search_changed = active
+        && before["subscription_search"]["enabled"] != updated["subscription_search"]["enabled"];
+    let preferences_changed = active
+        && (before["background_compaction"] != updated["background_compaction"]
+            || before["memory_model"] != updated["memory_model"]
+            || before["memory_extraction_model"] != updated["memory_extraction_model"]);
+    if search_changed || preferences_changed {
+        let status = integration
+            .manager
+            .status()
+            .map_err(|_| ChangeError::Unavailable)?;
+        if !status.same_instance || status.state != "active" {
+            return Err(ChangeError::Unavailable);
         }
     }
-    if receipt
-        .step("commit_configuration", || current.commit(updated))
-        .is_err()
-    {
+    if search_changed {
+        integration
+            .search
+            .apply(updated["subscription_search"]["enabled"] == true)
+            .map_err(ChangeError::invalid)?;
+    }
+    let result = if preferences_changed {
+        integration
+            .apply_preferences(updated)
+            .map_err(ChangeError::invalid)
+    } else {
+        Ok(())
+    };
+    let saved = result.and_then(|()| {
+        receipt
+            .step("commit_configuration", || current.commit(updated))
+            .map_err(|_| ChangeError::Unavailable)
+    });
+    if saved.is_err() {
         if preferences_changed {
-            let _ = preferences.rollback(
+            let _ = integration.preferences.rollback(
                 before["background_compaction"].as_bool(),
                 before["memory_extraction_model"]
                     .as_str()
@@ -176,9 +180,13 @@ fn commit(
                 before["memory_model"].as_str().unwrap_or_default(),
             );
         }
-        return Err(ChangeError::Unavailable);
+        if search_changed {
+            let _ = integration
+                .search
+                .apply(before["subscription_search"]["enabled"] == true);
+        }
     }
-    Ok(())
+    saved
 }
 
 pub(crate) fn context_preference(
