@@ -28,6 +28,7 @@ fn native_websocket_identity_headers(
 pub(super) struct NativeUpstreamConnection {
     route: RouteKey,
     plaintext_collaboration: bool,
+    pub(super) native: bool,
     pub(super) client: AsyncClientWebSocket,
     pub(super) stateless: bool,
     pub(super) last_response: Option<LastResponse>,
@@ -36,6 +37,7 @@ pub(super) struct NativeUpstreamConnection {
 pub(super) struct LastResponse {
     pub(super) id: String,
     pub(super) scope: (Option<String>, Option<String>),
+    pub(super) prewarm: bool,
 }
 
 impl NativeSession {
@@ -54,6 +56,9 @@ impl NativeSession {
         facts.local_prior_matches = previous
             .and_then(Value::as_str)
             .map(|id| last_response.is_some_and(|response| response.id == id));
+        facts.prior_was_prewarm = last_response
+            .filter(|_| facts.local_prior_matches == Some(true))
+            .map(|response| response.prewarm);
         facts.upstream_connection_available = Some(self.upstream.is_some());
         facts.scope_matches = last_response.map(|response| scope == &response.scope);
         let reason = if facts.has_prior && !stateful {
@@ -162,6 +167,7 @@ impl NativeSession {
                     self.upstream = Some(NativeUpstreamConnection {
                         route: route_key.clone(),
                         plaintext_collaboration: plan.plaintext_collaboration,
+                        native,
                         client,
                         stateless: native_connections.requires_full_history(&route_key),
                         last_response: None,

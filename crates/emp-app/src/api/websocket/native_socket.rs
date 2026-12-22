@@ -8,7 +8,11 @@ use crate::services::native_connections::{RouteKey, TransportState};
 use crate::services::observation::continuation::ContinuationReason;
 use crate::services::{native, request_outcome::RequestGuard};
 use crate::util::random_hex;
-use emp_transport::{AsyncClientWebSocket, ClientWebSocketError, FailureClass, WebSocketEvent};
+use emp_transport::{
+    AsyncClientWebSocket, ClientWebSocketError, FailureClass, UploadReply, WebSocketEvent,
+    WebSocketUpload,
+};
+use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeSet, io};
 use tokio::time::Instant;
@@ -42,6 +46,7 @@ impl NativeSession {
         &mut self,
     ) -> Result<WebSocketEvent, ClientWebSocketError> {
         match self.upstream.as_mut() {
+            Some(upstream) if upstream.native => upstream.client.read_socket().await,
             Some(upstream) => upstream.client.read_idle().await,
             None => std::future::pending().await,
         }
@@ -50,19 +55,41 @@ impl NativeSession {
     pub(super) async fn finish_idle_read(
         &mut self,
         event: Result<WebSocketEvent, ClientWebSocketError>,
-    ) {
-        let upstream = self
-            .upstream
-            .as_mut()
-            .expect("idle read requires an upstream socket");
-        if let Ok(WebSocketEvent::Ping(payload)) = event
-            && upstream.client.send_pong(&payload).await.is_ok()
-        {
-            return;
+        downstream: &Downstream,
+        codex: bool,
+    ) -> Result<(), emp_transport::WebSocketError> {
+        match event {
+            Ok(WebSocketEvent::Text(text)) => {
+                if let Some(kind) = event_kind(&text) {
+                    if is_upstream_control(&kind) {
+                        if codex && matches!(kind.as_ref(), "codex.rate_limits" | "keepalive") {
+                            downstream.writer.send_text(text.as_bytes()).await?;
+                        }
+                    } else {
+                        self.retire_idle_upstream().await;
+                    }
+                }
+            }
+            Ok(WebSocketEvent::Ping(payload)) => {
+                let upstream = self
+                    .upstream
+                    .as_mut()
+                    .expect("idle ping requires an upstream socket");
+                if upstream.client.send_pong(&payload).await.is_err() {
+                    self.retire_idle_upstream().await;
+                }
+            }
+            _ => self.retire_idle_upstream().await,
         }
+        Ok(())
+    }
+
+    async fn retire_idle_upstream(&mut self) {
         self.missing_connection = Some((
             ContinuationReason::UpstreamDisconnected,
-            upstream.client.peer_close_code(),
+            self.upstream
+                .as_ref()
+                .and_then(|upstream| upstream.client.peer_close_code()),
         ));
         self.close_upstream().await;
     }
@@ -142,8 +169,9 @@ impl NativeSession {
                 return NativeTurnResult::Finished;
             }
         };
+        let prewarm = request_body["generate"] == false;
         let report = |status| {
-            if request_body.get("generate") != Some(&Value::Bool(false)) {
+            if !prewarm {
                 native_connections.observe(&route.provider_id, request_scope.0.as_deref(), status);
             }
         };
@@ -167,11 +195,26 @@ impl NativeSession {
                     return NativeTurnResult::Finished;
                 }
                 Ok(true) if previous.is_none() => {
-                    report(TransportState::HttpFallback);
                     websocket.observation.native_continuation().http_fallback = true;
                     return NativeTurnResult::HttpFallback;
                 }
                 _ => {}
+            }
+        }
+        if native {
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    event = self.read_idle_upstream() => event,
+                    () = std::future::ready(()) => break,
+                };
+                if self
+                    .finish_idle_read(event, websocket.inner, websocket.codex)
+                    .await
+                    .is_err()
+                {
+                    return NativeTurnResult::Closed;
+                }
             }
         }
         let (route_key, connected_now) = match self
@@ -238,9 +281,22 @@ impl NativeSession {
             }
             usage.access_usage(attachment);
             usage.dispatch();
-            if let Err(error) =
-                upload(state, client, websocket, pending_request, &plan.payload).await
-            {
+            let upload = upload(
+                state,
+                client,
+                websocket,
+                pending_request,
+                &plan.payload,
+                native,
+            )
+            .await;
+            let upload_interrupted = matches!(upload, Ok(WebSocketUpload::Interrupted));
+            let closed_before_write = matches!(upload, Ok(WebSocketUpload::ClosedBeforeWrite));
+            if upload_interrupted || closed_before_write {
+                websocket.observation.native_continuation().transport_error =
+                    Some("upstream websocket ended before the request upload completed".into());
+            }
+            if let Err(error) = upload {
                 let error = match error {
                     UploadError::Transport(error) => error,
                     UploadError::Disconnected => {
@@ -288,10 +344,9 @@ impl NativeSession {
             }
             let mut terminal = false;
             let mut projected_error = false;
-            let mut received_upstream_event = false;
             let mut delivered_output = false;
             let mut summary_items = Vec::new();
-            let mut before_generation = true;
+            let mut saw_response_event = false;
             let mut connection_expired = false;
             loop {
                 let message =
@@ -333,7 +388,7 @@ impl NativeSession {
                     }
                 };
                 if !native
-                    && before_generation
+                    && !saw_response_event
                     && previous.is_some()
                     && errors::cpa_rejected_continuation(&event)
                 {
@@ -341,11 +396,14 @@ impl NativeSession {
                     native_connections.unsupported_continuation(route_key.clone());
                     event = previous_response_error(ContinuationReason::UpstreamRecoveryRequired);
                 }
-                before_generation &= matches!(
-                    event["type"].as_str(),
-                    Some("response.metadata" | "codex.response.metadata" | "codex.rate_limits")
-                );
-                received_upstream_event = true;
+                let control_event = event["type"].as_str().is_some_and(is_upstream_control);
+                saw_response_event |= !control_event;
+                if control_event {
+                    websocket
+                        .observation
+                        .native_continuation()
+                        .upstream_control_events += 1;
+                }
                 native_connections
                     .cpa
                     .observe_error(route, request_body, request_headers, &event);
@@ -415,7 +473,8 @@ impl NativeSession {
                 }
                 delivered_output |= stream_event_activity(&event).0;
                 if terminal {
-                    if !upstream.stateless
+                    if !upload_interrupted
+                        && !upstream.stateless
                         && (event["type"] == "response.completed"
                             || (event["type"] == "response.incomplete"
                                 && event["response"]["incomplete_details"]["reason"]
@@ -427,6 +486,7 @@ impl NativeSession {
                             .map(|id| LastResponse {
                                 id: id.to_owned(),
                                 scope: request_scope.clone(),
+                                prewarm,
                             });
                     }
                     break;
@@ -438,10 +498,16 @@ impl NativeSession {
                 compression,
             );
             let peer_close_code = client.peer_close_code();
-            websocket.observation.native_continuation().peer_close_code = peer_close_code;
+            let continuation = websocket.observation.native_continuation();
+            continuation.peer_close_code = peer_close_code;
+            continuation.upstream_response_event_seen = Some(saw_response_event);
             if terminal {
-                report(TransportState::Connected);
-                if connection_expired {
+                report(if upload_interrupted {
+                    TransportState::Interrupted
+                } else {
+                    TransportState::Connected
+                });
+                if connection_expired || upload_interrupted {
                     NativeUpstreamConnection::close(native_upstream).await;
                 }
                 return NativeTurnResult::Finished;
@@ -459,7 +525,7 @@ impl NativeSession {
                     .await;
                 return NativeTurnResult::Closed;
             }
-            if !received_upstream_event
+            if !saw_response_event
                 && previous.is_none()
                 && let Some(turn) = cpa
             {
@@ -468,14 +534,19 @@ impl NativeSession {
             report(TransportState::Interrupted);
             let reason = ContinuationReason::UpstreamDisconnected;
             websocket.observation.native_continuation().reason = Some(reason);
-            let event = if previous.is_some() && !received_upstream_event {
+            let event = if previous.is_some() && !saw_response_event {
                 previous_response_error(reason)
             } else {
                 let id = format!("resp_{}", random_hex(16).unwrap_or_else(|_| "0".repeat(32)));
+                let (failure, code) = if closed_before_write {
+                    (FailureClass::Network, "network")
+                } else {
+                    (FailureClass::StreamIncomplete, "stream_incomplete")
+                };
                 native_stream_error_value_for_route(
                     502,
-                    FailureClass::StreamIncomplete,
-                    Some("stream_incomplete"),
+                    failure,
+                    Some(code),
                     &id,
                     route,
                     delivered_output,
@@ -499,7 +570,6 @@ impl NativeSession {
             return NativeTurnResult::Finished;
         }
         *missing_connection = Some((ContinuationReason::IncrementalFallbackUnavailable, None));
-        report(TransportState::HttpFallback);
         websocket.observation.native_continuation().http_fallback = true;
         NativeTurnResult::HttpFallback
     }
@@ -511,15 +581,52 @@ enum UploadError {
     Transport(io::Error),
 }
 
+#[derive(Deserialize)]
+struct EventKind<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: std::borrow::Cow<'a, str>,
+}
+
+fn event_kind(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+    serde_json::from_str::<EventKind>(text)
+        .ok()
+        .map(|event| event.kind)
+}
+
+fn is_upstream_control(kind: &str) -> bool {
+    matches!(
+        kind,
+        "response.metadata" | "codex.response.metadata" | "codex.rate_limits" | "keepalive"
+    )
+}
+
 async fn upload(
     state: &ServerState,
     client: &mut AsyncClientWebSocket,
     websocket: &mut super::ObservedWebSocket<'_>,
     pending: &mut PendingTurns,
     payload: &Value,
-) -> Result<(), UploadError> {
+    native: bool,
+) -> Result<WebSocketUpload, UploadError> {
     let start = Instant::now();
-    let send = client.send_json_with_timeout(payload, None);
+    let send = async {
+        if native {
+            client
+                .send_json_reading_replies(payload, |text| match event_kind(text).as_deref() {
+                    Some(kind) if crate::services::events::terminal_stream_kind(kind) => {
+                        UploadReply::Terminal
+                    }
+                    Some(kind) if !is_upstream_control(kind) => UploadReply::Response,
+                    _ => UploadReply::Control,
+                })
+                .await
+        } else {
+            client
+                .send_json_with_timeout(payload, None)
+                .await
+                .map(|()| WebSocketUpload::Complete)
+        }
+    };
     tokio::pin!(send);
     let result = loop {
         tokio::select! {
@@ -539,7 +646,7 @@ async fn upload(
             }
         }
     };
-    if result.is_err() {
+    if !matches!(result, Ok(WebSocketUpload::Complete)) {
         pending.interrupt = None;
     }
     *websocket

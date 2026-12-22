@@ -32,6 +32,8 @@ pub(super) enum Fault {
     HttpOnlyCpa,
     None,
     DisconnectIncremental,
+    DisconnectIncrementalAfterControl,
+    RejectRewrittenCodeMode,
     DisconnectFull,
     DisconnectFullOnce,
     ResetConnection,
@@ -260,7 +262,12 @@ impl Upstream {
                         }
                         let fault_applies = match fault {
                             Fault::BusyCpa | Fault::DisconnectFull | Fault::DisconnectFullOnce => !warmup && context_bytes > 512 * 1024,
-                            Fault::DisconnectIncremental | Fault::RejectIncremental | Fault::ExpireIncremental | Fault::StatelessCpa => body["previous_response_id"].is_string(),
+                            Fault::DisconnectIncremental | Fault::DisconnectIncrementalAfterControl | Fault::RejectIncremental | Fault::ExpireIncremental | Fault::StatelessCpa => body["previous_response_id"].is_string(),
+                            Fault::RejectRewrittenCodeMode => body["input"].as_array().unwrap().iter().any(|item| {
+                                item["type"] == "additional_tools" && item["tools"].as_array().is_some_and(|tools| {
+                                    tools.iter().any(|tool| tool["name"] == "emp_collaboration")
+                                })
+                            }),
                             Fault::None | Fault::StatefulCpa | Fault::HttpOnlyCpa | Fault::IdlePing { .. } | Fault::ResetConnection | Fault::RejectInlineIds(_) | Fault::RejectAllInputs(_) | Fault::RejectAfterCreated(_) => false,
                         };
                         if fault_applies && (fault == Fault::DisconnectFull || !fault_used.swap(true, Ordering::AcqRel)) {
@@ -271,6 +278,17 @@ impl Upstream {
                                     continue;
                                 }
                                 Fault::DisconnectIncremental => { ws.close(1011, "synthetic disconnect"); break; }
+                                Fault::DisconnectIncrementalAfterControl => {
+                                    ws.send_json(&json!({"type":"codex.rate_limits","rate_limits":null})).unwrap();
+                                    ws.close(1000, "");
+                                    break;
+                                }
+                                Fault::RejectRewrittenCodeMode => {
+                                    ws.send_json(&json!({"type":"error","status":400,"error":{
+                                        "code":"unsupported_parameter","param":"input[0].type"
+                                    }})).unwrap();
+                                    continue;
+                                }
                                 Fault::StatelessCpa => {
                                     ws.send_json(&json!({"type":"error","status":400,"error":{
                                         "code":"unsupported_parameter","param":"previous_response_id"

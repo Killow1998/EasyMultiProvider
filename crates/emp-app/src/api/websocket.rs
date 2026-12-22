@@ -257,6 +257,7 @@ async fn responses_turns(
 ) {
     let mut last_response_id = None;
     let incoming = request.incoming();
+    let codex = crate::services::events::codex_client(&incoming);
     loop {
         let next = match native_session.pending_request.pop() {
             Some(text) => Some(text),
@@ -267,7 +268,9 @@ async fn responses_turns(
                             biased;
                             _ = wait_for_drain(state) => break,
                             event = native_session.read_idle_upstream() => {
-                                native_session.finish_idle_read(event).await;
+                                if native_session.finish_idle_read(event, websocket, codex).await.is_err() {
+                                    return None;
+                                }
                                 continue;
                             }
                             event = websocket.read() => event,
@@ -351,7 +354,7 @@ async fn responses_turns(
         presentation.thread(incoming.get("thread-id").map(String::as_str));
         observation = observation.with_errors(presentation);
         let mut websocket = ObservedWebSocket {
-            codex: crate::services::events::codex_client(&incoming),
+            codex,
             inner: websocket,
             observation: &mut observation,
             control: None,
@@ -680,6 +683,13 @@ async fn responses_turns(
         }
         body.remove("generate");
         body.insert("stream".to_owned(), Value::Bool(true));
+        if stateful {
+            state.backend.native_websocket_connections.observe(
+                &turn.route.provider_id,
+                turn.scope.0.as_deref(),
+                crate::services::native_connections::TransportState::HttpFallback,
+            );
+        }
         let (control, mut monitor) = control::TurnControl::start(
             state,
             &mut websocket,

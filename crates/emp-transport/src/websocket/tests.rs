@@ -2,6 +2,7 @@ use super::compression::{DecompressionError, PerMessageDeflate};
 use super::frame::{FrameDecoder, FramePoll};
 use super::*;
 use crate::MAX_PROXY_REQUEST_BYTES;
+use emp_test_support::test_timeout;
 use emp_test_support::websocket::{WebSocketConnection, WebSocketPoll};
 use flate2::{Compress, Compression, FlushCompress};
 use std::future::Future;
@@ -66,6 +67,173 @@ async fn upstream_masked_frames_roundtrip_across_write_chunks() {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn duplex_upload_stops_on_close_or_terminal_reply_without_peer_draining_request() {
+    use tokio::io::AsyncReadExt;
+
+    let mut incorrect = Vec::new();
+    for (terminal_reply, first_text) in [
+        (false, None),
+        (true, None),
+        (false, Some("control")),
+        (true, Some("control")),
+        (false, Some("output")),
+    ] {
+        let (socket, mut peer) = duplex(8192);
+        let mut client = client_socket();
+        client.stream = Box::new(socket);
+        let request = serde_json::json!({"input": "x".repeat(2 * 1024 * 1024)});
+        let write = client.send_json_reading_replies(&request, |text| match text {
+            "terminal" => UploadReply::Terminal,
+            "output" => UploadReply::Response,
+            _ => UploadReply::Control,
+        });
+        let reply = async {
+            let mut prefix = [0; 4096];
+            peer.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(prefix[..2], [0x01, 0xff]);
+            assert_eq!(
+                u64::from_be_bytes(prefix[2..10].try_into().unwrap()),
+                1024 * 1024
+            );
+            if let Some(text) = first_text {
+                peer.write_all(&[0x81, text.len() as u8]).await.unwrap();
+                peer.write_all(text.as_bytes()).await.unwrap();
+            }
+            if terminal_reply {
+                peer.write_all(b"\x81\x08terminal").await.unwrap();
+            } else {
+                peer.write_all(b"\x88\x02\x03\xe8").await.unwrap();
+            }
+        };
+        let (sent, ()) = timeout(test_timeout(Duration::from_secs(3)).duration(), async {
+            tokio::join!(write, reply)
+        })
+        .await
+        .unwrap();
+        let sent = sent.unwrap();
+        if sent != WebSocketUpload::Interrupted {
+            incorrect.push((terminal_reply, first_text, sent));
+            continue;
+        }
+        assert_eq!(client.traffic().decoded_sent, None);
+        if let Some(text) = first_text {
+            assert_eq!(
+                client.read().await.unwrap(),
+                WebSocketEvent::Text(text.into())
+            );
+        }
+        if terminal_reply {
+            assert_eq!(
+                client.read().await.unwrap(),
+                WebSocketEvent::Text("terminal".into())
+            );
+        } else {
+            assert!(matches!(
+                client.read().await.unwrap(),
+                WebSocketEvent::Closed {
+                    code: Some(1000),
+                    ..
+                }
+            ));
+        }
+        assert!(client.send_text("not replayed").await.is_err());
+    }
+    assert!(
+        incorrect.is_empty(),
+        "terminal/first event/outcome: {incorrect:?}"
+    );
+}
+
+#[tokio::test]
+async fn response_available_before_first_write_is_not_attributed_to_the_request() {
+    let (socket, mut peer) = duplex(8192);
+    let mut client = client_socket();
+    client.stream = Box::new(socket);
+    peer.write_all(b"\x81\x08old-turn").await.unwrap();
+    let sent = client
+        .send_json_reading_replies(&serde_json::json!({"input":"next"}), |_| {
+            UploadReply::Terminal
+        })
+        .await
+        .unwrap();
+    assert_eq!(sent, WebSocketUpload::ClosedBeforeWrite);
+    assert_eq!(client.traffic().decoded_sent, Some(0));
+    assert!(matches!(
+        client.read().await.unwrap(),
+        WebSocketEvent::Closed { .. }
+    ));
+    drop(client);
+    use tokio::io::AsyncReadExt;
+    assert_eq!(
+        peer.read_u8().await.unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[tokio::test]
+async fn duplex_upload_fragments_compressed_context_and_keeps_the_connection_for_a_delta() {
+    let (socket, mut peer) = duplex(8192);
+    let mut client = client_socket();
+    client.stream = Box::new(socket);
+    let parameters = "permessage-deflate";
+    client.compression = Some(PerMessageDeflate::negotiated(parameters).unwrap());
+    let mut seed = 127u32;
+    let history: String = (0..2_500_000)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            char::from(b'a' + (seed % 26) as u8)
+        })
+        .collect();
+    let request = serde_json::json!({"input":history});
+    let delta = serde_json::json!({"input":"incremental", "previous_response_id":"warmup"});
+    let writer = async {
+        assert_eq!(
+            client
+                .send_json_reading_replies(&request, |_| UploadReply::Control)
+                .await
+                .unwrap(),
+            WebSocketUpload::Complete
+        );
+        assert_eq!(
+            client
+                .send_json_reading_replies(&delta, |_| UploadReply::Control)
+                .await
+                .unwrap(),
+            WebSocketUpload::Complete
+        );
+    };
+    let receiver = async {
+        let mut decoder = FrameDecoder::new(MAX_PROXY_REQUEST_BYTES);
+        let mut codec = PerMessageDeflate::negotiated(parameters).unwrap();
+        for expected in [&request, &delta] {
+            let FramePoll::Message {
+                payload,
+                compressed: true,
+                ..
+            } = decoder.read(&mut peer, true, true).await.unwrap()
+            else {
+                panic!("expected compressed request");
+            };
+            if expected == &request {
+                assert!(payload.len() > 1024 * 1024);
+            }
+            let decoded = codec.decompress(&payload, MAX_PROXY_REQUEST_BYTES).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&decoded).unwrap(),
+                *expected
+            );
+        }
+    };
+    timeout(test_timeout(Duration::from_secs(5)).duration(), async {
+        tokio::join!(writer, receiver)
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

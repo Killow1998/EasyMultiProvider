@@ -23,8 +23,14 @@ pub(crate) enum TransportState {
 struct Notice {
     provider: String,
     thread: String,
-    status: TransportState,
-    pending: bool,
+    state: FallbackNotice,
+}
+
+#[derive(PartialEq, Eq)]
+enum FallbackNotice {
+    AwaitingFallback,
+    Pending,
+    Delivered,
 }
 
 #[derive(Default)]
@@ -61,19 +67,21 @@ impl NativeConnections {
         let index = notices
             .iter()
             .position(|n| n.provider == provider && n.thread == thread);
-        if status == TransportState::Connected {
-            if let Some(index) = index {
-                notices.remove(index);
+        let state = match status {
+            TransportState::Connected => {
+                if let Some(index) = index {
+                    notices.remove(index);
+                }
+                return;
             }
-            return;
-        }
-        let status = match status {
             TransportState::HttpRequest if index.is_none() => return,
-            TransportState::HttpRequest => TransportState::HttpFallback,
-            status => status,
+            TransportState::HttpRequest | TransportState::HttpFallback => FallbackNotice::Pending,
+            TransportState::Interrupted => FallbackNotice::AwaitingFallback,
         };
         if let Some(index) = index {
-            if notices[index].status == status {
+            if notices[index].state != FallbackNotice::AwaitingFallback
+                || state == FallbackNotice::AwaitingFallback
+            {
                 return;
             }
             notices.remove(index);
@@ -84,15 +92,19 @@ impl NativeConnections {
         notices.push_back(Notice {
             provider: provider.into(),
             thread: thread.into(),
-            status,
-            pending: true,
+            state,
         });
     }
 
-    pub(crate) fn take_notice(&self) -> Option<TransportState> {
+    pub(crate) fn take_http_fallback_notice(&self) -> bool {
         let mut notices = self.notices.lock().expect("transport notices");
-        let next = notices.iter_mut().find(|n| n.pending)?;
-        next.pending = false;
-        Some(next.status)
+        let Some(next) = notices
+            .iter_mut()
+            .find(|n| n.state == FallbackNotice::Pending)
+        else {
+            return false;
+        };
+        next.state = FallbackNotice::Delivered;
+        true
     }
 }
