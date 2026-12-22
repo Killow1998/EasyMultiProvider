@@ -30,6 +30,7 @@ function createManagementClient({tr, fetch, storage, window}) {
   function upstreamErrorText(error, fallback = '') {
     if (error?.session) return error.message;
     const detail = error?.payload?.error || {};
+    if (detail.code === 'native_catalog_save_failed') return tr('core.native_catalog_save_failed');
     if (detail.code === 'active_codex_writer') return tr("core.codex_is_still_using_conversation_history_finish_active_conversations");
     if (detail.message === 'provider API key is not configured') return tr("core.no_api_key_has_been_entered_yet");
     const group = UPSTREAM_ERROR_GROUPS.find(([types]) => types.includes(detail.type));

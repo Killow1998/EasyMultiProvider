@@ -104,19 +104,27 @@ def main():
             }
             return window.migrationStatusFetch(path,options);
           };''')
+        history_count = 'JSON.parse(localStorage.getItem("emp.notifications.v1") || "[]").length'
+        prior_count = browser.execute(f'return {history_count};')
         for terminal in ['idle', 'expired', 'failed', 'sent']:
             browser.execute('window.fixtureLanStatus={status:arguments[0],code:"E"+"x".repeat(48),remaining_seconds:0};window.lanStatusReads=0;document.getElementById("shadow_migration_open").click();document.querySelector("[data-migration-mode=tunnel]").click();', terminal)
             wait_for(lambda: browser.execute('return window.lanStatusReads;'))
-            assert browser.execute('return !document.getElementById("lan_send_status").textContent && !document.querySelector("[data-lan-create]").disabled;')
+            assert browser.execute('return !document.querySelector("[data-lan-create]").disabled;')
+            assert browser.execute(f'return {history_count};') == prior_count
             browser.escape(); browser.escape()
         browser.execute('window.fixtureLanStatus={status:"waiting",code:"E"+"y".repeat(48),remaining_seconds:30};document.getElementById("shadow_migration_open").click();document.querySelector("[data-migration-mode=tunnel]").click();')
         wait_for(lambda: browser.execute('return !document.getElementById("lan_share_block").hidden;'))
         assert browser.execute('return document.getElementById("lan_share_code").value===window.fixtureLanStatus.code;')
         browser.execute('window.fixtureLanStatus.status="expired";window.fixtureLanStatus.remaining_seconds=0;')
-        wait_for(lambda: browser.execute('return document.getElementById("lan_share_block").hidden && !!document.getElementById("lan_send_status").textContent && !document.querySelector("[data-lan-create]").disabled;'))
+        wait_for(lambda: browser.execute('return document.getElementById("lan_share_block").hidden && !document.querySelector("[data-lan-create]").disabled;'))
+        assert browser.execute(f'return {history_count};') == prior_count + 1
+        assert browser.execute('return document.getElementById("notification").matches(":popover-open") && document.getElementById("notification").dataset.kind === "error";')
+        browser.execute('window.lanStatusReads=0;document.getElementById("modal_back").click();document.querySelector("[data-migration-mode=tunnel]").click();')
+        wait_for(lambda: browser.execute('return window.lanStatusReads;'))
+        assert browser.execute(f'return {history_count};') == prior_count + 1
         browser.escape(); browser.escape()
         browser.execute('window.fetch=window.migrationStatusFetch;delete window.migrationStatusFetch;delete window.fixtureLanStatus;delete window.lanStatusReads;')
-        checks.append('Replayed LAN status responses: new dialogs ignore old terminal states; active codes recover and subsequent expiry remains visible')
+        checks.append('Replayed LAN status responses: new dialogs ignore old terminal states; active transfer expiry appears once in the island and history, including after Back')
         browser.execute('document.getElementById("shadow_migration_open").click();document.querySelector("[data-migration-mode=import]").click();')
         browser.execute(fill, exported['bundle'])
         server.preview_gate = threading.Event()

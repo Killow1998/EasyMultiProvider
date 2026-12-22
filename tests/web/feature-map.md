@@ -24,11 +24,12 @@ npm test -- management.spec.mjs
 npm test -- migration.spec.mjs
 npm test -- modal-ownership.spec.mjs
 npm test -- usage.spec.mjs
+npm test -- catalog-recovery.spec.mjs
 npm test -- recovery.spec.mjs
 npm test -- modules.spec.mjs
 ```
 
-完整入口应发现 **67 个测试**（`modules.spec.mjs` 为 33 个），其中 U04 编辑中打开通知信箱的 1 项标为 `test.fail`（已知产品问题，预期失败）；不能把零测试、跳过项或过滤后的局部结果当作全部基线通过。只运行一个 Chromium headless project，`workers: 1`、不自动重试。结果附二进制路径、SHA-256、浏览器和 Node 版本；失败保留 trace、截图和脱敏 EMP 日志
+完整入口的用例数以 `npm test -- --list` 为准；U04 编辑中打开通知信箱须正常通过。不能把零测试、跳过项或过滤后的局部结果当作全部基线通过。只运行一个 Chromium headless project，`workers: 1`、不自动重试。结果附二进制路径、SHA-256、浏览器和 Node 版本；失败保留 trace、截图和脱敏 EMP 日志
 
 每个 EMP 实例使用独立临时工作目录、HOME、CODEX_HOME、XDG 目录和配置。只继承 PATH、系统路径和语言环境；不继承凭据或桌面会话。端口随机分配且必须高于 4300。外网请求在夹具环境中指向不可达的环回代理，环回假上游直连；浏览器只放行 `127.0.0.1` 上高于 4300 的 HTTP 端口，其余请求中止。结束时对自己的进程组发送 TERM，退出后清除残余子进程，再回收临时目录。不会连接运行中的 EMP 或使用真实模型凭据
 
@@ -61,7 +62,7 @@ U04 先经真实 `/v1/responses` 发送订阅账号、两个外部服务和不�
 | 首次设置与接入 | 启用 EMP / Enable EMP → 将 EMP 应用于 Codex / Apply EMP to Codex | 未登录时添加外部服务和模型，然后启用 | 生成隔离 CODEX_HOME 下的 `emp-local-` 认证；配置状态 `emp_applied`；刷新仍可见模型 | U02 |
 | 服务迁移 | 服务迁移 / Service migration → 导出 / Export、导入 / Import、局域网 / Local network；打开迁移包 / Open package | 选择服务和模型、预览；Back 切回直接父层；提交导入 | 草稿保留；预览不写配置；提交锁定选择及 Back/Escape；完成后只出现所选服务 | U02、U03；LAN 完整传输尚未迁入 |
 | 用量与账单 | 统计 / Statistics；账号或服务徽章；统计中的服务、模型、会话视图 | 按账号→服务→会话查看账单，改变时间范围并刷新 | 实际请求与账单归属一致；未知费用保留未知语义；刷新改变读到的数据 | U04 |
-| 通知 | 通知信箱 / Notification inbox；清空通知记录 / Clear notification history、关闭通知信箱 / Close notification inbox | 打开历史、查看未读、清空；关闭通知后继续当前弹窗 | 通知历史和已读状态重载后保留；清空持久化；编辑中开信箱待修复 | U04；编辑保留场景为 `test.fail` |
+| 通知 | 通知信箱 / Notification inbox；清空通知记录 / Clear notification history、关闭通知信箱 / Close notification inbox | 打开历史、查看未读、清空；关闭通知后继续当前弹窗 | 通知历史和已读状态重载后保留；清空持久化；编辑中查看历史后保留草稿 | U04 |
 | 更新 | 检查更新 / Check updates | 检查失败后阅读提示；本地 Release 新版本及双语说明；再检查失败后重读说明 | 真实更新 API 返回对应状态与版本；页面保留上次说明；不执行安装 | U05；安装与回滚由 Rust 进程测试负责，页面重连未覆盖 |
 | 恢复与退出 | 恢复原生 / Restore Native；设置 / Settings → 通用 / General → 退出 EMP / Quit EMP；启动失败后的恢复页 | 恢复 Native、退出；处理恢复页操作 | 真实进程完成恢复或退出，Native 配置文件恢复；有活动请求时保留既有排空保障 | U05 |
 | 教程 | 使用教程 / Tutorials → 文档 / Documentation、项目说明 / README、图文教程 / Written tutorials | 打开中英文教程，查看操作演示，返回目录 | 随 Core 内嵌的教程离线可读；返回不影响管理状态 | U05 |
@@ -80,23 +81,25 @@ U04 先经真实 `/v1/responses` 发送订阅账号、两个外部服务和不�
 - 切换语言后模组入口按钮的可访问名称不更新：`module-settings.js:17` 在初始化时按当时语言设置 `ariaLabel`，语言切换只更新 `data-i18n` 文本。U06 用中英文名称都接受的正则定位，修复后改回精确名称
 - 保存模型并关闭弹窗后焦点落到 body：`persistState()` 调用 `fill()` 重绘服务卡片，`modalOpener` 指向已断开的旧按钮，`closeModal()` 无法恢复入口焦点。U01 不断言关闭后的焦点，修复时补上回到入口按钮的断言
 - `migration-view.js` 的密码和文件 `<label>` 内，帮助按钮排在输入框之前，隐式 label 关联到帮助按钮，密码框没有可访问名称。测试经 `ui.mjs` 的 `field` 回退到输入 ID 定位。迁移提交期间提交按钮显示 Working… 并禁用，U02 按这个名称断言锁定
-- 编辑中通知入口被遮罩覆盖（已实测）：`notifications.css` 的信箱按钮为 `z-index:19`，`style.css` 的整屏弹窗遮罩为 `z-index:20`，点击被 `modal_backdrop` 拦截；键盘 Tab 也被 `handleModalKeydown` 限在弹窗内。`usage.spec.mjs` 的“在编辑中关闭通知信箱保留草稿”标为 `test.fail`，保留期望的 Close/Escape 后草稿断言；修复后该测试会意外通过而报错，届时删除标记
 
 ## 测试、旧验收和故障对应
 
 | 新测试（文件 / 标题） | U 编号 | 承接的 Python 脚本与断言主题 | 会让测试失败的产品错误 |
 |---|---|---|---|
+| `catalog-recovery.spec.mjs` / 原生目录保存失败与恢复（中英文） | U04 | Codex 模型目录请求、通知信箱和手动刷新 | 快照写入失败只报通用 500、重复通知、覆盖外部文件或修复后仍显示错误 |
 | `management.spec.mjs` / bootstrap、键盘添加服务、模型请求、上游 401 与移除 | U01 | `e2e.py`、`e2e_formal.py` 的真实登录和请求；`e2e_model_manager.py` 的读取、显示/隐藏和键盘返回；`e2e_connection_guidance.py` 的上游鉴权失败不清管理登录 | bootstrap 可重放；键盘不能保存服务；Key 未保存或路由到错误模型；上游 401 导致管理退出；服务移除后模型残留 |
 | `management.spec.mjs` / auth.json 文件与粘贴合并到 Other；偏好取消、同步、保存并重读 | U01 | `e2e_account_merge_demo.py`、`e2e_login_destination.py`、`e2e_onboarding.py` 的文件/粘贴同账号去重及 Native 保护；`e2e_subscription_catalog.py`、`e2e_subscription_sync.py` 的上下文、可见性、同步和历史偏好保留 | 同一账号重复增加；Other 导入覆盖 Native；取消也保存；同步取了旧草稿；保存后刷新丢失设置或删掉历史模型偏好 |
 | `migration.spec.mjs` / 首次设置：从未登录状态添加服务并启用 EMP 本地 Key | U02 | `e2e_onboarding.py` 的未登录用户建立本地 Key；`e2e_model_manager.py` 的服务内手动添加 | 首次启用失败；Key 写到错误目录；模型未保存；刷新后接入状态丢失 |
 | `migration.spec.mjs` / 迁移模式返回直接父层并保留各自草稿和选择 | U02 | `e2e_migration_navigation.py`、`e2e_navigation.py` 的 chooser→form→chooser、各模式草稿保留、根层关闭不写 | Back 跨级或直接关闭；重新进入模式时丢失服务选择、密码、文件或选项；导航偷偷保存 |
+| `migration.spec.mjs` / 隧道接收后预览 | U02 | 模拟隧道接收与预览回包，实际操作接收与返回 | 接收通知被预览进度覆盖；返回后重收或重复记录 |
 | `migration.spec.mjs` / 加密文件预览只导入所选服务；提交时禁用 Back 和选择 | U02 | `e2e_migration_navigation.py` 的真实加密包、preview→form、选择重算和提交锁定；`e2e_onboarding.py` 的成功导入结果 | 预览就写入；错误导入未选服务；提交中允许改变选择/Back/Escape；导入后 UI 和持久化结果不一致 |
 | `modal-ownership.spec.mjs` / 关闭模型窗口取消尚未完成的读请求 | U03 | `e2e.py`、`e2e_navigation.py`、`e2e_modal_ownership.py` 的窗口读所有权；`e2e_model_manager.py` 的加载和刷新 | Close 未触发浏览器请求取消；离开后继续占有旧窗口；再开后刷新按钮一直禁用 |
 | `modal-ownership.spec.mjs` / 已完成的旧模型读取交付后保留新窗口和搜索草稿 | U03 | `e2e_modal_ownership.py` 的延迟回复隔离；`e2e_navigation.py` 的新窗口保留 | 第一服务的旧结果覆盖第二服务；新窗口搜索草稿被清空；旧回调改变新窗口控件 |
 | `modal-ownership.spec.mjs` / 已提交写操作在关窗后完成；结果不关闭新窗口也不丢失 | U03 | `e2e_modal_completion.py`、`e2e_modal_ownership.py` 的已完成写入、Back/Close/新草稿隔离 | 关窗使已保存结果丢失；旧保存完成后关闭新窗口；覆盖新草稿或禁用新提交；重开看不到保存结果 |
 | `usage.spec.mjs` / 真实请求的账号、服务和会话账单；未知费用、时间范围与刷新 | U04 | `e2e_account_usage.py`、`e2e_service_usage.py`、`e2e_session_bills.py`、`e2e_report_cache.py` 的真实归属、缺失 usage、时间筛选和刷新 | 账号或服务记错；不同会话混账；缺失 usage 的 token 或费用显示成 0；时间范围无效；刷新仍读到旧记录；搜索未筛掉其他会话 |
+| `usage.spec.mjs` / 长账单上滚动鼠标时账号详情一起滚动 | U04 | 真实 Native 详情入口、24 行合成账单和浏览器滚轮 | 鼠标停在模型行上滚动时只有表格移动，详情无法跟随滚动 |
 | `usage.spec.mjs` / 通知未读、历史重读与清空来自真实保存操作 | U04 | `e2e_notifications.py` 的信箱、已读变化、历史和清空持久化 | 保存无通知；打开后未读未消除；重载丢失历史或已读状态；清空后重载又出现历史 |
-| `usage.spec.mjs` / 在编辑中关闭通知信箱保留草稿（`test.fail`） | U04 | `e2e_notifications.py` 的独立信箱导航 | 修复入口并启用后，鼠标无法开信箱、Close/Escape 把编辑弹窗一并关闭或丢失未提交密码都会失败；当前预期失败，不能视为覆盖完成 |
+| `usage.spec.mjs` / 在编辑中关闭通知信箱保留草稿 | U04 | `e2e_notifications.py` 的独立信箱导航 | 弹窗遮罩挡住信箱、关闭信箱或按 Escape 时把编辑弹窗一并关闭或丢失未提交密码 |
 | `recovery.spec.mjs` / 不可达发布源检查失败后提供中英文可读提示 | U05 | `e2e_update_cache.py`、`e2e_updates.py` 的检查失败提示和更新窗口 | 失败后一直停在检查中；只显示错误码；缺少中英文网络原因与操作提示 |
 | `recovery.spec.mjs` / 本地 Release 新版本说明在检查失败后仍可重读，不执行安装 | U05 | `e2e_update_cache.py` 的本地发布源、双语说明与失败后保留 | 新版本或说明不显示；检查 HTTP 503 后抹掉旧说明；中文展示英文说明；检查意外下载包或改变运行版本 |
 | `recovery.spec.mjs` / 恢复 Native 还原 Codex 文件；通用设置退出真实 EMP 进程 | U05 | `e2e_native_history_restore.py` 的页面恢复及退出入口；本例只承接配置恢复和进程生命周期 | 恢复接口成功但 Codex 文件未还原；覆盖原认证；恢复误退出 EMP；设置退出仅显示成功而进程仍活着；退出未恢复配置 |

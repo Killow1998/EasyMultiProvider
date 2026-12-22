@@ -126,6 +126,26 @@ test('U04 真实请求的账号、服务和会话账单；未知费用、时间�
   await expect(dialog(page).getByText('Session bill-new', { exact: true })).toBeVisible();
 });
 
+test('U04 长账单上滚动鼠标时账号详情一起滚动', async ({ page, empFactory }) => {
+  const emp = await empFactory({
+    nativeAuth: { tokens: { account_id: 'usage-owner', access_token: 'synthetic-usage-token' } },
+  });
+  await page.setViewportSize({ width: 960, height: 720 });
+  const groups = Array.from({ length: 24 }, (_, index) => ({
+    model: `usage-model-${index}`, requests: 1, reported_requests: 1,
+    input_reports: 1, input_tokens: 1500000, output_reports: 1, output_tokens: 2000,
+  }));
+  await page.route(url => url.pathname === '/api/usage' && url.searchParams.has('account_id'),
+    route => route.fulfill({ json: { groups } }));
+  await emp.login(page);
+  await page.getByRole('button', { name: /^Native ·/ }).click();
+  const body = dialog(page).locator('#modal_body');
+  await serviceRow(page, groups[0].model).hover();
+  const initial = await body.evaluate(node => node.scrollTop);
+  await page.mouse.wheel(0, 160);
+  await expect.poll(() => body.evaluate(node => node.scrollTop)).toBeGreaterThan(initial);
+});
+
 test('U04 通知未读、历史重读与清空来自真实保存操作', async ({ page, emp, upstream }) => {
   await emp.login(page);
   await addAPIService(page, 'Notification API', upstream.url + '/v1');
@@ -155,7 +175,6 @@ test('U04 通知未读、历史重读与清空来自真实保存操作', async (
 });
 
 test('U04 在编辑中关闭通知信箱保留草稿', async ({ page, emp, upstream }) => {
-  test.fail(true, '已知产品问题：弹窗遮罩挡住通知信箱按钮，见 feature-map.md');
   await emp.login(page);
   await addAPIService(page, 'Draft notification API', upstream.url + '/v1');
   await page.getByRole('button', { name: 'Service migration', exact: true }).click();

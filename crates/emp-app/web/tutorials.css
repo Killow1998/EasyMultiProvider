@@ -24,5 +24,12 @@
 .tutorial-placeholder{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:16px;text-align:center;font-size:13px;color:var(--muted)}
 .tutorial-placeholder p,.tutorial-placeholder button{margin:0}
 @media(max-width:760px){#tutorials{grid-template-columns:160px minmax(0,1fr);gap:12px}#tutorial_list{padding-right:10px}.tutorial-group button{padding:7px 6px}.tutorial-heading{flex-wrap:wrap;gap:6px}}
-@media(max-width:650px){#tutorials{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(70px,180px) minmax(0,1fr);gap:12px}#tutorial_list{border-right:0;border-bottom:1px solid var(--border);padding:0 0 12px}}
+@media(max-width:650px){
+  .modal:has(#tutorials) .modal-body{display:block;overflow:auto}
+  #tutorials{display:flex;flex-direction:column-reverse;height:auto}
+  #tutorial_list{border-right:0;border-top:1px solid var(--border);padding:12px 0 0;overflow:visible}
+  #tutorial_join_steps{overflow:visible}
+  .tutorial-stage{container-type:normal}
+  #tutorial_media{width:100%}
+}
 @media(prefers-reduced-motion:reduce){.tutorial-group :is(button,a){transition:none}}

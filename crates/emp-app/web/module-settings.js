@@ -197,8 +197,18 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
       <p>${esc(moduleText(id, '_details'))}</p>`, '', null, null, {back, reopen:() => openInfo(id, back)});
   }
 
-  async function open() {
-    if (!rows) await refresh();
+  async function openFresh() {
+    openModal(tr('modules.modules'), `<p role="status">${tr('transfers.checking')}</p>`);
+    const owner = $('modal_body').firstElementChild;
+    try { await refresh(); }
+    catch (error) {
+      if (owner.isConnected) owner.textContent = error.message;
+      return;
+    }
+    if (owner.isConnected) open();
+  }
+
+  function open() {
     const aeroNotice = aeroRemovedPairs.length ? `<section id="aero_removed_pairs" role="status">
       <p>${esc(tr('modules.aero_removed_pairs'))}</p>
       <ul>${aeroRemovedPairs.map(name => `<li>${esc(name)}</li>`).join('')}</ul>
@@ -278,7 +288,8 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
     const change = async button => {
       const actions = button.parentElement.querySelectorAll('button:not(:disabled)');
       actions.forEach(control => control.disabled = true);
-      $('modal_status').textContent = button.dataset.moduleAction === 'install' ? '' : tr('modules.working');
+      if (button.dataset.moduleAction === 'install') $('modal_status').textContent = '';
+      else modalProgress(tr('modules.working'));
       try {
         await changeModule({id:button.dataset.moduleId, action:button.dataset.moduleAction}, button.closest('.module-row'));
         await committed(rowFor(button.dataset.moduleId), button.dataset.moduleAction);
@@ -310,5 +321,5 @@ function createModuleSettings({api, openModal, notice, $, esc, tr, icon, getLang
       button.disabled = !configurable(button.dataset.moduleOptions);
     });
   }
-  return {rowFor, active, configurable, openOptions, editModel, renderEntries, migrationAllowed:() => migrationAllowed, refresh, open, updateControls, checkHint};
+  return {rowFor, active, configurable, openOptions, editModel, renderEntries, migrationAllowed:() => migrationAllowed, refresh, openFresh, updateControls, checkHint};
 }

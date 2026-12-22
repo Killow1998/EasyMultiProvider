@@ -89,7 +89,7 @@ function createServiceList({getState, $, esc, tr, presets, icon, activity, accou
     const record = kind === 'account' ? [state.native_account, ...(state.accounts || [])].find(item => item?.id === id)
       : (state.providers || []).find(item => item.id === id);
     if (!record) return;
-    $('modal_title').textContent = record.native ? 'Native' : record.name || id;
+    $('modal_title').textContent = $('modal_title').title = record.native ? 'Native' : record.name || id;
     onMount(id,kind,record);
   }
   function open(id, kind, active, body, label, submit, navigation = {}) {

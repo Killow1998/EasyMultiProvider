@@ -1,7 +1,7 @@
 function createSessionBills({api,tr,esc,number,getLanguage}) {
   let current=null, searchTimer=null;
   const time=value=>new Date(value*1000).toLocaleString(getLanguage()==='en'?'en-US':'zh-CN',{hour12:false});
-  const {count,tokens,usd}=createUsageValues({tr,esc,number});
+  const {count,tokens,usd,renderTable}=createUsageValues({tr,esc,number});
   function notices(row) {
     return [row.unpriced_requests ? tr('reports.bill_unpriced',{count:number(row.unpriced_requests)}) : '',
       row.reported_requests<row.requests ? tr('reports.bill_missing_usage',{count:number(row.requests-row.reported_requests)}) : '']
@@ -15,13 +15,23 @@ function createSessionBills({api,tr,esc,number,getLanguage}) {
       for (const field of fields) group[field]+=row[field] || 0;
     }
     const rows=[...groups].sort((a,b)=>(b[1].input_tokens+b[1].output_tokens)-(a[1].input_tokens+a[1].output_tokens)).map(([model,row])=>
-      `<tr><td><strong>${esc((model || '—'))}</strong></td><td>${count(row,'input_tokens','input_reports')}</td><td>${count(row,'output_tokens','output_reports')}</td><td>${count(row,'cached_input_tokens','cache_reports')}</td><td>${count(row,'cache_write_tokens','cache_write_reports')}</td><td>${usd(row)}</td></tr>`).join('');
+      ({cells:[`<strong>${esc(model || '—')}</strong>`,count(row,'input_tokens','input_reports'),count(row,'output_tokens','output_reports'),
+        count(row,'cached_input_tokens','cache_reports'),count(row,'cache_write_tokens','cache_write_reports'),usd(row)]}));
     const kinds={conversation:'reports.bill_conversation',review:'reports.bill_review',sidechat:'reports.bill_sidechat',subagent:'reports.bill_subagent',compaction:'reports.bill_compaction',shared:'reports.bill_shared',memory_extraction:'reports.memory_extraction',memory_consolidation:'reports.memory_consolidation'};
     const parts=(report.components || []).map(row=>{
       const kind=tr(kinds[row.session_kind] || 'reports.bill_related');
-      return `<tr><td><strong>${esc(row.session_name || kind)}</strong><small title="${esc(row.thread_id)}">${esc((row.thread_id || '').slice(0,12))}</small></td><td>${esc(kind)}</td><td>${tokens(row)}</td><td>${usd(row)}</td></tr>`;
-    }).join('');
-    return `<p class="session-bill-id"><span>${tr('reports.session_id')}</span> <code>${esc(id)}</code></p><h3>${tr('reports.bill_models')}</h3><div class="usage-table"><table data-bill-models><thead><tr>${['reports.model','reports.input_tokens','reports.output_tokens','reports.cache_read','reports.cache_write','reports.api_estimate_usd'].map(key=>`<th>${tr(key)}</th>`).join('')}</tr></thead><tbody>${rows || `<tr><td colspan="6">${tr('reports.no_usage_in_this_period')}</td></tr>`}</tbody></table></div>${parts ? `<h3>${tr('reports.bill_components')}</h3><div class="usage-table"><table data-bill-components><thead><tr>${['reports.bill_part','reports.bill_kind','reports.total_tokens','reports.api_estimate_usd'].map(key=>`<th>${tr(key)}</th>`).join('')}</tr></thead><tbody>${parts}</tbody></table></div>` : ''}${notices(report.totals)}`;
+      return {cells:[
+        `<strong>${esc(row.session_name || kind)}</strong><small title="${esc(row.thread_id)}">${esc((row.thread_id || '').slice(0,12))}</small>`,
+        esc(kind),tokens(row),usd(row)
+      ]};
+    });
+    const models=renderTable(['reports.model','reports.input_tokens','reports.output_tokens','reports.cache_read',
+      'reports.cache_write','reports.api_estimate_usd'].map(key=>tr(key)),rows,{attribute:'data-bill-models'});
+    const components=parts.length ? renderTable(['reports.bill_part','reports.bill_kind','reports.total_tokens','reports.api_estimate_usd']
+      .map(key=>tr(key)),parts,{attribute:'data-bill-components'}) : '';
+    return `<p class="session-bill-id"><span>${tr('reports.session_id')}</span> <code>${esc(id)}</code></p>
+      <h3>${tr('reports.bill_models')}</h3>${models}
+      ${components ? `<h3>${tr('reports.bill_components')}</h3>${components}` : ''}${notices(report.totals)}`;
   }
   function cancelDetails() {
     for (const query of current?.details.values() || []) query.cancel();

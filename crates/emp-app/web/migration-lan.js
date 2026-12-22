@@ -24,21 +24,16 @@ function lanMigrationControls(rows, flags) {
     </section>`;
 }
 function createLanMigration({active,selections,options,openPreview}) {
-  let sendTimer=null, receiveTimer=null, receiving=null;
+  let sendTimer=null, sendRequest=null, receiveTimer=null, receiving=null;
   const pendingStates=['waiting','confirmation','sending'];
   let island=null;
-  function stop(){clearTimeout(sendTimer);clearTimeout(receiveTimer);receiving?.abort();receiving=null;withdraw();}
+  function stopReceiving(){clearTimeout(receiveTimer);receiving?.abort();receiving=null;}
+  function stop(){clearTimeout(sendTimer);sendRequest=null;stopReceiving();withdraw();}
   function withdraw(){if(island)notifications.withdraw(island.id);island=null;}
   const clock=seconds=>Math.floor(seconds/60)+':'+String(Math.max(0,seconds)%60).padStart(2,'0');
-  function copy(){navigator.clipboard.writeText($('lan_share_code').value).then(()=>notice(tr('lan.copied')),error=>notice(error.message,true));}
+  function copy(){return copyText($('lan_share_code').value,tr('lan.copied'));}
   function announce(candidate,result){
-    const kind=['waiting','confirmation','sending'].includes(result.status)?result.status:null;
-    if(!kind){
-      const finished=island&&['sent','failed','expired','cancelled'].includes(result.status);
-      withdraw();
-      if(finished)notice(tr('lan.'+result.status),result.status!=='sent');
-      return;
-    }
+    const kind=result.status;
     const message=kind==='waiting'?tr('lan.code_ready',{time:clock(result.remaining_seconds)}):kind==='confirmation'?tr('lan.receiver_request',{address:result.receiver}):tr('lan.sending');
     if(island?.kind===kind){notifications.update(island.id,message);return;}
     withdraw();
@@ -53,6 +48,10 @@ function createLanMigration({active,selections,options,openPreview}) {
   function update(candidate){
     if(!live(candidate))return;
     const pending=pendingStates.includes(candidate.transferStatus);
+    const message=candidate.sending&&!pending?tr('lan.preparing'):
+      pending&&candidate.transferStatus!=='sending'?tr('lan.'+candidate.transferStatus):'';
+    const feedback=$('lan_send_status');
+    if(feedback.textContent!==message)feedback.textContent=message;
     $('lan_create_block').hidden=pending;
     $('lan_share_block').hidden=!pending;
     $('lan_receiver_confirm').hidden=candidate.transferStatus!=='confirmation';
@@ -60,6 +59,7 @@ function createLanMigration({active,selections,options,openPreview}) {
     const selected=selections(candidate).length;
     $('lan_selected_count').textContent=tr('transfers.services_selected',{count:selected});
     document.querySelector('[data-lan-create]').disabled=Boolean(candidate.sending||pending||!selected);
+    document.querySelector('[data-lan-cancel]').disabled=Boolean(sendRequest&&sendRequest.operation!=='status');
     for(const node of document.querySelectorAll('#lan_selection input'))node.disabled=Boolean(candidate.sending||pending)||(node.dataset.migrationSelect!==undefined&&candidate.rows[Number(node.dataset.migrationSelect)].exportable===false);
     document.querySelector('[data-lan-receive]').disabled=Boolean(receiving)||$('lan_code').value.trim().length!==49;
     document.querySelector('[data-lan-stop]').hidden=!receiving;
@@ -67,47 +67,78 @@ function createLanMigration({active,selections,options,openPreview}) {
   }
   function mount(candidate){
     stop();
+    $('lan_receive_status').textContent='';
     document.querySelector('[data-lan-create]').onclick=()=>send(candidate);
     document.querySelector('[data-lan-receive]').onclick=()=>receive(candidate);
     document.querySelector('[data-lan-stop]').onclick=()=>{
-      clearTimeout(receiveTimer);receiving?.abort();receiving=null;
-      $('lan_receive_status').textContent=tr('lan.receive_stopped');update(candidate);
+      if(!receiving)return;
+      stopReceiving();
+      $('lan_receive_status').textContent='';
+      update(candidate);
+      notice(tr('lan.receive_stopped'));
     };
     const tabs=[['send',$('lan_tab_send'),$('lan_send_panel')],['receive',$('lan_tab_receive'),$('lan_receive_panel')]];
     const select=name=>{candidate.lanTab=name;for(const [id,tab,panel] of tabs){const on=id===name;tab.setAttribute('aria-selected',String(on));tab.tabIndex=on?0:-1;panel.hidden=!on;}};
     for(const [id,tab] of tabs){tab.onclick=()=>select(id);tab.onkeydown=event=>{if(event.key==='ArrowRight'||event.key==='ArrowLeft'){event.preventDefault();const next=id==='send'?'receive':'send';select(next);$('lan_tab_'+next).focus();}};}
     select(candidate.lanTab||'send');
-    $('lan_code').onpaste=()=>setTimeout(()=>{update(candidate);if($('lan_code').value.trim().length===49)document.querySelector('[data-lan-receive]').focus();});
+    $('lan_code').onpaste=()=>setTimeout(()=>{
+      if(!live(candidate))return;
+      update(candidate);
+      if($('lan_code').value.trim().length===49)document.querySelector('[data-lan-receive]').focus();
+    });
     document.querySelector('[data-lan-cancel]').onclick=()=>status(candidate,'cancel');
     update(candidate);void status(candidate);
   }
   async function status(candidate,operation='status',body={}) {
+    if(!live(candidate))return;
+    if(sendRequest&&(operation==='status'||sendRequest.operation!=='status'))return;
+    const request={operation};
+    sendRequest=request;
     clearTimeout(sendTimer);
+    update(candidate);
     try {
       const result=await post(operation,body);
-      if(!live(candidate))return;
-      const pending=pendingStates.includes(result.status);
-      const currentTransfer=pending||operation!=='status'||result.code===$('lan_share_code').value;
-      candidate.transferStatus=result.status;
-      $('lan_send_status').textContent=result.status==='idle'||!currentTransfer?(candidate.sending?tr('lan.preparing'):''):tr('lan.'+result.status);
-      if(pending){
-        $('lan_share_code').value=result.code;
-        $('lan_remaining').textContent=tr('lan.remaining_clock',{time:clock(result.remaining_seconds)});
+      if(sendRequest!==request||!live(candidate)){
+        if(operation==='cancel'&&result.status==='cancelled')notice(tr('lan.cancelled'));
+        return;
       }
-      if(currentTransfer)announce(candidate,result);
-      update(candidate);
-      if(pending)sendTimer=setTimeout(()=>status(candidate),1000);
-    } catch(error){if(live(candidate))$('lan_send_status').textContent=errorText(error);}
+      const pending=pendingStates.includes(result.status);
+      const code=$('lan_share_code');
+      candidate.transferStatus=result.status;
+      if(pending){
+        code.value=result.code;
+        $('lan_remaining').textContent=tr('lan.remaining_clock',{time:clock(result.remaining_seconds)});
+        announce(candidate,result);
+        sendTimer=setTimeout(()=>status(candidate),1000);
+      }else{
+        const currentTransfer=operation!=='status'||(code.value&&result.code===code.value);
+        code.value='';
+        withdraw();
+        if(currentTransfer&&['sent','failed','expired','cancelled'].includes(result.status)){
+          notice(tr('lan.'+result.status),result.status==='failed'||result.status==='expired');
+        }
+      }
+    }catch(error){
+      if(sendRequest===request&&live(candidate)){
+        notice(errorText(error),true);
+        if(operation!=='status'&&pendingStates.includes(candidate.transferStatus))sendTimer=setTimeout(()=>status(candidate),1000);
+      }
+    }finally{
+      if(sendRequest===request){
+        sendRequest=null;
+        update(candidate);
+      }
+    }
   }
   async function send(candidate){
     if(candidate.sending||pendingStates.includes(candidate.transferStatus)||!selections(candidate).length)return;
+    const {signal}=candidate.controller;
     candidate.sending=true;update(candidate);
-    $('lan_send_status').textContent=tr('lan.preparing');
     try{
-      const authorization=await api('/api/migration/export/confirm',{method:'POST',body:'{}'});
-      if(!live(candidate))return;
+      const authorization=await api('/api/migration/export/confirm',{method:'POST',body:'{}',signal});
+      if(!live(candidate)||signal.aborted)return;
       await status(candidate,'start',{confirmation:authorization.confirmation,selections:selections(candidate),...options(candidate)});
-    }catch(error){if(live(candidate))$('lan_send_status').textContent=errorText(error);}
+    }catch(error){if(live(candidate)&&!signal.aborted)notice(errorText(error),true);}
     finally{candidate.sending=false;update(candidate);}
   }
   async function receive(candidate){
@@ -127,10 +158,23 @@ function createLanMigration({active,selections,options,openPreview}) {
       try{
         const result=await post('receive',{code,receiver:candidate.receiver},controller.signal);
         if(!live(candidate)||controller.signal.aborted)return;
-        if(result.token){receiving=null;candidate.received=result;openPreview(candidate,result);return;}
+        if(result.token){
+          receiving=null;
+          candidate.received=result;
+          openPreview(candidate,result);
+          notice(tr('lan.received'));
+          return;
+        }
         if(Date.now()>deadline)throw new Error('lan_expired');
         $('lan_receive_status').textContent=tr('lan.wait_source');receiveTimer=setTimeout(poll,1000);
-      }catch(error){if(live(candidate)&&!controller.signal.aborted){receiving=null;$('lan_receive_status').textContent=errorText(error);update(candidate);}}
+      }catch(error){
+        if(live(candidate)&&!controller.signal.aborted){
+          receiving=null;
+          $('lan_receive_status').textContent='';
+          update(candidate);
+          notice(errorText(error),true);
+        }
+      }
     }
     await poll();
   }

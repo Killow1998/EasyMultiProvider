@@ -30,7 +30,7 @@
     </div>
     <div class="header-group">
       <button type="button" class="secondary" data-icon="settings" onclick="openSettings()" data-i18n="settings_menu"></button>
-      <button id="modules_open" type="button" class="secondary" data-icon="modules" onclick="moduleSettings.refresh().then(moduleSettings.open).catch(error => notice(error.message, true))" data-i18n="modules.modules"></button>
+      <button id="modules_open" type="button" class="secondary" data-icon="modules" onclick="moduleSettings.openFresh()" data-i18n="modules.modules"></button>
     </div>
     <div class="header-group">
       <a class="repo-link" href="https://github.com/Killow1998/EasyMultiProvider" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -42,6 +42,7 @@
     </div>
     <button id="tutorials_open" type="button" class="secondary" data-icon="book" onclick="tutorialGuide.open()" data-i18n="tutorials.title"></button>
   </div>
+  <button id="notification_mailbox" type="button" popovertarget="notification_inbox" aria-haspopup="dialog" aria-expanded="false" data-i18n-aria-label="notifications.inbox"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg><span id="notification_unread" hidden aria-hidden="true"></span></button>
 </header>
 
 <div id="native_history_notice" class="integration-history-notice" role="status" hidden>
@@ -93,7 +94,6 @@
 </main>
 
 <div id="notification" popover="manual" hidden><span id="notification_symbol" aria-hidden="true"></span><span id="status" role="status" aria-live="polite" aria-atomic="true"></span><span id="notification_actions"></span><ol id="notification_stack" hidden></ol><button id="notification_close" type="button" class="notification-close" data-i18n-aria-label="core.close_notification">&times;</button><div class="notification-track" aria-hidden="true"><span id="notification_progress"></span></div></div>
-<button id="notification_mailbox" type="button" popovertarget="notification_inbox" aria-haspopup="dialog" aria-expanded="false" data-i18n-aria-label="notifications.inbox"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg><span id="notification_unread" hidden aria-hidden="true"></span></button>
 <div id="notification_inbox" popover="auto" role="dialog" aria-labelledby="notification_inbox_title">
   <div class="notification-inbox-header"><h2 id="notification_inbox_title" data-i18n="notifications.title"></h2><span id="notification_count"></span><button id="notification_clear" type="button" class="secondary" data-icon="trash" data-i18n-aria-label="notifications.clear"></button><button type="button" class="modal-close" popovertarget="notification_inbox" popovertargetaction="hide" data-i18n-aria-label="notifications.close">&times;</button></div>
   <p id="notification_empty" data-i18n="notifications.empty"></p><ol id="notification_history"></ol>
@@ -102,7 +102,7 @@
 <div id="modal_backdrop" class="modal-backdrop hidden">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal_title">
     <div class="modal-header"><h2 id="modal_title"></h2><div class="modal-navigation"><button id="modal_back" type="button" class="secondary modal-back" data-icon="restore" hidden></button><span id="modal_help" hidden></span><button id="modal_close" type="button" class="modal-close" data-i18n-aria-label="core.close" onclick="closeModal()">&times;</button></div></div>
-    <div id="modal_body" class="modal-body"></div>
+    <div class="modal-scroll"><div id="modal_body" class="modal-body"></div></div>
     <div id="modal_status" class="modal-status" role="alert" aria-live="polite"></div>
     <div class="modal-actions"><button id="modal_submit" data-icon="check"></button></div>
   </div>
@@ -224,7 +224,7 @@ const contextHelp = createContextHelp({getState:() => state, tr});
 const catalogDisplay=createCatalogDisplay({getState:()=>state,$,tr,t,esc,api,notice,draftFor,refreshConfiguration,syncSavedCatalog,openModal,closeModal,activityIndicatorHtml,updateActivityDots,
   editModuleModel:(id, family) => moduleSettings.editModel(id, family)});
 const {render:renderCatalogDisplay,openEditor:openCatalogDisplayEditor,toggleContext:toggleCatalogContext,toggleSearch:toggleCatalogSearch,searchKeydown:catalogSearchKeydown,presentationName,modelName:modelDisplayName,serviceName:serviceDisplayName}=catalogDisplay;
-const routingSettings = createRoutingSettings({api, getState:() => state, draftFor, openModal, closeModal, $, esc, tr});
+const routingSettings = createRoutingSettings({api, getState:() => state, draftFor, openModal, closeModal, $, esc, tr, copyText});
 const ultraSettings = createUltraSettings({draftFor, openModal, closeModal, $, esc, tr, help:shadowHelp});
 const nativeLogin = createNativeLogin({getState:selectableServiceState,onImported:refreshImportedAccounts});
 const tutorialGuide = createTutorials({openModal,$,tr,esc,api,getLanguage:() => language});
@@ -249,16 +249,20 @@ const diagnostics = createDiagnostics({callReports, api, getLanguage:() => langu
 const {open:openDiagnostics, stop:stopDiagnostics, load:loadDiagnostics, loadSupport:loadSupportReport, downloadSupport:downloadSupportReport} = diagnostics;
 let language = 'zh-CN';
 const notifications = createNotifications({$,tr,getLanguage:()=>language});
-// Dialog feedback surfaces in the notification island at the top, like every other notice. #modal_status keeps
-// the text (and the dialog's own live region) so callers and assistive technology still read it in place.
+function modalProgress(message) {
+  const progress = document.createElement('span');
+  progress.dataset.progress = '';
+  progress.textContent = message;
+  $('modal_status').replaceChildren(progress);
+}
 (() => {
   const status = $('modal_status');
   let shown = null;
   new MutationObserver(() => {
     const text = status.textContent.trim();
     if (!text) { notifications.withdraw(shown); shown = null; return; }
-    const tone = status.dataset.tone || (/(…|\.\.\.)$/.test(text) ? 'info' : 'error');
-    shown = notifications.show(text, tone === 'error', {quiet:true});
+    const progress = status.querySelector('[data-progress]') !== null;
+    shown = notifications.show(text, !progress, {quiet:true, progress});
   }).observe(status, {childList:true, characterData:true, subtree:true});
 })();
 function storedPreference(key, fallback) { try { return localStorage.getItem(key) || fallback; } catch (_) { return fallback; } }
@@ -390,6 +394,21 @@ if (typeof window?.addEventListener === 'function') {
 function bytesToBase64(bytes) { let binary = ''; const chunk = 0x8000; for (let index = 0; index < bytes.length; index += chunk) binary += String.fromCharCode(...bytes.subarray(index, index + chunk)); return btoa(binary); }
 function dismissNotice() { notifications.dismiss(); }
 function notice(message, error = false) { notifications.show(message, error); }
+async function copyText(text, success, manual) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (error) {
+    if (!manual) return notice(error.message, true);
+    if (!manual.isConnected) return;
+    manual.value = text;
+    manual.hidden = false;
+    manual.select();
+    notice(tr('core.copy_manually'), true);
+    return;
+  }
+  if (manual) manual.hidden = true;
+  notice(success);
+}
 function protocolLabel(value) { return ({auto:tr("core.auto_detect"),responses:'Responses',chat_completions:'Chat Completions',anthropic_messages:'Anthropic Messages'}[value] || value); }
 function authLabel(value) { return ({api_key:'Bearer API Key',anthropic_api_key:'Anthropic API Key',forward:'Forward Codex auth'}[value] || value); }
 function formatDate(value) {
@@ -578,6 +597,8 @@ function conflictView(configuration) {
   return [tr("core.needs_attention"), tr("core.another_program_changed_codex_config_toml_resolve_the_configuration")];
 }
 function renderIntegration(info) {
+  const catalogFailed = info.native_catalog_save_failed === true;
+  const newCatalogFailure = catalogFailed && !integrationInfo?.native_catalog_save_failed;
   integrationInfo = info;
   const configuration = info.configuration || {};
   const views = {
@@ -605,8 +626,9 @@ function renderIntegration(info) {
   $('integration').dataset.state = configuration.state || 'unknown';
   $('integration').dataset.runtime = (info.runtime || {}).state || 'not_checked';
   renderLogoState(configuration.state === 'emp_applied');
-  $('integration_badge').textContent = view[0];
-  $('integration_badge').title = view[1];
+  $('integration_badge').textContent = catalogFailed ? tr('core.native_catalog_unsaved') : view[0];
+  $('integration_badge').title = catalogFailed ? tr('core.native_catalog_save_failed') : view[1];
+  if (newCatalogFailure) notice(tr('core.native_catalog_save_failed'), true);
   renderIntegrationToggle();
 }
 // EMP checks Codex whenever Codex reaches it and says so on the event stream.
@@ -615,7 +637,7 @@ async function integrationUpdated() {
   try {
     const info = await api('/api/integration');
     renderIntegration(info);
-    if (before && before !== 'catalog_loaded' && info.runtime?.state === 'catalog_loaded' && info.runtime?.target === 'emp' && info.runtime?.catalog_verified === true) {
+    if (!info.native_catalog_save_failed && before && before !== 'catalog_loaded' && info.runtime?.state === 'catalog_loaded' && info.runtime?.target === 'emp' && info.runtime?.catalog_verified === true) {
       toast(tr("core.codex_loaded_emp_models"), tr("core.choose_a_model_in_codex_to_get_started"));
     }
   } catch (_) {}
@@ -693,8 +715,7 @@ async function submitIntegrationAction(action) {
   const progress = action === 'reload'
     ? tr("core.checking_the_codex_model_catalog")
     : action === 'restore' ? tr("core.restoring_native_history") : tr("core.applying_settings");
-  $('modal_status').textContent = progress;
-  notice(progress);
+  modalProgress(progress);
   try {
     let refreshed;
     if (action === 'enable') {
@@ -713,7 +734,7 @@ async function submitIntegrationAction(action) {
     }
     if (action !== 'restore') {
       refreshed = await loadIntegration();
-      if (!refreshed) throw new Error(tr("core.failed_to_refresh_integration_status"));
+      if (!refreshed) return;
     }
     const message = integrationOutcomeMessage(refreshed, action);
     if (owner?.isConnected) closeModal();
@@ -721,9 +742,8 @@ async function submitIntegrationAction(action) {
   } catch (error) {
     if (error.payload && error.payload.configuration && error.payload.runtime) renderIntegration(error.payload);
     if (error.payload && error.payload.error && error.payload.error.code === 'empty_emp_catalog') error.message = tr("core.keep_at_least_one_model_visible_including_a_native");
-    if (owner?.isConnected) $('modal_status').textContent = error.message;
+    if (owner?.isConnected) throw error;
     notice(error.message, true);
-    throw error;
   } finally {
     integrationBusy = false;
     renderIntegrationToggle();
@@ -1227,10 +1247,10 @@ const {open:openManualModelModal} = modelEditor;
 const providerModelSettings = createProviderModelManager({getState:()=>state,draftFor,$,tr,esc,api,openModal,notice,modelSort,compactContext,capabilitySummary,uiIcon,testModel,
   createEditor:options=>createModelEditor({...modelEditorOptions,...options}),isPreview:()=>Boolean(window.EMP_PREVIEW),
   onRefresh:signal=>refreshConfiguration({signal})});
-async function testModel(id) { try { notice(tr("core.testing", {id:modelDisplayName(id)})); const result = await api('/v1/responses', {method:'POST', headers:{'X-EMP-Probe':'model_test'}, body:JSON.stringify({model:id, input:'Reply with exactly EASY_MULTI_PROVIDER_TEST', max_output_tokens:512})}); notice(tr("core.test_succeeded") + (result.output_text || tr("core.model_response_received"))); } catch (error) { notice(tr("core.test_failed") + error.message, true); } }
+async function testModel(id) { try { notifications.show(tr("core.testing", {id:modelDisplayName(id)}), false, {progress:true}); const result = await api('/v1/responses', {method:'POST', headers:{'X-EMP-Probe':'model_test'}, body:JSON.stringify({model:id, input:'Reply with exactly EASY_MULTI_PROVIDER_TEST', max_output_tokens:512})}); notice(tr("core.test_succeeded") + (result.output_text || tr("core.model_response_received"))); } catch (error) { notice(tr("core.test_failed") + error.message, true); } }
 async function testModelVision(id) {
   try {
-    notice(tr("core.sending_the_emp_icon_to", {id:modelDisplayName(id)}));
+    notifications.show(tr("core.sending_the_emp_icon_to", {id:modelDisplayName(id)}), false, {progress:true});
     const image = await api('/api/models/vision-test-image');
     if (!String(image.data_url || '').startsWith('data:image/png;base64,')) throw new Error(tr("core.test_image_is_unavailable"));
     const result = await api('/v1/responses', {method:'POST', headers:{'X-EMP-Probe':'vision_test'}, body:JSON.stringify({model:id, input:[{role:'user', content:[{type:'input_text',text:'What are the colors of the three small circles above the face, from left to right? Reply with only the three English color names separated by commas.'},{type:'input_image',image_url:image.data_url}]}], max_output_tokens:512})});
@@ -1247,7 +1267,7 @@ async function testModelVision(id) {
 // Sends one second of stereo speech: "Front left" on the left channel, then "Front right" on the right.
 async function testModelAudio(id) {
   try {
-    notice(tr("core.sending_the_channel_test_audio_to", {id:modelDisplayName(id)}));
+    notifications.show(tr("core.sending_the_channel_test_audio_to", {id:modelDisplayName(id)}), false, {progress:true});
     const sound = await api('/api/models/audio-test-sound');
     if (sound.format !== 'wav' || !sound.data) throw new Error(tr("core.test_audio_is_unavailable"));
     const result = await api('/v1/responses', {method:'POST', headers:{'X-EMP-Probe':'audio_test'}, body:JSON.stringify({model:id, input:[{role:'user', content:[{type:'input_text',text:'Transcribe the speech in this audio and say which stereo channel each phrase plays on.'},{type:'input_audio',input_audio:{data:sound.data, format:'wav'}}]}], max_output_tokens:512})});
@@ -1338,7 +1358,10 @@ async function openModulePanel(row, use, back, {draft, serviceId, ...data} = {})
   try {
     await owner.open(row, {...panelProps(row), ...data, draft, serviceId}, {
       api, back, error, current:currentPanelRow,
-      status:text => { $('modal_status').textContent = text; },
+      status:text => {
+        if (text === tr('core.working')) modalProgress(text);
+        else $('modal_status').textContent = text;
+      },
       submit:() => $('modal_submit').click(),
       done(message) { if (message) notice(message); (back || closeModal)(); },
       selectSettings(id) {
@@ -1349,7 +1372,7 @@ async function openModulePanel(row, use, back, {draft, serviceId, ...data} = {})
         owner.toggleAttribute('data-wide', Boolean(view.wide));
         $('modal_help').hidden = !view.help;
         $('modal_help').innerHTML = view.help ? shadowHelp(view.help) : '';
-        $('modal_title').textContent = view.title || title;
+        $('modal_title').textContent = $('modal_title').title = view.title || title;
         setModalSubmit(view.submitLabel, view.submitLabel ? () => emit('emp-panel-submit') : null, view.tone, view.disabled);
         const leave = () => { if (emit('emp-panel-back')) (back || closeModal)(); };
         const hasBack = Boolean(view.back || back);
@@ -1377,6 +1400,7 @@ async function openModulePanel(row, use, back, {draft, serviceId, ...data} = {})
       showNotice:(...args) => notifications.show(...args),
       withdrawNotice:id => notifications.withdraw(id)
     });
+    owner.shadowRoot.addEventListener('focusin', revealTabControl);
   } catch (cause) { error(cause); }
 }
 
@@ -1394,7 +1418,10 @@ function restoreServiceModal(context, navigation) {
 }
 let modalOpener = null;
 function openModal(title, body, submitLabel, submit, serviceContext = null, navigation = {}, panel = null) {
-  if ($('modal_backdrop').classList.contains('hidden')) modalOpener = document.activeElement;
+  if ($('modal_backdrop').classList.contains('hidden')) {
+    modalOpener = document.activeElement;
+    $('modal_title').parentElement.append($('notification_mailbox'));
+  }
   const back = navigation.back;
   if (modulePanel?.owner !== panel) disposeModulePanel();
   stopModalFeatures();
@@ -1409,17 +1436,19 @@ function openModal(title, body, submitLabel, submit, serviceContext = null, navi
   const help = $('modal_help');
   help.hidden = !navigation.help;
   help.innerHTML = navigation.help ? shadowHelp(navigation.help) : '';
-  $('modal_title').textContent = title;
+  $('modal_title').textContent = $('modal_title').title = title;
   const modalBody = $('modal_body');
   if (panel) {
     panel.innerHTML = body;
     if (panel.parentNode !== modalBody) modalBody.replaceChildren(panel);
   } else modalBody.innerHTML = body;
   services.mount(serviceContext);
-  $('modal_body').scrollTop = 0;
+  modalBody.scrollTop = 0;
+  modalBody.parentElement.scrollTop = 0;
   $('modal_status').textContent = '';
   setModalSubmit(submitLabel, submit, navigation.tone);
   $('modal_backdrop').classList.remove('hidden');
+  notifications.placePending();
   (back ? backButton : closeButton).focus({preventScroll:true});
 }
 function setModalSubmit(submitLabel, submit, tone, disabled = false) {
@@ -1446,9 +1475,26 @@ function setModalSubmit(submitLabel, submit, tone, disabled = false) {
     }
   } : null;
 }
-function closeModal() { disposeModulePanel(); migration.stop(); servicePresentation.hide(); stopModalFeatures(); modalNavigation = {}; $('modal_back').onclick = null; $('modal_back').hidden = true; $('modal_backdrop').classList.add('hidden'); services.mount(null); $('modal_body').innerHTML = ''; $('modal_status').textContent = ''; $('modal_submit').onclick = null; if(modalOpener?.isConnected)modalOpener.focus({preventScroll:true}); modalOpener=null; }
+function closeModal() {
+  disposeModulePanel();
+  migration.stop();
+  servicePresentation.hide();
+  stopModalFeatures();
+  modalNavigation = {};
+  $('modal_back').onclick = null;
+  $('modal_back').hidden = true;
+  $('modal_backdrop').classList.add('hidden');
+  notifications.placePending();
+  document.querySelector('.page-header').append($('notification_mailbox'));
+  services.mount(null);
+  $('modal_body').replaceChildren();
+  $('modal_status').textContent = '';
+  $('modal_submit').onclick = null;
+  if (modalOpener?.isConnected) modalOpener.focus({preventScroll:true});
+  modalOpener = null;
+}
 
-const updates=createUpdates({api,$,tr,t,esc,openModal,notice,getLanguage:()=>language,releaseHistoryText,showNotes:renderReleaseNotes,visible:()=>document.visibilityState!=='hidden',openLink:url=>window.open(url,'_blank','noopener'),copyText:text=>navigator.clipboard.writeText(text),isPreview:()=>Boolean(window.EMP_PREVIEW),reload:()=>window.location.reload()});
+const updates=createUpdates({api,$,tr,t,esc,openModal,getLanguage:()=>language,releaseHistoryText,showNotes:renderReleaseNotes,visible:()=>document.visibilityState!=='hidden',openLink:url=>window.open(url,'_blank','noopener'),copyText,isPreview:()=>Boolean(window.EMP_PREVIEW),reload:()=>window.location.reload()});
 const {open:openUpdate,stop:stopUpdatePoll,request:requestUpdate,render:renderUpdate,hint:renderUpdateHint,checkHint:checkUpdateHint,openRelease:openLatestRelease,copyCommands:copyLinuxMigrationCommands}=updates;
 function finishQuit() {
   if (management.isStopped()) return;
@@ -1538,6 +1584,12 @@ function focusableModalControls(root) {
     return [...(visible ? [node] : []), ...(node.shadowRoot ? focusableModalControls(node.shadowRoot) : [])];
   });
 }
+function revealTabControl({target}) {
+  const tabs = target.closest('[role="tabpanel"]')?.parentNode.querySelector('.tabs');
+  if (!tabs || !target.matches(':focus-visible')) return;
+  const overlap = tabs.getBoundingClientRect().bottom - target.getBoundingClientRect().top;
+  if (overlap > 0) $('modal_body').scrollTop -= overlap + 4;
+}
 function handleModalKeydown(event) {
   if (event.defaultPrevented || notifications.isOpen()) return;
   if (event.key === 'Tab' && !$('modal_backdrop').classList.contains('hidden')) {
@@ -1557,6 +1609,7 @@ function handleModalKeydown(event) {
 document.addEventListener('click', handleDynamicUiClick);
 document.addEventListener('change', handleDynamicUiChange);
 document.addEventListener('keydown', handleModalKeydown);
+$('modal_body').addEventListener('focusin', revealTabControl);
 
 document.addEventListener('visibilitychange', () => { if (!management.isStopped() && document.visibilityState === 'visible') { managementEvents.start(); requestQuotaSync(); void checkUpdateHint(); void moduleSettings.refresh().then(moduleSettings.checkHint).catch(() => {}); } });
 if (window.addEventListener) {

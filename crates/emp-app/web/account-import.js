@@ -1,4 +1,6 @@
 function createCodexAccountImport({$, tr, api, openModal, closeModal, notice, onSaved, modalReturn}) {
+  let fileRead = 0;
+
   function parse(text) {
     let auth;
     try { auth = JSON.parse(text); } catch (_) { throw new Error(tr("services.auth_json_contains_invalid_json")); }
@@ -21,24 +23,28 @@ function createCodexAccountImport({$, tr, api, openModal, closeModal, notice, on
       if (done && node.isConnected) done(account.id);
     }, null, {back});
     const node = $('codex_import_form');
-    $('modal_account_auth').focus();
+    const authInput = $('modal_account_auth');
+    authInput.addEventListener('input', () => { fileRead++; });
+    authInput.focus();
   }
   function chooseFile() {
     const input = $('a_auth_json'); input.value = ''; input.click();
   }
   async function fileChosen(input) {
     const file = input.files[0];
-    if (!file) return;
     const owner = $('codex_import_form');
+    if (!file || !owner) return;
+    input.value = '';
+    const request = ++fileRead;
+    const focused = document.activeElement;
     try {
-      const auth = parse(await file.text());
-      if (owner && $('codex_import_form') === owner) {
-        $('modal_account_auth').value=JSON.stringify(auth,null,2);
-        $('account_import_filename').textContent=file.name;$('account_import_filename').hidden=false;
-        $('modal_account_name').focus();
-      }
-    } catch (error) { if ($('codex_import_form') === owner) notice(error.message, true); }
-    finally { input.value = ''; }
+      const text = await file.text();
+      if (!owner.isConnected || request !== fileRead) return;
+      const auth = parse(text);
+      $('modal_account_auth').value=JSON.stringify(auth,null,2);
+      $('account_import_filename').textContent=file.name;$('account_import_filename').hidden=false;
+      if (document.activeElement === focused) $('modal_account_name').focus();
+    } catch (error) { if (owner.isConnected && request === fileRead) notice(error.message, true); }
   }
   return {open:form, chooseFile, fileChosen};
 }

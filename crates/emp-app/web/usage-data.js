@@ -1,14 +1,28 @@
 function createUsageValues({tr,esc,number}) {
+  const format=(value,html,partial)=>value[html?'html':'text']+(partial?'\u00a0*':'');
   const count=(row,field,coverage,html=true)=>{
     if (!row[coverage]) return '—';
     const partial=row[coverage]<row.requests;
     const help=!partial ? '' : coverage.startsWith('cache') ? tr('reports.bill_partial_cache') : tr('reports.bill_missing_usage',{count:number(row.requests-row[coverage])});
-    const value=compactUsage(row[field],false,help);
-    return (html ? value.html : value.text)+(partial?' *':'');
+    return format(compactUsage(row[field],false,help),html,partial);
   };
-  const tokens=(row,html=true)=>row.input_reports || row.output_reports ? compactUsage(row.input_tokens+row.output_tokens)[html?'html':'text']+(row.reported_requests<row.requests?' *':'') : '—';
-  const usd=(row,html=true)=>row.priced_requests && row.requests>(row.unpriced_requests || 0) ? compactUsage(row.cost_nanos/1e9,true)[html?'html':'text']+(row.unpriced_requests?' *':'') : '—';
-  return {count,tokens,usd};
+  const tokens=(row,html=true)=>row.input_reports || row.output_reports
+    ? format(compactUsage(row.input_tokens+row.output_tokens),html,row.reported_requests<row.requests) : '—';
+  const usd=(row,html=true)=>row.priced_requests && row.requests>(row.unpriced_requests || 0)
+    ? format(compactUsage(row.cost_nanos/1e9,true),html,row.unpriced_requests) : '—';
+  function renderTable(columns, rows, {attribute='', empty=tr('reports.no_usage_in_this_period')}={}) {
+    const labels=columns.map(label=>esc(label));
+    const headings=labels.map(label=>`<th scope="col">${label}</th>`).join('');
+    const body=rows.map(({category,cells})=>{
+      const heading=category ? `<tr class="presentation-usage-category"><th colspan="${columns.length}">${esc(category)}</th></tr>` : '';
+      const [name,...values]=cells;
+      const details=values.map((value,i)=>`<td data-label="${labels[i+1]}">${value}</td>`).join('');
+      return `${heading}<tr><td>${name}</td>${details}</tr>`;
+    }).join('');
+    return `<div class="usage-table usage-breakdown"><table ${attribute}><thead><tr>${headings}</tr></thead>
+      <tbody>${body || `<tr><td colspan="${columns.length}">${esc(empty)}</td></tr>`}</tbody></table></div>`;
+  }
+  return {count,tokens,usd,renderTable};
 }
 
 function createUsageData({tr,esc,number,serviceName}) {
@@ -52,12 +66,21 @@ function createUsageData({tr,esc,number,serviceName}) {
       for (const field of fields) groups.get(id)[field]+=row[field] || 0;
     }
     const rows=[...groups.values()].sort((a,b) => a.category.localeCompare(b.category)||service(a).localeCompare(service(b))||a.model.localeCompare(b.model));
-    let previous='';
-    const html=rows.map(row => {
-      const heading=row.category !== previous ? `<tr class="presentation-usage-category"><th colspan="6">${esc(category(row.category))}</th></tr>` : ''; previous=row.category;
-      return `${heading}<tr><td><strong>${esc(mode === 'models' ? (row.model || '—') : service(row))}</strong>${mode === 'models' ? `<small>${esc(service(row))}</small>` : row.owner_email ? `<small>${esc(row.owner_email)}</small>` : ''}</td><td>${number(row.requests)}</td><td>${count(row,'input_tokens','input_reports')}</td><td>${count(row,'output_tokens','output_reports')}</td><td>${count(row,'cached_input_tokens','cache_reports')}</td><td>${usd(row)}</td></tr>`;
-    }).join('');
-    return `<div class="usage-table"><table><thead><tr>${[mode === 'models' ? tr("reports.model_service") : tr("reports.service"),tr("reports.records_2"),tr("services.input"),tr("services.output"),tr("reports.cache_read"),'API · USD'].map(title=>`<th>${esc(title)}</th>`).join('')}</tr></thead><tbody>${html || `<tr><td colspan="6">${tr("reports.no_usage_in_this_period")}</td></tr>`}</tbody></table></div>`;
+    const byModel=mode==='models';
+    const columns=[tr(byModel ? 'reports.model_service' : 'reports.service'),tr('reports.records_2'),
+      tr('services.input'),tr('services.output'),tr('reports.cache_read'),'API · USD'];
+    return values.renderTable(columns,rows.map((row,index)=>{
+      const title=byModel ? row.model || '—' : service(row);
+      const subtitle=byModel ? service(row) : row.owner_email;
+      return {
+        category:row.category!==rows[index-1]?.category ? category(row.category) : '',
+        cells:[
+          `<strong>${esc(title)}</strong>${subtitle ? `<small>${esc(subtitle)}</small>` : ''}`,
+          number(row.requests),count(row,'input_tokens','input_reports'),count(row,'output_tokens','output_reports'),
+          count(row,'cached_input_tokens','cache_reports'),usd(row)
+        ]
+      };
+    }));
   }
   return {chart,table,...values};
 }

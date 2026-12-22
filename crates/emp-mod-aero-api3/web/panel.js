@@ -32,10 +32,14 @@ const styles = `
   .aero-role legend { padding:0 7px; font-weight:600; }
   .aero-editor .field { display:grid; gap:8px; }
   .aero-editor select, .aero-editor input { width:100%; min-width:0; }
-  .aero-actions, .aero-pair-summary { display:flex; flex-wrap:wrap; gap:6px; }
-  .aero-pair-summary { margin-bottom:0; }
-  .aero-model-preview, .aero-pair-info strong { overflow-wrap:anywhere; }
+  .aero-actions { display:flex; flex:none; gap:6px; }
+  .aero-pair-summary { margin-bottom:0; white-space:normal; }
+  .aero-model-preview, .aero-pair-info, .aero-pair-name { overflow-wrap:anywhere; }
   @media (max-width:620px) { .aero-roles { grid-template-columns:1fr; } }
+  @media (max-width:500px) {
+    .aero-pair-row { flex-direction:column; align-items:stretch; gap:8px; }
+    .aero-actions { justify-content:flex-end; }
+  }
 `;
 
 export function mount(root, context) {
@@ -118,11 +122,11 @@ export function mount(root, context) {
       preview();
       emit('emp-panel-view', {title:tr(editor.existing ? 'aero.edit' : 'aero.add'), submitLabel:tr('save_display'), back:true});
     } else if (removing) {
-      body.innerHTML = `<p>${escapeHtml(removing.name)}</p>`;
+      body.innerHTML = `<p class="aero-pair-name">${escapeHtml(removing.name)}</p>`;
       emit('emp-panel-view', {title:tr('services.remove'), submitLabel:tr('services.remove'), back:true});
     } else {
       body.innerHTML = `<div class="section-tools aero-panel-tools"><button type="button" data-aero-add ${models.length ? '' : 'disabled'}>${tr('aero.add')}</button></div>
-        <div class="settings-list">${profiles.map(profile => `<div class="setting-row">
+        <div class="settings-list">${profiles.map(profile => `<div class="setting-row aero-pair-row">
           <div class="aero-pair-info"><strong>${escapeHtml(profile.name)}</strong><p class="setting-help aero-pair-summary">
             <span>${escapeHtml(label(model(profile.planner.model)))}</span><span aria-hidden="true">→</span><span>${escapeHtml(label(model(profile.executor.model)))}</span></p></div>
           <div class="aero-actions"><button type="button" class="secondary danger" data-aero-remove="${escapeHtml(profile.id)}" aria-label="${escapeHtml(tr('services.remove') + ' ' + profile.name)}">${tr('services.remove')}</button>

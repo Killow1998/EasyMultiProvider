@@ -4,7 +4,7 @@ registerUiCopy({
   "models.credit_service_hint": ["绑定已获赠金的 OpenAI 项目，用于生图。", "Use credits from a linked OpenAI project for image generation."],
   "models.credit_create_key": ["打开 OpenAI 项目 Key 页面", "Open OpenAI project keys"],
   "models.credit_copy_prompt": ["复制给 Codex 的接入提示", "Copy setup prompt for Codex"],
-  "models.credit_prompt_copied": ["已复制", "Copied"],
+  "models.credit_prompt_copied": ["接入提示已复制，可粘贴给 Codex。", "Setup prompt copied. Paste it into Codex."],
   "models.credit_monthly": ["按月重置本机预算（仅在项目每月获赠金时启用）", "Reset the local budget monthly when your project receives monthly credits"],
   "models.credit_next_boundary": ["本期截至 {date}", "Current period ends {date}"],
   "models.credit_setup_prompt": ["请引导我在已绑定 ChatGPT API 赠金的 OpenAI API 组织中选择项目，并创建可调用 Images API 的项目 Key。请让我自己将 Key 粘贴到 EMP。告诉我在哪里确认本期赠金金额和到期日期。", "Guide me to the OpenAI API organization linked to my ChatGPT API credits, select a project, and create a project key permitted to call the Images API. Let me paste the key into EMP myself. Show me where to verify the current grant amount and expiry."],

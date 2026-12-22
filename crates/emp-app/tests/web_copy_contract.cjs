@@ -45,7 +45,7 @@ test('module file loss shows availability and offers to reinstall the quoted ver
     for (const active of [false, true]) {
       const tr = translate(language), actions = [{dataset:{moduleAction:'check_updates',moduleId:'gateway'}}];
       const form = {querySelectorAll: selector => selector === '[data-module-action]' ? actions : []};
-      const nodes = {emp_modules:form, modules_open:{classList:{toggle(){}}},module_release_notes:{},
+      const nodes = {modal_body:{firstElementChild:{isConnected:true}},emp_modules:form, modules_open:{classList:{toggle(){}}},module_release_notes:{},
         module_update:{querySelector:() => ({append(){}}),style:{removeProperty(){}}}};
       const row = {id:'gateway',enabled:true,active,installed_version:'3.1.0',api3_version:'3.1.0',
         error:'module_artifact_missing',ui:{copy_key:'modules.gateway',icon:'gateway'}};
@@ -64,7 +64,7 @@ test('module file loss shows availability and offers to reinstall the quoted ver
         },
         openModal(_title, body, label, confirm) { modal = {body,label,confirm}; },
       });
-      await settings.open();
+      await settings.openFresh();
       assert.match(modal.body, active ? available : unavailable);
       await settings.checkHint();
       await actions[0].onclick();

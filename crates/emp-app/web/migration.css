@@ -21,14 +21,13 @@
 .migration-choices,.migration-preview{min-width:0}
 .migration-choices>.toolbar{margin-bottom:10px}
 .migration-services{border:1px solid var(--border);border-radius:6px}
-.migration-services,#migration_preview_rows{max-height:min(240px,30dvh);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
 .migration-service{display:grid;grid-template-columns:16px minmax(0,1fr);gap:10px;align-items:start;padding:12px;margin:0;border:0;border-radius:0}
 .migration-service+.migration-service{border-top:1px solid var(--border)}
 .migration-preview{border-left:1px solid var(--border);padding-left:20px}
 .migration-preview>h3{margin:0 0 8px;font-size:13px}
 .migration-preview-row{display:flex;align-items:flex-start;gap:10px;padding:10px 0;border-bottom:1px solid var(--border)}
 .migration-preview-row>svg{width:24px;height:24px;flex:none;margin-top:1px}
-.migration-preview-row>div{min-width:0;flex:1}
+.migration-preview-row>div{min-width:0;flex:1;overflow-wrap:anywhere}
 .migration-preview-row strong{font-size:13px}
 .migration-preview-row small{display:block;color:var(--muted);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
 .migration-preview-empty{color:var(--muted);padding:12px 0}
@@ -76,11 +75,11 @@ button.migration-method:hover .migration-method-cta{border-color:var(--accent);c
 @media(max-width:650px){#migration_chooser{grid-template-columns:minmax(0,1fr)}}
 /* Tunnel: send and receive share one window as tabs; prompts and decisions live in the notification island. */
 .migration-tabs{margin:0 0 14px}
+.migration-tabs button[role=tab]{flex:1;white-space:normal;overflow-wrap:anywhere;height:auto}
 .tunnel-send,.tunnel-receive{margin:0;padding:0;border:0;border-radius:0;background:transparent}
 .tunnel-send[hidden],.tunnel-receive[hidden],.tunnel-meta[hidden],.tunnel-create[hidden]{display:none}
-.tunnel-selection-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin:0 0 8px;font-size:13px}
+.tunnel-selection-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:12px;margin:0 0 8px;font-size:13px}
 #lan_selected_count{font-size:12px}
-.tunnel-send .migration-services{max-height:min(260px,34dvh)}
 .tunnel-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:14px;margin-top:4px}
 .tunnel-send .tunnel-footer{flex-direction:row-reverse}
 .tunnel-create button,.tunnel-actions button,.tunnel-meta button{min-height:34px;margin:0}
