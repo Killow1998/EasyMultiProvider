@@ -6,7 +6,7 @@ use crate::{
 };
 use emp_domain::{Dialect, Protocol, ResolvedRoute};
 use emp_protocol::collaboration::{
-    CollaborationError, prepare_collaboration, restore_collaboration,
+    CollaborationError, prepare_collaboration, prepare_native_collaboration, restore_collaboration,
 };
 use emp_protocol::context_error::is_explicit_context_error;
 use emp_protocol::native_responses::project_request;
@@ -64,8 +64,13 @@ pub fn websocket_payload(
     }
     payload["model"] = route.upstream_model.clone().into();
     if plaintext_collaboration {
-        prepare_collaboration(payload.as_object_mut().expect("projected object"))
-            .map_err(collaboration_error)?;
+        let payload = payload.as_object_mut().expect("projected object");
+        if cpa {
+            prepare_collaboration(payload)
+        } else {
+            prepare_native_collaboration(payload)
+        }
+        .map_err(collaboration_error)?;
     }
     payload["type"] = Value::String("response.create".to_owned());
     payload
@@ -368,7 +373,7 @@ impl<'a> NativeRouter<'a> {
         let mut payload = project_request(body).map_err(projection_error)?;
         payload["model"] = route.upstream_model.clone().into();
         if plaintext_collaboration {
-            prepare_collaboration(payload.as_object_mut().expect("projected object"))
+            prepare_native_collaboration(payload.as_object_mut().expect("projected object"))
                 .map_err(collaboration_error)?;
         }
         let compress = !has_inline_image(&payload["input"]);
@@ -539,7 +544,7 @@ impl<'a> NativeRouter<'a> {
         let mut payload = project_request(body).map_err(projection_error)?;
         payload["model"] = route.upstream_model.clone().into();
         if plaintext_collaboration {
-            prepare_collaboration(payload.as_object_mut().expect("projected object"))
+            prepare_native_collaboration(payload.as_object_mut().expect("projected object"))
                 .map_err(collaboration_error)?;
         }
         let compress = !has_inline_image(&payload["input"]);

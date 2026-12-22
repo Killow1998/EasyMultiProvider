@@ -86,7 +86,7 @@ impl UpstreamRequest {
         }
     }
 
-    fn is_catalog_refresh(&self) -> bool {
+    pub(super) fn is_catalog_refresh(&self) -> bool {
         self.method == "GET" && self.path.split('?').next() == Some("/v1/models")
     }
 }

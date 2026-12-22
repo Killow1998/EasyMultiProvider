@@ -9,6 +9,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use url::Url;
@@ -23,9 +24,24 @@ pub struct AsyncClientWebSocket {
     pub(super) frame_decoder: FrameDecoder,
     deferred: VecDeque<(FramePoll, usize)>,
     deferred_bytes: usize,
+    upload_replies: VecDeque<Result<WebSocketEvent, ClientWebSocketError>>,
     traffic: WebSocketTraffic,
     write_timeout: Duration,
     protocol_close: Option<(u16, &'static str)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum UploadReply {
+    Control,
+    Response,
+    Terminal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebSocketUpload {
+    Complete,
+    Interrupted,
+    ClosedBeforeWrite,
 }
 
 impl AsyncClientWebSocket {
@@ -80,6 +96,7 @@ impl AsyncClientWebSocket {
             frame_decoder: FrameDecoder::new(MAX_PROXY_REQUEST_BYTES),
             deferred: VecDeque::new(),
             deferred_bytes: 0,
+            upload_replies: VecDeque::new(),
             traffic: Default::default(),
             write_timeout,
             protocol_close: None,
@@ -154,6 +171,150 @@ impl AsyncClientWebSocket {
             .await
     }
 
+    pub async fn send_json_reading_replies(
+        &mut self,
+        value: &Value,
+        classify: impl Fn(&str) -> UploadReply,
+    ) -> Result<WebSocketUpload, ClientWebSocketError> {
+        let text = serde_json::to_string(value).map_err(|_| {
+            ClientWebSocketError::new(500, "native websocket request serialization failed")
+        })?;
+        if self.closed {
+            return Err(ClientWebSocketError::new(
+                502,
+                "native upstream websocket write failed",
+            ));
+        }
+        if text.len() > self.max_message_bytes {
+            return Err(ClientWebSocketError::new(
+                413,
+                "native websocket request is too large",
+            ));
+        }
+        let compressed = self
+            .compression
+            .as_mut()
+            .map(|compression| compression.compress(text.as_bytes(), self.max_message_bytes))
+            .transpose()?;
+        self.send_text_reading_replies(
+            text.len(),
+            compressed.as_deref().unwrap_or(text.as_bytes()),
+            compressed.is_some(),
+            classify,
+        )
+        .await
+    }
+
+    async fn send_text_reading_replies(
+        &mut self,
+        decoded_bytes: usize,
+        payload: &[u8],
+        compressed: bool,
+        classify: impl Fn(&str) -> UploadReply,
+    ) -> Result<WebSocketUpload, ClientWebSocketError> {
+        let result = {
+            let mut read_bytes = 0usize;
+            let mut pongs = Vec::new();
+            let write_polled = AtomicBool::new(false);
+            const FRAGMENT_BYTES: usize = 1024 * 1024;
+            let mut fragments = payload.chunks(FRAGMENT_BYTES).enumerate().peekable();
+            'upload: loop {
+                let Some((index, fragment)) = fragments.next() else {
+                    break Ok(WebSocketUpload::Complete);
+                };
+                let first = if index == 0 {
+                    1 | if compressed { 0x40 } else { 0 }
+                } else {
+                    0
+                };
+                let last = fragments.peek().is_none();
+                let first = first | if last { 0x80 } else { 0 };
+                let mask = match client_mask() {
+                    Ok(mask) => mask,
+                    Err(error) => break Err(error),
+                };
+                {
+                    let (mut reader, mut writer) = tokio::io::split(&mut *self.stream);
+                    let send = async {
+                        write_polled.store(true, Ordering::Relaxed);
+                        write_frame(&mut writer, first, fragment, Some(mask), None).await
+                    };
+                    tokio::pin!(send);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            frame = self.frame_decoder.read(&mut reader, false, compressed), if read_bytes < self.max_message_bytes => {
+                                let already_polled = write_polled.load(Ordering::Relaxed);
+                                let event = match frame {
+                                    Ok(frame) => decode_event(
+                                        frame, &mut self.compression, self.max_message_bytes, &mut self.traffic,
+                                        &mut self.peer_close_code, &mut self.protocol_close,
+                                    ),
+                                    Err(error) => Err(map_frame_error(error, &mut self.traffic, &mut self.protocol_close)),
+                                };
+                                let stop = match &event {
+                                    Ok(WebSocketEvent::Text(text)) => {
+                                        let reply = classify(text);
+                                        if !already_polled && reply != UploadReply::Control {
+                                            break 'upload Ok(WebSocketUpload::ClosedBeforeWrite);
+                                        }
+                                        read_bytes += text.len();
+                                        reply == UploadReply::Terminal
+                                    }
+                                    Ok(WebSocketEvent::Ping(payload)) => {
+                                        read_bytes += payload.len() + std::mem::size_of::<Vec<u8>>();
+                                        pongs.push(payload.clone());
+                                        continue;
+                                    }
+                                    _ => true,
+                                };
+                                self.upload_replies.push_back(event);
+                                read_bytes += std::mem::size_of::<WebSocketEvent>();
+                                if stop {
+                                    break 'upload Ok(if already_polled {
+                                        WebSocketUpload::Interrupted
+                                    } else {
+                                        WebSocketUpload::ClosedBeforeWrite
+                                    });
+                                }
+                            }
+                            result = &mut send => {
+                                if let Err(error) = result {
+                                    break 'upload Err(client_write_error(error));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                for pong in pongs.drain(..) {
+                    read_bytes -= pong.len() + std::mem::size_of::<Vec<u8>>();
+                    if let Err(error) = self.send_pong(&pong).await {
+                        if last {
+                            self.upload_replies.push_back(Err(error));
+                            break 'upload Ok(WebSocketUpload::Complete);
+                        }
+                        break 'upload Err(error);
+                    }
+                }
+            }
+        };
+        let sent = matches!(result, Ok(WebSocketUpload::Complete));
+        self.closed |= !sent;
+        if matches!(result, Ok(WebSocketUpload::ClosedBeforeWrite)) {
+            self.upload_replies.clear();
+        } else {
+            self.record_write(sent, decoded_bytes, payload.len());
+        }
+        match result {
+            Err(error) if !self.upload_replies.is_empty() => {
+                self.upload_replies.push_back(Err(error));
+                Ok(WebSocketUpload::Interrupted)
+            }
+            result => result,
+        }
+    }
+
     async fn send_text_with_timeout(
         &mut self,
         text: &str,
@@ -177,11 +338,16 @@ impl AsyncClientWebSocket {
                 text.len(),
             )
         };
-        if result.is_ok() {
+        self.record_write(result.is_ok(), text.len(), encoded_bytes);
+        result
+    }
+
+    fn record_write(&mut self, sent: bool, decoded_bytes: usize, encoded_bytes: usize) {
+        if sent {
             self.traffic.decoded_sent = self
                 .traffic
                 .decoded_sent
-                .map(|n| n.saturating_add(text.len() as u64));
+                .map(|n| n.saturating_add(decoded_bytes as u64));
             self.traffic.encoded_sent = self
                 .traffic
                 .encoded_sent
@@ -190,7 +356,6 @@ impl AsyncClientWebSocket {
             self.traffic.decoded_sent = None;
             self.traffic.encoded_sent = None;
         }
-        result
     }
 
     pub async fn send_pong(&mut self, payload: &[u8]) -> Result<(), ClientWebSocketError> {
@@ -231,7 +396,15 @@ impl AsyncClientWebSocket {
         std::future::pending().await
     }
 
+    pub async fn read_socket(&mut self) -> Result<WebSocketEvent, ClientWebSocketError> {
+        let frame = self.read_frame().await?;
+        self.decode_event(frame)
+    }
+
     pub async fn read(&mut self) -> Result<WebSocketEvent, ClientWebSocketError> {
+        if let Some(event) = self.upload_replies.pop_front() {
+            return event;
+        }
         let frame = if let Some((frame, bytes)) = self.deferred.pop_front() {
             self.deferred_bytes -= bytes;
             frame
@@ -251,98 +424,115 @@ impl AsyncClientWebSocket {
         self.frame_decoder
             .read(&mut self.stream, false, self.compression.is_some())
             .await
-            .map_err(|error| self.map_frame_error(error))
+            .map_err(|error| map_frame_error(error, &mut self.traffic, &mut self.protocol_close))
     }
 
     fn decode_event(&mut self, frame: FramePoll) -> Result<WebSocketEvent, ClientWebSocketError> {
-        match frame {
-            FramePoll::Pending => unreachable!("async frame reads wait for I/O"),
-            FramePoll::Ping(payload) => Ok(WebSocketEvent::Ping(payload)),
-            FramePoll::Closed { code, payload } => {
-                self.peer_close_code = code;
-                Ok(WebSocketEvent::Closed { code, payload })
-            }
-            FramePoll::Message {
-                opcode: 1,
-                payload,
-                compressed,
-            } => {
-                self.traffic.encoded_received = self
-                    .traffic
-                    .encoded_received
-                    .map(|n| n.saturating_add(payload.len() as u64));
-                let payload = if compressed {
-                    match self
-                        .compression
-                        .as_mut()
-                        .expect("compressed messages require negotiated compression")
-                        .decompress(&payload, self.max_message_bytes)
-                    {
-                        Ok(payload) => payload,
-                        Err(DecompressionError::TooLarge) => {
-                            self.traffic.decoded_received = None;
-                            self.protocol_close = Some((1009, "message too large"));
-                            return Err(ClientWebSocketError::new(
-                                502,
-                                "native upstream websocket event is too large",
-                            ));
-                        }
-                        Err(DecompressionError::Invalid) => {
-                            self.traffic.decoded_received = None;
-                            self.protocol_close = Some((1002, "invalid compression"));
-                            return Err(ClientWebSocketError::new(
-                                502,
-                                "native upstream websocket compression is invalid",
-                            ));
-                        }
-                    }
-                } else {
-                    payload
-                };
-                self.traffic.decoded_received = self
-                    .traffic
-                    .decoded_received
-                    .map(|n| n.saturating_add(payload.len() as u64));
-                match String::from_utf8(payload) {
-                    Ok(text) => Ok(WebSocketEvent::Text(text)),
-                    Err(_) => {
-                        self.protocol_close = Some((1007, "text must be UTF-8"));
-                        Err(ClientWebSocketError::new(
+        decode_event(
+            frame,
+            &mut self.compression,
+            self.max_message_bytes,
+            &mut self.traffic,
+            &mut self.peer_close_code,
+            &mut self.protocol_close,
+        )
+    }
+}
+
+fn decode_event(
+    frame: FramePoll,
+    compression: &mut Option<PerMessageDeflate>,
+    max_message_bytes: usize,
+    traffic: &mut WebSocketTraffic,
+    peer_close_code: &mut Option<u16>,
+    protocol_close: &mut Option<(u16, &'static str)>,
+) -> Result<WebSocketEvent, ClientWebSocketError> {
+    match frame {
+        FramePoll::Pending => unreachable!("async frame reads wait for I/O"),
+        FramePoll::Ping(payload) => Ok(WebSocketEvent::Ping(payload)),
+        FramePoll::Closed { code, payload } => {
+            *peer_close_code = code;
+            Ok(WebSocketEvent::Closed { code, payload })
+        }
+        FramePoll::Message {
+            opcode: 1,
+            payload,
+            compressed,
+        } => {
+            traffic.encoded_received = traffic
+                .encoded_received
+                .map(|n| n.saturating_add(payload.len() as u64));
+            let payload = if compressed {
+                match compression
+                    .as_mut()
+                    .expect("compressed messages require negotiated compression")
+                    .decompress(&payload, max_message_bytes)
+                {
+                    Ok(payload) => payload,
+                    Err(DecompressionError::TooLarge) => {
+                        traffic.decoded_received = None;
+                        *protocol_close = Some((1009, "message too large"));
+                        return Err(ClientWebSocketError::new(
                             502,
-                            "native upstream websocket event is not UTF-8",
-                        ))
+                            "native upstream websocket event is too large",
+                        ));
+                    }
+                    Err(DecompressionError::Invalid) => {
+                        traffic.decoded_received = None;
+                        *protocol_close = Some((1002, "invalid compression"));
+                        return Err(ClientWebSocketError::new(
+                            502,
+                            "native upstream websocket compression is invalid",
+                        ));
                     }
                 }
+            } else {
+                payload
+            };
+            traffic.decoded_received = traffic
+                .decoded_received
+                .map(|n| n.saturating_add(payload.len() as u64));
+            match String::from_utf8(payload) {
+                Ok(text) => Ok(WebSocketEvent::Text(text)),
+                Err(_) => {
+                    *protocol_close = Some((1007, "text must be UTF-8"));
+                    Err(ClientWebSocketError::new(
+                        502,
+                        "native upstream websocket event is not UTF-8",
+                    ))
+                }
             }
-            FramePoll::Message { .. } => {
-                self.protocol_close = Some((1003, "unsupported data frame"));
-                Err(ClientWebSocketError::new(
-                    502,
-                    "native upstream websocket frame type is unsupported",
-                ))
-            }
+        }
+        FramePoll::Message { .. } => {
+            *protocol_close = Some((1003, "unsupported data frame"));
+            Err(ClientWebSocketError::new(
+                502,
+                "native upstream websocket frame type is unsupported",
+            ))
         }
     }
+}
 
-    fn map_frame_error(&mut self, error: FrameDecodeError) -> ClientWebSocketError {
-        self.traffic.decoded_received = None;
-        self.traffic.encoded_received = None;
-        match error {
-            FrameDecodeError::Protocol => {
-                self.protocol_close = Some((1002, "invalid frame"));
-                ClientWebSocketError::new(502, "native upstream websocket frame is invalid")
-            }
-            FrameDecodeError::TooLarge => {
-                self.protocol_close = Some((1009, "message too large"));
-                ClientWebSocketError::new(502, "native upstream websocket event is too large")
-            }
-            FrameDecodeError::AtCapacity => {
-                ClientWebSocketError::new(503, "not enough memory for websocket message")
-            }
-            FrameDecodeError::Io => {
-                ClientWebSocketError::new(502, "native upstream websocket closed")
-            }
+fn map_frame_error(
+    error: FrameDecodeError,
+    traffic: &mut WebSocketTraffic,
+    protocol_close: &mut Option<(u16, &'static str)>,
+) -> ClientWebSocketError {
+    traffic.decoded_received = None;
+    traffic.encoded_received = None;
+    match error {
+        FrameDecodeError::Protocol => {
+            *protocol_close = Some((1002, "invalid frame"));
+            ClientWebSocketError::new(502, "native upstream websocket frame is invalid")
         }
+        FrameDecodeError::TooLarge => {
+            *protocol_close = Some((1009, "message too large"));
+            ClientWebSocketError::new(502, "native upstream websocket event is too large")
+        }
+        FrameDecodeError::AtCapacity => {
+            ClientWebSocketError::new(503, "not enough memory for websocket message")
+        }
+        FrameDecodeError::Io => ClientWebSocketError::new(502, "native upstream websocket closed"),
     }
 }
 

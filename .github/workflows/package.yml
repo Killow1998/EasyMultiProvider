@@ -24,16 +24,19 @@ concurrency:
   cancel-in-progress: ${{ inputs.release_tag == '' && github.ref_type != 'tag' }}
 
 env:
-  BUILD_CORE: ${{ !inputs.release_tag && github.ref_type != 'tag' || startsWith(inputs.release_tag || github.ref_name, 'v') }}
   RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
 jobs:
   package:
-    name: ${{ matrix.name }}
+    name: ${{ matrix.platform.name }}${{ matrix.lane == 'checks' && ' checks' || '' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
+        lane: >-
+          ${{ fromJSON((!inputs.release_tag && github.ref_type != 'tag' ||
+              startsWith(inputs.release_tag || github.ref_name, 'v')) &&
+              '["core","checks"]' || '["standalone"]') }}
+        platform:
           - name: Windows x64
             runner: windows-2025
             legacy_asset: EMP.exe
@@ -54,7 +57,7 @@ jobs:
             runner: macos-15
             legacy_asset: EMP-macos-arm64.dmg
             legacy_sha256: ea48cb823640b624be6589c6920bf3c78565a0fb912ae7294093c16c1b117dc4
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.platform.runner }}
     env:
       CARGO_BUILD_JOBS: 6
       CARGO_INCREMENTAL: 0
@@ -73,7 +76,8 @@ jobs:
       - name: Restore Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: package-${{ matrix.runner }}-1.93.1
+          shared-key: package-${{ matrix.platform.runner }}-1.93.1${{ matrix.lane == 'checks' && '-checks' || '' }}
+          save-if: ${{ github.ref_type != 'tag' }}
           workspaces: ". -> .emp-package-target"
           cache-bin: false
 
@@ -89,7 +93,7 @@ jobs:
           printf 'TMPDIR=%s\nTMP=%s\nTEMP=%s\n' "$package_temp" "$package_temp" "$package_temp" >> "$GITHUB_ENV"
 
       - name: Build and smoke-test native package
-        if: ${{ env.BUILD_CORE == 'true' }}
+        if: matrix.lane == 'core'
         env:
           EMP_FROZEN_API2_RELEASE: v0.16.7
         run: cargo +1.93.1 xtask package
@@ -99,7 +103,7 @@ jobs:
         run: cargo +1.93.1 xtask package-server --output artifacts
 
       - name: Build and probe API3 modules
-        if: "!startsWith(env.RELEASE_TAG, 'empt-server-v')"
+        if: matrix.lane != 'checks' && !startsWith(env.RELEASE_TAG, 'empt-server-v')
         shell: bash
         run: |
           modules=(decision gateway aggregate team aero)
@@ -115,23 +119,23 @@ jobs:
           done
 
       - name: Verify native TLS validation and trusted roots
-        if: ${{ env.BUILD_CORE == 'true' }}
+        if: matrix.lane == 'checks'
         run: cargo +1.93.1 xtask ci native-tls
 
       - name: Verify native memory statistics and request admission
-        if: ${{ env.BUILD_CORE == 'true' }}
+        if: matrix.lane == 'checks'
         run: cargo +1.93.1 xtask ci native-memory
 
       - name: Verify large HTTP request admission against the native memory probe
-        if: ${{ env.BUILD_CORE == 'true' }}
+        if: matrix.lane == 'checks'
         run: cargo +1.93.1 xtask ci large-http-admission
 
       - name: Verify v0.14.3 upgrade and rollback
-        if: ${{ env.BUILD_CORE == 'true' }}
+        if: matrix.lane == 'core'
         shell: bash
         env:
-          LEGACY_ASSET: ${{ matrix.legacy_asset }}
-          LEGACY_SHA256: ${{ matrix.legacy_sha256 }}
+          LEGACY_ASSET: ${{ matrix.platform.legacy_asset }}
+          LEGACY_SHA256: ${{ matrix.platform.legacy_sha256 }}
         run: |
           legacy="$RUNNER_TEMP/$LEGACY_ASSET"
           curl --fail --location --output "$legacy" \
@@ -140,7 +144,7 @@ jobs:
             --legacy-sha256 "$LEGACY_SHA256"
 
       - name: Select classic console for Windows close-event tests
-        if: runner.os == 'Windows' && env.BUILD_CORE == 'true'
+        if: runner.os == 'Windows' && matrix.lane == 'checks'
         shell: pwsh
         run: |
           # This disposable runner must expose a real console window: closing
@@ -152,27 +156,28 @@ jobs:
           }
 
       - name: Verify startup recovery and native restoration on exit
-        if: ${{ env.BUILD_CORE == 'true' }}
+        if: matrix.lane == 'checks'
         run: cargo +1.93.1 xtask ci startup-recovery-and-exit
 
       - name: Verify tray actions preserve admitted requests and publish state
-        if: ${{ env.BUILD_CORE == 'true' }}
+        if: matrix.lane == 'checks'
         run: cargo +1.93.1 xtask ci tray-actions
 
       - name: Verify request cancellation and socket teardown
-        if: ${{ env.BUILD_CORE == 'true' }}
+        if: matrix.lane == 'checks'
         run: cargo +1.93.1 xtask ci disconnect
 
       - name: Verify WebSocket async I/O on native sockets (partial frames, resets, write deadlines)
-        if: ${{ env.BUILD_CORE == 'true' }}
+        if: matrix.lane == 'checks'
         run: cargo +1.93.1 xtask ci websocket-native-io
 
       - name: Verify Windows process handoff and private state
-        if: runner.os == 'Windows' && env.BUILD_CORE == 'true'
+        if: runner.os == 'Windows' && matrix.lane == 'checks'
         shell: pwsh
         run: cargo +1.93.1 xtask ci windows-process-handoff
 
       - name: Upload package artifacts
+        if: matrix.lane != 'checks'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: EMP-${{ runner.os }}-${{ runner.arch }}

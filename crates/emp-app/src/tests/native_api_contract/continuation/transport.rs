@@ -1,4 +1,6 @@
+use super::super::support::upstream_websocket_request;
 use super::*;
+use emp_test_support::websocket::{ClientWebSocket, WebSocketPoll};
 
 #[test]
 fn native_idle_ping_keeps_the_same_socket_and_only_uploads_the_delta() {
@@ -101,8 +103,112 @@ fn closing_codex_releases_a_blocked_upload_without_waiting_for_the_peer() {
 }
 
 #[test]
+fn native_prewarm_close_during_the_next_upload_leaves_recovery_to_codex() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (directory, server, model) = server_at(listener.local_addr().unwrap(), true);
+    let mut client = connect(&server, "close-during-prewarm-continuation-upload");
+    let mut request = small_request(&model, None, "window");
+    let mut prewarm = request.clone();
+    prewarm["generate"] = false.into();
+    let deadline = Deadline::after(large_context_turn());
+    client.send_json_before(&prewarm, &deadline).unwrap();
+    let old = super::super::interrupt::complete_upgrade(accept_before(&listener, &deadline));
+    let mut old_io = deadline.io(&old);
+    {
+        let mut websocket = WebSocketConnection::new(&mut old_io);
+        let received = upstream_websocket_request(&mut websocket, &deadline);
+        assert_eq!(received["generate"], false);
+        websocket.send_json(&json!({"type":"response.completed","response":{"id":"warmup","status":"completed","output":[]}})).unwrap();
+    }
+    assert_eq!(
+        completed(next_test_terminal(&mut client, &deadline)),
+        "warmup"
+    );
+    request["previous_response_id"] = "warmup".into();
+    request["input"][0]["content"] = json!("x".repeat(12 * 1024 * 1024));
+    client.send_json_before(&request, &deadline).unwrap();
+    let mut first_frame = [0; 14];
+    old_io.read_exact(&mut first_frame).unwrap();
+    assert_eq!(first_frame[..2], [0x01, 0xff]);
+    let mut prefix = [0; 4096];
+    old_io.read_exact(&mut prefix).unwrap();
+    {
+        let mut websocket = WebSocketConnection::new(&mut old_io);
+        websocket
+            .send_json(&json!({"type":"codex.rate_limits","rate_limits":null}))
+            .unwrap();
+        websocket.close(1000, "");
+    }
+    let recovery = Deadline::after(test_timeout(Duration::from_secs(3)));
+    let terminal = next_test_terminal(&mut client, &recovery);
+    assert_eq!(terminal["error"]["code"], "previous_response_not_found");
+    assert!(
+        !server
+            .state
+            .backend
+            .native_websocket_connections
+            .take_http_fallback_notice()
+    );
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+
+    request
+        .as_object_mut()
+        .unwrap()
+        .remove("previous_response_id");
+    client.send_json_before(&request, &deadline).unwrap();
+    let new = super::super::interrupt::complete_upgrade(accept_before(&listener, &deadline));
+    let mut new_io = deadline.io(&new);
+    let mut socket = WebSocketConnection::new(&mut new_io);
+    socket
+        .set_max_message_bytes(emp_transport::MAX_RESPONSES_WEBSOCKET_BYTES)
+        .unwrap();
+    let received = upstream_websocket_request(&mut socket, &deadline);
+    assert!(received.get("previous_response_id").is_none());
+    assert_eq!(received["input"], request["input"]);
+    socket.send_json(&json!({"type":"response.completed","response":{"id":"recovered","status":"completed","output":[
+        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}
+    ]}})).unwrap();
+    let output = next_test_terminal(&mut client, &deadline);
+    assert_eq!(output["response"]["output"][0]["content"][0]["text"], "OK");
+    client.close();
+    drop(new);
+    drop(old);
+    server.shutdown().unwrap();
+    let journal = crate::tests::internal_events_contract::final_journal(directory.path());
+    let receipts = receipts(&journal);
+    let interrupted = receipts
+        .iter()
+        .find(|event| event["peer_close_code"] == 1000)
+        .unwrap();
+    assert_eq!(interrupted["upstream_response_event_seen"], false);
+    assert_eq!(interrupted["upstream_control_events"], 1);
+    assert!(interrupted["upstream_decoded_bytes_sent"].is_null());
+}
+
+fn next_test_terminal(client: &mut ClientWebSocket, deadline: &Deadline) -> Value {
+    loop {
+        assert!(!deadline.is_expired(), "waiting for terminal event");
+        match client
+            .poll_receive_text_with_timeout(deadline.remaining())
+            .unwrap()
+        {
+            WebSocketPoll::Text(text) => {
+                let event: Value = serde_json::from_str(&text).unwrap();
+                if crate::services::events::terminal_stream_event(&event) {
+                    return event;
+                }
+            }
+            WebSocketPoll::Pending => {}
+            event => panic!("unexpected websocket frame: {event:?}"),
+        }
+    }
+}
+
+#[test]
 fn failed_upload_does_not_force_another_session_or_retry_to_http() {
-    use crate::services::native_connections::TransportState;
     for imported in [false, true] {
         let upstream = Upstream::with_fault(10 * 1024 * 1024, Fault::DisconnectFullOnce);
         let (directory, server, model) = server(&upstream, imported);
@@ -113,8 +219,7 @@ fn failed_upload_does_not_force_another_session_or_retry_to_http() {
         let mut client = connect(&server, thread);
         let first = turn(&mut client, &full);
         assert_eq!(first["response"]["error"]["status"], 502, "{first}");
-        assert_eq!(notices.take_notice(), Some(TransportState::Interrupted));
-        assert_eq!(notices.take_notice(), None);
+        assert!(!notices.take_http_fallback_notice());
         client.close();
         let mut other = connect(&server, "22222222-2222-4222-8222-222222222222");
         assert!(!completed(turn(&mut other, &small_request(&model, None, "window"))).is_empty());
@@ -126,6 +231,7 @@ fn failed_upload_does_not_force_another_session_or_retry_to_http() {
             &mut client,
             &small_request(&model, Some(&id), "window"),
         ));
+        assert!(!notices.take_http_fallback_notice());
         client.close();
         server.shutdown().unwrap();
         let stats = upstream.traffic.lock().unwrap();
@@ -143,6 +249,60 @@ fn failed_upload_does_not_force_another_session_or_retry_to_http() {
         assert!(delta["upstream_encoded_bytes_sent"].as_u64().unwrap() < 4096);
         assert_private(&journal);
     }
+}
+
+#[test]
+fn prewarm_disconnect_after_a_rate_limit_event_requests_full_history() {
+    let upstream = Upstream::with_fault(1024 * 1024, Fault::DisconnectIncrementalAfterControl);
+    let (directory, server, model) = server(&upstream, false);
+    let mut client = connect(&server, "prewarm-control-fixture");
+    let mut warm = small_request(&model, None, "window");
+    warm["generate"] = json!(false);
+    let prior = completed(turn(&mut client, &warm));
+    let result = turn(&mut client, &small_request(&model, Some(&prior), "window"));
+    assert_eq!(result["error"]["code"], "previous_response_not_found");
+    assert_eq!(result["error"]["failure_reason"], "upstream_disconnected");
+    assert!(
+        !server
+            .state
+            .backend
+            .native_websocket_connections
+            .take_http_fallback_notice()
+    );
+    {
+        let traffic = upstream.traffic.lock().unwrap();
+        assert_eq!(
+            (
+                traffic.ws_connections,
+                traffic.http_requests,
+                traffic.warmups
+            ),
+            (1, 0, 1)
+        );
+        assert!(traffic.generated_hashes.is_empty());
+    }
+    completed(turn(&mut client, &small_request(&model, None, "window")));
+    client.close();
+    server.shutdown().unwrap();
+    let traffic = upstream.traffic.lock().unwrap();
+    assert_eq!(
+        (
+            traffic.ws_connections,
+            traffic.http_requests,
+            traffic.generated_hashes.len()
+        ),
+        (2, 0, 1)
+    );
+    let journal = crate::tests::internal_events_contract::final_journal(directory.path());
+    let receipts = receipts(&journal);
+    let failed = receipts
+        .iter()
+        .find(|receipt| receipt["peer_close_code"] == 1000)
+        .unwrap();
+    assert_eq!(failed["prior_was_prewarm"], true);
+    assert_eq!(failed["upstream_control_events"], 1);
+    assert_eq!(failed["upstream_response_event_seen"], false);
+    assert_private(&journal);
 }
 
 #[test]
@@ -333,11 +493,9 @@ fn check_installed_recovery(fault: Fault) {
         );
     }
     drop(codex);
-    let notice = server
-        .state
-        .backend
-        .native_websocket_connections
-        .take_notice();
+    let notices = &server.state.backend.native_websocket_connections;
+    let notice = notices.take_http_fallback_notice();
+    assert!(!notices.take_http_fallback_notice());
     eprintln!("transport notice: {notice:?}");
     server.shutdown().unwrap();
     let stats = upstream.traffic.lock().unwrap();
@@ -346,10 +504,7 @@ fn check_installed_recovery(fault: Fault) {
         assert!(stats.ws_connections > 1);
         assert_eq!(stats.http_requests, 1);
         assert_eq!(stats.generated_hashes.len(), 1);
-        assert_eq!(
-            notice,
-            Some(crate::services::native_connections::TransportState::HttpFallback)
-        );
+        assert!(notice);
         return;
     }
     assert_eq!(
@@ -360,6 +515,7 @@ fn check_installed_recovery(fault: Fault) {
         stats.http_requests, 0,
         "a transient disconnect must not disable WebSocket"
     );
+    assert!(!notice);
     assert_eq!(
         stats.generated_hashes.len(),
         4,

@@ -372,14 +372,17 @@ fn cpa_http_fallback_accepts_full_history_but_never_an_orphan_delta() {
     let (_directory, server, _) = server(&upstream, false);
     configure_cpa(&server, &upstream);
     let mut client = connect(&server, "11111111-1111-4111-8111-111111111111");
+    let notices = &server.state.backend.native_websocket_connections;
     let full = small_request("pool/first", None, "window-one");
     assert!(completed(turn(&mut client, &full)).is_empty());
+    assert!(notices.take_http_fallback_notice());
     let delta = small_request("pool/first", Some("foreign-id"), "window-one");
     assert_eq!(
         turn(&mut client, &delta)["error"]["code"],
         "previous_response_not_found"
     );
     assert!(completed(turn(&mut client, &full)).is_empty());
+    assert!(!notices.take_http_fallback_notice());
     assert_eq!(upstream.traffic.lock().unwrap().http_requests, 2);
 }
 

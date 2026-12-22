@@ -70,9 +70,13 @@ pub(crate) fn stream_event_activity(event: &Value) -> (bool, bool) {
 }
 
 pub(crate) fn terminal_stream_event(event: &Value) -> bool {
+    event["type"].as_str().is_some_and(terminal_stream_kind)
+}
+
+pub(crate) fn terminal_stream_kind(kind: &str) -> bool {
     matches!(
-        event["type"].as_str(),
-        Some("response.completed" | "response.incomplete" | "response.failed" | "error")
+        kind,
+        "response.completed" | "response.incomplete" | "response.failed" | "error"
     )
 }
 
