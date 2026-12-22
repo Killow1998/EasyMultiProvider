@@ -78,6 +78,18 @@ fn history_containers(body: &Map<String, Value>) -> impl Iterator<Item = &Map<St
         .filter_map(Value::as_object)
 }
 
+fn has_code_mode(declaration: &[Value]) -> bool {
+    declaration.iter().any(|tool| {
+        tool["type"] == "namespace"
+            && tool["name"] == "functions"
+            && tool["tools"].as_array().is_some_and(|functions| {
+                functions
+                    .iter()
+                    .any(|tool| tool["type"] == "custom" && tool["name"] == "exec")
+            })
+    })
+}
+
 /// Content-free diagnostics ignore malformed non-list tools.
 pub fn collaboration_summary(body: &Map<String, Value>) -> Value {
     let mut native = 0;
@@ -156,39 +168,67 @@ fn project_tools(container: &mut Map<String, Value>) -> Result<bool, Collaborati
     Ok(changed)
 }
 
-/// Change only plaintext-capable metadata, preserving the deterministic UUID5 tool-ID format.
 pub fn prepare_collaboration(body: &mut Map<String, Value>) -> Result<(), CollaborationError> {
+    prepare(body, false)
+}
+
+pub fn prepare_native_collaboration(
+    body: &mut Map<String, Value>,
+) -> Result<(), CollaborationError> {
+    prepare(body, true)
+}
+
+fn prepare(
+    body: &mut Map<String, Value>,
+    preserve_lite_code_mode: bool,
+) -> Result<(), CollaborationError> {
     let mut collision = false;
-    for container in std::iter::once(&*body).chain(history_containers(body)) {
-        collision |= tools(container)?
+    let mut has_lite_code_mode = false;
+    for (container, in_history) in std::iter::once((&*body, false))
+        .chain(history_containers(body).map(|container| (container, true)))
+    {
+        let declaration = tools(container)?;
+        collision |= declaration
             .iter()
             .any(|tool| tool.get("name").and_then(Value::as_str) == Some(NAMESPACE));
+        has_lite_code_mode |= preserve_lite_code_mode && in_history && has_code_mode(declaration);
     }
     if collision {
         return Err(CollaborationError::NamespaceCollision);
     }
-    let mut changed = project_tools(body)?;
+    let top_level_changed = project_tools(body)?;
     if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        let mut changed = top_level_changed;
         for item in input
             .iter_mut()
             .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
         {
-            changed |= project_tools(item.as_object_mut().expect("additional tools object"))?;
+            let container = item.as_object_mut().expect("additional tools object");
+            if has_lite_code_mode && has_code_mode(tools(container)?) {
+                continue;
+            }
+            if project_tools(container)? {
+                changed = true;
+                if let Some(id) = container.get("id") {
+                    let name = python_str(id) + &python_json(&container["tools"]);
+                    container.insert("id".to_owned(), Value::String(uuid5_tool_schema_id(&name)));
+                }
+            }
         }
         if changed {
+            let mut rewrite_calls = !has_lite_code_mode || top_level_changed;
             for item in input {
-                if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
+                let kind = item.get("type").and_then(Value::as_str);
+                if has_lite_code_mode && kind == Some("additional_tools") {
                     let container = item.as_object_mut().expect("additional tools object");
-                    if let Some(id) = container.get("id")
-                        && tools(container)?
-                            .iter()
-                            .any(|tool| tool.get("name").and_then(Value::as_str) == Some(NAMESPACE))
-                    {
-                        let name = python_str(id) + &python_json(&container["tools"]);
-                        container
-                            .insert("id".to_owned(), Value::String(uuid5_tool_schema_id(&name)));
+                    let declaration = tools(container)?;
+                    if has_code_mode(declaration) {
+                        rewrite_calls = false;
+                    } else if declaration.iter().any(|tool| tool["name"] == NAMESPACE) {
+                        rewrite_calls = true;
                     }
-                } else if item.get("type").and_then(Value::as_str) == Some("function_call")
+                } else if rewrite_calls
+                    && kind == Some("function_call")
                     && item.get("namespace").and_then(Value::as_str) == Some("collaboration")
                     && item
                         .get("encrypted_function_args")

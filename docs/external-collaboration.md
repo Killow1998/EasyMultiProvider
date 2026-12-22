@@ -73,11 +73,15 @@ Switching affects subsequent requests; an incremental Native
 WebSocket turn recovers its full history on a fresh upstream socket when the
 tool policy changes, so it cannot inherit the other mode's catalog.
 
-In **On** mode, EMP presents collaboration tools to the
-native upstream under an ordinary transport namespace, with plaintext message
-parameters. Returned calls are restored to Codex's collaboration namespace and
-marked as plaintext. This retains Codex's own dispatch, permissions and agent
-lifecycle. It does not decrypt existing tasks or modify reasoning ciphertext.
+In **On** mode, native Responses Lite declarations that include the Code Mode
+executor (`functions.exec`) keep their original tools and IDs. Codex already
+produces readable assignments in this mode. Rewriting the declaration can make
+the upstream reject the first request after WebSocket prewarm.
+
+For standard declarations, EMP still uses a separate transport namespace with
+plaintext message parameters. It restores those calls to Codex's collaboration
+namespace and marks them as plaintext. Codex retains dispatch, permissions and
+agent lifecycle. EMP does not decrypt existing tasks or modify reasoning ciphertext.
 
 This compatibility can reduce Native generation speed. In the issue #60 count
 fixture, Codex 0.163.0 produced about 50 streaming-text TPS with the rewritten
@@ -157,12 +161,12 @@ and [child completion delivery](https://github.com/openai/codex/blob/rust-v0.163
 See [Claude switch failure boundaries](claude-switch-failures.md) for the separate
 listener-loss and multi-image Claude Code relay issues and their validation scope.
 
-Both standard top-level `tools` and Responses Lite `input[].additional_tools`
-are adapted. Codex builds the latter in `core/src/client.rs`; adapting only the
-top-level field leaves Lite delegation encrypted. Altered additional-tools items
-receive a deterministic new ID because Codex derives their identity from their
-schema. WebSocket output restoration also applies to incremental requests that
-omit inherited tool definitions.
+The Native WebSocket and HTTP paths use the same policy. EMP checks each
+`additional_tools` item independently, so an earlier Code Mode declaration
+does not suppress adaptation of later standard tools. Only changed declarations
+receive a new deterministic ID. Top-level `tools` and external provider
+adaptation are unchanged. WebSocket output restoration also applies to
+incremental requests that omit inherited tool definitions.
 
 Schema identities use UUID5/SHA-1 for deterministic identity, not security.
 Their input retains spaced, sorted-key JSON with ASCII escaping and UTF-16
