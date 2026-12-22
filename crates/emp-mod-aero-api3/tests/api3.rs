@@ -78,7 +78,7 @@ fn probe_manifest_panel_and_activation() {
     assert_eq!(
         probe["manifest"],
         json!({
-            "id":"aero", "module_version":"0.11.0-beta","host_api":{"major":3,"min_minor":1},
+            "id":"aero", "module_version":env!("CARGO_PKG_VERSION"),"host_api":{"major":3,"min_minor":1},
             "capabilities":{"lifecycle":1,"diagnostics":1,"state_check":1,"aero_catalog":1,"aero_history":1},
             "contributions":[
                 {"type":"inference_backend","id":"aero","responses":"/v1/responses","compact":"/v1/responses/compact"},
