@@ -4,7 +4,11 @@ use emp_transport::{HttpClient, HttpMethod};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
 
@@ -47,6 +51,8 @@ struct Quota {
 
 #[derive(Clone, Serialize)]
 struct Observation {
+    #[serde(skip)]
+    started: Instant,
     observed_at: f64,
     quota: Option<Quota>,
     error_code: Option<&'static str>,
@@ -205,6 +211,7 @@ async fn query(
 }
 
 pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Value> {
+    let started = Instant::now();
     let provider = state.backend.configuration.read().ok()?["providers"]
         .as_array()?
         .iter()
@@ -243,11 +250,20 @@ pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Valu
             .unwrap_or(Err("cpa_quota_timeout"))
         })
     };
+    let writer = super::accounts::quota_refresh_lock(state, &format!("cpa:{identity}"))?;
+    let _commit = writer.lock().ok()?;
+    let cache = &state.backend.provider_quotas.0;
+    if let Some(newer) = cache.lock().expect("CPA quota cache").get(&identity)
+        && newer.started > started
+    {
+        return Some(json!({"identity":identity,"observation":newer}));
+    }
     let observed_at = crate::util::system_now();
     let history_saved = result.as_ref().is_ok_and(|quota| {
         history::record(&state.backend.quota, &identity, quota, observed_at as i64).is_ok()
     });
     let observation = Observation {
+        started,
         observed_at,
         quota: result.as_ref().ok().cloned(),
         error_code: result.err(),
@@ -257,10 +273,7 @@ pub(crate) fn refresh(state: &ServerState, id: &str, force: bool) -> Option<Valu
         "cpa_quota_refresh",
         &json!({"provider_id":id,"error_code":observation.error_code,"history_saved":history_saved}),
     );
-    state
-        .backend
-        .provider_quotas
-        .0
+    cache
         .lock()
         .expect("CPA quota cache")
         .insert(identity.clone(), observation.clone());

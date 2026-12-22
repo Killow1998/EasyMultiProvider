@@ -1,7 +1,6 @@
 use crate::app::ServerState;
 use crate::services::accounts::{native_auth_document, subscription_auth_headers};
 use serde_json::Value;
-use std::path::Path;
 use std::path::PathBuf;
 
 mod accounts;
@@ -17,9 +16,9 @@ pub(crate) use accounts::tests::{
 };
 pub(crate) use accounts::{
     BackendRoutes, CatalogOutcome, CatalogRefreshError, CatalogState, account_source_changed,
-    effective_catalog, effective_catalog_until, publish_after_commit, refresh_backend_routes,
-    refresh_catalog, refresh_subscription, request_publication, request_refresh,
-    retry_catalog_publication, run_refresh_worker, stop_refresh_worker,
+    effective_catalog, effective_catalog_until, preserve_native, publish_after_commit,
+    refresh_backend_routes, refresh_catalog, refresh_subscription, request_publication,
+    request_refresh, retry_catalog_publication, run_refresh_worker, stop_refresh_worker,
 };
 pub(crate) use discovery::{
     DiscoveryError, ProviderDiscovery, discover, metadata as model_metadata,
@@ -29,13 +28,7 @@ pub(crate) use sources::{CatalogSources, native_quota_plan, subscription_plan};
 pub(super) use validation::validate_update;
 
 pub(crate) fn generated_catalog_path(state: &ServerState) -> PathBuf {
-    let home = state
-        .backend
-        .codex
-        .auth_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."));
-    emp_state::generated_catalog_path(Some(home))
+    emp_state::generated_catalog_path(Some(&state.backend.codex.home))
 }
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -166,13 +159,25 @@ pub(crate) fn subscription_model(
 pub(crate) fn refresh_for_management(
     request_id: Option<&str>,
     state: &ServerState,
-) -> Result<(PathBuf, usize), ()> {
+) -> Result<(PathBuf, usize), CatalogRefreshError> {
     crate::services::observation::operation::observe(
         &state.backend.diagnostics,
         request_id,
         "catalog_refresh",
         |receipt| {
-            let result = receipt.step("publish_catalog", || refresh_catalog(state))?;
+            if state.catalog.native_save_failed() {
+                let config = state
+                    .backend
+                    .configuration
+                    .published()
+                    .map_err(|_| CatalogRefreshError::Internal)?;
+                receipt
+                    .step("preserve_native", || preserve_native(state, &config))
+                    .map_err(|_| CatalogRefreshError::NativeSave)?;
+            }
+            let result = receipt
+                .step("publish_catalog", || refresh_catalog(state))
+                .map_err(|_| CatalogRefreshError::Internal)?;
             receipt.check("catalog_published", Some(true));
             request_refresh(state, false);
             receipt.fact("subscription_refresh", "scheduled");

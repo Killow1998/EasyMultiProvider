@@ -4,8 +4,8 @@ use crate::http::request::percent_decode;
 use crate::http::request::query_values;
 use crate::http::response::json_error_body;
 use crate::server::http::error::{EntryError, JsonReply};
-use crate::services::catalog::{self, DiscoveryError, effective_catalog};
-use emp_codex::{native_catalog_needs_preservation, preserve_native_catalog};
+use crate::services::catalog::{self, CatalogRefreshError, DiscoveryError, effective_catalog};
+use emp_codex::native_catalog_needs_preservation;
 use serde_json::Value;
 use serde_json::json;
 pub(crate) fn discovery_reply(
@@ -43,6 +43,21 @@ pub(crate) fn metadata_request(
     })
 }
 
+const NATIVE_SAVE_FAILED: EntryError = EntryError::Json(
+    500,
+    "EMP could not save the native model catalog. Check the easy-multi-provider directory in Codex home and its write permissions, then refresh the model list.",
+    Some("native_catalog_save_failed"),
+);
+
+pub(crate) fn refresh_error(error: CatalogRefreshError) -> JsonReply {
+    match error {
+        CatalogRefreshError::Upstream(error) => super::failure_response::router_error_reply(error),
+        CatalogRefreshError::Invalid(message) => JsonReply::error(400, message, None),
+        CatalogRefreshError::NativeSave => NATIVE_SAVE_FAILED.reply(),
+        CatalogRefreshError::Internal => EntryError::internal().reply(),
+    }
+}
+
 pub(crate) fn models_request(
     request: Request<'_>,
     state: &ServerState,
@@ -62,7 +77,7 @@ pub(crate) fn models_request(
             .published()
             .map_err(|_| EntryError::internal())?;
         if permit.is_some() {
-            preserve_native_catalog(&config).map_err(|_| EntryError::internal())?;
+            catalog::preserve_native(state, &config).map_err(|_| NATIVE_SAVE_FAILED)?;
         } else if native_catalog_needs_preservation(&config) {
             return Err(EntryError::Updating);
         }

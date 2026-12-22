@@ -66,13 +66,27 @@ fn generated_catalog_resolves_to_codex_home_catalog_json() {
 
     // Without an argument CODEX_HOME wins; a blank value is ignored and falls
     // back to ~/.codex under the user home.
-    // SAFETY: guarded and restored below.
-    unsafe {
-        std::env::set_var("CODEX_HOME", home.join("from-env"));
-    }
+    let select_home = |directory: &str| {
+        // SAFETY: guarded and restored below.
+        unsafe {
+            std::env::set_var("CODEX_HOME", home.join(directory));
+        }
+    };
+    select_home("from-env");
     assert_eq!(
         generated_catalog_path(None),
         catalog(&home.join("from-env"))
+    );
+    let saved = emp_config::normalize_configuration(None).unwrap();
+    let explicit = serde_json::json!({"native_catalog_path":home.join("explicit.json")});
+    select_home("next");
+    assert_eq!(
+        emp_config::config::native_catalog_path(saved.as_object().unwrap()),
+        home.join("next/models_cache.json")
+    );
+    assert_eq!(
+        emp_config::config::native_catalog_path(explicit.as_object().unwrap()),
+        home.join("explicit.json")
     );
     // SAFETY: restore the caller environment.
     unsafe {

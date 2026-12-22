@@ -1,11 +1,10 @@
 //! Offline doctor/restore commands; they never start a server or model request.
-use crate::http::auth::codex_auth_path;
 use crate::services::integration::restore_native_configuration;
 use emp_codex::configuration::runtime::{RuntimeStore, offline_snapshot};
 use emp_codex::configuration::search::SearchFeatureManager;
 use emp_codex::configuration::{IntegrationManager, IntegrationResult, IntegrationStatus};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,13 +40,12 @@ impl Control {
 
     pub(crate) fn run(self) -> Result<ExitCode, String> {
         let unavailable = || "EMP integration operation failed".to_owned();
-        let auth = codex_auth_path();
-        let home = auth.parent().unwrap_or_else(|| Path::new("."));
-        let state_dir = emp_state::config::resolve_user_path(
-            &self
-                .state_dir
-                .unwrap_or_else(|| home.join("easy-multi-provider/integration")),
-        );
+        let home = super::codex_home()?;
+        let state_dir = self
+            .state_dir
+            .as_deref()
+            .map(emp_state::config::resolve_user_path)
+            .unwrap_or_else(|| home.join("easy-multi-provider/integration"));
         let manager =
             IntegrationManager::new(home.join("config.toml"), state_dir.join("lease.json"), None)
                 .map_err(|_| unavailable())?
@@ -69,7 +67,7 @@ impl Control {
                     manager.config_path().to_owned(),
                     state_dir.join("compaction.json"),
                 ),
-                home,
+                &home,
             )
             .map_err(|reason| format!("EMP native restore stopped: {reason}"))?;
             if result.ok() {

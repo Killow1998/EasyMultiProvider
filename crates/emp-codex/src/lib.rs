@@ -1,8 +1,9 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
+pub use emp_state::config::native_catalog_path;
+use emp_state::config::native_snapshot_path;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -37,11 +38,12 @@ pub fn load_native_catalog(config: &Value) -> Value {
 }
 
 /// Preserve the native source before Codex caches EMP's merged models response.
-pub fn preserve_native_catalog(config: &Value) -> Result<(), emp_state::FilesystemError> {
+pub fn preserve_native_catalog(config: &Value) -> Result<bool, emp_state::FilesystemError> {
     let Some((destination, native)) = native_catalog_to_preserve(config) else {
-        return Ok(());
+        return Ok(false);
     };
-    emp_state::filesystem::write_catalog_json(&destination, &native)
+    emp_state::filesystem::write_catalog_json(&destination, &native)?;
+    Ok(true)
 }
 
 pub fn native_catalog_needs_preservation(config: &Value) -> bool {
@@ -50,26 +52,26 @@ pub fn native_catalog_needs_preservation(config: &Value) -> bool {
 
 fn native_catalog_to_preserve(config: &Value) -> Option<(PathBuf, Value)> {
     let config = config.as_object()?;
-    let native = load_native_catalog_from_map(config);
+    let path = native_catalog_path(config);
+    let destination = native_snapshot_path(&path);
+    let native = read_native_catalog(&path, &destination);
     if native["models"].as_array().is_none_or(Vec::is_empty) {
         return None;
     }
-    let destination = preserved_native_catalog_path(config);
     (read_catalog(&destination).as_ref() != Some(&native)).then_some((destination, native))
 }
 
 /// EMP-owned destination for native subscription refreshes and bootstrap copies.
 pub fn preserved_native_catalog_path(config: &Map<String, Value>) -> PathBuf {
-    native_catalog_path(config)
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("easy-multi-provider")
-        .join("native-catalog.json")
+    native_snapshot_path(&native_catalog_path(config))
 }
 
 fn load_native_catalog_from_map(config: &Map<String, Value>) -> Value {
     let path = native_catalog_path(config);
-    let preserved_path = preserved_native_catalog_path(config);
+    read_native_catalog(&path, &native_snapshot_path(&path))
+}
+
+fn read_native_catalog(path: &Path, preserved_path: &Path) -> Value {
     let is_native = |value: &Value| {
         !value
             .get("etag")
@@ -77,13 +79,13 @@ fn load_native_catalog_from_map(config: &Map<String, Value>) -> Value {
             .is_some_and(|etag| etag.trim_matches('"').starts_with("emp-"))
     };
     let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
-    let codex_is_newer = modified(&path)
-        .zip(modified(&preserved_path))
+    let codex_is_newer = modified(path)
+        .zip(modified(preserved_path))
         .is_some_and(|(cached, preserved)| cached > preserved);
     let candidates = if codex_is_newer {
-        [&path, &preserved_path]
+        [path, preserved_path]
     } else {
-        [&preserved_path, &path]
+        [preserved_path, path]
     };
     candidates
         .into_iter()
@@ -206,34 +208,6 @@ pub fn read_subscription_catalog(path: &Path) -> Option<Value> {
         return None;
     }
     read_catalog(path)
-}
-
-pub fn native_catalog_path(config: &Map<String, Value>) -> PathBuf {
-    let configured = config
-        .get("native_catalog_path")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if configured.is_empty() {
-        return home_dir().join(".codex").join("models_cache.json");
-    }
-    expand_user(Path::new(configured))
-}
-
-fn home_dir() -> PathBuf {
-    env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_default()
-}
-
-fn expand_user(path: &Path) -> PathBuf {
-    let Some(raw) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) else {
-        return path.to_path_buf();
-    };
-    home_dir().join(rest)
 }
 
 fn read_catalog(path: &Path) -> Option<Value> {

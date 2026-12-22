@@ -1,4 +1,4 @@
-use std::env;
+use crate::filesystem::{expand_user, metadata_is_link_or_reparse};
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fmt;
@@ -57,21 +57,6 @@ impl fmt::Display for LockError {
 
 impl std::error::Error for LockError {}
 
-fn expand_user(path: &Path) -> PathBuf {
-    let Some(value) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    let Some(rest) = value
-        .strip_prefix("~/")
-        .or_else(|| value.strip_prefix("~\\"))
-    else {
-        return path.to_path_buf();
-    };
-    env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map_or_else(|| path.to_path_buf(), |home| PathBuf::from(home).join(rest))
-}
-
 fn inspect_lock_path(path: &Path) -> Result<PathBuf, LockError> {
     let candidate = absolute(expand_user(path)).map_err(|_| LockError::PathUnsafe)?;
     let parent = candidate.parent().ok_or(LockError::PathUnsafe)?;
@@ -95,16 +80,6 @@ fn inspect_lock_path(path: &Path) -> Result<PathBuf, LockError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(candidate),
         Err(_) => Err(LockError::PathUnsafe),
     }
-}
-
-#[cfg(windows)]
-fn metadata_is_link_or_reparse(metadata: &fs::Metadata) -> bool {
-    metadata.file_type().is_symlink() || crate::private_windows::metadata_is_reparse(metadata)
-}
-
-#[cfg(not(windows))]
-fn metadata_is_link_or_reparse(metadata: &fs::Metadata) -> bool {
-    metadata.file_type().is_symlink()
 }
 
 fn open_lock_file(path: &Path) -> Result<(File, PathBuf), LockError> {

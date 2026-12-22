@@ -1,7 +1,5 @@
 //! Compare-and-restore ownership of optional Codex preferences.
-use super::{
-    IntegrationError, MAX_CODEX_CONFIG_BYTES, MAX_LEASE_BYTES, absolute, read_text_limited,
-};
+use super::{IntegrationError, MAX_LEASE_BYTES, absolute, files::CodexToml, read_text_limited};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item};
@@ -31,16 +29,6 @@ impl CodexPreferences {
             memory: true,
         }
     }
-    fn read(&self) -> Result<DocumentMut, IntegrationError> {
-        reject_link(&self.config)?;
-        match read_text_limited(&self.config, MAX_CODEX_CONFIG_BYTES) {
-            Ok(raw) => raw
-                .parse()
-                .map_err(|_| IntegrationError("unable to parse Codex configuration")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
-            Err(_) => Err(IntegrationError("unable to read Codex configuration")),
-        }
-    }
     fn read_lease(&self) -> Result<Option<Value>, IntegrationError> {
         reject_link(&self.lease)?;
         let raw = match read_text_limited(&self.lease, MAX_LEASE_BYTES) {
@@ -53,7 +41,6 @@ impl CodexPreferences {
         if value["schema"] != SCHEMA
             || value["version"] != 1
             || value["memory"] != self.memory
-            || value["config_path"] != absolute(&self.config)?.to_string_lossy().as_ref()
             || !matches!(
                 value["status"].as_str(),
                 Some("active" | "prepared" | "restored")
@@ -61,6 +48,15 @@ impl CodexPreferences {
             || !value["parent_present"].is_boolean()
         {
             return Err(IntegrationError("invalid Codex preference lease"));
+        }
+        if value["status"] == "restored" {
+            return Ok(None);
+        }
+        if !super::files::targets_config(
+            value["config_path"].as_str().unwrap_or_default(),
+            &self.config,
+        )? {
+            return Err(IntegrationError("preference lease targets another config"));
         }
         for key in ["original", "applied", "previous"] {
             if !value[key].is_null() && !value[key].is_string() {
@@ -75,10 +71,6 @@ impl CodexPreferences {
             .map_err(|_| IntegrationError("unable to encode Codex preference lease"))?;
         emp_state::atomic_write_private_state(&self.lease, &bytes)
             .map_err(|_| IntegrationError("unable to write Codex preference lease"))
-    }
-    fn save(&self, document: &DocumentMut) -> Result<(), IntegrationError> {
-        emp_state::filesystem::atomic_write_config(&self.config, document.to_string().as_bytes())
-            .map_err(|_| IntegrationError("unable to update Codex preferences"))
     }
     /// The application holds its integration operation lock across preference writes.
     pub fn apply(
@@ -104,94 +96,84 @@ impl CodexPreferences {
         let Some(enabled) = enabled else {
             return self.restore_current();
         };
-        let document = self.read()?;
-        let mut value = feature(&document)?
-            .cloned()
-            .unwrap_or_else(|| toml_edit::value(enabled));
-        if value.is_table_like() {
-            value["enabled"] = toml_edit::value(enabled);
-        } else {
-            let mut replacement = toml_edit::Value::from(enabled);
-            if let Some(current) = value.as_value() {
-                *replacement.decor_mut() = current.decor().clone();
+        self.apply_value(|_, current| {
+            let mut value = decode(current)?.unwrap_or_else(|| toml_edit::value(enabled));
+            if value.is_table_like() {
+                value["enabled"] = toml_edit::value(enabled);
+            } else {
+                let mut replacement = toml_edit::Value::from(enabled);
+                if let Some(current) = value.as_value() {
+                    *replacement.decor_mut() = current.decor().clone();
+                }
+                value = Item::Value(replacement);
             }
-            value = Item::Value(replacement);
-        }
-        self.apply_value(value)
+            Ok(value)
+        })
     }
-    /// Configuring models changes their client-side input budget, not memory permissions.
     fn apply_memory(&self, extraction: &str, consolidation: &str) -> Result<(), IntegrationError> {
         let manager = self.memories();
         if extraction.is_empty() && consolidation.is_empty() {
             return manager.restore_current();
         }
-        let current = encode(&manager.read()?, true)?;
-        let original = manager
-            .read_lease()?
-            .filter(|lease| lease["status"] != "restored")
-            .map_or(current, |lease| lease["original"].clone());
-        let mut value = decode(&original)?.unwrap_or_else(|| Item::Table(toml_edit::Table::new()));
-        let table = value
-            .as_table_like_mut()
-            .ok_or(IntegrationError("invalid Codex memory preference lease"))?;
-        for (key, model) in MEMORY_KEYS.into_iter().zip([extraction, consolidation]) {
-            if !model.is_empty() {
-                table.insert(key, toml_edit::value(model));
+        manager.apply_value(|original, _| {
+            let mut value =
+                decode(original)?.unwrap_or_else(|| Item::Table(toml_edit::Table::new()));
+            let table = value
+                .as_table_like_mut()
+                .ok_or(IntegrationError("invalid Codex memory preference lease"))?;
+            for (key, model) in MEMORY_KEYS.into_iter().zip([extraction, consolidation]) {
+                if !model.is_empty() {
+                    table.insert(key, toml_edit::value(model));
+                }
             }
-        }
-        manager.apply_value(value)
+            Ok(value)
+        })
     }
-    fn apply_value(&self, value: Item) -> Result<(), IntegrationError> {
-        let mut document = self.read()?;
-        let current = encode(&document, self.memory)?;
-        let previous = self
-            .read_lease()?
-            .filter(|lease| lease["status"] != "restored");
-        if let Some(lease) = &previous
-            && !matches_lease(&current, lease)?
-        {
-            return Err(IntegrationError(
-                "Codex preferences were changed outside EMP",
-            ));
-        }
-        let original = previous
-            .as_ref()
-            .map_or(current.clone(), |lease| lease["original"].clone());
+    fn apply_value(
+        &self,
+        desired: impl FnOnce(&Value, &Value) -> Result<Item, IntegrationError>,
+    ) -> Result<(), IntegrationError> {
+        let mut config = CodexToml::read(&self.config)?;
+        let document = &mut config.body;
+        let current = encode(document, self.memory)?;
+        let previous = self.read_lease()?;
+        let original = match &previous {
+            Some(lease) => original_for(&current, lease)?,
+            None => current.clone(),
+        };
+        let value = desired(&original, &current)?;
         let parent_present = previous.as_ref().map_or(
             document
                 .get(if self.memory { "memories" } else { "features" })
                 .is_some(),
             |lease| lease["parent_present"] == true,
         );
-        set_value(&mut document, Some(value), self.memory)?;
-        let applied = encode(&document, self.memory)?;
+        set_value(document, Some(value), self.memory)?;
+        let applied = encode(document, self.memory)?;
         let mut lease = json!({"schema":SCHEMA,"version":1,"config_path":absolute(&self.config)?.to_string_lossy(),
             "memory":self.memory,"status":"prepared","original":original,"previous":current,
             "applied":applied,"parent_present":parent_present});
         self.save_lease(&lease)?;
-        self.save(&document)?;
-        if !same(&encode(&self.read()?, self.memory)?, &applied)? {
+        config.save(&self.config)?;
+        if !same(
+            &encode(&CodexToml::read(&self.config)?.body, self.memory)?,
+            &applied,
+        )? {
             return Err(IntegrationError("unable to verify Codex preferences"));
         }
         lease["status"] = json!("active");
         self.save_lease(&lease)
     }
     fn restore_current(&self) -> Result<(), IntegrationError> {
-        let Some(mut lease) = self
-            .read_lease()?
-            .filter(|lease| lease["status"] != "restored")
-        else {
+        let Some(mut lease) = self.read_lease()? else {
             return Ok(());
         };
-        let mut document = self.read()?;
-        let current = encode(&document, self.memory)?;
-        if !same(&current, &lease["original"])? {
-            if !matches_lease(&current, &lease)? {
-                return Err(IntegrationError(
-                    "Codex preferences were changed outside EMP",
-                ));
-            }
-            set_value(&mut document, decode(&lease["original"])?, self.memory)?;
+        let mut config = CodexToml::read(&self.config)?;
+        let document = &mut config.body;
+        let current = encode(document, self.memory)?;
+        let original = original_for(&current, &lease)?;
+        if !same(&current, &original)? {
+            set_value(document, decode(&original)?, self.memory)?;
             let parent = if self.memory { "memories" } else { "features" };
             if lease["parent_present"] == false
                 && document
@@ -201,8 +183,11 @@ impl CodexPreferences {
             {
                 document.remove(parent);
             }
-            self.save(&document)?;
-            if !same(&encode(&self.read()?, self.memory)?, &lease["original"])? {
+            config.save(&self.config)?;
+            if !same(
+                &encode(&CodexToml::read(&self.config)?.body, self.memory)?,
+                &original,
+            )? {
                 return Err(IntegrationError("unable to restore Codex preferences"));
             }
         }
@@ -232,11 +217,9 @@ impl CodexPreferences {
         let lease = manager.read_lease()?;
         let original = lease
             .as_ref()
-            .filter(|lease| lease["status"] != "restored")
-            .filter(|lease| matches_lease(&current, lease).unwrap_or(false))
-            .map(|lease| &lease["original"])
-            .unwrap_or(&current);
-        let models = decode(original)?;
+            .and_then(|lease| original_for(&current, lease).ok())
+            .unwrap_or(current);
+        let models = decode(&original)?;
         Ok(json!({
             "extract_model":models.as_ref().and_then(|models| models.get("extract_model")).and_then(Item::as_str).or(defaults.map(|models| models.0)),
             "consolidation_model":models.as_ref().and_then(|models| models.get("consolidation_model")).and_then(Item::as_str).or(defaults.map(|models| models.1)),
@@ -244,7 +227,7 @@ impl CodexPreferences {
     }
     /// Credential-free hints; command-line/profile/session overrides remain client-owned.
     pub fn snapshot(&self, runtime_version: Option<&str>) -> Result<Value, IntegrationError> {
-        let document = self.read()?;
+        let document = CodexToml::read(&self.config)?.body;
         let setting = feature(&document)?;
         let enabled = setting
             .and_then(|item| {
@@ -276,13 +259,7 @@ fn reject_link(path: &Path) -> Result<(), IntegrationError> {
         Ok(())
     }
 }
-fn matches_lease(current: &Value, lease: &Value) -> Result<bool, IntegrationError> {
-    Ok(same(current, &lease["original"])?
-        || same(current, &lease["applied"])?
-        || (lease["status"] == "prepared" && same(current, &lease["previous"])?))
-}
-
 mod values;
-use values::{decode, encode, feature, same, set_value};
+use values::{decode, encode, feature, original_for, same, set_value};
 #[cfg(test)]
 mod tests;

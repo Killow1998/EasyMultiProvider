@@ -9,6 +9,7 @@ use std::time::Duration;
 
 pub(crate) enum Body {
     Summary(Value),
+    HomeChanged,
     Unavailable,
     NotFound,
 }
@@ -118,6 +119,12 @@ fn execute_inner(
     let manager = &state.backend.integration.manager;
     let _operation = match receipt.step("operation_lock", || manager.operation_lock()) {
         Ok(lock) => lock,
+        Err(_) if !manager.home_is_current() => {
+            return Reply {
+                status: 409,
+                body: Body::HomeChanged,
+            };
+        }
         Err(_) => return unavailable(409),
     };
     if state.lifecycle.shutdown.load(Ordering::Acquire) {
@@ -257,26 +264,19 @@ fn execute_inner(
     receipt.check("configuration_command_succeeded", Some(result.ok()));
     if result.ok() {
         let active = result.state == "active";
-        state
-            .backend
-            .integration
-            .owned
-            .store(active, Ordering::Release);
-        if result.state == "active"
-            && receipt
-                .step("apply_search", || {
-                    crate::services::integration::sync_features(state)
-                })
-                .is_err()
-        {
+        if active {
             if receipt
-                .step("rollback_configuration", || manager.restore())
-                .is_ok_and(|result| result.ok())
+                .step("apply_search", || super::activate(state))
+                .is_err()
             {
-                let _ =
-                    emp_codex::configuration::local_auth::restore(&state.backend.codex.auth_path);
+                return unavailable(409);
             }
-            return unavailable(409);
+        } else {
+            state
+                .backend
+                .integration
+                .owned
+                .store(false, Ordering::Release);
         }
         if let Ok(mut conflicts) = state.backend.integration.startup_conflicts.lock() {
             conflicts.clear();

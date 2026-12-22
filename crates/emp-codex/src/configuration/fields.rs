@@ -28,65 +28,28 @@ pub(super) fn set_states(
     document: String,
     desired: &BTreeMap<String, FieldState>,
 ) -> Result<String, IntegrationError> {
-    let leading_comments_len: usize = document
-        .split_inclusive('\n')
-        .take_while(|line| line.trim().is_empty() || line.trim_start().starts_with('#'))
-        .map(str::len)
-        .sum();
-    let (leading_comments, body) = document.split_at(leading_comments_len);
-    let mut parsed = body
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| IntegrationError("unable to parse Codex TOML config"))?;
-    let mut inserted = false;
+    let mut config = super::files::CodexToml::parse(&document)?;
+    let parsed = &mut config.body;
     for name in MANAGED_FIELDS {
         let state = &desired[name];
         if name == IMAGE_MCP_FIELD {
-            super::image_mcp::set(&mut parsed, state)?;
+            super::image_mcp::set(parsed, state)?;
             continue;
         }
         if !state.present {
             parsed.as_table_mut().remove(name);
             continue;
         }
+        if parsed.get(name).and_then(toml_edit::Item::as_str) == state.value.as_deref() {
+            continue;
+        }
         let mut replacement = toml_edit::Value::from(state.value.as_deref().unwrap_or_default());
         if let Some(current) = parsed.get(name).and_then(toml_edit::Item::as_value) {
             *replacement.decor_mut() = current.decor().clone();
-        } else {
-            inserted = true;
         }
         parsed[name] = toml_edit::Item::Value(replacement);
     }
-    if inserted {
-        for (_, item) in parsed.iter_mut() {
-            let table = match item {
-                toml_edit::Item::Table(table) => Some(table),
-                toml_edit::Item::ArrayOfTables(tables) => tables.iter_mut().next(),
-                _ => None,
-            };
-            if let Some(table) = table {
-                let prefix = table
-                    .decor()
-                    .prefix()
-                    .and_then(|raw| raw.as_str())
-                    .unwrap_or("");
-                if !prefix.starts_with(['\r', '\n']) {
-                    let prefix = format!("\n{prefix}");
-                    table.decor_mut().set_prefix(prefix);
-                }
-                break;
-            }
-        }
-    }
-    let rendered = parsed.to_string();
-    let newline = if !leading_comments.is_empty()
-        && !leading_comments.ends_with('\n')
-        && !rendered.is_empty()
-    {
-        "\n"
-    } else {
-        ""
-    };
-    Ok(format!("{leading_comments}{newline}{rendered}"))
+    Ok(config.render())
 }
 
 pub(super) fn relation(current: &BTreeMap<String, FieldState>, lease: &LeaseRecord) -> String {

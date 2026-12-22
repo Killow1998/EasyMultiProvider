@@ -132,6 +132,14 @@ impl BackendState {
         updating: crate::services::modules::Startup,
         sources: BackendSources,
     ) -> Result<(Self, HttpListener, HttpListener, SocketAddr), AppError> {
+        let home_source = native_auth_path.parent().unwrap_or_else(|| Path::new("."));
+        let codex_home = emp_state::config::resolve_codex_home(home_source)
+            .ok_or(AppError::CodexHomeUnavailable)?;
+        let auth_path = codex_home.join(
+            native_auth_path
+                .file_name()
+                .ok_or(AppError::CodexHomeUnavailable)?,
+        );
         crate::startup_recovery::check_pending(config_path)?;
         let mut config = load_server_configuration(config_path, sources.official_models)?;
         let state_root = config_path
@@ -182,10 +190,9 @@ impl BackendState {
             || system_now().max(0.0) as u64,
             random_hex(16)?,
         )?;
-        let codex_home = native_auth_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
+        if !codex_home.try_exists()? {
+            std::fs::create_dir_all(home_source)?;
+        }
         let integration = IntegrationManager::new(
             codex_home.join("config.toml"),
             codex_home
@@ -195,6 +202,7 @@ impl BackendState {
             None,
         )
         .map_err(|_| AppError::ServerStopped)?
+        .with_home_source(home_source)
         .with_lock_path(codex_home.join("easy-multi-provider/integration/lease.lock"));
         let gateway_path = state_root.join("gateway-clients.json");
         let gateway_clients = crate::modules::GatewayClientsHandle::open(gateway_path, &vault);
@@ -257,7 +265,7 @@ impl BackendState {
                 )),
             },
             codex: CodexPaths {
-                auth_path: native_auth_path,
+                auth_path,
                 home: codex_home.clone(),
                 binary: codex_binary.to_owned(),
             },

@@ -299,15 +299,10 @@ fn model_family_identity(model: &Value, fallback: &str) -> String {
 }
 
 fn load_native_catalog(config: &Value) -> Value {
-    let configured = config
-        .get("native_catalog_path")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let path = if configured.is_empty() {
-        crate::config::expand_home_default_native_catalog_path()
-    } else {
-        crate::config::expand_home(Path::new(configured))
+    let Some(config) = config.as_object() else {
+        return serde_json::json!({"models": []});
     };
+    let path = crate::config::native_catalog_path(config);
     let Ok(value) = read_file_limited(&path, MAX_NATIVE_CATALOG_BYTES) else {
         return serde_json::json!({"models": []});
     };
@@ -325,11 +320,7 @@ fn load_native_catalog(config: &Value) -> Value {
         .unwrap_or_default()
         .trim_matches('"');
     if etag.starts_with("emp-") {
-        let redirected = path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("easy-multi-provider")
-            .join("native-catalog.json");
+        let redirected = crate::config::native_snapshot_path(&path);
         let redirected = read_file_limited(&redirected, MAX_NATIVE_CATALOG_BYTES)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -357,7 +348,7 @@ fn portable_config(config: &Value) -> Value {
     object.insert("host".to_owned(), Value::String("127.0.0.1".to_owned()));
     object.insert(
         "native_catalog_path".to_owned(),
-        Value::String("~/.codex/models_cache.json".to_owned()),
+        Value::String(crate::config::DEFAULT_NATIVE_CATALOG.to_owned()),
     );
     object.insert(
         "account_store_path".to_owned(),

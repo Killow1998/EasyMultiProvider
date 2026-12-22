@@ -128,6 +128,27 @@ fn broken_key() -> Workspace {
     workspace
 }
 
+#[cfg(unix)]
+#[test]
+fn missing_link_target_is_not_a_new_codex_profile() {
+    let mut workspace = Workspace::new();
+    let missing = workspace.root.join("disconnected");
+    workspace.codex_home = workspace.root.join("link");
+    std::os::unix::fs::symlink(&missing, &workspace.codex_home).unwrap();
+    for args in [workspace.serve_arguments(), vec!["restore".to_owned()]] {
+        let mut command = workspace.command();
+        command.args(args);
+        let output = OwnedChild::output(
+            command,
+            Deadline::after(test_timeout(Duration::from_secs(10))),
+        )
+        .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Codex home is unavailable"));
+        assert!(!missing.exists());
+    }
+}
+
 #[test]
 fn invalid_key_shows_recovery_and_exit_keeps_every_old_file() {
     let workspace = broken_key();

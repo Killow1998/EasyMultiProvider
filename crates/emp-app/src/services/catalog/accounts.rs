@@ -6,7 +6,10 @@ use emp_state::filesystem::write_catalog_json;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -46,6 +49,7 @@ impl<T> CatalogOutcome<T> {
 pub(crate) struct CatalogState {
     refresh: CatalogRefreshState,
     routes: Mutex<Option<Arc<BackendRoutes>>>,
+    native_save_failed: AtomicBool,
 }
 
 pub(crate) struct BackendRoutes {
@@ -58,6 +62,10 @@ pub(crate) struct BackendRoutes {
 }
 
 impl CatalogState {
+    pub(crate) fn native_save_failed(&self) -> bool {
+        self.native_save_failed.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn backend_routes(&self) -> Option<Arc<BackendRoutes>> {
         self.cached_view()?.published().cloned()
     }
@@ -65,6 +73,45 @@ impl CatalogState {
     pub(crate) fn cached_view(&self) -> Option<Arc<BackendRoutes>> {
         self.routes.lock().ok()?.clone()
     }
+}
+
+pub(crate) fn preserve_native(
+    state: &ServerState,
+    config: &Value,
+) -> Result<(), emp_state::FilesystemError> {
+    let saved = if state.backend.integration.manager.home_is_current() {
+        emp_codex::preserve_native_catalog(config)
+    } else {
+        Err(emp_state::FilesystemError::ManagedFileUnavailable)
+    };
+    match saved {
+        Ok(false) => Ok(()),
+        result => record_native_save(state, result.map(|_| ())),
+    }
+}
+
+fn record_native_save(
+    state: &ServerState,
+    result: Result<(), emp_state::FilesystemError>,
+) -> Result<(), emp_state::FilesystemError> {
+    let failed = result.is_err();
+    if state
+        .catalog
+        .native_save_failed
+        .swap(failed, Ordering::Relaxed)
+        != failed
+    {
+        state.backend.diagnostics.journal.event(
+            if failed { "warning" } else { "info" },
+            "native_catalog_save",
+            &json!({"success": !failed, "reason": result.err().map(|error| error.to_string())}),
+        );
+        state
+            .backend
+            .management_events
+            .publish(crate::services::management_events::Change::Integration);
+    }
+    result
 }
 
 impl BackendRoutes {
@@ -301,11 +348,13 @@ impl<'a> CatalogPublication<'a> {
     }
 
     pub(super) fn current(&self) -> bool {
-        self.state
-            .backend
-            .modules
-            .registry
-            .catalog_projection_current(self.generation)
+        self.state.backend.integration.manager.home_is_current()
+            && self
+                .state
+                .backend
+                .modules
+                .registry
+                .catalog_projection_current(self.generation)
     }
 
     pub(super) fn commit(
@@ -388,6 +437,7 @@ fn model_count(catalog: &Value) -> usize {
 #[derive(Debug)]
 pub(crate) enum CatalogRefreshError {
     Invalid(&'static str),
+    NativeSave,
     Internal,
     Upstream(emp_router::RouterError),
 }
@@ -477,6 +527,7 @@ pub(crate) fn refresh_subscription(
                         PersistError::SourceChanged => CatalogRefreshError::Invalid(
                             "Subscription changed during model refresh; retry",
                         ),
+                        PersistError::NativeSave => CatalogRefreshError::NativeSave,
                         PersistError::Internal => CatalogRefreshError::Internal,
                     }),
                     FetchAndPersistOutcome::Stopped => Err(CatalogRefreshError::Internal),

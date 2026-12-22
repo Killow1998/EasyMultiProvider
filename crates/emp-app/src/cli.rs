@@ -220,8 +220,15 @@ fn serve(
         }
     }
 }
+
+fn codex_home() -> Result<PathBuf, String> {
+    emp_state::config::resolve_codex_home(&emp_state::config::configured_codex_home())
+        .ok_or_else(|| AppError::CodexHomeUnavailable.to_string())
+}
+
 fn serve_error(error: AppError) -> String {
     match &error {
+        AppError::CodexHomeUnavailable => return error.to_string(),
         AppError::Io(error) => {
             let hint = match error.kind() {
                 std::io::ErrorKind::AddrInUse => "another process is using the configured port",

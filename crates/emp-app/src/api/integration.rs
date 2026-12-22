@@ -11,6 +11,11 @@ pub(crate) fn render(reply: Reply) -> JsonReply {
             reply.status,
             serde_json::to_vec(&value).expect("integration summary"),
         ),
+        Body::HomeChanged => JsonReply::error(
+            reply.status,
+            "Codex home changed or is unavailable. Reconnect the original drive or restart EMP to use the new directory.",
+            Some("codex_home_changed"),
+        ),
         Body::Unavailable => JsonReply::error(
             reply.status,
             "integration state is unavailable",

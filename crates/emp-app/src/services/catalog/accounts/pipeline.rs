@@ -101,6 +101,7 @@ fn credential_fingerprint(headers: &BTreeMap<String, String>) -> String {
 pub(super) enum PersistError {
     RuntimeChanged,
     SourceChanged,
+    NativeSave,
     Internal,
 }
 
@@ -127,9 +128,9 @@ pub(super) fn fetch_and_persist(
         FetchAndPersistOutcome::PersistenceError(PersistError::SourceChanged) => {
             ("source_changed", None)
         }
-        FetchAndPersistOutcome::PersistenceError(PersistError::Internal) => {
-            ("persistence_error", None)
-        }
+        FetchAndPersistOutcome::PersistenceError(
+            PersistError::Internal | PersistError::NativeSave,
+        ) => ("persistence_error", None),
     };
     let journal = &state.backend.diagnostics.journal;
     journal.event(
@@ -208,12 +209,13 @@ pub(super) fn persist_fetched_catalog(
     let path = if source.native {
         let current_headers = native_subscription_headers(&state.backend.codex.auth_path);
         let current_map = current.as_object().expect("normalized config");
-        if emp_codex::native_catalog_path(current_map) != source.path
+        if !state.backend.integration.manager.home_is_current()
+            || emp_codex::native_catalog_path(current_map) != source.path
             || current_headers.as_ref() != Some(&source.headers)
         {
             return Err(PersistError::SourceChanged);
         }
-        emp_codex::preserved_native_catalog_path(current_map)
+        emp_state::config::native_snapshot_path(&source.path)
     } else {
         let config = projection.map_or(&*current, |projection| &projection.effective);
         let account = config["accounts"]
@@ -267,12 +269,15 @@ pub(super) fn persist_fetched_catalog(
     catalog["base_url"] = json!(source.base);
     let changed = previous != catalog;
     if changed {
-        emp_state::filesystem::write_catalog_json(&path, &catalog)
-            .map_err(|_| PersistError::Internal)?;
+        let saved = emp_state::filesystem::write_catalog_json(&path, &catalog);
+        if source.native {
+            super::record_native_save(state, saved).map_err(|_| PersistError::NativeSave)?;
+        } else {
+            saved.map_err(|_| PersistError::Internal)?;
+        }
         state.catalog.refresh.mark_catalog_publication_pending();
-    }
-    if source.native && emp_codex::preserve_native_catalog(&current).is_err() {
-        return Err(PersistError::Internal);
+    } else if source.native {
+        super::preserve_native(state, &current).map_err(|_| PersistError::NativeSave)?;
     }
     if retained > 0 {
         let journal = &state.backend.diagnostics.journal;

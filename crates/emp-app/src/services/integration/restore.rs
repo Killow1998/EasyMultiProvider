@@ -54,12 +54,12 @@ pub(crate) fn restore_native_configuration(
     {
         let _ = emp_state::atomic_write_private_state(&path, &bytes);
     }
-    search
-        .restore()
-        .map_err(|_| "search_configuration_restore_failed")?;
     preferences
         .restore()
         .map_err(|_| "compaction_configuration_restore_failed")?;
+    search
+        .restore()
+        .map_err(|_| "search_configuration_restore_failed")?;
     let result = manager
         .restore()
         .map_err(|_| "native_configuration_restore_failed")?;
@@ -142,9 +142,17 @@ impl IntegrationState {
         manager: &IntegrationManager,
         exiting: bool,
     ) -> Result<(), AppError> {
-        let _operation = manager
-            .operation_lock()
-            .map_err(|_| AppError::NativeRestoreBlocked("integration_busy"))?;
+        let _operation = match manager.restore_lock() {
+            Ok(lock) => lock,
+            Err(_) if !manager.pinned_home_available() => {
+                return if self.owned.load(Ordering::Acquire) {
+                    Err(AppError::NativeRestoreBlocked("codex_home_unavailable"))
+                } else {
+                    Ok(())
+                };
+            }
+            Err(_) => return Err(AppError::NativeRestoreBlocked("integration_busy")),
+        };
         let owned = self.owned.load(Ordering::Acquire);
         if !owned && !exiting {
             return Ok(());
@@ -159,24 +167,27 @@ impl IntegrationState {
                 Ok(())
             };
         }
-        let search = if exiting {
-            self.search.restore()
-        } else {
-            Ok(())
-        };
-        let compaction = if exiting {
-            self.preferences.restore()
-        } else {
-            Ok(())
-        };
-        let result = if exiting {
-            manager
-                .restore_owned_fields()
-                .map_err(|_| "native_configuration_restore_failed")
-        } else {
-            self.restore_native_configuration(manager)
+        if exiting {
+            return self.release_overrides(manager);
         }
-        .map_err(AppError::NativeRestoreBlocked)?;
+        let result = self
+            .restore_native_configuration(manager)
+            .map_err(AppError::NativeRestoreBlocked)?;
+        if !result.ok() {
+            return Err(AppError::NativeRestoreBlocked(
+                "native_configuration_conflict",
+            ));
+        }
+        self.owned.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn release_overrides(&self, manager: &IntegrationManager) -> Result<(), AppError> {
+        let preferences = self.preferences.restore();
+        let search = self.search.restore();
+        let result = manager
+            .restore_owned_fields()
+            .map_err(|_| AppError::NativeRestoreBlocked("native_configuration_restore_failed"))?;
         if !result.ok() {
             return Err(AppError::NativeRestoreBlocked(
                 "native_configuration_conflict",
@@ -186,7 +197,7 @@ impl IntegrationState {
             .map_err(|_| AppError::NativeRestoreBlocked("native_authentication_restore_failed"))?;
         search
             .map_err(|_| AppError::NativeRestoreBlocked("search_configuration_restore_failed"))?;
-        compaction.map_err(|_| {
+        preferences.map_err(|_| {
             AppError::NativeRestoreBlocked("compaction_configuration_restore_failed")
         })?;
         self.owned.store(false, Ordering::Release);

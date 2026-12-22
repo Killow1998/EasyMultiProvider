@@ -78,9 +78,75 @@ pub(super) fn encode(document: &DocumentMut, memory: bool) -> Result<Value, Inte
         };
         item.clone()
     };
+    Ok(encode_item(item))
+}
+
+fn encode_item(item: Item) -> Value {
     let mut wrapper = DocumentMut::new();
     wrapper["value"] = item;
-    Ok(json!(wrapper.to_string()))
+    json!(wrapper.to_string())
+}
+
+pub(super) fn original_for(current: &Value, lease: &Value) -> Result<Value, IntegrationError> {
+    let prepared = lease["status"] == "prepared";
+    let original = &lease["original"];
+    if same(current, original)?
+        || same(current, &lease["applied"])?
+        || (prepared && same(current, &lease["previous"])?)
+    {
+        return Ok(original.clone());
+    }
+    if same(original, &lease["applied"])? && (!prepared || same(original, &lease["previous"])?) {
+        return Ok(current.clone());
+    }
+    const CONFLICT: IntegrationError =
+        IntegrationError("Codex preferences were changed outside EMP");
+    let original = decode(original)?;
+    let applied = decode(&lease["applied"])?.ok_or(CONFLICT)?;
+    let previous = decode(&lease["previous"])?;
+    let memory = lease["memory"] == true;
+    let mut restored = decode(current)?.unwrap_or(Item::Table(toml_edit::Table::new()));
+    if !memory
+        && (!original.as_ref().is_some_and(Item::is_table_like)
+            || !applied.is_table_like()
+            || current.is_null())
+    {
+        return Err(CONFLICT);
+    }
+    let table = restored.as_table_like_mut().ok_or(CONFLICT)?;
+    let keys: &[&str] = if memory { &MEMORY_KEYS } else { &["enabled"] };
+    for &key in keys {
+        let before = original.as_ref().and_then(|item| item.get(key));
+        let expected = applied.get(key);
+        let pending = previous.as_ref().and_then(|item| item.get(key));
+        let actual = table.get(key);
+        let equal = |lhs: Option<&Item>, rhs: Option<&Item>| match (lhs, rhs) {
+            (None, None) => true,
+            (Some(a), Some(b)) if memory => a.is_str() && a.as_str() == b.as_str(),
+            (Some(a), Some(b)) => a.is_bool() && a.as_bool() == b.as_bool(),
+            _ => false,
+        };
+        if equal(actual, before)
+            || (equal(before, expected) && (!prepared || equal(before, pending)))
+        {
+            continue;
+        }
+        if !(equal(actual, expected) || prepared && equal(actual, pending)) {
+            return Err(CONFLICT);
+        }
+        match before {
+            Some(value) => {
+                table.insert(key, value.clone());
+            }
+            None => {
+                table.remove(key);
+            }
+        }
+    }
+    if memory && table.is_empty() {
+        return Ok(Value::Null);
+    }
+    Ok(encode_item(restored))
 }
 
 pub(super) fn decode(value: &Value) -> Result<Option<Item>, IntegrationError> {

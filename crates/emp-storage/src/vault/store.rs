@@ -3,8 +3,8 @@
 
 use crate::{FernetKey, VaultError, decode_vault, encode_vault};
 use emp_files::filesystem::{
-    atomic_write, ensure_managed_write_path, metadata_is_link_or_reparse, set_private_directory,
-    set_private_file_mode, validate_private_key_file,
+    atomic_write, ensure_managed_write_path, expand_user, metadata_is_link_or_reparse,
+    set_private_directory, set_private_file_mode, validate_private_key_file,
 };
 use emp_files::{FilesystemError, MAX_ENCRYPTED_FILE_BYTES, read_to_limit};
 use serde_json::Value;
@@ -166,21 +166,6 @@ impl VaultStore {
             String::from_utf8(plaintext.to_vec()).map_err(|_| FilesystemError::InvalidText)?;
         Ok(Zeroizing::new(value))
     }
-}
-
-fn expand_user(path: &Path) -> PathBuf {
-    let Some(value) = path.to_str() else {
-        return path.to_path_buf();
-    };
-    let Some(rest) = value
-        .strip_prefix("~/")
-        .or_else(|| value.strip_prefix("~\\"))
-    else {
-        return path.to_path_buf();
-    };
-    env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map_or_else(|| path.to_path_buf(), |home| PathBuf::from(home).join(rest))
 }
 
 /// Build an absolute key path without following an existing symlink component.

@@ -17,7 +17,7 @@ pub mod local_auth;
 pub mod preferences;
 pub mod runtime;
 pub mod search;
-pub(crate) use files::{MAX_CODEX_CONFIG_BYTES, MAX_LEASE_BYTES, absolute, read_text_limited};
+pub(crate) use files::{MAX_LEASE_BYTES, absolute, read_text_limited};
 pub use manager::IntegrationManager;
 
 pub const REALTIME_SIDEBAND_FIELD: &str = "experimental_realtime_ws_base_url";

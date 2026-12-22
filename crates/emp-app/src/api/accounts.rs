@@ -6,7 +6,7 @@ use crate::services::accounts::{
     AccountImport, delete_account_state, import_parsed_account, native_account_snapshot,
     project_public_accounts,
 };
-use crate::services::catalog::{CatalogRefreshError, refresh_subscription};
+use crate::services::catalog::refresh_subscription;
 use crate::services::configuration::{ChangeError, settings};
 use crate::services::cpa_quota;
 use crate::services::quota::commands::{self, CommandError, QuotaCommand};
@@ -135,13 +135,7 @@ impl AccountWrite {
                 };
             }
             Self::RefreshModels(account) => {
-                refresh_subscription(id, state, &account).map_err(|error| match error {
-                    CatalogRefreshError::Upstream(error) => {
-                        super::failure_response::router_error_reply(error)
-                    }
-                    CatalogRefreshError::Invalid(message) => JsonReply::error(400, message, None),
-                    CatalogRefreshError::Internal => EntryError::internal().reply(),
-                })
+                refresh_subscription(id, state, &account).map_err(super::catalog::refresh_error)
             }
             Self::Quota(account, command) => {
                 commands::execute(id, state, &account, command).map_err(quota_error)

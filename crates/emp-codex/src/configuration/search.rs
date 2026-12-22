@@ -1,5 +1,5 @@
 //! Compare-and-restore ownership of Codex's optional standalone search fields.
-use super::{IntegrationError, absolute};
+use super::{IntegrationError, absolute, files::CodexToml};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item};
@@ -16,24 +16,6 @@ impl SearchFeatureManager {
     pub fn new(config: PathBuf, lease: PathBuf) -> Self {
         Self { config, lease }
     }
-    fn read_config(&self) -> Result<(String, DocumentMut), IntegrationError> {
-        reject_link(&self.config)?;
-        let raw = match super::read_text_limited(&self.config, super::MAX_CODEX_CONFIG_BYTES) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(_) => return Err(IntegrationError("unable to parse Codex TOML config")),
-        };
-        let header_len = raw
-            .split_inclusive('\n')
-            .take_while(|line| line.trim().is_empty() || line.trim_start().starts_with('#'))
-            .map(str::len)
-            .sum();
-        let (header, body) = raw.split_at(header_len);
-        let parsed = body
-            .parse()
-            .map_err(|_| IntegrationError("unable to parse Codex TOML config"))?;
-        Ok((header.to_owned(), parsed))
-    }
     fn read_lease(&self) -> Result<Option<Value>, IntegrationError> {
         reject_link(&self.lease)?;
         let raw = match emp_state::read_file_limited(&self.lease, super::MAX_LEASE_BYTES) {
@@ -46,12 +28,18 @@ impl SearchFeatureManager {
         if value["schema"] != SCHEMA || value["version"] != 1 {
             return Err(IntegrationError("unsupported search integration lease"));
         }
-        if value["config_path"] != absolute(&self.config)?.to_string_lossy().as_ref() {
+        if value["status"] == "restored" {
+            return Ok(None);
+        }
+        if !super::files::targets_config(
+            value["config_path"].as_str().unwrap_or_default(),
+            &self.config,
+        )? {
             return Err(IntegrationError(
                 "search integration lease targets another config",
             ));
         }
-        if !matches!(value["status"].as_str(), Some("active" | "restored")) {
+        if value["status"] != "active" {
             return Err(IntegrationError("invalid search integration lease status"));
         }
         for side in ["original", "applied"] {
@@ -83,19 +71,6 @@ impl SearchFeatureManager {
         }
         Ok(Some(value))
     }
-    fn write_config(&self, header: &str, parsed: &DocumentMut) -> Result<(), IntegrationError> {
-        let body = parsed.to_string();
-        let separator = if !header.is_empty() && !header.ends_with('\n') && !body.is_empty() {
-            "\n"
-        } else {
-            ""
-        };
-        emp_state::filesystem::atomic_write_config(
-            &self.config,
-            format!("{header}{separator}{body}").as_bytes(),
-        )
-        .map_err(|_| IntegrationError("unable to write Codex search fields"))
-    }
     fn write_lease(&self, lease: &Value) -> Result<(), IntegrationError> {
         let bytes = serde_json::to_vec_pretty(lease)
             .map_err(|_| IntegrationError("unable to write search integration lease"))?;
@@ -107,44 +82,37 @@ impl SearchFeatureManager {
         if !enabled {
             return self.restore();
         }
-        let (header, mut parsed) = self.read_config()?;
-        let current = states(&parsed)?;
-        let desired = json!({ROOT:field(Some(json!("live"))),DOTTED:field(Some(json!(true))),"features_table_present":current["features_table_present"]});
-        if let Some(lease) = self.read_lease()?
-            && lease["status"] == "active"
-        {
-            if current == lease["applied"] {
+        let mut config = CodexToml::read(&self.config)?;
+        let current = states(&config.body)?;
+        let original = if let Some(lease) = self.read_lease()? {
+            if same_search_fields(&current, &lease["applied"]) {
                 return Ok(());
             }
-            if current != lease["original"] {
-                return Err(IntegrationError("Codex search fields changed outside EMP"));
-            }
-        }
-        apply_states(&mut parsed, &desired)?;
-        self.write_config(&header, &parsed)?;
-        let (_, verified) = self.read_config()?;
-        let applied = states(&verified)?;
-        if applied[ROOT] != desired[ROOT] || applied[DOTTED] != desired[DOTTED] {
+            original_fields(&current, &lease)?
+        } else {
+            current
+        };
+        let desired = json!({ROOT:field(Some(json!("live"))),DOTTED:field(Some(json!(true)))});
+        apply_states(&mut config.body, &desired)?;
+        self.write_lease(&json!({"schema":SCHEMA,"version":1,"config_path":absolute(&self.config)?.to_string_lossy(),"status":"active","original":original,"applied":states(&config.body)?}))?;
+        config.save(&self.config)?;
+        let applied = states(&CodexToml::read(&self.config)?.body)?;
+        if !same_search_fields(&applied, &desired) {
             return Err(IntegrationError("unable to apply Codex standalone search"));
         }
-        self.write_lease(&json!({"schema":SCHEMA,"version":1,"config_path":absolute(&self.config)?.to_string_lossy(),"status":"active","original":current,"applied":applied}))
+        Ok(())
     }
     pub fn restore(&self) -> Result<(), IntegrationError> {
         let Some(mut lease) = self.read_lease()? else {
             return Ok(());
         };
-        if lease["status"] == "restored" {
-            return Ok(());
-        }
-        let (header, mut parsed) = self.read_config()?;
-        let current = states(&parsed)?;
-        if current != lease["original"] {
-            if current != lease["applied"] {
-                return Err(IntegrationError("Codex search fields changed outside EMP"));
-            }
-            apply_states(&mut parsed, &lease["original"])?;
-            self.write_config(&header, &parsed)?;
-            if states(&self.read_config()?.1)? != lease["original"] {
+        let mut config = CodexToml::read(&self.config)?;
+        let current = states(&config.body)?;
+        let original = original_fields(&current, &lease)?;
+        if !same_search_fields(&current, &original) {
+            apply_states(&mut config.body, &original)?;
+            config.save(&self.config)?;
+            if !same_search_fields(&states(&CodexToml::read(&self.config)?.body)?, &original) {
                 return Err(IntegrationError("unable to restore Codex search fields"));
             }
         }
@@ -163,6 +131,21 @@ fn reject_link(path: &Path) -> Result<(), IntegrationError> {
 }
 fn field(value: Option<Value>) -> Value {
     json!({"present":value.is_some(),"value":value})
+}
+fn same_search_fields(left: &Value, right: &Value) -> bool {
+    left[ROOT] == right[ROOT] && left[DOTTED] == right[DOTTED]
+}
+fn original_fields(current: &Value, lease: &Value) -> Result<Value, IntegrationError> {
+    let mut original = lease["original"].clone();
+    for key in [ROOT, DOTTED] {
+        let applied = &lease["applied"][key];
+        if original[key] == *applied {
+            original[key] = current[key].clone();
+        } else if current[key] != original[key] && current[key] != *applied {
+            return Err(IntegrationError("Codex search fields changed outside EMP"));
+        }
+    }
+    Ok(original)
 }
 fn states(parsed: &DocumentMut) -> Result<Value, IntegrationError> {
     let root = parsed
