@@ -34,7 +34,7 @@ fn budget() -> Duration {
 pub(super) fn fixture(mode: &str) -> Command {
     let mut command = Command::new("sh");
     command
-        .args(["-c", r#"exec "$@" 3>&1 1>&2"#, "sh"])
+        .args(["-c", r#"exec "$@" 3>&1 1>/dev/null"#, "sh"])
         .arg(std::env::current_exe().unwrap())
         .args([
             "--exact",

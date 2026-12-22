@@ -69,7 +69,9 @@ fn stderr_flood_keeps_control_responsive_and_records_eof_and_bad_frames() {
                 .await
                 .unwrap();
             let mut command = fixture(&format!("diagnostics-{close}"));
-            command.env(SIDEBAND, listener.local_addr().unwrap().to_string());
+            command
+                .env(SIDEBAND, listener.local_addr().unwrap().to_string())
+                .env("RUST_TEST_THREADS", "1");
             let journal = diagnostics.clone();
             let log =
                 ProcessDiagnostics::new("fixture-module", generation, move |event, fields| {

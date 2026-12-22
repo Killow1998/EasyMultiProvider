@@ -331,7 +331,7 @@ fn isolated_download_process() {
             Some(())
         });
         println!(
-            "{id}: {} / {} (resumed {})",
+            "\n{id}: {} / {} (resumed {})",
             expected.received_bytes, expected.total_bytes, expected.resumed_bytes,
         );
     }

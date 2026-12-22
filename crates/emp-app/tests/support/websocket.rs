@@ -38,10 +38,17 @@ impl WebSocket {
         }
     }
 
-    fn accept(stream: TcpStream, deadline: &Deadline) -> (Self, UpstreamRequest) {
-        let request = read_request(&mut deadline.io(&stream));
+    fn accept(stream: TcpStream, request: &UpstreamRequest, deadline: &Deadline) -> Self {
         assert_eq!(request.method, "GET");
-        assert_eq!(request.headers["upgrade"].to_ascii_lowercase(), "websocket");
+        assert!(
+            request
+                .headers
+                .get("upgrade")
+                .is_some_and(|value| value.eq_ignore_ascii_case("websocket")),
+            "missing WebSocket upgrade for {} {}",
+            request.method,
+            request.path
+        );
         assert_eq!(request.headers["sec-websocket-version"], "13");
         let key = format!(
             "{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11",
@@ -52,13 +59,10 @@ impl WebSocket {
         write!(deadline.io(&stream),
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         ).expect("upstream WS handshake");
-        (
-            Self {
-                stream,
-                masked: false,
-            },
-            request,
-        )
+        Self {
+            stream,
+            masked: false,
+        }
     }
 
     fn send_frame(
@@ -202,10 +206,19 @@ impl WebSocketUpstream {
             let Some(mut pending) = probe.next_request() else {
                 return;
             };
-            let stream = loop {
-                pending.deadline().accept((), "accept upstream WS").unwrap();
+            let deadline = pending.deadline();
+            let (stream, request) = loop {
+                deadline.accept((), "accept upstream WS").unwrap();
                 match accept_blocking(&listener) {
-                    Ok((stream, _)) => break stream,
+                    Ok((stream, _)) => {
+                        let mut io = deadline.io(&stream);
+                        let request = read_request(&mut io);
+                        if !request.is_catalog_refresh() {
+                            break (stream, request);
+                        }
+                        io.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}")
+                            .expect("upstream catalog response");
+                    }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         #[expect(
                             clippy::disallowed_methods,
@@ -216,7 +229,7 @@ impl WebSocketUpstream {
                     Err(error) => panic!("accept upstream WS: {error}"),
                 }
             };
-            let (mut websocket, request) = WebSocket::accept(stream, pending.deadline());
+            let mut websocket = WebSocket::accept(stream, &request, deadline);
             let mut handshake = Some(request);
             for events in replies {
                 let deadline = *pending.deadline();
