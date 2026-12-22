@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.16.12 (2026-12-22)
+
+### 中文
+
+**修复订阅对话的首次请求与断线恢复**
+
+- **减少刚发出第一条消息就开始重连的情况。** 使用 Native 或 Other 订阅时，EMP 不再改写 Codex 已能自行处理的 Code Mode 工具声明，避免上游因此拒绝预热后的第一条请求。无需关闭协作功能。
+- **长对话上传时也能及时收到错误。** 如果上游提前断开或拒绝请求，EMP 不再等整段历史上传完才通知 Codex。旧连接上迟到的错误不再算到下一轮，是否重连和重传仍由 Codex 决定。
+- **自动重连成功时不再弹窗。** 只有实际转用 HTTP 时，EMP 才提醒你可能需要重新上传历史。同一次回退只提醒一次。
+
+本次仅更新 EMP Core，无需更新模组或团队服务端。
+
+### English
+
+**First messages and connection recovery for Codex subscriptions**
+
+- **Fewer reconnects on the first message.** For Native and Other subscriptions, EMP preserves Code Mode tool declarations that Codex already handles. This prevents the upstream service from rejecting the first request after WebSocket warmup. You can leave collaboration enabled.
+- **See errors while a long conversation is still uploading.** EMP now reports an early disconnect or rejection without waiting for the entire upload. Late errors from an old connection no longer get attributed to the next turn. Codex still decides when to reconnect and resend history.
+- **No desktop alert when WebSocket reconnects successfully.** EMP warns once when the conversation actually switches to HTTP and may need to upload history again.
+
+This is a Core-only update. No module or team server update is required.
+
 ## 0.16.11 (2026-12-21)
 
 ### 中文
